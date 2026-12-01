@@ -55,12 +55,23 @@ DesignLLMTool은 MCP 서버가 내장된 Windows, macOS, Linux용 데스크톱 �
 
 </details>
 
+### 슬라이드 덱
+
+- `Slides` 아티팩트를 작업할 때 아티팩트 연동 가이드와 `slides` MCP 프롬프트에는 `slides` 페이지 뒤에 `slides-planning`, `slides-layouts`, `slides-styles` 세 페이지가 포함됩니다. 각 페이지는 같은 토픽 이름의 `design_guide`로 단독 열람할 수 있으며, 작업 순서는 계획, 스타일 선택, 이름 붙은 레이아웃으로 제작, 검토입니다.
+- `slides-planning`: 브리프(목적, 청중, 환경, 길이)를 작성하고 환경에 따라 밀도를 맞춥니다(발표자 주도: 슬라이드당 1~3개 요점 및 발표자 노트에 구술 내용 작성, 읽기 우선: 최대 5개 요점). 스토리라인 모드는 Pyramid(Minto: 한 문장 지배 생각, 상황-전개-질문-답변, 3~4개의 상호 배타적 그룹), Academic(시간 배분표가 포함된 발표 구조, 예: 10분은 8~10장), Narrative 중 하나를 사용합니다. 제작 전 한 문장 액션 타이틀(최대 약 12단어)로 고스트 덱 아웃라인을 작성하고 10장을 초과할 경우 사용자에게 확인받으며, 슬라이드당 도표 1개, 약 40단어, 12 pt 출처 표기를 지키고 수치를 임의로 만들지 않습니다.
+- `slides-layouts`: 960 × 540 pt 그리드(48 pt 여백, 24 pt 간격의 50 pt 12열), 타이포그래피 스케일(액션 타이틀 28 pt, 본문 20 pt, 12 pt 미만 금지), pt 좌표로 정의된 16개 이름 붙은 레이아웃 `L01`부터 `L16`까지(표지, 섹션 구분, 핵심 요점 포함 도표, 2단, 숫자 스트립, 프로세스, 2×2 매트릭스, 텍스트와 가는 선으로 그린 표, 참고문헌 등)를 사용합니다. 리듬 규칙으로 같은 레이아웃을 3회 연속 사용하지 않고, 8장 이상 덱에서는 최소 5개 레이아웃을 사용하며, 어두운 배경은 표지, 섹션 구분, 마무리 슬라이드에만 사용하고, 본문 영역의 최소 30 %를 비워 둡니다.
+- `slides-styles`: 각각 `set_theme` 패치가 있는 7가지 스타일 프리셋(`plain-report`, `academic-clean`(Okabe-Ito 시리즈), `swiss-grid`, `signal-block`, `editorial`, `field-earth`, 어두운 테마인 `ink-stage`)을 제공하며, 사용자 브랜드나 참조 색상이 있으면 프리셋을 대체합니다. 에이전트는 세 가지 방향(절제된 스타일, 더 대담한 스타일, 주제 적합 스타일)을 제안으로 제시하고(`set_theme`와 인덱스 0의 `insert_page` 표지로 `proposal_create`, `page_index` 0으로 `proposal_preview`, `preview.preview.sha256`을 사용해 `asset_read`로 미리보기 PNG 확인), 사용자가 선택한 안을 `proposal_apply`로 적용합니다.
+- `slides` 가이드는 엔진 제약을 명시합니다. 노드 종류는 `text`, `rectangle`, `ellipse`, `line`, `path`, `image`이며, 새 도형은 기본값이 흰색 채우기와 회색 윤곽선이므로 텍스트 상자에는 `fill` `"none"`, `stroke` `"none"`, `stroke_width` 0이 필요합니다. 차트는 `figure_render_link`를 통해 `Figure`를 이미지 노드로 배치하거나 사각형으로 그립니다.
+- 새 `design_guide` 토픽 `slides-example`은 `plain-report` 스타일의 3장짜리 덱(표지, 막대 차트 결과 슬라이드, 결론)을 한 번의 `changes_apply` 연산(`set_theme` 1회와 `insert_page` 3회)으로 반환하며, 포함된 수치는 형식 예시용 샘플입니다.
+- 출처: 이 페이지들은 오픈소스 프레젠테이션 스킬인 academic-pptx-skill (MIT), minto (MIT), frontend-slides (MIT), high-quality-slides (MIT), anti-ai-slop (MIT), guizang-ppt-skill (AGPL-3.0; 레이아웃 아이디어만 참고했으며 텍스트나 코드는 복사하지 않음)의 모범 사례를 자체 문장으로 재구성한 것입니다.
+
 ### 디자인 품질 규칙
 
 - 레이아웃으로 구조를 설명하며 보조 레이블은 생략합니다. 요청이 없는 한 카드나 상자의 어느 한쪽 가장자리(위, 아래, 왼쪽, 오른쪽)에 있는 색상 막대는 `ACCENT_BAR`로 보고됩니다.
 - 기본 프레임워크 및 어시스턴트 색상(Tailwind 파랑/남색/에메랄드/빨강, Bootstrap, Material, Google 파랑, ChatGPT 초록, Claude 주황, Gemini 보라, 짙은 네이비 배경면)은 `COLOR_STOCK_DEFAULT`로 보고됩니다. 내장 `Canvas` 템플릿은 기본 프레임워크 색상을 사용하지 않으며, 내장 랜딩 페이지 템플릿의 기능 카드에는 외곽선 아래 그림자가 없습니다.
 - `ICON_EMOJI`는 아이콘 대신 사용된 체크, X, 별, 반짝임, 화살표 기호(`✓ ✗ ★ ✦ →`) 뒤에 공백과 텍스트가 이어지는 경우도 보고합니다.
 - 추가 비차단 경고: `SHADOW_HARD_OFFSET`(흐림 없이 2 px 이상 떨어져 있고 불투명도가 0.25 이상인 그림자, 즉 네오브루탈리스트 블록 그림자), `SHADOW_GLOW`(오프셋 없이 색상이 있는 그림자, 즉 색상 후광), `CARD_GHOST`(흐림이 16 px 이상인 그림자 아래에 2 px 이하의 외곽선이 있는 경우; 입체감은 한 번만 표현하며 새 도형은 기본적으로 1 pt 회색 외곽선을 가지므로 그림자를 유지하는 카드에서는 `stroke_width`를 0으로 설정), `CARD_NESTED`(더 큰 그림자 카드 안에 들어 있는 그림자 카드), `TEXT_EYEBROW`(제목 바로 위의 짧은 대문자 또는 자간이 넓은 레이블), `TEXT_SECTION_NUMBER`(한 페이지에 장식용 `01`, `02`, `03`을 배치한 경우).
+- 슬라이드 덱에는 작업을 차단하지 않는 두 가지 경고가 추가되며, 제목 밖 글이 60단어를 넘거나 한 텍스트 상자가 7줄 이상일 때 `SLIDE_TEXT_DENSE`가, 첫 슬라이드와 마지막 슬라이드 사이의 슬라이드 제목 중 숫자가 없는 3단어 이하 제목이 3개 이상이면서 그 사이 슬라이드 제목의 절반을 초과할 때(제목은 주장을 담아야 함) `SLIDE_TOPIC_TITLES`가 발생합니다.
 - 내장 디자인 가이드는 요청이 허용하는 범위에서 큰 숫자 히어로 지표, 코드나 데이터가 아닌 텍스트에 장식으로 쓰는 고정폭 글꼴, 디스플레이 서체로의 Impact 또는 Arial Black, 뒤에 주제가 없는 줄무늬나 격자 질감, 지어낸 숫자를 피하고, 입체감은 한 번만 표현하며, 작업이 쓰이는 환경에 맞춰 밝은 페이지 또는 어두운 페이지를 선택하고, 이러한 기본값보다 사용자 요청이 우선한다고 안내합니다.
 - 이 규칙들은 오픈소스 디자인 스킬 [impeccable](https://github.com/pbakaus/impeccable)(Apache-2.0)의 안티패턴을 참고해 고쳐 쓴 것입니다.
 - 덱은 항상 검사합니다. `Canvas`는 v1.2 값(모서리 반경, 불투명도, 그림자, 그라데이션 또는 경로)을 사용할 때만 `ACCENT_BAR` 및 `COLOR_STOCK_DEFAULT`를 포함한 모든 비차단 디자인 품질 경고를 받으므로 기존 `Canvas`의 검증 출력은 변경되지 않습니다.
