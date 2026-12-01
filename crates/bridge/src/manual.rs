@@ -370,10 +370,13 @@ const SLIDES: Page = Page {
     title: "Slides",
     description: "A slide deck as a slides artifact, exported as PPTX.",
     task: true,
-    tools: &["artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "render_get", "artifact_export"],
+    tools: &["design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "render_get", "artifact_export", "figure_render_link"],
     steps: &[
+        "Work in this order: plan the deck (slides-planning page), choose the look (slides-styles page), build each slide from a named layout (slides-layouts page), then review. The three pages follow below in the slides guide; design_guide topic slides-example returns a worked three-slide deck as one changes_apply.",
         "artifact_create with kind slides and size slide_16_9: 12192000 x 6858000 EMU (960 x 540 pt).",
         "artifact_inspect the artifact to get its page ids and revision.",
+        "Slide node kinds are text, rectangle, ellipse, line, path and image; groups and tables are refused. Slide styles take font_family, font_size, color, fill, stroke, stroke_width, bold, italic and align, plus stroke_start and stroke_end on lines and one shadow on a rectangle or ellipse. vertical_align, line_height_milli, letter_spacing, font_weight, stroke_dash, underline, corner_radius, opacity_milli and gradient are refused with UNSUPPORTED_OPERATION, so text sits at the top of its box: place each text box where its first line belongs. A new text, rectangle or ellipse node without a style gets a white fill and a 1 pt blue-grey outline, so give every text box fill \"none\", stroke \"none\" and stroke_width 0, and give every shape its fill and stroke explicitly. Colours are #RRGGBB or \"none\".",
+        "A data chart comes from a Figure artifact (paper-figure page): after the user approves its visual review, figure_render_link with representation png returns an asset; add it to the slide as an image node whose asset is that result's asset. A simple bar or line chart with a handful of values may instead be drawn with rectangles, lines and text on the slide.",
         "Add pages with insert_page (content). Reorder with reorder_pages and remove with remove_page (content). Set speaker notes with set_page_notes (content).",
         "Add text and shapes to a page with add_node and set_text (content).",
         "A shadow on a rectangle or ellipse is read, edited and saved: one shadow, no spread, an offset on one axis. A blur is kept and reported as a loss. A shadow on another kind of node, a second shadow, and the other Effects fields (corner radius, opacity, gradients and so on) are refused with UNSUPPORTED_OPERATION. artifact_validate states the same limits under Effects.",
@@ -381,7 +384,7 @@ const SLIDES: Page = Page {
         "A vector path is created with its geometry and saved as custom geometry (nonzero fill rule, view box at the origin). After creation its position and style can be edited, except its shadow and text formatting; its geometry cannot be edited, it has no text, and an even-odd fill rule is refused with UNSUPPORTED_OPERATION. artifact_validate states the same limits under VectorPaths.",
         "Change the theme with set_theme (design): patch.colors maps the slots dk1, lt1, dk2, lt2, accent1 to accent6, hlink and folHlink to #RRGGBB, and major_latin, minor_latin, major_ea and minor_ea set the heading and body faces (at most 64 characters, no control character, < or &). Shapes that use a theme colour or font follow; the saved PPTX holds the new theme. A deck with more than one slide master is refused with UNSUPPORTED_OPERATION.",
         "changes_validate, then changes_apply. allowed_intents needs content, and design where you change style.",
-        "render_get each slide and check that the text fits.",
+        "render_get each slide and check that the text fits. Then call artifact_validate and fix the design-quality warnings the request does not ask for, SLIDE_TEXT_DENSE and SLIDE_TOPIC_TITLES included.",
         "artifact_export with format pptx.",
     ],
     examples: &[
@@ -395,6 +398,285 @@ const SLIDES: Page = Page {
         ),
     ],
 };
+
+/// Where the deck rules come from. The pages restate the ideas in their own words; no text, template or code is copied.
+const SLIDES_SOURCES: &str = "Sources: these slide pages restate, in their own words, practices from the open-source presentation skills academic-pptx-skill (Gabberflast, MIT), minto (welltraum, MIT), frontend-slides (zarazhangrui, MIT), high-quality-slides (andyqiu847-ai, MIT), anti-ai-slop (Vinayak-Shukla-03, MIT) and guizang-ppt-skill (op7418, AGPL-3.0; layout ideas only, no text or code), adapted to the native PPTX objects this engine writes.";
+
+const SLIDES_PLANNING: Page = Page {
+    slug: "slides-planning",
+    title: "Slides: plan the deck before you build it",
+    description: "Brief, storyline (pyramid, academic or narrative), the outline of action titles, and the content limits of each slide. Building starts only after the outline holds.",
+    task: false,
+    tools: &["changes_apply", "artifact_inspect"],
+    steps: &[
+        "Brief. Before planning, know four things: the purpose (decide, inform, teach, pitch, or an academic talk), the audience and how much they already know, the setting (presented live by a speaker, or read alone as a file), and the length (minutes or slides). Ask only for what the request and the user's material do not already say, all in one message. Infer the tone from purpose and audience; do not ask for it.",
+        "Density follows the setting. Speaker-led (live talk): 1 to 3 short points per slide and more slides; the narration goes into speaker notes (set_page_notes). Reading-first (sent as a file): up to 5 points per slide, still one message per slide.",
+        "Choose one storyline mode. Pyramid for business, decisions and reports to busy readers (answer first). Academic for conference talks, seminars, defenses and grant briefings (question, method, findings). Narrative for public or lay audiences (a story arc: before, turning point, after). When unsure, use Pyramid for business and Academic for research.",
+        "Pyramid mode. 1) Write the reader's question literally. 2) Answer it in one sentence with no \"and also\": that is the governing thought. 3) Introduce it as Situation (what the reader already accepts), Complication (what changed), Question, Answer; size the situation to the audience (one clause for the person who asked, one or two sentences for a briefed group, the full story for an unbriefed list) and cut any situation sentence the complication does not need. 4) Support the answer with 3 or 4 groups, never 7, of one kind that follows the question: why gives reasons (payoffs, not mechanics), how gives actions, what gives parts, which gives options judged on the same criteria. 5) Make the groups mutually exclusive and together complete: if covering one group leaves the answer still supported, merge it. 6) Name the order of the groups: time, structure, or ranking. Deck form: slide 1 states the answer, slide 2 why it matters now (situation and complication), one slide or short section per group, then backup (data, calculations, risks, next steps) that does not repeat the argument.",
+        "Academic mode. Order: title; motivation (1 or 2 slides); the research question or claim on its own slide by slide 2 or 3; method (1 or 2 slides, only what is needed to judge the findings); results, one finding per slide; discussion that returns to the question and names the main limitation (1 or 2 slides); conclusions (2 to 4 takeaways, kept on screen during questions); references; an appendix with prepared answers to the 3 to 5 most likely questions. Pace: at most one slide per minute: about 8 to 10 content slides for 10 minutes, 12 to 14 for 15, 15 to 18 for 20, 30 to 40 for a 45-minute seminar. Over 15 slides, open each part with a section divider.",
+        "Narrative mode. One arc (problem, solution, proof, ask; or before, after, bridge). Each slide still states one point; images and quotes carry more of the weight, and the last slide states what the audience should do or remember.",
+        "Outline first (ghost deck). Before adding any node, write the outline in your progress text: for each slide its action title, its one message, its exhibit (chart, table, diagram, image, quote, or none), its named layout from the slides-layouts page, and the source of every number on it. For more than 10 slides or complex material, show the outline to the user and build only after they agree. Test it: read the titles alone in order; they must tell the whole argument, and each must follow from the one before. A slide that could sit anywhere in the order is misplaced or cut.",
+        "Action titles. Every content slide's title is a complete sentence that states its takeaway, not a topic label: \"Treatment cut costs by 23 % in all three cohorts\", not \"Results\"; \"신규 고객 이탈은 첫 주에 집중된다\", not \"고객 이탈 현황\". Keep it to at most about 12 words and two lines at title size; needing more means the point is not sharp yet. The cover, section dividers, references and the appendix label may use short titles.",
+        "One message per slide and at most one exhibit per slide. Two charts that make one point merge into one comparison; two points become two slides. Test the exhibit both ways: hide the exhibit and the title must still need it; hide the title and the exhibit must still show the takeaway, so mark the key value on the exhibit itself (a label at the bar, a highlighted series, a short note beside the point). Prefer a chart for trends, comparisons and distributions; use a table only when exact values matter.",
+        "Text limits on a content slide: about 40 words of body text outside the title, 3 to 5 points with one idea each (more than 6 means split the slide or move detail to the notes or the appendix). Shrinking the type to fit is not allowed: cut or split instead. Write points as short claims with the number in them (\"Latency fell from 120 to 45 ms\"), not as headings with explanations.",
+        "Numbers and sources. Every number comes from the user's material or a source you name; never invent a statistic, a quote, a logo or a customer. Put a source line (12 pt, secondary colour) at the bottom of the slide that uses borrowed data, and list full references on a references slide. When a value is unknown, show an em dash (—) and say in your reply what is missing.",
+        "Opening and closing. Open with the answer, the question, or the situation, never a generic opener (\"In today's fast-paced world\", \"급변하는 환경 속에서\"). Close with the conclusion, the decision asked for, or the next step, with contact details when the audience will follow up; never a slide that says only Thank you or Q&A (SLIDE_PLAIN_CLOSING).",
+        "Avoid the template arc: do not force three of anything when the content has two or four, do not add an agenda slide to a deck under 10 slides, do not build a comparison table that the favoured option wins on every row, and attribute every quote to a named person or source.",
+    ],
+    examples: &[],
+};
+
+/// The slide grid: 960 x 540 pt, 12 columns of 50 pt with 24 pt gutters inside 48 pt side margins.
+const SLIDES_GRID: &str = "Grid (16:9, 960 x 540 pt; 1 pt = 12700 EMU). Side margins 48 pt, so the content width is 864 pt: 12 columns of 50 pt with 24 pt gutters. Column n (1 to 12) starts at x = 48 + 74 x (n - 1); a span of k columns is 74 x k - 24 pt wide (2 = 124, 3 = 198, 4 = 272, 5 = 346, 6 = 420, 7 = 494, 8 = 568, 9 = 642, 10 = 716, 12 = 864). Bands: title box y 40, height 72 (two lines at 28 pt); body y 136 to 476 (height 340); source line y 488, height 20. Keep 32 pt or more below the lowest text. Align every box to these columns and bands; equal roles get equal sizes and gaps.";
+
+/// The slide type scale.
+const SLIDES_TYPE: &str = "Type scale (pt): cover title 44 to 48; section title 40; statement 36; action title 28 (24 for a reading-first deck); column heading or lead point 20 bold; body 20 for a talk, 16 to 18 for a reading-first deck, never under 16 for body; caption and axis labels 14; source line 12, the minimum for any text. Big numbers 54 to 60. Use at most four sizes on one slide and the same sizes for the same roles on every slide. Text styles: bold only for titles, headings and the one value the slide is about; italic only for symbols, species and titles of works. Size each text box so its longest line fits with no clipping (about 0.55 x the font size per Latin character and 1 x the font size per Korean character, 1.2 x the font size per line).";
+
+const SLIDES_LAYOUTS: Page = Page {
+    slug: "slides-layouts",
+    title: "Slides: named layouts on one grid",
+    description: "A fixed library of slide layouts with their coordinates on a 12-column grid. Every slide uses one of them; the outline names the layout of each slide.",
+    task: false,
+    tools: &["changes_apply", "render_get"],
+    steps: &[
+        SLIDES_GRID,
+        SLIDES_TYPE,
+        "Layout lock: build every slide from one layout below and name its id in the outline. Do not invent a layout; when none fits the content, change the content's form (split it, turn a list into a comparison) or tell the user. Coordinates are x, y, width, height in pt; multiply by 12700 for EMU. Titles start at x 48, left-aligned, in the title band, except where a layout says otherwise.",
+        "L01 Cover: the deck's claim or question as the title at (48, 196, 716, 120), 44 to 48 pt, left-aligned; presenter, affiliation or team at (48, 332, 716, 28), 18 pt; date and venue at (48, 476, 716, 24), 14 pt secondary colour. No logos you were not given, no big 01.",
+        "L02 Section divider: section title at (48, 210, 716, 56), 40 pt; one sentence saying what this part shows at (48, 278, 642, 60), 20 pt. No bullets. A divider is the place for a dark or accent ground in the styles that use one.",
+        "L03 Statement: one sentence (the answer, the finding, the decision) at (48, 170, 716, 200), 36 pt, left-aligned; at least half of the slide stays empty. Use it for the governing thought or a turning point, at most once every four slides.",
+        "L04 Title and points: action title; 3 to 5 points in one text box at (48, 136, 642, 340), 20 pt, one point per line, a blank space-after between points rather than bullet glyphs; columns 11 and 12 stay empty, or hold one small number or image at (788, 136, 124, 124).",
+        "L05 Exhibit and takeaway: the slide type for a result. Exhibit (chart image, drawn chart or diagram) at (48, 136, 494, 340), columns 1 to 7; takeaway at (566, 136, 346, 340), columns 8 to 12: a 20 pt bold lead point, then 2 or 3 short points at 18 pt (effect size, range, caveat). Mark the key value on the exhibit. Source line at (48, 488, 864, 20).",
+        "L06 Full exhibit: when the exhibit is the message. Exhibit at (48, 136, 864, 332); the action title states the insight; source line at (48, 488, 864, 20). Charts use at most two colours plus grey, label the values directly, and leave out gridlines unless values must be read.",
+        "L07 Two columns compared: before and after, option A and B, claim and evidence. Columns at (48, 136, 420, 340) and (492, 136, 420, 340), each with a 20 pt bold heading at its top and 2 to 4 points in the same order on both sides; a 1 pt hairline at x 480 from y 136 to 476. The favoured side may use the accent; the other stays in the secondary colour. For options judged by criteria, use the same criteria on both sides.",
+        "L08 Number strip: two to four real numbers that are the message. Columns of 4 (three numbers at x 48, 344, 640, width 272) or 3 (four numbers at x 48, 270, 492, 714, width 198); each column: a 1 pt hairline at y 176, the number at y 188 at 54 to 60 pt, its label at y 268 at 16 pt, an optional one-line note at y 300 at 14 pt. Only one number takes the accent. Never invent or round numbers to look tidy.",
+        "L09 Process or timeline: 3 to 5 steps spread evenly over the content width (step pitch = (864 + gap) / n). Each step: a 1 pt hairline or an 8 pt square marker on one axis at y 220, its name (starting with a verb for a process, a date for a timeline) at 20 pt bold below, one line at 16 pt under that. Arrows are line nodes with stroke_end filled and run between steps, never through text.",
+        "L10 2 x 2 matrix: two axes as 1 pt lines crossing at the centre of (168, 136, 624, 340), axis names at 14 pt at the axis ends, items as 16 pt text in their quadrants. Only the quadrant that matters takes the accent.",
+        "L11 Quote: a quote of at most three lines at (96, 160, 672, 180), 28 to 32 pt; the speaker's name and role at (96, 356, 672, 28), 16 pt. Quote only named people or sources.",
+        "L12 Image and text: image at (48, 136, 494, 340) cropped to fill its box, text at (566, 136, 346, 340); or a full-width image at (0, 0, 960, 324) with the title and text below it from y 348. Images are the user's or rendered by the tool; no stock decoration.",
+        "L13 Question or key claim: the research question or the claim the deck tests, inside a 1 pt hairline box (no fill) at (144, 150, 672, 150) with the text at (168, 170, 624, 110), 26 pt; one 18 pt line below at (144, 324, 672, 60) stating the contribution or what will be shown.",
+        "L14 Conclusion or ask: 2 to 4 takeaways at (48, 136, 716, 280), 22 pt, each a full sentence, numbered only if order matters; the decision asked for or the next step in bold; contact line at (48, 476, 716, 24), 14 pt. It stays on screen during questions.",
+        "L15 Table: drawn with text boxes and 1 pt hairlines (slides have no table node): at most 6 columns and 8 rows inside (48, 136, 864, 332); a 1 pt ink hairline under the header row and grey hairlines between rows, no vertical rules and no row fills; numbers right-aligned with the same decimals in a column; highlight one cell at most.",
+        "L16 References: title References, entries at 14 pt, one per line, in one column at (48, 136, 864, 340) or two columns of 420 when there are more than 8.",
+        "Rhythm. Do not use the same layout on three slides in a row (two in a row only for a series of the same kind, such as consecutive results). A deck of 8 or more slides uses at least 5 different layouts. Use a dark or accent ground only on the cover, section dividers and the closing slide, and never on three slides in a row. One element per slide is the largest and strongest; leave at least 30 % of the body band empty.",
+        "Keep repeated chrome away: no slide counters like 03 / 12 or progress bars unless the deck will be printed or discussed by page number, no logo or disclaimer repeated in every footer, no icon centred above every heading, and no coloured last word in titles.",
+        "Review each slide with render_get against the grid: edges on columns, the title in the title band, no text closer than 8 pt to another box, nothing clipped, one focal element. Fix a defect with a targeted set_geometry or set_style, not by rebuilding the slide.",
+    ],
+    examples: &[],
+};
+
+/// One style direction for a deck: colours for the theme and the explicit fills, and the theme fonts.
+pub struct SlideStyle {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// When the direction fits.
+    pub use_for: &'static str,
+    /// How the direction draws its slides.
+    pub rules: &'static str,
+    pub ground: &'static str,
+    pub ink: &'static str,
+    /// Secondary text and axis labels.
+    pub muted: &'static str,
+    pub hairline: &'static str,
+    /// Light tint for a panel or a table header (dark styles: a slightly lighter ground).
+    pub surface: &'static str,
+    pub accent: &'static str,
+    /// Chart series after the accent, in order (theme accent2 to accent6).
+    pub series: [&'static str; 5],
+    pub heading_latin: &'static str,
+    pub body_latin: &'static str,
+    pub heading_ea: &'static str,
+    pub body_ea: &'static str,
+}
+
+impl SlideStyle {
+    /// Whether the ground is dark (the text is light).
+    pub fn dark(&self) -> bool {
+        luminance(self.ground) < luminance(self.ink)
+    }
+
+    /// The set_theme patch of this direction: dk1/lt1 the darkest and lightest of ink and ground, dk2 the secondary
+    /// colour, lt2 the surface, accent1 the accent and accent2 to accent6 the series.
+    pub fn theme_patch(&self) -> Value {
+        let (dark, light) = if self.dark() { (self.ground, self.ink) } else { (self.ink, self.ground) };
+        let mut colors = serde_json::Map::new();
+        for (slot, color) in [("dk1", dark), ("lt1", light), ("dk2", self.muted), ("lt2", self.surface), ("accent1", self.accent), ("hlink", self.accent), ("folHlink", self.muted)] {
+            colors.insert(slot.into(), json!(color));
+        }
+        for (index, color) in self.series.iter().enumerate() {
+            colors.insert(format!("accent{}", index + 2), json!(color));
+        }
+        json!({
+            "colors": colors,
+            "major_latin": self.heading_latin,
+            "minor_latin": self.body_latin,
+            "major_ea": self.heading_ea,
+            "minor_ea": self.body_ea,
+        })
+    }
+}
+
+/// Relative luminance (WCAG) of `#RRGGBB`; 0 for anything else.
+fn luminance(color: &str) -> f64 {
+    let Some((r, g, b, _)) = designllm_contracts::design_quality::rgba(color) else { return 0.0 };
+    let channel = |c: u8| {
+        let c = f64::from(c) / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+
+/// WCAG contrast ratio of two `#RRGGBB` colours.
+pub fn contrast_ratio(a: &str, b: &str) -> f64 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The built-in slide style directions. None uses a stock framework colour, navy or a cream ground (the tests check).
+pub const SLIDE_STYLES: &[SlideStyle] = &[
+    SlideStyle {
+        id: "plain-report", name: "Plain report",
+        use_for: "business updates, internal reports, decisions; the restrained choice",
+        rules: "white ground, near-black text, one deep teal accent for the single value that matters, hairlines instead of boxes, every slide light",
+        ground: "#FFFFFF", ink: "#1C1C1C", muted: "#5E5E5E", hairline: "#D6D6D6", surface: "#F2F2F2", accent: "#2F5D62",
+        series: ["#B4532A", "#A8741A", "#6B3E5E", "#5B6B3A", "#8A8A8A"],
+        heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+    SlideStyle {
+        id: "academic-clean", name: "Academic clean",
+        use_for: "conference talks, seminars, defenses, grant briefings",
+        rules: "white ground, one sans family, colour-blind-safe Okabe-Ito series for every chart, the accent only on the focal series or value, citations at 12 pt in the secondary colour",
+        ground: "#FFFFFF", ink: "#1C1C1C", muted: "#595959", hairline: "#D9D9D9", surface: "#F2F2F2", accent: "#0072B2",
+        series: ["#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9"],
+        heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+    SlideStyle {
+        id: "swiss-grid", name: "Swiss grid",
+        use_for: "strategy, product and design reviews; precise and confident",
+        rules: "sans only, everything left-aligned to the column grid, large numbers and statements, a single red-orange accent used once per slide, 8 pt square markers instead of dots, no shadows, no boxes around text",
+        ground: "#FFFFFF", ink: "#0A0A0A", muted: "#6E6E6E", hairline: "#DADADA", surface: "#F0F0EE", accent: "#D9401E",
+        series: ["#0A0A0A", "#6E6E6E", "#A8A8A8", "#2F5D62", "#A8741A"],
+        heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+    SlideStyle {
+        id: "signal-block", name: "Signal block",
+        use_for: "pitches, launches, keynotes that must be remembered",
+        rules: "the cover, section dividers and the closing slide are a full-slide accent rectangle with white text of 28 pt or more; content slides are white with near-black text and the accent on one element",
+        ground: "#FFFFFF", ink: "#111111", muted: "#5C5C5C", hairline: "#D4D4D4", surface: "#F1F1F1", accent: "#C8401F",
+        series: ["#111111", "#7A7A7A", "#A8741A", "#2F5D62", "#6B3E5E"],
+        heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+    SlideStyle {
+        id: "editorial", name: "Editorial",
+        use_for: "narratives, culture, research for a general audience, public talks",
+        rules: "serif Latin titles over sans body text, a light neutral grey ground, generous margins, pull quotes (L11) and full-width images (L12), a plum accent used sparingly",
+        ground: "#F2F2F0", ink: "#161616", muted: "#5A5A5A", hairline: "#CFCFCB", surface: "#E6E6E2", accent: "#6B3E5E",
+        series: ["#2F5D62", "#A8741A", "#B4532A", "#5B6B3A", "#8A8A8A"],
+        heading_latin: "Georgia", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+    SlideStyle {
+        id: "field-earth", name: "Field and earth",
+        use_for: "sustainability, food, public sector and social impact work",
+        rules: "white ground, warm terracotta accent with moss as the second series, photographs of the real subject when the user supplies them, hairlines in warm grey",
+        ground: "#FFFFFF", ink: "#2B2B2B", muted: "#62625C", hairline: "#D8D8D2", surface: "#EFEFEA", accent: "#B4532A",
+        series: ["#5B6B3A", "#A8741A", "#2F5D62", "#6B3E5E", "#8A8A84"],
+        heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+    SlideStyle {
+        id: "ink-stage", name: "Ink stage",
+        use_for: "talks on a large screen in a dark room; launches and demos",
+        rules: "a neutral near-black ground (never navy) drawn as a full-slide rectangle on every slide, off-white text, an ochre accent, series chosen to stay readable on dark",
+        ground: "#161616", ink: "#F2F2F0", muted: "#A6A6A6", hairline: "#3A3A3A", surface: "#242424", accent: "#E0A33A",
+        series: ["#7FB7BE", "#D98C6A", "#B9A3C9", "#9DBF7A", "#8A8A8A"],
+        heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
+    },
+];
+
+const SLIDES_STYLES: Page = Page {
+    slug: "slides-styles",
+    title: "Slides: choose a style direction with three previews",
+    description: "Built-in style directions for decks, each a set_theme patch and drawing rules, and how to let the user pick one from three rendered cover previews.",
+    task: false,
+    tools: &["artifact_inspect", "changes_apply", "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "design_themes_search", "design_themes_apply", "render_get"],
+    steps: &[
+        "When the user gives a brand, a palette, a template or a reference deck, follow it: use design_themes_search and design_themes_apply for a saved look, and skip the previews. Use a brand colour as the accent only where it reaches 4.5:1 contrast for text on the ground; otherwise use a darker shade of it for text and keep the brand colour for large shapes.",
+        "Otherwise offer three directions without asking whether the user wants options: one restrained (plain-report or academic-clean), one bolder (swiss-grid, signal-block or ink-stage), and one that fits the subject (editorial, field-earth, or another of the list). Match them to the purpose: calm and serious for reports and research, precise and confident for strategy and pitches, story-led for public talks, dark only for a talk on a big screen in a dark room.",
+        "Make the previews from the real cover content: the deck's real title, presenter and date. For each direction, call proposal_create on the current revision with a change_set holding a set_theme of that direction's patch and an insert_page at index 0 of a cover slide (layout L01) in that direction's colours: for a dark or accent cover the first node is a full-slide rectangle (0, 0, 960 x 540 pt, stroke_width 0) and the text nodes follow, because slides cannot move a node behind another after it is added. Call proposal_preview with page_index 0 for each proposal; its result names the rendered PNG in preview.preview.sha256, which asset_read returns as an image. Show the three images with the direction names. Never write words like Option A, preview or template on the slides.",
+        "Ask the user to pick one, or to mix (for example one direction's colours with another's type). Apply the chosen proposal with proposal_apply; the others stay unapplied. Then build the rest of the deck in that direction only, each slide with insert_page so that a slide's ground rectangle is its first node.",
+        "Every direction: the colours on the slides come from its list only (ground, ink, secondary, hairline, surface, accent, series), set explicitly on each node; the ground of a slide is white unless the direction gives another, in which case draw it as the first node: a full-slide rectangle with stroke_width 0. Charts take the accent for the focal series and the series colours in order for the rest, grey for baselines.",
+        "Fonts: the theme's major and minor faces set heading and body type. Pretendard ships with the DesignLLMTool renderer; PowerPoint on a computer without it substitutes another face and lines may rewrap. For a deck the user will send as PPTX, ask or choose faces installed where it will be opened (Windows: Malgun Gothic, Segoe UI, Georgia, Arial; macOS: Apple SD Gothic Neo, Helvetica Neue, Georgia), or deliver a PDF export as well.",
+        "Directions (id: name. use. how it draws. colours. fonts. set_theme patch):",
+    ],
+    examples: &[],
+};
+
+/// The worked deck example topic.
+pub const SLIDES_EXAMPLE: &str = "slides-example";
+
+/// A three-slide deck in the plain-report direction: L01 cover, L05 exhibit and takeaway with a drawn bar chart, and L14
+/// conclusion. Each slide is one insert_page with its nodes; positions are on the slides-layouts grid.
+pub fn slides_example_operations() -> Value {
+    let style = &SLIDE_STYLES[0];
+    let pt = |value: i64| value * EMU_PER_PT;
+    let bounds = |x: i64, y: i64, w: i64, h: i64| json!({ "x": pt(x), "y": pt(y), "width": pt(w), "height": pt(h) });
+    let aligned = |id: &str, x, y, w, h, copy: &str, size: i64, color: &str, bold: bool, align: &str| json!({
+        "id": id, "kind": "text", "bounds": bounds(x, y, w, h), "text": copy,
+        "style": { "font_family": style.body_latin, "font_size": pt(size), "color": color, "bold": bold, "align": align,
+                   "fill": "none", "stroke": "none", "stroke_width": 0 },
+    });
+    let text = |id: &str, x, y, w, h, copy: &str, size: i64, color: &str, bold: bool| aligned(id, x, y, w, h, copy, size, color, bold, "left");
+    let bar = |id: &str, x, y, w, h, fill: &str| json!({
+        "id": id, "kind": "rectangle", "bounds": bounds(x, y, w, h), "style": { "fill": fill, "stroke": "none", "stroke_width": 0 },
+    });
+    let rule = |id: &str, x, y, w, h| json!({
+        "id": id, "kind": "line", "bounds": bounds(x, y, w, h), "style": { "stroke": style.hairline, "stroke_width": EMU_PER_PT },
+    });
+    let slide = |index: u32, id: &str, notes: &str, nodes: Vec<Value>| json!({
+        "op": "insert_page", "index": index,
+        "page": { "id": id, "size": { "width": 12_192_000, "height": 6_858_000 }, "nodes": nodes, "notes": notes },
+    });
+    // The chart: four quarters of first-week churn, the focal bar in the accent, the rest grey, values on the bars.
+    let values = [("Q1", 31), ("Q2", 29), ("Q3", 24), ("Q4", 18)];
+    let (base_y, scale, bar_w, pitch) = (436, 8, 72, 116);
+    let mut chart = vec![rule("chart.baseline", 48, base_y, 494, 0)];
+    for (index, (label, value)) in values.iter().enumerate() {
+        let x = 72 + pitch * index as i64;
+        let height = value * scale;
+        let fill = if index == values.len() - 1 { style.accent } else { "#BDBDBD" };
+        chart.push(bar(&format!("chart.bar-{label}"), x, base_y - height, bar_w, height, fill));
+        chart.push(aligned(&format!("chart.value-{label}"), x, base_y - height - 28, bar_w, 24, &format!("{value} %"), 16, style.ink, index == values.len() - 1, "center"));
+        chart.push(aligned(&format!("chart.label-{label}"), x, base_y + 8, bar_w, 22, label, 14, style.muted, false, "center"));
+    }
+    let mut result = vec![
+        text("result.title", 48, 40, 864, 72, "First-week churn fell from 31 % to 18 % after onboarding calls", 28, style.ink, true),
+        text("result.lead", 566, 136, 346, 60, "Calls in the first week cut churn by 13 points", 20, style.ink, true),
+        text("result.points", 566, 212, 346, 180, "Largest drop came in Q4, the first full quarter of calls\n\nChurn after week four did not change", 18, style.ink, false),
+        text("result.source", 48, 488, 864, 20, "Source: <the user's churn report>", 12, style.muted, false),
+    ];
+    result.extend(chart);
+    json!([
+        slide(0, "cover", "", vec![
+            text("cover.title", 48, 196, 716, 120, "Onboarding calls halve first-week churn", 44, style.ink, true),
+            text("cover.byline", 48, 332, 716, 28, "<presenter>, <team>", 18, style.ink, false),
+            text("cover.meta", 48, 476, 716, 24, "<date> · <venue>", 14, style.muted, false),
+        ]),
+        slide(1, "result", "Say where the data comes from and why Q4 matters.", result),
+        slide(2, "close", "", vec![
+            text("close.title", 48, 40, 864, 72, "Make the first-week call standard for every new account", 28, style.ink, true),
+            text("close.points", 48, 136, 716, 120, "Churn in the first week fell 13 points with calls\n\nThe effect holds in all four quarters", 22, style.ink, false),
+            text("close.decision", 48, 280, 716, 32, "Decision: fund two more onboarding staff for Q1", 22, style.ink, true),
+            text("close.contact", 48, 476, 716, 24, "<contact>", 14, style.muted, false),
+        ]),
+    ])
+}
+
+fn slides_example_text() -> String {
+    let operations = serde_json::to_string_pretty(&slides_example_operations()).unwrap_or_default();
+    let theme = serde_json::to_string(&SLIDE_STYLES[0].theme_patch()).unwrap_or_default();
+    format!(
+        "# Worked example: a three-slide deck (slides)\n\nCreate a slides artifact (size {{\"width\":12192000,\"height\":6858000}}), then send one changes_apply with allowed_intents [\"content\", \"design\"] holding a set_theme with the plain-report patch\n\n```json\n{{\"op\":\"set_theme\",\"patch\":{theme}}}\n```\n\nfollowed by these insert_page operations (they insert at 0, 1 and 2, ahead of the blank first slide, which you then remove with remove_page). The slides use layouts L01, L05 and L14 on the 12-column grid; the chart is drawn with rectangles, the focal bar alone takes the accent and carries its value; every content title is a claim; notes carry the narration. The churn figures are sample values that show the form only: replace every <...>, every title and every number with the user's real content and data, and keep the rules.\n\n```json\n{operations}\n```\n"
+    )
+}
 
 const DOCUMENT_EDIT: Page = Page {
     slug: "document-edit",
@@ -542,6 +824,14 @@ const GLOSSARY: Page = Page {
         "Legend (범례): a key that maps colours or markers to series names. Use a legend only when two or more series share a panel and direct labels would overlap.",
         "Series (계열): one set of data points drawn with one colour or marker, such as one method's results.",
         "Placeholder copy and filler words (자리표시 글, 빈 수사): lorem ipsum, invented names or numbers, and promotional filler words such as seamless, cutting-edge, or 혁신적인. Use only the user's content and real data. When a value is unknown, leave a visible gap: put an em dash (—) in place of the unknown value and add a sentence in your reply that names the missing value.",
+        "Action title (액션 타이틀, 주장형 제목): a slide title written as a complete sentence that states the slide's takeaway (\"Calls cut first-week churn by 13 points\"), not a topic label (\"Results\", \"현황\"). At most about 12 words and two lines (SLIDE_TOPIC_TITLES).",
+        "Governing thought (핵심 메시지, 피라미드의 꼭대기): the one-sentence answer to the reader's question that the whole deck supports. It contains no \"and also\".",
+        "SCQ (상황-문제-질문): the opening order Situation (what the reader already accepts), Complication (what changed), Question (what the reader now asks), followed by the answer.",
+        "MECE (중복 없이 빠짐없이): supporting groups that do not overlap and together cover the answer. Test: hide one group; if the answer still stands without it, merge it with another.",
+        "Ghost deck (고스트 덱, 제목 개요): the outline of a deck as its action titles in order, written before any slide is built. Read alone, the titles must tell the whole argument.",
+        "Exhibit (도표, 근거 자료): the one chart, table, diagram, image, quote or equation on a slide that proves its title.",
+        "Named layout (이름 붙은 레이아웃): one of the fixed slide layouts L01 to L16 on the slides-layouts page, with its coordinates on the 12-column grid. Every slide uses one.",
+        "Speaker-led and reading-first (발표용, 읽기용): a speaker-led deck is presented live, so each slide carries few words and the narration goes to the speaker notes; a reading-first deck is sent as a file and may carry more text, still one message per slide.",
         "Artifact (작업물): the DesignLLMTool document being edited: a canvas, a slide deck, a figure, a DOCX, HWPX, or HWP document, or web code.",
     ],
     examples: &[],
@@ -737,6 +1027,7 @@ const DESIGN_QUALITY: Page = Page {
         "BACKGROUND_CREAM: a large visible rectangle has a warm off-white fill. Avoid cream, beige and ivory backgrounds. TEXT_EXTRA_LABEL: a short, much smaller label near the title repeats title words or is a generic category above it. Keep auxiliary labels minimal; use grouping, alignment, spacing and size to show structure. TITLE_LINE_BREAKS: a short title has an explicit line break and is estimated to fit on one line. Keep titles on one line where width allows, widening the box if needed.",
         "LAYOUT_REPEATED_CARDS: three or more rectangles of the same size, with a shadow at least 0.02 opaque and a corner radius of 12 to 24 px, sit in one row without overlap. LAYOUT_ALL_CENTERED: four or more text nodes on a page are all centred and one of them is a body paragraph (three or more lines, or 120 characters or more). TEXT_SIZE_SPREAD: a page uses seven or more text node sizes, counted in whole points. The last two rules exclude text inside shapes.",
         "SLIDE_PLAIN_CLOSING (slide decks only): the text of the last slide is nothing but a closing line (Thank you, 감사합니다, Q&A or 질문).",
+        "SLIDE_TEXT_DENSE (slide decks only): a slide has more than 60 words outside its title (the title is the text with the uniquely largest size, at most two lines), or one text box has 7 or more non-empty lines. Keep about 40 words and 3 to 5 points; move detail to the speaker notes, another slide or the appendix instead of shrinking the type. SLIDE_TOPIC_TITLES (slide decks only): among the slides between the first and the last, at least three titles, and more than half of them, are topic labels of at most three words with no number (Results, 시장 현황). Title each content slide with the one-sentence claim it shows.",
         "COLOR_STOCK_DEFAULT: a solid shape fill or a text colour within a small distance of a stock framework or assistant default (Tailwind blue, indigo, violet, purple, emerald, green, teal, sky, red or rose; Bootstrap and Material primaries; Google blue, green and red; ChatGPT green; Claude orange; Gemini violet), or a shape of at least 1 % of the page filled with dark navy (blue hue, lightness at most 0.32). Pick colours from a palette chosen for the subject; use near-black neutrals (#1C1C1C) instead of navy.",
         "ACCENT_BAR: a thin rectangle (at most 8 px thick and at least four times as long) or a line of 3 px or more. It uses a colour with a chroma of at least 15 %, lies along one edge (top, bottom, left or right) of a filled or outlined rectangle, sits just inside that rectangle or touches it, and covers at least half of that edge. This is the coloured stripe of a blog callout. Remove it unless the user asked for it. Show emphasis with type size, weight, or position.",
         "SHADOW_HARD_OFFSET: a rectangle, ellipse or image has a shadow with no blur, offset 2 px or more and at least 0.25 opaque (the neobrutalist block shadow). SHADOW_GLOW: its shadow has no offset, a blur of 4 px or more, a colour with a chroma of at least 15 % and at least 0.2 opacity (a coloured halo). CARD_GHOST: a rectangle has a solid outline of 2 px or less and a shadow blurred 16 px or more at least 0.02 opaque; new shapes carry a 1 pt grey outline by default, so set stroke_width to 0 on a card that keeps its shadow. CARD_NESTED: a filled rectangle with a shadow lies wholly inside a larger filled, shadowed rectangle drawn before it.",
@@ -771,7 +1062,8 @@ const DESIGN_THEME: Page = Page {
 };
 /// Every manual page, in listing order.
 pub const PAGES: &[Page] = &[
-    INDEX, REFUSALS, INTENTS, DESIGN_SYSTEM, PRESETS, AI_JOBS, COLLABORATION, TEMPLATES, MOBILE_SCREEN, LANDING_PAGE, SOCIAL_POST, POSTER, SLIDES, DOCUMENT_EDIT,
+    INDEX, REFUSALS, INTENTS, DESIGN_SYSTEM, PRESETS, AI_JOBS, COLLABORATION, TEMPLATES, MOBILE_SCREEN, LANDING_PAGE, SOCIAL_POST, POSTER, SLIDES,
+    SLIDES_PLANNING, SLIDES_LAYOUTS, SLIDES_STYLES, DOCUMENT_EDIT,
     PAPER_DIAGRAM, PAPER_FIGURE, SHAPES_PAGE, WEB_CODE, CANVAS_COMPONENTS, DESIGN_WORKFLOW, DESIGN_QUALITY, DESIGN_THEME, GLOSSARY, GUI,
 ];
 
@@ -782,7 +1074,8 @@ pub const SHAPES_URI: &str = "designllm://shapes";
 pub const DESIGN_QUALITY_CODES: &[&str] = &[
     "ICON_EMOJI", "TEXT_PLACEHOLDER", "TEXT_VAGUE_WORDING", "FILL_STOCK_GRADIENT", "SHADOW_HEAVY", "LAYOUT_REPEATED_CARDS", "LAYOUT_ALL_CENTERED",
     "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS", "COLOR_STOCK_DEFAULT", "ACCENT_BAR",
-    "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER",
+    "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
+    "SLIDE_TOPIC_TITLES",
 ];
 
 /// English words and phrases that mark a title or a request as a paper figure (an architecture, a pipeline, a method
@@ -886,6 +1179,9 @@ pub fn guide_for(kind: ArtifactKind, hint: &str) -> Guide {
         text.push('\n');
         text.push_str(&page_body(&SHAPES_PAGE));
     }
+    if task.is_some_and(|page| page.slug == SLIDES.slug) {
+        text.push_str(&slides_pages());
+    }
     if matches!(kind, ArtifactKind::Canvas | ArtifactKind::Slides) {
         text.push('\n');
         text.push_str(&page_body(&DESIGN_QUALITY));
@@ -901,8 +1197,14 @@ pub fn guide_topic(topic: &str) -> Option<String> {
     match topic {
         "shapes-json" => serde_json::to_string_pretty(&shapes_json()).ok(),
         PAPER_DIAGRAM_EXAMPLE => Some(paper_diagram_example_text()),
+        SLIDES_EXAMPLE => Some(slides_example_text()),
         _ => PAGES.iter().find(|page| page.slug == topic).map(page_body),
     }
+}
+
+/// The planning, layout and style pages that a slides guide and the slides prompt carry after the slides page.
+fn slides_pages() -> String {
+    [&SLIDES_PLANNING, &SLIDES_LAYOUTS, &SLIDES_STYLES].iter().map(|page| format!("\n{}", page_body(page))).collect()
 }
 
 /// Topic of the worked paper-diagram example.
@@ -1077,6 +1379,17 @@ pub fn page_body(page: &Page) -> String {
             let references: Vec<&str> = PAGES.iter().filter(|page| !page.task && page.slug != "index").map(|page| page.slug).collect();
             out.push_str(&format!("\nReference pages: {}. Presets JSON: {PRESETS_URI}. Shapes JSON: {SHAPES_URI}\n", references.join(", ")));
         }
+        "slides-styles" => {
+            for style in SLIDE_STYLES {
+                let theme = serde_json::to_string(&style.theme_patch()).unwrap_or_default();
+                out.push_str(&format!(
+                    "   - {}: {}. Use for {}. {}. Ground {}, text {}, secondary {}, hairline {}, surface {}, accent {}, series {}. Heading font {} / {}, body font {} / {}.\n     set_theme patch: {theme}\n",
+                    style.id, style.name, style.use_for, style.rules, style.ground, style.ink, style.muted, style.hairline, style.surface, style.accent,
+                    style.series.join(", "), style.heading_latin, style.heading_ea, style.body_latin, style.body_ea,
+                ));
+            }
+            out.push_str(&format!("\n{SLIDES_SOURCES}\n"));
+        }
         "shapes" => {
             for recipe in designllm_contracts::shape_library::SHAPES {
                 out.push_str(&format!("   - {}: {}\n", recipe.id, recipe.use_for));
@@ -1166,6 +1479,9 @@ pub fn prompts_result() -> Value {
 pub fn get_prompt(name: &str, arguments: Option<&Value>) -> Option<Value> {
     let page = PAGES.iter().find(|page| page.task && prompt_name(page) == name)?;
     let mut text = page_body(page);
+    if page.slug == SLIDES.slug {
+        text.push_str(&slides_pages());
+    }
     if page.slug != DESIGN_WORKFLOW.slug {
         text.push('\n');
         text.push_str(&page_body(&DESIGN_WORKFLOW));
@@ -1392,6 +1708,83 @@ mod tests {
         assert!(body.contains("Keep choices explicitly requested by the user and fix the other warnings"));
         assert!(!body.contains("Fix them with changes_validate"));
         assert!(!DESIGN_QUALITY.task, "design quality remains a reference page");
+    }
+
+    #[test]
+    fn a_slides_guide_carries_planning_layouts_and_styles() {
+        let guide = guide_for(ArtifactKind::Slides, "Q3 review");
+        assert_eq!(guide.key, "slides");
+        for page in [&SLIDES_PLANNING, &SLIDES_LAYOUTS, &SLIDES_STYLES] {
+            assert!(guide.text.contains(&page_body(page)), "the slides guide omits {}", page.slug);
+            assert!(!page.task, "{} is a reference page", page.slug);
+        }
+        for fragment in ["Pyramid mode", "Academic mode", "ghost deck", "Action titles", "L05 Exhibit and takeaway", "Layout lock", "proposal_preview", "SLIDE_TEXT_DENSE", "SLIDE_TOPIC_TITLES", "AGPL-3.0"] {
+            assert!(guide.text.contains(fragment), "the slides guide omits {fragment}");
+        }
+        assert!(!guide_for(ArtifactKind::Canvas, "Landing page").text.contains("Layout lock"), "Canvas work does not get the slide layouts");
+        let prompt = get_prompt("slides", None).expect("slides prompt");
+        assert!(prompt["messages"][0]["content"]["text"].as_str().unwrap().contains(&page_body(&SLIDES_LAYOUTS)));
+        assert!(job_design_guidance(ArtifactKind::Slides, "").contains(SLIDES_GRID));
+        for slug in ["slides-planning", "slides-layouts", "slides-styles"] {
+            assert!(read_resource(&format!("{MANUAL_PREFIX}{slug}")).is_some(), "{slug} is a resource");
+            assert!(guide_topic(slug).is_some(), "{slug} is a guide topic");
+        }
+    }
+
+    #[test]
+    fn the_slide_styles_are_valid_themes_with_readable_own_colours() {
+        assert!(SLIDE_STYLES.len() >= 6);
+        for style in SLIDE_STYLES {
+            let patch: designllm_contracts::ThemePatch = serde_json::from_value(style.theme_patch()).expect("a set_theme patch");
+            assert_eq!(patch.colors.len(), 12, "{}: every theme slot", style.id);
+            let colours = [style.ground, style.ink, style.muted, style.hairline, style.surface, style.accent].into_iter().chain(style.series);
+            for colour in colours {
+                assert!(designllm_contracts::design_quality::rgba(colour).is_some() && colour.len() == 7, "{}: {colour}", style.id);
+                assert!(designllm_contracts::design_quality::stock_color(colour).is_none(), "{}: {colour} is a stock colour", style.id);
+                assert!(!designllm_contracts::design_quality::navy(colour), "{}: {colour} is navy", style.id);
+            }
+            assert!(contrast_ratio(style.ink, style.ground) >= 7.0, "{}: body text contrast", style.id);
+            assert!(contrast_ratio(style.muted, style.ground) >= 4.5, "{}: secondary text contrast", style.id);
+            assert!(contrast_ratio(style.accent, style.ground) >= 3.0, "{}: the accent is visible as a large shape or bold text", style.id);
+        }
+        let signal = SLIDE_STYLES.iter().find(|style| style.id == "signal-block").expect("signal-block");
+        assert!(contrast_ratio("#FFFFFF", signal.accent) >= 4.5, "white text on the signal accent");
+        assert!(SLIDE_STYLES.iter().any(SlideStyle::dark) && SLIDE_STYLES.iter().any(|style| !style.dark()));
+        let body = page_body(&SLIDES_STYLES);
+        for style in SLIDE_STYLES {
+            assert!(body.contains(style.id) && body.contains(&serde_json::to_string(&style.theme_patch()).unwrap()), "{}", style.id);
+        }
+    }
+
+    #[test]
+    fn the_worked_slides_example_is_a_valid_change_set_that_keeps_the_rules() {
+        let operations: Vec<designllm_contracts::Operation> = serde_json::from_value(slides_example_operations()).expect("every example operation parses");
+        assert_eq!(operations.len(), 3, "three insert_page operations");
+        let ops = slides_example_operations();
+        let size = |emu: &Value| emu.as_i64().unwrap() / EMU_PER_PT;
+        for page in ops.as_array().unwrap() {
+            for node in page["page"]["nodes"].as_array().unwrap() {
+                let b = &node["bounds"];
+                let (x, y, w, h) = (size(&b["x"]), size(&b["y"]), size(&b["width"]), size(&b["height"]));
+                assert!(x >= 48 && x + w <= 912 && y >= 40 && y + h <= 512, "{} stays inside the margins", node["id"]);
+                let style = &node["style"];
+                if node["kind"] == "text" {
+                    assert_eq!(style["fill"], "none", "{}: text boxes have no fill", node["id"]);
+                    assert!(size(&style["font_size"]) >= 12, "{}: no text under 12 pt", node["id"]);
+                }
+                for key in ["fill", "stroke", "color"] {
+                    if let Some(colour) = style[key].as_str().filter(|c| c.starts_with('#')) {
+                        assert!(designllm_contracts::design_quality::stock_color(colour).is_none(), "{colour}");
+                    }
+                }
+                for refused in ["vertical_align", "corner_radius", "opacity_milli", "line_height_milli", "letter_spacing", "font_weight", "stroke_dash"] {
+                    assert!(style.get(refused).is_none(), "{}: slides refuse {refused}", node["id"]);
+                }
+            }
+        }
+        let topic = guide_topic(SLIDES_EXAMPLE).expect("example topic");
+        assert!(topic.contains("set_theme") && topic.contains("remove_page") && topic.contains("sample values"));
+        assert!(page_body(&SLIDES).contains(SLIDES_EXAMPLE));
     }
 
     #[test]

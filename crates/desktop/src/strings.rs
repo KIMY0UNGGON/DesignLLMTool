@@ -31,6 +31,8 @@ pub fn lint_label(code: &str) -> Option<&'static str> {
         "LAYOUT_ALL_CENTERED" => "글이 모두 가운데 정렬",
         "TEXT_SIZE_SPREAD" => "글 크기 종류가 많음",
         "SLIDE_PLAIN_CLOSING" => "마지막 쪽이 인사말뿐",
+        "SLIDE_TEXT_DENSE" => "슬라이드 글이 너무 많음",
+        "SLIDE_TOPIC_TITLES" => "주제어뿐인 슬라이드 제목",
         "SHADOW_HARD_OFFSET" => "흐림 없는 블록 그림자",
         "SHADOW_GLOW" => "색 후광 그림자",
         "CARD_GHOST" => "테두리와 넓은 그림자를 함께 씀",
@@ -55,7 +57,8 @@ mod tests {
             "TOUCH_TARGET", "CONTRAST", "CLIPPED", "CHILD_OUTSIDE_PARENT", "OUT_OF_PAGE", "TEMPLATE_FIT", "TABLE_OVERFLOW", "ICON_EMOJI",
             "TEXT_PLACEHOLDER", "TEXT_VAGUE_WORDING", "FILL_STOCK_GRADIENT", "SHADOW_HEAVY", "LAYOUT_REPEATED_CARDS", "LAYOUT_ALL_CENTERED",
             "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS", "COLOR_STOCK_DEFAULT", "ACCENT_BAR",
-            "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER",
+            "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
+            "SLIDE_TOPIC_TITLES",
         ] {
             assert_eq!(lint_label(code), rules[code]["label"].as_str(), "{code}");
         }

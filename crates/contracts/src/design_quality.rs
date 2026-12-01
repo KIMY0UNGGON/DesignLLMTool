@@ -21,6 +21,10 @@ pub const TEXT_EXTRA_LABEL: &str = "TEXT_EXTRA_LABEL";
 pub const TITLE_LINE_BREAKS: &str = "TITLE_LINE_BREAKS";
 /// Slides only: the last page's text is nothing but a closing line.
 pub const SLIDE_PLAIN_CLOSING: &str = "SLIDE_PLAIN_CLOSING";
+/// Slides only: a slide holds more body text than a listener takes in, or one text box is a wall of points.
+pub const SLIDE_TEXT_DENSE: &str = "SLIDE_TEXT_DENSE";
+/// Slides only: most content slides are titled with a topic label instead of the claim the slide makes.
+pub const SLIDE_TOPIC_TITLES: &str = "SLIDE_TOPIC_TITLES";
 /// A fill or text colour is a stock framework or assistant default (Tailwind, Bootstrap, Material, assistant brand colours),
 /// or a sizeable shape is filled with dark navy: the colours generated designs fall back to when no palette was chosen.
 pub const COLOR_STOCK_DEFAULT: &str = "COLOR_STOCK_DEFAULT";
@@ -118,6 +122,13 @@ const BODY_LINES: usize = 3;
 const BODY_CHARS: usize = 120;
 /// Text sizes on one page, counted in whole points, from this count.
 const TEXT_SIZES: usize = 7;
+/// A dense slide: more than this many words outside its title, or one text box with at least `DENSE_LINES` non-empty lines.
+const DENSE_WORDS: usize = 60;
+const DENSE_LINES: usize = 7;
+/// A topic title has at most this many words and no digit. The deck is reported when at least `TOPIC_SLIDES` content
+/// slides have one and they are more than half of its titled content slides.
+const TOPIC_WORDS: usize = 3;
+const TOPIC_SLIDES: usize = 3;
 
 /// Filler words, matched as whole words in lower case. A hyphen or space inside an entry is a word break.
 const FILLER_WORDS: &[&str] =
@@ -155,9 +166,74 @@ pub fn deck_quality_warnings(pages: &[Page]) -> Vec<Diagnostic> {
     for page in pages {
         let bounds: BTreeMap<String, Rect> = flatten(&page.nodes).into_iter().map(|node| (node.id.clone(), node.bounds)).collect();
         out.extend(design_quality_warnings(std::slice::from_ref(page), &bounds));
+        out.extend(dense_warning(page));
     }
     out.extend(closing_warning(pages));
+    out.extend(topic_titles_warning(pages));
     out
+}
+
+/// The visible text of a slide, in draw order.
+fn slide_texts(page: &Page) -> Vec<&Node> {
+    flatten(&page.nodes).into_iter().filter(|node| live_text(node)).collect()
+}
+
+/// The title of a slide: the text node with the uniquely largest font size, of at most two lines.
+fn slide_title<'a>(texts: &[&'a Node]) -> Option<&'a Node> {
+    texts.iter().copied().find(|node| {
+        node.kind == NodeKind::Text && node.style.font_size > 0
+            && node.text.lines().filter(|line| !line.trim().is_empty()).count() <= 2
+            && texts.iter().all(|other| std::ptr::eq(*other, *node) || node.style.font_size > other.style.font_size)
+    })
+}
+
+/// SLIDE_TEXT_DENSE: more than `DENSE_WORDS` words outside the title, or a text box of `DENSE_LINES` or more lines.
+fn dense_warning(page: &Page) -> Option<Diagnostic> {
+    let texts = slide_texts(page);
+    let title = slide_title(&texts);
+    let body: Vec<&Node> = texts.iter().copied().filter(|node| !title.is_some_and(|title| std::ptr::eq(title, *node))).collect();
+    let count = |node: &&Node| node.text.split_whitespace().count();
+    let words: usize = body.iter().map(count).sum();
+    let lines = |node: &&Node| node.text.lines().filter(|line| !line.trim().is_empty()).count();
+    if let Some(wall) = body.iter().find(|node| lines(node) >= DENSE_LINES) {
+        return Some(
+            warning(SLIDE_TEXT_DENSE, &wall.id, format!(
+                "{} holds {} lines of points; keep 3 to 5 on a slide and split the rest onto another slide, the notes or the appendix",
+                wall.id, lines(wall)
+            ))
+            .with_param("count", lines(wall)),
+        );
+    }
+    if words > DENSE_WORDS {
+        let anchor = body.iter().max_by_key(|node| count(node))?;
+        return Some(
+            warning(SLIDE_TEXT_DENSE, &anchor.id, format!(
+                "this slide carries {words} words besides its title; keep about 40, and move detail to the speaker notes or another slide"
+            ))
+            .with_param("count", words),
+        );
+    }
+    None
+}
+
+/// SLIDE_TOPIC_TITLES: most content slides (not the first or the last) are titled with a short label without a number
+/// instead of a sentence that states the slide's point.
+fn topic_titles_warning(pages: &[Page]) -> Option<Diagnostic> {
+    let content = pages.get(1..pages.len().saturating_sub(1))?;
+    let titles: Vec<&Node> = content.iter().filter_map(|page| slide_title(&slide_texts(page))).collect();
+    let topic = |node: &&&Node| node.text.split_whitespace().count() <= TOPIC_WORDS && !node.text.chars().any(|c| c.is_ascii_digit());
+    let topics: Vec<&&Node> = titles.iter().filter(topic).collect();
+    if topics.len() < TOPIC_SLIDES || topics.len() * 2 <= titles.len() {
+        return None;
+    }
+    let first = topics[0];
+    Some(
+        warning(SLIDE_TOPIC_TITLES, &first.id, format!(
+            "{} of {} content slide titles are topic labels such as \"{}\"; title each slide with the one-sentence claim it shows",
+            topics.len(), titles.len(), first.text.trim()
+        ))
+        .with_param("count", topics.len()),
+    )
 }
 
 fn warning(code: &str, node_id: &str, message: String) -> Diagnostic {
@@ -1429,6 +1505,56 @@ mod tests {
         deck[1].nodes = vec![text("end", "Thank you", 40, "center")];
         deck[0].nodes = vec![text("only", "Thank you", 40, "center")];
         assert_eq!(deck_quality_warnings(&deck).iter().filter(|d| d.code == SLIDE_PLAIN_CLOSING).count(), 1, "only the last page is judged");
+    }
+
+    fn slide(id: &str, nodes: Vec<Node>) -> Page {
+        Page { id: id.into(), size: Size { width: px(1920), height: px(1080) }, nodes, notes: String::new(), name: None, role: None }
+    }
+
+    fn deck_codes(deck: &[Page], code: &str) -> Vec<Diagnostic> {
+        deck_quality_warnings(deck).into_iter().filter(|d| d.code == code).collect()
+    }
+
+    #[test]
+    fn a_slide_with_a_wall_of_text_is_dense() {
+        let title = || text("title", "Churn fell after onboarding calls", 28, "left");
+        let words = |n: usize| vec!["word"; n].join(" ");
+        let found = deck_codes(&[slide("s", vec![title(), text("body", &words(61), 20, "left")])], SLIDE_TEXT_DENSE);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].node_id.as_deref(), Some("body"));
+        assert!(!found[0].blocking);
+        assert!(deck_codes(&[slide("s", vec![title(), text("body", &words(60), 20, "left")])], SLIDE_TEXT_DENSE).is_empty(), "60 words fit");
+        let split = vec![title(), text("a", &words(35), 20, "left"), text("b", &words(30), 18, "left")];
+        assert_eq!(deck_codes(&[slide("s", split)], SLIDE_TEXT_DENSE).len(), 1, "words of every box outside the title add up");
+        // The title's own words are not body text.
+        let long_title = vec![text("title", &words(20), 28, "left"), text("body", &words(50), 20, "left")];
+        assert!(deck_codes(&[slide("s", long_title)], SLIDE_TEXT_DENSE).is_empty());
+        let lines = (1..=7).map(|n| format!("Point {n}")).collect::<Vec<_>>().join("\n");
+        let wall = deck_codes(&[slide("s", vec![title(), text("points", &lines, 20, "left")])], SLIDE_TEXT_DENSE);
+        assert_eq!(wall.len(), 1, "seven lines of points are a wall");
+        let six = (1..=6).map(|n| format!("Point {n}")).collect::<Vec<_>>().join("\n\n");
+        assert!(deck_codes(&[slide("s", vec![title(), text("points", &six, 20, "left")])], SLIDE_TEXT_DENSE).is_empty(), "blank lines are not points");
+        assert!(design_quality_warnings(&[slide("s", vec![title(), text("body", &words(80), 20, "left")])], &BTreeMap::new()).is_empty(), "a Canvas page is not a slide");
+    }
+
+    #[test]
+    fn a_deck_of_topic_titles_asks_for_claims() {
+        let titled = |id: &str, heading: &str| slide(id, vec![text(&format!("{id}.title"), heading, 28, "left"), text(&format!("{id}.body"), "Point", 20, "left")]);
+        let cover = titled("cover", "Onboarding review");
+        let end = titled("end", "Next steps");
+        let topics = vec![cover.clone(), titled("a", "Background"), titled("b", "시장 현황"), titled("c", "Results"), titled("d", "Churn fell 13 points in Q4"), end.clone()];
+        let found = deck_codes(&topics, SLIDE_TOPIC_TITLES);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].node_id.as_deref(), Some("a.title"));
+        assert!(found[0].message.contains("3 of 4"), "{}", found[0].message);
+
+        let claims = vec![cover.clone(), titled("a", "Background"), titled("b", "시장 현황"), titled("c", "First-week churn drives most losses"),
+            titled("d", "Calls cut churn in every quarter"), titled("e", "Results"), titled("f", "Calls pay back within two months"), end.clone()];
+        assert!(deck_codes(&claims, SLIDE_TOPIC_TITLES).is_empty(), "three topics among six content slides are not more than half");
+        let two = vec![cover.clone(), titled("a", "Background"), titled("b", "Results"), end.clone()];
+        assert!(deck_codes(&two, SLIDE_TOPIC_TITLES).is_empty(), "two topic titles are not a pattern");
+        let numbers = vec![cover, titled("a", "Q3 2025"), titled("b", "Revenue 23%"), titled("c", "Churn 18%"), end];
+        assert!(deck_codes(&numbers, SLIDE_TOPIC_TITLES).is_empty(), "a title with a number states a value");
     }
 
     #[test]

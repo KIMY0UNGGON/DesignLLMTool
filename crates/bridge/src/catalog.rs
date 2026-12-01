@@ -335,7 +335,7 @@ fn schema_reservation_id() -> Value {
     object(json!({ "reservation_id": string() }), &["reservation_id"], false)
 }
 fn schema_design_guide() -> Value {
-    let topics: Vec<&str> = crate::manual::PAGES.iter().map(|page| page.slug).chain(["shapes-json", crate::manual::PAPER_DIAGRAM_EXAMPLE]).collect();
+    let topics: Vec<&str> = crate::manual::PAGES.iter().map(|page| page.slug).chain(["shapes-json", crate::manual::PAPER_DIAGRAM_EXAMPLE, crate::manual::SLIDES_EXAMPLE]).collect();
     object(
         json!({
             "artifact_id": { "type": "string", "description": "Return the mandatory guide for this artifact (its kind and title choose the task guide)." },
