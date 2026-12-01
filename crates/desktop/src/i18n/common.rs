@@ -42,6 +42,8 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("카드 안의 카드", "Card inside a card"),
     ("제목 위 꼬리표", "Eyebrow above heading"),
     ("장식용 번호(01·02·03)", "Decorative numbers (01, 02, 03)"),
+    ("슬라이드 글이 너무 많음", "Too much text on a slide"),
+    ("주제어뿐인 슬라이드 제목", "Slide titles are only topics"),
     ("1 줄이기", "Decrease by 1"),
     ("1 늘리기", "Increase by 1"),
 ];
