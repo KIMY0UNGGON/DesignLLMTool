@@ -1187,6 +1187,7 @@ mod table_span_render_guard_tests {
                     asset: poster, fit: Some(designllm_contracts::ImageFit::Contain), image_crop_pixel_rect: None, style: None,
                 }],
                 source_map: Vec::new(),
+                node_transforms: Vec::new(),
             }],
             font_fingerprint: String::new(), diagnostics: Vec::new(), metadata: Default::default(), links: Vec::new(),
         };

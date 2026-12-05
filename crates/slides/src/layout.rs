@@ -6,16 +6,22 @@
 //! line by line. A grapheme cluster is never split between lines or pieces.
 //!
 //! Known approximations: a paragraph's space-before and space-after are applied as given, but inherited spacing
-//! from the master is not. Rotation, crop, and gradient fills are reported, not drawn.
+//! from the master is not. A bullet sits at the first-line indent, and its paragraph's text starts after the bullet
+//! when the bullet is wider than the gap. A number restarts after a paragraph without a list, and after a shallower
+//! one. Rotation and mirror are drawn about the node centre (`RenderPage.node_transforms`); two-stop gradient fills
+//! and picture crop are drawn. A page's display-only items (`PageMap.display`: the background, the layout's and the
+//! master's graphics, and SmartArt drawings) are drawn behind or over the nodes and have no source regions, so they
+//! are never selected or hit.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use designllm_contracts::{
     canonical_json, sha256, Diagnostic, DltError, DltResult, EngineContext, ErrorCode, FontFaceRef, Node, NodeKind, Page,
-    Point, Primitive, Rect, RenderPage, RenderProvider, RenderScene, ShapedText, SourceRegion, Style, TextRange,
+    ParagraphList, Point, Primitive, Rect, RenderPage, RenderProvider, RenderScene, ShapedText, SourceRegion, Style,
+    TextListKind, TextRange, NodeTransform,
 };
-use designllm_pptx::model::KIND_PAGE;
-use designllm_pptx::text::{Para, RichText, Unit};
+use designllm_pptx::model::{from_value, DisplayItem, PageMap, KIND_PAGE};
+use designllm_pptx::text::{bullet_glyph, is_symbol_font, number_marker, ParaProps, Para, RichText, Unit};
 use designllm_pptx::{Mappings, ShapeMap};
 use designllm_render::face_matches_family;
 use serde_json::json;
@@ -62,10 +68,22 @@ pub fn layout_slides(
     let mut fonts: BTreeMap<String, FontFaceRef> = BTreeMap::new();
     for index in &indices {
         let page = pages.get(*index).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("page {index} does not exist")))?;
+        let display = display_items(mappings, &page.id)?;
         let mut out = PageOut::default();
+        // The background and the layout's and master's graphics go behind every node.
+        for item in display.iter().filter(|item| item.after.is_none()) {
+            lay_out_display(item, ctx.renderer, &mut out)?;
+        }
         for node in &page.nodes {
             let map = shape_map(mappings, &node.id)?;
             layout_node(node, &map, ctx.renderer, &mut out)?;
+            for item in display.iter().filter(|item| item.after.as_deref() == Some(node.id.as_str())) {
+                lay_out_display(item, ctx.renderer, &mut out)?;
+            }
+        }
+        // An item whose anchor node is gone is drawn on top, so it stays visible.
+        for item in display.iter().filter(|item| item.after.as_deref().is_some_and(|after| !page.nodes.iter().any(|node| node.id == after))) {
+            lay_out_display(item, ctx.renderer, &mut out)?;
         }
         for (key, face) in out.fonts.iter() {
             fonts.insert(key.clone(), face.clone());
@@ -77,6 +95,7 @@ pub fn layout_slides(
             size: page.size,
             primitives: out.primitives,
             source_map: out.regions,
+            node_transforms: out.transforms,
         });
     }
     let faces: Vec<&FontFaceRef> = fonts.values().collect();
@@ -89,10 +108,37 @@ pub fn layout_slides(
     Ok(RenderScene { pages: render_pages, font_fingerprint, diagnostics, metadata, links: vec![] })
 }
 
+/// The display-only items of a page (`PageMap.display`): the background, the layout's and master's graphics, and SmartArt
+/// drawings. A page without a mapping has none.
+fn display_items(mappings: &Mappings, page_id: &str) -> DltResult<Vec<DisplayItem>> {
+    match mappings.get(page_id) {
+        Some(value) => {
+            let map: PageMap = from_value(page_id, value)?;
+            Ok(map.display)
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Lays out one display-only item into `out`. Its primitives, transforms, fonts, and notes are kept. Its source regions
+/// are dropped: a display item is not a node, so it has no selection, hit test, or cursor.
+fn lay_out_display(item: &DisplayItem, renderer: &dyn RenderProvider, out: &mut PageOut) -> DltResult<()> {
+    let mut scratch = PageOut::default();
+    layout_node(&item.node, &item.map, renderer, &mut scratch)?;
+    out.primitives.extend(scratch.primitives);
+    out.transforms.extend(scratch.transforms);
+    out.diagnostics.extend(scratch.diagnostics);
+    for (key, face) in scratch.fonts {
+        out.fonts.entry(key).or_insert(face);
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct PageOut {
     primitives: Vec<Primitive>,
     regions: Vec<SourceRegion>,
+    transforms: Vec<NodeTransform>,
     diagnostics: Vec<Diagnostic>,
     fonts: BTreeMap<String, FontFaceRef>,
     /// Substitutions already reported on this page: node id, requested family, and the families drawn.
@@ -137,11 +183,24 @@ impl PageOut {
     }
 }
 
+/// The rotation and mirror of a node that has either. A line keeps its mirror in its endpoints (see `NodeKind::Line`), so
+/// it carries the rotation alone.
+fn node_transform(node: &Node) -> Option<NodeTransform> {
+    let rotation_millidegrees = node.ext.rotation_millidegrees.unwrap_or(0);
+    let flip_h = node.ext.flip_h && node.kind != NodeKind::Line;
+    let flip_v = node.ext.flip_v && node.kind != NodeKind::Line;
+    if rotation_millidegrees == 0 && !flip_h && !flip_v {
+        return None;
+    }
+    Some(NodeTransform { node_id: node.id.clone(), bounds: node.bounds, rotation_millidegrees, flip_h, flip_v })
+}
+
 fn layout_node(node: &Node, map: &ShapeMap, renderer: &dyn RenderProvider, out: &mut PageOut) -> DltResult<()> {
     for note in &map.render_notes {
         let code = format!("PPTX_{}", note.to_ascii_uppercase());
         out.note(&node.id, &format!("{note}: the object is kept in the file but drawn approximately or not at all"), &code);
     }
+    out.transforms.extend(node_transform(node));
     match node.kind {
         NodeKind::Path => {
             let path = node
@@ -159,17 +218,17 @@ fn layout_node(node: &Node, map: &ShapeMap, renderer: &dyn RenderProvider, out: 
         NodeKind::Video => return Err(DltError::unsupported("NodeKind::Video is not supported by the slides layout yet")),
         NodeKind::Image => {
             let asset = node.asset.clone().ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "picture without asset"))?;
-            out.primitives.push(Primitive::Image { node_id: node.id.clone(), bounds: node.bounds, asset, fit: None, image_crop_pixel_rect: None, style: None });
+            out.primitives.push(Primitive::Image { node_id: node.id.clone(), bounds: node.bounds, asset, fit: None, image_crop_pixel_rect: node.ext.image_crop_pixel_rect.clone(), style: None });
             out.regions.push(SourceRegion { node_id: node.id.clone(), bounds: node.bounds, logical_range: None, grapheme_rects: vec![] });
         }
         NodeKind::Line => {
             let b = node.bounds;
             let (mut x1, mut x2) = (b.x, b.x + b.width);
             let (mut y1, mut y2) = (b.y, b.y + b.height);
-            if map.flip_h {
+            if node.ext.flip_h {
                 std::mem::swap(&mut x1, &mut x2);
             }
-            if map.flip_v {
+            if node.ext.flip_v {
                 std::mem::swap(&mut y1, &mut y2);
             }
             out.primitives.push(Primitive::Line {
@@ -189,12 +248,16 @@ fn layout_node(node: &Node, map: &ShapeMap, renderer: &dyn RenderProvider, out: 
                 out.note(&node.id, "this fill kind is kept in the file and not drawn", "PPTX_FILL_NOT_RENDERED");
             }
             if fill_drawn || stroke_drawn {
-                out.primitives.push(Primitive::Shape {
-                    node_id: node.id.clone(),
-                    bounds: node.bounds,
-                    shape: map.geometry.clone(),
-                    style: node.style.clone(),
-                });
+                // A preset with a geometry of its own is drawn from its guide formulas; the others by the shape drawing.
+                match designllm_render::preset_shape(&node.id, node.bounds, &map.geometry, &map.adjust, &node.style) {
+                    Some(paths) => out.primitives.extend(paths),
+                    None => out.primitives.push(Primitive::Shape {
+                        node_id: node.id.clone(),
+                        bounds: node.bounds,
+                        shape: map.geometry.clone(),
+                        style: node.style.clone(),
+                    }),
+                }
             }
             let rich = RichText::from_parts(&node.text, &map.paragraphs)?;
             layout_text(node, map, &rich, renderer, out)?;
@@ -377,9 +440,86 @@ fn inline_piece(display: String, style: Style, renderer: &dyn RenderProvider, ou
     shape_piece(display, style, true, renderer, out, node_id)
 }
 
-/// Builds the visual lines of one paragraph. `wrap` is the available width, or `None` for no wrapping.
-fn build_lines(para: &Para, wrap: Option<i64>, renderer: &dyn RenderProvider, out: &mut PageOut, node_id: &str) -> DltResult<Vec<Line>> {
-    let line_factor = para.props.line_spacing_pct.max(1) as i64;
+/// Where a paragraph's lines start, in EMU from the inner left edge of the text box: the first line at `first`, the
+/// other lines at `rest` (the left margin), and every line ends `right` short of the inner right edge.
+#[derive(Clone, Copy, Debug)]
+struct Indents {
+    first: i64,
+    rest: i64,
+    right: i64,
+}
+
+/// The wrap limit of one line: the width from where the line starts to the right margin. `None` when text does not wrap.
+fn line_limit(wrap: Option<i64>, indents: Indents, first_line: bool) -> Option<i64> {
+    let start = if first_line { indents.first } else { indents.rest };
+    wrap.map(|inner_w| (inner_w - indents.right - start).max(0))
+}
+
+/// The number of each numbered paragraph, by paragraph index, and 0 for the others. A numbered paragraph continues the
+/// number before it at its level when that paragraph has the same start number (`startAt`, 1 when unset); otherwise it
+/// starts a new run at its start number. A run ends at a paragraph without a list, at a shallower paragraph, and at a
+/// bullet of its own level.
+fn paragraph_numbers(paragraphs: &[Para]) -> Vec<u32> {
+    // The last number and the start number of the open run at each level. A last number of 0 means no run is open.
+    let mut numbers = [0u32; 9];
+    let mut starts = [1u32; 9];
+    paragraphs
+        .iter()
+        .map(|para| match &para.props.list {
+            Some(list) => {
+                let level = usize::from(list.level).min(8);
+                if matches!(list.kind, TextListKind::Numbered) {
+                    for number in numbers.iter_mut().skip(level + 1) {
+                        *number = 0;
+                    }
+                    let start = para.props.start_at.unwrap_or(1);
+                    if numbers[level] == 0 || starts[level] != start {
+                        numbers[level] = start;
+                        starts[level] = start;
+                    } else {
+                        numbers[level] += 1;
+                    }
+                    numbers[level]
+                } else {
+                    for number in numbers.iter_mut().skip(level) {
+                        *number = 0;
+                    }
+                    0
+                }
+            }
+            None => {
+                numbers = [0; 9];
+                0
+            }
+        })
+        .collect()
+}
+
+/// The bullet of a list paragraph: its glyph, or the number of its scheme. Its colour, font, and size are the
+/// paragraph's bullet values, and otherwise those of its first run. A glyph in a symbol font is drawn as the character
+/// PowerPoint shows, in the text's font, because the symbol font itself is not available for drawing.
+fn bullet_piece(para: &Para, list: &ParagraphList, number: u32, renderer: &dyn RenderProvider, out: &mut PageOut, node_id: &str) -> DltResult<Piece> {
+    let font = para.props.bullet_font.as_deref();
+    let text = match list.kind {
+        TextListKind::Bullet => bullet_glyph(font, list.marker.as_deref().unwrap_or("\u{2022}")),
+        TextListKind::Numbered => number_marker(list.marker.as_deref().unwrap_or("arabicPeriod"), number),
+    };
+    let mut style = para.units.iter().find_map(|unit| unit.style().cloned()).unwrap_or_else(default_style);
+    if let Some(color) = &para.props.bullet_color {
+        style.color = color.clone();
+    }
+    if let Some(face) = font.filter(|face| !is_symbol_font(face)) {
+        style.font_family = face.to_string();
+    }
+    if let Some(pct) = para.props.bullet_size_pct {
+        style.font_size = style.font_size * i64::from(pct) / 100;
+    }
+    shape_piece(text, style, false, renderer, out, node_id)
+}
+
+/// Builds the visual lines of one paragraph. `wrap` is the inner width, or `None` for no wrapping; `indents` sets where
+/// each line starts and how far it may run.
+fn build_lines(para: &Para, wrap: Option<i64>, indents: Indents, renderer: &dyn RenderProvider, out: &mut PageOut, node_id: &str) -> DltResult<Vec<Line>> {
     let tokens = tokenize(&para.units);
     // Each line with its pieces, and whether a break ends it.
     let mut built: Vec<(Vec<Piece>, bool)> = Vec::new();
@@ -395,8 +535,8 @@ fn build_lines(para: &Para, wrap: Option<i64>, renderer: &dyn RenderProvider, ou
         }
         let pieces = pieces_for(&token.clusters, renderer, out, node_id)?;
         let token_width: i64 = pieces.iter().map(|p| p.width).sum();
-        let too_wide = wrap.is_some_and(|w| token_width > w && w > 0);
-        if let Some(limit) = wrap {
+        let too_wide = line_limit(wrap, indents, built.is_empty()).is_some_and(|w| token_width > w && w > 0);
+        if let Some(limit) = line_limit(wrap, indents, built.is_empty()) {
             if !current.is_empty() && current_width + token_width > limit {
                 built.push((std::mem::take(&mut current), false));
                 current_width = 0;
@@ -407,7 +547,7 @@ fn build_lines(para: &Para, wrap: Option<i64>, renderer: &dyn RenderProvider, ou
             for cluster in &token.clusters {
                 let cluster_pieces = pieces_for(std::slice::from_ref(cluster), renderer, out, node_id)?;
                 let cluster_width: i64 = cluster_pieces.iter().map(|p| p.width).sum();
-                if let Some(limit) = wrap {
+                if let Some(limit) = line_limit(wrap, indents, built.is_empty()) {
                     if !current.is_empty() && current_width + cluster_width > limit {
                         built.push((std::mem::take(&mut current), false));
                         current_width = 0;
@@ -423,25 +563,13 @@ fn build_lines(para: &Para, wrap: Option<i64>, renderer: &dyn RenderProvider, ou
     }
     built.push((current, false));
 
-    // Metrics: a line's height and baseline come from its tallest piece. Empty lines use the default style.
+    // Metrics: a line's pitch and baseline follow its largest font size and the paragraph's line spacing. Empty
+    // lines use the default style.
     let empty_style = para.units.iter().find_map(|u| u.style().cloned()).unwrap_or_else(default_style);
     let mut result = Vec::with_capacity(built.len());
     for (pieces, ends_with_break) in built {
-        let metrics_source = if pieces.is_empty() {
-            Some(shape_piece(" ".to_string(), empty_style.clone(), false, renderer, out, node_id)?)
-        } else {
-            None
-        };
-        let (height, baseline) = {
-            let sources: Vec<&ShapedText> = match &metrics_source {
-                Some(p) => vec![&p.shaped],
-                None => pieces.iter().map(|p| &p.shaped).collect(),
-            };
-            let height = sources.iter().map(|s| s.ascent + s.descent + s.line_gap).max().unwrap_or(0);
-            let baseline = sources.iter().map(|s| s.baseline).max().unwrap_or(0);
-            (height, baseline)
-        };
-        let height = height * line_factor / 100;
+        let size = pieces.iter().map(|p| p.style.font_size).max().unwrap_or(empty_style.font_size);
+        let (height, baseline) = line_pitch(&para.props, size);
         let advance: i64 = pieces.iter().map(|p| p.width).sum();
         // Trailing spaces do not count toward alignment.
         let mut width = advance;
@@ -455,6 +583,71 @@ fn build_lines(para: &Para, wrap: Option<i64>, renderer: &dyn RenderProvider, ou
         result.push(Line { pieces, width: width.max(0), advance, height, baseline, slots });
     }
     Ok(result)
+}
+
+/// Baselines of PowerPoint's exact line spacing (`spcPts`) for 20 pt text, as (pitch, baseline) in points. Measured
+/// in PowerPoint with a single-line box for each pitch. Other sizes scale the table by size / 20 pt; pitches beyond
+/// the table continue with slope 0.75.
+const EXACT_BASELINE_20PT: [(f64, f64); 7] =
+    [(12.0, 9.15), (16.0, 12.15), (20.0, 15.9), (24.0, 19.9), (30.0, 22.65), (36.0, 27.15), (48.0, 36.15)];
+
+/// The pitch of a line and its baseline below the line top, in EMU. Single spacing is 1.2 x `size`, with the
+/// baseline one 0.2 x `size` above the line's bottom. A percentage scales the pitch. Points set the pitch, and the
+/// baseline comes from [`exact_baseline`].
+fn line_pitch(props: &ParaProps, size: i64) -> (i64, i64) {
+    if props.line_spacing_pts > 0 {
+        let pitch = props.line_spacing_pts;
+        return (pitch, exact_baseline(pitch, size));
+    }
+    let pitch = size * 12 * i64::from(props.line_spacing_pct.max(1)) / 1000;
+    (pitch, (pitch - size / 5).max(0))
+}
+
+/// The baseline below the line top for an exact pitch, in EMU, from [`EXACT_BASELINE_20PT`].
+fn exact_baseline(pitch: i64, size: i64) -> i64 {
+    if size <= 0 {
+        return 0;
+    }
+    let n = pitch as f64 * 20.0 / size as f64;
+    let table = &EXACT_BASELINE_20PT;
+    let (first, last) = (table[0], table[table.len() - 1]);
+    let at_20pt = if n <= first.0 {
+        first.1 + (n - first.0) * 0.75
+    } else if n >= last.0 {
+        last.1 + (n - last.0) * 0.75
+    } else {
+        let i = table.windows(2).position(|w| n <= w[1].0).unwrap_or(0);
+        let (a, b) = (table[i], table[i + 1]);
+        a.1 + (n - a.0) * (b.1 - a.1) / (b.0 - a.0)
+    };
+    (at_20pt * size as f64 / 20.0).round() as i64
+}
+
+/// The largest font size in a paragraph, in EMU. Percentage paragraph spacing is taken from it.
+fn paragraph_size(para: &Para) -> i64 {
+    para.units.iter().filter_map(|unit| unit.style()).map(|style| style.font_size).max().unwrap_or(DEFAULT_SIZE_EMU)
+}
+
+/// A paragraph spacing in EMU: points as they are, or a percentage of the single-line pitch (1.2 x `size`).
+fn spacing_emu(points: i64, pct: u32, size: i64) -> i64 {
+    if pct > 0 {
+        (i64::from(pct) * 12 * size + 500) / 1000
+    } else {
+        points
+    }
+}
+
+/// The space before the paragraph at `index`. PowerPoint ignores it on the first paragraph of a text body.
+fn space_before_of(para: &Para, index: usize) -> i64 {
+    if index == 0 {
+        return 0;
+    }
+    spacing_emu(para.props.space_before, para.props.space_before_pct, paragraph_size(para))
+}
+
+/// The space after the paragraph, in EMU.
+fn space_after_of(para: &Para) -> i64 {
+    spacing_emu(para.props.space_after, para.props.space_after_pct, paragraph_size(para))
 }
 
 /// The logical graphemes of a line, as (x offset from the line start, width). A text piece gives one slot per
@@ -492,27 +685,50 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
     let inner_h = (bounds.height - top - bottom).max(0);
     let wrap = if body.wrap_square { Some(inner_w) } else { None };
 
-    // Build lines per paragraph.
+    // Build lines per paragraph. A bullet is shaped first: a paragraph's first line starts after its bullet when the
+    // bullet is wider than the first-line indent.
+    let numbers = paragraph_numbers(&rich.paragraphs);
     let mut paragraph_lines: Vec<Vec<Line>> = Vec::with_capacity(rich.paragraphs.len());
-    for para in &rich.paragraphs {
-        paragraph_lines.push(build_lines(para, wrap, renderer, out, &node.id)?);
+    let mut paragraph_indents: Vec<Indents> = Vec::with_capacity(rich.paragraphs.len());
+    let mut bullets: Vec<Option<Piece>> = Vec::with_capacity(rich.paragraphs.len());
+    for (index, para) in rich.paragraphs.iter().enumerate() {
+        let bullet = match &para.props.list {
+            Some(list) if !para.plain().is_empty() => Some(bullet_piece(para, list, numbers[index], renderer, out, &node.id)?),
+            _ => None,
+        };
+        let rest = para.props.left_indent;
+        let first = match &bullet {
+            Some(piece) => (rest + para.props.indent + piece.width).max(rest),
+            None => rest + para.props.indent,
+        };
+        let indents = Indents { first, rest, right: para.props.right_indent };
+        paragraph_lines.push(build_lines(para, wrap, indents, renderer, out, &node.id)?);
+        paragraph_indents.push(indents);
+        bullets.push(bullet);
     }
 
     // Vertical block: lines and paragraph spacing.
     let mut total = 0i64;
-    for (para, lines) in rich.paragraphs.iter().zip(&paragraph_lines) {
-        total += para.props.space_before;
+    for (index, (para, lines)) in rich.paragraphs.iter().zip(&paragraph_lines).enumerate() {
+        total += space_before_of(para, index);
         for line in lines {
             total += line.height;
         }
-        total += para.props.space_after;
+        total += space_after_of(para);
     }
     if total > inner_h && !body.wrap_square {
         out.note(&node.id, "text is taller than its shape", "PPTX_TEXT_OVERFLOW");
     } else if total > inner_h {
         out.note(&node.id, "text is taller than its shape; the overflow is drawn", "PPTX_TEXT_OVERFLOW");
     }
-    let block_top = match body.anchor.as_str() {
+    // The node style wins over the text body's anchor, so a vertical alignment set on the node is drawn as saved.
+    let anchor = match node.style.vertical_align {
+        Some(designllm_contracts::VerticalAlign::Middle) => "ctr",
+        Some(designllm_contracts::VerticalAlign::Bottom) => "b",
+        Some(designllm_contracts::VerticalAlign::Top) => "t",
+        None => body.anchor.as_str(),
+    };
+    let block_top = match anchor {
         "ctr" => inner_y + (inner_h - total) / 2,
         "b" => inner_y + inner_h - total,
         _ => inner_y,
@@ -521,19 +737,33 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
     // Placement and source map. Each line's region numbers its graphemes within the paragraph.
     let mut y = block_top;
     for (index, (para, lines)) in rich.paragraphs.iter().zip(&paragraph_lines).enumerate() {
-        y += para.props.space_before;
+        y += space_before_of(para, index);
         let paragraph_id = format!("{}#p{index}", node.id);
         let plain = para.plain();
         let graphemes = plain.graphemes(true).count() as u32;
+        let indents = paragraph_indents[index];
         let mut next = 0u32;
-        for line in lines {
+        for (line_index, line) in lines.iter().enumerate() {
             let line_x = match para.props.align.as_str() {
-                "center" => inner_x + (inner_w - line.width) / 2,
-                "right" => inner_x + inner_w - line.width,
-                _ => inner_x,
+                "center" => inner_x + indents.rest + (inner_w - indents.rest - indents.right - line.width) / 2,
+                "right" => inner_x + inner_w - indents.right - line.width,
+                _ if line_index == 0 => inner_x + indents.first,
+                _ => inner_x + indents.rest,
             };
             let line_top = y;
             let baseline_y = line_top + line.baseline;
+            if let (0, Some(bullet)) = (line_index, &bullets[index]) {
+                // The bullet sits at the left margin plus the first-line indent, on the first line's baseline.
+                let bullet_x = inner_x + indents.rest + para.props.indent;
+                out.primitives.push(Primitive::Text {
+                    node_id: node.id.clone(),
+                    bounds: Rect { x: bullet_x, y: line_top, width: bullet.width, height: line.height },
+                    origin: Point { x: bullet_x, y: baseline_y },
+                    text: bullet.text.clone(),
+                    style: bullet.style.clone(),
+                    shaped: bullet.shaped.clone(),
+                });
+            }
             let mut x = line_x;
             for piece in &line.pieces {
                 if !piece.text.is_empty() {
@@ -570,7 +800,92 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
                 "PPTX_SOURCE_MAP_MISMATCH",
             );
         }
-        y += para.props.space_after;
+        y += space_after_of(para);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod spacing_layout_tests {
+    use super::*;
+
+    fn pt(points: i64) -> i64 {
+        points * 12_700
+    }
+
+    #[test]
+    fn single_spacing_is_one_point_two_times_the_size_with_the_baseline_one_fifth_above_the_bottom() {
+        assert_eq!(line_pitch(&ParaProps::default(), pt(20)), (pt(24), pt(20)));
+    }
+
+    #[test]
+    fn percentage_spacing_scales_the_pitch_and_keeps_the_descent() {
+        let props = ParaProps { line_spacing_pct: 90, ..ParaProps::default() };
+        assert_eq!(line_pitch(&props, pt(20)), (274_320, 223_520));
+    }
+
+    #[test]
+    fn exact_spacing_takes_the_baseline_from_the_calibrated_table() {
+        let props = ParaProps { line_spacing_pts: pt(24), ..ParaProps::default() };
+        assert_eq!(line_pitch(&props, pt(20)), (pt(24), 252_730));
+        assert_eq!(exact_baseline(pt(12), pt(20)), 116_205);
+        assert_eq!(exact_baseline(pt(60), pt(20)), 573_405);
+        assert_eq!(exact_baseline(pt(24), pt(40)), 232_410);
+    }
+
+    #[test]
+    fn percentage_paragraph_spacing_is_a_share_of_one_point_two_times_the_size() {
+        assert_eq!(spacing_emu(0, 20, pt(20)), 60_960);
+        assert_eq!(spacing_emu(pt(10), 0, pt(20)), pt(10));
+    }
+
+    #[test]
+    fn space_before_is_ignored_on_the_first_paragraph_of_a_text_body() {
+        let para = |space_before| Para { props: ParaProps { space_before, ..ParaProps::default() }, units: Vec::new() };
+        assert_eq!(space_before_of(&para(pt(10)), 0), 0);
+        assert_eq!(space_before_of(&para(pt(10)), 1), pt(10));
+    }
+}
+
+#[cfg(test)]
+mod numbering_layout_tests {
+    use super::{paragraph_numbers, Para};
+    use designllm_contracts::{ParagraphList, TextListKind};
+    use designllm_pptx::text::ParaProps;
+
+    fn item(kind: TextListKind, level: u8) -> Para {
+        Para { props: ParaProps { list: Some(ParagraphList { kind, level, marker: None }), ..ParaProps::default() }, units: Vec::new() }
+    }
+
+    fn plain() -> Para {
+        Para { props: ParaProps::default(), units: Vec::new() }
+    }
+
+    #[test]
+    fn a_number_restarts_after_a_shallower_or_unlisted_paragraph() {
+        let paragraphs = vec![
+            item(TextListKind::Numbered, 0),
+            item(TextListKind::Numbered, 0),
+            item(TextListKind::Numbered, 1),
+            item(TextListKind::Numbered, 1),
+            item(TextListKind::Numbered, 0),
+            plain(),
+            item(TextListKind::Numbered, 0),
+        ];
+        assert_eq!(paragraph_numbers(&paragraphs), vec![1, 2, 1, 2, 3, 0, 1]);
+    }
+
+    #[test]
+    fn a_start_number_begins_a_run_and_the_run_continues_only_at_the_same_start() {
+        let numbered = |start: Option<u32>| Para {
+            props: ParaProps {
+                list: Some(ParagraphList { kind: TextListKind::Numbered, level: 0, marker: None }),
+                start_at: start,
+                ..ParaProps::default()
+            },
+            units: Vec::new(),
+        };
+        let paragraphs = vec![numbered(Some(3)), numbered(Some(3)), numbered(Some(1)), numbered(Some(1)), item(TextListKind::Bullet, 0), numbered(Some(5))];
+        assert_eq!(paragraph_numbers(&paragraphs), vec![3, 4, 1, 2, 0, 5]);
+    }
 }

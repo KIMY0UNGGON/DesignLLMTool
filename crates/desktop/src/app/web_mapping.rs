@@ -35,6 +35,7 @@ impl DesktopApp {
         let result = match spec.id {
             "web.open_file" => self.web_open_file(args),
             "web.mapped_edit" => self.web_mapped_edit(args),
+            "web.edit_mode" => self.web_edit_mode_command(args),
             _ => return None,
         };
         Some(result)

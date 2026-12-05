@@ -1,7 +1,7 @@
 //! WebCode operations. Each one needs the current file hash (`expected_hash`) and fails with SOURCE_CHANGED on mismatch.
 //! The new file hash is the sha256 of the new content. No-op edits are refused, so every commit changes content.
 
-use super::html::{mapped_edit, mapping_hits, tokenize, Property, MAP_ATTR};
+use super::html::{mapped_edit, mapping_hits, remove_attr, resolve_mapping, tokenize, Property, MAP_ATTR};
 use super::paths::validate_rel;
 use super::WebDocument;
 use crate::common::{invalid, unsupported};
@@ -97,7 +97,7 @@ fn attr_name_refused(name: &str) -> bool {
 /// Checks a value as the browser will read it. A quoted value is escaped by html.rs, and an unquoted value is written
 /// double-quoted, so the stored text is the text the browser reads. `refresh` is true for a `content` value of a `meta`
 /// with `http-equiv="refresh"`.
-fn check_attr_value(name: &str, value: &str, refresh: bool) -> DltResult<()> {
+pub(crate) fn check_attr_value(name: &str, value: &str, refresh: bool) -> DltResult<()> {
     if name == "style" && !css_well_formed(value) {
         return Err(invalid(
             WEB_STYLE_SYNTAX,
@@ -251,10 +251,72 @@ fn replace_source(doc: &mut WebDocument, path: &str, expected_hash: &str, conten
     Ok(())
 }
 
+/// The structural actions of a mapped edit. They name an element by `@<offset>` and take no value.
+const STRUCTURAL_ACTIONS: [&str; 4] = ["remove", "duplicate", "move-up", "move-down"];
+
+/// A CSS property name: lowercase letters, digits and `-`, not starting with a digit (custom properties start with `--`).
+fn css_name_allowed(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// A value of an inline or rule declaration. The characters that could end the declaration, its block, or its element's text
+/// are refused, and what is left is checked as the style attribute the browser will read.
+fn check_css_value(name: &str, value: &str) -> DltResult<()> {
+    if value.contains(|c: char| matches!(c, ';' | '{' | '}' | '<' | '>' | '\\') || c.is_control()) || value.contains("/*") {
+        return Err(invalid("WEB_STYLE_VALUE", format!("the value of {name} holds a character a declaration cannot hold")));
+    }
+    check_attr_value("style", &format!("{name}: {value}"), false)
+}
+
 fn mapped(doc: &mut WebDocument, path: &str, expected_hash: &str, mapping_id: &str, property: &str, value: &str) -> DltResult<()> {
     let file = existing(doc, path)?;
     check_hash(path, file, expected_hash)?;
     check_content(value)?;
+    let updated = if let Some(name) = property.strip_prefix("style:") {
+        if !css_name_allowed(name) {
+            return Err(invalid("WEB_PROPERTY", "a style property name is lowercase letters, digits and -"));
+        }
+        check_css_value(name, value)?;
+        super::source::inline_style(&file.content, mapping_id, name, value)?
+    } else if let Some(name) = property.strip_prefix("css:") {
+        if !css_name_allowed(name) {
+            return Err(invalid("WEB_PROPERTY", "a css property name is lowercase letters, digits and -"));
+        }
+        check_css_value(name, value)?;
+        let selector = mapping_id
+            .strip_prefix("sel:")
+            .ok_or_else(|| invalid("WEB_MAPPING", "a css property names its rule as sel:<selector>"))?;
+        super::source::css_edit(&file.content, path, selector, name, value)?
+    } else if let Some(name) = property.strip_prefix("tag:") {
+        if !value.is_empty() {
+            return Err(invalid("WEB_PROPERTY", "a tag rename names the tag in the property (tag:<name>) and takes no value"));
+        }
+        super::source::rename_tag(&file.content, mapping_id, name)?
+    } else if STRUCTURAL_ACTIONS.contains(&property) {
+        if !value.is_empty() {
+            return Err(invalid("WEB_PROPERTY", "a structural action takes no value"));
+        }
+        super::source::structural(&file.content, mapping_id, property)?
+    } else {
+        mapped_text_or_attr(&file.content, mapping_id, property, value)?
+    };
+    if updated == file.content {
+        return Err(invalid("WEB_NO_CHANGE", "the mapped value is already the current value"));
+    }
+    if updated.len() > MAX_FILE_BYTES {
+        return Err(invalid("WEB_FILE_TOO_LARGE", "file exceeds the per-file size limit after the edit"));
+    }
+    let next = WebFile { sha256: sha256(updated.as_bytes()), content: updated };
+    doc.files.insert(path.to_string(), next);
+    Ok(())
+}
+
+/// `text`, or `attr:<name>`, of the element that `mapping_id` names. Setting `src` on an `img` also removes its `srcset`, so the
+/// new image is the one the browser shows.
+fn mapped_text_or_attr(content: &str, mapping_id: &str, property: &str, value: &str) -> DltResult<String> {
     let target = if property == "text" {
         Property::Text
     } else if let Some(name) = property.strip_prefix("attr:") {
@@ -269,22 +331,24 @@ fn mapped(doc: &mut WebDocument, path: &str, expected_hash: &str, mapping_id: &s
         }
         // A `content` value is a refresh target only on a `meta` whose `http-equiv` is `refresh`. Mapped edits refuse
         // `http-equiv`, so the element keeps that meaning after the edit.
-        let refresh = name == "content" && is_refresh_meta(&file.content, mapping_id);
+        let refresh = name == "content" && is_refresh_meta(content, mapping_id);
         check_attr_value(name, value, refresh)?;
         Property::Attr(name.to_string())
     } else {
-        return Err(invalid("WEB_PROPERTY", "property must be \"text\" or \"attr:<name>\""));
+        return Err(invalid(
+            "WEB_PROPERTY",
+            "property must be text, attr:<name>, style:<property>, css:<property>, remove, duplicate, move-up or move-down",
+        ));
     };
-    let updated = mapped_edit(&file.content, mapping_id, &target, value)?;
-    if updated == file.content {
-        return Err(invalid("WEB_NO_CHANGE", "the mapped value is already the current value"));
+    let updated = mapped_edit(content, mapping_id, &target, value)?;
+    if let Property::Attr(name) = &target {
+        let tags = tokenize(content)?;
+        let is_img = tags[resolve_mapping(&tags, mapping_id)?].name == "img";
+        if name == "src" && is_img {
+            return remove_attr(&updated, mapping_id, "srcset");
+        }
     }
-    if updated.len() > MAX_FILE_BYTES {
-        return Err(invalid("WEB_FILE_TOO_LARGE", "file exceeds the per-file size limit after the edit"));
-    }
-    let next = WebFile { sha256: sha256(updated.as_bytes()), content: updated };
-    doc.files.insert(path.to_string(), next);
-    Ok(())
+    Ok(updated)
 }
 
 #[cfg(test)]
@@ -366,6 +430,31 @@ mod tests {
         };
         apply(&mut doc, &[op]).unwrap();
         assert_eq!(doc.files["index.html"].content, "<h1 data-dlm-map=\"title\">New &amp; better</h1><p>keep</p>");
+    }
+
+    #[test]
+    fn mapped_tag_rename_changes_both_names_and_refuses_a_value() {
+        let html = "<div data-dlm-map=\"box\"><P class=\"a\">Hi</P></div>";
+        let at = format!("@{}", html.find("<P").unwrap());
+        let mut doc = doc_with(html);
+        let hash = doc.files["index.html"].sha256.clone();
+        let rename = Operation::MappedWebEdit {
+            path: "index.html".into(),
+            expected_hash: hash,
+            mapping_id: at.clone(),
+            property: "tag:section".into(),
+            value: String::new(),
+        };
+        apply(&mut doc, &[rename]).unwrap();
+        assert_eq!(doc.files["index.html"].content, "<div data-dlm-map=\"box\"><section class=\"a\">Hi</section></div>");
+        let with_value = Operation::MappedWebEdit {
+            path: "index.html".into(),
+            expected_hash: doc.files["index.html"].sha256.clone(),
+            mapping_id: at,
+            property: "tag:span".into(),
+            value: "x".into(),
+        };
+        assert_eq!(apply(&mut doc, &[with_value]).unwrap_err().code, ErrorCode::InvalidArgument);
     }
 
     #[test]

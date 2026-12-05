@@ -6,7 +6,6 @@ use designllm_contracts::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -1682,15 +1681,7 @@ pub(crate) fn mark_backup_restore_stage_ready(stage: &BackupRestoreStage) -> Dlt
 }
 
 fn file_sha256(path: &Path) -> DltResult<String> {
-    let mut file = fs::File::open(path).map_err(crate::errors::io_store)?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(crate::errors::io_store)?;
-        if read == 0 { break; }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
+    fs::File::open(path).and_then(crate::fsx::hash_file).map_err(crate::errors::io_store)
 }
 
 fn safe_registered_backup_path(path: &str) -> bool {
@@ -3662,6 +3653,23 @@ mod store2_migration_draft_tests {
     }
 
     #[test]
+    fn directory_rename_refuses_existing_destinations() {
+        let root = TempRoot::new("rename-directory-collision");
+        let stage = root.0.join("stage");
+        let destination = root.0.join("destination");
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("source"), b"source").unwrap();
+        fs::create_dir(&destination).unwrap();
+        for populated in [false, true] {
+            if populated { fs::write(destination.join("sentinel"), b"preserve").unwrap(); }
+            let error = crate::fsx::rename_durable(&stage, &destination, false).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(stage.join("source")).unwrap(), b"source");
+            if populated { assert_eq!(fs::read(destination.join("sentinel")).unwrap(), b"preserve"); }
+        }
+    }
+
+    #[test]
     fn interrupted_restore_staging_is_preserved_and_retry_uses_a_new_stage() {
         let source = TempRoot::new("restore-interrupted-source");
         seed_empty_store1(&source.0);
@@ -3711,6 +3719,15 @@ mod store2_migration_draft_tests {
         assert!(racing_stage.staging_root.is_dir(), "failed publication preserves this stage for diagnosis");
         assert_eq!(file_hashes(&source.0), source_before);
         assert_eq!(fs::read(&backup_path).unwrap(), backup_bytes_before);
+
+        fs::remove_file(&sentinel).unwrap();
+        fs::remove_dir(&racing_destination).unwrap();
+        publish_backup_restore_stage(&racing_stage).expect("publish the restored directory");
+        assert!(!racing_stage.staging_root.exists());
+        assert!(racing_destination.join(RESTORE_STAGE_OWNER_FILE).is_file());
+        remove_published_restore_owner(&racing_stage).expect("remove the published owner marker");
+        assert!(!racing_destination.join(RESTORE_STAGE_OWNER_FILE).exists());
+        assert_eq!(file_hashes(&source.0), source_before);
     }
 
     #[test]

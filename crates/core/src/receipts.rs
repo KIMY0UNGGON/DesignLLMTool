@@ -1,7 +1,8 @@
 //! Receipt identity of mutating requests (G0_DECISIONS #1): lowercase canonical UUID request_id,
 //! SHA-256 of canonical JSON of `{method, request-without-request_id}`; sets sorted, operation
-//! order kept. Shape-invalid requests never get a key and are never recorded.
+//! order kept. Shape-invalid requests never get a key and are never recorded. Passwords are hashed as their redacted stand-in.
 use crate::errors::invalid;
+use designllm_contracts::office_password::redact_passwords;
 use designllm_contracts::{canonical_json, sha256, ChangeSet, DltResult, JobRef};
 use serde::Serialize;
 use serde_json::Value;
@@ -25,6 +26,8 @@ pub fn key_for<T: Serialize>(method: &'static str, request_id: &str, request: &T
     let request_id = normalize_request_id(request_id)?;
     let mut value = serde_json::to_value(request).map_err(|e| invalid(e.to_string()))?;
     if let Value::Object(map) = &mut value { map.remove("request_id"); }
+    // A password is hashed as its redacted stand-in, so a stored hash cannot be used to guess it.
+    redact_passwords(&mut value);
     crate::caller::fingerprint_actors(&mut value);
     let canonical = canonical_json(&serde_json::json!({ "method": method, "request": value }))?;
     Ok(RequestKey { request_id, method, content_hash: sha256(canonical.as_bytes()) })
@@ -55,4 +58,25 @@ pub fn reject_duplicate_set(params: &Value, field: &str) -> DltResult<()> {
         if items.is_empty() { return Err(invalid(format!("{field} must not be empty"))); }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ID: &str = "123e4567-e89b-12d3-a456-426614174000";
+
+    fn protect(password: &str) -> Value {
+        json!({"operations": [{"op": "edit_office_object", "object_id": "1", "edit": {"action": "protect_sheet", "password": password}}]})
+    }
+
+    #[test]
+    fn a_password_is_hashed_as_its_redacted_stand_in() {
+        let first = key_for("changes.apply", ID, &protect("pw123")).unwrap();
+        let second = key_for("changes.apply", ID, &protect("another")).unwrap();
+        let unprotected = key_for("changes.apply", ID, &json!({"operations": [{"op": "edit_office_object", "object_id": "1", "edit": {"action": "protect_sheet"}}]})).unwrap();
+        assert_eq!(first.content_hash, second.content_hash);
+        assert_ne!(first.content_hash, unprotected.content_hash);
+    }
 }

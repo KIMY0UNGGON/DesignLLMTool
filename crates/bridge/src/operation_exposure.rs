@@ -81,10 +81,12 @@ classify! {
     RemoveNode = "remove_node" => Exposed,
     SetParagraphFormat = "set_paragraph_format" => Exposed,
     SetPageSetup = "set_page_setup" => Exposed,
+    EditOfficeObject = "edit_office_object" => Exposed,
     SetTableDimensions = "set_table_dimensions" => Exposed,
     InsertFlowBlock = "insert_flow_block" => Exposed,
     InsertPage = "insert_page" => Exposed,
     RemovePage = "remove_page" => Exposed,
+    DuplicatePage = "duplicate_page" => Exposed,
     ReorderPages = "reorder_pages" => Exposed,
     SetPageNotes = "set_page_notes" => Exposed,
     SetCanvasBoardMemos = "set_canvas_board_memos" => Exposed,
@@ -120,6 +122,7 @@ classify! {
     MoveNode = "move_node" => Exposed,
     SetZOrder = "set_z_order" => Exposed,
     SetNodeAppearance = "set_node_appearance" => Exposed,
+    SetNodeTransform = "set_node_transform" => Exposed,
     SetCanvasImageCrop = "set_canvas_image_crop" => Exposed,
     SetNodePath = "set_node_path" => Exposed,
     SetNodeInfo = "set_node_info" => Exposed,
@@ -128,6 +131,7 @@ classify! {
     SetCanvasTableStructure = "set_canvas_table_structure" => Exposed,
     SetCanvasTableColumnWidths = "set_canvas_table_column_widths" => Exposed,
     RenamePage = "rename_page" => Exposed,
+    SetPageLayout = "set_page_layout" => Exposed,
     SetPageRole = "set_page_role" => Exposed,
     InstantiateComponent = "instantiate_component" => Exposed,
     DetachInstance = "detach_instance" => Exposed,
@@ -312,6 +316,17 @@ mod tests {
             .map(|(tag, _)| (*tag).to_owned())
             .collect();
         assert_eq!(intents, exposed, "the manual's intents table lists the exposed operations");
+    }
+
+    #[test]
+    fn workbook_dimensions_are_exposed_in_change_schemas() {
+        for tool in ["changes_validate", "changes_apply"] {
+            let schema = tool_schema(tool);
+            let edits = schema["definitions"]["OfficeEdit"]["oneOf"].as_array().unwrap();
+            for action in ["column_width", "row_height", "cell_format", "cell_indent", "cell_underline", "freeze_panes", "insert_rows", "delete_rows", "insert_columns", "delete_columns", "insert_cells", "delete_cells", "set_auto_filter", "apply_filter", "clear_filter", "reapply_filter", "set_sheet_view", "set_window_split", "paint_formats", "apply_cell_style", "add_cell_style", "edit_cell_style", "delete_cell_style", "rename_cell_style", "create_table", "resize_table", "set_table_style", "set_table_totals_row", "set_table_total", "rename_table", "convert_table_to_range", "replace_text", "set_table_header_row", "set_table_filter_button", "set_table_calculated_column"] {
+                assert!(edits.iter().any(|edit| edit["properties"]["action"]["enum"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == action))), "{tool} is missing {action}");
+            }
+        }
     }
 
     #[test]

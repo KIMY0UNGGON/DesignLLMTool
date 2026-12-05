@@ -121,3 +121,18 @@ fn a_raw_connection_is_refused_proposal_apply_of_a_stored_hidden_operation() {
     assert!(review_refusal_with(&mut ws, &request, None, hide_nothing).is_none(), "exposed, the stored proposal reaches the core");
     finish(root, ws);
 }
+
+#[test]
+fn a_proposal_is_refused_a_sheet_password_so_no_stored_proposal_keeps_one() {
+    let (root, mut ws, artifact) = workspace("password");
+    let change_set = json!({
+        "request_id": new_id(), "actor": "agent", "workspace_id": ws.id(), "artifact_id": artifact, "base_revision": 0,
+        "allowed_intents": ["data"],
+        "operations": [{ "op": "edit_office_object", "object_id": "1", "edit": { "action": "protect_sheet", "password": "pw123" } }],
+    });
+    let refused = ws.dispatch(core_request("proposal.create", json!({ "change_set": change_set })));
+    let error = refused.error.unwrap_or_else(|| panic!("the proposal with a password is refused"));
+    assert_eq!(error.code, ErrorCode::InvalidArgument, "{error:?}");
+    assert!(refused.result.is_none(), "nothing is stored");
+    finish(root, ws);
+}

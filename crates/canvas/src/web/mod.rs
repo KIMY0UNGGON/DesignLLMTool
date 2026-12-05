@@ -6,6 +6,9 @@ pub(crate) mod design_system;
 pub(crate) mod html;
 pub(crate) mod ops;
 pub(crate) mod paths;
+pub(crate) mod source;
+
+pub use source::served_html;
 
 use crate::archive;
 use crate::common::{blocking, fail, info, invalid, normalize_title_text, unsupported};
@@ -332,7 +335,7 @@ pub(crate) fn capability_report() -> CapabilityReport {
             edit: Supported,
             preserve: Supported,
             write: Supported,
-            reason: "source text is edited as text; it is not drawn as a scene (use the web preview)".into(),
+            reason: "source text is edited as text; it is not drawn as a scene (open the web artifact in the desktop board)".into(),
         },
     );
     report.insert(
@@ -608,7 +611,7 @@ impl EngineAdapter for WebEngine {
         Ok(RenderScene {
             pages: Vec::new(),
             font_fingerprint: sha256(b""),
-            diagnostics: vec![info("WEB_NO_SCENE", "source projects are previewed by the web preview host, not as a scene")],
+            diagnostics: vec![info("WEB_NO_SCENE", "the desktop board displays web projects with its isolated web renderer")],
             metadata: BTreeMap::from([("preview".to_string(), json!("webview2-host"))]),
             links: vec![],
         })

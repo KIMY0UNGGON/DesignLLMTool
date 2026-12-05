@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use designllm_contracts::{
     new_id, sha256, AssetRef, AssetStore, DltError, DltResult, ErrorCode, FigureLink, FlowBlock, FlowDocument, Id, Operation,
-    PageSetup, Paragraph, ParagraphFormat, Rect, Size, Style, StylePatch, TextRange, TextRun, EMU_PER_PT,
+    PageSetup, Paragraph, ParagraphFormat, Rect, Size, Style, StyleField, StylePatch, TextRange, TextRun, EMU_PER_PT,
 };
 use designllm_flow::tree::{
     find_cell_mut, find_image_mut, find_node, find_paragraph_mut, find_run_mut, find_table_mut, page_setup_problem, FlowNode,
@@ -18,7 +18,7 @@ use designllm_contracts::media_header::{self, FIGURE_REPRESENTATIONS};
 use designllm_flow::{validate_edit_text, LogicalParagraph};
 
 use crate::diag;
-use crate::model::{self, Rec, Records};
+use crate::model::{self, Rec, Records, Revision};
 use crate::png;
 use crate::props::{ParaProps, RunProps, PARA_NAMES};
 use crate::styles::{Overrides, StyleOverride, StyleTable};
@@ -32,6 +32,8 @@ pub struct State {
     pub overrides: Overrides,
     /// Figure links of the document, sorted by target picture id.
     pub figure_links: Vec<FigureLink>,
+    /// The original document has `w:trackRevisions` on: text edits and new paragraphs are written as tracked changes.
+    pub track_revisions: bool,
 }
 
 /// Result of a change: changed ids in first-touch order and the native rounding diagnostics.
@@ -75,6 +77,9 @@ pub fn apply_operations(
             ));
         }
     }
+    // Provisional pitch of an automatic multiple (percent of the font size); `pitch` sets it from the natural line height
+    // when the document is opened or laid out.
+    designllm_flow::tree::for_each_paragraph_mut(&mut work.document, designllm_flow::line_spacing::refresh_pitch);
     *state = work;
     Ok(Outcome { changed: changed.ids, diagnostics })
 }
@@ -106,15 +111,6 @@ fn unsupported_with(code: &str, message: impl Into<String>, id: Option<&Id>) -> 
         error.affected_ids = vec![id.clone()];
     }
     error
-}
-
-/// DOCX does not map `line_spacing_percent` (task 25; its own auto multiples are negative `line_spacing`), so a format
-/// that carries it is refused by name instead of being dropped.
-fn percent_refusal(format: &ParagraphFormat, id: &str) -> DltResult<()> {
-    match format.line_spacing_percent {
-        Some(_) => Err(unsupported_with(diag::UNSUPPORTED_FIELD, "line_spacing_percent is not supported for DOCX paragraphs; give line_spacing instead", Some(&id.to_string()))),
-        None => Ok(()),
-    }
 }
 
 /// A page break does not start a page inside a table cell, so DOCX refuses turning one on there (HWP refuses the same request).
@@ -265,9 +261,10 @@ fn split_at(p: &mut Paragraph, records: &mut Records, index: u32) -> DltResult<(
     let right_style = run.style.clone();
     let (direct, rstyle, origin, _) = run_record(records, &left_id)
         .ok_or_else(|| DltError::new(ErrorCode::IntegrityError, format!("run {left_id} has no native record")))?;
+    let revision = run_revision(records, &left_id);
     let right_id = new_id();
     p.runs.insert(piece.run + 1, TextRun { style: right_style, ..TextRun::new(right_id.clone(), right_text) });
-    records.insert(right_id, Rec::Run { origin, atom: false, direct, rstyle, lead: Vec::new() });
+    records.insert(right_id, Rec::Run { origin, atom: false, direct, rstyle, lead: Vec::new(), revision });
     Ok(())
 }
 
@@ -275,6 +272,9 @@ fn split_at(p: &mut Paragraph, records: &mut Records, index: u32) -> DltResult<(
 // Text
 
 fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut Changed) -> DltResult<()> {
+    if work.track_revisions {
+        return replace_text_tracked(work, range, text, changed);
+    }
     validate_edit_text(text)?;
     let p = find_paragraph_mut(&mut work.document, &range.paragraph_id)
         .ok_or_else(|| not_found("Paragraph", &range.paragraph_id))?;
@@ -323,7 +323,7 @@ fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut C
         };
         let run_id = new_id();
         p.runs.insert(at, TextRun { style, ..TextRun::new(run_id.clone(), String::new()) });
-        work.records.insert(run_id.clone(), Rec::Run { origin, atom: false, direct, rstyle, lead: Vec::new() });
+        work.records.insert(run_id.clone(), Rec::Run { origin, atom: false, direct, rstyle, lead: Vec::new(), revision: None });
         changed.add(&run_id);
     }
     for piece in spans.iter().rev() {
@@ -362,6 +362,102 @@ fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut C
     Ok(())
 }
 
+/// Replaces text as a tracked change: the removed text is written as `w:del`, the new text as `w:ins`. A run that this
+/// session inserted is removed outright, as Word does. Any other removed run becomes a deletion: it has no visible text
+/// in the model, and its removed text stays in its record for the writer.
+fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed: &mut Changed) -> DltResult<()> {
+    validate_edit_text(text)?;
+    let date = model::now_utc();
+    let p = find_paragraph_mut(&mut work.document, &range.paragraph_id)
+        .ok_or_else(|| not_found("Paragraph", &range.paragraph_id))?;
+    {
+        let lp = LogicalParagraph::new(p);
+        lp.check_range(range.start, range.end)?;
+        if lp.range_has_protected(range.start, range.end) {
+            return Err(unsupported_with(
+                diag::PROTECTED_INLINE,
+                "the range contains a protected inline object; text edits cannot change it",
+                Some(&range.paragraph_id),
+            ));
+        }
+    }
+    // Run boundaries at both ends of the range, so that every removed piece is one whole run.
+    split_at(p, &mut work.records, range.start)?;
+    split_at(p, &mut work.records, range.end)?;
+    let spans = LogicalParagraph::new(p).text_spans(range.start, range.end)?;
+    if spans.is_empty() && text.is_empty() {
+        return Ok(());
+    }
+    if let Some(piece) = spans.iter().find(|piece| piece.bytes != (0..p.runs[piece.run].text.len())) {
+        return Err(DltError::new(ErrorCode::IntegrityError, format!("removed text of run {} is not a whole run", p.runs[piece.run].id)));
+    }
+    // The insertion point: the run that starts at the range start (or the end of the paragraph).
+    let point = LogicalParagraph::new(p)
+        .graphemes
+        .get(range.start as usize)
+        .and_then(|g| g.pieces.first())
+        .map(|piece| piece.run)
+        .unwrap_or(p.runs.len());
+    let first_removed = spans.first().map(|piece| piece.run);
+    let source = first_removed.or(if point > 0 { Some(point - 1) } else if point < p.runs.len() { Some(point) } else { None });
+    let (style, direct, rstyle, origin) = format_of(p, &work.records, source);
+    // Removed runs, last to first, so earlier indices stay valid.
+    let mut last_kept: Option<Id> = None;
+    for piece in spans.iter().rev() {
+        let id = p.runs[piece.run].id.clone();
+        match run_revision(&work.records, &id) {
+            Some(Revision::Inserted { .. }) => drop_run(p, &mut work.records, piece.run)?,
+            _ => {
+                let removed = std::mem::take(&mut p.runs[piece.run].text);
+                let Some(Rec::Run { revision, .. }) = work.records.get_mut(&id) else {
+                    return Err(DltError::new(ErrorCode::IntegrityError, format!("run {id} has no native record")));
+                };
+                *revision = Some(Revision::Deleted { date: date.clone(), text: removed });
+                if last_kept.is_none() {
+                    last_kept = Some(id.clone());
+                }
+            }
+        }
+        changed.add(&id);
+    }
+    // New text follows the last deletion, so the deleted text reads first, as in Word.
+    let insert_at = match &last_kept {
+        Some(id) => p.runs.iter().position(|r| &r.id == id).map(|i| i + 1).unwrap_or(p.runs.len()),
+        None => first_removed.unwrap_or(point),
+    };
+    if !text.is_empty() {
+        let run_id = new_id();
+        p.runs.insert(insert_at, TextRun { style, ..TextRun::new(run_id.clone(), text.to_string()) });
+        work.records.insert(
+            run_id.clone(),
+            Rec::Run { origin, atom: false, direct, rstyle, lead: Vec::new(), revision: Some(Revision::Inserted { date }) },
+        );
+        changed.add(&run_id);
+    }
+    changed.add(&range.paragraph_id);
+    Ok(())
+}
+
+/// The tracked change of a run record, if any.
+fn run_revision(records: &Records, id: &str) -> Option<Revision> {
+    match records.get(id) {
+        Some(Rec::Run { revision, .. }) => revision.clone(),
+        _ => None,
+    }
+}
+
+/// Formatting a new run takes from the run at `index`: its style and, for a plain run of the original document, its
+/// direct formatting, character style and origin.
+fn format_of(p: &Paragraph, records: &Records, index: Option<usize>) -> (Style, BTreeSet<String>, Option<String>, Option<usize>) {
+    let Some(run) = index.and_then(|i| p.runs.get(i)) else {
+        return (Style::default(), BTreeSet::new(), None, None);
+    };
+    match (run.protected, run_record(records, &run.id)) {
+        (false, Some((direct, rstyle, origin, false))) => (run.style.clone(), direct, rstyle, origin),
+        _ => (run.style.clone(), BTreeSet::new(), None, None),
+    }
+}
+
 fn set_text(work: &mut State, node_id: &str, text: &str, changed: &mut Changed) -> DltResult<()> {
     validate_edit_text(text)?;
     let p = find_paragraph_mut(&mut work.document, node_id)
@@ -375,6 +471,10 @@ fn set_text(work: &mut State, node_id: &str, text: &str, changed: &mut Changed) 
         ));
     }
     let paragraph_id = p.id.clone();
+    if work.track_revisions {
+        let end = LogicalParagraph::new(p).len();
+        return replace_text_tracked(work, &TextRange { paragraph_id, start: 0, end }, text, changed);
+    }
     let mut lead_markers: Vec<usize> = Vec::new();
     let mut removed = Vec::new();
     for run in p.runs.iter().skip(1) {
@@ -388,7 +488,7 @@ fn set_text(work: &mut State, node_id: &str, text: &str, changed: &mut Changed) 
     if p.runs.is_empty() {
         let run_id = new_id();
         p.runs.push(TextRun::new(run_id.clone(), String::new()));
-        work.records.insert(run_id.clone(), Rec::Run { origin: None, atom: false, direct: BTreeSet::new(), rstyle: None, lead: Vec::new() });
+        work.records.insert(run_id.clone(), Rec::Run { origin: None, atom: false, direct: BTreeSet::new(), rstyle: None, lead: Vec::new(), revision: None });
         changed.add(&run_id);
     }
     p.runs.truncate(1);
@@ -456,6 +556,8 @@ fn apply_run_patch(
     let mut names: Vec<&str> = Vec::new();
     if let Some(v) = &patch.font_family {
         run.style.font_family = v.clone();
+        // The written `w:eastAsia` takes the same face (props::apply_run_props).
+        run.style.east_asia_family = Some(v.clone());
         names.push("font_family");
     }
     if let Some(v) = patch.font_size {
@@ -478,7 +580,24 @@ fn apply_run_patch(
         run.style.italic = v;
         names.push("italic");
     }
+    if let Some(v) = patch.baseline {
+        run.style.baseline = Some(v);
+        names.push("baseline");
+    }
+    if let Some(v) = patch.underline {
+        run.style.underline = Some(v);
+        names.push("underline");
+    }
+    if let Some(v) = patch.strikethrough {
+        run.style.strikethrough = Some(v);
+        names.push("strikethrough");
+    }
+    // A cleared field leaves the run's direct formatting. `refresh` then takes the value that the style chain gives.
+    let cleared: Vec<&str> = patch.clear.iter().filter_map(|f| run_direct_name(*f)).filter(|name| !names.contains(name)).collect();
     let (direct, _, _, _) = run_rec_mut(&mut work.records, &run_id)?;
+    for name in cleared {
+        direct.remove(name);
+    }
     for name in names {
         direct.insert(name.to_string());
     }
@@ -529,6 +648,21 @@ fn set_paragraph_align_for_node(work: &mut State, id: &str, align: &str, changed
     direct.insert("align".to_string());
     changed.add(id);
     Ok(())
+}
+
+/// The direct-formatting name of a run field that a text-range patch can clear (`guard::RUN_CLEARABLE`).
+fn run_direct_name(field: StyleField) -> Option<&'static str> {
+    Some(match field {
+        StyleField::FontFamily => "font_family",
+        StyleField::FontSize => "font_size",
+        StyleField::Color => "color",
+        StyleField::Bold => "bold",
+        StyleField::Italic => "italic",
+        StyleField::Underline => "underline",
+        StyleField::Strikethrough => "strikethrough",
+        StyleField::Baseline => "baseline",
+        _ => return None,
+    })
 }
 
 fn set_text_style_range(
@@ -639,6 +773,9 @@ fn set_named_style(
     if let Some(v) = patch.italic {
         entry.rpr.italic = Some(v);
     }
+    if let Some(v) = patch.baseline {
+        entry.rpr.baseline = Some(v);
+    }
     if let Some(v) = &patch.align {
         entry.ppr.align = Some(v.clone());
     }
@@ -664,16 +801,281 @@ mod named_style_tests {
         let xml = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:styleId="Untyped"><w:name w:val="Untyped"/></w:style></w:styles>"#;
         let base = StyleTable::parse(Some(xml)).unwrap();
         let mut styles = base.clone();
-        let mut state = State { document: FlowDocument::default(), records: Records::default(), overrides: Overrides::default(), figure_links: Vec::new() };
+        let mut state = State { document: FlowDocument::default(), records: Records::default(), overrides: Overrides::default(), figure_links: Vec::new(), track_revisions: false };
         let patch = StylePatch { align: Some("center".into()), ..Default::default() };
         set_named_style(&mut state, &base, &mut styles, "Untyped", &patch, false, &mut Changed::default()).unwrap();
         assert_eq!(state.overrides["Untyped"].ppr.align.as_deref(), Some("center"));
     }
 }
 
+#[cfg(test)]
+mod new_paragraph_tests {
+    use super::*;
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    /// Pretendard 12 pt defaults and Heading 1 (before 12 pt, after 6 pt, bold, 16 pt), as the blank template has them.
+    fn heading_styles() -> StyleTable {
+        let xml = format!(
+            r#"<w:styles {NS}>
+                 <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Pretendard" w:hAnsi="Pretendard" w:eastAsia="Pretendard" w:cs="Pretendard"/><w:color w:val="20252D"/><w:sz w:val="24"/><w:szCs w:val="24"/></w:rPr></w:rPrDefault></w:docDefaults>
+                 <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+                 <w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/>
+                   <w:pPr><w:keepNext/><w:spacing w:before="240" w:after="120" w:line="240" w:lineRule="auto"/><w:outlineLvl w:val="0"/></w:pPr>
+                   <w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>
+                 </w:style>
+               </w:styles>"#
+        );
+        StyleTable::parse(Some(xml.as_bytes())).unwrap()
+    }
+
+    fn new_paragraph(style: Option<&str>, format: ParagraphFormat, run_style: Style) -> FlowBlock {
+        FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun { id: "r1".into(), text: "Quarterly report".into(), style: run_style, protected: false }],
+            style_ref: style.map(str::to_string),
+            format,
+        })
+    }
+
+    struct NoAssets;
+
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> {
+            Err(DltError::invalid("no assets in this test"))
+        }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> {
+            Err(DltError::invalid("no assets in this test"))
+        }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> {
+            Err(DltError::invalid("no assets in this test"))
+        }
+    }
+
+    /// Runs the insert preparation on `block` and returns its native records.
+    fn prepare(block: &mut FlowBlock, styles: &StyleTable) -> Records {
+        let mut records = Records::new();
+        let mut changed = Vec::new();
+        let mut diagnostics = Vec::new();
+        prepare_new_block(block, styles, &NoAssets, &BTreeSet::new(), &mut records, &mut changed, &mut diagnostics).unwrap();
+        records
+    }
+
+    fn direct_of(records: &Records, id: &str) -> BTreeSet<String> {
+        match records.get(id) {
+            Some(Rec::Paragraph { direct, .. }) | Some(Rec::Run { direct, .. }) => direct.clone(),
+            other => panic!("no direct record for {id}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn omitted_format_on_a_heading_takes_the_style_and_writes_no_direct_formatting() {
+        let styles = heading_styles();
+        let mut block = new_paragraph(Some("Heading1"), ParagraphFormat::default(), Style::default());
+        let records = prepare(&mut block, &styles);
+        assert!(direct_of(&records, "p1").is_empty(), "paragraph: {:?}", direct_of(&records, "p1"));
+        assert!(direct_of(&records, "r1").is_empty(), "run: {:?}", direct_of(&records, "r1"));
+        let FlowBlock::Paragraph(p) = &block else { panic!("paragraph expected") };
+        assert_eq!(p.format.space_before, 12 * EMU_PER_PT);
+        assert_eq!(p.format.space_after, 6 * EMU_PER_PT);
+        assert_eq!(p.runs[0].style.font_size, 16 * EMU_PER_PT);
+        assert!(p.runs[0].style.bold);
+    }
+
+    #[test]
+    fn explicit_values_that_differ_from_the_style_stay_direct() {
+        let styles = heading_styles();
+        let format = ParagraphFormat { space_before: 6 * EMU_PER_PT, ..ParagraphFormat::default() };
+        let run_style = Style { font_size: 20 * EMU_PER_PT, ..Style::default() };
+        let mut block = new_paragraph(Some("Heading1"), format, run_style);
+        let records = prepare(&mut block, &styles);
+        let para = direct_of(&records, "p1");
+        assert!(para.contains("space_before"), "{para:?}");
+        assert!(!para.contains("space_after"), "{para:?}");
+        assert_eq!(direct_of(&records, "r1"), BTreeSet::from(["font_size".to_string()]));
+        let FlowBlock::Paragraph(p) = &block else { panic!("paragraph expected") };
+        assert_eq!(p.format.space_before, 6 * EMU_PER_PT);
+        assert_eq!(p.runs[0].style.font_size, 20 * EMU_PER_PT);
+        assert!(p.runs[0].style.bold, "bold still comes from the heading style");
+    }
+
+    #[test]
+    fn omitted_font_follows_the_document_default_not_the_contract_default() {
+        let xml = format!(
+            r#"<w:styles {NS}>
+                 <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Malgun Gothic" w:hAnsi="Malgun Gothic" w:eastAsia="Malgun Gothic" w:cs="Malgun Gothic"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults>
+                 <w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style>
+               </w:styles>"#
+        );
+        let styles = StyleTable::parse(Some(xml.as_bytes())).unwrap();
+        let mut block = new_paragraph(None, ParagraphFormat::default(), Style::default());
+        let records = prepare(&mut block, &styles);
+        let run = direct_of(&records, "r1");
+        assert!(!run.contains("font_family"), "{run:?}");
+        assert!(!run.contains("font_size"), "{run:?}");
+        let FlowBlock::Paragraph(p) = &block else { panic!("paragraph expected") };
+        assert_eq!(p.runs[0].style.font_family, "Malgun Gothic");
+        assert_eq!(p.runs[0].style.font_size, 10 * EMU_PER_PT);
+    }
+
+    #[test]
+    fn unstyled_paragraph_keeps_every_explicit_paragraph_field_direct() {
+        let styles = heading_styles();
+        let mut block = new_paragraph(None, ParagraphFormat::default(), Style::default());
+        let records = prepare(&mut block, &styles);
+        let para = direct_of(&records, "p1");
+        for name in PARA_NAMES {
+            assert!(para.contains(name), "{name} is not direct: {para:?}");
+        }
+        assert!(direct_of(&records, "r1").is_empty(), "the document default run style is not direct");
+    }
+}
+
 /// `in_cell` marks blocks inside a table cell. There a direct page break off stays when the style chain would turn the
 /// break on without it: the style's page break must not reach the cell, which `cell_page_break_refusal` refuses for every
 /// other path. Any other direct page break is cleared like the rest of the direct formatting.
+#[cfg(test)]
+mod tracked_revision_tests {
+    use super::*;
+    use crate::parse::parse_document;
+    use std::collections::BTreeMap;
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    struct NoAssets;
+
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> {
+            Err(DltError::unsupported("no assets"))
+        }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> {
+            Err(DltError::unsupported("no assets"))
+        }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> {
+            Err(DltError::unsupported("no assets"))
+        }
+    }
+
+    /// A state parsed from `body` (paragraphs), with track changes on or off.
+    fn state_with(body: &str, track: bool) -> (State, StyleTable) {
+        let styles = StyleTable::parse(None).unwrap();
+        let xml = format!(r#"<w:document {NS}><w:body>{body}<w:sectPr/></w:body></w:document>"#);
+        let parsed = parse_document(xml.as_bytes(), &styles, &BTreeMap::new(), &|_| None).unwrap();
+        let state = State {
+            document: parsed.document,
+            records: parsed.records,
+            overrides: Overrides::default(),
+            figure_links: Vec::new(),
+            track_revisions: track,
+        };
+        (state, styles)
+    }
+
+    fn paragraph_of(state: &State) -> &Paragraph {
+        match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p,
+            _ => panic!("paragraph expected"),
+        }
+    }
+
+    /// The text a reader sees: run texts in order (a deletion has none).
+    fn visible(p: &Paragraph) -> String {
+        p.runs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    fn revisions(state: &State) -> Vec<Revision> {
+        state
+            .records
+            .values()
+            .filter_map(|rec| match rec {
+                Rec::Run { revision: Some(revision), .. } => Some(revision.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn deleted_texts(state: &State) -> Vec<String> {
+        revisions(state)
+            .into_iter()
+            .filter_map(|r| match r {
+                Revision::Deleted { text, .. } => Some(text),
+                Revision::Inserted { .. } => None,
+            })
+            .collect()
+    }
+
+    fn replace(state: &mut State, styles: &StyleTable, start: u32, end: u32, text: &str) {
+        let paragraph_id = paragraph_of(state).id.clone();
+        let ops = [Operation::ReplaceText { range: TextRange { paragraph_id, start, end }, text: text.to_string() }];
+        apply_operations(state, &ops, styles, &NoAssets).unwrap();
+    }
+
+    #[test]
+    fn a_tracked_replace_keeps_the_removed_text_and_adds_the_new_text() {
+        let (mut state, styles) = state_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#, true);
+        replace(&mut state, &styles, 6, 11, "there");
+        let p = paragraph_of(&state);
+        assert_eq!(visible(p), "Hello there");
+        assert_eq!(LogicalParagraph::new(p).text, "Hello there");
+        assert_eq!(deleted_texts(&state), ["world"]);
+        assert_eq!(revisions(&state).iter().filter(|r| matches!(r, Revision::Inserted { .. })).count(), 1);
+        assert!(designllm_flow::tree::validate_document(&state.document).iter().all(|d| !d.blocking));
+    }
+
+    #[test]
+    fn a_tracked_edit_of_its_own_insertion_leaves_no_second_deletion() {
+        let (mut state, styles) = state_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#, true);
+        replace(&mut state, &styles, 6, 11, "there");
+        replace(&mut state, &styles, 6, 11, "again");
+        assert_eq!(visible(paragraph_of(&state)), "Hello again");
+        assert_eq!(deleted_texts(&state), ["world"]);
+    }
+
+    #[test]
+    fn a_tracked_insertion_without_removed_text_adds_one_insertion() {
+        let (mut state, styles) = state_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#, true);
+        replace(&mut state, &styles, 5, 5, ",");
+        assert_eq!(visible(paragraph_of(&state)), "Hello, world");
+        let all = revisions(&state);
+        assert_eq!(all.len(), 1);
+        assert!(matches!(all[0], Revision::Inserted { .. }));
+    }
+
+    #[test]
+    fn a_tracked_paragraph_text_change_deletes_the_old_text_and_inserts_the_new() {
+        let (mut state, styles) = state_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#, true);
+        let node_id = paragraph_of(&state).id.clone();
+        let ops = [Operation::SetText { node_id, text: "Bye".to_string() }];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        assert_eq!(visible(paragraph_of(&state)), "Bye");
+        assert_eq!(deleted_texts(&state), ["Hello world"]);
+    }
+
+    #[test]
+    fn a_paragraph_inserted_with_tracking_is_marked_as_an_insertion() {
+        let (mut state, styles) = state_with(r#"<w:p><w:r><w:t>Hello</w:t></w:r></w:p>"#, true);
+        let section_id = state.document.sections[0].id.clone();
+        let block = FlowBlock::Paragraph(Paragraph {
+            id: "fresh".into(),
+            runs: vec![TextRun::new("fresh-run".to_string(), "Added".to_string())],
+            style_ref: None,
+            format: ParagraphFormat::default(),
+        });
+        let ops = [Operation::InsertFlowBlock { section_id, index: 1, block }];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        assert!(matches!(state.records.get("fresh"), Some(Rec::Paragraph { revision: Some(Revision::Inserted { .. }), .. })));
+        assert!(matches!(state.records.get("fresh-run"), Some(Rec::Run { revision: Some(Revision::Inserted { .. }), .. })));
+    }
+
+    #[test]
+    fn without_tracking_the_replace_is_plain_text() {
+        let (mut state, styles) = state_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#, false);
+        replace(&mut state, &styles, 6, 11, "there");
+        assert!(revisions(&state).is_empty());
+        assert_eq!(visible(paragraph_of(&state)), "Hello there");
+    }
+}
+
 fn clear_direct_for_style(
     blocks: &mut [FlowBlock],
     in_cell: bool,
@@ -735,9 +1137,12 @@ fn same_format(a: &ParagraphFormat, b: &ParagraphFormat) -> bool {
     a.align == b.align
         && a.space_before == b.space_before
         && a.space_after == b.space_after
-        && a.line_spacing == b.line_spacing
+        && crate::props::internal_line(a) == crate::props::internal_line(b)
         && a.indent == b.indent
         && a.page_break_before == b.page_break_before
+        && a.left_indent == b.left_indent
+        && a.right_indent == b.right_indent
+        && a.list == b.list
 }
 
 /// Recomputes effective values of every paragraph and run from the style table. Direct values stay.
@@ -771,7 +1176,7 @@ fn refresh_blocks(blocks: &mut [FlowBlock], snapshot: &Records, styles: &StyleTa
                     direct_pp.space_after = Some(p.format.space_after);
                 }
                 if direct.contains("line_spacing") {
-                    direct_pp.line_spacing = Some(p.format.line_spacing);
+                    direct_pp.line_spacing = Some(crate::props::internal_line(&p.format));
                 }
                 if direct.contains("indent") {
                     direct_pp.indent = Some(p.format.indent);
@@ -779,15 +1184,31 @@ fn refresh_blocks(blocks: &mut [FlowBlock], snapshot: &Records, styles: &StyleTa
                 if direct.contains("page_break_before") {
                     direct_pp.page_break_before = Some(p.format.page_break_before);
                 }
-                let format = styles.para_format(p.style_ref.as_deref(), &direct_pp);
+                if direct.contains("left_indent") {
+                    direct_pp.left = Some(p.format.left_indent);
+                }
+                if direct.contains("right_indent") {
+                    direct_pp.right = Some(p.format.right_indent);
+                }
+                // The list level's indents come from the record, so a style change resolves them as the file does.
+                let level = match snapshot.get(&p.id) {
+                    Some(Rec::Paragraph { list: Some(list), .. }) => Some(list.indents.clone()),
+                    _ => None,
+                };
+                let mut format = styles.para_format(p.style_ref.as_deref(), &direct_pp);
+                let ind = styles.para_indents(p.style_ref.as_deref(), &direct_pp, level.as_ref());
+                format.left_indent = ind.left;
+                format.right_indent = ind.right;
+                format.indent = ind.indent;
+                // Membership in a list is not a style value, so a style change keeps it.
+                format.list = p.format.list.clone();
                 if !same_format(&format, &p.format) {
                     p.format = format;
                     changed.push(p.id.clone());
                 }
+                // A protected atom is refreshed too: its direct names and character style are recorded at parse, and
+                // its XML is written back unchanged, so the style it reads back as is the one computed here.
                 for run in p.runs.iter_mut() {
-                    if run.protected {
-                        continue;
-                    }
                     let (run_direct, rstyle) = match snapshot.get(&run.id) {
                         Some(Rec::Run { direct, rstyle, .. }) => (direct.clone(), rstyle.clone()),
                         _ => (BTreeSet::new(), None),
@@ -795,6 +1216,7 @@ fn refresh_blocks(blocks: &mut [FlowBlock], snapshot: &Records, styles: &StyleTa
                     let mut direct_rp = RunProps::default();
                     if run_direct.contains("font_family") {
                         direct_rp.font_family = Some(run.style.font_family.clone());
+                        direct_rp.east_asia_font = run.style.east_asia_family.clone();
                     }
                     if run_direct.contains("font_size") {
                         direct_rp.font_size = Some(run.style.font_size);
@@ -802,11 +1224,20 @@ fn refresh_blocks(blocks: &mut [FlowBlock], snapshot: &Records, styles: &StyleTa
                     if run_direct.contains("color") {
                         direct_rp.color = Some(run.style.color.clone());
                     }
+                    if run_direct.contains("baseline") {
+                        direct_rp.baseline = run.style.baseline;
+                    }
                     if run_direct.contains("bold") {
                         direct_rp.bold = Some(run.style.bold);
                     }
                     if run_direct.contains("italic") {
                         direct_rp.italic = Some(run.style.italic);
+                    }
+                    if run_direct.contains("underline") {
+                        direct_rp.underline = run.style.underline;
+                    }
+                    if run_direct.contains("strikethrough") {
+                        direct_rp.strikethrough = run.style.strikethrough;
                     }
                     let mut style = styles.run_style(p.style_ref.as_deref(), rstyle.as_deref(), &direct_rp);
                     style.fill = run.style.fill.clone();
@@ -834,6 +1265,76 @@ fn refresh_blocks(blocks: &mut [FlowBlock], snapshot: &Records, styles: &StyleTa
 // ----------------------------------------------------------------------------------------------
 // Paragraph, page, table
 
+/// The first `w:num` id of the lists DesignLLMTool creates; the ids below it belong to the file.
+const CREATED_LIST_BASE: u32 = 1_000_000;
+
+/// The next `w:num` id for a list DesignLLMTool creates: one above the ids in use, never below `CREATED_LIST_BASE`.
+fn next_created_num_id(records: &Records) -> u32 {
+    records
+        .values()
+        .filter_map(|rec| match rec {
+            Rec::Paragraph { list: Some(list), .. } if list.num_id >= CREATED_LIST_BASE => Some(list.num_id),
+            _ => None,
+        })
+        .max()
+        .map_or(CREATED_LIST_BASE, |max| max + 1)
+}
+
+/// The list reference of a paragraph whose list becomes `requested`: its own list when the kind and marker stay, else the
+/// DesignLLMTool list of that kind and marker (created on first use, then shared by the paragraphs that ask for it).
+fn list_after_change(
+    records: &Records,
+    prev: Option<(&model::ListRef, &designllm_contracts::ParagraphList)>,
+    requested: &designllm_contracts::ParagraphList,
+) -> model::ListRef {
+    if let Some((prev_ref, prev_list)) = prev {
+        if prev_list.kind == requested.kind && prev_list.marker == requested.marker {
+            return prev_ref.clone();
+        }
+    }
+    let shared = records.values().find_map(|rec| match rec {
+        Rec::Paragraph { list: Some(list), .. } => list
+            .created
+            .as_ref()
+            .filter(|created| created.kind == requested.kind && created.marker == requested.marker)
+            .map(|created| (list.num_id, created.clone())),
+        _ => None,
+    });
+    match shared {
+        Some((num_id, created)) => model::ListRef { num_id, created: Some(created), indents: Default::default() },
+        None => {
+            let num_id = next_created_num_id(records);
+            let created = model::CreatedList { abstract_id: num_id, kind: requested.kind, marker: requested.marker.clone() };
+            model::ListRef { num_id, created: Some(created), indents: Default::default() }
+        }
+    }
+}
+
+/// Validates a requested list (the level is 0 to 8) and keeps its marker in the model's form.
+fn checked_list(list: &mut Option<designllm_contracts::ParagraphList>) -> DltResult<()> {
+    if let Some(item) = list.as_mut() {
+        if item.level > 8 {
+            return Err(DltError::unsupported("a list level is 0 to 8"));
+        }
+        item.marker = match item.marker.take() {
+            Some(marker) => crate::numbering::checked_marker(&item.kind, &marker)?,
+            None => None,
+        };
+    }
+    Ok(())
+}
+
+/// A paragraph that becomes a list with no indent of its own takes the indent of its level: 0.5 inch per level, hung 0.25
+/// inch (the indents of the definition DesignLLMTool writes).
+fn list_default_indents(format: &mut ParagraphFormat, became_list: bool) {
+    let level = match format.list.as_ref() {
+        Some(item) if became_list && format.left_indent == 0 && format.indent == 0 => item.level,
+        _ => return,
+    };
+    format.left_indent = (i64::from(level) + 1) * 720 * 635;
+    format.indent = -(360 * 635);
+}
+
 fn set_paragraph_format(
     work: &mut State,
     paragraph_id: &str,
@@ -841,9 +1342,12 @@ fn set_paragraph_format(
     changed: &mut Changed,
     diagnostics: &mut Vec<designllm_contracts::Diagnostic>,
 ) -> DltResult<()> {
-    percent_refusal(format, paragraph_id)?;
     if !matches!(format.align.as_str(), "left" | "center" | "right" | "justify") {
         return Err(DltError::invalid(format!("align must be left, center, right or justify, got {}", format.align)));
+    }
+    designllm_flow::line_spacing::validate_percent(format)?;
+    if format.line_spacing_percent.is_some() && format.line_spacing != 0 {
+        return Err(DltError::invalid("a paragraph takes either line_spacing or line_spacing_percent, not both"));
     }
     let current = find_paragraph_mut(&mut work.document, paragraph_id)
         .ok_or_else(|| not_found("Paragraph", paragraph_id))?
@@ -851,11 +1355,14 @@ fn set_paragraph_format(
         .line_spacing;
     if format.line_spacing < 0 && format.line_spacing != current {
         return Err(DltError::unsupported(
-            "automatic multiple line spacing cannot be set through this operation; use 0 for single or an exact pitch",
+            "automatic multiple line spacing is set with line_spacing_percent; line_spacing takes 0 for single or an exact pitch",
         ));
     }
     let limit = 1_000 * designllm_contracts::EMU_PER_MM;
-    if [format.space_before, format.space_after, format.indent.abs(), format.line_spacing.abs()].iter().any(|v| *v > limit) {
+    if [format.space_before, format.space_after, format.indent.abs(), format.line_spacing.abs(), format.left_indent, format.right_indent]
+        .iter()
+        .any(|v| *v > limit)
+    {
         return Err(DltError::invalid("Paragraph spacing or indent exceeds 1 m"));
     }
     if format.space_before < 0 || format.space_after < 0 {
@@ -875,6 +1382,11 @@ fn set_paragraph_format(
     applied.space_before = round("space_before", format.space_before)?;
     applied.space_after = round("space_after", format.space_after)?;
     applied.indent = round("indent", format.indent)?;
+    if format.left_indent < 0 || format.right_indent < 0 {
+        return Err(DltError::unsupported("left and right indents must not be negative"));
+    }
+    applied.left_indent = round("left_indent", format.left_indent)?;
+    applied.right_indent = round("right_indent", format.right_indent)?;
     applied.line_spacing = if format.line_spacing > 0 { round("line_spacing", format.line_spacing)? } else { format.line_spacing };
     // Inside a table cell a page break does not start a page: turning one on is refused, as HWP refuses it.
     let top_level = work.document.sections.iter().any(|s| s.blocks.iter().any(|b| matches!(b, FlowBlock::Paragraph(q) if q.id == paragraph_id)));
@@ -883,7 +1395,23 @@ fn set_paragraph_format(
         return Err(cell_page_break_refusal(paragraph_id));
     }
     let page_break_changed = p.format.page_break_before != applied.page_break_before;
+    let prev_list = p.format.list.clone();
+    checked_list(&mut applied.list)?;
+    let became_list = prev_list.is_none() && applied.list.is_some();
+    list_default_indents(&mut applied, became_list);
+    let prev_ref = match work.records.get(paragraph_id) {
+        Some(Rec::Paragraph { list, .. }) => list.clone(),
+        _ => None,
+    };
+    let list_ref = applied
+        .list
+        .as_ref()
+        .map(|requested| list_after_change(&work.records, prev_ref.as_ref().zip(prev_list.as_ref()), requested));
     p.format = applied;
+    designllm_flow::line_spacing::refresh_pitch(p);
+    if let Some(Rec::Paragraph { list, .. }) = work.records.get_mut(paragraph_id) {
+        *list = list_ref;
+    }
     let (direct, _) = para_rec_mut(&mut work.records, paragraph_id)?;
     for name in PARA_NAMES {
         direct.insert(name.to_string());
@@ -920,7 +1448,7 @@ fn set_page_setup(
         }
         Ok(value)
     };
-    let applied = PageSetup {
+    let applied = PageSetup { section_break: Default::default(), columns: Default::default(), 
         size: Size { width: round("page_width", setup.size.width)?, height: round("page_height", setup.size.height)? },
         margin_left: round("margin_left", setup.margin_left)?,
         margin_top: round("margin_top", setup.margin_top)?,
@@ -1061,6 +1589,9 @@ fn insert_block(
     let mut new_changed = Vec::new();
     let mut prepared = block.clone();
     prepare_new_block(&mut prepared, styles, assets, &existing, &mut new_records, &mut new_changed, diagnostics)?;
+    if work.track_revisions {
+        mark_inserted(&mut new_records);
+    }
     let section = &mut work.document.sections[section_position];
     if index as usize > section.blocks.len() {
         return Err(DltError::invalid(format!("insert index {index} is past the {} blocks of section {section_id}", section.blocks.len())));
@@ -1079,7 +1610,32 @@ fn insert_block(
     Ok(())
 }
 
+/// Marks the new paragraphs and text runs of a block inserted with track changes on as tracked insertions. Protected
+/// inline content cannot appear in a new paragraph (see `prepare_new_block`), so every new run is plain text.
+fn mark_inserted(records: &mut Records) {
+    let date = model::now_utc();
+    for rec in records.values_mut() {
+        match rec {
+            Rec::Paragraph { path: None, revision, .. } => *revision = Some(Revision::Inserted { date: date.clone() }),
+            Rec::Run { atom: false, revision, .. } => *revision = Some(Revision::Inserted { date: date.clone() }),
+            _ => {}
+        }
+    }
+}
+
+/// Whether a new run's field is direct formatting. A value equal to the document default, or to the default of an
+/// omitted field (what a missing field becomes), is not set, so the style chain supplies it. Any other value is direct
+/// when the style chain gives a different one.
+fn run_field_is_direct<T: PartialEq>(value: &T, inherited: &T, document: &T, omitted: &T) -> bool {
+    value != document && value != omitted && value != inherited
+}
+
 /// Validates a new block, quantizes its native values, and creates native records for its nodes.
+/// Text of a run in a new block: as `validate_edit_text`, but a form feed is allowed, since the writer saves it as a page break run.
+pub(crate) fn validate_new_run_text(text: &str) -> DltResult<()> {
+    validate_edit_text(&text.replace('\u{000C}', ""))
+}
+
 fn prepare_new_block(
     block: &mut FlowBlock,
     styles: &StyleTable,
@@ -1104,7 +1660,10 @@ fn prepare_new_block(
     match block {
         FlowBlock::Paragraph(p) => {
             check_id(&mut p.id)?;
-            percent_refusal(&p.format, &p.id)?;
+            designllm_flow::line_spacing::validate_percent(&p.format)?;
+            if p.format.line_spacing_percent.is_some() && p.format.line_spacing != 0 {
+                return Err(DltError::invalid("a paragraph takes either line_spacing or line_spacing_percent, not both"));
+            }
             if let Some(style) = &p.style_ref {
                 // A style without `w:type` is a paragraph style (ECMA-376, as `styles::list_flow_styles` lists it).
                 match styles.styles.get(style).map(|def| def.kind.as_str()) {
@@ -1113,17 +1672,18 @@ fn prepare_new_block(
                     Some(kind) => return Err(DltError::invalid(format!("style {style} is a {kind} style, not a paragraph style"))),
                 }
             }
-            let mut direct_pp = ParaProps::default();
             let mut quantized = p.format.clone();
             if !matches!(quantized.align.as_str(), "left" | "center" | "right" | "justify") {
                 return Err(DltError::invalid(format!("align must be left, center, right or justify, got {}", quantized.align)));
             }
             quantize_format(&mut quantized, &p.id, diagnostics)?;
+            checked_list(&mut quantized.list)?;
+            let became_list = quantized.list.is_some();
+            list_default_indents(&mut quantized, became_list);
             let inherited = styles.para_format(p.style_ref.as_deref(), &ParaProps::default());
             let mut names = BTreeSet::new();
             if quantized.align != inherited.align {
                 names.insert("align".to_string());
-                direct_pp.align = Some(quantized.align.clone());
             }
             if quantized.space_before != inherited.space_before {
                 names.insert("space_before".to_string());
@@ -1131,22 +1691,97 @@ fn prepare_new_block(
             if quantized.space_after != inherited.space_after {
                 names.insert("space_after".to_string());
             }
-            if quantized.line_spacing != inherited.line_spacing {
+            if crate::props::internal_line(&quantized) != crate::props::internal_line(&inherited) {
                 names.insert("line_spacing".to_string());
             }
             if quantized.indent != inherited.indent {
                 names.insert("indent".to_string());
             }
+            let inherited_ind = styles.para_indents(p.style_ref.as_deref(), &ParaProps::default(), None);
+            if quantized.left_indent != inherited_ind.left {
+                names.insert("left_indent".to_string());
+            }
+            if quantized.right_indent != inherited_ind.right {
+                names.insert("right_indent".to_string());
+            }
+            if quantized.list.is_some() {
+                names.insert("list".to_string());
+            }
             if quantized.page_break_before != inherited.page_break_before {
                 names.insert("page_break_before".to_string());
             }
-            // Explicit paragraph format from the request is direct formatting even when it equals the default.
-            for name in PARA_NAMES {
-                names.insert(name.to_string());
+            if p.style_ref.is_some() {
+                // With a style, a field equal to the default of an omitted field is left to the style, so a new
+                // Heading 1 keeps its own spacing instead of taking the default (BUG-01).
+                let omitted = ParagraphFormat::default();
+                if quantized.align == omitted.align {
+                    names.remove("align");
+                }
+                if quantized.space_before == omitted.space_before {
+                    names.remove("space_before");
+                }
+                if quantized.space_after == omitted.space_after {
+                    names.remove("space_after");
+                }
+                if crate::props::internal_line(&quantized) == crate::props::internal_line(&omitted) {
+                    names.remove("line_spacing");
+                }
+                if quantized.indent == omitted.indent {
+                    names.remove("indent");
+                }
+                if quantized.left_indent == omitted.left_indent {
+                    names.remove("left_indent");
+                }
+                if quantized.right_indent == omitted.right_indent {
+                    names.remove("right_indent");
+                }
+                if quantized.list.is_none() {
+                    names.remove("list");
+                }
+            } else {
+                // Without a style, the explicit format is direct formatting even when it equals the default.
+                for name in PARA_NAMES {
+                    names.insert(name.to_string());
+                }
             }
+            // The stored format is the effective one (direct or inherited), as `refresh_blocks` computes it.
+            let mut direct_pp = ParaProps::default();
+            if names.contains("align") {
+                direct_pp.align = Some(quantized.align.clone());
+            }
+            if names.contains("space_before") {
+                direct_pp.space_before = Some(quantized.space_before);
+            }
+            if names.contains("space_after") {
+                direct_pp.space_after = Some(quantized.space_after);
+            }
+            if names.contains("line_spacing") {
+                direct_pp.line_spacing = Some(crate::props::internal_line(&quantized));
+            }
+            if names.contains("indent") {
+                direct_pp.indent = Some(quantized.indent);
+            }
+            if names.contains("left_indent") {
+                direct_pp.left = Some(quantized.left_indent);
+            }
+            if names.contains("right_indent") {
+                direct_pp.right = Some(quantized.right_indent);
+            }
+            if names.contains("page_break_before") {
+                direct_pp.page_break_before = Some(quantized.page_break_before);
+            }
+            // The indents and the list are the request's, which the direct names keep; the style gives what they omit.
+            let requested_list = quantized.list.clone();
+            let ind = styles.para_indents(p.style_ref.as_deref(), &direct_pp, None);
+            quantized = styles.para_format(p.style_ref.as_deref(), &direct_pp);
+            quantized.left_indent = ind.left;
+            quantized.right_indent = ind.right;
+            quantized.indent = ind.indent;
+            quantized.list = requested_list;
+            let list = quantized.list.as_ref().map(|requested| list_after_change(records, None, requested));
             p.format = quantized;
             changed.push(p.id.clone());
-            records.insert(p.id.clone(), Rec::Paragraph { path: None, direct: names, tail: Vec::new() });
+            records.insert(p.id.clone(), Rec::Paragraph { path: None, direct: names, tail: Vec::new(), revision: None, list });
             let mut run_ids = BTreeSet::new();
             for run in p.runs.iter_mut() {
                 if run.id.is_empty() {
@@ -1157,27 +1792,30 @@ fn prepare_new_block(
                 if run.protected {
                     return Err(DltError::unsupported("a new paragraph cannot contain protected inline content"));
                 }
-                validate_edit_text(&run.text)?;
+                validate_new_run_text(&run.text)?;
                 let inherited_run = styles.run_style(p.style_ref.as_deref(), None, &RunProps::default());
+                let document_run = styles.run_style(None, None, &RunProps::default());
+                let omitted_run = Style::default();
                 let mut direct = BTreeSet::new();
-                let mut rp = RunProps::default();
-                if run.style.font_family != inherited_run.font_family {
+                if run_field_is_direct(&run.style.font_family, &inherited_run.font_family, &document_run.font_family, &omitted_run.font_family) {
                     direct.insert("font_family".to_string());
-                    rp.font_family = Some(run.style.font_family.clone());
                 }
-                if run.style.font_size != inherited_run.font_size {
+                if run_field_is_direct(&run.style.font_size, &inherited_run.font_size, &document_run.font_size, &omitted_run.font_size) {
                     let (_, applied) = units::to_half_points(run.style.font_size)?;
                     run.style.font_size = applied;
                     direct.insert("font_size".to_string());
                 }
-                if run.style.color != inherited_run.color {
+                if run_field_is_direct(&run.style.color, &inherited_run.color, &document_run.color, &omitted_run.color) {
                     direct.insert("color".to_string());
                 }
-                if run.style.bold != inherited_run.bold {
+                if run_field_is_direct(&run.style.bold, &inherited_run.bold, &document_run.bold, &omitted_run.bold) {
                     direct.insert("bold".to_string());
                 }
-                if run.style.italic != inherited_run.italic {
+                if run_field_is_direct(&run.style.italic, &inherited_run.italic, &document_run.italic, &omitted_run.italic) {
                     direct.insert("italic".to_string());
+                }
+                if run_field_is_direct(&run.style.baseline, &inherited_run.baseline, &document_run.baseline, &omitted_run.baseline) {
+                    direct.insert("baseline".to_string());
                 }
                 run.style = styles.run_style(p.style_ref.as_deref(), None, &RunProps {
                     font_family: direct.contains("font_family").then(|| run.style.font_family.clone()),
@@ -1185,8 +1823,11 @@ fn prepare_new_block(
                     color: direct.contains("color").then(|| run.style.color.clone()),
                     bold: direct.contains("bold").then_some(run.style.bold),
                     italic: direct.contains("italic").then_some(run.style.italic),
+                    baseline: direct.contains("baseline").then_some(run.style.baseline).flatten(),
+                    // A new block's runs carry no underline or strikethrough: `check_style` refuses them in inserted blocks.
+                    ..RunProps::default()
                 });
-                records.insert(run.id.clone(), Rec::Run { origin: None, atom: false, direct, rstyle: None, lead: Vec::new() });
+                records.insert(run.id.clone(), Rec::Run { origin: None, atom: false, direct, rstyle: None, lead: Vec::new(), revision: None });
                 changed.push(run.id.clone());
             }
         }
@@ -1282,7 +1923,12 @@ fn quantize_format(format: &mut ParagraphFormat, id: &Id, diagnostics: &mut Vec<
     };
     format.space_before = round("space_before", format.space_before)?;
     format.space_after = round("space_after", format.space_after)?;
+    if format.left_indent < 0 || format.right_indent < 0 {
+        return Err(DltError::unsupported("left and right indents must not be negative"));
+    }
     format.indent = round("indent", format.indent)?;
+    format.left_indent = round("left_indent", format.left_indent)?;
+    format.right_indent = round("right_indent", format.right_indent)?;
     if format.line_spacing > 0 {
         format.line_spacing = round("line_spacing", format.line_spacing)?;
     }
@@ -1435,4 +2081,403 @@ fn remove_from_cells(blocks: &mut [FlowBlock], node_id: &str, removed: &mut Vec<
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod line_spacing_tests {
+    use super::*;
+    use crate::parse::parse_document;
+    use std::collections::BTreeMap;
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    struct NoAssets;
+
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> {
+            Err(DltError::invalid("no assets in this test"))
+        }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> {
+            Err(DltError::invalid("no assets in this test"))
+        }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> {
+            Err(DltError::invalid("no assets in this test"))
+        }
+    }
+
+    /// One paragraph whose only run has the run properties `run_props`.
+    fn one_paragraph(run_props: &str) -> (State, StyleTable) {
+        let styles = StyleTable::parse(None).unwrap();
+        let xml = format!(
+            r#"<w:document {NS}><w:body><w:p><w:r><w:rPr>{run_props}</w:rPr><w:t>Line sample</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        let parsed = parse_document(xml.as_bytes(), &styles, &BTreeMap::new(), &|_| None).unwrap();
+        let state = State {
+            document: parsed.document,
+            records: parsed.records,
+            overrides: Overrides::default(),
+            figure_links: Vec::new(),
+            track_revisions: false,
+        };
+        (state, styles)
+    }
+
+    fn paragraph_id(state: &State) -> String {
+        match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p.id.clone(),
+            _ => panic!("paragraph expected"),
+        }
+    }
+
+    fn format_of(state: &State) -> ParagraphFormat {
+        match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p.format.clone(),
+            _ => panic!("paragraph expected"),
+        }
+    }
+
+    fn set_format(state: &mut State, styles: &StyleTable, format: ParagraphFormat) -> DltResult<()> {
+        let paragraph_id = paragraph_id(state);
+        apply_operations(state, &[Operation::SetParagraphFormat { paragraph_id, format }], styles, &NoAssets).map(|_| ())
+    }
+
+    /// An automatic multiple is `line_spacing_percent`: the percentage is kept, and the stored pitch is derived from the
+    /// largest font size of the paragraph (`flow::line_spacing`), so 12 pt at 150 percent stores 18 pt.
+    #[test]
+    fn a_percentage_is_kept_and_the_pitch_follows_the_font() {
+        let (mut state, styles) = one_paragraph(r#"<w:sz w:val="24"/>"#);
+        for percent in [100, 115, 150, 200] {
+            let format = ParagraphFormat { line_spacing_percent: Some(percent), ..ParagraphFormat::default() };
+            set_format(&mut state, &styles, format).unwrap();
+            let stored = format_of(&state);
+            assert_eq!(stored.line_spacing_percent, Some(percent));
+            assert_eq!(stored.line_spacing, designllm_flow::line_spacing::percent_line_pitch(12 * EMU_PER_PT, i64::from(percent)));
+        }
+        let at_150 = ParagraphFormat { line_spacing_percent: Some(150), ..ParagraphFormat::default() };
+        set_format(&mut state, &styles, at_150).unwrap();
+        assert_eq!(format_of(&state).line_spacing, 18 * EMU_PER_PT);
+    }
+
+    #[test]
+    fn a_percentage_and_a_pitch_cannot_both_be_set_and_the_range_is_checked() {
+        let (mut state, styles) = one_paragraph(r#"<w:sz w:val="24"/>"#);
+        let both = ParagraphFormat { line_spacing: 18 * EMU_PER_PT, line_spacing_percent: Some(150), ..ParagraphFormat::default() };
+        assert!(set_format(&mut state, &styles, both).is_err());
+        let zero = ParagraphFormat { line_spacing_percent: Some(0), ..ParagraphFormat::default() };
+        assert!(set_format(&mut state, &styles, zero).is_err());
+    }
+
+    /// The DOCX value of a percentage is `w:line` in 240ths of a line with `w:lineRule="auto"`, and back.
+    #[test]
+    fn a_percentage_and_w_line_convert_both_ways() {
+        for (percent, line) in [(100, 240), (115, 276), (150, 360), (200, 480)] {
+            assert_eq!(crate::props::auto_units(percent), line, "{percent} percent");
+            assert_eq!(crate::props::percent_of_auto(line), percent, "w:line {line}");
+        }
+    }
+
+    /// A file with `w:line="360"` and the automatic rule reads as 150 percent, and its stored pitch follows the font.
+    #[test]
+    fn an_automatic_w_line_is_read_as_a_percentage() {
+        let styles = StyleTable::parse(None).unwrap();
+        let xml = format!(
+            r#"<w:document {NS}><w:body><w:p><w:pPr><w:spacing w:line="360" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:sz w:val="24"/></w:rPr><w:t>Line sample</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#
+        );
+        let parsed = parse_document(xml.as_bytes(), &styles, &BTreeMap::new(), &|_| None).unwrap();
+        let FlowBlock::Paragraph(p) = &parsed.document.sections[0].blocks[0] else { panic!("paragraph expected") };
+        assert_eq!(p.format.line_spacing_percent, Some(150));
+        assert_eq!(p.format.line_spacing, 18 * EMU_PER_PT);
+    }
+}
+
+#[cfg(test)]
+mod design_link_readback_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use crate::write::{encode_package, main_document_part, read_rels, STYLES_PART};
+    use crate::styles::StyleTable;
+    use designllm_contracts::{AssetRef, AssetStore, DltError, DltResult, Operation, StylePatch};
+    use designllm_package::Package;
+
+    struct NoAssets;
+
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> {
+            Err(DltError::unsupported("no assets"))
+        }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> {
+            Err(DltError::unsupported("no assets"))
+        }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> {
+            Err(DltError::unsupported("no assets"))
+        }
+    }
+
+    /// The model of a package, read the way the engine reads it: styles, then the document with its relationships.
+    fn read_model(bytes: &[u8]) -> (State, StyleTable) {
+        let package = Package::open(bytes).unwrap();
+        let styles = StyleTable::parse_with_theme(package.part(STYLES_PART).ok(), None).unwrap();
+        let doc_part = main_document_part(&package).unwrap();
+        let rels = read_rels(&package, &doc_part).unwrap();
+        let rels_map: BTreeMap<String, String> = rels
+            .iter()
+            .map(|r| (r.id.clone(), designllm_package::opc::resolve_target(&doc_part, &r.target).unwrap_or_default()))
+            .collect();
+        let document = package.part(&doc_part).unwrap().to_vec();
+        let read = |name: &str| package.part(name).ok().map(|b| b.to_vec());
+        let parsed = crate::parse::parse_document(&document, &styles, &rels_map, &read).unwrap();
+        let state = State {
+            document: parsed.document,
+            records: parsed.records,
+            overrides: Default::default(),
+            figure_links: Vec::new(),
+            track_revisions: false,
+        };
+        (state, styles)
+    }
+
+    /// A named-style colour change on the design-system fixture, with and without clearing the direct formatting of
+    /// the style's paragraphs (desktop tests `design_system_policy_gui_and_mcp_same_result` and
+    /// `docx_consumer_follows_publisher_update_and_undo`). The model must equal the written document as it reads back,
+    /// block by block.
+    #[test]
+    fn a_named_style_change_on_the_design_fixture_reads_back_as_the_model() {
+        let original: &[u8] = include_bytes!("../../../../fixtures/office/basic-preserve.docx");
+        for clear in [false, true] {
+            let (mut state, base) = read_model(original);
+            let ops = vec![Operation::SetNamedStyle {
+                name: "LunaTitle".into(),
+                patch: StylePatch { color: Some("#C00000".into()), ..StylePatch::default() },
+                clear_overrides: clear,
+            }];
+            apply_operations(&mut state, &ops, &base, &NoAssets).unwrap();
+            let written = encode_package(original, &state, &base, &NoAssets).unwrap();
+            let (read_back, _) = read_model(&written);
+            let expected = crate::model::flatten(&state.document);
+            let actual = crate::model::flatten(&read_back.document);
+            assert_eq!(expected.len(), actual.len(), "clear={clear}: block count");
+            for (index, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+                assert!(
+                    e.canon == a.canon,
+                    "clear={clear}: block {index} differs\nmodel:   {}\nwritten: {}",
+                    e.canon,
+                    a.canon
+                );
+            }
+        }
+    }
+
+    /// Indents and list membership under a style change: a paragraph takes its left indent from its style, and a numbered
+    /// paragraph takes it from its list level (the level wins over the style). Both must read back as the model.
+    #[test]
+    fn a_style_change_keeps_the_indents_and_the_list_of_each_paragraph() {
+        let styles_xml = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:pPrDefault/><w:rPrDefault/></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:basedOn w:val="Normal"/><w:pPr><w:ind w:left="1440"/></w:pPr></w:style></w:styles>"#;
+        let numbering_xml = br#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/><w:lvlJc w:val="left"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#;
+        let body = r#"<w:p><w:pPr><w:pStyle w:val="Quote"/></w:pPr><w:r><w:t>Quoted</w:t></w:r></w:p><w:p><w:pPr><w:pStyle w:val="Quote"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Listed</w:t></w:r></w:p><w:p><w:r><w:t>Plain</w:t></w:r></w:p>"#;
+        let mut package = Package::open(&crate::template::blank_package(None, "Test").unwrap()).unwrap();
+        package.set_part(STYLES_PART, styles_xml.to_vec()).unwrap();
+        package.set_part("word/numbering.xml", numbering_xml.to_vec()).unwrap();
+        let xml = format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#);
+        let doc_part = main_document_part(&package).unwrap();
+        package.set_part(&doc_part, xml.into_bytes()).unwrap();
+        let original = package.encode().unwrap();
+
+        let (mut state, base) = read_model(&original);
+        let indents: Vec<i64> = state.document.sections[0].blocks.iter().filter_map(|b| match b {
+            FlowBlock::Paragraph(p) => Some(p.format.left_indent),
+            _ => None,
+        }).collect();
+        assert_eq!(indents, vec![1440 * 635, 720 * 635, 0], "the model reads the style, the list level and the default");
+        let ops = vec![Operation::SetNamedStyle {
+            name: "Quote".into(),
+            patch: StylePatch { align: Some("center".into()), ..StylePatch::default() },
+            clear_overrides: false,
+        }];
+        apply_operations(&mut state, &ops, &base, &NoAssets).unwrap();
+        let written = encode_package(&original, &state, &base, &NoAssets).unwrap();
+        let (read_back, _) = read_model(&written);
+        let expected = crate::model::flatten(&state.document);
+        let actual = crate::model::flatten(&read_back.document);
+        assert_eq!(expected.len(), actual.len(), "block count");
+        for (index, (e, a)) in expected.iter().zip(actual.iter()).enumerate() {
+            assert!(e.canon == a.canon, "block {index} differs\nmodel:   {}\nwritten: {}", e.canon, a.canon);
+        }
+    }
+
+    /// Lists and indents set by `SetParagraphFormat` read back as the model: a bullet with a right indent (its default
+    /// left and hanging indents apply), a numbered list at level 1 with its own marker, then the list removed. The lists
+    /// DesignLLMTool creates are defined in `word/numbering.xml`, which the package relates and types.
+    #[test]
+    fn a_list_and_indents_set_on_paragraphs_read_back_as_the_model() {
+        use designllm_contracts::{ParagraphFormat, ParagraphList, TextListKind};
+        let original: &[u8] = include_bytes!("../../../../fixtures/office/basic-preserve.docx");
+        let (mut state, styles) = read_model(original);
+        let mut ids = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&state.document, |p| ids.push(p.id.clone()));
+        assert!(ids.len() >= 2, "the fixture has two paragraphs");
+        let bullet = ParagraphFormat {
+            list: Some(ParagraphList { kind: TextListKind::Bullet, level: 0, marker: None }),
+            right_indent: 127_000,
+            ..ParagraphFormat::default()
+        };
+        let numbered = ParagraphFormat {
+            list: Some(ParagraphList { kind: TextListKind::Numbered, level: 1, marker: Some("(%1)".into()) }),
+            left_indent: 1_270_000,
+            indent: -254_000,
+            ..ParagraphFormat::default()
+        };
+        let ops = vec![
+            Operation::SetParagraphFormat { paragraph_id: ids[0].clone(), format: bullet },
+            Operation::SetParagraphFormat { paragraph_id: ids[1].clone(), format: numbered },
+        ];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        let written = encode_package(original, &state, &styles, &NoAssets).unwrap();
+        let (read_back, _) = read_model(&written);
+        let mut formats = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&read_back.document, |p| formats.push(p.format.clone()));
+        assert_eq!(formats[0].list, Some(ParagraphList { kind: TextListKind::Bullet, level: 0, marker: None }));
+        assert_eq!((formats[0].left_indent, formats[0].indent, formats[0].right_indent), (457_200, -228_600, 127_000));
+        assert_eq!(
+            formats[1].list,
+            Some(ParagraphList { kind: TextListKind::Numbered, level: 1, marker: Some("(%1)".into()) })
+        );
+        assert_eq!((formats[1].left_indent, formats[1].indent), (1_270_000, -254_000));
+
+        let package = Package::open(&written).unwrap();
+        let numbering = String::from_utf8(package.part("word/numbering.xml").unwrap().to_vec()).unwrap();
+        assert!(numbering.contains(r#"w:lvlText w:val="(%2)""#), "level 1 of the numbered list");
+        assert!(numbering.contains(r#"<w:num w:numId="1000001">"#), "one w:num per created list");
+        let types = String::from_utf8(package.part("[Content_Types].xml").unwrap().to_vec()).unwrap();
+        assert!(types.contains("/word/numbering.xml"), "the new numbering part is typed");
+
+        let removed = ParagraphFormat { left_indent: 457_200, indent: -228_600, right_indent: 127_000, ..ParagraphFormat::default() };
+        let ops = vec![Operation::SetParagraphFormat { paragraph_id: ids[0].clone(), format: removed }];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        let written = encode_package(original, &state, &styles, &NoAssets).unwrap();
+        let (read_back, _) = read_model(&written);
+        let mut formats = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&read_back.document, |p| formats.push(p.format.clone()));
+        assert_eq!(formats[0].list, None, "the list is removed");
+        assert_eq!((formats[0].left_indent, formats[0].indent, formats[0].right_indent), (457_200, -228_600, 127_000));
+    }
+
+    /// A request the file cannot hold is refused and the document is not changed: a negative indent, a list level above
+    /// 8, a bullet marker of more than one character, and a number marker without `%1`.
+    #[test]
+    fn a_list_or_indent_the_file_cannot_hold_is_refused() {
+        use designllm_contracts::{ParagraphFormat, ParagraphList, TextListKind};
+        let original: &[u8] = include_bytes!("../../../../fixtures/office/basic-preserve.docx");
+        let refused = [
+            ParagraphFormat { left_indent: -1, ..ParagraphFormat::default() },
+            ParagraphFormat { right_indent: -1, ..ParagraphFormat::default() },
+            ParagraphFormat {
+                list: Some(ParagraphList { kind: TextListKind::Bullet, level: 9, marker: None }),
+                ..ParagraphFormat::default()
+            },
+            ParagraphFormat {
+                list: Some(ParagraphList { kind: TextListKind::Bullet, level: 0, marker: Some("ab".into()) }),
+                ..ParagraphFormat::default()
+            },
+            ParagraphFormat {
+                list: Some(ParagraphList { kind: TextListKind::Numbered, level: 0, marker: Some("(%2)".into()) }),
+                ..ParagraphFormat::default()
+            },
+        ];
+        for (index, format) in refused.into_iter().enumerate() {
+            let (mut state, styles) = read_model(original);
+            let mut first = None;
+            designllm_flow::tree::for_each_paragraph(&state.document, |p| {
+                first.get_or_insert_with(|| p.id.clone());
+            });
+            let paragraph_id = first.expect("a paragraph");
+            let ops = vec![Operation::SetParagraphFormat { paragraph_id, format }];
+            assert!(apply_operations(&mut state, &ops, &styles, &NoAssets).is_err(), "refusal {index} is an error");
+        }
+    }
+
+    /// A superscript set on a named style, and a subscript set on the first grapheme of its paragraph, read back as the
+    /// model: the first run keeps the direct subscript, the rest of the paragraph the style's superscript.
+    #[test]
+    fn a_baseline_on_a_style_and_on_a_run_reads_back_as_the_model() {
+        use designllm_contracts::{TextBaseline, TextRange};
+        let original: &[u8] = include_bytes!("../../../../fixtures/office/basic-preserve.docx");
+        let (mut state, styles) = read_model(original);
+        let mut ids = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&state.document, |p| ids.push(p.id.clone()));
+        let ops = vec![
+            Operation::SetNamedStyle {
+                name: "LunaTitle".into(),
+                patch: StylePatch { baseline: Some(TextBaseline::Superscript), ..StylePatch::default() },
+                clear_overrides: false,
+            },
+            Operation::SetTextStyleRange {
+                range: TextRange { paragraph_id: ids[0].clone(), start: 0, end: 1 },
+                patch: StylePatch { baseline: Some(TextBaseline::Subscript), ..StylePatch::default() },
+            },
+        ];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        let written = encode_package(original, &state, &styles, &NoAssets).unwrap();
+        let (read_back, read_styles) = read_model(&written);
+        assert_eq!(read_styles.model_style("LunaTitle").baseline, Some(TextBaseline::Superscript));
+        let runs: Vec<Option<TextBaseline>> = match &read_back.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p.runs.iter().map(|r| r.style.baseline).collect(),
+            _ => panic!("paragraph expected"),
+        };
+        assert_eq!(runs.first().copied().flatten(), Some(TextBaseline::Subscript), "the first grapheme is set directly: {runs:?}");
+        assert!(runs.len() > 1 && runs[1..].iter().all(|b| *b == Some(TextBaseline::Superscript)), "the rest keeps the style's superscript: {runs:?}");
+    }
+
+    /// Underline and strikethrough are written to the run they are set on and read back as the model. A cleared run takes
+    /// the value of its style again, and underline is refused on a named style (only text ranges write it).
+    #[test]
+    fn underline_and_strikethrough_on_a_range_read_back_clear_and_stay_off_named_styles() {
+        use designllm_contracts::{FlowDocument, StyleField, TextRange};
+        let original: &[u8] = include_bytes!("../../../../fixtures/office/basic-preserve.docx");
+        let (mut state, styles) = read_model(original);
+        let mut ids = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&state.document, |p| ids.push(p.id.clone()));
+        let range = TextRange { paragraph_id: ids[0].clone(), start: 0, end: 1 };
+        let first_run = |doc: &FlowDocument| match &doc.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => (p.runs[0].style.underline, p.runs[0].style.strikethrough),
+            _ => panic!("paragraph expected"),
+        };
+        let set = vec![Operation::SetTextStyleRange {
+            range: range.clone(),
+            patch: StylePatch { underline: Some(true), strikethrough: Some(true), ..StylePatch::default() },
+        }];
+        apply_operations(&mut state, &set, &styles, &NoAssets).unwrap();
+        let written = encode_package(original, &state, &styles, &NoAssets).unwrap();
+        let (read_back, _) = read_model(&written);
+        assert_eq!(first_run(&read_back.document), (Some(true), Some(true)), "set on the run and read back");
+
+        let mut named = read_model(original).0;
+        let mut named_ids = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&named.document, |p| named_ids.push(p.id.clone()));
+        let refused = vec![Operation::SetNamedStyle {
+            name: "LunaTitle".into(),
+            patch: StylePatch { underline: Some(true), ..StylePatch::default() },
+            clear_overrides: false,
+        }];
+        let err = apply_operations(&mut named, &refused, &styles, &NoAssets).err().expect("refused");
+        assert!(err.message.contains("StylePatch.underline"), "named style refusal: {}", err.message);
+        let bad_clear = vec![Operation::SetTextStyleRange {
+            range: TextRange { paragraph_id: named_ids[0].clone(), start: 0, end: 1 },
+            patch: StylePatch { clear: [StyleField::FontWeight].into_iter().collect(), ..StylePatch::default() },
+        }];
+        let err = apply_operations(&mut named, &bad_clear, &styles, &NoAssets).err().expect("refused");
+        assert!(err.message.contains("StylePatch.clear.font_weight"), "clear refusal: {}", err.message);
+
+        let mut cleared = read_model(&written).0;
+        let mut cleared_ids = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&cleared.document, |p| cleared_ids.push(p.id.clone()));
+        let clear = vec![Operation::SetTextStyleRange {
+            range: TextRange { paragraph_id: cleared_ids[0].clone(), start: 0, end: 1 },
+            patch: StylePatch { clear: [StyleField::Underline, StyleField::Strikethrough].into_iter().collect(), ..StylePatch::default() },
+        }];
+        apply_operations(&mut cleared, &clear, &styles, &NoAssets).unwrap();
+        assert_eq!(first_run(&cleared.document), (None, None), "a cleared run takes the style value");
+        let written_clear = encode_package(&written, &cleared, &styles, &NoAssets).unwrap();
+        let (again, _) = read_model(&written_clear);
+        assert_eq!(first_run(&again.document), (None, None), "the cleared value is not written");
+    }
 }

@@ -1066,7 +1066,6 @@ fn table_cell_a_cell_that_cannot_open_says_why_on_a_double_click() {
     let cell = table.rows[0].cell_ids[0].clone();
     window.app.run_context = Some(super::ui_channel::RunContext {
         run_id: "run-1".into(),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
         command_id: "select.clear".into(),
         actor: "agent".into(),
         allowed_intents: Default::default(),
@@ -1093,7 +1092,6 @@ fn table_cell_a_cell_that_cannot_open_says_why_on_a_double_click() {
 fn agent_run() -> super::ui_channel::RunContext {
     super::ui_channel::RunContext {
         run_id: "run-2".into(),
-        deadline: std::time::Instant::now() + std::time::Duration::from_secs(600),
         command_id: "select.clear".into(),
         actor: "agent".into(),
         allowed_intents: Default::default(),

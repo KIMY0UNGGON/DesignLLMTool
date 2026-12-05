@@ -10,6 +10,7 @@ description = "Native DOCX engine: package-preserving span edits, direct and nam
 designllm-contracts.workspace = true
 designllm-package.workspace = true
 designllm-flow.workspace = true
+designllm-drawingml-chart = { path = "../../drawingml-chart" }
 serde.workspace = true
 serde_json.workspace = true
 # MIT OR Apache-2.0, MSRV 1.60. Read-only XML tree with byte ranges (feature `positions`, default).

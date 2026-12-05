@@ -447,7 +447,9 @@ fn check_xml_part(name: &str, bytes: &[u8], rels: Option<&Vec<Relationship>>, re
     let ids: BTreeSet<&str> = rels.map(|r| r.iter().map(|rel| rel.id.as_str()).collect()).unwrap_or_default();
     for node in doc.descendants().filter(|n| n.is_element()) {
         for attr in node.attributes() {
-            if attr.namespace() == Some(NS_OFFICE_RELATIONSHIPS) && !ids.contains(attr.value()) {
+            // An empty value names no relationship but is valid: PowerPoint writes `r:blip=""` in SmartArt layout
+            // parts and `r:id=""` on `hlinkClick action="ppaction://media"`.
+            if attr.namespace() == Some(NS_OFFICE_RELATIONSHIPS) && !attr.value().is_empty() && !ids.contains(attr.value()) {
                 report.errors.push(format!(
                     "{name}: r:{} = {:?} names no relationship of this part",
                     attr.name(),
@@ -637,5 +639,21 @@ mod tests {
         pkg.set_part("ppt/presentation.xml", br#"<p xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><c r:id="rId9"/></p>"#.to_vec()).unwrap();
         let report = verify(&pkg, &[]);
         assert!(report.errors.iter().any(|e| e.contains("rId9")), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn verifier_accepts_empty_relationship_values_and_still_flags_unknown_ids() {
+        let mut pkg = Package::new();
+        pkg.set_part(CONTENT_TYPES_PART, ContentTypes { defaults: BTreeMap::from([("xml".into(), "application/xml".into()), ("rels".into(), "application/vnd.openxmlformats-package.relationships+xml".into())]), overrides: BTreeMap::from([("ppt/presentation.xml".into(), "application/xml".into())]) }.to_xml()).unwrap();
+        pkg.set_part("_rels/.rels", rels_to_xml(&[Relationship { id: "rId1".into(), rel_type: "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument".into(), target: "ppt/presentation.xml".into(), external: false }])).unwrap();
+        // PowerPoint writes these empty values itself (SmartArt layout blip, media click action).
+        pkg.set_part("ppt/presentation.xml", br#"<p xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><hl r:id="" action="ppaction://media"/><blip r:embed=""/><layout r:blip=""/></p>"#.to_vec()).unwrap();
+        let report = verify(&pkg, &[]);
+        assert!(!report.errors.iter().any(|e| e.contains("names no relationship")), "{:?}", report.errors);
+
+        pkg.set_part("ppt/presentation.xml", br#"<p xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><hl r:id=""/><c r:link="rId9"/></p>"#.to_vec()).unwrap();
+        let report = verify(&pkg, &[]);
+        assert!(report.errors.iter().any(|e| e.contains("rId9")), "{:?}", report.errors);
+        assert!(!report.errors.iter().any(|e| e.contains("r:id = \"\"")), "{:?}", report.errors);
     }
 }

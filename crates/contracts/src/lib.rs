@@ -27,6 +27,15 @@ pub mod shape_library;
 pub mod base64;
 pub mod native_envelope;
 pub mod page_losses;
+pub mod workbook_metrics;
+pub mod workbook_x5g;
+pub use workbook_x5g::*;
+pub mod office_password;
+pub mod text_to_columns;
+pub mod workbook_x5d;
+pub use workbook_x5d::*;
+pub mod workbook_pivot;
+pub use workbook_pivot::*;
 pub mod media_header;
 pub mod interaction_url;
 pub mod local_path;
@@ -145,12 +154,422 @@ impl From<std::io::Error> for DltError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum ArtifactKind { Canvas, WebCode, Slides, Docx, Hwpx, Hwp, Figure }
+pub enum ArtifactKind { Canvas, WebCode, Slides, Docx, Hwpx, Hwp, Figure, Xlsx, Xlsm }
+
+impl ArtifactKind {
+    pub fn is_workbook(self) -> bool { matches!(self, Self::Xlsx | Self::Xlsm) }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OfficeCell {
+    pub row: u32, pub column: u32, pub row_span: u32, pub column_span: u32, pub text: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ChartField { pub series: u32, pub field: String, pub index: u32, pub value: String }
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct OfficeObject { pub id: Id, pub name: String, pub page: Option<usize>, #[serde(flatten)] pub body: OfficeObjectBody }
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag="type", rename_all="snake_case")]
+pub enum OfficeObjectBody {
+    Table { rows: u32, columns: u32, cells: Vec<OfficeCell>, merge: bool },
+    Chart { fields: Vec<ChartField> },
+    MacroModule { procedures: Vec<String> },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum ClearCellsWhat { All, Formats, Contents }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum CopyMode { #[default] All, Values, Formats }
+
+/// How an AutoFill (the fill handle, Range.AutoFill) continues its source. `Default` takes the series from the source cells.
+/// The other names are Excel's XlAutoFillType values (copy, series, formats, values, days, weekdays, months, years).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum AutoFillKind { #[default] Default, Copy, Series, Formats, Values, Days, Weekdays, Months, Years }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum BorderPreset { All, Outside, None, Bottom, Top, Left, Right, ThickOutside }
+
+/// Direction in which the cells of a range move when blank cells are inserted over it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum InsertShift { Right, Down }
+
+/// Direction in which the cells after a deleted range move to fill it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum DeleteShift { Left, Up }
+
+/// One key of a multi-key sort: `column` is an absolute one-based sheet column. `custom_order` lists the values in the order
+/// they sort (matched without case); values that are not in the list sort after it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SortKeySpec {
+    pub column: u32,
+    #[serde(default, skip_serializing_if = "bool_is_false")]
+    pub descending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_order: Option<Vec<String>>,
+    /// What the key compares: the values (default), or the fill or font colour of the cells.
+    #[serde(default)]
+    pub on: SortOn,
+    /// For a colour key: the colour that sorts first (`ascending`) or last (`descending`), as `rgb:FFRRGGBB`, `theme:N:TINT` or
+    /// `indexed:N`. Without a colour, cells with no fill (or no font colour) sort first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
+}
+
+/// What a sort key compares (Excel's Sort On).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum SortOn {
+    #[default]
+    Values,
+    CellColor,
+    FontColor,
+}
+
+/// Summary function of Data > Subtotals. `code` is the SUBTOTAL function number that Excel writes into the formulas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum SubtotalFunction { Average, Count, CountNumbers, Max, Min, Product, StdDev, StdDevP, Sum, Var, VarP }
+
+impl SubtotalFunction {
+    /// The SUBTOTAL function number (Excel 16: AVERAGE 1, COUNT 2, COUNTA 3, MAX 4, MIN 5, PRODUCT 6, STDEV 7, STDEVP 8, SUM 9,
+    /// VAR 10, VARP 11).
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Average => 1,
+            Self::CountNumbers => 2,
+            Self::Count => 3,
+            Self::Max => 4,
+            Self::Min => 5,
+            Self::Product => 6,
+            Self::StdDev => 7,
+            Self::StdDevP => 8,
+            Self::Sum => 9,
+            Self::Var => 10,
+            Self::VarP => 11,
+        }
+    }
+}
+
+/// The rows or the columns of an outline (Data > Group).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum OutlineAxis { Rows, Columns }
+
+/// What a protected sheet still lets the user do (Review > Protect Sheet). `true` allows the action. The defaults are Excel's:
+/// both kinds of cell selection allowed, every other action locked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SheetAllowances {
+    pub select_locked_cells: bool,
+    pub select_unlocked_cells: bool,
+    pub format_cells: bool,
+    pub format_columns: bool,
+    pub format_rows: bool,
+    pub insert_columns: bool,
+    pub insert_rows: bool,
+    pub insert_hyperlinks: bool,
+    pub delete_columns: bool,
+    pub delete_rows: bool,
+    pub sort: bool,
+    pub autofilter: bool,
+    pub pivot_tables: bool,
+    /// 개체 편집: drawing objects (shapes, charts, pictures) can be edited.
+    pub edit_objects: bool,
+    /// 시나리오 편집: scenarios can be edited.
+    pub edit_scenarios: bool,
+}
+
+impl Default for SheetAllowances {
+    fn default() -> Self {
+        Self {
+            select_locked_cells: true, select_unlocked_cells: true, format_cells: false, format_columns: false, format_rows: false,
+            insert_columns: false, insert_rows: false, insert_hyperlinks: false, delete_columns: false, delete_rows: false,
+            sort: false, autofilter: false, pivot_tables: false, edit_objects: false, edit_scenarios: false,
+        }
+    }
+}
+
+/// How Data > Text to Columns splits the text of one column (the wizard's steps 1 and 2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
+pub enum TextSplit {
+    /// Delimiters end a part. `consecutive` treats a run of delimiters as one. `qualifier` (`"` or `'`) wraps text that holds a
+    /// delimiter; the qualifier characters are removed.
+    Delimited {
+        #[serde(default)] tab: bool,
+        #[serde(default)] semicolon: bool,
+        #[serde(default)] comma: bool,
+        #[serde(default)] space: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] other: Option<String>,
+        #[serde(default)] consecutive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")] qualifier: Option<String>,
+    },
+    /// Fixed widths: each number ends a part after that many characters (1-based), as the break lines of Excel's wizard do.
+    Fixed { breaks: Vec<u32> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum UnderlineKind { None, Single, Double }
+
+/// Operator of one AutoFilter condition. Text operators compare the cell text with the wildcards `*` and `?`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all="snake_case")]
+pub enum FilterOperator { Equal, NotEqual, GreaterThan, GreaterThanOrEqual, LessThan, LessThanOrEqual, BeginsWith, NotBeginsWith, EndsWith, NotEndsWith, Contains, NotContains }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FilterCondition { pub operator: FilterOperator, pub value: String }
+
+/// Criteria of one AutoFilter column. `Values` keeps the cells whose displayed text is listed (and blank cells when `blanks`).
+/// `Custom` applies one or two conditions (`and`: both must hold, otherwise either). `Top10` keeps the top (or bottom) items
+/// or percent. `Average` keeps the cells above (or below) the average of the numeric cells.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
+pub enum FilterCriteria {
+    Values { values: Vec<String>, #[serde(default)] blanks: bool },
+    Custom { first: FilterCondition, #[serde(default)] second: Option<FilterCondition>, #[serde(default)] and: bool },
+    Top10 { #[serde(default = "filter_top")] top: bool, #[serde(default)] percent: bool, value: f64 },
+    Average { above: bool },
+    /// A date filter Excel writes as `dynamicFilter`: `M1`..`M12` (month of any year), `Q1`..`Q4` (quarter of any year),
+    /// or a relative period such as `today`, `thisWeek` or `thisYear`.
+    Dynamic { #[serde(rename = "type")] filter_type: String },
+}
+
+fn filter_top() -> bool { true }
+
+/// The active cell of each pane of a window split (`SetWindowSplit`), as A1 addresses. A pane without one keeps the selection it
+/// already has in the sheet view. A pane that the split does not have is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkbookPaneSelections {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_right: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_left: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom_right: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
+pub enum OfficeEdit {
+    SetSheetVisibility { visible: bool },
+    /// Inserts a chart (X5-F) of `chart_type` from the sheet range `data`: its first row names the series and its first column
+    /// holds the categories when those cells are text (Excel's insert from selection). It is placed over the A1 range `place`.
+    InsertChart { data: String, place: String, chart_type: WorkbookChartType },
+    /// Replaces the spec of the chart that is drawing `index` (its position in the sheet's drawings) and rewrites its chart part.
+    EditChart { index: u32, spec: WorkbookChartSpec },
+    /// Points the chart that is drawing `index` at the sheet range `data`, read as an insert from selection reads it. The chart's
+    /// type, titles, legend and series colours are kept (a series keeps the colour of the series at its position).
+    SetChartData { index: u32, data: String },
+    /// Moves or resizes drawing `index` to the two-cell anchor from `from` to `to`.
+    SetDrawingAnchor { index: u32, from: WorkbookAnchor, to: WorkbookAnchor },
+    /// Deletes drawing `index` (a picture, shape, line or chart) from the sheet.
+    DeleteDrawing { index: u32 },
+    ClearCells { range: String, what: ClearCellsWhat },
+    /// Sort rows in an A1 range by the worksheet's one-based column number.
+    SortRange { range: String, key_column: u32, descending: bool, #[serde(default, skip_serializing_if = "bool_is_false")] header: bool },
+    /// Sort rows in an A1 range by several keys in turn (Excel's Sort dialog); `header` keeps the first row in place.
+    SortRangeKeys { range: String, keys: Vec<SortKeySpec>, #[serde(default, skip_serializing_if = "bool_is_false")] header: bool, #[serde(default, skip_serializing_if = "bool_is_false")] match_case: bool },
+    /// Data > Remove Duplicates: keeps the first row of each group of rows that are equal on `columns` (one-based sheet columns).
+    RemoveDuplicates { range: String, columns: Vec<u32>, #[serde(default, skip_serializing_if = "bool_is_false")] header: bool },
+    /// Data > Subtotals: a summary row after each run of equal values in `group_column` (one-based), and a grand total row below.
+    /// `columns` are the one-based sheet columns summarised with `function`; `header` keeps the first row of `range` as a heading.
+    Subtotal { range: String, group_column: u32, function: SubtotalFunction, columns: Vec<u32>, #[serde(default, skip_serializing_if = "bool_is_false")] header: bool },
+    /// Data > Group (`ungroup` false) and Data > Ungroup (`ungroup` true) for the rows or columns of `range`: one level in or out.
+    OutlineGroup { range: String, axis: OutlineAxis, #[serde(default, skip_serializing_if = "bool_is_false")] ungroup: bool },
+    /// Data > Outline > Show levels: the rows or columns deeper than `level` (1 to 8) are hidden and their summary is collapsed.
+    OutlineShowLevels { axis: OutlineAxis, level: u8 },
+    /// Data > Text to Columns on the first column of `range`: each text cell splits into the cells to its right, in place.
+    /// `columns` is the data format of each part by its position (the wizard's 열 데이터 서식); a part without one is General.
+    TextToColumns { range: String, split: TextSplit, #[serde(default, skip_serializing_if = "Vec::is_empty")] columns: Vec<text_to_columns::TextColumnFormat> },
+    /// Review > Protect Sheet. `password` is optional; `allow` lists the actions that stay allowed. Data is not changed.
+    ProtectSheet { #[serde(default, skip_serializing_if = "Option::is_none")] password: Option<String>, #[serde(default)] allow: SheetAllowances },
+    /// Review > Unprotect Sheet: removes the protection when `password` matches (a sheet without a password needs none).
+    UnprotectSheet { #[serde(default, skip_serializing_if = "Option::is_none")] password: Option<String> },
+    /// Review > Protect Workbook. `structure` keeps sheets from being added, deleted, renamed, moved or hidden; `windows` keeps the
+    /// window layout.
+    ProtectWorkbook { #[serde(default, skip_serializing_if = "Option::is_none")] password: Option<String>, #[serde(default)] structure: bool, #[serde(default)] windows: bool },
+    /// Review > Unprotect Workbook: removes the protection when `password` matches.
+    UnprotectWorkbook { #[serde(default, skip_serializing_if = "Option::is_none")] password: Option<String> },
+    CopyRange { from: String, to: String, #[serde(default)] mode: CopyMode },
+    /// Fills `destination` from `source` like the fill handle. The destination includes the source and extends it one way.
+    AutoFill { source: String, destination: String, #[serde(default)] kind: AutoFillKind },
+    MoveRange { from: String, to: String },
+    SetBorders { range: String, preset: BorderPreset, color: Option<String> },
+    TableText { row: u32, column: u32, text: String },
+    Merge { row: u32, column: u32, row_span: u32, column_span: u32 },
+    Split { row: u32, column: u32 },
+    ColumnWidth { column: u32, width: f64 },
+    RowHeight { row: u32, height: f64 },
+    /// Hides (`hidden`) or shows `count` rows from `row` (zero-based: row 0 is sheet row 1).
+    SetRowsHidden { row: u32, count: u32, hidden: bool },
+    /// Hides or shows `count` columns from `column` (zero-based: A is 0).
+    SetColumnsHidden { column: u32, count: u32, hidden: bool },
+    InsertRows { row: u32, count: u32 },
+    DeleteRows { row: u32, count: u32 },
+    InsertColumns { column: u32, count: u32 },
+    DeleteColumns { column: u32, count: u32 },
+    /// `row` and `column` are the first unfrozen row and column (zero-based sheet indices). `view_row` and `view_column` are
+    /// the first visible cell of the window (default 0, 0); a freeze made while scrolled splits from that origin.
+    /// `pane_row` and `pane_column` are the first visible cell of the scrolling pane (default: the first unfrozen cell).
+    FreezePanes { row: u32, column: u32, #[serde(default, skip_serializing_if = "Option::is_none")] view_row: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] view_column: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] pane_row: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] pane_column: Option<u32> },
+    CellFormat { range: String, number_format: Option<String>, wrap_text: Option<bool> },
+    /// Adds `delta` indent levels to each cell of the range. The result is clamped to 0..=250 (Excel's maximum).
+    CellIndent { range: String, delta: i32 },
+    CellUnderline { range: String, kind: UnderlineKind },
+    /// Inserts blank cells over the range, moving the cells to its right (`right`) or below it (`down`).
+    InsertCells { range: String, shift: InsertShift },
+    /// Deletes the cells of the range; the cells to its right (`left`) or below it (`up`) move into the gap.
+    DeleteCells { range: String, shift: DeleteShift },
+    /// Turns the AutoFilter on or off for the A1 range whose first row is the header row.
+    SetAutoFilter { range: String, enabled: bool },
+    /// Sets the criteria of one column (zero-based worksheet column: A is 0) of the AutoFilter at `range`, then hides the rows that do not match.
+    ApplyFilter { range: String, column: u32, criteria: FilterCriteria },
+    /// Removes the criteria of one column (zero-based: A is 0), or of every column when `column` is absent, and shows the rows again.
+    ClearFilter { range: String, #[serde(default, skip_serializing_if = "Option::is_none")] column: Option<u32> },
+    /// Recomputes the rows hidden by the AutoFilter at `range` from its criteria and the current cell values.
+    ReapplyFilter { range: String },
+    ChartValue { series: u32, field: String, index: u32, value: String },
+    RunMacro { procedure: String, sheet: u32 },
+    /// Replaces the print settings of the worksheet (object_id is its one-based number): paper, orientation, margins, scale or
+    /// fit-to-page, centering, printed gridlines and headings, header and footer, first page number, manual breaks, and the
+    /// print area and print titles carried in `setup`.
+    SetPageSetup { setup: WorkbookPageSetup },
+    /// Adds a manual page break so that a new page starts at one-based `row` or `column` (exactly one of the two).
+    InsertPageBreak { #[serde(default, skip_serializing_if = "Option::is_none")] row: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] column: Option<u32> },
+    /// Removes the manual page break that starts a new page at one-based `row` or `column` (exactly one of the two).
+    RemovePageBreak { #[serde(default, skip_serializing_if = "Option::is_none")] row: Option<u32>, #[serde(default, skip_serializing_if = "Option::is_none")] column: Option<u32> },
+    /// Sets the print area to an A1 range such as `A1:F20`, or clears it when `range` is absent.
+    SetPrintArea { #[serde(default, skip_serializing_if = "Option::is_none")] range: Option<String> },
+    /// Sets the rows repeated at the top of each printed page (`rows`, such as `1:2`) and the columns repeated at the left (`columns`,
+    /// such as `A:A`). An absent value clears that setting.
+    SetPrintTitles { #[serde(default, skip_serializing_if = "Option::is_none")] rows: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] columns: Option<String> },
+    /// Adds a conditional-format rule over the A1 `range`. The rule joins the rules that already apply to exactly `range`,
+    /// and takes the last priority (`rule.priority` is ignored).
+    AddConditionalFormat { range: String, rule: WorkbookCfRule },
+    /// Replaces the rule with the sheet priority `priority` (1 is the first). `range`, when present, moves the rule to that A1 range.
+    EditConditionalFormat { priority: u32, #[serde(default, skip_serializing_if = "Option::is_none")] range: Option<String>, rule: WorkbookCfRule },
+    /// Removes the rule with the sheet priority `priority`; the remaining rules are renumbered 1..n in their order.
+    DeleteConditionalFormat { priority: u32 },
+    /// Moves the rule with the sheet priority `priority` to position `to` (1 is the first); the rules in between shift by one.
+    MoveConditionalFormat { priority: u32, to: u32 },
+    /// Removes the cells of the A1 `range` from every rule that applies to them. A rule left with no cells is removed.
+    ClearConditionalFormats { range: String },
+    /// Sets the Excel 2010 options of the data bar with the sheet priority `priority`: gradient or solid fill, border, negative
+    /// bars and axis. They are written in the worksheet's x14 extension, so the bar's colour and thresholds stay as they are.
+    SetDataBarOptions { priority: u32, options: WorkbookDataBarOptions },
+    /// Sets the data validation of the cells of the A1 `range`. Those cells lose any validation they had before.
+    SetDataValidation { range: String, rule: WorkbookValidation },
+    /// Removes the data validation of the cells of the A1 `range`.
+    ClearDataValidation { range: String },
+    /// Enters `text` into the cell `cell` (A1, such as `B2`) of the worksheet `object_id`, checked against the cell's data validation
+    /// as the grid checks a typed entry. A Stop alert always refuses it. A Warning or Information alert refuses it until `confirmed`
+    /// is set, which the grid does after the user answered 예 or 확인. A refusal carries a `DATA_VALIDATION` diagnostic with the
+    /// alert's `style`, `title` and `needs_confirmation`.
+    SetCellText { cell: String, text: String, #[serde(default, skip_serializing_if = "bool_is_false")] confirmed: bool },
+    /// Sets the calculation mode of the workbook (`calcPr calcMode`). The object is any worksheet.
+    SetCalcMode { mode: WorkbookCalcMode },
+    /// Recalculates the formulas now (F9): every sheet, or only the worksheet with the zero-based index `sheet` (Shift+F9).
+    Recalculate { sheet: Option<u32> },
+    /// Adds a defined name. `scope` is the zero-based sheet index, or `None` for the workbook. `refers_to` is the formula text without `=`.
+    AddDefinedName { name: String, scope: Option<u32>, refers_to: String, #[serde(default)] hidden: bool, #[serde(default, skip_serializing_if = "Option::is_none")] comment: Option<String> },
+    /// Changes a defined name. Formulas and other names that use the old name follow a rename.
+    EditDefinedName { name: String, scope: Option<u32>, new_name: String, new_scope: Option<u32>, refers_to: String, #[serde(default)] hidden: bool, #[serde(default, skip_serializing_if = "Option::is_none")] comment: Option<String> },
+    /// Deletes a defined name.
+    DeleteDefinedName { name: String, scope: Option<u32> },
+    /// Creates names from the labels of the A1 `range` (선택 영역에서 만들기): the flags pick the labels of the top row, the left column, the bottom row and the right column.
+    CreateNamesFromSelection { range: String, top: bool, left: bool, bottom: bool, right: bool },
+    /// Creates a pivot table (삽입 > 피벗 테이블) on the worksheet `object_id` (one-based), its body's top-left cell at `cell` (A1).
+    /// `name` must be unique in the workbook; absent gives `PivotTable1`, `PivotTable2`, ... The table is computed at once.
+    PivotCreate { source: WorkbookPivotSource, cell: String, #[serde(default, skip_serializing_if = "Option::is_none")] name: Option<String>, #[serde(default)] spec: WorkbookPivotSpec },
+    /// Replaces the layout of the pivot table `name` (fields, value functions, filters, sorts, report layout, totals, style), then refreshes it.
+    PivotSetSpec { name: String, spec: WorkbookPivotSpec },
+    /// Points the pivot table `name` at another source range (its header row names the fields), then refreshes it.
+    PivotSetSource { name: String, source: WorkbookPivotSource },
+    /// Recomputes the pivot table `name` from its source (새로 고침), or every pivot table of the workbook when `name` is absent (모두 새로 고침).
+    PivotRefresh { #[serde(default, skip_serializing_if = "Option::is_none")] name: Option<String> },
+    /// Deletes the pivot table `name` and the cells it shows. The source range is not changed.
+    PivotDelete { name: String },
+    /// Sets the sheet view of the worksheet (object_id is its one-based number; 보기 > 표시 and 확대/축소): gridlines, row and column
+    /// headings and the zoom in percent (10..=400). An absent field keeps its value. A zoom of 100 is stored as `zoomScaleNormal` only.
+    SetSheetView { #[serde(default, skip_serializing_if = "Option::is_none")] show_grid_lines: Option<bool>, #[serde(default, skip_serializing_if = "Option::is_none")] show_headers: Option<bool>, #[serde(default, skip_serializing_if = "Option::is_none")] zoom_scale: Option<u32> },
+    /// Splits the window of the worksheet (보기 > 나누기; object_id is its one-based number). `row` is the zero-based first row of the
+    /// bottom panes and `column` the zero-based first column of the right panes (0 = no split in that direction). `x` and `y` are the
+    /// split positions in twips from the window's top-left corner. `view_row` and `view_column` are the zero-based first visible cell
+    /// (default A1). `active` is the active cell (default A1) and picks the active pane. A split replaces frozen panes; 0, 0 removes it.
+    SetWindowSplit { row: u32, column: u32, #[serde(default)] x: u32, #[serde(default)] y: u32, #[serde(default)] view_row: u32, #[serde(default)] view_column: u32, #[serde(default, skip_serializing_if = "Option::is_none")] active: Option<String>, #[serde(default, skip_serializing_if = "Option::is_none")] selections: Option<WorkbookPaneSelections> },
+    /// Copies the formats of the A1 range `from` of the worksheet with the one-based sheet number `source` onto `to` of the worksheet of
+    /// object_id (서식 복사): the number format, font, fill, border, alignment, protection and the conditional formats that apply.
+    PaintFormats { source: u32, from: String, to: String },
+    /// Applies the cell style `name` to every cell of the A1 `range` (셀 스타일 gallery).
+    ApplyCellStyle { range: String, name: String },
+    /// Creates the cell style `name` from the Normal style with `patch` applied (새 셀 스타일).
+    AddCellStyle { name: String, #[serde(default)] patch: WorkbookStylePatch },
+    /// Changes the cell style `name` (스타일 수정). The cells that use the style follow the change.
+    EditCellStyle { name: String, patch: WorkbookStylePatch },
+    /// Deletes the user cell style `name`. The cells that used it take the Normal style.
+    DeleteCellStyle { name: String },
+    /// Renames the user cell style `name` to `new_name`.
+    RenameCellStyle { name: String, new_name: String },
+    /// Turns the A1 `range` into an Excel table (표 만들기). `header` says whether the first row is the header row; blank header cells
+    /// get the default column names. `name` is the table name (absent = the next default `표N`); `style` the table style (absent =
+    /// `TableStyleMedium2`).
+    CreateTable { range: String, #[serde(default, skip_serializing_if = "Option::is_none")] name: Option<String>, #[serde(default)] header: bool, #[serde(default, skip_serializing_if = "Option::is_none")] style: Option<String> },
+    /// Moves the edge of the table `name` to the A1 `range` (표 크기 조정). Cells that leave the table keep their values.
+    ResizeTable { name: String, range: String },
+    /// Sets the table style of the table `name` (`TableStyleMedium2`, or empty for none) and its style options.
+    SetTableStyle { name: String, style: String, #[serde(default)] show_first_column: bool, #[serde(default)] show_last_column: bool, #[serde(default)] show_row_stripes: bool, #[serde(default)] show_column_stripes: bool },
+    /// Shows (`visible`) or hides the totals row of the table `name` (표 디자인 > 요약 행).
+    SetTableTotalsRow { name: String, visible: bool },
+    /// Sets the total of the column at zero-based `column` (counted within the table) of the table `name` (SUBTOTAL in the totals row).
+    SetTableTotal { name: String, column: u32, function: TableTotal },
+    /// Converts the table `name` to a plain range (범위로 변환): values and formats stay, structured references become A1 references.
+    ConvertTableToRange { name: String },
+    /// Renames the table `name` to `new_name`. Formulas that use it follow.
+    RenameTable { name: String, new_name: String },
+    /// Replaces `find` with `replace` in the cells of the A1 `range` (the whole worksheet when absent), as 바꾸기 does with `options`.
+    ReplaceText { #[serde(default, skip_serializing_if = "Option::is_none")] range: Option<String>, find: String, replace: String, #[serde(default)] options: FindOptions },
+    /// Shows or hides the header row of the table `name` (표 디자인 > 머리글 행). The column names stay.
+    SetTableHeaderRow { name: String, visible: bool },
+    /// Shows (`visible`) or hides the filter buttons of the table `name` (표 디자인 > 필터 단추). Showing them turns the header row
+    /// on when it is off; hiding them removes the filter criteria and shows the rows they hid.
+    SetTableFilterButton { name: String, visible: bool },
+    /// Ignores the errors of the cells `sqref` (space-separated A1 references or ranges) for the rules `rules` (names from
+    /// `IGNORABLE_ERROR_ATTRIBUTES`), adding them to the sheet's `ignoredErrors` (오류 무시).
+    IgnoreErrors { sqref: String, rules: Vec<String> },
+    /// Removes every ignored error of the sheet (무시한 오류를 원래대로).
+    ResetIgnoredErrors,
+    /// Sets the calculated column `column` (zero-based within the table) of the table `name` (표 디자인 > 계산 열): every data cell of
+    /// the column gets `formula`, and the table column keeps it as its calculated column formula, so a resize fills the rows it gains.
+    /// `formula` is the formula as the file stores it, with structured references such as `Table1[[#This Row],[Sales]]*2`; a leading
+    /// equals sign is dropped. All three fields are required: a default column would silently pick column A.
+    SetTableCalculatedColumn { name: String, column: u32, formula: String },
+}
+
+/// The calculation mode of a workbook (`calcPr calcMode`). `AutomaticExceptTables` is Excel's "automatic except data tables".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbookCalcMode { Automatic, AutomaticExceptTables, Manual }
+
+/// Key under `NativeSource::preserved` that carries the workbook calculation state: `{"mode": WorkbookCalcMode, "pending": bool}`.
+pub const WORKBOOK_CALC_KEY: &str = "workbook_calc";
+/// Key under `NativeSource::preserved` that carries the user-visible defined names: `[{name, scope, refers_to, hidden, comment}]`.
+pub const WORKBOOK_NAMES_KEY: &str = "workbook_names";
 
 pub fn artifact_native_extension(kind: ArtifactKind) -> &'static str {
     match kind {
         ArtifactKind::Canvas | ArtifactKind::WebCode | ArtifactKind::Figure => "designllm",
         ArtifactKind::Slides => "pptx",
+        ArtifactKind::Xlsx => "xlsx",
+        ArtifactKind::Xlsm => "xlsm",
         ArtifactKind::Docx => "docx",
         ArtifactKind::Hwpx => "hwpx",
         ArtifactKind::Hwp => "hwp",
@@ -251,11 +670,40 @@ pub struct Artifact {
     #[serde(default, skip_serializing_if = "bool_is_false")] pub publishes_design_system: bool,
     #[serde(default)] pub diagnostics: Vec<Diagnostic>,
 }
+/// The `NativeSource::preserved` keys that [`Artifact::public_view`] keeps. The desktop window refreshes its artifact only from
+/// `artifact.inspect`, so a key the window reads has to survive that answer. The rest of `native` stays hidden: raw package
+/// parts, mappings and password-bearing state can be large, and the window does not read them. Each key has a reader in the window:
+/// - `WORKBOOK_CALC_KEY`: the calculation mode and the manual-recalculation flag (계산 옵션 and the status bar); two fields.
+/// - `WORKBOOK_NAMES_KEY`: the defined names (이름 관리자, 이름 편집 and the reference trace); one small object per name.
+pub const PUBLIC_NATIVE_KEYS: [&str; 2] = [WORKBOOK_CALC_KEY, WORKBOOK_NAMES_KEY];
+
+impl NativeSource {
+    /// The part of `native` that `public_view` keeps: the asset reference (the window parses the artifact back into this struct,
+    /// and `asset` is required), the [`PUBLIC_NATIVE_KEYS`] entries with password text redacted, and no mappings or preservation
+    /// manifest. None when no listed key is present.
+    fn public_part(&self) -> Option<Self> {
+        let preserved: BTreeMap<String, Value> = PUBLIC_NATIVE_KEYS
+            .iter()
+            .filter_map(|key| {
+                let mut value = self.preserved.get(*key)?.clone();
+                office_password::redact_passwords(&mut value);
+                Some(((*key).to_owned(), value))
+            })
+            .collect();
+        (!preserved.is_empty()).then(|| Self { asset: self.asset.clone(), mappings: BTreeMap::new(), preserved, preservation: PreservationManifest::default() })
+    }
+}
+
 impl Artifact {
     pub fn new(kind: ArtifactKind, title: impl Into<String>, engine_id: impl Into<String>, body: ArtifactBody) -> Self {
         Self { schema_version: SCHEMA_VERSION, id: new_id(), kind, revision: 0, title: title.into(), engine_id: engine_id.into(), origin: "created".into(), body, native: None, capabilities: BTreeMap::new(), figure_links: vec![], design_system: None, publishes_design_system: false, diagnostics: vec![] }
     }
-    pub fn public_view(&self) -> Self { let mut value = self.clone(); value.native = None; value }
+    /// The artifact as `artifact.inspect` answers it: `native` keeps only what `NativeSource::public_part` keeps, see [`PUBLIC_NATIVE_KEYS`].
+    pub fn public_view(&self) -> Self {
+        let mut value = self.clone();
+        value.native = self.native.as_ref().and_then(NativeSource::public_part);
+        value
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ArtifactSummary {
@@ -279,7 +727,220 @@ pub struct ActiveJob {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "document", rename_all = "snake_case")]
-pub enum ArtifactBody { Canvas(CanvasDocument), WebCode(WebDocument), Slides(SlideDocument), Flow(FlowDocument), Figure(FigureDocument) }
+pub enum ArtifactBody { Canvas(CanvasDocument), WebCode(WebDocument), Slides(SlideDocument), Flow(FlowDocument), Figure(FigureDocument), Workbook(Vec<Worksheet>) }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Worksheet {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub sheet_kind: Option<String>,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub very_hidden: bool,
+    pub rows: u32,
+    pub columns: u32,
+    pub cells: BTreeMap<String, WorkbookCell>,
+    #[serde(default)] pub merges: Vec<String>,
+    #[serde(default)] pub column_widths: Vec<WorkbookColumnWidth>,
+    #[serde(default)] pub row_heights: BTreeMap<String, f64>,
+    #[serde(default)] pub frozen_panes: Option<WorkbookFrozenPanes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub default_column_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub default_row_height: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] pub hidden_rows: BTreeSet<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub auto_filter: Option<WorkbookAutoFilter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub normal_font_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub normal_font_size: Option<f64>,
+    /// Print settings (X5-E). `None` = the file has no print settings; the sheet prints with [`PageSetup::default`].
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub page_setup: Option<WorkbookPageSetup>,
+    /// Conditional formats of the sheet (X5-E), in file order. Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub conditional_formats: Vec<WorkbookConditionalFormat>,
+    /// Data validation of the sheet (X5-C), in file order. Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub data_validations: Vec<WorkbookDataValidation>,
+    /// Excel tables (ListObjects) of the sheet (X5-E), in file order. Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub tables: Vec<WorkbookTable>,
+    /// Drawings of the sheet (X5-E): pictures, shapes, lines and chart frames anchored to cells, in file order. Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub drawings: Vec<WorkbookDrawing>,
+    /// Pivot tables whose body sits on this sheet (X5-F), in file order. Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pivot_tables: Vec<WorkbookPivotTable>,
+    /// Sheet view (X5-G): gridlines and row and column headings (`showGridLines`, `showRowColHeaders`; absent = shown), the zoom
+    /// in percent (`zoomScale`; absent = 100), and the window split (`pane` with state split; absent = none).
+    #[serde(default = "sheet_view_shown", skip_serializing_if = "sheet_view_on")] pub show_grid_lines: bool,
+    #[serde(default = "sheet_view_shown", skip_serializing_if = "sheet_view_on")] pub show_headers: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub zoom_scale: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub split_panes: Option<WorkbookSplitPanes>,
+    /// Cell styles of the workbook (X5-G), the built-in ones first, in the order of the 스타일 gallery. The same list on every sheet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub cell_styles: Vec<WorkbookCellStyle>,
+    /// The ignored errors of the sheet (오류 무시, Excel's `ignoredErrors`). Empty = none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ignored_errors: Vec<WorkbookIgnoredError>,
+}
+
+/// Default of the sheet view flags: gridlines and headings are shown unless the file hides them.
+pub fn sheet_view_shown() -> bool { true }
+
+/// Skips a sheet view flag while it is on (the default), so a worksheet that does not hide them keeps its JSON shape.
+pub fn sheet_view_on(value: &bool) -> bool { *value }
+
+/// A position in a worksheet (X5-E drawings): a zero-based column and row, with offsets into that cell in EMU.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookAnchor {
+    pub col: u32,
+    #[serde(default)] pub col_off: i64,
+    pub row: u32,
+    #[serde(default)] pub row_off: i64,
+}
+
+/// A drawing of a worksheet (X5-E): what it shows and where it is anchored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookDrawing {
+    /// The object's name in the file (`cNvPr/@name`). Empty when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")] pub name: String,
+    pub from: WorkbookAnchor,
+    /// The far corner of a two-cell anchor. None for a one-cell anchor, which has `size_emu` instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub to: Option<WorkbookAnchor>,
+    /// Width and height in EMU of a one-cell anchor. Zero for a two-cell anchor.
+    #[serde(default)] pub size_emu: (i64, i64),
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub flip_h: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub flip_v: bool,
+    pub kind: WorkbookDrawingKind,
+}
+
+/// What a drawing shows (X5-E). Pictures, preset shapes, lines and chart frames are drawn; the other kinds are gaps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkbookDrawingKind {
+    /// A picture. `media` is its package part (`xl/media/image1.png`). `crop` is the cut from the left, top, right and bottom
+    /// as fractions of the source picture.
+    Picture { media: String, #[serde(default)] crop: [f64; 4] },
+    /// A preset shape (`rect`, `roundRect`, `ellipse`, `line`, ...). Colours are `#RRGGBB`; `None` is no fill or no outline.
+    Shape {
+        preset: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] fill: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")] line: Option<String>,
+        #[serde(default)] line_width_emu: i64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] arrow_end: bool,
+        /// One entry per paragraph.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")] text: Vec<String>,
+        #[serde(default)] text_size_pt: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")] text_color: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] bold: bool,
+        /// `l`, `ctr` or `r`.
+        #[serde(default)] align: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")] anchor_middle: bool,
+    },
+    /// A chart frame: its title, the cached picture (`media`) when the file carries one, its chart part (`part`), and its spec
+    /// (`spec`) when the workbook reads the chart (X5-F); None when it does not.
+    Chart {
+        #[serde(default)] title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] media: Option<String>,
+        #[serde(default, skip_serializing_if = "String::is_empty")] part: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")] spec: Option<WorkbookChartSpec>,
+    },
+    /// An object the renderer does not draw (group, SmartArt, OLE object, table frame, ...). `what` names it.
+    Unsupported { what: String },
+}
+
+/// A chart type the workbook inserts and edits (X5-F). `ColumnStacked` and `BarStacked` put the series of a category on one
+/// another; `AreaStacked` stacks the areas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbookChartType { ColumnClustered, ColumnStacked, BarClustered, BarStacked, Line, Area, AreaStacked, Pie, Doughnut, Scatter }
+
+/// One series of a chart (X5-F): its values, its x values (scatter), its name and its colour.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookChartSeries {
+    /// The name from a cell (`Sheet1!$B$1`) when the series takes it from the sheet.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub name_ref: Option<String>,
+    /// The name typed in the chart; used when there is no `name_ref`.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub name: Option<String>,
+    /// The values as a sheet range, e.g. `Sheet1!$B$2:$B$7`.
+    pub values: String,
+    /// The x values of a scatter series, as a sheet range. None: the x values are the positions 1, 2, 3, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub x_values: Option<String>,
+    /// The fill of columns, areas and the line colour of lines and scatter points, as `#RRGGBB`. None: the theme colour for the
+    /// series' position.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub color: Option<String>,
+}
+
+/// A chart of a worksheet (X5-F): its type, data, titles, legend and data labels. Editing a chart rewrites its chart part from
+/// this spec.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookChartSpec {
+    pub chart_type: WorkbookChartType,
+    pub series: Vec<WorkbookChartSeries>,
+    /// The category labels as a sheet range. None: the categories are 1, 2, 3, ...
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub categories: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub title: Option<String>,
+    /// The title of the horizontal axis (the category axis of a column chart).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub x_axis_title: Option<String>,
+    /// The title of the vertical axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub y_axis_title: Option<String>,
+    /// Legend position: `b`, `t`, `l`, `r` or `tr`. None: no legend.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub legend: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub data_labels: bool,
+}
+
+/// An Excel table of a sheet (X5-E): its range, header and totals rows, and its table style.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookTable {
+    pub name: String,
+    /// A1 range including the header and totals rows, e.g. `A1:C4`.
+    pub range: String,
+    /// The first row of the range is the header row.
+    #[serde(default)] pub header_row: bool,
+    /// The last row of the range is the totals row.
+    #[serde(default)] pub totals_row: bool,
+    /// Built-in table style name, e.g. `TableStyleMedium2`. Empty = no style.
+    #[serde(default)] pub style: String,
+    #[serde(default)] pub show_first_column: bool,
+    #[serde(default)] pub show_last_column: bool,
+    #[serde(default)] pub show_row_stripes: bool,
+    #[serde(default)] pub show_column_stripes: bool,
+    /// Column names in order (X5-G). Empty when the file has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub columns: Vec<String>,
+    /// Totals of the columns in order, as SUBTOTAL functions (X5-G). Empty when the totals row is hidden.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub totals: Vec<TableTotal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookColumnWidth { pub min: u32, pub max: u32, pub width: f64, #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub hidden: bool }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookFrozenPanes { pub x_split: f64, pub y_split: f64, pub top_left_cell: Option<String>, pub active_pane: Option<String>, /// `sheetView/@topLeftCell`: the first visible cell the frozen rows and columns start from.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub view_top_left_cell: Option<String> }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookAutoFilter { pub range: String, #[serde(default)] pub columns: Vec<WorkbookFilterColumn> }
+
+/// `criteria` is absent when the file's filter cannot be expressed as a [`FilterCriteria`] (for example a colour filter).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookFilterColumn { pub column: u32, #[serde(default, skip_serializing_if = "Option::is_none")] pub criteria: Option<FilterCriteria> }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookCell {
+    pub input: String,
+    pub display: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: Option<String>,
+    pub fill: Option<String>,
+    #[serde(default)] pub number_format: String,
+    #[serde(default)] pub font_family: String,
+    #[serde(default)] pub font_size: f64,
+    #[serde(default)] pub underline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub underline_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub value_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub numeric_value: Option<f64>,
+    #[serde(default)] pub strikethrough: bool,
+    #[serde(default)] pub align: String,
+    #[serde(default)] pub vertical_align: String,
+    #[serde(default)] pub wrap: bool,
+    /// Indent level of the cell alignment (X5-E); 0 = none, each level moves the text right. Left out of JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")] pub indent: u32,
+    /// Excel's `textRotation` (X5-E): 0 = horizontal, 1 to 90 turns the text up, 91 to 180 turns it down (degrees + 90),
+    /// 255 = stacked. Left out of JSON when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u16")] pub text_rotation: u16,
+    #[serde(default)] pub border: serde_json::Value,
+    /// The cell is unlocked (Excel's Locked = False: `protection locked="0"` of its style). Left out of JSON when locked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub unlocked: bool,
+}
 
 /// A missing field takes its `Style::default()` value (v1.2: partial styles are accepted). The
 /// v1.2 fields are unset by default and then not serialized.
@@ -287,6 +948,8 @@ pub enum ArtifactBody { Canvas(CanvasDocument), WebCode(WebDocument), Slides(Sli
 #[serde(default)]
 pub struct Style {
     pub font_family: String, pub font_size: i64, pub color: String, pub fill: String,
+    /// The East Asian face (DOCX `w:eastAsia`). Hangul and CJK glyphs use it first when it is installed. None = the renderer's own chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub east_asia_family: Option<String>,
     pub stroke: String, pub stroke_width: i64, pub bold: bool, pub italic: bool,
     pub align: String,
     /// EMU, all four corners. None = engine default (rounded shapes: 10% of min(w, h)).
@@ -310,6 +973,8 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_join: Option<StrokeJoin>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub underline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub strikethrough: Option<bool>,
+    /// Superscript or subscript. Unset = on the baseline.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub baseline: Option<TextBaseline>,
     /// Line marker at `from`. Unset = no start marker.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_start: Option<LineEnd>,
     /// Line marker at `to`. Unset = legacy `Primitive::Line.arrow` behavior, if any.
@@ -318,9 +983,9 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
-            font_family: "Pretendard".into(), font_size: 12 * EMU_PER_PT, color: "#20252D".into(), fill: "#FFFFFF".into(), stroke: "#566479".into(), stroke_width: EMU_PER_PT, bold: false, italic: false, align: "left".into(),
+            font_family: "Pretendard".into(), east_asia_family: None, font_size: 12 * EMU_PER_PT, color: "#20252D".into(), fill: "#FFFFFF".into(), stroke: "#566479".into(), stroke_width: EMU_PER_PT, bold: false, italic: false, align: "left".into(),
             corner_radius: None, opacity_milli: None, shadows: Vec::new(), gradient: None, line_height_milli: None, letter_spacing: None, vertical_align: None,
-            font_weight: None, stroke_dash: None, stroke_cap: None, stroke_join: None, underline: None, strikethrough: None,
+            font_weight: None, stroke_dash: None, stroke_cap: None, stroke_join: None, underline: None, strikethrough: None, baseline: None,
             stroke_start: None, stroke_end: None,
         }
     }
@@ -335,6 +1000,7 @@ impl Style {
             (F::VerticalAlign, self.vertical_align.is_some()), (F::FontWeight, self.font_weight.is_some()), (F::StrokeDash, self.stroke_dash.is_some()),
             (F::StrokeCap, self.stroke_cap.is_some()), (F::StrokeJoin, self.stroke_join.is_some()), (F::Underline, self.underline.is_some()),
             (F::Strikethrough, self.strikethrough.is_some()), (F::StrokeStart, self.stroke_start.is_some()), (F::StrokeEnd, self.stroke_end.is_some()),
+            (F::Baseline, self.baseline.is_some()),
         ]
         .into_iter().filter(|(_, set)| *set).map(|(f, _)| f).collect()
     }
@@ -366,6 +1032,7 @@ impl Style {
             StyleField::Strikethrough => self.strikethrough = None,
             StyleField::StrokeStart => self.stroke_start = None,
             StyleField::StrokeEnd => self.stroke_end = None,
+            StyleField::Baseline => self.baseline = None,
         }
     }
 }
@@ -388,6 +1055,7 @@ pub struct StylePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_join: Option<StrokeJoin>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub underline: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub baseline: Option<TextBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_start: Option<LineEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_end: Option<LineEnd>,
     /// Fields reset to their default before the sets. A field may not be set and cleared at once.
@@ -421,6 +1089,7 @@ impl StylePatch {
         if let Some(v) = self.strikethrough { style.strikethrough = Some(v); }
         if let Some(v) = self.stroke_start { style.stroke_start = Some(v); }
         if let Some(v) = self.stroke_end { style.stroke_end = Some(v); }
+        if let Some(v) = self.baseline { style.baseline = Some(v); }
     }
     /// Fields the patch sets (non-null).
     pub fn set_fields(&self) -> BTreeSet<StyleField> {
@@ -433,6 +1102,7 @@ impl StylePatch {
             (F::VerticalAlign, self.vertical_align.is_some()), (F::FontWeight, self.font_weight.is_some()), (F::StrokeDash, self.stroke_dash.is_some()),
             (F::StrokeCap, self.stroke_cap.is_some()), (F::StrokeJoin, self.stroke_join.is_some()), (F::Underline, self.underline.is_some()),
             (F::Strikethrough, self.strikethrough.is_some()), (F::StrokeStart, self.stroke_start.is_some()), (F::StrokeEnd, self.stroke_end.is_some()),
+            (F::Baseline, self.baseline.is_some()),
         ]
         .into_iter().filter(|(_, set)| *set).map(|(f, _)| f).collect()
     }
@@ -457,6 +1127,7 @@ pub enum StyleField {
     #[serde(rename = "line_height_milli")] LineHeight,
     LetterSpacing, VerticalAlign,
     FontWeight, StrokeDash, StrokeCap, StrokeJoin, Underline, Strikethrough, StrokeStart, StrokeEnd,
+    Baseline,
 }
 impl StyleField {
     /// Added in v1.2 (everything after `Align`).
@@ -470,16 +1141,29 @@ impl StyleField {
             Self::Opacity => "opacity_milli", Self::Shadows => "shadows", Self::Gradient => "gradient", Self::LineHeight => "line_height_milli",
             Self::LetterSpacing => "letter_spacing", Self::VerticalAlign => "vertical_align", Self::FontWeight => "font_weight", Self::StrokeDash => "stroke_dash",
             Self::StrokeCap => "stroke_cap", Self::StrokeJoin => "stroke_join", Self::Underline => "underline", Self::Strikethrough => "strikethrough",
-            Self::StrokeStart => "stroke_start", Self::StrokeEnd => "stroke_end",
+            Self::StrokeStart => "stroke_start", Self::StrokeEnd => "stroke_end", Self::Baseline => "baseline",
         }
     }
 }
 impl std::fmt::Display for StyleField {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.name()) }
 }
-/// CSS outer box shadow. `blur` >= 0; `color` is #RRGGBB or #RRGGBBAA.
+/// CSS outer box shadow. `blur` >= 0; `color` is #RRGGBB or #RRGGBBAA. `x` and `y` are the offset in EMU.
+/// A shadow read from a file in a direction other than the four axes also carries that direction and distance, so the
+/// writer gives them back exactly: `direction_60000ths` in [0, 21600000) (clockwise from the x axis, OOXML `dir`) and
+/// `distance_emu` >= 0 (OOXML `dist`). Both are absent on older documents and on axis offsets, which need no angle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Shadow { pub x: i64, pub y: i64, pub blur: i64, pub spread: i64, pub color: String }
+pub struct Shadow {
+    pub x: i64,
+    pub y: i64,
+    pub blur: i64,
+    pub spread: i64,
+    pub color: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction_60000ths: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_emu: Option<i64>,
+}
 /// Linear gradient. `angle_millideg` follows CSS (0 = bottom to top, clockwise), in [0, 360000).
 /// v1.2: exactly two opaque stops.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -490,6 +1174,10 @@ pub struct GradientStop { pub pos_milli: u32, pub color: String }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VerticalAlign { Top, Middle, Bottom }
+/// Superscript or subscript placement of a run (`Style.baseline`, `StylePatch.baseline`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBaseline { Superscript, Subscript }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StrokeDash { Solid, Dashed, Dotted }
@@ -574,6 +1262,12 @@ pub struct NodeExt {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub condition: Option<ShowCondition>,
     /// Figure Diagram NodeKind::Text only: `Node.text` is a math source in this syntax (`figure_math::parse`).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub math: Option<MathSyntax>,
+    /// Clockwise rotation in millidegrees (degrees × 1000) about the node centre. Unset = no rotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub rotation_millidegrees: Option<i32>,
+    /// Mirrored left to right about the node centre. `false` is left out of JSON.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub flip_h: bool,
+    /// Mirrored top to bottom about the node centre. `false` is left out of JSON.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub flip_v: bool,
 }
 /// Syntax of a math node's source text. `tex_subset`: the TeX subset that `figure_math::parse` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -592,6 +1286,7 @@ impl NodeExt {
             ("repeat", self.repeat.is_some()),
             ("condition", self.condition.is_some()),
             ("math", self.math.is_some()),
+            ("rotation_millidegrees", self.rotation_millidegrees.is_some()), ("flip_h", self.flip_h), ("flip_v", self.flip_v),
         ]
         .into_iter().filter(|(_, set)| *set).map(|(name, _)| name).collect()
     }
@@ -823,6 +1518,29 @@ pub struct SlideDocument {
     pub pages: Vec<Page>, #[serde(default)] pub styles: BTreeMap<String, Style>,
     /// Theme values set by `SetTheme`, over the theme of the deck's package. A deck without theme edits omits the field.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub theme: Option<ThemePatch>,
+    /// The deck theme's font faces as the package has them. Read-only: the import sets it and no operation does. `theme`
+    /// holds the `SetTheme` edits over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub base_fonts: Option<ThemeFonts>,
+    /// The slide layouts the deck's slide masters list, read-only: the import sets them and no operation does.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub base_layouts: Vec<SlideLayoutInfo>,
+    /// The layout part each page uses, keyed by page id. A page without an entry keeps the layout its slide has.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub page_layouts: BTreeMap<Id, String>,
+}
+/// A slide layout of the deck: the part that holds it and the name its slide master gives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SlideLayoutInfo {
+    pub part: String,
+    pub name: String,
+}
+/// Font faces of a slide theme: the Latin and East Asian faces of the major (headings) and minor (body) fonts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThemeFonts {
+    #[serde(default)] pub major_latin: String,
+    #[serde(default)] pub minor_latin: String,
+    #[serde(default)] pub major_ea: String,
+    #[serde(default)] pub minor_ea: String,
 }
 /// Colour slots of a slide theme (`a:clrScheme`), in schema order.
 pub const THEME_COLOR_SLOTS: [&str; 12] =
@@ -970,10 +1688,84 @@ pub struct WebFile { pub content: String, pub sha256: String }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct WebDocument { pub entry: String, pub files: BTreeMap<String, WebFile> }
 
+/// How a section starts relative to the previous one (DOCX `w:sectPr/w:type`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SectionBreak {
+    /// On a new page (the default).
+    #[default]
+    NextPage,
+    /// On the same page as the end of the previous section.
+    Continuous,
+    /// On a new page, the next even-numbered page.
+    EvenPage,
+    /// On a new page, the next odd-numbered page.
+    OddPage,
+}
+impl SectionBreak {
+    pub fn is_next_page(&self) -> bool { *self == Self::NextPage }
+}
+
+/// Text columns of a section (DOCX `w:cols`). A `count` of 1 is a single column.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Columns {
+    pub count: u32,
+    /// Space between the columns (EMU) when the columns have equal width.
+    #[serde(default)]
+    pub spacing: i64,
+    /// Equal-width columns. When false, `widths` and `spacings` give each column.
+    #[serde(default = "columns_equal_width")]
+    pub equal_width: bool,
+    /// Explicit column widths (EMU), one per column, when the columns do not have equal width.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widths: Vec<i64>,
+    /// Explicit space after each column but the last (EMU), when the columns do not have equal width.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spacings: Vec<i64>,
+    /// A vertical line between the columns.
+    #[serde(default)]
+    pub separator: bool,
+}
+fn columns_equal_width() -> bool { true }
+impl Default for Columns {
+    fn default() -> Self { Self { count: 1, spacing: 0, equal_width: true, widths: Vec::new(), spacings: Vec::new(), separator: false } }
+}
+impl Columns {
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+}
+
+/// Space inside a table cell, per side (EMU). A side left `None` keeps the engine default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CellPadding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<i64>,
+}
+impl CellPadding {
+    pub fn is_empty(&self) -> bool { *self == Self::default() }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct PageSetup { pub size: Size, pub margin_left: i64, pub margin_top: i64, pub margin_right: i64, pub margin_bottom: i64 }
+pub struct PageSetup {
+    pub size: Size,
+    pub margin_left: i64,
+    pub margin_top: i64,
+    pub margin_right: i64,
+    pub margin_bottom: i64,
+    /// How the section starts relative to the previous one; a new page when absent.
+    #[serde(default, skip_serializing_if = "SectionBreak::is_next_page")]
+    pub section_break: SectionBreak,
+    /// The text columns of the section; one column when absent.
+    #[serde(default, skip_serializing_if = "Columns::is_default")]
+    pub columns: Columns,
+}
 impl Default for PageSetup {
-    fn default() -> Self { Self { size: Size::a4(), margin_left: 20 * EMU_PER_MM, margin_top: 20 * EMU_PER_MM, margin_right: 20 * EMU_PER_MM, margin_bottom: 20 * EMU_PER_MM } }
+    fn default() -> Self { Self { size: Size::a4(), margin_left: 20 * EMU_PER_MM, margin_top: 20 * EMU_PER_MM, margin_right: 20 * EMU_PER_MM, margin_bottom: 20 * EMU_PER_MM, section_break: SectionBreak::default(), columns: Columns::default() } }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TextRun { pub id: Id, pub text: String, #[serde(default)] pub style: Style, #[serde(default)] pub protected: bool }
@@ -984,20 +1776,61 @@ pub struct ParagraphFormat {
     /// The paragraph starts a new page. `false` is left out of JSON, so existing documents keep their bytes and digests.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub page_break_before: bool,
-    /// Proportional line spacing in percent of the largest font size (HWP and HWPX PERCENT). When set it decides the
-    /// spacing and `line_spacing` holds the pitch derived from it. `None` is left out of JSON, so existing documents keep
-    /// their bytes and digests: no proportional spacing, or 100 percent (single); a new paragraph or table cell without
-    /// it takes the document's base proportional spacing. Edit requests take 1..=1000; DOCX and Slides refuse it.
+    /// Proportional line spacing in percent of the largest font size (HWP and HWPX PERCENT). DOCX automatic multiples
+    /// (`w:lineRule="auto"`) take percent of the natural single-line height of the largest font instead (its ascent,
+    /// descent and line gap, as Word sets a multiple). When set it decides the spacing and `line_spacing` holds the
+    /// pitch derived from it. `None`
+    /// is left out of JSON, so existing documents keep their bytes and digests: no proportional spacing, or 100 percent
+    /// (single); a new paragraph or table cell without it takes the document's base proportional spacing. Edit requests
+    /// take 1..=1000; Slides refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_spacing_percent: Option<u32>,
+    /// Left indent in EMU, from the left margin to the text. `0` is left out of JSON.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub left_indent: i64,
+    /// Right indent in EMU, from the text to the right margin. `0` is left out of JSON.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub right_indent: i64,
+    /// List membership (bullet or number). `None` is left out of JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<ParagraphList>,
 }
 impl Default for ParagraphFormat {
-    fn default() -> Self { Self { align: "left".into(), space_before: 0, space_after: 6 * EMU_PER_PT, line_spacing: 0, indent: 0, page_break_before: false, line_spacing_percent: None } }
+    fn default() -> Self { Self { align: "left".into(), space_before: 0, space_after: 6 * EMU_PER_PT, line_spacing: 0, indent: 0, page_break_before: false, line_spacing_percent: None, left_indent: 0, right_indent: 0, list: None } }
+}
+/// Serde skip test for the zero indents (`ParagraphFormat.left_indent`, `right_indent`).
+fn is_zero_i64(value: &i64) -> bool { *value == 0 }
+fn is_zero_u32(value: &u32) -> bool { *value == 0 }
+fn is_zero_u16(value: &u16) -> bool { *value == 0 }
+/// A paragraph's list membership: the marker kind, its nesting level, and an optional marker text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ParagraphList {
+    pub kind: TextListKind,
+    /// Nesting depth, counted from 0.
+    pub level: u8,
+    /// Marker text (a bullet glyph or a number format). `None` = engine default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Paragraph { pub id: Id, pub runs: Vec<TextRun>, #[serde(default)] pub style_ref: Option<String>, #[serde(default)] pub format: ParagraphFormat }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct TableCell { pub id: Id, pub blocks: Vec<FlowBlock>, pub column_span: u32, pub row_span: u32 }
+pub struct TableCell {
+    pub id: Id,
+    pub blocks: Vec<FlowBlock>,
+    pub column_span: u32,
+    pub row_span: u32,
+    /// Background colour as `#RRGGBB`; absent when the cell has no fill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    /// `top`, `center` or `bottom`; absent when the content sits at the top.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_align: Option<String>,
+    /// Space inside the cell; a side left unset keeps the engine default.
+    #[serde(default, skip_serializing_if = "CellPadding::is_empty")]
+    pub padding: CellPadding,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Table { pub id: Id, pub column_widths: Vec<i64>, pub rows: Vec<Vec<TableCell>>, #[serde(default)] pub style: Style }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -1147,6 +1980,7 @@ pub struct ChangeSet {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    EditOfficeObject { object_id: Id, edit: OfficeEdit },
     ReplaceText { range: TextRange, text: String },
     SetText { node_id: Id, text: String },
     SetStyle { node_ids: Vec<Id>, patch: StylePatch },
@@ -1161,6 +1995,9 @@ pub enum Operation {
     InsertFlowBlock { section_id: Id, index: u32, block: FlowBlock },
     InsertPage { index: u32, page: Page },
     RemovePage { page_id: Id },
+    /// Copies the page `page_id` to position `index`. The copy's id and node ids are derived from the originals
+    /// (`<id>-copy`, numbered when taken), so the same operation always gives the same ids. Slides only.
+    DuplicatePage { page_id: Id, index: u32 },
     ReorderPages { page_ids: Vec<Id> },
     SetPageNotes { page_id: Id, notes: String },
     /// Replaces one page's complete board-memo list from an expected snapshot.
@@ -1264,6 +2101,15 @@ pub enum Operation {
     SetZOrder { node_id: Id, index: u32 },
     /// v1.2: NodeExt appearance fields; None = unchanged.
     SetNodeAppearance { node_ids: Vec<Id>, image_fit: Option<ImageFit>, locked: Option<bool> },
+    /// Sets one node's complete rotation and mirroring. `rotation_millidegrees` is clockwise about the node centre;
+    /// None = no rotation. Slides only in this release; the other engines refuse it. Intent: design.
+    SetNodeTransform {
+        node_id: Id,
+        #[serde(deserialize_with = "required_nullable")] #[schemars(schema_with = "nullable_schema::<i32>")]
+        rotation_millidegrees: Option<i32>,
+        #[serde(default)] flip_h: bool,
+        #[serde(default)] flip_v: bool,
+    },
     /// Non-destructively sets or clears a Canvas image crop in source pixels; asset hash guards stale crop edits.
     SetCanvasImageCrop { node_id: Id, expected_asset_sha256: String, crop_pixel_rect: Option<PixelRect> },
     /// Replaces a Canvas Path node's path (commands and view box). The current path must equal `expected`, or the change is
@@ -1286,6 +2132,8 @@ pub enum Operation {
     },
     /// v1.2: `name` None clears the page name.
     RenamePage { page_id: Id, name: Option<String> },
+    /// Points a slide at one of `SlideDocument.base_layouts`, by the layout's part name.
+    SetPageLayout { page_id: Id, layout: String },
     /// Marks a Canvas page as a component source, or unmarks it when role is None.
     SetPageRole { page_id: Id, role: Option<PageRole> },
     /// Creates a materialized Group instance of a component page.
@@ -1319,24 +2167,118 @@ impl Operation {
             Self::SetStyle { .. } | Self::SetTextStyleRange { .. } | Self::SetNamedStyle { .. } | Self::SetGeometry { .. }
             | Self::SetParagraphFormat { .. } | Self::SetPageSetup { .. } | Self::SetTableDimensions { .. }
             | Self::ArrangePanels { .. } | Self::SetLayout { .. } | Self::SetAxisTicks { .. } | Self::SetVariantStyle { .. }
-            | Self::SetPageSize { .. } | Self::SetNodeAppearance { .. } | Self::SetCanvasImageCrop { .. }
+            | Self::SetPageSize { .. } | Self::SetNodeAppearance { .. } | Self::SetNodeTransform { .. } | Self::SetCanvasImageCrop { .. }
             | Self::SetCanvasTableColumnWidths { .. } | Self::SetPlotDisplay { .. } | Self::SetCanvasPageGuides { .. }
             | Self::SetFigureImageTransform { .. } | Self::SetTheme { .. } => Intent::Design,
             Self::PutToken { .. } | Self::RemoveToken { .. } | Self::SetTokenMode { .. }
             | Self::BindToken { .. } | Self::UnbindToken { .. } => Intent::Design,
             Self::SetPlot { .. } | Self::PutDataset { .. } | Self::SetFigureImageCalibration { .. } => Intent::Data,
+            Self::EditOfficeObject { edit: OfficeEdit::ColumnWidth{..} | OfficeEdit::RowHeight{..} | OfficeEdit::CellFormat{..} | OfficeEdit::FreezePanes{..}
+                | OfficeEdit::SetRowsHidden{..} | OfficeEdit::SetColumnsHidden{..}
+                | OfficeEdit::CellIndent{..} | OfficeEdit::CellUnderline{..}, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::ClearCells { what: ClearCellsWhat::Formats, .. } | OfficeEdit::SetBorders { .. }, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::SetAutoFilter{..} | OfficeEdit::ApplyFilter{..} | OfficeEdit::ClearFilter{..} | OfficeEdit::ReapplyFilter{..}, .. } => Intent::Data,
+            Self::EditOfficeObject { edit: OfficeEdit::ChartValue{..} | OfficeEdit::SetCalcMode{..} | OfficeEdit::Recalculate{..} | OfficeEdit::AddDefinedName{..} | OfficeEdit::EditDefinedName{..} | OfficeEdit::DeleteDefinedName{..} | OfficeEdit::CreateNamesFromSelection{..}, .. } => Intent::Data,
+            Self::EditOfficeObject { edit: OfficeEdit::AddConditionalFormat { .. } | OfficeEdit::EditConditionalFormat { .. } | OfficeEdit::DeleteConditionalFormat { .. }
+                | OfficeEdit::MoveConditionalFormat { .. } | OfficeEdit::ClearConditionalFormats { .. } | OfficeEdit::SetDataBarOptions { .. }, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::SetDataValidation { .. } | OfficeEdit::ClearDataValidation { .. }, .. } => Intent::Data,
+            Self::EditOfficeObject { edit: OfficeEdit::PivotCreate { .. } | OfficeEdit::PivotSetSpec { .. } | OfficeEdit::PivotSetSource { .. } | OfficeEdit::PivotRefresh { .. } | OfficeEdit::PivotDelete { .. }, .. } => Intent::Data,
+            // Content: the edits that write, move, insert or remove cell contents. A sort (SortRange) and a clear of everything
+            // (ClearCells All) also move or clear cell formats: `intents` adds Design for them (`OfficeEdit::further_intents`).
+            Self::EditOfficeObject { edit: OfficeEdit::CopyRange { .. } | OfficeEdit::MoveRange { .. } | OfficeEdit::AutoFill { .. } | OfficeEdit::SetSheetVisibility { .. } | OfficeEdit::SetCellText { .. }
+                | OfficeEdit::ClearCells { what: ClearCellsWhat::All | ClearCellsWhat::Contents, .. } | OfficeEdit::SortRange { .. }
+                | OfficeEdit::TableText { .. } | OfficeEdit::Merge { .. } | OfficeEdit::Split { .. } | OfficeEdit::InsertRows { .. }
+                | OfficeEdit::DeleteRows { .. } | OfficeEdit::InsertColumns { .. } | OfficeEdit::DeleteColumns { .. }
+                | OfficeEdit::InsertCells { .. } | OfficeEdit::DeleteCells { .. } | OfficeEdit::RunMacro { .. }, .. } => Intent::Content,
+            Self::EditOfficeObject { edit: OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. } | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. }, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::SetPageSetup { .. } | OfficeEdit::InsertPageBreak { .. } | OfficeEdit::RemovePageBreak { .. }
+                | OfficeEdit::SetPrintArea { .. } | OfficeEdit::SetPrintTitles { .. }, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::SetSheetView { .. } | OfficeEdit::SetWindowSplit { .. } | OfficeEdit::PaintFormats { .. }
+                | OfficeEdit::ApplyCellStyle { .. } | OfficeEdit::AddCellStyle { .. } | OfficeEdit::EditCellStyle { .. } | OfficeEdit::DeleteCellStyle { .. }
+                | OfficeEdit::RenameCellStyle { .. } | OfficeEdit::SetTableStyle { .. } | OfficeEdit::SetTableTotalsRow { .. } | OfficeEdit::SetTableHeaderRow { .. } | OfficeEdit::SetTableFilterButton { .. }
+                | OfficeEdit::IgnoreErrors { .. } | OfficeEdit::ResetIgnoredErrors, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::CreateTable { .. } | OfficeEdit::ResizeTable { .. } | OfficeEdit::SetTableTotal { .. }
+                | OfficeEdit::ConvertTableToRange { .. } | OfficeEdit::RenameTable { .. }, .. } => Intent::Data,
+            Self::EditOfficeObject { edit: OfficeEdit::SetTableCalculatedColumn { .. }, .. } => Intent::Data,
+            // Data > Sort, Remove Duplicates, Subtotals and Text to Columns: Data edits. They also write or move cell contents or
+            // formats; `intents` adds what they need (`OfficeEdit::further_intents`).
+            Self::EditOfficeObject { edit: OfficeEdit::SortRangeKeys { .. } | OfficeEdit::RemoveDuplicates { .. } | OfficeEdit::Subtotal { .. }
+                | OfficeEdit::TextToColumns { .. }, .. } => Intent::Data,
+            // Data > Group and Ungroup, Outline > Show levels: they change which rows or columns are visible and their outline levels, as
+            // hiding rows does (SetRowsHidden), and write no cell contents: Design.
+            // Review > Protect and Unprotect Sheet or Workbook: they set or remove the lock settings of the file (sheetProtection,
+            // workbookProtection). Cells and data stay as they are (see ProtectSheet): Design, like the other sheet settings.
+            Self::EditOfficeObject { edit: OfficeEdit::OutlineGroup { .. } | OfficeEdit::OutlineShowLevels { .. } | OfficeEdit::ProtectSheet { .. }
+                | OfficeEdit::UnprotectSheet { .. } | OfficeEdit::ProtectWorkbook { .. } | OfficeEdit::UnprotectWorkbook { .. }, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::ReplaceText { .. }, .. } => Intent::Content,
             Self::ReplaceText { .. } | Self::SetText { .. } | Self::AddNode { .. } | Self::RemoveNode { .. } | Self::InsertFlowBlock { .. }
-            | Self::InsertPage { .. } | Self::RemovePage { .. } | Self::ReorderPages { .. } | Self::SetPageNotes { .. }
+            | Self::InsertPage { .. } | Self::RemovePage { .. } | Self::DuplicatePage { .. } | Self::ReorderPages { .. } | Self::SetPageNotes { .. }
             | Self::SetCanvasBoardMemos { .. }
             | Self::SetCanvasPageSections { .. }
             | Self::ConnectDiagram { .. } | Self::AddDiagramNode { .. } | Self::AddPanel { .. } | Self::RemovePanel { .. }
             | Self::ReorderPanels { .. } | Self::SetCaption { .. } | Self::PutEvidence { .. } | Self::SetAxisLabel { .. }
             | Self::SetPanelLabel { .. } | Self::UpdateFigureLink { .. } | Self::SetInteraction { .. } | Self::SetInteractions { .. } | Self::ReplaceWebSource { .. }
             | Self::MappedWebEdit { .. } | Self::MoveNode { .. } | Self::SetZOrder { .. } | Self::SetNodeInfo { .. } | Self::ReplaceImageAsset { .. } | Self::SetNodeList { .. }
-            | Self::SetCanvasTableStructure { .. } | Self::RenamePage { .. } | Self::SetPageRole { .. }
+            | Self::SetCanvasTableStructure { .. } | Self::RenamePage { .. } | Self::SetPageRole { .. } | Self::SetPageLayout { .. }
             | Self::InstantiateComponent { .. } | Self::DetachInstance { .. }
             | Self::SetDiagramProvenance { .. } | Self::SetCommonLegend { .. } | Self::SetFigureVisualReview { .. }
             | Self::SetNodePath { .. } | Self::SetGroupRepeat { .. } | Self::SetGroupCondition { .. } => Intent::Content,
+        }
+    }
+    /// Every intent a change set must allow for this operation: `intent()`, plus the further intents of the edit (see
+    /// `OfficeEdit::further_intents`): Content for the table edits and data tools that write cell contents, and Design for the
+    /// edits that write, move or clear cell formats. This is the only statement of what an operation needs.
+    pub fn intents(&self) -> BTreeSet<Intent> {
+        let mut intents = BTreeSet::from([self.intent()]);
+        if let Self::EditOfficeObject { edit, .. } = self {
+            intents.extend(edit.further_intents().iter().copied());
+        }
+        intents
+    }
+}
+
+impl OfficeEdit {
+    /// The intents an edit needs besides its `Operation::intent`. Content: the edit writes cell contents (a table's header or totals
+    /// row, its cells or name, a table created or filtered with a header row, and the data tools that write or remove cells). Design:
+    /// the edit writes or clears cell formats in place, or moves rows in place (a sort, a move, a copy of formats, clearing everything,
+    /// a fill, a removal of duplicate rows, a text split that sets number formats, and a subtotal's outline levels). An insert or a
+    /// delete of rows, columns or cells only shifts cells: Content. Every variant is listed (no wildcard): a new edit must choose.
+    fn further_intents(&self) -> &'static [Intent] {
+        match self {
+            OfficeEdit::SortRange { .. } | OfficeEdit::MoveRange { .. } | OfficeEdit::AutoFill { .. } | OfficeEdit::ClearCells { what: ClearCellsWhat::All, .. }
+            | OfficeEdit::CopyRange { mode: CopyMode::All | CopyMode::Formats, .. } => &[Intent::Design],
+            OfficeEdit::SortRangeKeys { .. } | OfficeEdit::Subtotal { .. } | OfficeEdit::RemoveDuplicates { .. } | OfficeEdit::TextToColumns { .. } => &[Intent::Content, Intent::Design],
+            OfficeEdit::SetTableHeaderRow { .. } | OfficeEdit::SetTableTotalsRow { .. } | OfficeEdit::SetTableTotal { .. }
+            | OfficeEdit::ResizeTable { .. } | OfficeEdit::ConvertTableToRange { .. } | OfficeEdit::RenameTable { .. }
+            | OfficeEdit::SetTableCalculatedColumn { .. }
+            | OfficeEdit::SetTableFilterButton { visible: true, .. } | OfficeEdit::CreateTable { header: true, .. } => &[Intent::Content],
+            OfficeEdit::SetSheetVisibility { .. } | OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. }
+            | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. }
+            | OfficeEdit::ClearCells { what: ClearCellsWhat::Contents | ClearCellsWhat::Formats, .. }
+            | OfficeEdit::OutlineGroup { .. } | OfficeEdit::OutlineShowLevels { .. } | OfficeEdit::ProtectSheet { .. }
+            | OfficeEdit::UnprotectSheet { .. } | OfficeEdit::ProtectWorkbook { .. } | OfficeEdit::UnprotectWorkbook { .. }
+            | OfficeEdit::CopyRange { mode: CopyMode::Values, .. } | OfficeEdit::SetBorders { .. }
+            | OfficeEdit::TableText { .. } | OfficeEdit::Merge { .. } | OfficeEdit::Split { .. }
+            | OfficeEdit::ColumnWidth { .. } | OfficeEdit::RowHeight { .. } | OfficeEdit::SetRowsHidden { .. } | OfficeEdit::SetColumnsHidden { .. }
+            | OfficeEdit::InsertRows { .. } | OfficeEdit::DeleteRows { .. } | OfficeEdit::InsertColumns { .. } | OfficeEdit::DeleteColumns { .. }
+            | OfficeEdit::FreezePanes { .. } | OfficeEdit::CellFormat { .. } | OfficeEdit::CellIndent { .. } | OfficeEdit::CellUnderline { .. }
+            | OfficeEdit::InsertCells { .. } | OfficeEdit::DeleteCells { .. }
+            | OfficeEdit::SetAutoFilter { .. } | OfficeEdit::ApplyFilter { .. } | OfficeEdit::ClearFilter { .. } | OfficeEdit::ReapplyFilter { .. }
+            | OfficeEdit::ChartValue { .. } | OfficeEdit::RunMacro { .. }
+            | OfficeEdit::SetPageSetup { .. } | OfficeEdit::InsertPageBreak { .. } | OfficeEdit::RemovePageBreak { .. }
+            | OfficeEdit::SetPrintArea { .. } | OfficeEdit::SetPrintTitles { .. }
+            | OfficeEdit::AddConditionalFormat { .. } | OfficeEdit::EditConditionalFormat { .. } | OfficeEdit::DeleteConditionalFormat { .. }
+            | OfficeEdit::MoveConditionalFormat { .. } | OfficeEdit::ClearConditionalFormats { .. } | OfficeEdit::SetDataBarOptions { .. }
+            | OfficeEdit::SetDataValidation { .. } | OfficeEdit::ClearDataValidation { .. } | OfficeEdit::SetCellText { .. }
+            | OfficeEdit::SetCalcMode { .. } | OfficeEdit::Recalculate { .. } | OfficeEdit::AddDefinedName { .. }
+            | OfficeEdit::EditDefinedName { .. } | OfficeEdit::DeleteDefinedName { .. } | OfficeEdit::CreateNamesFromSelection { .. }
+            | OfficeEdit::PivotCreate { .. } | OfficeEdit::PivotSetSpec { .. } | OfficeEdit::PivotSetSource { .. }
+            | OfficeEdit::PivotRefresh { .. } | OfficeEdit::PivotDelete { .. }
+            | OfficeEdit::SetSheetView { .. } | OfficeEdit::SetWindowSplit { .. } | OfficeEdit::PaintFormats { .. }
+            | OfficeEdit::ApplyCellStyle { .. } | OfficeEdit::AddCellStyle { .. } | OfficeEdit::EditCellStyle { .. }
+            | OfficeEdit::DeleteCellStyle { .. } | OfficeEdit::RenameCellStyle { .. } | OfficeEdit::SetTableStyle { .. }
+            | OfficeEdit::ReplaceText { .. } | OfficeEdit::IgnoreErrors { .. } | OfficeEdit::ResetIgnoredErrors { .. }
+            | OfficeEdit::SetTableFilterButton { visible: false, .. } | OfficeEdit::CreateTable { header: false, .. } => &[],
         }
     }
 }
@@ -1405,6 +2347,15 @@ pub enum Editability { None, Vector, Objects, NativeData }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RenderProfile { pub dpi: u32, pub transparent: bool }
 impl Default for RenderProfile { fn default() -> Self { Self { dpi: 144, transparent: false } } }
+/// `render.chart` (the desktop's grid and chart sheet): one chart drawing of a workbook as a PNG of the chart's own size. `sheet`
+/// and `drawing` are zero-based indices into the workbook at `expected_revision`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ChartImageRequest {
+    pub artifact_id: Id, pub expected_revision: Revision, pub sheet: u32, pub drawing: u32, #[serde(default)] pub profile: RenderProfile,
+}
+/// The answer of `render.chart`: the PNG in `asset`, drawn from the workbook at `revision`.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct ChartImage { pub revision: Revision, pub asset: AssetRef }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ExportRequest {
     pub artifact_id: Id, pub expected_revision: Revision, pub format: String, pub required_editability: Editability, #[serde(default)] pub allowed_losses: Vec<String>, #[serde(default)] pub profile: RenderProfile, #[serde(default)] pub page_indices: Option<Vec<u32>>,
@@ -1466,7 +2417,23 @@ pub enum Primitive {
     Path { node_id: Id, bounds: Rect, path: PathSpec, style: Style },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct RenderPage { pub id: Id, pub page_index: u32, pub size: Size, pub primitives: Vec<Primitive>, pub source_map: Vec<SourceRegion> }
+pub struct RenderPage {
+    pub id: Id, pub page_index: u32, pub size: Size, pub primitives: Vec<Primitive>, pub source_map: Vec<SourceRegion>,
+    /// Nodes rotated or mirrored about the centre of their bounds. Empty (left out of JSON) on a page without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_transforms: Vec<NodeTransform>,
+}
+/// Rotation and mirroring of one node's primitives. The renderer applies the mirror first, then the clockwise rotation, both
+/// about the centre of `bounds` (page EMU). A node with neither has no entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeTransform {
+    pub node_id: Id,
+    pub bounds: Rect,
+    /// Clockwise, in millidegrees (degrees × 1000).
+    pub rotation_millidegrees: i32,
+    pub flip_h: bool,
+    pub flip_v: bool,
+}
 /// A clickable node region for formats that write link annotations; bounds use absolute page EMU.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SceneLink {
@@ -1597,6 +2564,13 @@ pub trait RenderProvider: Send + Sync {
 }
 pub struct EngineContext<'a> { pub assets: &'a dyn AssetStore, pub renderer: &'a dyn RenderProvider }
 pub trait EngineAdapter: Send + Sync {
+    fn office_objects(&self, _artifact: &Artifact, _context: &EngineContext<'_>) -> DltResult<Vec<OfficeObject>> {
+        Err(DltError::unsupported("this artifact has no native Office objects"))
+    }
+    /// One query of 수식 계산 (`artifact.inspect` with `evaluate_step`). Read only.
+    fn evaluate_step(&self, _artifact: &Artifact, _context: &EngineContext<'_>, _request: &WorkbookEvaluateStep) -> DltResult<WorkbookEvaluateStepResult> {
+        Err(DltError::unsupported("this artifact has no formula steps"))
+    }
     fn id(&self) -> &'static str;
     fn kinds(&self) -> Vec<ArtifactKind>;
     fn create(&self, request: &CreateRequest, context: &EngineContext<'_>) -> DltResult<Artifact>;
@@ -1916,6 +2890,39 @@ mod tests {
         assert!(serde_json::from_value::<Operation>(serde_json::json!({"op":"set_text","node_id":"n","text":"x","unexpected":true})).is_err());
         assert_eq!(Operation::PutDataset { dataset: Dataset { id: "d".into(), version_hash: "h".into(), original_asset_hash: "s".into(), origin: "user".into(), columns: vec![], rows: vec![], derived_from: None, transforms: vec![] } }.intent(), Intent::Data);
     }
+    #[test] fn v13_fields_are_left_out_of_json_while_unset_and_round_trip() {
+        assert_eq!(serde_json::to_value(Style::default()).unwrap().get("baseline"), None, "an unset baseline adds no style JSON");
+        let plain = serde_json::to_value(ParagraphFormat::default()).unwrap();
+        assert!(["left_indent", "right_indent", "list"].iter().all(|key| plain.get(*key).is_none()), "unset paragraph fields add no JSON");
+        assert_eq!(serde_json::to_value(NodeExt::default()).unwrap(), serde_json::json!({}), "unset rotation and flips add no node JSON");
+
+        let format = ParagraphFormat { left_indent: 457_200, list: Some(ParagraphList { kind: TextListKind::Numbered, level: 1, marker: None }), ..ParagraphFormat::default() };
+        let value = serde_json::to_value(&format).unwrap();
+        assert_eq!(value["left_indent"], 457_200);
+        assert!(value.get("right_indent").is_none(), "a zero right indent is left out");
+        assert_eq!(value["list"], serde_json::json!({"kind": "numbered", "level": 1}));
+        let back: ParagraphFormat = serde_json::from_value(value).unwrap();
+        assert_eq!((back.left_indent, back.right_indent), (457_200, 0));
+        assert_eq!(back.list.map(|list| (list.kind, list.level, list.marker)), Some((TextListKind::Numbered, 1, None)));
+
+        let mut ext = NodeExt { rotation_millidegrees: Some(-90_000), flip_v: true, ..NodeExt::default() };
+        assert_eq!(serde_json::to_value(&ext).unwrap(), serde_json::json!({"rotation_millidegrees": -90_000, "flip_v": true}));
+        ext.flip_h = true;
+        assert_eq!(ext.set_fields(), ["rotation_millidegrees", "flip_h", "flip_v"]);
+    }
+    #[test] fn baseline_is_a_v12_style_field_that_a_patch_sets_and_clears_but_not_both() {
+        let patch = StylePatch { baseline: Some(TextBaseline::Superscript), ..StylePatch::default() };
+        assert!(patch.set_fields().contains(&StyleField::Baseline));
+        assert_eq!((StyleField::Baseline.name(), StyleField::Baseline.is_v12()), ("baseline", true));
+        let mut style = Style::default();
+        patch.apply(&mut style);
+        assert_eq!(style.baseline, Some(TextBaseline::Superscript));
+        assert!(style.non_default_v12_fields().contains(&StyleField::Baseline));
+        StylePatch { clear: [StyleField::Baseline].into_iter().collect(), ..StylePatch::default() }.apply(&mut style);
+        assert_eq!(style.baseline, None);
+        let both = StylePatch { baseline: Some(TextBaseline::Subscript), clear: [StyleField::Baseline].into_iter().collect(), ..StylePatch::default() };
+        assert!(both.check().unwrap_err().message.contains("baseline"));
+    }
     #[test] fn canvas_image_crop_is_a_design_operation_with_an_explicit_reset() {
         let crop = PixelRect { x: 4, y: 6, width: 20, height: 30 };
         let set = Operation::SetCanvasImageCrop {
@@ -1982,5 +2989,698 @@ mod tests {
         assert_eq!(grapheme_to_scalar(text, 3).unwrap(), 4);
         assert_eq!(grapheme_to_byte(text, 4).unwrap(), text.len());
         assert!(grapheme_to_byte(text, 5).is_err());
+    }
+}
+
+/// Print settings of one worksheet (X5-E): the `pageSetup`, `pageMargins`, `headerFooter`, `printOptions`, `rowBreaks` and
+/// `colBreaks` parts of the sheet, and its print area and print titles (workbook defined names). Units follow OOXML: margins
+/// and header/footer offsets in inches, scale in percent. `Default` is Excel's default for a new sheet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WorkbookPageSetup {
+    /// OOXML `paperSize` code: 1 Letter, 3 Tabloid, 5 Legal, 8 A3, 9 A4, 11 A5, 12 B4 (JIS), 13 B5 (JIS).
+    pub paper_size: u32,
+    /// `portrait` or `landscape`.
+    pub orientation: String,
+    /// Scale in percent, 10..=400. Used when `fit_to_page` is false.
+    pub scale: u32,
+    /// Fit to `fit_to_width` by `fit_to_height` pages. 0 in one direction = no limit in that direction.
+    pub fit_to_page: bool,
+    pub fit_to_width: u32,
+    pub fit_to_height: u32,
+    pub margins: WorkbookPageMargins,
+    pub center_horizontally: bool,
+    pub center_vertically: bool,
+    pub print_gridlines: bool,
+    pub print_headings: bool,
+    /// `first_page_number` applies only when `use_first_page_number` is true; otherwise numbering starts at 1.
+    pub use_first_page_number: bool,
+    pub first_page_number: u32,
+    /// A1 reference(s) separated by commas, for example `A1:F20`. `None` = the used range.
+    pub print_area: Option<String>,
+    /// Rows repeated at the top of every page, for example `1:2`. `None` = none.
+    pub print_title_rows: Option<String>,
+    /// Columns repeated at the left of every page, for example `A:B`. `None` = none.
+    pub print_title_columns: Option<String>,
+    pub header: WorkbookHeaderFooter,
+    pub footer: WorkbookHeaderFooter,
+    /// Manual row breaks: each value is the 1-based row that starts a new page.
+    pub row_breaks: Vec<u32>,
+    /// Manual column breaks: each value is the 1-based column that starts a new page.
+    pub column_breaks: Vec<u32>,
+}
+
+impl Default for WorkbookPageSetup {
+    fn default() -> Self {
+        Self {
+            paper_size: 9,
+            orientation: "portrait".into(),
+            scale: 100,
+            fit_to_page: false,
+            fit_to_width: 1,
+            fit_to_height: 1,
+            margins: WorkbookPageMargins::default(),
+            center_horizontally: false,
+            center_vertically: false,
+            print_gridlines: false,
+            print_headings: false,
+            use_first_page_number: false,
+            first_page_number: 1,
+            print_area: None,
+            print_title_rows: None,
+            print_title_columns: None,
+            header: WorkbookHeaderFooter::default(),
+            footer: WorkbookHeaderFooter::default(),
+            row_breaks: Vec::new(),
+            column_breaks: Vec::new(),
+        }
+    }
+}
+
+/// Page margins in inches (OOXML `pageMargins`). `Default` is Excel's "Normal" preset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WorkbookPageMargins {
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub bottom: f64,
+    pub header: f64,
+    pub footer: f64,
+}
+
+impl Default for WorkbookPageMargins {
+    fn default() -> Self {
+        Self { left: 0.7, right: 0.7, top: 0.75, bottom: 0.75, header: 0.3, footer: 0.3 }
+    }
+}
+
+/// One header or footer as three sections (`&L`, `&C`, `&R`), each with OOXML header codes such as `&P`, `&N`, `&D`, `&F`, `&A`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WorkbookHeaderFooter {
+    pub left: String,
+    pub center: String,
+    pub right: String,
+}
+
+/// One `conditionalFormatting` block of a worksheet (X5-E): its rules apply to the cells of `ranges` (A1 references).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookConditionalFormat {
+    pub ranges: Vec<String>,
+    pub rules: Vec<WorkbookCfRule>,
+}
+
+/// One conditional-format rule. A lower `priority` is evaluated first (Excel's order). `stop_if_true` ends evaluation for
+/// the cell after this rule matches. `format` is the differential format applied on a match; a colour scale, data bar or
+/// icon set rule has no `format`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookCfRule {
+    pub priority: u32,
+    pub stop_if_true: bool,
+    pub kind: WorkbookCfKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<WorkbookDxf>,
+}
+
+/// A differential format (`dxf`): only the properties it sets change the cell. Colours are `#RRGGBB`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct WorkbookDxf {
+    #[serde(skip_serializing_if = "Option::is_none")] pub fill: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub font_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub bold: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub italic: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")] pub strikethrough: Option<bool>,
+}
+
+/// What a rule tests (`cfRule/@type`). Operators keep their OOXML spelling.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkbookCfKind {
+    /// `cellIs`. `operator` is one of `lessThan`, `lessThanOrEqual`, `equal`, `notEqual`, `greaterThanOrEqual`,
+    /// `greaterThan`, `between`, `notBetween`. `formulas` holds one or two operands: numbers, quoted text, or references.
+    CellIs { operator: String, formulas: Vec<String> },
+    /// `containsText`, `notContainsText`, `beginsWith` or `endsWith` with the search `text` (case-insensitive).
+    Text { operator: String, text: String },
+    /// `expression`: a formula that is true for the cell, such as `$B2>10`. Relative references are relative to the top-left
+    /// cell of the first range.
+    Expression { formula: String },
+    /// `top10`: the `rank` highest values, or the lowest when `bottom`. `percent` reads `rank` as a percentage of the cells.
+    TopBottom { bottom: bool, percent: bool, rank: u32 },
+    /// `aboveAverage`: values above the average (below when `above` is false). `equal_average` includes values equal to it.
+    /// `std_dev` is the deviation count, 0 when unset.
+    AboveAverage { above: bool, equal_average: bool, std_dev: u32 },
+    /// `duplicateValues` (`unique` false) or `uniqueValues` (`unique` true).
+    Duplicate { unique: bool },
+    /// `colorScale`: 2 or 3 threshold `points` with their `colors` (`#RRGGBB`), in the same order.
+    ColorScale { points: Vec<WorkbookCfPoint>, colors: Vec<String> },
+    /// `dataBar`: a bar from `min` to `max` in `color`. `show_value` false hides the number.
+    DataBar { min: WorkbookCfPoint, max: WorkbookCfPoint, color: String, show_value: bool },
+    /// `iconSet`: the icon set name (such as `3TrafficLights1`), one threshold per icon (lowest first), `reverse` flips
+    /// the icon order, `show_value` false hides the number. `3Stars`, `3Triangles` and `5Boxes` are Excel 2010 sets, written in
+    /// the x14 part of the worksheet.
+    IconSet { set: String, points: Vec<WorkbookCfPoint>, reverse: bool, show_value: bool },
+    /// `timePeriod`: dates relative to today. `period` is one of `today`, `yesterday`, `tomorrow`, `last7Days`, `thisWeek`,
+    /// `lastWeek`, `nextWeek`, `thisMonth`, `lastMonth`, `nextMonth` (Excel's spelling).
+    TimePeriod { period: String },
+}
+
+/// A threshold (`cfvo`). `kind` is `min`, `max`, `num`, `percent`, `percentile` or `formula`. `value` is the number or the
+/// formula text, and is empty for `min` and `max`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookCfPoint {
+    pub kind: String,
+    pub value: String,
+}
+
+/// The Excel 2010 options of a data bar (X5-C), written in the `x14:dataBar` entry. The defaults are Excel's: a gradient fill,
+/// no border, the positive colour for negative bars and no axis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkbookDataBarOptions {
+    /// `true` for a gradient fill, `false` for a solid fill.
+    pub gradient: bool,
+    /// The border colour (`#RRGGBB`). `None` draws no border.
+    pub border_color: Option<String>,
+    /// Where the axis is drawn.
+    pub axis: WorkbookDataBarAxis,
+    /// The axis colour (`#RRGGBB`), used when the axis is drawn. Excel draws black when unset.
+    pub axis_color: Option<String>,
+    /// The fill of negative bars (`#RRGGBB`). `None` uses the positive colour.
+    pub negative_fill_color: Option<String>,
+    /// The border of negative bars (`#RRGGBB`). `None` uses the positive border colour.
+    pub negative_border_color: Option<String>,
+}
+
+impl Default for WorkbookDataBarOptions {
+    fn default() -> Self {
+        Self { gradient: true, border_color: None, axis: WorkbookDataBarAxis::NoAxis, axis_color: None, negative_fill_color: None, negative_border_color: None }
+    }
+}
+
+/// The axis of a data bar: `auto` (Excel places it where negative values need it), `middle` (the middle of the cell) or `none`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum WorkbookDataBarAxis {
+    #[serde(rename = "auto")]
+    Automatic,
+    #[serde(rename = "middle")]
+    Midpoint,
+    #[default]
+    #[serde(rename = "none")]
+    NoAxis,
+}
+
+/// One `dataValidation` element of a worksheet (X5-C): the rule applies to the cells of `ranges` (A1 references).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookDataValidation {
+    pub ranges: Vec<String>,
+    pub rule: WorkbookValidation,
+}
+
+/// A data validation rule, as in Excel's Data Validation dialog. `ignore_blank` lets a blank cell pass (IgnoreBlank).
+/// `in_cell_dropdown` shows the arrow of a list rule. `input` is the message shown while the cell is selected; `alert` is the
+/// error alert for an invalid entry, and `None` means no alert (ShowError off).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookValidation {
+    pub kind: WorkbookValidationKind,
+    #[serde(default = "workbook_default_true")]
+    pub ignore_blank: bool,
+    #[serde(default = "workbook_default_true")]
+    pub in_cell_dropdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<WorkbookValidationMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alert: Option<WorkbookValidationAlert>,
+}
+
+fn workbook_default_true() -> bool { true }
+
+/// The rule type (`dataValidation/@type`). `Any` has no type and only carries an input message. Operators keep their OOXML
+/// spelling (`between`, `notBetween`, `equal`, `notEqual`, `greaterThan`, `lessThan`, `greaterThanOrEqual`, `lessThanOrEqual`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkbookValidationKind {
+    Any,
+    Whole { operator: String, formulas: Vec<String> },
+    Decimal { operator: String, formulas: Vec<String> },
+    List { source: WorkbookListSource },
+    Date { operator: String, formulas: Vec<String> },
+    Time { operator: String, formulas: Vec<String> },
+    /// `textLength`: the number of characters of the entry.
+    TextLength { operator: String, formulas: Vec<String> },
+    /// `custom`: a formula that must be TRUE for the entry (written without the leading `=`).
+    Custom { formula: String },
+}
+
+/// The allowed values of a list rule: typed values, or the values of a cell range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "from", rename_all = "snake_case")]
+pub enum WorkbookListSource {
+    Items { values: Vec<String> },
+    Range { range: String },
+}
+
+/// The input message (title and text). Empty strings are not written.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookValidationMessage {
+    #[serde(default)]
+    pub title: String,
+    pub text: String,
+}
+
+/// The error alert: `style` decides whether an invalid entry is refused (`stop`), asked about (`warning`) or reported (`information`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookValidationAlert {
+    #[serde(default)]
+    pub style: WorkbookAlertStyle,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkbookAlertStyle {
+    #[default]
+    Stop,
+    Warning,
+    Information,
+}
+
+#[cfg(test)]
+mod set_table_calculated_column_tests {
+    use super::*;
+
+    #[test]
+    fn the_calculated_column_is_a_data_edit_and_every_field_is_required() {
+        let ok = serde_json::json!({"op": "edit_office_object", "object_id": "1", "edit": {"action": "set_table_calculated_column", "name": "Table1", "column": 3, "formula": "Table1[[#This Row],[Sales]]*2"}});
+        let op: Operation = serde_json::from_value(ok).unwrap();
+        assert_eq!(op.intent(), Intent::Data);
+        let no_column = serde_json::json!({"op": "edit_office_object", "object_id": "1", "edit": {"action": "set_table_calculated_column", "name": "Table1", "formula": "=1"}});
+        assert!(serde_json::from_value::<Operation>(no_column).is_err(), "a missing column is refused, not defaulted to column A");
+        let extra = serde_json::json!({"op": "edit_office_object", "object_id": "1", "edit": {"action": "set_table_calculated_column", "name": "Table1", "column": 0, "formula": "=1", "unexpected": true}});
+        assert!(serde_json::from_value::<Operation>(extra).is_err(), "unknown fields are refused");
+    }
+}
+
+
+#[cfg(test)]
+mod table_intent_tests {
+    use super::*;
+
+    fn intents_of(edit: serde_json::Value) -> BTreeSet<Intent> {
+        let op: Operation = serde_json::from_value(serde_json::json!({"op": "edit_office_object", "object_id": "1", "edit": edit})).unwrap();
+        assert!(op.intents().contains(&op.intent()), "the operation's own intent is always allowed");
+        op.intents()
+    }
+
+    #[test]
+    fn the_table_edits_that_write_cell_contents_also_need_content() {
+        let design_content = BTreeSet::from([Intent::Design, Intent::Content]);
+        let data_content = BTreeSet::from([Intent::Data, Intent::Content]);
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_header_row", "name": "Sales", "visible": false})), design_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_totals_row", "name": "Sales", "visible": true})), design_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_filter_button", "name": "Sales", "visible": true})), design_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_total", "name": "Sales", "column": 1, "function": "sum"})), data_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "resize_table", "name": "Sales", "range": "A2:D5"})), data_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "convert_table_to_range", "name": "Sales"})), data_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "rename_table", "name": "Sales", "new_name": "판매"})), data_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_calculated_column", "name": "Sales", "column": 0, "formula": "=1"})), data_content);
+        assert_eq!(intents_of(serde_json::json!({"action": "create_table", "range": "E10:F12", "header": true})), data_content);
+    }
+
+    #[test]
+    fn the_table_edits_that_only_format_or_hide_need_no_content() {
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_filter_button", "name": "Sales", "visible": false})), BTreeSet::from([Intent::Design]));
+        assert_eq!(intents_of(serde_json::json!({"action": "set_table_style", "name": "Sales", "style": "TableStyleDark2"})), BTreeSet::from([Intent::Design]));
+        assert_eq!(intents_of(serde_json::json!({"action": "create_table", "range": "E10:F12", "header": false})), BTreeSet::from([Intent::Data]));
+    }
+}
+
+#[cfg(test)]
+mod data_tool_intent_tests {
+    use super::*;
+
+    /// The operation's `(intent, intents)` for the edit JSON, with the operation's own intent checked to be allowed.
+    fn intents_of(edit: serde_json::Value) -> (Intent, BTreeSet<Intent>) {
+        let op: Operation = serde_json::from_value(serde_json::json!({"op": "edit_office_object", "object_id": "1", "edit": edit})).unwrap();
+        assert!(op.intents().contains(&op.intent()), "the operation's own intent is always allowed");
+        (op.intent(), op.intents())
+    }
+
+    #[test]
+    fn the_data_tools_that_write_cells_or_move_rows_need_content_and_design() {
+        let data_content_design = BTreeSet::from([Intent::Data, Intent::Content, Intent::Design]);
+        for edit in [
+            // A sort and a subtotal move rows (formats too) or write outline levels; a removal of duplicates moves rows in place.
+            serde_json::json!({"action": "sort_range_keys", "range": "A1:B4", "keys": [{"column": 2, "descending": true, "on": "values"}], "header": true}),
+            serde_json::json!({"action": "subtotal", "range": "A1:B5", "group_column": 1, "function": "sum", "columns": [2], "header": true}),
+            serde_json::json!({"action": "remove_duplicates", "range": "A1:B5", "columns": [1, 2], "header": true}),
+            // A text split sets the number format of each cell it fills.
+            serde_json::json!({"action": "text_to_columns", "range": "A2:A3", "split": {"kind": "fixed", "breaks": [3]}}),
+        ] {
+            assert_eq!(intents_of(edit.clone()), (Intent::Data, data_content_design.clone()), "{edit}");
+        }
+    }
+
+    #[test]
+    fn the_edits_that_move_or_clear_formats_need_design_as_well() {
+        let content = BTreeSet::from([Intent::Content]);
+        let content_design = BTreeSet::from([Intent::Content, Intent::Design]);
+        let design = BTreeSet::from([Intent::Design]);
+        assert_eq!(intents_of(serde_json::json!({"action": "sort_range", "range": "A1:B4", "key_column": 2, "descending": true})), (Intent::Content, content_design.clone()));
+        assert_eq!(intents_of(serde_json::json!({"action": "move_range", "from": "A1", "to": "C1"})), (Intent::Content, content_design.clone()));
+        assert_eq!(intents_of(serde_json::json!({"action": "auto_fill", "source": "A1:A2", "destination": "A1:A6"})), (Intent::Content, content_design.clone()), "a fill copies the formats of its source");
+        assert_eq!(intents_of(serde_json::json!({"action": "copy_range", "from": "A1", "to": "C1"})), (Intent::Content, content_design.clone()), "the default mode copies formats too");
+        assert_eq!(intents_of(serde_json::json!({"action": "copy_range", "from": "A1", "to": "C1", "mode": "formats"})), (Intent::Content, content_design.clone()));
+        assert_eq!(intents_of(serde_json::json!({"action": "copy_range", "from": "A1", "to": "C1", "mode": "values"})), (Intent::Content, content.clone()));
+        assert_eq!(intents_of(serde_json::json!({"action": "clear_cells", "range": "A1:B2", "what": "all"})), (Intent::Content, content_design));
+        assert_eq!(intents_of(serde_json::json!({"action": "clear_cells", "range": "A1:B2", "what": "contents"})), (Intent::Content, content));
+        assert_eq!(intents_of(serde_json::json!({"action": "clear_cells", "range": "A1:B2", "what": "formats"})), (Intent::Design, design));
+    }
+
+    #[test]
+    fn the_outline_and_protection_edits_change_structure_or_locks_and_need_design_only() {
+        let design = BTreeSet::from([Intent::Design]);
+        for edit in [
+            serde_json::json!({"action": "outline_group", "range": "B2:B4", "axis": "rows"}),
+            serde_json::json!({"action": "outline_group", "range": "B2:B4", "axis": "rows", "ungroup": true}),
+            serde_json::json!({"action": "outline_show_levels", "axis": "columns", "level": 2}),
+            serde_json::json!({"action": "protect_sheet"}),
+            serde_json::json!({"action": "protect_sheet", "password": "pw", "allow": {"sort": true}}),
+            serde_json::json!({"action": "unprotect_sheet"}),
+            serde_json::json!({"action": "protect_workbook", "structure": true}),
+            serde_json::json!({"action": "unprotect_workbook"}),
+        ] {
+            assert_eq!(intents_of(edit.clone()), (Intent::Design, design.clone()), "{edit}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod office_edit_intent_table_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn name(intent: Intent) -> &'static str {
+        match intent {
+            Intent::Content => "content",
+            Intent::Data => "data",
+            Intent::Design => "design",
+        }
+    }
+
+    /// One edit of every `OfficeEdit` variant, in the order of the enum. Each sample is the JSON a change sends.
+    fn samples() -> Vec<Value> {
+        vec![
+            json!({"action": "set_sheet_visibility", "visible": true}),
+            json!({"action": "insert_chart", "data": "A1:B4", "place": "D2:J12", "chart_type": "column_clustered"}),
+            json!({"action": "edit_chart", "index": 0, "spec": {"chart_type": "column_clustered", "series": [{"values": "Sheet1!$B$2:$B$4"}]}}),
+            json!({"action": "set_chart_data", "index": 0, "data": "A1:B4"}),
+            json!({"action": "set_drawing_anchor", "index": 0, "from": {"col": 0, "row": 0}, "to": {"col": 4, "row": 8}}),
+            json!({"action": "delete_drawing", "index": 0}),
+            json!({"action": "clear_cells", "range": "A1:B4", "what": "all"}),
+            json!({"action": "sort_range", "range": "A1:B4", "key_column": 2, "descending": true}),
+            json!({"action": "sort_range_keys", "range": "A1:B4", "keys": [{"column": 2, "descending": true}], "header": true}),
+            json!({"action": "remove_duplicates", "range": "A1:B5", "columns": [1, 2], "header": true}),
+            json!({"action": "subtotal", "range": "A1:B5", "group_column": 1, "function": "sum", "columns": [2], "header": true}),
+            json!({"action": "outline_group", "range": "B2:B4", "axis": "rows"}),
+            json!({"action": "outline_show_levels", "axis": "columns", "level": 2}),
+            json!({"action": "text_to_columns", "range": "A2:A3", "split": {"kind": "fixed", "breaks": [3]}}),
+            json!({"action": "protect_sheet"}),
+            json!({"action": "unprotect_sheet"}),
+            json!({"action": "protect_workbook", "structure": true}),
+            json!({"action": "unprotect_workbook"}),
+            json!({"action": "copy_range", "from": "A1", "to": "C1"}),
+            json!({"action": "auto_fill", "source": "A1:A2", "destination": "A1:A6"}),
+            json!({"action": "move_range", "from": "A1", "to": "C1"}),
+            json!({"action": "set_borders", "range": "A1:B2", "preset": "all"}),
+            json!({"action": "table_text", "row": 1, "column": 0, "text": "x"}),
+            json!({"action": "merge", "row": 1, "column": 0, "row_span": 1, "column_span": 2}),
+            json!({"action": "split", "row": 1, "column": 0}),
+            json!({"action": "column_width", "column": 1, "width": 12.0}),
+            json!({"action": "row_height", "row": 1, "height": 20.0}),
+            json!({"action": "set_rows_hidden", "row": 1, "count": 2, "hidden": true}),
+            json!({"action": "set_columns_hidden", "column": 1, "count": 1, "hidden": true}),
+            json!({"action": "insert_rows", "row": 1, "count": 1}),
+            json!({"action": "delete_rows", "row": 1, "count": 1}),
+            json!({"action": "insert_columns", "column": 1, "count": 1}),
+            json!({"action": "delete_columns", "column": 1, "count": 1}),
+            json!({"action": "freeze_panes", "row": 1, "column": 0}),
+            json!({"action": "cell_format", "range": "A1:B2", "number_format": "0.00", "wrap_text": true}),
+            json!({"action": "cell_indent", "range": "A1:B2", "delta": 1}),
+            json!({"action": "cell_underline", "range": "A1:B2", "kind": "single"}),
+            json!({"action": "insert_cells", "range": "A1:B2", "shift": "right"}),
+            json!({"action": "delete_cells", "range": "A1:B2", "shift": "left"}),
+            json!({"action": "set_auto_filter", "range": "A1:B4", "enabled": true}),
+            json!({"action": "apply_filter", "range": "A1:B4", "column": 0, "criteria": {"kind": "values", "values": ["a"]}}),
+            json!({"action": "clear_filter", "range": "A1:B4"}),
+            json!({"action": "reapply_filter", "range": "A1:B4"}),
+            json!({"action": "chart_value", "series": 0, "field": "value", "index": 0, "value": "1"}),
+            json!({"action": "run_macro", "procedure": "Main", "sheet": 0}),
+            json!({"action": "set_page_setup", "setup": {}}),
+            json!({"action": "insert_page_break", "row": 5}),
+            json!({"action": "remove_page_break", "row": 5}),
+            json!({"action": "set_print_area", "range": "A1:F20"}),
+            json!({"action": "set_print_titles", "rows": "1:1"}),
+            json!({"action": "add_conditional_format", "range": "A1:A3", "rule": {"priority": 1, "stop_if_true": false, "kind": {"type": "cell_is", "operator": "greaterThan", "formulas": ["10"]}}}),
+            json!({"action": "edit_conditional_format", "priority": 1, "rule": {"priority": 1, "stop_if_true": false, "kind": {"type": "expression", "formula": "A1>0"}}}),
+            json!({"action": "delete_conditional_format", "priority": 1}),
+            json!({"action": "move_conditional_format", "priority": 1, "to": 2}),
+            json!({"action": "clear_conditional_formats", "range": "A1:A3"}),
+            json!({"action": "set_data_bar_options", "priority": 1, "options": {}}),
+            json!({"action": "set_data_validation", "range": "A1:A3", "rule": {"kind": {"type": "any"}}}),
+            json!({"action": "clear_data_validation", "range": "A1:A3"}),
+            json!({"action": "set_cell_text", "cell": "A1", "text": "x"}),
+            json!({"action": "set_calc_mode", "mode": "manual"}),
+            json!({"action": "recalculate"}),
+            json!({"action": "add_defined_name", "name": "Rate", "scope": null, "refers_to": "Sheet1!$A$1"}),
+            json!({"action": "edit_defined_name", "name": "Rate", "scope": null, "new_name": "Rate2", "new_scope": null, "refers_to": "Sheet1!$A$1"}),
+            json!({"action": "delete_defined_name", "name": "Rate", "scope": null}),
+            json!({"action": "create_names_from_selection", "range": "A1:B4", "top": true, "left": false, "bottom": false, "right": false}),
+            json!({"action": "pivot_create", "source": {"sheet": 1, "range": "A1:B4"}, "cell": "F1"}),
+            json!({"action": "pivot_set_spec", "name": "PivotTable1", "spec": {}}),
+            json!({"action": "pivot_set_source", "name": "PivotTable1", "source": {"sheet": 1, "range": "A1:B4"}}),
+            json!({"action": "pivot_refresh"}),
+            json!({"action": "pivot_delete", "name": "PivotTable1"}),
+            json!({"action": "set_sheet_view"}),
+            json!({"action": "set_window_split", "row": 0, "column": 0}),
+            json!({"action": "paint_formats", "source": 1, "from": "A1", "to": "C1"}),
+            json!({"action": "apply_cell_style", "range": "A1", "name": "Normal"}),
+            json!({"action": "add_cell_style", "name": "Style1"}),
+            json!({"action": "edit_cell_style", "name": "Style1", "patch": {}}),
+            json!({"action": "delete_cell_style", "name": "Style1"}),
+            json!({"action": "rename_cell_style", "name": "Style1", "new_name": "Style2"}),
+            json!({"action": "create_table", "range": "A1:B3", "header": true}),
+            json!({"action": "resize_table", "name": "Sales", "range": "A1:B3"}),
+            json!({"action": "set_table_style", "name": "Sales", "style": "TableStyleMedium2"}),
+            json!({"action": "set_table_totals_row", "name": "Sales", "visible": true}),
+            json!({"action": "set_table_total", "name": "Sales", "column": 1, "function": "sum"}),
+            json!({"action": "convert_table_to_range", "name": "Sales"}),
+            json!({"action": "rename_table", "name": "Sales", "new_name": "Orders"}),
+            json!({"action": "replace_text", "find": "a", "replace": "b"}),
+            json!({"action": "set_table_header_row", "name": "Sales", "visible": false}),
+            json!({"action": "set_table_filter_button", "name": "Sales", "visible": true}),
+            json!({"action": "ignore_errors", "sqref": "A1", "rules": ["formula"]}),
+            json!({"action": "reset_ignored_errors"}),
+            json!({"action": "set_table_calculated_column", "name": "Sales", "column": 0, "formula": "=1"}),
+        ]
+    }
+
+    /// The `action` tag of every `OfficeEdit` option of the contract's JSON schema (one `oneOf` option per variant).
+    fn contract_actions() -> BTreeSet<String> {
+        let schema = serde_json::to_value(schemars::schema_for!(OfficeEdit)).expect("the OfficeEdit schema");
+        schema["oneOf"]
+            .as_array()
+            .expect("the OfficeEdit options")
+            .iter()
+            .flat_map(|option| option["properties"]["action"]["enum"].as_array().cloned().unwrap_or_default())
+            .filter_map(|tag| tag.as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// The table: `action: intent | every intent the operation needs`, one row per variant, the intents in alphabetical order.
+    const EXPECTED: &str = "\
+set_sheet_visibility: content | content
+insert_chart: design | design
+edit_chart: design | design
+set_chart_data: design | design
+set_drawing_anchor: design | design
+delete_drawing: design | design
+clear_cells: content | content design
+sort_range: content | content design
+sort_range_keys: data | content data design
+remove_duplicates: data | content data design
+subtotal: data | content data design
+outline_group: design | design
+outline_show_levels: design | design
+text_to_columns: data | content data design
+protect_sheet: design | design
+unprotect_sheet: design | design
+protect_workbook: design | design
+unprotect_workbook: design | design
+copy_range: content | content design
+auto_fill: content | content design
+move_range: content | content design
+set_borders: design | design
+table_text: content | content
+merge: content | content
+split: content | content
+column_width: design | design
+row_height: design | design
+set_rows_hidden: design | design
+set_columns_hidden: design | design
+insert_rows: content | content
+delete_rows: content | content
+insert_columns: content | content
+delete_columns: content | content
+freeze_panes: design | design
+cell_format: design | design
+cell_indent: design | design
+cell_underline: design | design
+insert_cells: content | content
+delete_cells: content | content
+set_auto_filter: data | data
+apply_filter: data | data
+clear_filter: data | data
+reapply_filter: data | data
+chart_value: data | data
+run_macro: content | content
+set_page_setup: design | design
+insert_page_break: design | design
+remove_page_break: design | design
+set_print_area: design | design
+set_print_titles: design | design
+add_conditional_format: design | design
+edit_conditional_format: design | design
+delete_conditional_format: design | design
+move_conditional_format: design | design
+clear_conditional_formats: design | design
+set_data_bar_options: design | design
+set_data_validation: data | data
+clear_data_validation: data | data
+set_cell_text: content | content
+set_calc_mode: data | data
+recalculate: data | data
+add_defined_name: data | data
+edit_defined_name: data | data
+delete_defined_name: data | data
+create_names_from_selection: data | data
+pivot_create: data | data
+pivot_set_spec: data | data
+pivot_set_source: data | data
+pivot_refresh: data | data
+pivot_delete: data | data
+set_sheet_view: design | design
+set_window_split: design | design
+paint_formats: design | design
+apply_cell_style: design | design
+add_cell_style: design | design
+edit_cell_style: design | design
+delete_cell_style: design | design
+rename_cell_style: design | design
+create_table: data | content data
+resize_table: data | content data
+set_table_style: design | design
+set_table_totals_row: design | content design
+set_table_total: data | content data
+convert_table_to_range: data | content data
+rename_table: data | content data
+replace_text: content | content
+set_table_header_row: design | content design
+set_table_filter_button: design | content design
+ignore_errors: design | design
+reset_ignored_errors: design | design
+set_table_calculated_column: data | content data";
+
+    #[test]
+    fn every_office_edit_states_its_intents_in_one_table() {
+        let mut actions = BTreeSet::new();
+        let rows: Vec<String> = samples()
+            .into_iter()
+            .map(|sample| {
+                let action = sample["action"].as_str().expect("an action").to_owned();
+                assert!(actions.insert(action.clone()), "{action} is sampled once");
+                let edit: OfficeEdit = serde_json::from_value(sample).unwrap_or_else(|error| panic!("{action}: {error}"));
+                let op = Operation::EditOfficeObject { object_id: "1".into(), edit };
+                let mut needs: Vec<&str> = op.intents().into_iter().map(name).collect();
+                needs.sort();
+                format!("{action}: {} | {}", name(op.intent()), needs.join(" "))
+            })
+            .collect();
+        assert_eq!(actions, contract_actions(), "every OfficeEdit variant of the contract has a sample");
+        assert_eq!(rows.join("\n"), EXPECTED, "the intents of each OfficeEdit variant");
+    }
+}
+
+#[cfg(test)]
+mod public_view_tests {
+    use super::*;
+
+    const XLSX_MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+    fn workbook_with_native(preserved: BTreeMap<String, Value>) -> Artifact {
+        let mut artifact = Artifact::new(ArtifactKind::Xlsx, "book", "xlsx", ArtifactBody::Workbook(Vec::new()));
+        artifact.native = Some(NativeSource {
+            asset: AssetRef { sha256: "a".repeat(64), mime: XLSX_MIME.into(), bytes: 4096 },
+            mappings: BTreeMap::from([("1".to_owned(), serde_json::json!({"body": "mapping text"}))]),
+            preserved,
+            preservation: PreservationManifest {
+                parts: BTreeMap::from([("xl/workbook.xml".to_owned(), PartFingerprint { sha256: "b".repeat(64), content_type: None, immutable: false })]),
+                opaque_regions: vec![OpaqueRegion { part: "xl/drawings/drawing1.xml".into(), anchor: "A1".into(), sha256: "c".repeat(64) }],
+            },
+        });
+        artifact
+    }
+
+    #[test]
+    fn public_view_keeps_the_listed_native_keys_and_nothing_else() {
+        let names = serde_json::json!([{"name": "세율", "scope": null, "refers_to": "Sheet1!$B$2", "hidden": false, "comment": null}]);
+        let calc = serde_json::json!({"mode": "manual", "pending": true});
+        let artifact = workbook_with_native(BTreeMap::from([
+            (WORKBOOK_NAMES_KEY.to_owned(), names.clone()),
+            (WORKBOOK_CALC_KEY.to_owned(), calc.clone()),
+            ("workbook_raw_part".to_owned(), serde_json::json!("<workbook>raw package XML</workbook>")),
+            ("sheet_protection".to_owned(), serde_json::json!({"password": "pw123"})),
+        ]));
+        let view = artifact.public_view();
+        let native = view.native.as_ref().expect("the listed keys reach the window");
+        assert_eq!(native.preserved.len(), 2, "only the two listed keys");
+        assert_eq!(native.preserved[WORKBOOK_NAMES_KEY], names);
+        assert_eq!(native.preserved[WORKBOOK_CALC_KEY], calc);
+        assert!(native.mappings.is_empty());
+        assert!(native.preservation.parts.is_empty() && native.preservation.opaque_regions.is_empty());
+        assert_eq!(native.asset.bytes, 4096, "the asset reference stays: the window parses the artifact back into NativeSource");
+        let text = serde_json::to_string(&view).unwrap();
+        assert!(!text.contains("raw package XML") && !text.contains("pw123") && !text.contains("mapping text"));
+        assert_eq!(artifact.native.as_ref().map(|native| native.preserved.len()), Some(4), "the stored artifact keeps every key");
+    }
+
+    #[test]
+    fn public_view_has_no_native_when_no_listed_key_is_present() {
+        let styles = serde_json::json!({"Heading 1": "C00000"});
+        let other = workbook_with_native(BTreeMap::from([("design_system_styles".to_owned(), styles)]));
+        assert!(other.public_view().native.is_none());
+        assert!(workbook_with_native(BTreeMap::new()).public_view().native.is_none());
+        assert!(other.native.is_some(), "the stored artifact is unchanged");
+    }
+
+    #[test]
+    fn a_password_inside_a_listed_value_is_redacted() {
+        let calc = serde_json::json!({"mode": "manual", "pending": false, "password": "pw123"});
+        let view = workbook_with_native(BTreeMap::from([(WORKBOOK_CALC_KEY.to_owned(), calc)])).public_view();
+        assert!(!serde_json::to_string(&view).unwrap().contains("pw123"));
+        let kept = view.native.expect("the calculation state is listed");
+        assert_eq!(kept.preserved[WORKBOOK_CALC_KEY]["password"], office_password::REDACTED_PASSWORD);
+    }
+
+    #[test]
+    fn the_public_view_reads_back_as_an_artifact() {
+        let calc = serde_json::json!({"mode": "automatic", "pending": false});
+        let view = workbook_with_native(BTreeMap::from([(WORKBOOK_CALC_KEY.to_owned(), calc)])).public_view();
+        let back: Artifact = serde_json::from_value(serde_json::to_value(&view).unwrap()).expect("the window parses the answer");
+        assert_eq!(back.native.expect("native").preserved.len(), 1);
     }
 }

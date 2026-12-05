@@ -275,7 +275,7 @@ pub fn validate_document(document: &FlowDocument) -> Vec<Diagnostic> {
         }
         validate_blocks(&section.blocks, &mut out);
     }
-    out.extend(crate::guard::document_v12_diagnostics("Flow documents", document));
+    out.extend(crate::guard::document_v12_diagnostics_except_run_decorations("Flow documents", document));
     out
 }
 

@@ -344,7 +344,6 @@ fn ui_channel_commit_is_not_followed_but_offscreen_commit_from_same_actor_is() {
     h.open_document("canvas", 1);
     h.app.run_context = Some(super::ui_channel::RunContext {
         run_id: "run-1".into(),
-        deadline: Instant::now() + Duration::from_secs(30),
         command_id: "home.create".into(),
         actor: "mcp:c1:agent".into(),
         allowed_intents: Default::default(),

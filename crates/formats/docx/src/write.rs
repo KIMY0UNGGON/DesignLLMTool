@@ -5,6 +5,7 @@
 //! properties and text are written. A new block is generated from the model. Vertical-merge continuation
 //! cells are not in the model, so the writer copies them from the original row.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use designllm_contracts::{
@@ -17,23 +18,30 @@ use designllm_package::Package;
 use roxmltree::Node;
 use serde_json::Value;
 
-use crate::model::{self, Rec, Records};
+use crate::model::{self, Rec, Records, Revision};
 use crate::ops::State;
 use crate::parse::{self, OriginalPicture, Parsed};
 use crate::props::{self, ParaProps, RunProps};
 use crate::styles::{self, StyleTable};
+use crate::theme::Theme;
 use crate::tree::{self, elements, is_ns, is_w, w_attr, Part, StartTag, Tree, NS_A, NS_PIC, NS_R, NS_W, NS_WP};
 use crate::units;
 
 pub use designllm_package::opc::{CONTENT_TYPES_PART, REL_IMAGE, REL_OFFICE_DOCUMENT};
 pub const REL_STYLES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
+/// Relationship type of `word/numbering.xml`.
+pub const REL_NUMBERING: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
+/// The numbering part that carries the lists DesignLLMTool creates (added when the package has none).
+pub const NUMBERING_PART: &str = "word/numbering.xml";
+/// Content type of `word/numbering.xml`.
+pub(crate) const CT_NUMBERING: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 pub(crate) const CT_DOCUMENT_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 pub(crate) const CT_STYLES: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
 pub const MAIN_DOCUMENT_PART: &str = "word/document.xml";
 pub const STYLES_PART: &str = "word/styles.xml";
 pub const DOCUMENT_RELS_PART: &str = "word/_rels/document.xml.rels";
 /// Parts this engine may rewrite. Every other part of the original package stays byte-identical.
-pub const MUTABLE_PARTS: [&str; 4] = [MAIN_DOCUMENT_PART, STYLES_PART, DOCUMENT_RELS_PART, CONTENT_TYPES_PART];
+pub const MUTABLE_PARTS: [&str; 5] = [MAIN_DOCUMENT_PART, STYLES_PART, DOCUMENT_RELS_PART, CONTENT_TYPES_PART, NUMBERING_PART];
 
 /// A picture inserted by a change (not present in the original package).
 #[derive(Clone, Debug)]
@@ -51,6 +59,9 @@ struct ParaRec {
     path: Option<Vec<usize>>,
     direct: BTreeSet<String>,
     tail: Vec<usize>,
+    revision: Option<Revision>,
+    /// The `w:numId` of the paragraph's list.
+    list: Option<u32>,
 }
 
 fn encode_error(message: impl Into<String>) -> DltError {
@@ -87,7 +98,7 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
     // Node ids are compared out: a fresh parse assigns new ids, so only the canonical content is compared.
     let canon = |document: &FlowDocument| -> Vec<Value> { model::flatten(document).into_iter().map(|f| f.canon).collect() };
     if canon(&state.document) != canon(&original.document) {
-        let document = write_document(&doc_bytes, &original, state, &media)?;
+        let document = write_document(&doc_bytes, &original, state, &media, &base_styles.theme)?;
         package.set_part(&doc_part, document)?;
     }
 
@@ -139,8 +150,61 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
         package.set_part(DOCUMENT_RELS_PART, remove_relationships(&rels_bytes, &dropped_rels)?)?;
     }
 
+    write_created_lists(&mut package, &state.records, &rels_map)?;
     let released_parts = drop_unused_parts(&mut package, dropped_parts)?;
     Ok(Encoded { bytes: package.encode()?, released_parts })
+}
+
+/// Writes the definitions of the lists that DesignLLMTool created into `word/numbering.xml`. A definition the file has
+/// already must be of the same kind (the list is reused, not written again). The part, its relationship and its content
+/// type are added when the package has none.
+fn write_created_lists(package: &mut Package, records: &Records, rels_map: &BTreeMap<String, String>) -> DltResult<()> {
+    let created = model::created_lists(records);
+    if created.is_empty() {
+        return Ok(());
+    }
+    let existing = rels_map.values().find(|target| target.ends_with("numbering.xml")).cloned();
+    let name = existing.clone().unwrap_or_else(|| NUMBERING_PART.to_string());
+    let original = package.part(&name).ok().map(|bytes| bytes.to_vec());
+    let numbering = crate::numbering::Numbering::parse(original.as_deref())?;
+    let mut fresh = Vec::new();
+    for (num_id, list) in created {
+        if numbering.has_list(num_id) {
+            if numbering.level(num_id, 0).map(|level| level.fmt.kind()) != Some(list.kind) {
+                return Err(encode_error(format!("list definition {num_id} is in numbering.xml with another kind")));
+            }
+            continue;
+        }
+        fresh.push((num_id, list));
+    }
+    if fresh.is_empty() {
+        return Ok(());
+    }
+    let base = original.unwrap_or_else(|| crate::numbering::EMPTY_NUMBERING.as_bytes().to_vec());
+    let abstracts: Vec<String> = fresh
+        .iter()
+        .map(|(_, list)| crate::numbering::created_abstract_xml(list.abstract_id, &list.kind, list.marker.as_deref()))
+        .collect();
+    let nums: Vec<String> = fresh.iter().map(|(num_id, list)| crate::numbering::created_num_xml(*num_id, list.abstract_id)).collect();
+    package.set_part(&name, crate::numbering::with_definitions(&base, &abstracts, &nums)?)?;
+    if existing.is_none() {
+        // A new part is related from the document and typed in the content types.
+        let doc_part = main_document_part(package)?;
+        let mut rels = read_rels(package, &doc_part)?;
+        if rels.iter().all(|rel| rel.id != "rIdDltNumbering") {
+            rels.push(Relationship {
+                id: "rIdDltNumbering".to_string(),
+                rel_type: REL_NUMBERING.to_string(),
+                target: "numbering.xml".to_string(),
+                external: false,
+            });
+        }
+        package.set_part(DOCUMENT_RELS_PART, opc::rels_to_xml(&rels))?;
+        let mut content_types = ContentTypes::parse(package.part(CONTENT_TYPES_PART)?)?;
+        content_types.set_override(&format!("/{name}"), CT_NUMBERING);
+        package.set_part(CONTENT_TYPES_PART, content_types.to_xml())?;
+    }
+    Ok(())
 }
 
 /// Name of the main document part, from the package relationships (default `word/document.xml`).
@@ -395,14 +459,14 @@ fn drop_unused_parts(package: &mut Package, candidates: BTreeSet<String>) -> Dlt
 }
 
 /// Writes the body of a document part. Returns the new document bytes.
-fn write_document(doc_bytes: &[u8], original: &Parsed, state: &State, media: &BTreeMap<Id, NewPicture>) -> DltResult<Vec<u8>> {
+fn write_document(doc_bytes: &[u8], original: &Parsed, state: &State, media: &BTreeMap<Id, NewPicture>, theme: &Theme) -> DltResult<Vec<u8>> {
     let tree = Tree::parse(doc_bytes)?;
     let root = tree.root();
     let body = elements(root)
         .into_iter()
         .find(|n| is_w(*n, "body"))
         .ok_or_else(|| encode_error("w:body is missing"))?;
-    let writer = Writer { tree: &tree, original, records: &state.records, media };
+    let writer = Writer { tree: &tree, original, records: &state.records, media, theme, next_revision: Cell::new(first_revision_id(&tree)) };
     let body_bytes = writer.body(&state.document, body)?;
     let mut splices = vec![Splice { range: tree.span(body), replacement: body_bytes }];
     if let Some(root_splice) = namespace_splice(&tree, root)? {
@@ -443,6 +507,9 @@ struct Writer<'a> {
     original: &'a Parsed,
     records: &'a Records,
     media: &'a BTreeMap<Id, NewPicture>,
+    theme: &'a Theme,
+    /// Next `w:id` of a tracked change; every change in the written document takes a new one.
+    next_revision: Cell<u32>,
 }
 
 fn open_head(tree: &Tree<'_>, node: Node<'_, '_>) -> DltResult<Vec<u8>> {
@@ -459,23 +526,43 @@ fn open_head(tree: &Tree<'_>, node: Node<'_, '_>) -> DltResult<Vec<u8>> {
 }
 
 fn text_markup(text: &str) -> DltResult<String> {
+    text_markup_tagged(text, "w:t")
+}
+
+/// Run content for `text` with its text elements named `tag` (`w:t`, or `w:delText` inside a deletion).
+fn text_markup_tagged(text: &str, tag: &str) -> DltResult<String> {
     let mut out = String::new();
     for (line_index, line) in text.split('\n').enumerate() {
         if line_index > 0 {
             out.push_str("<w:br/>");
         }
-        for (seg_index, segment) in line.split('\t').enumerate() {
-            if seg_index > 0 {
-                out.push_str("<w:tab/>");
+        for (page_index, page) in line.split('\u{000C}').enumerate() {
+            if page_index > 0 {
+                out.push_str("<w:br w:type=\"page\"/>");
             }
-            if !segment.is_empty() {
-                out.push_str("<w:t xml:space=\"preserve\">");
-                out.push_str(&bx::escape_text(segment)?);
-                out.push_str("</w:t>");
+            for (seg_index, segment) in page.split('\t').enumerate() {
+                if seg_index > 0 {
+                    out.push_str("<w:tab/>");
+                }
+                if !segment.is_empty() {
+                    out.push_str(&format!("<{tag} xml:space=\"preserve\">"));
+                    out.push_str(&bx::escape_text(segment)?);
+                    out.push_str(&format!("</{tag}>"));
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// The first revision id above every `w:id` the original document uses (bookmarks and comments share the attribute).
+fn first_revision_id(tree: &Tree<'_>) -> u32 {
+    tree.root()
+        .descendants()
+        .filter_map(|n| w_attr(n, "id"))
+        .filter_map(|v| v.parse::<u32>().ok())
+        .max()
+        .map_or(1, |max| max.saturating_add(1))
 }
 
 /// Column start of each model cell (HTML-style spans: covered positions have no cell).
@@ -536,7 +623,13 @@ impl<'a> Writer<'a> {
 
     fn para_rec(&self, id: &Id) -> DltResult<ParaRec> {
         match self.records.get(id) {
-            Some(Rec::Paragraph { path, direct, tail }) => Ok(ParaRec { path: path.clone(), direct: direct.clone(), tail: tail.clone() }),
+            Some(Rec::Paragraph { path, direct, tail, revision, list, .. }) => Ok(ParaRec {
+                path: path.clone(),
+                direct: direct.clone(),
+                tail: tail.clone(),
+                revision: revision.clone(),
+                list: list.as_ref().map(|item| item.num_id),
+            }),
             _ => Err(encode_error(format!("paragraph {id} has no native record"))),
         }
     }
@@ -651,7 +744,8 @@ impl<'a> Writer<'a> {
             None => Vec::new(),
         };
         let mut rounding = Vec::new();
-        props::apply_para_props(&mut ppr_parts, &rec.direct, &p.format, &ParaProps::parse(orig_ppr), &mut rounding)?;
+        let list = props::ListWrite { num_id: rec.list, style_has_list: false };
+        props::apply_para_props(&mut ppr_parts, &rec.direct, &p.format, &ParaProps::parse(orig_ppr), &list, &mut rounding)?;
         let orig_style = orig_ppr
             .and_then(|n| elements(n).into_iter().find(|c| is_w(*c, "pStyle")))
             .and_then(|c| w_attr(c, "val"))
@@ -670,6 +764,12 @@ impl<'a> Writer<'a> {
             let bytes = self.sect_bytes(Some(sect_node), &section.setup)?;
             tree::set_part(&mut ppr_parts, "w:sectPr", 35, bytes);
         }
+        if let Some(Revision::Inserted { date }) = &rec.revision {
+            // A new paragraph's mark is a tracked insertion too (`w:rPr/w:ins` in its `w:pPr`).
+            let rank = props::ppr_rank("w:rPr").ok_or_else(|| encode_error("w:rPr has no pPr order"))?;
+            let mark = format!("<w:rPr><w:ins{}/></w:rPr>", self.revision_attrs(date));
+            tree::set_part(&mut ppr_parts, "w:rPr", rank, mark.into_bytes());
+        }
         let ppr_bytes = match orig_ppr {
             Some(node) => Some(tree::assemble(&open_head(self.tree, node)?, &ppr_parts, "w:pPr")),
             None if !ppr_parts.is_empty() => Some(tree::assemble(b"<w:pPr>", &ppr_parts, "w:pPr")),
@@ -686,7 +786,9 @@ impl<'a> Writer<'a> {
                 let node = children.get(index).copied().ok_or_else(|| encode_error("marker index is out of range"))?;
                 parts.push(Part { key: "marker".into(), rank: u32::MAX, bytes: self.raw_of(node) });
             }
-            parts.push(Part { key: "run".into(), rank: u32::MAX, bytes: self.run(run, &record, &children)? });
+            let bytes = self.run(run, &record, &children)?;
+            let bytes = self.wrap_revision(bytes, record.revision.as_ref());
+            parts.push(Part { key: "run".into(), rank: u32::MAX, bytes });
         }
         for &index in &rec.tail {
             let node = children.get(index).copied().ok_or_else(|| encode_error("marker index is out of range"))?;
@@ -701,18 +803,44 @@ impl<'a> Writer<'a> {
 
     fn run_record(&self, id: &Id) -> DltResult<RunRec> {
         match self.records.get(id) {
-            Some(Rec::Run { origin, atom, direct, lead, .. }) => Ok(RunRec {
+            Some(Rec::Run { origin, atom, direct, lead, revision, .. }) => Ok(RunRec {
                 origin: *origin,
                 atom: *atom,
                 direct: direct.clone(),
                 lead: lead.clone(),
+                revision: revision.clone(),
             }),
             _ => Err(encode_error(format!("run {id} has no native record"))),
         }
     }
 
+    /// The `w:id`, `w:author` and `w:date` attributes of the next tracked change. Ids are unique in the document.
+    fn revision_attrs(&self, date: &str) -> String {
+        let id = self.next_revision.get();
+        self.next_revision.set(id.saturating_add(1));
+        format!(" w:id=\"{id}\" w:author=\"{}\" w:date=\"{date}\"", model::REVISION_AUTHOR)
+    }
+
+    /// Wraps the markup of a run in `w:ins` (tracked insertion) or `w:del` (tracked deletion).
+    fn wrap_revision(&self, bytes: Vec<u8>, revision: Option<&Revision>) -> Vec<u8> {
+        let (tag, date) = match revision {
+            Some(Revision::Inserted { date }) => ("w:ins", date),
+            Some(Revision::Deleted { date, .. }) => ("w:del", date),
+            None => return bytes,
+        };
+        let mut out = format!("<{tag}{}>", self.revision_attrs(date)).into_bytes();
+        out.extend_from_slice(&bytes);
+        out.extend_from_slice(format!("</{tag}>").as_bytes());
+        out
+    }
+
     fn run(&self, run: &TextRun, record: &RunRec, children: &[Node<'a, 'a>]) -> DltResult<Vec<u8>> {
-        if run.protected || record.atom {
+        // A tracked deletion is written from its record: the removed text, in `w:delText`.
+        let deleted = match &record.revision {
+            Some(Revision::Deleted { text, .. }) => Some(text.as_str()),
+            _ => None,
+        };
+        if deleted.is_none() && (run.protected || record.atom) {
             let index = record.origin.ok_or_else(|| encode_error("a protected atom has no original element"))?;
             let node = children.get(index).copied().ok_or_else(|| encode_error("protected atom index is out of range"))?;
             return Ok(self.raw_of(node));
@@ -730,7 +858,7 @@ impl<'a> Writer<'a> {
             Some(node) => tree::parts_of(self.tree, node, props::rpr_rank),
             None => Vec::new(),
         };
-        props::apply_run_props(&mut rpr_parts, &record.direct, &run.style, &RunProps::parse(orig_rpr))?;
+        props::apply_run_props(&mut rpr_parts, &record.direct, &run.style, &RunProps::parse(orig_rpr, self.theme))?;
         let mut parts: Vec<Part> = Vec::new();
         if orig_rpr.is_some() || !rpr_parts.is_empty() {
             let rpr_head = match orig_rpr {
@@ -739,7 +867,11 @@ impl<'a> Writer<'a> {
             };
             parts.push(Part { key: "w:rPr".into(), rank: 0, bytes: tree::assemble(&rpr_head, &rpr_parts, "w:rPr") });
         }
-        parts.push(Part { key: "text".into(), rank: u32::MAX, bytes: text_markup(&run.text)?.into_bytes() });
+        let markup = match deleted {
+            Some(text) => text_markup_tagged(text, "w:delText")?,
+            None => text_markup(&run.text)?,
+        };
+        parts.push(Part { key: "text".into(), rank: u32::MAX, bytes: markup.into_bytes() });
         Ok(tree::assemble(&head, &parts, "w:r"))
     }
 
@@ -1014,6 +1146,7 @@ struct RunRec {
     atom: bool,
     direct: BTreeSet<String>,
     lead: Vec<usize>,
+    revision: Option<Revision>,
 }
 
 /// Grid widths (EMU) of an original table, from its `w:tblGrid`.
@@ -1035,4 +1168,165 @@ fn grid_markup(head: &[u8], widths: &[i64]) -> DltResult<Vec<u8>> {
         parts.push(Part { key: "w:gridCol".into(), rank: u32::MAX, bytes: format!("<w:gridCol w:w=\"{}\"/>", twips_text(*width)?).into_bytes() });
     }
     Ok(tree::assemble(head, &parts, "w:tblGrid"))
+}
+
+#[cfg(test)]
+mod tracked_writer_tests {
+    use super::*;
+    use crate::ops::apply_operations;
+    use crate::styles::Overrides;
+    use designllm_contracts::{AssetRef, Operation, ParagraphFormat, TextRange};
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    struct NoAssets;
+
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> {
+            Err(DltError::unsupported("no assets"))
+        }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> {
+            Err(DltError::unsupported("no assets"))
+        }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> {
+            Err(DltError::unsupported("no assets"))
+        }
+    }
+
+    /// The blank package with `body` as its document body.
+    fn package_with(body: &str) -> Vec<u8> {
+        let mut package = Package::open(&crate::template::blank_package(None, "Test").unwrap()).unwrap();
+        let xml = format!(r#"<w:document {NS}><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#);
+        package.set_part(MAIN_DOCUMENT_PART, xml.into_bytes()).unwrap();
+        package.encode().unwrap()
+    }
+
+    /// The model of a package, read the way the engine reads it.
+    fn state_of(bytes: &[u8]) -> (State, StyleTable) {
+        let package = Package::open(bytes).unwrap();
+        let styles = StyleTable::parse(package.part(STYLES_PART).ok()).unwrap();
+        let document = package.part(MAIN_DOCUMENT_PART).unwrap().to_vec();
+        let read = |name: &str| package.part(name).ok().map(|b| b.to_vec());
+        let parsed = parse::parse_document(&document, &styles, &BTreeMap::new(), &read).unwrap();
+        let state = State {
+            document: parsed.document,
+            records: parsed.records,
+            overrides: Overrides::default(),
+            figure_links: Vec::new(),
+            track_revisions: false,
+        };
+        (state, styles)
+    }
+
+    fn document_xml(bytes: &[u8]) -> Vec<u8> {
+        Package::open(bytes).unwrap().part(MAIN_DOCUMENT_PART).unwrap().to_vec()
+    }
+
+    /// The run text of each body paragraph, as a reader of the saved file sees it.
+    fn paragraph_texts(state: &State) -> Vec<String> {
+        state
+            .document
+            .sections[0]
+            .blocks
+            .iter()
+            .map(|block| match block {
+                FlowBlock::Paragraph(p) => p.runs.iter().map(|r| r.text.as_str()).collect::<String>(),
+                _ => String::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_form_feed_is_written_as_a_page_break_run() {
+        assert_eq!(
+            text_markup("a\u{000C}b").expect("markup"),
+            "<w:t xml:space=\"preserve\">a</w:t><w:br w:type=\"page\"/><w:t xml:space=\"preserve\">b</w:t>"
+        );
+    }
+
+    #[test]
+    fn a_tracked_edit_is_written_as_a_deletion_an_insertion_and_a_tracked_paragraph() {
+        let original = package_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#);
+        let (mut state, styles) = state_of(&original);
+        state.track_revisions = true;
+        let (paragraph_id, section_id) = match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => (p.id.clone(), state.document.sections[0].id.clone()),
+            _ => panic!("paragraph expected"),
+        };
+        let fresh = FlowBlock::Paragraph(Paragraph {
+            id: "fresh".into(),
+            runs: vec![TextRun::new("fresh-run".to_string(), "Added".to_string())],
+            style_ref: None,
+            format: ParagraphFormat::default(),
+        });
+        let ops = [
+            Operation::ReplaceText { range: TextRange { paragraph_id, start: 6, end: 11 }, text: "there".into() },
+            Operation::InsertFlowBlock { section_id, index: 1, block: fresh },
+        ];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        let encoded = encode_package(&original, &state, &styles, &NoAssets).unwrap();
+
+        let xml = document_xml(&encoded);
+        let tree = Tree::parse(&xml).unwrap();
+        let nodes: Vec<Node<'_, '_>> = tree.root().descendants().collect();
+        let deletions: Vec<Node<'_, '_>> = nodes.iter().copied().filter(|n| is_w(*n, "del")).collect();
+        let insertions: Vec<Node<'_, '_>> = nodes.iter().copied().filter(|n| is_w(*n, "ins")).collect();
+        // One deletion (the removed text), two run insertions, and the paragraph mark of the new paragraph.
+        assert_eq!(deletions.len(), 1);
+        assert_eq!(insertions.len(), 3);
+        let removed: String = deletions[0].descendants().filter(|n| is_w(*n, "delText")).filter_map(|n| n.text()).collect();
+        assert_eq!(removed, "world");
+        let marks = insertions.iter().filter(|n| n.parent().is_some_and(|p| is_w(p, "rPr"))).count();
+        assert_eq!(marks, 1, "the new paragraph's mark is a tracked insertion");
+        let mut ids = Vec::new();
+        for node in deletions.iter().chain(insertions.iter()) {
+            assert_eq!(w_attr(*node, "author"), Some(model::REVISION_AUTHOR));
+            let date = w_attr(*node, "date").unwrap();
+            assert!(date.len() == 20 && date.ends_with('Z') && date.as_bytes()[10] == b'T', "{date}");
+            ids.push(w_attr(*node, "id").unwrap().to_string());
+        }
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 4, "every tracked change has its own w:id");
+        // The saved file reads back to the accepted text (the importer keeps tracked runs as protected atoms).
+        let (reread, _) = state_of(&encoded);
+        assert_eq!(paragraph_texts(&reread), ["Hello there", "Added"]);
+    }
+
+    #[test]
+    fn the_untracked_edit_reads_back_as_the_model() {
+        let original = package_with(r#"<w:p><w:r><w:t>Document title</w:t></w:r></w:p>"#);
+        let (mut state, styles) = state_of(&original);
+        let paragraph_id = match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p.id.clone(),
+            _ => panic!("paragraph expected"),
+        };
+        let ops = [Operation::ReplaceText { range: TextRange { paragraph_id, start: 0, end: 8 }, text: "Final".into() }];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        let encoded = encode_package(&original, &state, &styles, &NoAssets).unwrap();
+        let (reread, _) = state_of(&encoded);
+        let text: String = match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p.runs.iter().map(|r| r.text.as_str()).collect(),
+            _ => String::new(),
+        };
+        assert_eq!(text, "Final title");
+        let canon = |d: &FlowDocument| model::flatten(d).into_iter().map(|f| f.canon).collect::<Vec<_>>();
+        assert_eq!(canon(&state.document), canon(&reread.document));
+    }
+
+    #[test]
+    fn an_edit_without_tracking_writes_no_revision_marks() {
+        let original = package_with(r#"<w:p><w:r><w:t>Hello world</w:t></w:r></w:p>"#);
+        let (mut state, styles) = state_of(&original);
+        let paragraph_id = match &state.document.sections[0].blocks[0] {
+            FlowBlock::Paragraph(p) => p.id.clone(),
+            _ => panic!("paragraph expected"),
+        };
+        let ops = [Operation::ReplaceText { range: TextRange { paragraph_id, start: 6, end: 11 }, text: "there".into() }];
+        apply_operations(&mut state, &ops, &styles, &NoAssets).unwrap();
+        let encoded = encode_package(&original, &state, &styles, &NoAssets).unwrap();
+        let xml = String::from_utf8(document_xml(&encoded)).unwrap();
+        assert!(!xml.contains("<w:ins") && !xml.contains("<w:del"), "{xml}");
+        assert!(xml.contains("there"));
+    }
 }

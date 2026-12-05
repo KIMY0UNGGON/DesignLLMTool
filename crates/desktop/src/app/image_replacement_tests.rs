@@ -311,7 +311,6 @@ fn direct_artifact_writers_cancel_import_or_wait_for_replacement_apply() {
     let _ = ui_run.sent();
     ui_run.app.run_context = Some(super::ui_channel::RunContext {
         run_id: "run-1".into(),
-        deadline: std::time::Instant::now(),
         command_id: "canvas.design_system.publish".into(),
         actor: "desktop".into(),
         allowed_intents: [Intent::Design].into_iter().collect(),

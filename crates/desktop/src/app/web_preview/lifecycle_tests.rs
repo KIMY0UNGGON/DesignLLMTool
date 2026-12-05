@@ -1,266 +1,5 @@
 use super::*;
-use crate::app::test_support::{summary, Harness, Host, Window};
-use crate::app::web_preview::tests::{fake_child, shared_stderr_file};
-
-fn open_preview(h: &mut Harness) {
-    h.app.fake_preview_command = Some(fake_child());
-    h.app.launch_web_preview(Path::new("unused.html"), None).unwrap();
-}
-
-fn materialized(revision: u64) -> Value {
-    json!({ "artifact_id": "a1", "revision": revision, "entry_path": "unused.html", "source_hash": "hash" })
-}
-
-fn agent_context() -> ui_channel::RunContext {
-    ui_channel::RunContext {
-        run_id: "agent-run".into(), deadline: Instant::now() + Duration::from_secs(30), command_id: "web.preview".into(),
-        actor: "agent".into(), allowed_intents: Default::default(), await_rpc_reply: true, mutation_attempted: false,
-        rpc_ticket: None, enqueue_error: None, expected: None, prepared_asset: None,
-    }
-}
-
-#[test]
-fn revision_change_while_waiting_for_agent_ready_keeps_and_refreshes_the_window() {
-    let _shared = shared_stderr_file();
-    let mut host = Host::start();
-    let web = host.create("web_code", "웹");
-    let mut window = Window::open(&mut host, &web);
-    window.app.web_runtime_unavailable = None;
-    window.app.fake_preview_command = Some(fake_child());
-    let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-    let original = window.app.web_preview_child.as_ref().unwrap().id();
-    let artifact = host.artifact(&web);
-    let ArtifactBody::WebCode(document) = artifact.body else { panic!("web document") };
-    let path = document.entry;
-    let hash = document.files[&path].sha256.clone();
-    let revision = host.apply(&web, vec![Operation::ReplaceWebSource {
-        path, expected_hash: hash, content: "<!doctype html><title>updated</title>".into(),
-    }], [Intent::Content].into_iter().collect()).unwrap();
-    window.app.active.as_mut().unwrap().revision = revision;
-    window.app.poll_web_preview_child();
-    window.settle(&mut host);
-    let outcome = host.call("ui.command.get", json!({ "run_id": run["run_id"] })).unwrap();
-    assert_eq!(outcome["error"]["code"], "REVISION_CONFLICT");
-    assert_eq!(window.app.web_preview_child.as_ref().unwrap().id(), original);
-    window.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    window.app.fake_preview_command = Some(fake_child());
-    window.app.update_web_preview();
-    window.settle(&mut host);
-    assert_ne!(window.app.web_preview_child.as_ref().unwrap().id(), original);
-    assert!(window.calls.iter().any(|(method, params, _)| method == "web.materialize" && params["expected_revision"] == revision));
-}
-
-#[test]
-fn automatic_refresh_waits_for_the_in_flight_agent_request() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.run_context = Some(agent_context());
-    h.app.start_materialized_web_preview();
-    h.app.run_context = None;
-    let explicit = h.sent();
-    let ticket = explicit.iter().find(|(_, method, _)| method == "web.materialize").unwrap().0;
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    assert!(h.app.pending.get(&ticket).is_some_and(|pending| pending.ui_run.is_some()));
-    assert!(!h.sent().iter().any(|(_, method, _)| method == "web.materialize"));
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&explicit, "web.materialize", Ok(materialized(2)));
-    assert_eq!(h.app.web_preview_run.as_ref().unwrap().id, "agent-run");
-}
-
-#[test]
-fn explicit_request_replaces_automatic_refresh_and_ignores_its_late_reply() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    let original = h.app.web_preview_child.as_ref().unwrap().id();
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let automatic = h.sent();
-    h.app.run_context = Some(agent_context());
-    h.app.start_materialized_web_preview();
-    h.app.run_context = None;
-    let explicit = h.sent();
-    h.answer(&automatic, "web.materialize", Ok(materialized(2)));
-    assert_eq!(h.app.web_preview_child.as_ref().unwrap().id(), original);
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&explicit, "web.materialize", Ok(materialized(2)));
-    assert_eq!(h.app.web_preview_run.as_ref().unwrap().id, "agent-run");
-}
-
-#[test]
-fn failed_refresh_releases_the_ticket_and_retries_then_offers_reopen() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let first = h.sent();
-    h.answer(&first, "web.materialize", Err(DltError::new(ErrorCode::Unavailable, "temporary file error")));
-    h.app.update_web_preview();
-    assert!(h.app.web_preview_state.refresh_ticket.is_none());
-    assert!(h.app.web_preview_state.requested_revision.is_none());
-    assert!(h.app.web_preview_child.is_some());
-    assert!(!h.sent().iter().any(|(_, method, _)| method == "web.materialize"));
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(2));
-    h.app.update_web_preview();
-    let second = h.sent();
-    h.answer(&second, "web.materialize", Err(DltError::new(ErrorCode::Unavailable, "temporary file error")));
-    h.app.update_web_preview();
-    assert!(h.app.web_preview_state.refresh_ticket.is_none());
-    assert!(h.message().unwrap().1.contains("다시 열어 주세요"));
-    h.app.start_materialized_web_preview();
-    let manual = h.sent();
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&manual, "web.materialize", Ok(materialized(2)));
-    assert_eq!(h.app.web_preview_state.displayed_revision, 2);
-}
-
-#[test]
-fn transient_refresh_failure_retries_the_same_revision_successfully() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let first = h.sent();
-    h.answer(&first, "web.materialize", Err(DltError::new(ErrorCode::Unavailable, "temporary error")));
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(2));
-    h.app.update_web_preview();
-    let retry = h.sent();
-    assert!(retry.iter().any(|(_, method, args)| method == "web.materialize" && args["expected_revision"] == 2));
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&retry, "web.materialize", Ok(materialized(2)));
-    assert_eq!(h.app.web_preview_state.displayed_revision, 2);
-    assert!(h.app.web_preview_state.refresh_ticket.is_none());
-}
-
-#[test]
-fn failed_explicit_request_releases_its_ticket_for_automatic_refresh() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.run_context = Some(agent_context());
-    h.app.start_materialized_web_preview();
-    h.app.run_context = None;
-    let explicit = h.sent();
-    h.answer(&explicit, "web.materialize", Err(DltError::new(ErrorCode::Unavailable, "temporary error")));
-    h.app.update_web_preview();
-    assert!(h.app.web_preview_state.explicit_ticket.is_none());
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    assert!(h.sent().iter().any(|(_, method, args)| method == "web.materialize" && args["expected_revision"] == 2));
-}
-
-#[test]
-fn refresh_launch_failure_releases_state_and_says_how_to_recover() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let pending = h.sent();
-    h.app.fake_preview_command = Some(Command::new("designllm-nonexistent-preview.exe"));
-    h.answer(&pending, "web.materialize", Ok(materialized(2)));
-    assert!(h.app.web_preview_state.refresh_ticket.is_none());
-    assert!(h.app.web_preview_state.requested_revision.is_none());
-    assert!(h.message().unwrap().1.contains("다시 열어 주세요"));
-}
-
-#[test]
-fn leaving_a_document_cancels_its_pending_preview_and_closes_the_child() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.app.start_materialized_web_preview();
-    let pending = h.sent();
-    h.app.invoke_ui("nav.home", json!({}));
-    assert!(h.app.web_preview_child.is_none());
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&pending, "web.materialize", Ok(materialized(1)));
-    assert!(h.app.web_preview_child.is_none(), "a late reply cannot reopen the preview");
-
-    h.app.show_artifact(serde_json::from_value(summary("a1", "web_code", 1)).unwrap());
-    open_preview(&mut h);
-    h.app.show_artifact(serde_json::from_value(summary("a2", "canvas", 1)).unwrap());
-    assert!(h.app.web_preview_child.is_none(), "switching documents closes the preview");
-}
-
-#[test]
-fn revision_refresh_is_debounced_and_a_late_reply_cannot_replace_the_latest() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    let original = h.app.web_preview_child.as_ref().unwrap().id();
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    assert!(!h.sent().iter().any(|(_, method, _)| method == "web.materialize"));
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let old = h.sent();
-    assert!(old.iter().any(|(_, method, args)| method == "web.materialize" && args["expected_revision"] == 2));
-
-    h.app.active.as_mut().unwrap().revision = 3;
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let latest = h.sent();
-    assert!(latest.iter().any(|(_, method, args)| method == "web.materialize" && args["expected_revision"] == 3));
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&latest, "web.materialize", Ok(materialized(3)));
-    let current = h.app.web_preview_child.as_ref().unwrap().id();
-    assert_ne!(original, current);
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&old, "web.materialize", Ok(materialized(2)));
-    assert_eq!(h.app.web_preview_child.as_ref().unwrap().id(), current);
-}
-
-#[test]
-fn closing_the_preview_during_refresh_does_not_reopen_it() {
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.active.as_mut().unwrap().revision = 2;
-    h.app.update_web_preview();
-    h.app.web_preview_state.changed_at = Some(Instant::now() - Duration::from_secs(1));
-    h.app.update_web_preview();
-    let pending = h.sent();
-    h.app.stop_web_preview_child().unwrap();
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&pending, "web.materialize", Ok(materialized(2)));
-    assert!(h.app.web_preview_child.is_none());
-}
+use crate::app::test_support::{screen, summary, Harness, Host, Window};
 
 #[test]
 fn board_opens_the_existing_web_mapping_editor() {
@@ -298,196 +37,323 @@ fn leaving_cancels_a_pending_canvas_play_export() {
 }
 
 #[test]
-fn reopen_request_survives_polling_a_successfully_closed_preview() {
-    let _shared = shared_stderr_file();
+fn the_preview_reason_is_read_from_the_end_of_a_bounded_stderr_file() {
+    let folder = std::env::temp_dir().join(format!("designllm-preview-stderr-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a test folder");
+    let path = folder.join("stderr.err");
+    let line = "x".repeat(1023) + "\n";
+    let reason = format!("{{\"message\":\"{}; the preview was closed\"}}\n", designllm_web_preview::PREVIEW_UNRESPONSIVE);
+    let known = "미리보기 화면이 응답하지 않아 창을 닫았습니다. 다시 열어 주세요";
+    let generic = "미리보기 창이 예기치 않게 닫혔습니다. 다시 열어 주세요";
+
+    // Past the cap the file is not read, so the reason at its end does not count: the generic sentence.
+    let oversized = line.repeat(PREVIEW_STDERR_MAX_BYTES as usize / line.len() + 1) + &reason;
+    std::fs::write(&path, oversized).expect("the oversized stderr");
+    let read = read_preview_stderr(&path);
+    assert!(read.is_empty(), "a file past the cap is not read");
+    assert_eq!(crate::app::messages::preview_exit_message(&read, false).as_deref(), Some(generic), "past the cap");
+
+    // Under the cap and far larger than the tail: only the tail is read, and the reason at its end is found.
+    std::fs::write(&path, line.repeat(256) + &reason).expect("the large stderr");
+    let read = read_preview_stderr(&path);
+    assert!(read.len() <= PREVIEW_STDERR_TAIL_BYTES as usize, "{} bytes were read", read.len());
+    assert_eq!(crate::app::messages::preview_exit_message(&read, false).as_deref(), Some(known), "under the cap");
+
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+
+#[test]
+fn following_a_web_artifact_requests_its_current_revision_and_leaving_cancels_it() {
+    use crate::app::test_support::summary;
     let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    let mut closing = Command::new("cmd");
-    closing.args(["/C", "exit", "0"]);
-    h.app.fake_preview_command = Some(closing);
-    h.app.launch_web_preview(Path::new("unused.html"), None).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.app.web_preview_child.as_mut().unwrap().try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline, "the fake preview did not exit");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    h.sent();
-    h.app.start_materialized_web_preview();
-    let pending = h.sent();
-    let ticket = pending.iter().find(|(_, method, _)| method == "web.materialize").unwrap().0;
+    h.open_document("canvas", 1);
+    h.app.parent_hwnd = Some(1);
+    h.app.web_runtime_unavailable = None;
     h.app.poll_web_preview_child();
-    assert!(h.app.pending.contains_key(&ticket), "a new request must survive the old window's exit");
-    assert!(h.message().is_none(), "a normal close must not show an error");
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&pending, "web.materialize", Ok(materialized(1)));
-    assert!(h.app.web_preview_child.is_some(), "the new request opens a preview");
-}
-
-#[test]
-fn close_then_reopen_before_old_process_exits_keeps_the_new_request() {
-    use std::io::Write;
-    let _shared = shared_stderr_file();
-    let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    let mut closing = Command::new("powershell.exe");
-    closing.args(["-NoProfile", "-NonInteractive", "-Command", "$null = [Console]::ReadLine(); $null = [Console]::ReadLine(); exit 0"])
-        .stdin(std::process::Stdio::piped());
-    h.app.fake_preview_command = Some(closing);
-    h.app.launch_web_preview(Path::new("unused.html"), None).unwrap();
-    h.sent();
-    writeln!(h.app.web_preview_child.as_mut().unwrap().stdin.as_mut().unwrap(), "close").unwrap();
-    h.app.start_materialized_web_preview();
-    let pending = h.sent();
-    let ticket = pending.iter().find(|(_, method, _)| method == "web.materialize").unwrap().0;
-    assert!(h.app.web_preview_child.as_mut().unwrap().try_wait().unwrap().is_none());
-    writeln!(h.app.web_preview_child.as_mut().unwrap().stdin.as_mut().unwrap(), "exit").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.app.web_preview_child.as_mut().unwrap().try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    assert!(!h.app.web_preview_state.active());
+    h.app.activate_live_artifact(serde_json::from_value(summary("a2", "web_code", 7)).unwrap());
     h.app.poll_web_preview_child();
-    assert!(h.app.pending.contains_key(&ticket));
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&pending, "web.materialize", Ok(materialized(1)));
-    assert!(h.app.web_preview_child.is_some());
+    let work = h.sent();
+    let (ticket, _, params) = work.iter().find(|(_, method, _)| method == "web.materialize").unwrap();
+    assert_eq!(params, &json!({"artifact_id":"a2","expected_revision":7}));
+    h.app.invoke_ui("nav.home", json!({}));
+    assert!(!h.app.web_preview_state.active());
+    assert!(!h.app.pending.contains_key(ticket));
+    h.answer(&work, "web.materialize", Ok(json!({})));
+    assert!(h.app.web_preview_child.is_none());
 }
 
+#[cfg(windows)]
 #[test]
-fn old_preview_failure_is_reported_without_canceling_the_new_request() {
-    use std::io::Write;
-    let _shared = shared_stderr_file();
-    for (reason, expected) in [
-        (designllm_web_preview::PREVIEW_MEMORY_LIMIT, "미리보기가 메모리 상한을 넘어 창을 닫았습니다. 다시 열어 주세요"),
-        (designllm_web_preview::PREVIEW_UNRESPONSIVE, "미리보기 화면이 응답하지 않아 창을 닫았습니다. 다시 열어 주세요"),
-    ] {
-        for poll_first in [false, true] {
-            let mut h = Harness::new();
-            h.open_document("web_code", 1);
-            open_preview(&mut h);
-            h.sent();
-            h.app.start_materialized_web_preview();
-            let pending = h.sent();
-            let ticket = pending.iter().find(|(_, method, _)| method == "web.materialize").unwrap().0;
-            let input = h.app.web_preview_child.as_mut().unwrap().stdin.as_mut().unwrap();
-            writeln!(input, "{{\"message\":\"{reason}; closed\"}}").unwrap();
-            writeln!(input, "exit").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while h.app.web_preview_child.as_mut().unwrap().try_wait().unwrap().is_none() {
-                assert!(Instant::now() < deadline);
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            if poll_first { h.app.poll_web_preview_child(); }
-            assert!(h.app.pending.contains_key(&ticket));
-            h.app.fake_preview_command = Some(fake_child());
-            h.answer(&pending, "web.materialize", Ok(materialized(1)));
-            assert!(h.app.web_preview_child.is_some());
-            assert_eq!(h.message().unwrap().1, expected);
-        }
+fn committed_revisions_reuse_the_host_and_a_crash_waits_for_retry() {
+    fn fake_host() -> Command {
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+            $line = $env:DESIGNLLM_WEB_BOARD_LOAD
+            while ($line) {
+                [Console]::WriteLine('loaded ' + $line.Split([char]9)[1])
+                $line = [Console]::ReadLine()
+            }"#]);
+        command
     }
-}
-
-#[test]
-fn abandoned_explicit_requests_forget_deferred_exit_notices() {
+    fn reply(h: &mut Harness, rev: u64) {
+        let work = h.sent();
+        assert!(work.iter().any(|(_, method, args)| method == "web.materialize" && args["expected_revision"] == rev));
+        h.answer(&work, "web.materialize", Ok(json!({"artifact_id":"a1","revision":rev,
+            "entry_path":"index.html","root_path":rev.to_string(),"source_hash":format!("{rev:064x}")})));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while h.app.web_preview_state.loading.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            h.app.poll_web_preview_child();
+        }
+        assert!(h.app.web_preview_state.has_loaded);
+        assert!(h.app.web_preview_state.loading.is_none());
+    }
     let mut h = Harness::new();
+    // The frame draws the tab rows and the messages in the app's fonts, as the app does at start.
+    crate::theme::install(&h.ctx);
     h.open_document("web_code", 1);
-    h.app.start_materialized_web_preview();
-    let pending = h.sent();
-    let ticket = pending.iter().find(|(_, method, _)| method == "web.materialize").unwrap().0;
-    h.app.web_preview_state.deferred_exit_notice = Some("old error".into());
-    h.app.pending.remove(&ticket);
-    h.app.update_web_preview();
-    assert!(h.app.web_preview_state.deferred_exit_notice.is_none());
-    h.app.start_materialized_web_preview();
-    h.app.web_preview_state.deferred_exit_notice = Some("old error".into());
-    h.app.cancel_materializing_previews();
-    assert!(h.app.web_preview_state.deferred_exit_notice.is_none());
-    h.app.web_preview_state.deferred_exit_notice = Some("old error".into());
-    h.app.end_preview_launch(false);
-    assert!(h.app.web_preview_state.deferred_exit_notice.is_none());
+    h.app.parent_hwnd = Some(1);
+    h.app.web_runtime_unavailable = None;
+    h.app.fake_preview_command = Some(fake_host());
+    h.app.poll_web_preview_child();
+    reply(&mut h, 1);
+    let pid = h.app.web_preview_child.as_ref().unwrap().id();
+    for rev in [2, 3] {
+        h.app.active.as_mut().unwrap().revision = rev;
+        h.app.poll_web_preview_child();
+        assert!(h.app.web_preview_state.ticket.is_none(), "debounce each commit");
+    }
+    h.app.web_preview_state.due = Some(Instant::now());
+    h.app.poll_web_preview_child();
+    reply(&mut h, 3);
+    assert_eq!(h.app.web_preview_child.as_ref().unwrap().id(), pid);
+    let child = h.app.web_preview_child.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    h.app.poll_web_preview_child();
+    assert_eq!(h.app.web_preview_state.failure, Some("웹 화면이 닫혔습니다."));
+    let out = h.ctx.run(crate::app::test_support::screen(1.0, 960.0, 600.0), |ctx| {
+        h.app.draw_frame(ctx);
+    });
+    let shown = crate::app::test_support::drawn_text(&out);
+    assert!(shown.iter().any(|s| s == "다시 시도"), "{shown:?}");
+    assert!(h.app.web_preview_state.ticket.is_none());
+    h.app.retry_web_board();
+    h.app.fake_preview_command = Some(fake_host());
+    h.app.poll_web_preview_child();
+    reply(&mut h, 3);
+    h.app.show_artifact(serde_json::from_value(crate::app::test_support::summary("a2", "canvas", 1)).unwrap());
+    assert!(h.app.web_preview_child.is_none());
+    assert!(!h.app.web_preview_state.active());
 }
 
+#[cfg(windows)]
+fn fake_web_host() -> Command {
+    let mut command = Command::new("powershell.exe");
+    command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
+        $line = $env:DESIGNLLM_WEB_BOARD_LOAD
+        while ($line) {
+            [Console]::WriteLine('loaded ' + $line.Split([char]9)[1])
+            $line = [Console]::ReadLine()
+        }"#]);
+    command
+}
+
+#[cfg(windows)]
+fn materialized(artifact: &str, revision: u64) -> Value {
+    json!({"artifact_id": artifact, "revision": revision, "entry_path": "index.html",
+        "root_path": revision.to_string(), "source_hash": format!("{revision:064x}")})
+}
+
+/// Answers the `web.materialize` request for `revision` and waits until the host has loaded that frame.
+#[cfg(windows)]
+fn load_web_revision(h: &mut Harness, artifact: &str, revision: u64) {
+    let work = h.sent();
+    assert!(work.iter().any(|(_, method, args)| method == "web.materialize" && args["expected_revision"] == revision));
+    h.answer(&work, "web.materialize", Ok(materialized(artifact, revision)));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while h.app.web_preview_state.loading.is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+        h.app.poll_web_preview_child();
+    }
+    assert!(h.app.web_preview_state.has_loaded);
+}
+
+/// The web artifact `a1` at revision 1, loaded in a fake host.
+#[cfg(windows)]
+fn open_loaded_web_board(h: &mut Harness) {
+    let _ = h.open_document("web_code", 1);
+    h.app.parent_hwnd = Some(1);
+    h.app.web_runtime_unavailable = None;
+    h.app.fake_preview_command = Some(fake_web_host());
+    h.app.poll_web_preview_child();
+    load_web_revision(h, "a1", 1);
+}
+
+#[cfg(windows)]
+fn show_canvas(h: &mut Harness) {
+    h.app.show_artifact(serde_json::from_value(summary("a2", "canvas", 1)).unwrap());
+}
+
+#[cfg(windows)]
+fn show_web(h: &mut Harness, revision: u64) {
+    h.app.show_artifact(serde_json::from_value(summary("a1", "web_code", revision)).unwrap());
+}
+
+#[cfg(windows)]
 #[test]
-fn stopping_an_already_failed_preview_reports_its_error_and_keeps_the_request() {
-    use std::io::Write;
-    let _shared = shared_stderr_file();
+fn leaving_a_loaded_web_board_parks_its_host_and_returning_shows_the_same_process() {
     let mut h = Harness::new();
-    h.open_document("web_code", 1);
-    open_preview(&mut h);
-    h.sent();
-    h.app.start_materialized_web_preview();
-    let pending = h.sent();
-    let ticket = pending.iter().find(|(_, method, _)| method == "web.materialize").unwrap().0;
-    let input = h.app.web_preview_child.as_mut().unwrap().stdin.as_mut().unwrap();
-    writeln!(input, "{{\"message\":\"{}; closed\"}}", designllm_web_preview::PREVIEW_MEMORY_LIMIT).unwrap();
-    writeln!(input, "exit").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while h.app.web_preview_child.as_mut().unwrap().try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(10));
+    open_loaded_web_board(&mut h);
+    let pid = h.app.web_preview_child.as_ref().unwrap().id();
+    show_canvas(&mut h);
+    assert!(h.app.web_preview_child.is_none());
+    assert!(!h.app.web_preview_state.active());
+    let parked = h.app.web_preview_state.parked.as_ref().expect("the host is parked");
+    assert_eq!(parked.child.as_ref().map(|c| c.id()), Some(pid));
+    show_web(&mut h, 1);
+    h.app.poll_web_preview_child();
+    assert_eq!(h.app.web_preview_child.as_ref().map(|c| c.id()), Some(pid), "the same host shows the page again");
+    assert!(h.app.web_preview_state.active() && h.app.web_preview_state.has_loaded);
+    assert!(h.sent().iter().all(|(_, method, _)| method != "web.materialize"), "an unchanged revision is not requested again");
+}
+
+#[cfg(windows)]
+#[test]
+fn the_parked_window_is_hidden_while_away_and_shown_again_on_return() {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    let mut h = Harness::new();
+    open_loaded_web_board(&mut h);
+    // The board is a small rect at the window's corner: a floating sidebar would cover all of it (D1), so it is closed here.
+    h.app.view().left_open = false;
+    let board = Rect::from_min_size(Pos2::ZERO, Vec2::new(200.0, 100.0));
+    let parent = unsafe {
+        CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP, 0, 0, 300, 160, None, None, None, None)
     }
-    h.app.stop_web_preview_child().unwrap();
-    assert!(h.app.pending.contains_key(&ticket));
-    assert_eq!(h.message().unwrap().1, "미리보기가 메모리 상한을 넘어 창을 닫았습니다. 다시 열어 주세요");
-    h.app.fake_preview_command = Some(fake_child());
-    h.answer(&pending, "web.materialize", Ok(materialized(1)));
+    .unwrap();
+    h.app.web_preview_state.surface = Some(super::surface::Surface::new(parent.0 as isize, board, 1.0).unwrap());
+    h.app.web_preview_state.board = Some(board);
+    let _ = h.ctx.run(screen(1.0, 960.0, 600.0), |ctx| h.app.sync_web_surface(ctx));
+    assert!(h.app.web_preview_state.surface.as_ref().unwrap().is_shown());
+    show_canvas(&mut h);
+    assert!(!h.app.web_preview_state.parked.as_ref().unwrap().surface.as_ref().unwrap().is_shown());
+    show_web(&mut h, 1);
+    h.app.poll_web_preview_child();
+    h.app.web_preview_state.board = Some(board);
+    let _ = h.ctx.run(screen(1.0, 960.0, 600.0), |ctx| h.app.sync_web_surface(ctx));
+    assert!(h.app.web_preview_state.surface.as_ref().unwrap().is_shown());
+    h.app.web_preview_state.surface = None;
+    unsafe { DestroyWindow(parent) }.unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_changed_revision_is_loaded_into_the_parked_host() {
+    let mut h = Harness::new();
+    open_loaded_web_board(&mut h);
+    let pid = h.app.web_preview_child.as_ref().unwrap().id();
+    show_canvas(&mut h);
+    show_web(&mut h, 2);
+    h.app.poll_web_preview_child();
+    h.app.web_preview_state.due = Some(Instant::now());
+    h.app.poll_web_preview_child();
+    load_web_revision(&mut h, "a1", 2);
+    assert_eq!(h.app.web_preview_child.as_ref().map(|c| c.id()), Some(pid));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_parked_host_that_exited_is_dropped_and_returning_starts_a_new_host() {
+    let mut h = Harness::new();
+    open_loaded_web_board(&mut h);
+    let pid = h.app.web_preview_child.as_ref().unwrap().id();
+    show_canvas(&mut h);
+    let child = h.app.web_preview_state.parked.as_mut().unwrap().child.as_mut().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    h.app.poll_web_preview_child();
+    assert!(h.app.web_preview_state.parked.is_none());
+    h.app.fake_preview_command = Some(fake_web_host());
+    show_web(&mut h, 1);
+    h.app.poll_web_preview_child();
+    load_web_revision(&mut h, "a1", 1);
+    assert_ne!(h.app.web_preview_child.as_ref().map(|c| c.id()), Some(pid));
+}
+
+#[cfg(windows)]
+#[test]
+fn opening_another_web_board_stops_the_parked_host_and_an_unloaded_host_is_stopped_on_leave() {
+    let mut h = Harness::new();
+    open_loaded_web_board(&mut h);
+    show_canvas(&mut h);
+    assert!(h.app.web_preview_state.parked.is_some());
+    h.app.fake_preview_command = Some(fake_web_host());
+    h.app.show_artifact(serde_json::from_value(summary("a3", "web_code", 1)).unwrap());
+    h.app.poll_web_preview_child();
+    let work = h.sent();
+    h.answer(&work, "web.materialize", Ok(materialized("a3", 1)));
+    assert!(h.app.web_preview_state.parked.is_none(), "the host parked before is stopped");
     assert!(h.app.web_preview_child.is_some());
-    assert_eq!(h.message().unwrap().1, "미리보기가 메모리 상한을 넘어 창을 닫았습니다. 다시 열어 주세요");
+    show_canvas(&mut h);
+    assert!(h.app.web_preview_child.is_none() && h.app.web_preview_state.parked.is_none(), "a host that has not loaded is stopped, not parked");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_floating_sidebar_of_the_open_view_keeps_the_web_view_right_of_it() {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+    let mut h = Harness::new();
+    open_loaded_web_board(&mut h);
+    let view = h.app.view();
+    view.left_open = true;
+    view.left_width = crate::theme::SIDEBAR_WIDTH;
+    view.right_open = true;
+    view.right_width = crate::theme::PANEL_WIDTH;
+    // A 1150 point window: the sidebar floats over the board, which keeps its full width from the left edge.
+    let window = Rect::from_min_size(Pos2::ZERO, Vec2::new(1150.0, 760.0));
+    let editor = crate::frame::editor_frame(window, true, crate::theme::SIDEBAR_WIDTH, true, crate::theme::PANEL_WIDTH);
+    let sidebar = editor.left.filter(|_| !editor.left_docked).expect("the sidebar floats at 1150 points");
+    let parent = unsafe {
+        CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!(""), WS_POPUP, 0, 0, 1150, 760, None, None, None, None)
+    }
+    .unwrap();
+    h.app.web_preview_state.surface = Some(super::surface::Surface::new(parent.0 as isize, editor.board, 1.0).unwrap());
+    h.app.web_preview_state.board = Some(editor.board);
+    let _ = h.ctx.run(screen(1.0, 1150.0, 760.0), |ctx| h.app.sync_web_surface(ctx));
+    let expected = [sidebar.right() as i32, editor.board.top() as i32, editor.board.right() as i32, editor.board.bottom() as i32];
+    assert_eq!(h.app.web_preview_state.surface.as_ref().unwrap().bounds(), Some(expected));
+    h.app.web_preview_state.surface = None;
+    unsafe { DestroyWindow(parent) }.unwrap();
 }
 
 #[test]
-fn old_exit_after_new_ready_cannot_change_the_new_launch() {
-    use std::io::Write;
-    let _shared = shared_stderr_file();
-    let mut host = Host::start();
-    let web = host.create("web_code", "웹");
-    let mut window = Window::open(&mut host, &web);
-    window.app.web_runtime_unavailable = None;
-    window.app.fake_preview_command = Some(fake_child());
-    window.step(&mut host, "web.preview", json!({})).unwrap();
-    let old_generation = window.app.web_preview_state.child_generation;
-    window.app.fake_preview_command = Some(fake_child());
-    let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-    let pid = window.app.web_preview_child.as_ref().unwrap().id();
-    let child = window.app.web_preview_child.as_mut().unwrap();
-    writeln!(child.stdin.as_mut().unwrap(), "end-frame").unwrap();
-    writeln!(child.stdin.as_mut().unwrap(), "out designllm.preview.ready").unwrap();
-    writeln!(child.stdin.as_mut().unwrap(), "end-frame").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while window.app.web_preview_run.is_some() {
-        assert!(Instant::now() < deadline);
-        window.app.poll_web_preview_child();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    window.settle(&mut host);
-    assert_eq!(host.call("ui.command.get", json!({ "run_id": run["run_id"] })).unwrap()["status"], "completed");
-    window.app.poll_preview_generation(old_generation);
-    assert_eq!(window.app.web_preview_child.as_ref().unwrap().id(), pid);
-    assert!(window.message().is_none());
+fn retired_command_is_unlisted_and_explains_where_to_view_the_page() {
+    let mut h = Harness::new();
+    assert!(crate::commands::find("web.preview").is_none());
+    assert!(h.app.invoke("web.preview", json!({})).unwrap_err().contains("본창"));
 }
 
+/// The toolbar and the page on every width. A floating side dock cuts the board from the left, so the toolbar and the page start
+/// at the dock's edge. The pills share a row when they fit, the toolbar takes a second row when they do not, and the page starts
+/// a clear gap below the last row either way.
 #[test]
-fn two_quick_preview_requests_ignore_the_older_reply() {
-    let _shared = shared_stderr_file();
-    for latest_first in [false, true] {
-        let mut h = Harness::new();
-        h.open_document("web_code", 1);
-        h.sent();
-        h.app.start_materialized_web_preview();
-        let old = h.sent();
-        h.app.start_materialized_web_preview();
-        let new = h.sent();
-        h.app.fake_preview_command = Some(fake_child());
-        if !latest_first {
-            h.answer(&old, "web.materialize", Ok(materialized(1)));
-            assert!(h.app.web_preview_child.is_none(), "the canceled request must not open a window");
-        }
-        h.answer(&new, "web.materialize", Ok(materialized(1)));
-        let pid = h.app.web_preview_child.as_ref().unwrap().id();
-        if latest_first {
-            h.app.fake_preview_command = Some(fake_child());
-            h.answer(&old, "web.materialize", Ok(materialized(1)));
-            assert_eq!(h.app.web_preview_child.as_ref().unwrap().id(), pid);
-        }
-    }
+fn the_toolbar_leaves_the_page_below_it_on_every_width() {
+    use crate::theme::{FLOAT_INSET, VIEW_GROUP_HEIGHT};
+    let gap = super::WEB_TOOLBAR_GAP;
+    let board = |left: f32, width: f32| Rect::from_min_size(Pos2::new(left, 40.0), Vec2::new(width, 600.0));
+    // The toolbar (200) and the view pill (180) fit side by side on 900 points: one row.
+    let one_row = super::web_toolbar_layout(board(0.0, 900.0), 200.0, 180.0);
+    assert_eq!(one_row.toolbar.top(), 40.0, "the toolbar is on the top row");
+    assert_eq!(one_row.page.top(), 40.0 + FLOAT_INSET + VIEW_GROUP_HEIGHT + gap, "the page starts a gap below the row");
+    // 340 points, cut from the left by a dock at 260: they do not fit, so the toolbar takes a second row.
+    let two_rows = super::web_toolbar_layout(board(260.0, 340.0), 200.0, 180.0);
+    assert_eq!(two_rows.toolbar.top(), 40.0 + VIEW_GROUP_HEIGHT + gap, "the toolbar is on the second row");
+    assert_eq!(two_rows.page.top(), 40.0 + 2.0 * VIEW_GROUP_HEIGHT + 2.0 * gap + FLOAT_INSET, "the page starts below the second row");
+    assert_eq!((two_rows.page.left(), two_rows.page.right()), (260.0, 600.0), "the page keeps the board's visible width");
+    // The exact fit is one row; one point less stacks the rows.
+    let fit = 2.0 * FLOAT_INSET + 200.0 + gap + 180.0;
+    assert_eq!(super::web_toolbar_layout(board(0.0, fit), 200.0, 180.0).page.top(), 40.0 + FLOAT_INSET + VIEW_GROUP_HEIGHT + gap, "one row fits exactly");
+    assert_eq!(super::web_toolbar_layout(board(0.0, fit - 1.0), 200.0, 180.0).page.top(), 40.0 + 2.0 * VIEW_GROUP_HEIGHT + 2.0 * gap + FLOAT_INSET, "one point less stacks the rows");
 }

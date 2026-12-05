@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use designllm_contracts::{
     sha256, AssetRef, AssetStore, Diagnostic, DltResult, FlowBlock, FlowDocument, Node, Paragraph, PageSetup,
-    ParagraphFormat, Section, Style, Table, TextRun, EMU_PER_HWPUNIT,
+    ParagraphFormat, Section, Style, Table, TableCell, TextRun, EMU_PER_HWPUNIT,
 };
 use designllm_package::Package;
 
@@ -14,7 +14,7 @@ use crate::doc::{self, Loaded};
 use crate::header::{child_el, HeaderPlan, NativeLine, PCharPr, PHeader, PParaPr};
 use crate::ops::{new_host_line, paragraph_line, NativeLines};
 use crate::package::{self, CONTENT_HPF, HEADER, PREVIEW_IMAGE, PREVIEW_TEXT};
-use crate::section::{cache_keys, leading_section_head, AtomKind, PAtom, PBlock, PHidden, PImage, PPara, PSection, PTable};
+use crate::section::{cache_keys, leading_section_head, AtomKind, PAtom, PBlock, PCell, PHidden, PImage, PPara, PSection, PTable};
 use crate::text::{LINE_BREAK_CHAR, OBJECT_CHAR, TAB_CHAR};
 use crate::xmlx::{esc_attr, esc_text, render_key, render_part, InlineRun, Item, Overrides, Xml, NS_HP};
 
@@ -73,6 +73,115 @@ fn block_id(block: &FlowBlock) -> &str {
         FlowBlock::Image(n) => &n.id,
         FlowBlock::Opaque { id, .. } => id,
     }
+}
+
+/// Whether an artifact table differs from the file's table in its grid: rows or columns added or removed, or a kept
+/// cell at another row or column. Such a table goes through `plan_structure`.
+fn grid_changed(orig: &PTable, art: &Table, grid: &[Vec<(usize, usize, usize)>]) -> bool {
+    if orig.rows.len() != art.rows.len() || orig.widths_hu.len() != art.column_widths.len() {
+        return true;
+    }
+    let at: HashMap<&str, (usize, usize)> = grid
+        .iter()
+        .enumerate()
+        .flat_map(|(r, cells)| cells.iter().enumerate().map(move |(i, &(c, _, _))| (art.rows[r][i].id.as_str(), (r, c))))
+        .collect();
+    orig.rows.iter().enumerate().any(|(r, cells)| {
+        cells.iter().any(|cell| at.get(cell.id.as_str()).is_some_and(|&(ar, ac)| ar != r || ac != cell.col as usize))
+    })
+}
+
+/// Height of a file row: the first of its cells that spans one row, or the generated height when it has none.
+fn orig_row_height(orig: &PTable, r: usize) -> i64 {
+    orig.rows[r].iter().find(|cell| cell.row_span == 1 && cell.height_hu > 0).map_or(GENERATED_ROW_HU, |cell| cell.height_hu)
+}
+
+/// Pairs artifact rows with file rows, in order, so that the number of cells they share is largest. An empty artifact
+/// row pairs only with an empty file row. Returns, for each artifact row, the file row it pairs with.
+fn match_rows(orig: &PTable, art: &Table, orig_row: &HashMap<&str, usize>) -> Vec<Option<usize>> {
+    let (n, m) = (orig.rows.len(), art.rows.len());
+    let mut shared = vec![vec![0usize; n]; m];
+    for (a, row) in art.rows.iter().enumerate() {
+        for cell in row {
+            if let Some(&r) = orig_row.get(cell.id.as_str()) {
+                shared[a][r] += 1;
+            }
+        }
+    }
+    let weight = |a: usize, r: usize| -> usize {
+        if shared[a][r] > 0 {
+            shared[a][r]
+        } else if art.rows[a].is_empty() && orig.rows[r].is_empty() {
+            1
+        } else {
+            0
+        }
+    };
+    let mut best = vec![vec![0usize; n + 1]; m + 1];
+    for i in 1..=m {
+        for j in 1..=n {
+            let mut value = best[i - 1][j].max(best[i][j - 1]);
+            let w = weight(i - 1, j - 1);
+            if w > 0 {
+                value = value.max(best[i - 1][j - 1] + w);
+            }
+            best[i][j] = value;
+        }
+    }
+    let mut matched = vec![None; m];
+    let (mut i, mut j) = (m, n);
+    while i > 0 && j > 0 {
+        let w = weight(i - 1, j - 1);
+        if w > 0 && best[i][j] == best[i - 1][j - 1] + w {
+            matched[i - 1] = Some(j - 1);
+            i -= 1;
+            j -= 1;
+        } else if best[i][j] == best[i - 1][j] {
+            i -= 1;
+        } else {
+            j -= 1;
+        }
+    }
+    matched
+}
+
+/// `text` with the value of attribute `name` replaced. `text` is the source of one element, so the attribute is its own.
+fn replace_attr(text: &str, name: &str, value: &str) -> Option<String> {
+    let key = format!(" {name}=\"");
+    let start = text.find(&key)? + key.len();
+    let end = start + text[start..].find('"')?;
+    Some(format!("{}{}{}", &text[..start], value, &text[end..]))
+}
+
+/// The source of a kept cell written again at grid position `(row, col)` with spans `(cs, rs)` and the given size.
+/// Only its own `hp:cellAddr`, `hp:cellSpan` and `hp:cellSz` change; its content is copied as the file has it.
+fn moved_cell(cell: &PCell, (row, col): (usize, usize), (cs, rs): (usize, usize), (w, h): (i64, i64)) -> DltResult<String> {
+    let unsupported = || diag::unsupported("a table cell moved by a row or column edit needs hp:cellAddr and hp:cellSpan in HWPX");
+    let (addr_s, addr_e) = cell.addr_at.ok_or_else(|| unsupported())?;
+    let (span_s, span_e) = cell.span_at.ok_or_else(|| unsupported())?;
+    let (size_s, size_e) = cell.size_at;
+    let rewrite = |start: usize, end: usize, pairs: [(&str, String); 2]| -> DltResult<(usize, usize, String)> {
+        let mut text = cell.raw[start..end].to_string();
+        for (name, value) in pairs {
+            text = replace_attr(&text, name, &value).ok_or_else(|| unsupported())?;
+        }
+        Ok((start, end, text))
+    };
+    let mut edits = vec![
+        rewrite(addr_s, addr_e, [("colAddr", col.to_string()), ("rowAddr", row.to_string())])?,
+        rewrite(span_s, span_e, [("colSpan", cs.to_string()), ("rowSpan", rs.to_string())])?,
+        rewrite(size_s, size_e, [("width", w.to_string()), ("height", h.to_string())])?,
+    ];
+    edits.sort_by_key(|edit| edit.0);
+    let mut out = String::new();
+    let mut at = 0;
+    for (start, end, text) in edits {
+        out.push_str(&cell.raw[at..start]);
+        out.push_str(&text);
+        at = end;
+    }
+    out.push_str(&cell.raw[at..]);
+    Ok(out)
 }
 
 /// True when no other top-level block of the section shares the paragraph anchor's base (`hp:p[id=…]`),
@@ -275,6 +384,16 @@ impl<'a> Planner<'a> {
         self.hplan.char_pr_for(self.hxml, self.header, base, style).map_err(diag::malformed)
     }
 
+    /// Character shape id for a run the file had with shape `own`: `own` while its style still matches, else a shape
+    /// derived from it, so the fields the model does not carry stay with the run.
+    fn char_from(&mut self, own: u32, style: &Style) -> DltResult<u32> {
+        let base = self.header.char_pr(own).ok_or_else(|| diag::malformed("missing charPr"))?;
+        if base.style == *style {
+            return Ok(own);
+        }
+        self.hplan.char_pr_for(self.hxml, self.header, base, style).map_err(diag::malformed)
+    }
+
     fn inline_runs(&mut self, orig: &PPara, art: &Paragraph) -> DltResult<Vec<InlineRun>> {
         let protected: Vec<&TextRun> = art.runs.iter().filter(|r| r.protected).collect();
         if protected.len() != orig.atoms.len() {
@@ -303,7 +422,14 @@ impl<'a> Planner<'a> {
                 if run.text.contains(TAB_CHAR) || run.text.contains(LINE_BREAK_CHAR) {
                     return Err(diag::unsupported("tab and line-break characters cannot be inserted as text in HWPX"));
                 }
-                let cp = self.char_for(orig, &run.style, None)?;
+                // A run the file had keeps its own shape, so runs of one style stay apart when the file kept them apart.
+                let own = (0..orig.runs.len())
+                    .find(|&i| crate::section::flow_run_id(&orig.id, i) == run.id)
+                    .and_then(|i| orig.run_cps.get(i).copied());
+                let cp = match own {
+                    Some(own) => self.char_from(own, &run.style)?,
+                    None => self.char_for(orig, &run.style, None)?,
+                };
                 items.push((cp, Item::Text(run.text.clone())));
             }
         }
@@ -410,42 +536,319 @@ impl<'a> Planner<'a> {
     }
 
     fn plan_table(&mut self, orig: &PTable, art: &Table, ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
-        if orig.rows.len() != art.rows.len() {
-            return Err(diag::unsupported("adding or removing table rows is not supported in HWPX"));
-        }
-        for (orow, arow) in orig.rows.iter().zip(&art.rows) {
-            if orow.len() != arow.len() {
-                return Err(diag::unsupported("changing table cell structure is not supported in HWPX"));
-            }
-            for (ocell, acell) in orow.iter().zip(arow) {
-                if ocell.id != acell.id || ocell.col_span != acell.column_span || ocell.row_span != acell.row_span {
-                    return Err(diag::unsupported("changing table cell structure is not supported in HWPX"));
-                }
-            }
+        let spans: Vec<Vec<(u32, u32)>> = art.rows.iter().map(|row| row.iter().map(|c| (c.column_span, c.row_span)).collect()).collect();
+        let grid = crate::table_edit::place(&spans, art.column_widths.len())?;
+        if grid_changed(orig, art, &grid) {
+            return self.plan_structure(orig, art, &grid, ov, ids);
         }
         let orig_widths: Vec<i64> = orig.widths_hu.iter().map(|w| w * EMU_PER_HWPUNIT).collect();
+        let widths_changed = art.column_widths != orig_widths;
+        let widths_hu: Vec<i64> = art.column_widths.iter().map(|w| to_hu(*w)).collect::<DltResult<_>>()?;
+        let spans: Vec<Vec<(u32, u32)>> = art.rows.iter().map(|row| row.iter().map(|c| (c.column_span, c.row_span)).collect()).collect();
+        let placed = crate::table_edit::place(&spans, widths_hu.len())?;
+        // Cells of the file by id, and where the table has them now. A file cell that the table no longer has was
+        // covered by a merge and goes with its element. A generated cell comes from a split.
+        let art_at: HashMap<&str, (usize, usize)> = art
+            .rows
+            .iter()
+            .enumerate()
+            .flat_map(|(r, row)| row.iter().enumerate().map(move |(i, cell)| (cell.id.as_str(), (r, i))))
+            .collect();
+        let orig_cells: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|cell| (cell.id.as_str(), cell)).collect();
+        // Blocks of the covered cells: a merge moves their paragraphs into the top-left cell, which writes them again.
+        let moved: HashSet<&str> = orig
+            .rows
+            .iter()
+            .flatten()
+            .filter(|cell| !art_at.contains_key(cell.id.as_str()))
+            .flat_map(|cell| cell.blocks.iter().map(|block| block.id()))
+            .collect();
+        // A file row is as high as its first cell that spans one row.
+        let row_height = |r: usize| -> i64 {
+            orig.rows[r].iter().find(|cell| cell.row_span == 1 && cell.height_hu > 0).map_or(GENERATED_ROW_HU, |cell| cell.height_hu)
+        };
         let mut changed = false;
-        if art.column_widths != orig_widths {
-            if art.column_widths.len() != orig.widths_hu.len() {
-                return Err(diag::unsupported("changing the number of table columns is not supported in HWPX"));
-            }
-            let widths_hu: Vec<i64> = art.column_widths.iter().map(|w| to_hu(*w)).collect::<DltResult<_>>()?;
-            for row in &orig.rows {
-                for cell in row {
-                    let start = cell.col as usize;
-                    let end = (start + cell.col_span as usize).min(widths_hu.len());
-                    let total: i64 = widths_hu[start..end].iter().sum();
-                    ov.set_attr(&cell.width_key, "width", total.to_string());
-                }
-            }
+        if widths_changed {
             let sz_key = orig.sz_key.clone().ok_or_else(|| diag::malformed("table without hp:sz"))?;
             ov.set_attr(&sz_key, "width", widths_hu.iter().sum::<i64>().to_string());
             changed = true;
         }
-        for (orow, arow) in orig.rows.iter().zip(&art.rows) {
-            for (ocell, acell) in orow.iter().zip(arow) {
-                changed |= self.plan_nested(&ocell.blocks, &acell.blocks, ov, ids)?;
+        for (r, orow) in orig.rows.iter().enumerate() {
+            for ocell in orow {
+                let Some(&(ar, ai)) = art_at.get(ocell.id.as_str()) else {
+                    ov.drop.insert(ocell.key.clone());
+                    changed = true;
+                    continue;
+                };
+                let (col, cs, rs) = placed[ar][ai];
+                if ar != r || col != ocell.col as usize {
+                    return Err(diag::unsupported("a table cell moved outside a row or column edit is not supported in HWPX"));
+                }
+                let spans_changed = cs != ocell.col_span as usize || rs != ocell.row_span as usize;
+                if spans_changed {
+                    let span_key = ocell
+                        .span_key
+                        .clone()
+                        .ok_or_else(|| diag::unsupported("a table cell without hp:cellSpan cannot be merged or split in HWPX"))?;
+                    ov.set_attr(&span_key, "colSpan", cs.to_string());
+                    ov.set_attr(&span_key, "rowSpan", rs.to_string());
+                    changed = true;
+                }
+                if widths_changed || spans_changed {
+                    let width: i64 = widths_hu[col..col + cs].iter().sum();
+                    let height: i64 = if spans_changed { (r..r + rs).map(|rr| row_height(rr)).sum() } else { ocell.height_hu };
+                    if width != ocell.width_hu {
+                        ov.set_attr(&ocell.width_key, "width", width.to_string());
+                    }
+                    if height != ocell.height_hu {
+                        ov.set_attr(&ocell.width_key, "height", height.to_string());
+                    }
+                }
             }
+        }
+        for (r, arow) in art.rows.iter().enumerate() {
+            for (i, acell) in arow.iter().enumerate() {
+                if orig_cells.contains_key(acell.id.as_str()) {
+                    continue;
+                }
+                let (col, cs, rs) = placed[r][i];
+                let width: i64 = widths_hu[col..col + cs].iter().sum();
+                let height: i64 = (r..r + rs).map(|rr| row_height(rr)).sum();
+                let xml = self.generated_cell(acell, &art.id, None, (col, r, cs, rs), (width, height), None, ids)?.into_bytes();
+                // A new cell follows the nearest file cell of its row, or precedes the nearest one after it.
+                let file_cell = |cell: &TableCell| orig_cells.get(cell.id.as_str()).copied();
+                if let Some(prev) = arow[..i].iter().rev().find_map(file_cell) {
+                    ov.after.entry(prev.key.clone()).or_default().push(xml);
+                } else if let Some(next) = arow[i + 1..].iter().find_map(file_cell) {
+                    ov.before.entry(next.key.clone()).or_default().push(xml);
+                } else {
+                    return Err(diag::unsupported("a table row without a cell from the file cannot take a new cell in HWPX"));
+                }
+                changed = true;
+            }
+        }
+        for orow in &orig.rows {
+            for ocell in orow {
+                if let Some(&(ar, ai)) = art_at.get(ocell.id.as_str()) {
+                    changed |= self.plan_cell(ocell, &art.rows[ar][ai], &moved, ov, ids)?;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// A kept cell. Its blocks keep their ids and order. A merge adds the paragraphs of the covered cells after the last
+    /// paragraph of the cell; they are written again, because the covered cells leave the file.
+    /// A table whose rows or columns were added or removed, or whose kept cells moved. A cell keeps its id. Each artifact
+    /// row pairs with the file row it shares the most cells with (`match_rows`). A paired row keeps its `hp:tr`; an
+    /// unpaired artifact row gets a new one, and an unpaired file row is removed. A kept cell that stays in its row is
+    /// patched in place; one that moves to another row is written again from its source bytes, placed by column.
+    fn plan_structure(&mut self, orig: &PTable, art: &Table, grid: &[Vec<(usize, usize, usize)>], ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
+        let (rows_n, cols_n) = (art.rows.len(), art.column_widths.len());
+        let widths_hu: Vec<i64> = art.column_widths.iter().map(|w| to_hu(*w)).collect::<DltResult<_>>()?;
+        let orig_row: HashMap<&str, usize> = orig.rows.iter().enumerate().flat_map(|(r, cells)| cells.iter().map(move |c| (c.id.as_str(), r))).collect();
+        let orig_cell: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|c| (c.id.as_str(), c)).collect();
+        let at: HashMap<&str, (usize, usize)> = art.rows.iter().enumerate().flat_map(|(a, row)| row.iter().enumerate().map(move |(i, c)| (c.id.as_str(), (a, i)))).collect();
+        let matched = match_rows(orig, art, &orig_row);
+        let Some(first) = matched.iter().position(Option::is_some) else {
+            return Err(diag::unsupported("a table without a kept row cannot take a row or column edit in HWPX"));
+        };
+        let first_height = matched[first].map_or(GENERATED_ROW_HU, |r| orig_row_height(orig, r));
+        let mut row_h = vec![0i64; rows_n];
+        for a in 0..rows_n {
+            row_h[a] = match matched[a] {
+                Some(r) => orig_row_height(orig, r),
+                None if a == 0 => first_height,
+                None => row_h[a - 1],
+            };
+        }
+        let orig_total: i64 = (0..orig.rows.len()).map(|r| orig_row_height(orig, r)).sum();
+        let art_total: i64 = row_h.iter().sum();
+        let width_of = |c: usize, cs: usize| -> i64 { widths_hu[c..c + cs].iter().sum() };
+        let height_of = |a: usize, rs: usize| -> i64 { row_h[a..a + rs].iter().sum() };
+
+        // Border fill of each grid position. A kept cell keeps its own. A new cell in a paired row copies the nearest kept
+        // cell beside it in that row; a new cell in an unpaired row copies the cell above it (the first paired row, for a
+        // row above all of them), as Hangul does for an inserted row or column.
+        let mut border: Vec<Vec<Option<u32>>> = vec![vec![None; cols_n]; rows_n];
+        let mut fresh: Vec<Vec<bool>> = vec![vec![false; cols_n]; rows_n];
+        for (a, row) in art.rows.iter().enumerate() {
+            for (i, cell) in row.iter().enumerate() {
+                let (c, cs, rs) = grid[a][i];
+                let kept = orig_cell.get(cell.id.as_str()).copied();
+                for rr in a..a + rs {
+                    for cc in c..c + cs {
+                        match kept {
+                            Some(oc) => border[rr][cc] = oc.border_fill,
+                            None => fresh[rr][cc] = true,
+                        }
+                    }
+                }
+            }
+        }
+        for paired in [true, false] {
+            for a in 0..rows_n {
+                if matched[a].is_some() != paired {
+                    continue;
+                }
+                for (i, cell) in art.rows[a].iter().enumerate() {
+                    if orig_cell.contains_key(cell.id.as_str()) {
+                        continue;
+                    }
+                    let (c, cs, rs) = grid[a][i];
+                    let value = if paired {
+                        let left = (0..c).rev().find(|&cc| !fresh[a][cc]).and_then(|cc| border[a][cc]);
+                        let right = (c + cs..cols_n).find(|&cc| !fresh[a][cc]).and_then(|cc| border[a][cc]);
+                        left.or(right)
+                    } else {
+                        let above = if a > 0 { a - 1 } else { first };
+                        border[above][c]
+                    };
+                    for rr in a..a + rs {
+                        for cc in c..c + cs {
+                            border[rr][cc] = value;
+                            fresh[rr][cc] = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cells the file has: in place, or moved; and the cells the file no longer has.
+        let moved_blocks: HashSet<&str> = orig
+            .rows
+            .iter()
+            .flatten()
+            .filter(|cell| !at.contains_key(cell.id.as_str()))
+            .flat_map(|cell| cell.blocks.iter().map(|block| block.id()))
+            .collect();
+        let mut anchors: Vec<Vec<(usize, String)>> = vec![Vec::new(); orig.rows.len()];
+        let mut items: Vec<Vec<(usize, String)>> = vec![Vec::new(); rows_n];
+        for (r, cells) in orig.rows.iter().enumerate() {
+            for ocell in cells {
+                let Some(&(a, i)) = at.get(ocell.id.as_str()) else {
+                    ov.drop.insert(ocell.key.clone());
+                    continue;
+                };
+                let art_cell = &art.rows[a][i];
+                let (c, cs, rs) = grid[a][i];
+                let content = self.plan_cell(ocell, art_cell, &moved_blocks, ov, ids)?;
+                if matched[a] != Some(r) {
+                    if content {
+                        return Err(diag::unsupported("a table cell that moves to another row cannot change its content in HWPX"));
+                    }
+                    ov.drop.insert(ocell.key.clone());
+                    items[a].push((c, moved_cell(ocell, (a, c), (cs, rs), (width_of(c, cs), height_of(a, rs)))?));
+                    continue;
+                }
+                if c != ocell.col as usize || a != r {
+                    let key = ocell.addr_key.as_deref().ok_or_else(|| diag::unsupported("a table cell without hp:cellAddr cannot move in HWPX"))?;
+                    ov.set_attr(key, "colAddr", c.to_string());
+                    ov.set_attr(key, "rowAddr", a.to_string());
+                }
+                if cs != ocell.col_span as usize || rs != ocell.row_span as usize {
+                    let key = ocell.span_key.as_deref().ok_or_else(|| diag::unsupported("a table cell without hp:cellSpan cannot be merged, split or resized in HWPX"))?;
+                    ov.set_attr(key, "colSpan", cs.to_string());
+                    ov.set_attr(key, "rowSpan", rs.to_string());
+                }
+                let w = width_of(c, cs);
+                let h = if rs != ocell.row_span as usize { height_of(a, rs) } else { ocell.height_hu };
+                if w != ocell.width_hu {
+                    ov.set_attr(&ocell.width_key, "width", w.to_string());
+                }
+                if h != ocell.height_hu {
+                    ov.set_attr(&ocell.width_key, "height", h.to_string());
+                }
+                anchors[r].push((c, ocell.key.clone()));
+            }
+        }
+        for kept in anchors.iter_mut() {
+            kept.sort_by_key(|(c, _)| *c);
+        }
+
+        // New cells, written from the artifact cell with the border fill of their reference.
+        for (a, row) in art.rows.iter().enumerate() {
+            for (i, cell) in row.iter().enumerate() {
+                if orig_cell.contains_key(cell.id.as_str()) {
+                    continue;
+                }
+                let (c, cs, rs) = grid[a][i];
+                let xml = self.generated_cell(cell, &art.id, None, (c, a, cs, rs), (width_of(c, cs), height_of(a, rs)), border[a][c], ids)?;
+                items[a].push((c, xml));
+            }
+        }
+
+        // Placement: a cell goes beside the kept cells of its paired row, by column; a new row goes beside the nearest
+        // paired row, so the file's rows keep their order.
+        for (a, placed_items) in items.iter_mut().enumerate() {
+            let mut its = std::mem::take(placed_items);
+            its.sort_by_key(|(c, _)| *c);
+            match matched[a] {
+                Some(r) => {
+                    let kept = &anchors[r];
+                    for (c, xml) in its {
+                        let prev = kept.iter().rev().find(|(kc, _)| *kc < c);
+                        let next = kept.iter().find(|(kc, _)| *kc > c);
+                        match (prev, next) {
+                            (Some((_, key)), _) => ov.after.entry(key.clone()).or_default().push(xml.into_bytes()),
+                            (None, Some((_, key))) => ov.before.entry(key.clone()).or_default().push(xml.into_bytes()),
+                            (None, None) => ov.append.entry(orig.row_keys[r].clone()).or_default().push(xml.into_bytes()),
+                        }
+                    }
+                }
+                None => {
+                    let content: String = its.into_iter().map(|(_, xml)| xml).collect();
+                    let row_xml = format!("<hp:tr>{content}</hp:tr>").into_bytes();
+                    match ((0..a).rev().find_map(|p| matched[p]), (a + 1..rows_n).find_map(|q| matched[q])) {
+                        (Some(r), _) => ov.after.entry(orig.row_keys[r].clone()).or_default().push(row_xml),
+                        (None, Some(r)) => ov.before.entry(orig.row_keys[r].clone()).or_default().push(row_xml),
+                        (None, None) => return Err(diag::unsupported("a table without a kept row cannot take a new row in HWPX")),
+                    }
+                }
+            }
+        }
+        for r in 0..orig.rows.len() {
+            if !matched.contains(&Some(r)) {
+                ov.drop.insert(orig.row_keys[r].clone());
+            }
+        }
+
+        ov.set_attr(&orig.tbl_key, "rowCnt", rows_n.to_string());
+        ov.set_attr(&orig.tbl_key, "colCnt", cols_n.to_string());
+        if widths_hu != orig.widths_hu {
+            let sz_key = orig.sz_key.clone().ok_or_else(|| diag::malformed("table without hp:sz"))?;
+            ov.set_attr(&sz_key, "width", widths_hu.iter().sum::<i64>().to_string());
+        }
+        if orig.height_hu > 0 && art_total != orig_total {
+            let sz_key = orig.sz_key.clone().ok_or_else(|| diag::malformed("table without hp:sz"))?;
+            ov.set_attr(&sz_key, "height", (orig.height_hu + art_total - orig_total).to_string());
+        }
+        Ok(true)
+    }
+
+    fn plan_cell(&mut self, orig: &PCell, art: &TableCell, moved: &HashSet<&str>, ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
+        let known = orig.blocks.len();
+        if art.blocks.len() < known {
+            return Err(diag::unsupported("removing content inside a table cell is not supported in HWPX"));
+        }
+        let (head, added) = art.blocks.split_at(known);
+        let mut changed = self.plan_nested(&orig.blocks, head, ov, ids)?;
+        if added.is_empty() {
+            return Ok(changed);
+        }
+        let Some(last) = orig.blocks.last().filter(|block| matches!(block, PBlock::Para(_))) else {
+            return Err(diag::unsupported("adding content after a table or picture in a table cell is not supported in HWPX"));
+        };
+        for block in added {
+            if !moved.contains(block_id(block)) {
+                return Err(diag::unsupported("adding content inside a table cell is not supported in HWPX"));
+            }
+            let FlowBlock::Paragraph(_) = block else {
+                return Err(diag::unsupported("moving a table or picture into a table cell is not supported in HWPX"));
+            };
+            let bytes = self.new_block(block, None, ids)?;
+            ov.after.entry(last.host_key().to_string()).or_default().push(bytes);
+            changed = true;
         }
         Ok(changed)
     }
@@ -724,25 +1127,52 @@ impl<'a> Planner<'a> {
             let cell = &t.rows[r][ci];
             let w: i64 = widths[c..c + cs].iter().sum();
             let h = rs as i64 * GENERATED_ROW_HU;
-            let mut paras = String::new();
-            for block in &cell.blocks {
-                paras.push_str(&String::from_utf8_lossy(&self.new_block(block, None, ids)?));
-            }
-            if paras.is_empty() {
-                // A raw snapshot lacks the insertion-time predecessor (later inserts can change its
-                // neighbor). Its host plan, or style 0 for an unplanned host, seeds the missing paragraph.
-                let line = new_host_line(&t.id, carrier, self.header, self.lines)?;
-                paras.push_str(&String::from_utf8_lossy(&self.new_paragraph(&empty_paragraph(), &line.inherited(), ids)?));
-            }
-            rows_xml[r].push_str(&format!(
-                "<hp:tc name=\"\" header=\"0\" hasMargin=\"0\" protect=\"0\" editable=\"0\" dirty=\"0\" borderFillIDRef=\"{border}\"><hp:subList id=\"\" textDirection=\"HORIZONTAL\" lineWrap=\"BREAK\" vertAlign=\"CENTER\" linkListIDRef=\"0\" linkListNextIDRef=\"0\" textWidth=\"0\" textHeight=\"0\" hasTextRef=\"0\" hasNumRef=\"0\">{paras}</hp:subList><hp:cellAddr colAddr=\"{c}\" rowAddr=\"{r}\"/><hp:cellSpan colSpan=\"{cs}\" rowSpan=\"{rs}\"/><hp:cellSz width=\"{w}\" height=\"{h}\"/><hp:cellMargin left=\"{CELL_MARGIN_HU}\" right=\"{CELL_MARGIN_HU}\" top=\"{CELL_MARGIN_HU}\" bottom=\"{CELL_MARGIN_HU}\"/></hp:tc>"
-            ));
+            let cell_xml = self.generated_cell(cell, &t.id, carrier, (c, r, cs, rs), (w, h), None, ids)?;
+            rows_xml[r].push_str(&cell_xml);
         }
         let trs: String = rows_xml.iter().map(|r| format!("<hp:tr>{r}</hp:tr>")).collect();
         Ok(format!(
             "<hp:tbl id=\"{table_id}\" zOrder=\"0\" numberingType=\"TABLE\" textWrap=\"TOP_AND_BOTTOM\" textFlow=\"BOTH_SIDES\" lock=\"0\" dropcapstyle=\"None\" pageBreak=\"CELL\" repeatHeader=\"0\" rowCnt=\"{total_rows}\" colCnt=\"{col_count}\" cellSpacing=\"0\" borderFillIDRef=\"{border}\" noAdjust=\"0\"><hp:sz width=\"{table_width}\" widthRelTo=\"ABSOLUTE\" height=\"{table_height}\" heightRelTo=\"ABSOLUTE\" protect=\"0\"/><hp:pos treatAsChar=\"1\" affectLSpacing=\"0\" flowWithText=\"1\" allowOverlap=\"0\" holdAnchorAndSO=\"0\" vertRelTo=\"PARA\" horzRelTo=\"COLUMN\" vertAlign=\"TOP\" horzAlign=\"LEFT\" vertOffset=\"0\" horzOffset=\"0\"/><hp:outMargin left=\"283\" right=\"283\" top=\"283\" bottom=\"283\"/><hp:inMargin left=\"{CELL_MARGIN_HU}\" right=\"{CELL_MARGIN_HU}\" top=\"{CELL_MARGIN_HU}\" bottom=\"{CELL_MARGIN_HU}\"/>{trs}</hp:tbl>"
         )
         .into_bytes())
+    }
+
+    /// The `hp:tc` element of a generated cell: its paragraphs, its grid position `(column, row, column span, row span)`
+    /// and its size `(width, height)` in HWPUNIT. `table_id` and `carrier` seed a paragraph when the cell has none.
+    fn generated_cell(
+        &mut self,
+        cell: &TableCell,
+        table_id: &str,
+        carrier: Option<&Paragraph>,
+        (c, r, cs, rs): (usize, usize, usize, usize),
+        (w, h): (i64, i64),
+        border: Option<u32>,
+        ids: &mut Ids,
+    ) -> DltResult<String> {
+        let border = match border {
+            Some(border) => border,
+            None => self.header.border_fill_ids.first().copied().ok_or_else(|| diag::malformed("header has no borderFill"))?,
+        };
+        let mut paras = String::new();
+        for block in &cell.blocks {
+            paras.push_str(&String::from_utf8_lossy(&self.new_block(block, None, ids)?));
+        }
+        // The cell's own vertical alignment. An unset cell is written `TOP`, which reads back as unset; the reader maps
+        // only `CENTER` and `BOTTOM`, so the written file and the model agree.
+        let valign = match cell.vertical_align.as_deref() {
+            Some("center") => "CENTER",
+            Some("bottom") => "BOTTOM",
+            _ => "TOP",
+        };
+        if paras.is_empty() {
+            // A raw snapshot lacks the insertion-time predecessor (later inserts can change its
+            // neighbor). Its host plan, or style 0 for an unplanned host, seeds the missing paragraph.
+            let line = new_host_line(table_id, carrier, self.header, self.lines)?;
+            paras.push_str(&String::from_utf8_lossy(&self.new_paragraph(&empty_paragraph(), &line.inherited(), ids)?));
+        }
+        Ok(format!(
+            "<hp:tc name=\"\" header=\"0\" hasMargin=\"0\" protect=\"0\" editable=\"0\" dirty=\"0\" borderFillIDRef=\"{border}\"><hp:subList id=\"\" textDirection=\"HORIZONTAL\" lineWrap=\"BREAK\" vertAlign=\"{valign}\" linkListIDRef=\"0\" linkListNextIDRef=\"0\" textWidth=\"0\" textHeight=\"0\" hasTextRef=\"0\" hasNumRef=\"0\">{paras}</hp:subList><hp:cellAddr colAddr=\"{c}\" rowAddr=\"{r}\"/><hp:cellSpan colSpan=\"{cs}\" rowSpan=\"{rs}\"/><hp:cellSz width=\"{w}\" height=\"{h}\"/><hp:cellMargin left=\"{CELL_MARGIN_HU}\" right=\"{CELL_MARGIN_HU}\" top=\"{CELL_MARGIN_HU}\" bottom=\"{CELL_MARGIN_HU}\"/></hp:tc>"
+        ))
     }
 
     /// A generated table inside a cell paragraph (a nested table keeps its own host paragraph).
@@ -1041,10 +1471,19 @@ fn plan_and_render(
             let margin_key = orig.margin_key.clone().ok_or_else(|| diag::malformed("section without hp:margin"))?;
             ov.set_attr(&page_key, "width", to_hu(art.setup.size.width)?.to_string());
             ov.set_attr(&page_key, "height", to_hu(art.setup.size.height)?.to_string());
-            ov.set_attr(&margin_key, "left", to_hu(art.setup.margin_left)?.to_string());
+            // The flow's left, top and bottom margins include the gutter, header and footer distances (as in HWP);
+            // the file's own attributes do not.
+            let distance = |name: &str| xml.node(&margin_key).and_then(|m| xml.attr_i64(m, name)).unwrap_or(0);
+            let left = to_hu(art.setup.margin_left)? - distance("gutter");
+            let top = to_hu(art.setup.margin_top)? - distance("header");
+            let bottom = to_hu(art.setup.margin_bottom)? - distance("footer");
+            if left < 0 || top < 0 || bottom < 0 {
+                return Err(diag::unsupported("a margin is smaller than its gutter, header or footer distance"));
+            }
+            ov.set_attr(&margin_key, "left", left.to_string());
             ov.set_attr(&margin_key, "right", to_hu(art.setup.margin_right)?.to_string());
-            ov.set_attr(&margin_key, "top", to_hu(art.setup.margin_top)?.to_string());
-            ov.set_attr(&margin_key, "bottom", to_hu(art.setup.margin_bottom)?.to_string());
+            ov.set_attr(&margin_key, "top", top.to_string());
+            ov.set_attr(&margin_key, "bottom", bottom.to_string());
             changed = true;
             first = Some(0);
         }

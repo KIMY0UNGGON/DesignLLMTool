@@ -27,6 +27,19 @@ mod path_tests {
     use super::*;
 
     #[test]
+    fn file_hash_streams_complete_files_and_handles_missing_paths() {
+        let root = std::env::temp_dir().join(new_id());
+        fs::create_dir(&root).unwrap();
+        let path = root.join("large-file");
+        assert_eq!(file_hash(&path, true).unwrap(), None);
+        for bytes in [Vec::new(), (0..150_000).map(|n| (n % 251) as u8).collect()] {
+            fs::write(&path, &bytes).unwrap();
+            assert_eq!(file_hash(&path, true).unwrap(), Some(sha256(&bytes)));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn refuses_network_and_device_paths_before_filesystem_access() {
         for raw in [r"\\server\share\file", r"\\?\UNC\server\share\file", r"\\.\pipe\file", r"\\?\GLOBALROOT\Device\file", "//server/share/file"] {
             assert!(absolute_clean(raw, "path", true).is_err(), "{raw}");
@@ -211,6 +224,8 @@ pub(crate) fn read_artifact_input(path: &Path, file: fs::File, kind: Option<Arti
     }
     let kind = match (kind, ext.as_str()) {
         (Some(kind), _) => kind,
+        (None, "xlsm") => ArtifactKind::Xlsm,
+        (None, "xlsx") => ArtifactKind::Xlsx,
         (None, "pptx") => ArtifactKind::Slides,
         (None, "docx") => ArtifactKind::Docx,
         (None, "hwpx") => ArtifactKind::Hwpx,
@@ -240,6 +255,8 @@ pub(crate) fn mime_for(path: &Path, bytes: &[u8]) -> String {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     // ISO-BMFF `ftyp` also names audio, QuickTime and HEIF files; only an explicit `.mp4` extension is an MP4 declaration.
     match ext.as_str() {
+        "xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "hwpx" => "application/hwp+zip",
@@ -338,14 +355,12 @@ mod mime_tests {
 }
 
 fn file_hash(path: &Path, strict: bool) -> DltResult<Option<String>> {
-    let mut file = match local::open_file(path, false, strict) {
+    let file = match local::open_file(path, false, strict) {
         Ok(file) => file,
         Err(e) if e.code == ErrorCode::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(sha256(&bytes)))
+    Ok(Some(crate::fsx::hash_file(file)?))
 }
 
 pub(crate) struct Target { pub path: PathBuf, parent: local::Parent, file_name: String }
@@ -626,6 +641,131 @@ pub struct ExportResult {
     pub sha256: String, pub bytes: u64, pub mime: String, pub editability: Editability, pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Layout options of a workbook: `&F` is the artifact title; `&D` and `&T` are the local date and time at export,
+/// in Excel's format (`yyyy-MM-dd` and `h:mm AM/PM` under ko-KR). `images` are the drawing pictures of the sheets.
+pub(crate) fn workbook_layout_options(
+    title: &str,
+    images: std::collections::BTreeMap<String, designllm_workbook_render::WorkbookImage>,
+    charts: std::collections::BTreeMap<String, Vec<u8>>,
+) -> designllm_workbook_render::LayoutOptions {
+    let (year, month, day, hour, minute) = local_clock();
+    designllm_workbook_render::LayoutOptions {
+        file_name: title.to_string(),
+        print_date: designllm_workbook_render::print_date(year, month, day),
+        print_time: designllm_workbook_render::print_time(hour, minute),
+        images,
+        charts,
+    }
+}
+
+/// The chart parts of a workbook's chart frames (X5-F), keyed by package part, with the theme part the charts take their automatic
+/// colours from. A part that is missing gives no entry, so its frame prints its placeholder.
+pub(crate) fn workbook_chart_parts(artifact: &Artifact, sheets: &[Worksheet], assets: &dyn AssetStore) -> std::collections::BTreeMap<String, Vec<u8>> {
+    const THEME: &str = "xl/theme/theme1.xml";
+    let mut parts = std::collections::BTreeMap::new();
+    let names: std::collections::BTreeSet<&str> = sheets
+        .iter()
+        .flat_map(|sheet| sheet.drawings.iter())
+        .filter_map(|drawing| match &drawing.kind {
+            WorkbookDrawingKind::Chart { part, .. } if !part.is_empty() => Some(part.as_str()),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return parts;
+    }
+    let Some(native) = artifact.native.as_ref() else { return parts };
+    let Ok(bytes) = assets.read(&native.asset) else { return parts };
+    let Ok(package) = designllm_package::Package::open(&bytes) else { return parts };
+    for name in names.into_iter().chain(std::iter::once(THEME)) {
+        if let Ok(data) = package.part(name) {
+            parts.insert(name.to_string(), data.to_vec());
+        }
+    }
+    parts
+}
+
+/// The pictures of a workbook's drawings (X5-E), stored as assets and keyed by their package part (`xl/media/...`). The
+/// native workbook holds the parts. A part that is missing, or not a picture the renderer draws, gives no entry, so its
+/// drawing prints nothing.
+pub(crate) fn workbook_images(artifact: &Artifact, sheets: &[Worksheet], assets: &dyn AssetStore) -> std::collections::BTreeMap<String, designllm_workbook_render::WorkbookImage> {
+    let mut images = std::collections::BTreeMap::new();
+    let mut parts: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for drawing in sheets.iter().flat_map(|sheet| sheet.drawings.iter()) {
+        match &drawing.kind {
+            WorkbookDrawingKind::Picture { media, .. } => {
+                parts.insert(media.as_str());
+            }
+            WorkbookDrawingKind::Chart { media: Some(media), .. } => {
+                parts.insert(media.as_str());
+            }
+            _ => {}
+        }
+    }
+    let Some(native) = artifact.native.as_ref() else { return images };
+    if parts.is_empty() {
+        return images;
+    }
+    let Ok(bytes) = assets.read(&native.asset) else { return images };
+    let Ok(package) = designllm_package::Package::open(&bytes) else { return images };
+    for part in parts {
+        let Ok(data) = package.part(part) else { continue };
+        let Some((mime, width_px, height_px)) = designllm_workbook_render::picture_info(data) else { continue };
+        let Ok(asset) = assets.put(data, mime) else { continue };
+        images.insert(part.to_string(), designllm_workbook_render::WorkbookImage { asset, width_px, height_px });
+    }
+    images
+}
+
+/// The local date and time now as (year, month, day, hour, minute).
+#[cfg(unix)]
+fn local_clock() -> (i32, u32, u32, u32, u32) {
+    // SAFETY: `time` and `localtime_r` write only the value and the `tm` owned by this frame.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        (tm.tm_year + 1900, (tm.tm_mon + 1) as u32, tm.tm_mday as u32, tm.tm_hour as u32, tm.tm_min as u32)
+    }
+}
+
+/// The local date and time now as (year, month, day, hour, minute).
+#[cfg(windows)]
+fn local_clock() -> (i32, u32, u32, u32, u32) {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: `GetLocalTime` writes only the `SYSTEMTIME` owned by this frame.
+    unsafe { GetLocalTime(&mut st) };
+    (i32::from(st.wYear), u32::from(st.wMonth), u32::from(st.wDay), u32::from(st.wHour), u32::from(st.wMinute))
+}
+
+/// Encodes a workbook artifact as PDF or PNG pages through the workbook layout (X5-E). Other requests go to the engine.
+pub(crate) fn export_encoded(engine: &dyn EngineAdapter, artifact: &Artifact, request: &ExportRequest, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
+    if let ArtifactBody::Workbook(sheets) = &artifact.body {
+        let format = request.format.trim().to_ascii_lowercase();
+        if matches!(format.as_str(), "pdf" | "png") {
+            let images = workbook_images(artifact, sheets, ctx.assets);
+            let charts = workbook_chart_parts(artifact, sheets, ctx.assets);
+            let laid_out = designllm_workbook_render::layout(sheets, ctx.renderer, &workbook_layout_options(&artifact.title, images, charts))?;
+            if laid_out.pages.is_empty() {
+                return Err(invalid("the workbook has no printable pages"));
+            }
+            if let Some(indices) = request.page_indices.as_deref() {
+                if indices.is_empty() {
+                    return Err(invalid("page_indices is empty"));
+                }
+                if let Some(missing) = indices.iter().find(|&&i| !laid_out.pages.iter().any(|p| p.page_index == i)) {
+                    return Err(invalid(format!("page_indices names page {missing}, but the workbook has {} pages (0 to {})", laid_out.pages.len(), laid_out.pages.len() - 1)));
+                }
+            }
+            let scene = designllm_workbook_render::select_pages(&laid_out, request.page_indices.as_deref());
+            return ctx.renderer.encode(&scene, &format, &request.profile, ctx.assets);
+        }
+    }
+    engine.export(artifact, request, ctx)
+}
+
 pub(crate) fn editability_rank(e: Editability) -> u8 { match e { Editability::None => 0, Editability::Vector => 1, Editability::Objects => 2, Editability::NativeData => 3 } }
 
 /// Largest `ExportRequest.node_ids`.
@@ -718,9 +858,15 @@ impl Workspace {
             (req.target_path.as_str(), req.overwrite, req.expected_target_hash.as_deref())
         };
         let ext = artifact_native_extension(row.kind);
-        if ext != "designllm" {
-            let got = Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if got != ext { return Err(invalid(format!("a {:?} artifact is saved as .{ext}, not {:?}", row.kind, req.target_path))); }
+        let got = Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        // An HWP document saved as .hwpx (or an HWPX document as .hwp) is converted by its engine, which checks the file.
+        let converts = matches!((row.kind, got.as_str()), (ArtifactKind::Hwp, "hwpx") | (ArtifactKind::Hwpx, "hwp"));
+        if ext == "designllm" {
+            if matches!(got.as_str(), "pptx" | "ppt" | "docx" | "doc" | "xlsx" | "xlsm" | "xls" | "hwpx" | "hwp" | "odt" | "odp" | "ods" | "rtf" | "pdf" | "svg" | "png" | "html" | "htm" | "zip" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "csv" | "tsv" | "txt" | "md" | "css" | "js" | "mp4" | "webm") {
+                return Err(invalid(format!("a {:?} artifact is saved as .designllm; use artifact.export for supported output formats, not .{got} with artifact.save", row.kind)));
+            }
+        } else if got != ext && !converts {
+            return Err(invalid(format!("a {:?} artifact is saved as .{ext}, not {:?}", row.kind, path)));
         }
         let (target, refused) = check_target_or_pending(&self.conn, &self.root, path, overwrite, expected, &row.id, row.current_revision, &row.current_snapshot, "save", use_project || self.agent_paths())?;
         let finished = match refused {
@@ -742,13 +888,21 @@ impl Workspace {
                 let renderer = self.renderer.clone();
                 let ctx = EngineContext { assets: &staging, renderer: &*renderer };
                 // Unchanged since open: the original file bytes are the exact native representation.
-                let untouched = row.current_snapshot == row.base_snapshot && row.source_hash.is_some()
+                let untouched = !converts && row.current_snapshot == row.base_snapshot && row.source_hash.is_some()
                     && artifact.native.as_ref().map(|n| Some(&n.asset.sha256) == row.source_hash.as_ref()).unwrap_or(false);
                 let (bytes, mut diagnostics) = if untouched {
                     engine.validate_read_source(&artifact, &ctx)?;
                     (staging.read(&artifact.native.as_ref().map(|n| n.asset.clone()).unwrap_or(AssetRef { sha256: String::new(), mime: String::new(), bytes: 0 }))?, vec![Diagnostic { code: "original_bytes".into(), message: "unchanged since open; original file bytes written".into(), node_id: None, blocking: false, params: Default::default() }])
                 } else {
-                    let out = engine.encode_native(&artifact, &ctx)?;
+                    let out = if converts {
+                        let request = ExportRequest {
+                            artifact_id: row.id.clone(), expected_revision: row.current_revision, format: got.clone(), required_editability: Editability::NativeData,
+                            allowed_losses: Vec::new(), profile: RenderProfile::default(), page_indices: None, node_ids: None,
+                        };
+                        export_encoded(&*engine, &artifact, &request, &ctx)?
+                    } else {
+                        engine.encode_native(&artifact, &ctx)?
+                    };
                     let refused: Vec<Diagnostic> = out.diagnostics.iter().filter(|d| d.blocking).cloned().collect();
                     if !refused.is_empty() { return Err(err(ErrorCode::UnsafeRoundtrip, "native encoder reported blocking diagnostics; nothing was written").diags(refused)); }
                     (out.bytes, out.diagnostics)
@@ -817,7 +971,7 @@ impl Workspace {
             Some((e, rows)) if rows.is_empty() => return Err(e),
             Some((_, rows)) => Some(rows),
         };
-        let out = engine.export(&artifact, o, &ctx)?;
+        let out = export_encoded(&*engine, &artifact, o, &ctx)?;
         let not_allowed: Vec<Diagnostic> = out.diagnostics.iter().filter(|d| d.blocking && !o.allowed_losses.iter().any(|a| a == &d.code)).cloned().collect();
         if editability_rank(out.editability) < editability_rank(o.required_editability) || !not_allowed.is_empty() {
             let mut losses = not_allowed;
@@ -877,7 +1031,7 @@ impl Workspace {
         let target_path = if req.target_path.trim().is_empty() { None } else {
             Some(check_target(&self.root, &req.target_path, req.overwrite, req.expected_target_hash.as_deref(), self.agent_paths())?.path.to_string_lossy().into_owned())
         };
-        let out = engine.export(&artifact, o, &ctx)?;
+        let out = export_encoded(&*engine, &artifact, o, &ctx)?;
         let mut losses: Vec<Diagnostic> = out.diagnostics.iter().filter(|d| d.blocking && !o.allowed_losses.iter().any(|a| a == &d.code)).cloned().collect();
         if editability_rank(out.editability) < editability_rank(o.required_editability) {
             losses.push(Diagnostic { code: "editability_below_required".into(), message: format!("output is {:?}, required {:?}", out.editability, o.required_editability), node_id: None, blocking: true, params: Default::default() });

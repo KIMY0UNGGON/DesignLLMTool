@@ -617,7 +617,7 @@ impl DesktopApp {
         if self.context.is_none() {
             return Err("작업물을 아직 읽는 중입니다".into());
         }
-        let intents = [operation.intent()].into_iter().collect();
+        let intents = operation.intents();
         self.apply_operations(vec![operation], intents);
         Ok(())
     }
@@ -959,5 +959,37 @@ mod origin_tests {
     fn the_origin_choices_are_the_contract_origins_in_order() {
         let offered: Vec<&str> = ORIGINS.iter().map(|(code, _)| *code).collect();
         assert_eq!(offered, DIAGRAM_ORIGINS);
+    }
+}
+
+#[cfg(test)]
+mod intent_tests {
+    use super::*;
+    use crate::app::test_support::{Host, Window};
+    use designllm_contracts::{Intent, OfficeEdit};
+    use std::collections::BTreeSet;
+
+    /// The change an R07 command sends carries every intent its operation needs, the cell contents a table edit writes included.
+    #[test]
+    fn an_r07_change_carries_every_intent_its_operation_needs() {
+        let mut host = Host::start();
+        let id = host.create_figure();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let operation = Operation::EditOfficeObject {
+            object_id: "1".into(),
+            edit: OfficeEdit::CreateTable { range: "A1:B2".into(), name: None, header: true, style: None },
+        };
+        let needed = operation.intents();
+        let mark = window.calls.len();
+        window.app.r07_send(Ok(Some(operation))).expect("the change is sent");
+        window.settle(&mut host);
+        let params = window.calls[mark..]
+            .iter()
+            .find(|(method, _, _)| method == "changes.apply")
+            .map(|(_, params, _)| params.clone())
+            .expect("a change is sent");
+        let sent: BTreeSet<Intent> = serde_json::from_value(params["allowed_intents"].clone()).expect("the intents");
+        assert_eq!(sent, needed);
     }
 }

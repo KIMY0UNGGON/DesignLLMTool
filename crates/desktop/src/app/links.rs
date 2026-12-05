@@ -182,7 +182,7 @@ pub(super) fn placement(artifact: &Artifact, page_index: u32, anchor: Option<&st
         ArtifactBody::Canvas(document) => page(&document.pages),
         ArtifactBody::Slides(document) => page(&document.pages),
         ArtifactBody::Flow(document) => flow_placement(document, anchor),
-        ArtifactBody::Figure(_) | ArtifactBody::WebCode(_) => None,
+        ArtifactBody::Figure(_) | ArtifactBody::WebCode(_) | ArtifactBody::Workbook(_) => None,
     }
 }
 
@@ -585,7 +585,7 @@ mod tests {
         FlowBlock::Table(Table {
             id: id.into(),
             column_widths: vec![mm(50)],
-            rows: vec![vec![TableCell {
+            rows: vec![vec![TableCell { fill: None, vertical_align: None, padding: Default::default(), 
                 id: format!("{id}-cell"),
                 blocks: vec![paragraph(cell_paragraph)],
                 column_span: 1,

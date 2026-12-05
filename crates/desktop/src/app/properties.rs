@@ -700,6 +700,7 @@ impl DesktopApp {
             egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 12, top: 0, bottom: 12 }).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let mut first = true;
+                self.draw_web_element_section(ui, palette, &mut first);
                 self.design_theme_section(ui, palette, &mut first);
                 if let Some(editor) = self.image_crop_editor.as_ref().filter(|editor| {
                     !self.active.as_ref().is_some_and(|active| active.id == editor.intent.artifact_id)
@@ -2024,7 +2025,7 @@ impl DesktopApp {
                 designllm_contracts::ImageFit::Cover => "cover",
             };
             let fits = [("fill", "", "늘이기"), ("contain", "", "맞추기"), ("cover", "", "채우기")];
-            let selected_fit = row(ui, palette, Some("맞춤"), |ui| {
+            let selected_fit = row(ui, palette, Some("맞춤 방식"), |ui| {
                 ui.add_enabled_ui(editable, |ui| menu_field(ui, palette, &fits, fit)).inner
             });
             if let Some(next_fit) = selected_fit.filter(|next| *next != fit) {
@@ -3610,7 +3611,7 @@ impl DesktopApp {
         let parts = ErrorParts::of(plot.error.as_ref());
         let value_columns = error_value_columns(columns, &plot.x_column, &plot.y_columns);
         section_head(ui, palette, first, "오차", None);
-        let kinds = [("none", "", "없음"), ("sd", "", "표준편차"), ("sem", "", "표준오차"), ("ci", "", "신뢰구간"), ("range", "", "범위")];
+        let kinds = [("none", "", "없음"), ("sd", "", "표준편차"), ("sem", "", "표준오차"), ("ci", "", "신뢰구간"), ("range", "", if crate::i18n::language() == crate::i18n::Language::English { "Range" } else { "범위" })];
         if let Some(new) = row(ui, palette, Some("종류"), |ui| menu_field(ui, palette, &kinds, kind)) {
             if editable {
                 // A new kind keeps the columns it had; the columns it lacks come from the value columns.
@@ -4123,8 +4124,8 @@ pub(super) fn row<R>(ui: &mut Ui, palette: &theme::Palette, label: Option<&str>,
     row_with(ui, palette, label, theme::LABEL_COLUMN, add)
 }
 
-/// `row` with another label column (the fill popover uses 40).
-fn row_with<R>(ui: &mut Ui, palette: &theme::Palette, label: Option<&str>, column: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+/// `row` with another label column (the fill popover uses 40; the web element panel uses its widest label).
+pub(super) fn row_with<R>(ui: &mut Ui, palette: &theme::Palette, label: Option<&str>, column: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     let width = ui.available_width();
     ui.allocate_ui_with_layout(vec2(width, theme::PROPERTY_ROW), egui::Layout::left_to_right(egui::Align::Center), |ui| {
         ui.set_min_size(vec2(width, theme::PROPERTY_ROW));

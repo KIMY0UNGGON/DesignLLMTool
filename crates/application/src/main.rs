@@ -6,7 +6,7 @@ use std::{io::Read, path::PathBuf};
 mod gl_check;
 
 #[derive(Default)]
-struct Args { workspace: Option<PathBuf>, project: Option<PathBuf>, mode: String, command: Option<PathBuf>, output: Option<PathBuf>, checkpoint_id: Option<String>, destination: Option<PathBuf>, job: Option<String>, attempt: Option<String>, web_path: Option<PathBuf>, parent_hwnd: Option<isize>, invisible: bool, background: bool, ui_test_mock_agent: Option<PathBuf> }
+struct Args { workspace: Option<PathBuf>, project: Option<PathBuf>, mode: String, command: Option<PathBuf>, output: Option<PathBuf>, checkpoint_id: Option<String>, destination: Option<PathBuf>, job: Option<String>, attempt: Option<String>, web_path: Option<PathBuf>, parent_hwnd: Option<isize>, invisible: bool, background: bool, mcp_host: bool, ui_test_mock_agent: Option<PathBuf> }
 fn parse() -> DltResult<Args> {
     let mut result = Args::default();
     let mut workspace_occurrences = 0usize;
@@ -41,6 +41,7 @@ fn parse() -> DltResult<Args> {
             "--parent-hwnd" => result.parent_hwnd = Some(args.next().ok_or_else(|| DltError::invalid("--parent-hwnd needs a handle"))?.to_string_lossy().parse().map_err(|_| DltError::invalid("Invalid window handle"))?),
             "--invisible" => result.invisible = true,
             "--background" => result.background = true,
+            "--mcp-host" => result.mcp_host = true,
             // Task 69: only the window of a UI-test launch passes this to the host it starts (`ensure_host`).
             "--ui-test-mock-agent" => result.ui_test_mock_agent = Some(designllm_application::ui_test_mock_agent_path(&args.next().ok_or_else(|| DltError::invalid("--ui-test-mock-agent needs a path"))?)?),
             "--job-id" => result.job = Some(args.next().ok_or_else(|| DltError::invalid("--job-id needs an ID"))?.to_string_lossy().into_owned()),
@@ -52,6 +53,7 @@ fn parse() -> DltResult<Args> {
     if (result.invisible || result.parent_hwnd.is_some()) && result.mode != "--preview-web" { return Err(DltError::invalid("--invisible/--parent-hwnd apply only to --preview-web; use --smoke-test for the desktop")); }
     if (result.job.is_some() || result.attempt.is_some()) && result.mode != "--mcp" { return Err(DltError::invalid("Job binding applies only to --mcp")); }
     if result.background && result.mode != "--mcp" { return Err(DltError::invalid("--background applies only to --mcp")); }
+    if result.mcp_host && result.mode != "--host" { return Err(DltError::invalid("--mcp-host applies only to --host")); }
     if result.ui_test_mock_agent.is_some() && result.mode != "--host" { return Err(DltError::invalid("--ui-test-mock-agent applies only to --host")); }
     // A host started by hand takes a mock agent only inside a UI-test launch (the window's host inherits its variable).
     if result.ui_test_mock_agent.is_some() && !designllm_application::ui_test_launch() { return Err(DltError::invalid("--ui-test-mock-agent needs DESIGNLLM_UI_TEST_INPUT (a UI-test launch)")); }
@@ -110,6 +112,7 @@ fn run() -> DltResult<()> {
                 error
             })?;
             let mut options = designllm_host::HostOptions::default();
+            if args.mcp_host { options.idle_grace = std::time::Duration::from_secs(1); }
             options.runtime.mock_agent = args.ui_test_mock_agent;
             designllm_host::serve_with(opened, mode, options).map_err(|error| {
                 if args.mode == "--host" { report_host_startup_error(&error); }
@@ -118,8 +121,11 @@ fn run() -> DltResult<()> {
         }
         "--mcp" => {
             let binding = match (args.job, args.attempt) { (None, None) => None, (Some(job_id), Some(attempt_id)) => Some(JobRef { job_id, attempt_id }), _ => return Err(DltError::invalid("Both job and attempt IDs are required")) };
-            if binding.is_some() {
-                return designllm_bridge::run_stdio(&workspace, binding);
+            if let Some(job) = binding {
+                let root = workspace.clone();
+                return designllm_bridge::mcp::run_job_stdio_with_startup(&workspace, job, move |_| {
+                    if designllm_bridge::live_view::enabled() { designllm_application::ensure_mcp_visible_app(&root) } else { Ok(()) }
+                });
             }
             let root = workspace.clone();
             // A newer release is looked up in the background (at most once a day, cached) and told to the agent once per
@@ -127,8 +133,9 @@ fn run() -> DltResult<()> {
             let update = designllm_bridge::update_notice::UpdateSlot::default();
             designllm_application::update_check::spawn(update.clone());
             designllm_bridge::mcp::run_stdio_with_startup(&workspace, move |background| {
-                if args.background || background { designllm_application::ensure_host(&root) }
-                else { designllm_application::ensure_visible_app(&root) }
+                if designllm_bridge::live_view::show_window(designllm_bridge::live_view::enabled(), args.background, background) {
+                    designllm_application::ensure_mcp_visible_app(&root)
+                } else { designllm_application::ensure_mcp_host(&root) }
             }, Some(update))
         }
         "--command" => {

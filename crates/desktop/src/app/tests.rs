@@ -355,6 +355,7 @@ fn inline_text_harness() -> Harness {
         page_index: 0,
         size: Size::slide(),
         primitives: Vec::new(),
+        node_transforms: Vec::new(),
         source_map: vec![designllm_contracts::SourceRegion {
             node_id: "text-1".into(),
             bounds,
@@ -1598,6 +1599,9 @@ mod figure_pictures {
                 pages: vec![Page { nodes: pictures, ..Page::new("page-1", Size::slide()) }],
                 styles: Default::default(),
                 theme: None,
+                base_fonts: None,
+                base_layouts: Vec::new(),
+                page_layouts: Default::default(),
             }),
         );
         artifact.id = "a1".into();
@@ -2292,7 +2296,7 @@ mod ui_channel_tests {
         let published = publish(&mut harness);
         let command_list = published["commands"].as_array().expect("registry");
         let disabled = [
-            "add.image", "add.figure_image", "view.play", "web.preview", "file.save", "file.save_as",
+            "add.image", "add.figure_image", "view.play", "file.save", "file.save_as",
             "file.export_selection", "file.dismiss_loss", "home.attach", "home.star", "home.runner",
         ];
         for id in disabled {
@@ -3106,6 +3110,7 @@ mod ui_channel_tests {
                 page_index: 0,
                 size: designllm_contracts::Size::slide(),
                 primitives: Vec::new(),
+                node_transforms: Vec::new(),
                 source_map: vec![SourceRegion {
                     node_id: "c12".into(),
                     bounds: covered_bounds,
@@ -3239,6 +3244,7 @@ mod ui_channel_tests {
             size: page_size,
             primitives: Vec::new(),
             source_map,
+            node_transforms: Vec::new(),
         };
         let snapshot = RenderSnapshot {
             id: "table-inline-snapshot".into(),

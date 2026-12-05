@@ -23,7 +23,7 @@ pub(crate) type DesignSystemPublishParams = DesignSystemPublishRequest;
 pub(crate) type DesignSystemSetParams = DesignSystemSetRequest;
 /// `view_id` + `view_token` (a GUI view, docs/UI_CHANNEL.md): the batch also carries that view's queued runs.
 #[derive(Debug, Deserialize, Serialize)] pub(crate) struct PollParams { #[serde(default)] pub after_seq: u64, #[serde(default)] pub limit: Option<usize>, #[serde(default)] pub view_id: Option<String>, #[serde(default)] pub view_token: Option<String> }
-#[derive(Debug, Deserialize, Serialize)] pub(crate) struct InspectParams { pub artifact_id: String, #[serde(default)] pub node_ids: Option<Vec<String>>, #[serde(default)] pub revision: Option<Revision> }
+#[derive(Debug, Deserialize, Serialize)] pub(crate) struct InspectParams { pub artifact_id: String, #[serde(default)] pub office_objects: bool, #[serde(default)] pub node_ids: Option<Vec<String>>, #[serde(default)] pub revision: Option<Revision>, #[serde(default)] pub evaluate_step: Option<designllm_contracts::WorkbookEvaluateStep> }
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct AssetImportParams {
     pub path: String,
@@ -77,7 +77,7 @@ pub(crate) fn check_engine_scene_links(scene: &RenderScene, engine: &str) -> Dlt
 fn validate_scene(scene: &RenderScene, engine: &str) -> DltResult<()> {
     check_engine_scene_links(scene, engine)?;
     if scene.pages.is_empty() {
-        // e.g. WebCode: previewed through web.materialize, no page scene. Explicit, with the engine diagnostics.
+        // e.g. WebCode: shown on the board through web.materialize, no page scene. Explicit, with the engine diagnostics.
         return Err(unsupported(format!("engine {engine} has no page layout for this artifact")).diags(scene.diagnostics.clone()));
     }
     let mut seen = BTreeSet::new();
@@ -447,6 +447,18 @@ impl Workspace {
     pub(crate) fn inspect(&mut self, p: InspectParams) -> DltResult<Value> {
         let (_row, engine, artifact, _) = self.load_revision(&p.artifact_id, p.revision)?;
         self.validate_read_source(&*engine, &artifact)?;
+        if p.office_objects {
+            if p.node_ids.as_ref().is_some_and(|ids| !ids.is_empty()) { return Err(invalid("office_objects and node_ids cannot be combined")); }
+            let assets = self.staging();
+            let ctx = EngineContext {assets: &assets, renderer: &*self.renderer};
+            return Ok(json!({"artifact_id":artifact.id, "revision":artifact.revision, "objects":engine.office_objects(&artifact,&ctx)?}));
+        }
+        if let Some(request) = p.evaluate_step {
+            if p.office_objects || p.node_ids.as_ref().is_some_and(|ids| !ids.is_empty()) { return Err(invalid("evaluate_step cannot be combined with office_objects or node_ids")); }
+            let assets = self.staging();
+            let ctx = EngineContext {assets: &assets, renderer: &*self.renderer};
+            return to_value(&engine.evaluate_step(&artifact, &ctx, &request)?);
+        }
         match p.node_ids.filter(|ids| !ids.is_empty()) {
             None => to_value(&artifact.public_view()),
             Some(ids) => engine.inspect(&artifact, &ids),
@@ -475,7 +487,15 @@ impl Workspace {
         let staging = Arc::new(self.staging());
         let renderer = self.renderer.clone();
         let context = EngineContext { assets: &*staging, renderer: &*renderer };
-        let scene = if node_frames { engine.layout_with_node_frames(&artifact, &context)? } else { engine.layout(&artifact, &context)? };
+        let scene = if let ArtifactBody::Workbook(sheets) = &artifact.body {
+            let images = crate::files::workbook_images(&artifact, sheets, &*staging);
+            let charts = crate::files::workbook_chart_parts(&artifact, sheets, &*staging);
+            designllm_workbook_render::layout(sheets, &*renderer, &crate::files::workbook_layout_options(&artifact.title, images, charts))?
+        } else if node_frames {
+            engine.layout_with_node_frames(&artifact, &context)?
+        } else {
+            engine.layout(&artifact, &context)?
+        };
         validate_scene(&scene, engine.id())?;
         let entry = Arc::new(SceneEntry { scene: Arc::new(scene), assets: staging });
         self.renders.put_scene(artifact_id, revision, node_frames, entry.clone());
@@ -503,6 +523,21 @@ impl Workspace {
     }
     pub(crate) fn render_get(&mut self, req: RenderRequest) -> DltResult<Value> {
         to_value(&self.render_snapshot(&req.artifact_id, req.expected_revision, req.page_index, &req.profile, req.region, req.include_node_frames)?)
+    }
+
+    /// `render.chart`: one chart drawing as a PNG of its own size (X5-E/X5-F). The workbook's chart parts feed the chart, so the
+    /// picture shows the cells as they are at the revision asked for.
+    pub(crate) fn render_chart(&mut self, req: ChartImageRequest) -> DltResult<Value> {
+        let (_row, _engine, artifact, _) = self.load_revision(&req.artifact_id, Some(req.expected_revision))?;
+        let ArtifactBody::Workbook(sheets) = &artifact.body else { return Err(invalid("render.chart needs a workbook artifact")) };
+        let assets = self.staging();
+        let parts = crate::files::workbook_chart_parts(&artifact, sheets, &assets);
+        let Some(scene) = designllm_workbook_render::chart_scene(sheets, req.sheet as usize, req.drawing as usize, &parts, &*self.renderer)? else {
+            return Err(invalid("that drawing is not a chart the renderer draws"));
+        };
+        let bytes = self.renderer.encode_region(&scene, "png", &req.profile, None, &assets)?.bytes;
+        let asset = assets.put(&bytes, "image/png")?;
+        to_value(&ChartImage { revision: artifact.revision, asset })
     }
 
     /// Snapshot + transform validity at the protocol boundary, then pure page-EMU queries.
@@ -969,7 +1004,7 @@ mod tests {
 
     #[test]
     fn render_snapshot_preserves_selected_page_links_and_full_page_coordinates() {
-        let page = RenderPage { id: "p".into(), page_index: 0, size: Size { width: 100, height: 100 }, primitives: vec![], source_map: vec![] };
+        let page = RenderPage { id: "p".into(), page_index: 0, size: Size { width: 100, height: 100 }, primitives: vec![], source_map: vec![], node_transforms: Vec::new() };
         let scene = RenderScene {
             pages: vec![page.clone(), RenderPage { id: "q".into(), page_index: 1, ..page.clone() }],
             font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(),
@@ -994,7 +1029,7 @@ mod tests {
     #[test]
     fn core_scene_validation_rejects_in_process_invalid_link_urls() {
         let scene = RenderScene {
-            pages: vec![RenderPage { id: "p".into(), page_index: 0, size: Size::a4(), primitives: vec![], source_map: vec![] }],
+            pages: vec![RenderPage { id: "p".into(), page_index: 0, size: Size::a4(), primitives: vec![], source_map: vec![], node_transforms: Vec::new() }],
             font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(),
             links: vec![scene_link("p", "n", Rect { x: 0, y: 0, width: 1, height: 1 }, "javascript:alert(1)")],
         };

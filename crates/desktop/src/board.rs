@@ -90,6 +90,7 @@ pub fn arrange(kind: ArtifactKind, sizes: &[Size], zoom: f32) -> Vec<PageSlot> {
                 PageSlot { page_index: index as u32, world: Rect::from_min_size(Pos2::new(-dims.x / 2.0, -dims.y / 2.0), dims) }
             })
             .collect(),
+        ArtifactKind::Xlsx | ArtifactKind::Xlsm => Vec::new(),
         ArtifactKind::Canvas | ArtifactKind::WebCode => {
             let gap = CANVAS_GAP.max(MIN_GAP_X_SCREEN / zoom);
             let mut x = 0.0_f32;

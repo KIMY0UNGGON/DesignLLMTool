@@ -65,7 +65,6 @@ fn check_operation(operation: &Operation, pages: &[Page]) -> DltResult<()> {
         Operation::InsertPage { page, .. } => check_page(page, CONTEXT),
         Operation::SetPageSize { .. }
         | Operation::MoveNode { .. }
-        | Operation::SetZOrder { .. }
         | Operation::SetNodeAppearance { .. }
         | Operation::SetNodeInfo { .. }
         | Operation::SetNodeList { .. }
@@ -120,6 +119,7 @@ fn operation_fields(operation: &Operation) -> Vec<&'static str> {
         Operation::SetCanvasImageCrop { .. } => vec!["image crop"],
         Operation::SetInteractions { .. } => vec!["interactions"],
         Operation::RenamePage { name, .. } => set(vec![("name", name.is_some())]),
+        Operation::SetPageLayout { .. } => set(vec![("layout", true)]),
         _ => Vec::new(),
     }
 }

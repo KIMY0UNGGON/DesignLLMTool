@@ -14,12 +14,16 @@
 //! The installed Evergreen runtime is a labelled development fallback.
 //! This crate never installs or downloads a runtime.
 //!
-//! Host window handle contract for the desktop GUI: pass the main window HWND as the lifetime anchor of the independent preview window.
+//! Host window handle contract for the desktop GUI: pass the main window HWND as the parent of the embedded web surface.
 
 // The WebView2 host (Windows) is the only user of most of the serving rules.
 #[cfg_attr(not(windows), allow(dead_code))]
 mod isolation;
 mod runtime;
+mod board_revision;
+pub use board_revision::{BoardRevision, BOARD_LOAD_ENV};
+mod edit;
+pub use edit::{mode_frame, restore_frame, EDIT_MESSAGE_PREFIX};
 mod stale_temp;
 
 pub use stale_temp::{process_tag, remove_orphaned_temp_files, remove_orphaned_video_poster_work};
@@ -56,8 +60,6 @@ pub const PREVIEW_HOST: &str = "designllm-preview.local";
 pub const PREVIEW_ORIGIN: &str = "https://designllm-preview.local/";
 /// Message a smoke page posts with `window.chrome.webview.postMessage` when it has loaded.
 pub const READY_MESSAGE: &str = "designllm.preview.ready";
-/// The preview process's run ID. Its stdout acknowledgment is LF, READY_MESSAGE, space, ID, LF.
-pub const REPORT_READY_ENV: &str = "DESIGNLLM_PREVIEW_REPORT_READY";
 /// Default smoke timeout.
 pub const DEFAULT_SMOKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum local video size read by the poster extractor.
@@ -218,6 +220,7 @@ fn host_options<'a>(
         folder: &target.folder,
         entry_url: target.url.clone(),
         parent: parent_hwnd,
+        board_hash: None,
         invisible,
         smoke,
         timeout,
@@ -234,9 +237,16 @@ pub fn run(path: &Path, parent_hwnd: Option<isize>, invisible: bool) -> DltResul
     #[cfg(windows)]
     {
         let runtime = resolve_runtime()?;
-        let target = preview_target(path)?;
+        let load = std::env::var_os(BOARD_LOAD_ENV).filter(|_| parent_hwnd.is_some() && !invisible)
+            .map(|line| BoardRevision::parse(&line.to_string_lossy())).transpose()?;
+        let target = match &load {
+            Some(load) if load.entry_path == path => load.target()?,
+            Some(_) => return Err(DltError::invalid("web entry differs from its materialized revision")),
+            None => preview_target(path)?,
+        };
         let user_data = user_data_folder()?;
         let mut options = host_options(&target, parent_hwnd, invisible, invisible, DEFAULT_SMOKE_TIMEOUT, &runtime, &user_data);
+        options.board_hash = load.as_ref().map(|load| load.source_hash.as_str());
         options.contain = true;
         host::run_session(options).map(|_| ())
     }

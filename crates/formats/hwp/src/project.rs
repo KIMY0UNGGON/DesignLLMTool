@@ -165,8 +165,36 @@ pub fn char_style(doc: &Document, id: u32) -> Style {
         style.color = color_hex(cs.text_color);
         style.bold = cs.bold;
         style.italic = cs.italic;
+        style.underline = (cs.underline_type != rhwp::model::style::UnderlineType::None).then_some(true);
+        style.strikethrough = cs.strikethrough.then_some(true);
+        style.baseline = if cs.superscript { Some(TextBaseline::Superscript) } else if cs.subscript { Some(TextBaseline::Subscript) } else { None };
     }
     style.fill = "none".into();
+    style
+}
+
+/// The language class (0 Hangul, 1 Latin and other, 2 Hanja) of a run's text: the first of Hangul, Hanja and Latin that
+/// the text holds. Character spacing (자간) is kept per class (`CharShape::spacings`).
+pub fn language_class(text: &str) -> usize {
+    if text.chars().any(|c| matches!(c, '가'..='힣' | 'ᄀ'..='ᇿ' | 'ㄱ'..='ㆎ')) {
+        0
+    } else if text.chars().any(|c| matches!(c, '一'..='鿿')) {
+        2
+    } else {
+        1
+    }
+}
+
+/// [`char_style`] of a run with `text`, with its character spacing of the run's language class as a letter spacing
+/// (`Style::letter_spacing`, a percent of the font size).
+pub fn char_style_for(doc: &Document, id: u32, text: &str) -> Style {
+    let mut style = char_style(doc, id);
+    if let Some(cs) = doc.doc_info.char_shapes.get(id as usize) {
+        let spacing = i64::from(cs.spacings[language_class(text)]);
+        if spacing != 0 && style.font_size > 0 {
+            style.letter_spacing = Some(style.font_size * spacing / 100);
+        }
+    }
     style
 }
 
@@ -179,6 +207,8 @@ struct Builder<'a> {
     assets: Assets<'a>,
     asset_count: usize,
     fresh: bool,
+    /// The section being projected has no multi-column definition (see [`project`]).
+    single_column: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -205,7 +235,7 @@ impl<'a> Builder<'a> {
     fn page_setup(&mut self, s: usize) -> PageSetup {
         let pd = &self.doc.sections[s].section_def.page_def;
         let (w, h) = if pd.landscape { (pd.height, pd.width) } else { (pd.width, pd.height) };
-        let setup = PageSetup {
+        let setup = PageSetup { section_break: Default::default(), columns: Default::default(), 
             size: Size { width: hu(i64::from(w)), height: hu(i64::from(h)) },
             margin_left: hu(i64::from(pd.margin_left) + i64::from(pd.margin_gutter)),
             margin_right: hu(i64::from(pd.margin_right)),
@@ -218,11 +248,14 @@ impl<'a> Builder<'a> {
 
     fn paragraph_format(&mut self, p: &RParagraph, max_size: i64, pid: &str) -> ParagraphFormat {
         // A page break the parser synthesized from a natural page edge is not stored in HWP, so it is not a break here.
-        let page_break_before = p.column_type == ColumnBreakType::Page && !p.page_break_synthesized;
+        // A column break in a one-column section is a page break: Hangul moves the text after it to the next page. In a
+        // multi-column section it is not a page break (the flow lays out one column), so it is left out there.
+        let column_break = p.column_type == ColumnBreakType::Column && self.single_column;
+        let page_break_before = (p.column_type == ColumnBreakType::Page || column_break) && !p.page_break_synthesized;
         let Some(ps) = self.doc.doc_info.para_shapes.get(p.para_shape_id as usize) else { return ParagraphFormat { page_break_before, ..ParagraphFormat::default() } };
         let (b_ok, a_ok, i_ok) = (ps.spacing_before % 2 == 0, ps.spacing_after % 2 == 0, ps.indent % 2 == 0);
         if !(b_ok && a_ok && i_ok) { self.diag("hwp_char_unit_spacing", "Paragraph spacing given in character units is approximated", Some(pid), false); }
-        if ps.margin_left != 0 || ps.margin_right != 0 { self.diag("hwp_paragraph_margin_not_rendered", "Paragraph left/right margins are preserved but not shown", Some(pid), false); }
+        if ps.margin_right != 0 { self.diag("hwp_paragraph_margin_not_rendered", "Paragraph right margins are preserved but not shown", Some(pid), false); }
         if matches!(ps.line_spacing_type, LineSpacingType::SpaceOnly) { self.diag("hwp_line_spacing_approximated", "Line spacing 'space only' is approximated", Some(pid), false); }
         if matches!(ps.line_spacing_type, LineSpacingType::Minimum) { self.diag("hwp_line_spacing_approximated", "Line spacing 'minimum' is approximated", Some(pid), false); }
         ParagraphFormat { page_break_before, ..paragraph_format_of(self.doc, p.para_shape_id, max_size) }
@@ -267,12 +300,21 @@ impl<'a> Builder<'a> {
         let mut run_no = 0usize;
         let mut atom_iter = atoms.iter().peekable();
         let style_at = |i: usize| p.char_shape_id_at(i).unwrap_or(0);
+        // The ratio (장평) and the position (글자 위치) are kept in the model but not drawn: the flow has no width scale and no
+        // glyph offset. A shape with either one is reported, not dropped silently.
+        let shapes: BTreeSet<u32> = (0..n).map(|i| style_at(i)).collect();
+        if shapes.iter().any(|&id| self.doc.doc_info.char_shapes.get(id as usize).is_some_and(|cs| cs.ratios.iter().any(|&r| r != 0 && r != 100))) {
+            self.diag("hwp_char_ratio_not_rendered", "Character width ratio (장평) is kept but not drawn", None, false);
+        }
+        if shapes.iter().any(|&id| self.doc.doc_info.char_shapes.get(id as usize).is_some_and(|cs| cs.char_offsets.iter().any(|&o| o != 0))) {
+            self.diag("hwp_char_offset_not_rendered", "Character position (글자 위치) is kept but not drawn", None, false);
+        }
         let mut i = 0usize;
         loop {
             while let Some(&&(apos, k)) = atom_iter.peek() {
                 if apos != i { break; }
                 if i > start {
-                    let st = char_style(self.doc, style_at(start));
+                    let st = char_style_for(self.doc, style_at(start), &chars[start..i].iter().collect::<String>());
                     max_size = max_size.max(st.font_size);
                     runs.push(TextRun { style: st, ..TextRun::new(format!("{pid}.r{run_no}"), chars[start..i].iter().collect::<String>()) });
                     run_no += 1;
@@ -287,7 +329,7 @@ impl<'a> Builder<'a> {
             }
             if i >= n { break; }
             if i > start && style_at(i) != style_at(i - 1) {
-                let st = char_style(self.doc, style_at(start));
+                let st = char_style_for(self.doc, style_at(start), &chars[start..i].iter().collect::<String>());
                 max_size = max_size.max(st.font_size);
                 runs.push(TextRun { style: st, ..TextRun::new(format!("{pid}.r{run_no}"), chars[start..i].iter().collect::<String>()) });
                 run_no += 1;
@@ -296,7 +338,7 @@ impl<'a> Builder<'a> {
             i += 1;
         }
         if n > start {
-            let st = char_style(self.doc, style_at(start));
+            let st = char_style_for(self.doc, style_at(start), &chars[start..n].iter().collect::<String>());
             max_size = max_size.max(st.font_size);
             runs.push(TextRun { style: st, ..TextRun::new(format!("{pid}.r{run_no}"), chars[start..n].iter().collect::<String>()) });
         }
@@ -382,10 +424,22 @@ impl<'a> Builder<'a> {
                         blocks.extend(self.paragraph_blocks(cp, &ppath)?);
                     }
                     let row = (cell.row as usize).min(rows.len() - 1);
-                    rows[row].push(TableCell { id: cid, blocks, column_span: u32::from(cell.col_span.max(1)), row_span: u32::from(cell.row_span.max(1)) });
+                    // The contract's cell fields: the background, the vertical alignment and the cell's own margins (each side set).
+                    let fill = cell_fill(self.doc, cell.border_fill_id);
+                    let vertical_align = match cell.vertical_align {
+                        rhwp::model::table::VerticalAlign::Top => None,
+                        rhwp::model::table::VerticalAlign::Center => Some("center".to_string()),
+                        rhwp::model::table::VerticalAlign::Bottom => Some("bottom".to_string()),
+                    };
+                    let margin = &cell.padding;
+                    let padding = CellPadding {
+                        top: Some(hu(i64::from(margin.top))), right: Some(hu(i64::from(margin.right))),
+                        bottom: Some(hu(i64::from(margin.bottom))), left: Some(hu(i64::from(margin.left))),
+                    };
+                    rows[row].push(TableCell { fill, vertical_align, padding, id: cid, blocks, column_span: u32::from(cell.col_span.max(1)), row_span: u32::from(cell.row_span.max(1)) });
                 }
                 let style = table_style();
-                self.diag("hwp_table_borders_approximated", "Table borders and fills are shown with a uniform thin line", None, false);
+                self.diag("hwp_table_borders_approximated", "Table borders are shown with a uniform thin line", None, false);
                 Ok(FlowBlock::Table(Table { id: tid, column_widths, rows, style }))
             }
             Control::Picture(pic) => {
@@ -460,14 +514,22 @@ fn paints(fill: &Fill) -> bool {
     }
 }
 
+/// The solid background of a border fill (1-based id, 0 for none) as `#RRGGBB`; None when it paints nothing or is not a solid colour.
+fn cell_fill(doc: &Document, border_fill_id: u16) -> Option<String> {
+    let fill = &usize::from(border_fill_id).checked_sub(1).and_then(|i| doc.doc_info.border_fills.get(i))?.fill;
+    if !paints(fill) || !matches!(fill.fill_type, FillType::Solid) { return None; }
+    fill.solid.map(|s| color_hex(s.background_color))
+}
+
 /// Project a native document. `prev` keeps ids of existing nodes; `fresh` assigns path-based
 /// ids for an initial open, otherwise unknown nodes get new ids.
 pub fn project(doc: &Document, prev: Option<&IdMap>, fresh: bool, assets: Assets<'_>) -> DltResult<Projection> {
-    let mut b = Builder { doc, prev, ids: IdMap::default(), diags: Vec::new(), seen: BTreeSet::new(), assets, asset_count: 0, fresh };
+    let mut b = Builder { doc, prev, ids: IdMap::default(), diags: Vec::new(), seen: BTreeSet::new(), assets, asset_count: 0, fresh, single_column: false };
     let mut sections = Vec::new();
     for (s, section) in doc.sections.iter().enumerate() {
         let sid = b.id(LocKind::Section, &[s]);
         let setup = b.page_setup(s);
+        b.single_column = section.paragraphs.iter().all(|p| p.controls.iter().all(|c| !matches!(c, Control::ColumnDef(d) if d.column_count > 1)));
         b.page_losses(s, &sid);
         let mut blocks = Vec::new();
         for (pi, p) in section.paragraphs.iter().enumerate() { blocks.extend(b.paragraph_blocks(p, &[s, pi])?); }
@@ -475,4 +537,21 @@ pub fn project(doc: &Document, prev: Option<&IdMap>, fresh: bool, assets: Assets
     }
     b.diag("hwp_language_fonts_approximated", "Each run uses its Hangul font for all scripts", None, false);
     Ok(Projection { document: FlowDocument { sections, styles: BTreeMap::new() }, ids: b.ids, diagnostics: b.diags, asset_count: b.asset_count })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rhwp::model::style::{CharShape, UnderlineType};
+
+    #[test]
+    fn char_style_reads_underline_and_strikethrough() {
+        let mut doc = rhwp::model::document::Document::default();
+        doc.doc_info.char_shapes.push(CharShape { underline_type: UnderlineType::Bottom, strikethrough: true, ..Default::default() });
+        doc.doc_info.char_shapes.push(CharShape::default());
+        let decorated = char_style(&doc, 0);
+        assert_eq!((decorated.underline, decorated.strikethrough), (Some(true), Some(true)));
+        let plain = char_style(&doc, 1);
+        assert_eq!((plain.underline, plain.strikethrough), (None, None));
+    }
 }

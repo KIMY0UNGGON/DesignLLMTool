@@ -16,6 +16,7 @@ use crate::figure;
 use crate::guard;
 use crate::header::{align_is_supported, paragraph_font_size, NativeLine, PHeader, DEFAULT_FONT_SIZE};
 use crate::section::{PBlock, PPara};
+use crate::table_edit;
 use crate::text;
 use crate::writer::normalized_runs;
 use designllm_flow::line_spacing::same_line_spacing;
@@ -417,6 +418,7 @@ fn precheck(body: &FlowDocument, operations: &[Operation], assets: &dyn AssetSto
             }
             // Applied in order by `prepare`, against the candidate state.
             Operation::UpdateFigureLink { .. } => {}
+            Operation::EditOfficeObject { object_id, edit } => table_edit::check(body, object_id, edit)?,
             Operation::RemoveNode { node_id } => {
                 let is_picture = all_blocks(body).into_iter().any(|b| matches!(b, FlowBlock::Image(n) if n.id == *node_id));
                 let inserted_here = operations
@@ -715,6 +717,8 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
     let mut doc = body.clone();
     let mut figure_links = inputs.figure_links.to_vec();
     let mut changed_ids: Vec<String> = Vec::new();
+    // Paragraphs of the cells that a table edit removed: their loss is part of the change.
+    let mut removed_ids: HashSet<String> = HashSet::new();
     let context = LineContext::new(inputs.loaded);
     let mut diagnostics = Vec::new();
     let mut settled_ids = None;
@@ -731,10 +735,18 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
         precheck(&doc, batch, inputs.assets)?;
         let mut start = 0;
         for (index, op) in batch.iter().enumerate() {
-            if let Operation::UpdateFigureLink { link } = op {
-                changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
-                start = index + 1;
-                figure::apply_link(&mut doc, &mut figure_links, link, inputs.assets, &mut changed_ids)?;
+            match op {
+                Operation::UpdateFigureLink { link } => {
+                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    figure::apply_link(&mut doc, &mut figure_links, link, inputs.assets, &mut changed_ids)?;
+                }
+                Operation::EditOfficeObject { object_id, edit } => {
+                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    table_edit::apply(&mut doc, object_id, edit, &mut changed_ids, &mut removed_ids)?;
+                }
+                _ => {}
             }
         }
         changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..])?);
@@ -757,7 +769,9 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
     let after_ids = block_ids(&doc);
     if let Some(lost) = original_ids
         .iter()
-        .find(|id| inputs.source_blocks.contains(*id) && !after_ids.contains(*id) && !inputs.removable_pictures.contains(*id))
+        .find(|id| {
+            inputs.source_blocks.contains(*id) && !after_ids.contains(*id) && !inputs.removable_pictures.contains(*id) && !removed_ids.contains(*id)
+        })
     {
         return Err(removal_refused(body, lost));
     }
@@ -804,7 +818,7 @@ mod tests {
                 .into_iter()
                 .map(|row| {
                     row.into_iter()
-                        .map(|(cs, rs)| TableCell { id: new_id(), blocks: vec![], column_span: cs, row_span: rs })
+                        .map(|(cs, rs)| TableCell { fill: None, vertical_align: Some("center".to_string()), padding: Default::default(),  id: new_id(), blocks: vec![], column_span: cs, row_span: rs })
                         .collect()
                 })
                 .collect(),

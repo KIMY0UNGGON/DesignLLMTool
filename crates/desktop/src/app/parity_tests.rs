@@ -25,6 +25,232 @@ const PAGE: &str = "page-1";
 /// The picture node of the image tests.
 const PICTURE: &str = "picture";
 
+#[test]
+fn live_view_menu_command_and_ui_channel_toggle_the_same_preference() {
+    let mut host = Host::start();
+    let id = host.create("canvas", "작업 과정");
+    let mut window = Window::open(&mut host, &id);
+    window.step(&mut host, "view.live_view", json!({})).unwrap();
+    assert!(window.app.live.enabled);
+    let result = window.agent_run_granted(&mut host, "view.live_view", json!({}), "file_write", &[]);
+    assert_eq!(result["status"], "completed", "{result}");
+    assert!(!window.app.live.enabled);
+}
+
+#[test]
+fn workbook_clipboard_commands_match_the_ui_channel() {
+    for (source, paste) in [("workbook.copy", "workbook.paste"), ("workbook.copy", "workbook.paste_values"), ("workbook.copy", "workbook.paste_formats"), ("workbook.cut", "workbook.paste"), ("workbook.cut", "workbook.paste_values"), ("workbook.cut", "workbook.paste_formats")] {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI clipboard");
+        let agent_id = host.create("xlsx", "Agent clipboard");
+        for id in [&gui_id, &agent_id] {
+            host.apply(id, vec![Operation::SetText { node_id: "1!B2".into(), text: "42".into() }], [Intent::Content].into()).unwrap();
+        }
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().select_for_test((2, 2), (2, 2));
+        gui.step(&mut host, source, json!({})).unwrap();
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().destination_for_test((4, 4), (4, 4));
+        gui.step(&mut host, paste, json!({})).unwrap();
+
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().select_for_test((2, 2), (2, 2));
+        let run = agent.agent_run_granted(&mut host, source, json!({}), "read", &[]);
+        assert_eq!(run["status"], "completed", "{source}: {run}");
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().destination_for_test((4, 4), (4, 4));
+        let run = agent.agent_run_granted(&mut host, paste, json!({}), "change", &["content", "design"]);
+        assert_eq!(run["status"], "completed", "{paste}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{source}, {paste}");
+    }
+}
+
+#[test]
+fn workbook_edit_commands_match_the_ui_channel() {
+    for command in ["workbook.sum", "workbook.average", "workbook.count", "workbook.max", "workbook.min", "workbook.clear_contents", "workbook.clear_all", "workbook.clear_formats", "workbook.sort_ascending", "workbook.sort_descending", "workbook.freeze_panes", "workbook.freeze_top_row", "workbook.freeze_first_column", "workbook.unfreeze", "workbook.filter_toggle", "workbook.hide_rows", "workbook.unhide_rows", "workbook.hide_columns", "workbook.unhide_columns"] {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        for id in [&gui_id, &agent_id] {
+            host.apply(id, vec![Operation::SetText { node_id: "1!B2".into(), text: "2".into() }, Operation::SetText { node_id: "1!B3".into(), text: "3".into() }], [Intent::Content].into()).unwrap();
+        }
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().destination_for_test((2, 2), (3, 2));
+        gui.step(&mut host, command, json!({})).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().destination_for_test((2, 2), (3, 2));
+        let intents: &[&str] = match command { "workbook.clear_formats" => &["design"], "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.hide_rows" | "workbook.unhide_rows" | "workbook.hide_columns" | "workbook.unhide_columns" => &["design"], "workbook.filter_toggle" => &["data"], "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.clear_all" | "workbook.sort_ascending" | "workbook.sort_descending" => &["content", "design"], _ => &["content"] };
+        let run = agent.agent_run_granted(&mut host, command, json!({}), "change", intents);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{command}");
+    }
+}
+
+#[test]
+fn workbook_border_commands_match_the_ui_channel() {
+    for preset in ["all", "outside", "none", "bottom", "top", "left", "right", "thick_outside"] {
+        let command = format!("workbook.border_{preset}");
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().select_for_test((1, 1), (2, 2));
+        gui.step(&mut host, &command, json!({})).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().select_for_test((1, 1), (2, 2));
+        let run = agent.agent_run_granted(&mut host, &command, json!({}), "change", &["design"]);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{command}");
+    }
+}
+
+#[test]
+fn workbook_number_commands_match_the_ui_channel() {
+    let mut cases: Vec<(&str, serde_json::Value)> = super::workbook::NUMBER_FORMATS.iter().map(|(id, _, _)| ("workbook.number_format", json!({"value":id}))).collect();
+    cases.extend([("workbook.percent_style", json!({})), ("workbook.comma_style", json!({})), ("workbook.decimal_increase", json!({})), ("workbook.decimal_decrease", json!({}))]);
+    for (command, args) in cases {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().select_for_test((2, 2), (3, 4));
+        gui.step(&mut host, command, args.clone()).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().select_for_test((2, 2), (3, 4));
+        let run = agent.agent_run_granted(&mut host, command, args, "change", &["design"]);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{command}");
+    }
+}
+
+#[test]
+fn workbook_font_commands_match_the_ui_channel() {
+    for (command, args) in [
+        ("workbook.font_family", json!({"value":"Arial"})),
+        ("workbook.font_size", json!({"value":15})),
+        ("workbook.font_grow", json!({})), ("workbook.font_shrink", json!({})),
+        ("workbook.bold", json!({})), ("workbook.italic", json!({})),
+        ("workbook.underline", json!({})), ("workbook.strikethrough", json!({})),
+        ("workbook.underline_double", json!({})),
+        ("workbook.fill_color", json!({"color":"#112233"})),
+        ("workbook.font_color", json!({"color":"#112233"})),
+    ] {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().select_for_test((2, 2), (3, 4));
+        gui.step(&mut host, command, args.clone()).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().select_for_test((2, 2), (3, 4));
+        let run = agent.agent_run_granted(&mut host, command, args, "change", &["design"]);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{command}");
+    }
+}
+
+#[test]
+fn workbook_alignment_commands_match_the_ui_channel() {
+    for command in ["workbook.indent_increase", "workbook.indent_decrease", "workbook.align_top", "workbook.align_middle", "workbook.align_bottom", "workbook.align_left", "workbook.align_center", "workbook.align_right", "workbook.wrap_text", "workbook.merge_center", "workbook.merge_across", "workbook.merge_cells", "workbook.unmerge"] {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.app.workbook_grids.get_mut(&gui_id).unwrap().select_for_test((2, 2), (3, 4));
+        if command == "workbook.unmerge" { gui.step(&mut host, "workbook.merge_cells", json!({})).unwrap(); gui.draw(&mut host, 1.0); }
+        gui.step(&mut host, command, json!({})).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        agent.app.workbook_grids.get_mut(&agent_id).unwrap().select_for_test((2, 2), (3, 4));
+        if command == "workbook.unmerge" { agent.step(&mut host, "workbook.merge_cells", json!({})).unwrap(); agent.draw(&mut host, 1.0); }
+        let intents: &[&str] = match command {
+            "workbook.merge_center" => &["design", "content"],
+            "workbook.merge_across" | "workbook.merge_cells" | "workbook.unmerge" => &["content"],
+            _ => &["design"],
+        };
+        let run = agent.agent_run_granted(&mut host, command, json!({}), "change", intents);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{command}");
+    }
+}
+
+#[test]
+fn workbook_cell_commands_match_the_ui_channel() {
+    for (command, args) in [
+        ("workbook.insert_rows", json!({})), ("workbook.insert_columns", json!({})),
+        ("workbook.insert_cells_right", json!({})), ("workbook.insert_cells_down", json!({})),
+        ("workbook.delete_cells_left", json!({})), ("workbook.delete_cells_up", json!({})),
+        ("workbook.delete_rows", json!({})), ("workbook.delete_columns", json!({})),
+        ("workbook.row_height", json!({"value": 24})), ("workbook.column_width", json!({"value": 20})),
+    ] {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.step(&mut host, command, args.clone()).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        let intents = if command == "workbook.row_height" || command == "workbook.column_width" { &["design"][..] } else { &["content"][..] };
+        let run = agent.agent_run_granted(&mut host, command, args, "change", intents);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        let gui = host.artifact(&gui_id);
+        let agent = host.artifact(&agent_id);
+        assert_eq!(serde_json::to_value(gui.body).unwrap(), serde_json::to_value(agent.body).unwrap(), "{command}");
+    }
+}
+
+#[test]
+fn workbook_add_sheet_matches_the_ui_channel() {
+    let mut host = Host::start();
+    let gui_id = host.create("xlsx", "GUI workbook");
+    let agent_id = host.create("xlsx", "Agent workbook");
+    let mut gui = Window::open(&mut host, &gui_id);
+    gui.step(&mut host, "workbook.add_sheet", json!({})).unwrap();
+    let mut agent = Window::open(&mut host, &agent_id);
+    let run = agent.agent_run(&mut host, "workbook.add_sheet", json!({}));
+    assert_eq!(run["status"], "completed", "{run}");
+    let names = |id: &str, host: &mut Host| {
+        let ArtifactBody::Workbook(sheets) = host.artifact(id).body else { panic!("workbook") };
+        sheets.into_iter().map(|sheet| sheet.name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(&gui_id, &mut host), names(&agent_id, &mut host));
+}
+
+#[test]
+fn workbook_sheet_commands_match_the_ui_channel() {
+    for (command, args) in [("workbook.rename_sheet", json!({"name":"Renamed"})), ("workbook.delete_sheet", json!({})), ("workbook.hide_sheet", json!({})), ("workbook.unhide_sheet", json!({"sheet":2}))] {
+        let mut host = Host::start();
+        let gui_id = host.create("xlsx", "GUI workbook");
+        let agent_id = host.create("xlsx", "Agent workbook");
+        for id in [&gui_id, &agent_id] {
+            let mut page = designllm_contracts::Page::new("sheet-2", designllm_contracts::Size::a4());
+            page.name = Some("Second".into());
+            host.apply(id, vec![Operation::InsertPage { index: 1, page }], [Intent::Content].into()).unwrap();
+            if command == "workbook.unhide_sheet" {
+                host.apply(id, vec![Operation::EditOfficeObject { object_id: "2".into(), edit: designllm_contracts::OfficeEdit::SetSheetVisibility { visible: false } }], [Intent::Content].into()).unwrap();
+            }
+        }
+        let mut gui = Window::open(&mut host, &gui_id);
+        gui.draw(&mut host, 1.0);
+        gui.step(&mut host, command, args.clone()).unwrap();
+        let mut agent = Window::open(&mut host, &agent_id);
+        agent.draw(&mut host, 1.0);
+        let run = agent.agent_run_granted(&mut host, command, args, "change", &["content"]);
+        assert_eq!(run["status"], "completed", "{command}: {run}");
+        assert_eq!(serde_json::to_value(host.artifact(&gui_id).body).unwrap(), serde_json::to_value(host.artifact(&agent_id).body).unwrap(), "{command}");
+    }
+}
+
 /// A canvas with one picture, `PICTURE`, that shows the asset `sha256` of `bytes` bytes.
 fn canvas_with_picture(host: &mut Host, title: &str, sha256: &str, bytes: u64) -> String {
     let id = canvas_with_page(host, title);
@@ -260,7 +486,7 @@ fn figure_png_export_uses_requested_dpi_and_pixel_size() {
 }
 
 /// The centre of the one text `label` the window's last frame drew.
-fn drawn_at(window: &Window, label: &str) -> eframe::egui::Pos2 {
+fn visible_label_position(window: &Window, label: &str) -> Option<eframe::egui::Pos2> {
     use eframe::egui::epaint::Shape;
     fn walk(shape: &Shape, label: &str, found: &mut Vec<eframe::egui::Pos2>) {
         match shape {
@@ -269,12 +495,11 @@ fn drawn_at(window: &Window, label: &str) -> eframe::egui::Pos2 {
             _ => {}
         }
     }
-    let mut found = Vec::new();
-    window.shapes.iter().for_each(|clipped| walk(&clipped.shape, label, &mut found));
-    match found.as_slice() {
-        [centre] => *centre,
-        _ => panic!("{} texts {label:?} drawn", found.len()),
-    }
+    window.shapes.iter().find_map(|clipped| {
+        let mut found = Vec::new();
+        walk(&clipped.shape, label, &mut found);
+        found.into_iter().find(|pos| clipped.clip_rect.shrink(4.0).contains(*pos))
+    })
 }
 
 /// The switch's own call site (backlog desktop 28: parity sent the command only): a click on the checkbox in a drawn window
@@ -292,9 +517,12 @@ fn a_click_on_the_error_key_checkbox_gives_the_figure_of_the_command() {
     // scrolled first, as a user would.
     use eframe::egui::{Event, Modifiers, MouseWheelUnit, Pos2, Vec2};
     let wheel = Event::MouseWheel { unit: MouseWheelUnit::Point, delta: Vec2::new(0.0, -120.0), modifiers: Modifiers::NONE };
-    window.frame(&mut host, 1.0, vec![Event::PointerMoved(Pos2::new(1180.0, 400.0)), wheel]);
-    window.draw(&mut host, 1.0);
-    let position = drawn_at(&window, "오차 기준 표시");
+    for _ in 0..6 {
+        if visible_label_position(&window, "오차 기준 표시").is_some() { break; }
+        window.frame(&mut host, 1.0, vec![Event::PointerMoved(Pos2::new(1180.0, 400.0)), wheel.clone()]);
+        for _ in 0..10 { window.frame(&mut host, 1.0, vec![]); }
+    }
+    let position = visible_label_position(&window, "오차 기준 표시").expect("the checkbox scrolls into view");
     window.click(&mut host, 1.0, position, false);
     let by_click = host.artifact(&clicked);
     drop(window);

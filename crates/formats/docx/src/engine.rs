@@ -28,6 +28,7 @@ use crate::ops::{self, State};
 use crate::parse;
 use crate::styles::{FlowStyleList, Overrides, StyleTable};
 use crate::template::{self, DOCX_MIME};
+use crate::theme;
 use crate::tree;
 use crate::verify;
 use crate::write::{self, MUTABLE_PARTS, REL_STYLES, STYLES_PART};
@@ -52,18 +53,24 @@ const PICTURE_ALT_SOURCE: &str = "picture_alt_source";
 const PICTURE_ALT_SOURCE_V1: &str = "docx.descr.v1";
 /// Relationship type of a hyperlink; an external one names the URL as its target.
 const REL_HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
+/// Relationship type of the settings part (`w:trackRevisions` lives there).
+pub(crate) const REL_SETTINGS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings";
+/// Settings part when the document has no settings relationship.
+pub(crate) const SETTINGS_PART: &str = "word/settings.xml";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PictureAltSource { DescrV1, Legacy }
 
 /// Original package read from the asset store, with its document part and styles (no overrides).
-struct Original {
-    bytes: Vec<u8>,
-    doc_part: String,
-    styles: StyleTable,
+pub(crate) struct Original {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) doc_part: String,
+    pub(crate) styles: StyleTable,
+    /// The document turns on `w:trackRevisions`, so a text edit is written as a tracked change.
+    track_revisions: bool,
 }
 
-fn load_original(assets: &dyn AssetStore, asset: &AssetRef) -> DltResult<Original> {
+pub(crate) fn load_original(assets: &dyn AssetStore, asset: &AssetRef) -> DltResult<Original> {
     let bytes = assets.read(asset)?;
     if sha256(&bytes) != asset.sha256 {
         return Err(DltError::new(ErrorCode::IntegrityError, "the original DOCX bytes do not match their asset hash"));
@@ -71,8 +78,46 @@ fn load_original(assets: &dyn AssetStore, asset: &AssetRef) -> DltResult<Origina
     let package = guard::open_input_package(&bytes)?;
     let doc_part = write::main_document_part(&package)?;
     let styles_bytes = styles_part_bytes(&package, &doc_part)?;
-    let styles = StyleTable::parse(styles_bytes.as_deref())?;
-    Ok(Original { bytes, doc_part, styles })
+    let theme_bytes = theme_part_bytes(&package, &doc_part)?;
+    let styles = StyleTable::parse_with_theme(styles_bytes.as_deref(), theme_bytes.as_deref())?;
+    let track_revisions = track_revisions_on(&package, &doc_part)?;
+    Ok(Original { bytes, doc_part, styles, track_revisions })
+}
+
+/// Whether the document's settings turn on `w:trackRevisions`, found through the settings relationship
+/// (`word/settings.xml` when there is none). A missing settings part means tracking is off.
+fn track_revisions_on(package: &Package, doc_part: &str) -> DltResult<bool> {
+    let rels = write::read_rels(package, doc_part)?;
+    let settings_part = rels
+        .iter()
+        .find(|r| r.rel_type == REL_SETTINGS && !r.external)
+        .and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
+        .unwrap_or_else(|| SETTINGS_PART.to_string());
+    match package.part(&settings_part) {
+        Ok(bytes) => settings_track_changes(bytes),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether a settings part turns tracking on: `w:trackRevisions` is on unless its `w:val` is off.
+fn settings_track_changes(bytes: &[u8]) -> DltResult<bool> {
+    let tree = tree::Tree::parse(bytes)?;
+    Ok(tree
+        .root()
+        .descendants()
+        .any(|n| tree::is_w(n, "trackRevisions") && !matches!(tree::w_attr(n, "val"), Some("0" | "false" | "off"))))
+}
+
+/// The bytes of the theme part, found through the document's theme relationship (`word/theme/theme1.xml` when there is
+/// none). `None` when the part is missing.
+fn theme_part_bytes(package: &Package, doc_part: &str) -> DltResult<Option<Vec<u8>>> {
+    let rels = write::read_rels(package, doc_part)?;
+    let theme_part = rels
+        .iter()
+        .find(|r| r.rel_type == theme::REL_THEME && !r.external)
+        .and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
+        .unwrap_or_else(|| theme::THEME_PART.to_string());
+    Ok(package.part(&theme_part).ok().map(|b| b.to_vec()))
 }
 
 /// The bytes of the styles part, found through the document's styles relationship (`word/styles.xml` when there is
@@ -94,7 +139,7 @@ fn native_of(artifact: &Artifact) -> DltResult<&NativeSource> {
         .ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "the DOCX artifact has no native source"))
 }
 
-fn document_of(artifact: &Artifact) -> DltResult<&FlowDocument> {
+pub(crate) fn document_of(artifact: &Artifact) -> DltResult<&FlowDocument> {
     match &artifact.body {
         ArtifactBody::Flow(document) => Ok(document),
         _ => Err(DltError::new(ErrorCode::IntegrityError, "the DOCX artifact body is not a flow document")),
@@ -123,7 +168,7 @@ fn load_state(artifact: &Artifact) -> DltResult<State> {
         Some(value) => serde_json::from_value(value.clone()).map_err(|e| DltError::new(ErrorCode::IntegrityError, e.to_string()))?,
         None => Overrides::new(),
     };
-    Ok(State { document, records, overrides, figure_links: artifact.figure_links.clone() })
+    Ok(State { document, records, overrides, figure_links: artifact.figure_links.clone(), track_revisions: false })
 }
 
 /// Parses source picture descriptions by original paragraph path. The path is engine-owned metadata in `Rec::Image`;
@@ -287,6 +332,80 @@ fn is_unrendered_loss(code: &str) -> bool {
 /// The hyperlinks of the text. A `w:hyperlink` is a protected atom of its paragraph: the records give the paragraph's
 /// path in the original part and the atom's child index, and the element's `r:id` names an external relationship whose
 /// target is the URL. Spans without such a target are left out.
+/// The left indent (EMU) of each paragraph that has one, from its own `w:ind` (`w:left` or `w:start`) or its style chain.
+/// The pictures inside text lines by the id of their protected run, read from the package through the records (as
+/// [`paragraph_left_indents`] does). The flow draws each one in its line (`flow::LayoutOptions::inline_pictures`).
+fn inline_pictures(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<BTreeMap<String, flow::InlinePicture>> {
+    let Some(native) = artifact.native.as_ref() else { return Ok(BTreeMap::new()) };
+    let document = document_of(artifact)?;
+    let records = model::records_from_mappings(&native.mappings)?;
+    let original = load_original(context.assets, &native.asset)?;
+    let package = guard::open_input_package(&original.bytes)?;
+    let tree = tree::Tree::parse(package.part(&original.doc_part)?)?;
+    let rels_map: BTreeMap<String, String> = write::read_rels(&package, &original.doc_part)?
+        .iter()
+        .filter(|r| !r.external)
+        .map(|r| (r.id.clone(), opc::resolve_target(&original.doc_part, &r.target).unwrap_or_default()))
+        .collect();
+    let read = |name: &str| package.part(name).ok().map(|bytes| bytes.to_vec());
+    let mut out = BTreeMap::new();
+    flow::tree::for_each_paragraph(document, |p| {
+        let Some(model::Rec::Paragraph { path: Some(path), .. }) = records.get(&p.id) else { return };
+        let Some(node) = tree::node_at(tree.root(), path) else { return };
+        let kids = tree::elements(node);
+        for run in p.runs.iter().filter(|r| r.protected) {
+            let Some(model::Rec::Run { origin: Some(index), atom: true, .. }) = records.get(&run.id) else { continue };
+            let Some(child) = kids.get(*index).copied() else { continue };
+            if !tree::is_w(child, "r") {
+                continue;
+            }
+            if let Some((width, height, asset)) = parse::inline_picture_of(child, &rels_map, &read) {
+                out.insert(run.id.clone(), flow::InlinePicture { width, height, asset });
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// The left indent of each paragraph (`ParagraphFormat::left_indent`), which the flow layout takes
+/// (`flow::LayoutOptions::left_indents`).
+fn paragraph_left_indents(artifact: &Artifact, _context: &EngineContext<'_>) -> DltResult<BTreeMap<String, i64>> {
+    let document = document_of(artifact)?;
+    let mut out = BTreeMap::new();
+    flow::tree::for_each_paragraph(document, |p| {
+        out.insert(p.id.clone(), p.format.left_indent);
+    });
+    Ok(out)
+}
+
+/// The list markers of the paragraphs (`flow::LayoutOptions::list_markers`). The counters of each list advance in
+/// document order over the lists of `numbering.xml` and the lists that DesignLLMTool created.
+fn list_marker_map(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<BTreeMap<Id, flow::ListMarker>> {
+    let Some(native) = artifact.native.as_ref() else { return Ok(BTreeMap::new()) };
+    let document = document_of(artifact)?;
+    let records = model::records_from_mappings(&native.mappings)?;
+    let mut created: BTreeMap<u32, model::CreatedList> = BTreeMap::new();
+    for rec in records.values() {
+        if let model::Rec::Paragraph { list: Some(model::ListRef { num_id, created: Some(c), .. }), .. } = rec {
+            created.insert(*num_id, c.clone());
+        }
+    }
+    let original = load_original(context.assets, &native.asset)?;
+    let package = guard::open_input_package(&original.bytes)?;
+    let numbering_xml = package.part("word/numbering.xml").ok().map(|bytes| bytes.to_vec());
+    let created: Vec<(u32, model::CreatedList)> = created.into_iter().collect();
+    let numbering = crate::numbering::effective(numbering_xml.as_deref(), &created)?;
+    let mut counters = crate::numbering::Counters::default();
+    let mut out = BTreeMap::new();
+    flow::tree::for_each_paragraph(document, |p| {
+        let (Some(list), Some(model::Rec::Paragraph { list: Some(reference), .. })) = (p.format.list.as_ref(), records.get(&p.id)) else { return };
+        let Some((text, _)) = counters.next(&numbering, reference.num_id, list.level) else { return };
+        let style = p.runs.first().map(|run| run.style.clone()).unwrap_or_default();
+        out.insert(p.id.clone(), flow::ListMarker { text, style });
+    });
+    Ok(out)
+}
+
 fn text_link_spans(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Vec<flow::TextLinkSpan>> {
     let Some(native) = artifact.native.as_ref() else { return Ok(Vec::new()) };
     let document = document_of(artifact)?;
@@ -367,8 +486,9 @@ impl DocxEngine {
     /// The native save and the original parts it drops (the media of pictures the artifact no longer uses).
     /// A save that would lose an XML comment or processing instruction is refused.
     fn encode_with_released(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<(EncodedOutput, Vec<String>)> {
-        // The writer stores none of the v1.2 values, so a body that carries one is refused instead of saved without it.
-        let found = designllm_flow::guard::document_v12(document_of(artifact)?).into_iter().map(|f| (None, f)).collect();
+        // The writer stores a superscript or subscript run (`w:vertAlign`) and no other v1.2 value, so a body that carries
+        // any other is refused instead of saved without it.
+        let found = designllm_flow::guard::document_v12_keeping(document_of(artifact)?, &["style.baseline", "style.underline", "style.strikethrough"]).into_iter().map(|f| (None, f)).collect();
         designllm_flow::guard::refuse_v12("DOCX documents", found)?;
         let native = native_of(artifact)?;
         let original = load_original(context.assets, &native.asset)?;
@@ -428,7 +548,8 @@ impl EngineAdapter for DocxEngine {
             .collect();
         let doc_bytes = package.part(&original.doc_part)?.to_vec();
         let read = |name: &str| package.part(name).ok().map(|b| b.to_vec());
-        let parsed = parse::parse_document(&doc_bytes, &original.styles, &rels_map, &read)?;
+        let mut parsed = parse::parse_document(&doc_bytes, &original.styles, &rels_map, &read)?;
+        crate::pitch::derive_document(&mut parsed.document, context.renderer)?;
 
         // Picture payloads go to the store so layout can draw them; the artifact keeps only references.
         for (sha, (mime, payload)) in &parsed.image_bytes {
@@ -530,7 +651,7 @@ impl EngineAdapter for DocxEngine {
         );
         report.insert(
             Feature::Notes,
-            feature(Support::Unsupported, Support::Unsupported, Support::Unsupported, Support::PreserveOnly, Support::PreserveOnly, "footnotes, endnotes, comments and tracked changes are kept as XML; they are not edited or drawn"),
+            feature(Support::Approximate, Support::Approximate, Support::Unsupported, Support::PreserveOnly, Support::PreserveOnly, "footnotes are drawn at the bottom of their page and endnotes at the end of the document, under a separator line; comments and tracked changes are kept as XML and not drawn; no note is edited"),
         );
         for f in [
             Feature::Diagram,
@@ -564,7 +685,7 @@ impl EngineAdapter for DocxEngine {
                 Support::Unsupported,
                 Support::Unsupported,
                 Support::Unsupported,
-                "v1.2 effects (corner radius, opacity, shadows, gradients, line height, letter spacing, vertical align, font weight, stroke dash, cap and join, underline, strikethrough) are refused by name; not drawn or saved in DOCX yet",
+                "v1.2 effects (corner radius, opacity, shadows, gradients, line height, letter spacing, vertical align, font weight, stroke dash, cap and join) are refused by name; not drawn or saved in DOCX yet",
             ),
         );
         report.insert(
@@ -695,7 +816,7 @@ impl EngineAdapter for DocxEngine {
         let ArtifactBody::Flow(document) = &artifact.body else {
             return Err(DltError::new(ErrorCode::IntegrityError, "DOCX artifact has no flow body"));
         };
-        let diagnostics = designllm_flow::guard::document_v12_diagnostics("DOCX documents", document);
+        let diagnostics = designllm_flow::guard::document_v12_diagnostics_keeping("DOCX documents", document, &["style.baseline", "style.underline", "style.strikethrough"]);
         if !diagnostics.is_empty() {
             let mut error = DltError::new(ErrorCode::SchemaUnsupported, "DOCX snapshot contains extension fields this engine refuses to persist");
             error.diagnostics = diagnostics;
@@ -732,6 +853,7 @@ impl EngineAdapter for DocxEngine {
         let native = native_of(artifact)?;
         let original = load_original(context.assets, &native.asset)?;
         let mut state = load_state(artifact)?;
+        state.track_revisions = original.track_revisions;
         let outcome = ops::apply_operations(&mut state, operations, &original.styles, context.assets)?;
         let problems: Vec<Diagnostic> = flow::tree::validate_document(&state.document).into_iter().filter(|d| d.blocking).collect();
         if let Some(first) = problems.first() {
@@ -793,9 +915,54 @@ impl EngineAdapter for DocxEngine {
     }
 
     fn layout(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<RenderScene> {
-        let document = document_of(artifact)?;
+        // Every line of this layout is shaped as Word lays it out (Malgun Gothic lines, see `line_metrics`).
+        let word = crate::line_metrics::WordLines(context.renderer);
+        let word_context = EngineContext { assets: context.assets, renderer: &word };
+        let context = &word_context;
+        let mut document = document_of(artifact)?.clone();
+        crate::pitch::derive_document(&mut document, context.renderer)?;
         let links = text_link_spans(artifact, context)?;
-        let mut scene = flow::layout_flow_with_links(document, &links, context)?;
+        let left_indents = paragraph_left_indents(artifact, context)?;
+        let pictures = inline_pictures(artifact, context)?;
+        let anchors = crate::drawing::anchor_run_ids(artifact, context)?;
+        let markers = list_marker_map(artifact, context)?;
+        // Word's footer rule: a footer with text ends the body above its block (see `header_footer::body_bottoms`).
+        let bottoms = crate::header_footer::body_bottoms(artifact, context)?;
+        let mut first_page_bottoms = BTreeMap::new();
+        for (section, (default, first)) in document.sections.iter_mut().zip(&bottoms) {
+            section.setup.margin_bottom = *default;
+            first_page_bottoms.insert(section.id.clone(), *first);
+        }
+        // Footnotes and endnotes (see `notes`): the endnotes are flow content at the end of the document. The body keeps the room
+        // of each footnote and of the separator free at the bottom of its page, so one layout places the notes as well.
+        let notes = crate::notes::load(artifact, context)?;
+        if let Some(notes) = notes.as_ref() {
+            crate::notes::add_endnotes(&mut document, notes, context)?;
+        }
+        let (note_heights, note_separator) = match notes.as_ref() {
+            Some(notes) => crate::notes::room(notes, &document.styles, context)?,
+            None => (BTreeMap::new(), 0),
+        };
+        let page_breaks = crate::page_break::run_ids(artifact, context)?;
+        crate::page_break::mark_for_layout(&mut document, &page_breaks);
+        let options = flow::LayoutOptions {
+            word_spacing: true,
+            left_indents: Some(&left_indents),
+            inline_pictures: Some(&pictures),
+            zero_advance: Some(&anchors),
+            list_markers: Some(&markers),
+            first_page_bottoms: Some(&first_page_bottoms),
+            note_heights: Some(&note_heights),
+            note_separator,
+            ..Default::default()
+        };
+        let mut scene = flow::layout_flow_with_options(&document, &links, options, context)?;
+        if let Some(notes) = notes.as_ref() {
+            let areas = crate::notes::footnote_areas(&scene, notes, &document, &first_page_bottoms, context)?;
+            crate::notes::draw(&mut scene, areas, notes);
+        }
+        crate::header_footer::draw(&mut scene, artifact, context)?;
+        crate::drawing::draw(&mut scene, artifact, context)?;
         for diagnostic in &artifact.diagnostics {
             let present = scene
                 .diagnostics
@@ -855,5 +1022,29 @@ impl EngineAdapter for DocxEngine {
             }
             other => Err(DltError::unsupported(format!("DOCX export to {other} is not supported"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod track_revisions_tests {
+    use super::settings_track_changes;
+
+    const NS: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+
+    fn settings(inner: &str) -> Vec<u8> {
+        format!(r#"<w:settings {NS}>{inner}</w:settings>"#).into_bytes()
+    }
+
+    #[test]
+    fn track_revisions_without_a_value_turns_tracking_on() {
+        assert!(settings_track_changes(&settings("<w:trackRevisions/>")).unwrap());
+        assert!(settings_track_changes(&settings(r#"<w:trackRevisions w:val="true"/>"#)).unwrap());
+    }
+
+    #[test]
+    fn an_off_value_or_no_element_keeps_tracking_off() {
+        assert!(!settings_track_changes(&settings(r#"<w:trackRevisions w:val="0"/>"#)).unwrap());
+        assert!(!settings_track_changes(&settings(r#"<w:trackRevisions w:val="false"/>"#)).unwrap());
+        assert!(!settings_track_changes(&settings("<w:zoom w:percent=\"100\"/>")).unwrap());
     }
 }

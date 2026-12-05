@@ -83,6 +83,7 @@ impl Harness {
                     size: Size::slide(),
                     primitives: Vec::new(),
                     source_map: vec![SourceRegion { node_id: "text-1".into(), bounds, logical_range: None, grapheme_rects: Vec::new() }],
+                    node_transforms: Vec::new(),
                 }],
                 font_fingerprint: "fixture".into(), diagnostics: Vec::new(),
                 metadata: [("node_frames".into(), json!({ "text-1": bounds }))].into_iter().collect(),

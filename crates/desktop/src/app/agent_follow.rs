@@ -35,6 +35,11 @@ pub(super) struct AgentFollow {
 }
 
 impl DesktopApp {
+    pub(super) fn activate_live_artifact(&mut self, summary: ArtifactSummary) {
+        self.agent_follow.switching = true;
+        self.activate(summary);
+        self.agent_follow.switching = false;
+    }
     pub(super) fn agent_poll_cursor(&self) -> u64 {
         if !self.agent_follow.baseline_done && self.last_event_seq == 0 { i64::MAX as u64 }
         else { self.agent_follow.delivery_seq.unwrap_or(self.last_event_seq) }
@@ -344,7 +349,7 @@ impl DesktopApp {
         self.agent_follow.revisions.insert(artifact_id.to_owned(), revision);
         let changes = event.pointer("/detail/changed_ids").and_then(Value::as_array).map_or(0, Vec::len);
         self.agent_follow.activity.insert(artifact_id.to_owned(), (revision, changes, Instant::now(), sequence));
-        if !open {
+        if !open && !self.live.enabled {
             if !can_follow { self.queue_agent_notice(artifact_id, sequence); }
             self.agent_follow.candidates.entry(artifact_id.to_owned()).or_insert((sequence, self.view_id.clone(), self.screen));
         }
@@ -442,7 +447,11 @@ impl DesktopApp {
 
     pub(super) fn protect_editor_input(&self) -> bool {
         let input_busy = self.exit_ctx.as_ref().is_some_and(|ctx| {
-            ctx.wants_keyboard_input() || ctx.dragged_id().is_some() || egui::Popup::is_any_open(ctx)
+            let typing = if self.live.enabled {
+                let focused = ctx.memory(|m| m.focused());
+                focused.is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+            } else { ctx.wants_keyboard_input() };
+            typing || ctx.dragged_id().is_some() || egui::Popup::is_any_open(ctx)
                 || super::toolbox::icon_picker_open(ctx)
                 || ctx.memory(|memory| memory.top_modal_layer()).is_some()
                 || ctx.input(|input| input.pointer.any_down())

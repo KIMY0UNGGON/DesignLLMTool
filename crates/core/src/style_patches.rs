@@ -32,15 +32,15 @@ fn operation_patches<'a>(op: &'a Operation, at: String, out: &mut Vec<(String, &
         InsertFlowBlock { block, .. } => block_patches(block, format!("{at}/block"), out),
         AddPanel { panel, .. } => panel_patches(&panel.body, format!("{at}/panel/body"), out),
         ReplaceText { .. } | SetText { .. } | SetGeometry { .. } | RemoveNode { .. } | SetParagraphFormat { .. } | SetPageSetup { .. }
-        | SetTableDimensions { .. } | RemovePage { .. } | ReorderPages { .. } | SetPageNotes { .. } | ConnectDiagram { .. } | RemovePanel { .. }
+        | SetTableDimensions { .. } | EditOfficeObject { .. } | RemovePage { .. } | DuplicatePage { .. } | ReorderPages { .. } | SetPageNotes { .. } | ConnectDiagram { .. } | RemovePanel { .. }
         | ReorderPanels { .. } | SetCaption { .. } | PutEvidence { .. } | SetPlot { .. } | SetPlotDisplay { .. } | SetAxisLabel { .. } | SetAxisTicks { .. } | PutDataset { .. }
         | ArrangePanels { .. } | SetPanelLabel { .. } | UpdateFigureLink { .. } | SetLayout { .. } | SetInteraction { .. } | SetInteractions { .. } | ReplaceWebSource { .. }
-        | MappedWebEdit { .. } | SetPageSize { .. } | MoveNode { .. } | SetZOrder { .. } | SetNodeAppearance { .. } | SetNodeInfo { .. } | ReplaceImageAsset { .. }
+        | MappedWebEdit { .. } | SetPageSize { .. } | MoveNode { .. } | SetZOrder { .. } | SetNodeAppearance { .. } | SetNodeTransform { .. } | SetNodeInfo { .. } | ReplaceImageAsset { .. }
         | SetCanvasImageCrop { .. }
         // SetNodeList is a content operation and carries no StylePatch to validate here.
         | SetNodeList { .. } | SetNodePath { .. } | SetCanvasTableStructure { .. } | SetCanvasTableColumnWidths { .. } | SetCanvasBoardMemos { .. }
         | SetCanvasPageSections { .. } | SetCanvasPageGuides { .. }
-        | RenamePage { .. } | SetPageRole { .. } | InstantiateComponent { .. } | DetachInstance { .. }
+        | RenamePage { .. } | SetPageLayout { .. } | SetPageRole { .. } | InstantiateComponent { .. } | DetachInstance { .. }
         | PutToken { .. } | RemoveToken { .. } | SetTokenMode { .. }
         | BindToken { .. } | UnbindToken { .. }
         | SetDiagramProvenance { .. } | SetCommonLegend { .. } | SetFigureVisualReview { .. }

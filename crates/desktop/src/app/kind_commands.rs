@@ -54,9 +54,10 @@ pub(super) fn evidence_operation(args: &Value) -> Result<Operation, String> {
     Ok(Operation::PutEvidence { evidence: serde_json::from_value(value).map_err(|error| format!("근거 형식이 맞지 않습니다: {error}"))? })
 }
 
-/// The intents a change set needs: the intent of each of its operations.
+/// The intents a change set needs: the intents of each of its operations (`Operation::intents`, which adds Content for the
+/// table edits that write cells).
 pub(super) fn intents_of(operations: &[Operation]) -> BTreeSet<Intent> {
-    operations.iter().map(Operation::intent).collect()
+    operations.iter().flat_map(Operation::intents).collect()
 }
 
 /// The text-style fields a command may carry (`font_size` in pt).
@@ -236,6 +237,7 @@ impl DesktopApp {
             "component.instantiate" => self.component_instantiate(args),
             "component.detach" => self.component_detach(args),
             "props.variant_style" => self.variant_style(args),
+            "text.replace_all" => self.replace_all(args),
             "text.replace" => self.text_replace(args),
             "text.style_range" => self.text_style_range(args),
             "text.list" => self.canvas_text_list(args),
@@ -251,6 +253,7 @@ impl DesktopApp {
             "data.edit_cell" => self.edit_data_cell(args),
             "data.add_column" | "data.add_row" | "data.remove_row" | "data.remove_column" => self.edit_dataset_structure(spec.id, args),
             "add.table" => self.add_flow_table(args),
+            "add.page_break" => self.add_page_break(args),
             "canvas.table.add" => self.add_canvas_table(args),
             "canvas.table.add_row" => self.canvas_table_add_row(args),
             "canvas.table.remove_row" => self.canvas_table_remove_row(args),
@@ -898,6 +901,25 @@ impl DesktopApp {
             format.line_spacing = pt(value.max(0.0));
             format.line_spacing_percent = None;
         }
+        // A multiple of the natural line height (`line_spacing_percent`, 1..=1000, checked by the schema): the engine derives the pitch.
+        if let Some(value) = number(args, "line_spacing_percent") {
+            format.line_spacing = 0;
+            format.line_spacing_percent = Some(value.round() as u32);
+        }
+        // The left indent in points (the schema keeps it at 0 or more). Lists take their indent from the engine when this is absent.
+        if let Some(value) = number(args, "left_indent") {
+            format.left_indent = pt(value.max(0.0));
+        }
+        // A list kind keeps the level of the paragraph's list; `none` takes the paragraph out of its list.
+        if let Some(kind) = text(args, "list") {
+            let level = format.list.as_ref().map_or(0, |list| list.level);
+            let marker = text(args, "marker").map(str::to_owned);
+            format.list = match kind {
+                "bullet" => Some(designllm_contracts::ParagraphList { kind: TextListKind::Bullet, level, marker }),
+                "numbered" => Some(designllm_contracts::ParagraphList { kind: TextListKind::Numbered, level, marker }),
+                _ => None,
+            };
+        }
         self.kind_change(vec![Operation::SetParagraphFormat { paragraph_id: paragraph.id, format }])
     }
 
@@ -1022,7 +1044,9 @@ impl DesktopApp {
         let rows = number(args, "rows").unwrap_or(2.0).clamp(1.0, 50.0) as usize;
         let columns = number(args, "columns").unwrap_or(2.0).clamp(1.0, 20.0) as usize;
         let width = content_width / columns as i64;
-        let cell = || designllm_contracts::TableCell {
+        // A new table in an HWPX document takes the centred cells that Hangul gives it; other formats keep the unset alignment.
+        let vertical_align = (self.active.as_ref().map(|item| item.kind) == Some(ArtifactKind::Hwpx)).then(|| "center".to_string());
+        let cell = || designllm_contracts::TableCell { fill: None, vertical_align: vertical_align.clone(), padding: Default::default(), 
             id: new_id(),
             blocks: vec![FlowBlock::Paragraph(designllm_contracts::Paragraph {
                 id: new_id(),
@@ -1040,6 +1064,23 @@ impl DesktopApp {
             style: Default::default(),
         };
         self.kind_change(vec![Operation::InsertFlowBlock { section_id, index, block: FlowBlock::Table(table) }])
+    }
+
+    /// A page break: a paragraph of one form feed at the selection. The DOCX writer saves the form feed as a page break run
+    /// (`w:br w:type="page"`), and the layout breaks the page after it.
+    fn add_page_break(&mut self, _args: &Value) -> Result<(), String> {
+        let document = self.flow()?;
+        let anchor = self.selection_anchor();
+        let Some(super::links::Placement::Flow { section_id, index, .. }) = super::links::flow_placement(document, anchor.as_deref()) else {
+            return Err("페이지를 나눌 위치를 찾지 못했습니다".into());
+        };
+        let block = designllm_contracts::FlowBlock::Paragraph(designllm_contracts::Paragraph {
+            id: new_id(),
+            runs: vec![designllm_contracts::TextRun::new(new_id(), "\u{000C}")],
+            style_ref: None,
+            format: Default::default(),
+        });
+        self.kind_change(vec![Operation::InsertFlowBlock { section_id, index, block }])
     }
 
     pub(super) fn canvas_table_context_current(&self) -> bool {
@@ -1717,6 +1758,25 @@ mod tests {
             Operation::SetAxisTicks { panel_id: "p".into(), axis: "y".into(), tick_step: None },
         ];
         assert_eq!(intents_of(&operations), [Intent::Content, Intent::Design].into_iter().collect());
+    }
+
+    #[test]
+    fn a_table_edit_that_writes_cells_asks_for_content_as_well() {
+        use designllm_contracts::OfficeEdit;
+        let table = |edit: OfficeEdit| Operation::EditOfficeObject { object_id: "1".into(), edit };
+        let header_off = table(OfficeEdit::SetTableHeaderRow { name: "Sales".into(), visible: false });
+        let create = table(OfficeEdit::CreateTable { range: "A1:B2".into(), name: None, header: true, style: None });
+        let style = table(OfficeEdit::SetTableStyle {
+            name: "Sales".into(),
+            style: "TableStyleMedium2".into(),
+            show_first_column: false,
+            show_last_column: false,
+            show_row_stripes: true,
+            show_column_stripes: false,
+        });
+        assert_eq!(intents_of(&[header_off]), [Intent::Content, Intent::Design].into_iter().collect());
+        assert_eq!(intents_of(&[create]), [Intent::Content, Intent::Data].into_iter().collect());
+        assert_eq!(intents_of(&[style]), [Intent::Design].into_iter().collect(), "a table style writes no cell");
     }
 
     #[test]

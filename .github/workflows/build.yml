@@ -27,6 +27,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test installer (Windows)
+        if: matrix.platform == 'win-x64'
+        shell: powershell
+        run: ./.github/scripts/install_registration_test.ps1
+
+      - name: Test installer (Unix)
+        if: matrix.platform != 'win-x64'
+        shell: bash
+        run: |
+          bash .github/scripts/test_install_publish.sh
+          bash .github/scripts/install_registration_test.sh
+
       - name: Install Rust 1.93.1
         shell: bash
         run: |
@@ -39,19 +51,39 @@ jobs:
         shell: bash
         run: cargo build --release -p designllm-application
 
-      # The WebView2 session tests start real preview windows; hosted Windows runners have no interactive desktop for them.
+      # Every workspace package except the desktop crate (next step), so a package added to the workspace is tested
+      # without editing this list. The WebView2 session tests start real preview windows; hosted Windows runners have no
+      # interactive desktop for them.
       - name: Test
         shell: bash
         run: |
           skip=()
           if [ "$RUNNER_OS" = "Windows" ]; then skip=(-- --skip isolation::session_tests); fi
-          cargo test --no-fail-fast -p designllm-bridge -p designllm-contracts -p designllm-canvas -p designllm-runtimes -p designllm-host -p designllm-core -p designllm-package -p designllm-docx -p designllm-pptx -p designllm-hwpx -p designllm-web-preview "${skip[@]}"
+          cargo test --no-fail-fast --workspace --exclude designllm-desktop "${skip[@]}"
 
       # The desktop crate's headless GUI tests (dialogs, settings lock, command registry, board input).
       - name: Test desktop
-        if: matrix.platform != 'win-x64'
         shell: bash
         run: cargo test -p designllm-desktop --lib
+
+      # The Windows executables, which this job does not package: the checked-in package that install.ps1 registers
+      # (its folder and --version carry this version) and this job's release build (fonts from the source tree). An MCP
+      # stdio session against each creates a canvas and renders it to PNG.
+      - name: MCP probe (Windows)
+        if: matrix.platform == 'win-x64'
+        shell: bash
+        run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
+          shipped="release/DesignLLMTool-${version}-mcp-win-x64/DesignLLMTool.exe"
+          if [ ! -f "$shipped" ]; then echo "::error::$shipped is missing"; exit 1; fi
+          reported="$("$shipped" --version | tr -d '\r')"
+          if [ "$reported" != "DesignLLMTool $version" ]; then echo "::error::$shipped reports '$reported', not 'DesignLLMTool $version'"; exit 1; fi
+          mkdir -p probe
+          python .github/scripts/mcp_probe.py "$shipped" "$RUNNER_TEMP/probe-shipped-ws" probe/render-shipped.png
+          "$shipped" --command --workspace "$RUNNER_TEMP/probe-shipped-ws" <<< '{"method":"host.stop","params":{}}'
+          export DESIGNLLM_FONT_DIR="$GITHUB_WORKSPACE/assets/fonts"
+          python .github/scripts/mcp_probe.py target/release/DesignLLMTool.exe "$RUNNER_TEMP/probe-build-ws" probe/render-build.png
+          target/release/DesignLLMTool.exe --command --workspace "$RUNNER_TEMP/probe-build-ws" <<< '{"method":"host.stop","params":{}}'
 
       - name: Package
         if: matrix.platform != 'win-x64'
@@ -98,7 +130,7 @@ jobs:
           "$PACKAGE_EXE" --command --workspace "$RUNNER_TEMP/smoke-ws" <<< '{"method":"host.stop","params":{}}' || true
 
       - uses: actions/upload-artifact@v4
-        if: always() && matrix.platform != 'win-x64'
+        if: always()
         with:
           name: probe-${{ matrix.platform }}
           path: probe/

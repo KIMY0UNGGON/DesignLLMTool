@@ -51,7 +51,7 @@ pub(super) fn range_supported(kind: ArtifactKind, format: &str) -> bool {
     match kind {
         ArtifactKind::Canvas => matches!(format, "pdf" | "html"),
         ArtifactKind::Slides | ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp => format == "pdf",
-        ArtifactKind::WebCode | ArtifactKind::Figure => false,
+        ArtifactKind::WebCode | ArtifactKind::Figure | ArtifactKind::Xlsx | ArtifactKind::Xlsm => false,
     }
 }
 

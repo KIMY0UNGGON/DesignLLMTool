@@ -102,6 +102,22 @@ pub(crate) fn effective_job(bound: Option<&JobRef>, body: Option<&JobRef>, calle
     }
 }
 
+/// A workbook edit that moves cells or sheet structure. Its reservation covers the whole workbook, so a reservation anywhere
+/// in the workbook refuses it (the `moves_workbook_cells` check in the apply path).
+fn moves_workbook_cells(op: &Operation) -> bool {
+    matches!(op, Operation::EditOfficeObject { edit:
+        designllm_contracts::OfficeEdit::InsertRows { .. } | designllm_contracts::OfficeEdit::DeleteRows { .. }
+        | designllm_contracts::OfficeEdit::InsertColumns { .. } | designllm_contracts::OfficeEdit::DeleteColumns { .. }
+        | designllm_contracts::OfficeEdit::InsertCells { .. } | designllm_contracts::OfficeEdit::DeleteCells { .. }
+        | designllm_contracts::OfficeEdit::CopyRange { .. } | designllm_contracts::OfficeEdit::MoveRange { .. } | designllm_contracts::OfficeEdit::AutoFill { .. }, .. })
+}
+
+/// The intents that the operations need and `allowed` lacks; empty when the change set may run. This is the whole intent gate:
+/// `Operation::intents` states what each operation needs, Design for a format-moving edit included.
+fn missing_intents(operations: &[Operation], allowed: &BTreeSet<Intent>) -> BTreeSet<Intent> {
+    operations.iter().flat_map(Operation::intents).filter(|intent| !allowed.contains(intent)).collect()
+}
+
 /// Ids an operation addresses directly (reservation and CONTENT_LOCKED reporting). It holds every id op_scope addresses
 /// (scope.rs test `every_id_the_scope_check_addresses_is_reserved`). The ids a change creates are here too; op_scope
 /// treats those as created, not addressed (see the arms marked "created").
@@ -125,6 +141,8 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
         }
         SetParagraphFormat { paragraph_id, .. } => vec![paragraph_id.clone()],
         SetPageSetup { section_id, .. } => vec![section_id.clone()],
+        EditOfficeObject { object_id, edit: designllm_contracts::OfficeEdit::CellFormat { range, .. } | designllm_contracts::OfficeEdit::ClearCells { range, .. } | designllm_contracts::OfficeEdit::SortRange { range, .. } | designllm_contracts::OfficeEdit::SetBorders { range, .. } | designllm_contracts::OfficeEdit::CellIndent { range, .. } | designllm_contracts::OfficeEdit::CellUnderline { range, .. } } => vec![format!("{object_id}!{range}")],
+        EditOfficeObject { object_id, .. } => vec![object_id.clone()],
         SetTableDimensions { table_id, .. } => vec![table_id.clone()],
         InsertFlowBlock { section_id, .. } => vec![section_id.clone()],
         // A reorder addresses the pages or panels it lists (op_scope: the same ids).
@@ -134,6 +152,8 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
         // created: page.id. op_scope treats InsertPage as a whole-document change (2026-11-18 decision, kept).
         InsertPage { page, .. } => vec![page.id.clone()],
         RemovePage { page_id } | SetPageNotes { page_id, .. } => vec![page_id.clone()],
+        // The source page is addressed. The copy's ids are derived in the engine (numbered when taken), so none is reserved here.
+        DuplicatePage { page_id, .. } => vec![page_id.clone()],
         // created: the new memo ids (op_scope addresses only the memos that exist).
         SetCanvasBoardMemos { page_id, expected, memos } => std::iter::once(page_id.clone())
             .chain(expected.iter().chain(memos).map(|memo| memo.id.clone()))
@@ -164,6 +184,7 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
         MoveNode { node_id, page_id, parent_id, .. } => vec![node_id.clone(), parent_id.clone().unwrap_or_else(|| page_id.clone())],
         SetZOrder { node_id, .. } => vec![node_id.clone()],
         SetNodeAppearance { node_ids, .. } | SetNodeInfo { node_ids, .. } => node_ids.clone(),
+        SetNodeTransform { node_id, .. } => vec![node_id.clone()],
         SetNodeList { node_id, .. } => vec![node_id.clone()],
         SetNodePath { node_id, .. } => vec![node_id.clone()],
         SetCanvasTableColumnWidths { table_id, .. } => vec![table_id.clone()],
@@ -173,7 +194,7 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
             .collect(),
         BindToken { node_ids, .. } | UnbindToken { node_ids, .. } => node_ids.clone(),
         PutToken { .. } | RemoveToken { .. } | SetTokenMode { .. } => vec![],
-        SetPageSize { page_id, .. } | RenamePage { page_id, .. } => vec![page_id.clone()],
+        SetPageSize { page_id, .. } | RenamePage { page_id, .. } | SetPageLayout { page_id, .. } => vec![page_id.clone()],
         SetPageRole { page_id, .. } => vec![page_id.clone()],
         // created: instance_id (op_scope does not address it).
         InstantiateComponent { page_id, parent_id, instance_id, component_page_id, .. } => {
@@ -700,13 +721,18 @@ impl Workspace {
         } else { None };
         let source_job_row = job_row.as_ref().or(preview_job_row.as_ref());
         let pass = job.or(author).map(|j| j.job_id.as_str());
-        let locked: Vec<String> = cs.operations.iter().filter(|op| !cs.allowed_intents.contains(&op.intent())).flat_map(op_targets).collect();
-        if cs.operations.iter().any(|op| !cs.allowed_intents.contains(&op.intent())) {
-            let intents: BTreeSet<Intent> = cs.operations.iter().map(Operation::intent).filter(|i| !cs.allowed_intents.contains(i)).collect();
-            return Err(err(ErrorCode::ContentLocked, format!("operations carry {intents:?} which allowed_intents does not include; the whole change set is rejected")).ids(locked));
+        let missing = missing_intents(&cs.operations, &cs.allowed_intents);
+        if !missing.is_empty() {
+            let locked: Vec<String> = cs.operations.iter().filter(|op| !op.intents().is_subset(&cs.allowed_intents)).flat_map(op_targets).collect();
+            return Err(err(ErrorCode::ContentLocked, format!("operations carry {missing:?} which allowed_intents does not include; the whole change set is rejected")).ids(locked));
         }
         cs.operations.iter().try_for_each(Operation::check_new_interaction_urls)?;
         let targets: BTreeSet<String> = cs.operations.iter().flat_map(op_targets).collect();
+        if !preview && cs.operations.iter().any(moves_workbook_cells) {
+            if let Some((ids, owner)) = self.views.busy_any(&cs.artifact_id, &cs.actor, pass) {
+                return Err(err(ErrorCode::TargetBusy, format!("workbook targets are reserved by {owner:?}")).ids(ids));
+            }
+        }
         if let Some((ids, owner)) = if preview { None } else { self.views.busy(&cs.artifact_id, &targets, &cs.actor, pass) } {
             return Err(err(ErrorCode::TargetBusy, format!("targets are reserved by {owner:?} (composition, drag or an AI job in progress)")).ids(ids));
         }
@@ -809,10 +835,11 @@ impl Workspace {
         }
         if hash == base_snapshot { diagnostics.push(Diagnostic { code: "no_effect".into(), message: "operations did not change the artifact".into(), node_id: None, blocking: false, params: Default::default() }); }
         let persisted_features = persisted_features(&*engine, &candidate)?;
+        let intents: BTreeSet<_> = cs.operations.iter().flat_map(Operation::intents).collect();
         Ok(Candidate {
             key: key.clone(), artifact_id: cs.artifact_id.clone(), actor: cs.actor.clone(), job: job.cloned(), audit_job: None,
             allowed: cs.allowed_intents.clone(), base_revision: rev, before: base_snapshot.to_string(), after: hash, after_bytes: Some(bytes),
-            title: candidate.title.clone(), changed_ids: prepared.changed_ids, intents: cs.operations.iter().map(Operation::intent).collect(),
+            title: candidate.title.clone(), changed_ids: prepared.changed_ids, intents,
             diagnostics, kind: CommitKind::Change, staged, candidate: Some(candidate), design_system_revision_guard: None, undone_change: None, created_ids, persisted_features, receipt_notes: None,
         })
     }
@@ -1770,6 +1797,97 @@ mod repeat_group_target_tests {
         let condition = ShowCondition { column: 0, op: ConditionOp::IsNotEmpty, value: None };
         let show = Operation::SetGroupCondition { node_id: "badge".into(), expected: None, condition: Some(condition) };
         assert_eq!(op_targets(&show), ["badge"]);
+    }
+}
+
+#[cfg(test)]
+mod workbook_edit_target_tests {
+    use super::{moves_workbook_cells, op_targets};
+    use designllm_contracts::{BorderPreset, ClearCellsWhat, CopyMode, DeleteShift, InsertShift, OfficeEdit, Operation, UnderlineKind};
+
+    fn sheet_edit(edit: OfficeEdit) -> Operation {
+        Operation::EditOfficeObject { object_id: "1".into(), edit }
+    }
+
+    #[test]
+    fn cell_indent_and_underline_reserve_their_range_like_cell_format() {
+        let format = sheet_edit(OfficeEdit::CellFormat { range: "B2:C3".into(), number_format: None, wrap_text: Some(true) });
+        let indent = sheet_edit(OfficeEdit::CellIndent { range: "B2:C3".into(), delta: 1 });
+        let underline = sheet_edit(OfficeEdit::CellUnderline { range: "B2:C3".into(), kind: UnderlineKind::Double });
+        assert_eq!(op_targets(&indent), ["1!B2:C3"]);
+        assert_eq!(op_targets(&underline), ["1!B2:C3"]);
+        assert_eq!(op_targets(&indent), op_targets(&format));
+    }
+
+    #[test]
+    fn insert_and_delete_cells_reserve_the_sheet_and_take_the_whole_workbook() {
+        let insert = sheet_edit(OfficeEdit::InsertCells { range: "B2:C3".into(), shift: InsertShift::Down });
+        let delete = sheet_edit(OfficeEdit::DeleteCells { range: "B2:C3".into(), shift: DeleteShift::Left });
+        assert_eq!(op_targets(&insert), ["1"]);
+        assert_eq!(op_targets(&delete), ["1"]);
+        assert!(moves_workbook_cells(&insert));
+        assert!(moves_workbook_cells(&delete));
+    }
+
+    #[test]
+    fn only_the_edits_that_move_cells_take_the_whole_workbook() {
+        let moving = [
+            sheet_edit(OfficeEdit::InsertRows { row: 0, count: 1 }),
+            sheet_edit(OfficeEdit::DeleteRows { row: 0, count: 1 }),
+            sheet_edit(OfficeEdit::InsertColumns { column: 0, count: 1 }),
+            sheet_edit(OfficeEdit::DeleteColumns { column: 0, count: 1 }),
+            sheet_edit(OfficeEdit::InsertCells { range: "A1".into(), shift: InsertShift::Right }),
+            sheet_edit(OfficeEdit::DeleteCells { range: "A1".into(), shift: DeleteShift::Up }),
+            sheet_edit(OfficeEdit::CopyRange { from: "A1".into(), to: "B1".into(), mode: CopyMode::default() }),
+            sheet_edit(OfficeEdit::MoveRange { from: "A1".into(), to: "B1".into() }),
+        ];
+        let one_range = [
+            sheet_edit(OfficeEdit::CellFormat { range: "A1".into(), number_format: None, wrap_text: Some(true) }),
+            sheet_edit(OfficeEdit::CellIndent { range: "A1".into(), delta: 1 }),
+            sheet_edit(OfficeEdit::CellUnderline { range: "A1".into(), kind: UnderlineKind::Single }),
+            sheet_edit(OfficeEdit::SetBorders { range: "A1".into(), preset: BorderPreset::All, color: None }),
+            sheet_edit(OfficeEdit::ClearCells { range: "A1".into(), what: ClearCellsWhat::Contents }),
+        ];
+        for op in &moving {
+            assert!(moves_workbook_cells(op), "{op:?} moves cells");
+        }
+        for op in &one_range {
+            assert!(!moves_workbook_cells(op), "{op:?} edits one range");
+        }
+    }
+}
+
+#[cfg(test)]
+mod intent_gate_tests {
+    use super::missing_intents;
+    use designllm_contracts::{Intent, Operation};
+    use serde_json::json;
+    use std::collections::BTreeSet;
+
+    fn sheet_edit(edit: serde_json::Value) -> Operation {
+        serde_json::from_value(json!({"op": "edit_office_object", "object_id": "1", "edit": edit})).expect("a valid edit")
+    }
+
+    #[test]
+    fn a_sort_that_moves_formats_is_refused_without_design_and_accepted_with_it() {
+        let sort = sheet_edit(json!({"action": "sort_range_keys", "range": "A1:B4", "keys": [{"column": 2, "descending": true, "on": "values"}], "header": true}));
+        let without_design = BTreeSet::from([Intent::Data, Intent::Content]);
+        let with_design = BTreeSet::from([Intent::Data, Intent::Content, Intent::Design]);
+        assert_eq!(missing_intents(std::slice::from_ref(&sort), &without_design), BTreeSet::from([Intent::Design]));
+        assert!(missing_intents(std::slice::from_ref(&sort), &with_design).is_empty());
+    }
+
+    #[test]
+    fn the_gate_asks_for_the_union_of_what_each_operation_needs() {
+        let edits = [
+            sheet_edit(json!({"action": "sort_range", "range": "A1:B4", "key_column": 2, "descending": false})),
+            sheet_edit(json!({"action": "copy_range", "from": "A1", "to": "C1"})),
+            sheet_edit(json!({"action": "copy_range", "from": "A1", "to": "C1", "mode": "values"})),
+            sheet_edit(json!({"action": "clear_cells", "range": "A1:B4", "what": "contents"})),
+        ];
+        let content = BTreeSet::from([Intent::Content]);
+        assert_eq!(missing_intents(&edits[..2], &content), BTreeSet::from([Intent::Design]), "a sort and a copy of all cells move formats");
+        assert!(missing_intents(&edits[2..], &content).is_empty(), "copying values and clearing contents need Content only");
     }
 }
 

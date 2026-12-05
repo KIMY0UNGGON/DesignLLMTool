@@ -6,7 +6,13 @@ pub use designllm_package::opc::{
 };
 
 pub const NS_P: &str = "http://schemas.openxmlformats.org/presentationml/2006/main";
+/// PowerPoint 2010 extensions: the section list (`p14:sectionLst`) of the presentation extension list.
+pub const NS_P14: &str = "http://schemas.microsoft.com/office/powerpoint/2010/main";
 pub const NS_DC: &str = "http://purl.org/dc/elements/1.1/";
+/// DrawingML diagram (SmartArt) data and layout parts: `dgm:relIds` on the graphic frame.
+pub const NS_DGM: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+/// The pre-rendered SmartArt drawing: `dsp:drawing` and `dsp:dataModelExt` in the data part.
+pub const NS_DSP: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 pub const NS_DCTERMS: &str = "http://purl.org/dc/terms/";
 pub const NS_XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 pub const NS_CP: &str = "http://schemas.openxmlformats.org/package/2006/metadata/core-properties";

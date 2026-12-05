@@ -64,7 +64,9 @@
               "docx",
               "hwpx",
               "hwp",
-              "figure"
+              "figure",
+              "xlsx",
+              "xlsm"
             ],
             "type": "string"
           },
@@ -88,6 +90,1362 @@
       "label": "파일 열기",
       "permission": "Content",
       "shortcut": "Ctrl+O",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "nav.toggle_ribbon",
+      "intents": [],
+      "label": "리본",
+      "permission": "Read",
+      "shortcut": "Ctrl+F1",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "tab": {
+            "enum": [
+              "home",
+              "insert",
+              "view"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "tab"
+        ],
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "nav.ribbon_tab",
+      "intents": [],
+      "label": "리본 탭 선택",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "workbook.copy",
+      "intents": [],
+      "label": "복사",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "workbook.cut",
+      "intents": [],
+      "label": "잘라내기",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.paste",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "붙여넣기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.paste_values",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "값 붙여넣기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.paste_formats",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "서식 붙여넣기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "sheet": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:insert_page"
+      ],
+      "id": "workbook.add_sheet",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 추가",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "sheet": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:rename_page"
+      ],
+      "id": "workbook.rename_sheet",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 이름 바꾸기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "sheet": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:remove_page"
+      ],
+      "id": "workbook.delete_sheet",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 삭제",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "sheet": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.hide_sheet",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 숨기기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "sheet": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sheet"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.unhide_sheet",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 숨기기 취소",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_text",
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.sum",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "합계",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_text",
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.average",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "평균",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_text",
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.count",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "숫자 개수",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_text",
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.max",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "최대값",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_text",
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.min",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "최소값",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.clear_contents",
+      "intents": [
+        "content"
+      ],
+      "label": "내용 지우기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.clear_all",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "모두 지우기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.clear_formats",
+      "intents": [
+        "design"
+      ],
+      "label": "서식 지우기",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.sort_ascending",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "오름차순 정렬",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.sort_descending",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "내림차순 정렬",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_all",
+      "intents": [
+        "design"
+      ],
+      "label": "모든 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_outside",
+      "intents": [
+        "design"
+      ],
+      "label": "바깥쪽 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_none",
+      "intents": [
+        "design"
+      ],
+      "label": "테두리 없음",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_bottom",
+      "intents": [
+        "design"
+      ],
+      "label": "아래쪽 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_top",
+      "intents": [
+        "design"
+      ],
+      "label": "위쪽 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_left",
+      "intents": [
+        "design"
+      ],
+      "label": "왼쪽 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_right",
+      "intents": [
+        "design"
+      ],
+      "label": "오른쪽 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.border_thick_outside",
+      "intents": [
+        "design"
+      ],
+      "label": "굵은 바깥쪽 테두리",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "value": {
+            "enum": [
+              "general",
+              "number",
+              "currency",
+              "accounting",
+              "short_date",
+              "long_date",
+              "time",
+              "percentage",
+              "fraction",
+              "scientific",
+              "text"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.number_format",
+      "intents": [
+        "design"
+      ],
+      "label": "표시 형식",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.percent_style",
+      "intents": [
+        "design"
+      ],
+      "label": "백분율 스타일",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.comma_style",
+      "intents": [
+        "design"
+      ],
+      "label": "쉼표 스타일",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.decimal_increase",
+      "intents": [
+        "design"
+      ],
+      "label": "자릿수 늘림",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.decimal_decrease",
+      "intents": [
+        "design"
+      ],
+      "label": "자릿수 줄임",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "value": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.font_family",
+      "intents": [
+        "design"
+      ],
+      "label": "글꼴",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "value": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.font_size",
+      "intents": [
+        "design"
+      ],
+      "label": "글꼴 크기",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.font_grow",
+      "intents": [
+        "design"
+      ],
+      "label": "글꼴 크기 크게",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.font_shrink",
+      "intents": [
+        "design"
+      ],
+      "label": "글꼴 크기 작게",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.bold",
+      "intents": [
+        "design"
+      ],
+      "label": "굵게",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.italic",
+      "intents": [
+        "design"
+      ],
+      "label": "기울임",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.underline",
+      "intents": [
+        "design"
+      ],
+      "label": "밑줄",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.underline_double",
+      "intents": [
+        "design"
+      ],
+      "label": "이중 밑줄",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.indent_increase",
+      "intents": [
+        "design"
+      ],
+      "label": "들여쓰기 늘림",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.indent_decrease",
+      "intents": [
+        "design"
+      ],
+      "label": "들여쓰기 줄임",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.strikethrough",
+      "intents": [
+        "design"
+      ],
+      "label": "취소선",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "color": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "color"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.fill_color",
+      "intents": [
+        "design"
+      ],
+      "label": "채우기 색",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "color": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "color"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.font_color",
+      "intents": [
+        "design"
+      ],
+      "label": "글꼴 색",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.align_top",
+      "intents": [
+        "design"
+      ],
+      "label": "위쪽 맞춤",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.align_middle",
+      "intents": [
+        "design"
+      ],
+      "label": "중간 맞춤",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.align_bottom",
+      "intents": [
+        "design"
+      ],
+      "label": "아래쪽 맞춤",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.align_left",
+      "intents": [
+        "design"
+      ],
+      "label": "왼쪽 맞춤",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.align_center",
+      "intents": [
+        "design"
+      ],
+      "label": "가운데 맞춤",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.align_right",
+      "intents": [
+        "design"
+      ],
+      "label": "오른쪽 맞춤",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.wrap_text",
+      "intents": [
+        "design"
+      ],
+      "label": "텍스트 줄 바꿈",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "changes.apply:set_style"
+      ],
+      "id": "workbook.merge_center",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "병합하고 가운데 맞춤",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.merge_across",
+      "intents": [
+        "content"
+      ],
+      "label": "가로로 병합",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.merge_cells",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 병합",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.unmerge",
+      "intents": [
+        "content"
+      ],
+      "label": "병합 해제",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.insert_rows",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 행 삽입",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.insert_columns",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 열 삽입",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.delete_rows",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 행 삭제",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.insert_cells_right",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 오른쪽으로 밀기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.insert_cells_down",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 아래로 밀기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.delete_cells_left",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 왼쪽으로 밀기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.delete_cells_up",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 위로 밀기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.delete_columns",
+      "intents": [
+        "content"
+      ],
+      "label": "시트 열 삭제",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "value": {
+            "maximum": 409,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.row_height",
+      "intents": [
+        "design"
+      ],
+      "label": "행 높이…",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "value": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:edit_office_object"
+      ],
+      "id": "workbook.column_width",
+      "intents": [
+        "design"
+      ],
+      "label": "열 너비…",
+      "permission": "Design",
+      "shortcut": "",
       "ui_permission": "change",
       "wired": true
     },
@@ -173,6 +1531,57 @@
       "id": "nav.tab",
       "intents": [],
       "label": "탭 고르기",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "tab": {
+            "enum": [
+              "layers",
+              "tools",
+              "ai"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "tab"
+        ],
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "view.left_tab",
+      "intents": [],
+      "label": "왼쪽 탭 고르기",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "tab": {
+            "enum": [
+              "properties",
+              "activity"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "tab"
+        ],
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "view.right_tab",
+      "intents": [],
+      "label": "오른쪽 탭 고르기",
       "permission": "Read",
       "shortcut": "",
       "ui_permission": "read",
@@ -375,6 +1784,20 @@
     },
     {
       "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "view.live_view",
+      "intents": [],
+      "label": "작업 과정 보기",
+      "permission": "FileWrite",
+      "shortcut": "",
+      "ui_permission": "file_write",
+      "wired": true
+    },
+    {
+      "args": {
         "properties": {
           "node_id": {
             "type": "string"
@@ -556,6 +1979,34 @@
       "permission": "Content",
       "shortcut": "Ctrl+Y",
       "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "edit.find",
+      "intents": [],
+      "label": "찾기",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [],
+      "id": "edit.replace",
+      "intents": [],
+      "label": "바꾸기",
+      "permission": "Read",
+      "shortcut": "",
+      "ui_permission": "read",
       "wired": true
     },
     {
@@ -1265,6 +2716,25 @@
         "content"
       ],
       "label": "표",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:insert_flow_block",
+        "selection.set"
+      ],
+      "id": "add.page_break",
+      "intents": [
+        "content"
+      ],
+      "label": "페이지 나누기",
       "permission": "Content",
       "shortcut": "",
       "ui_permission": "change",
@@ -2602,6 +4072,9 @@
           "color": {
             "type": "string"
           },
+          "font_family": {
+            "type": "string"
+          },
           "font_size": {
             "minimum": 1,
             "type": "number"
@@ -2610,6 +4083,9 @@
             "type": "boolean"
           },
           "strikethrough": {
+            "type": "boolean"
+          },
+          "underline": {
             "type": "boolean"
           }
         },
@@ -3271,6 +4747,82 @@
       "label": "정렬 6",
       "permission": "Design",
       "shortcut": "Alt+A",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_node_transform",
+        "selection.set"
+      ],
+      "id": "props.rotate_right",
+      "intents": [
+        "design"
+      ],
+      "label": "오른쪽으로 90도 회전",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_node_transform",
+        "selection.set"
+      ],
+      "id": "props.rotate_left",
+      "intents": [
+        "design"
+      ],
+      "label": "왼쪽으로 90도 회전",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_node_transform",
+        "selection.set"
+      ],
+      "id": "props.flip_horizontal",
+      "intents": [
+        "design"
+      ],
+      "label": "좌우 대칭",
+      "permission": "Design",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_node_transform",
+        "selection.set"
+      ],
+      "id": "props.flip_vertical",
+      "intents": [
+        "design"
+      ],
+      "label": "상하 대칭",
+      "permission": "Design",
+      "shortcut": "",
       "ui_permission": "change",
       "wired": true
     },
@@ -4206,6 +5758,31 @@
         "content"
       ],
       "label": "페이지 순서",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "layout": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "layout"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:set_page_layout"
+      ],
+      "id": "slide.set_layout",
+      "intents": [
+        "content"
+      ],
+      "label": "레이아웃",
       "permission": "Content",
       "shortcut": "",
       "ui_permission": "change",
@@ -5522,9 +7099,31 @@
           "indent": {
             "type": "number"
           },
+          "left_indent": {
+            "minimum": 0,
+            "type": "number"
+          },
           "line_spacing": {
             "minimum": 0,
             "type": "number"
+          },
+          "line_spacing_percent": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "number"
+          },
+          "list": {
+            "enum": [
+              "bullet",
+              "numbered",
+              "none"
+            ],
+            "type": "string"
+          },
+          "marker": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
           },
           "paragraph_id": {
             "type": "string"
@@ -5716,6 +7315,37 @@
         "content"
       ],
       "label": "글 바꾸기",
+      "permission": "Content",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "find": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "find",
+          "text"
+        ],
+        "type": "object"
+      },
+      "core_calls": [
+        "changes.apply:replace_text",
+        "selection.set"
+      ],
+      "id": "text.replace_all",
+      "intents": [
+        "content"
+      ],
+      "label": "모두 바꾸기",
       "permission": "Content",
       "shortcut": "",
       "ui_permission": "change",
@@ -6490,22 +8120,6 @@
     },
     {
       "args": {
-        "description": "현재 웹 작업물을 미리보기로 열고 페이지가 준비되면 작업물 ID와 판 번호를 반환합니다.",
-        "type": "object"
-      },
-      "core_calls": [
-        "web.materialize"
-      ],
-      "id": "web.preview",
-      "intents": [],
-      "label": "웹 미리보기 열기",
-      "permission": "Read",
-      "shortcut": "",
-      "ui_permission": "read",
-      "wired": true
-    },
-    {
-      "args": {
         "description": "tile로 작업물 종류를 고릅니다. 크기와 실행기 설정은 생략하면 현재 홈의 값을 사용합니다.",
         "properties": {
           "effort": {
@@ -6552,6 +8166,7 @@
               "wireframe",
               "slides",
               "document",
+              "workbook",
               "resume",
               "poster",
               "social",
@@ -6727,6 +8342,7 @@
               "wireframe",
               "slides",
               "document",
+              "workbook",
               "resume",
               "poster",
               "social",

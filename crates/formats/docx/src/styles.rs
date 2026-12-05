@@ -11,11 +11,13 @@ use designllm_package::xml as bx;
 use serde::{Deserialize, Serialize};
 
 use crate::diag;
+use crate::model::LevelIndents;
 use crate::props::{self, ParaProps, RunProps};
+use crate::theme::Theme;
 use crate::tree::{self, is_w, w_attr, StartTag, Tree};
 
-/// Font used when no part of the style chain names one.
-pub const FALLBACK_FONT: &str = "Pretendard";
+/// Font used when no part of the style chain names one (Calibri, the Office minor Latin font).
+pub const FALLBACK_FONT: &str = "Calibri";
 /// Font size used when no part of the style chain sets one (10 pt, the OOXML default).
 pub const FALLBACK_FONT_SIZE: i64 = 10 * EMU_PER_PT;
 /// Maximum depth of a `basedOn` chain before the chain is treated as cyclic.
@@ -38,6 +40,8 @@ pub struct StyleTable {
     pub styles: BTreeMap<String, StyleDef>,
     /// `styleId` of the default paragraph style (`w:default="1"`), if declared.
     pub default_paragraph: Option<String>,
+    /// Font scheme of the document theme, for theme font references.
+    pub theme: Theme,
 }
 
 /// Named-style edits recorded against the original styles.xml.
@@ -54,18 +58,25 @@ fn is_paragraph_style(kind: &str) -> bool {
 }
 
 impl StyleTable {
-    /// Parses styles.xml. A missing part yields an empty table (all defaults).
+    /// Parses styles.xml without a theme part: theme font references then take their literal names.
     pub fn parse(bytes: Option<&[u8]>) -> DltResult<Self> {
-        let Some(bytes) = bytes else { return Ok(Self::default()) };
+        Self::parse_with_theme(bytes, None)
+    }
+
+    /// Parses styles.xml with the document theme (`theme1.xml`), which resolves theme font references. A missing
+    /// styles part yields an empty table (all defaults).
+    pub fn parse_with_theme(bytes: Option<&[u8]>, theme_bytes: Option<&[u8]>) -> DltResult<Self> {
+        let theme = Theme::parse(theme_bytes)?;
+        let Some(bytes) = bytes else { return Ok(Self { theme, ..Self::default() }) };
         let tree = Tree::parse(bytes)?;
         let root = tree.root();
-        let mut table = Self::default();
+        let mut table = Self { theme, ..Self::default() };
         for child in tree::elements(root) {
             if is_w(child, "docDefaults") {
                 for part in tree::elements(child) {
                     if is_w(part, "rPrDefault") {
                         let rpr = tree::elements(part).into_iter().find(|n| is_w(*n, "rPr"));
-                        table.defaults_rpr = RunProps::parse(rpr);
+                        table.defaults_rpr = RunProps::parse(rpr, &table.theme);
                     } else if is_w(part, "pPrDefault") {
                         let ppr = tree::elements(part).into_iter().find(|n| is_w(*n, "pPr"));
                         table.defaults_ppr = ParaProps::parse(ppr);
@@ -92,7 +103,7 @@ impl StyleTable {
                     .find(|n| is_w(*n, "basedOn"))
                     .and_then(|n| w_attr(n, "val"))
                     .map(str::to_string);
-                let rpr = RunProps::parse(tree::elements(child).into_iter().find(|n| is_w(*n, "rPr")));
+                let rpr = RunProps::parse(tree::elements(child).into_iter().find(|n| is_w(*n, "rPr")), &table.theme);
                 let ppr = ParaProps::parse(tree::elements(child).into_iter().find(|n| is_w(*n, "pPr")));
                 table.styles.insert(id.clone(), StyleDef { id, name, kind, based_on, rpr, ppr });
             }
@@ -167,6 +178,12 @@ impl StyleTable {
             .or_else(|| self.chain_run(para, |r| r.font_family.clone()))
             .or_else(|| self.defaults_rpr.font_family.clone())
             .unwrap_or_else(|| FALLBACK_FONT.to_string());
+        let east_asia_family = direct
+            .east_asia_font
+            .clone()
+            .or_else(|| self.chain_run(rstyle, |r| r.east_asia_font.clone()))
+            .or_else(|| self.chain_run(para, |r| r.east_asia_font.clone()))
+            .or_else(|| self.defaults_rpr.east_asia_font.clone());
         let font_size = direct
             .font_size
             .or_else(|| self.chain_run(rstyle, |r| r.font_size))
@@ -192,7 +209,21 @@ impl StyleTable {
             .or_else(|| self.chain_run(para, |r| r.italic))
             .or(self.defaults_rpr.italic)
             .unwrap_or(false);
-        Style { font_family, font_size, color, bold, italic, ..Style::default() }
+        let baseline = direct
+            .baseline
+            .or_else(|| self.chain_run(rstyle, |r| r.baseline))
+            .or_else(|| self.chain_run(para, |r| r.baseline));
+        let underline = direct
+            .underline
+            .or_else(|| self.chain_run(rstyle, |r| r.underline))
+            .or_else(|| self.chain_run(para, |r| r.underline))
+            .or(self.defaults_rpr.underline);
+        let strikethrough = direct
+            .strikethrough
+            .or_else(|| self.chain_run(rstyle, |r| r.strikethrough))
+            .or_else(|| self.chain_run(para, |r| r.strikethrough))
+            .or(self.defaults_rpr.strikethrough);
+        Style { font_family, east_asia_family, font_size, color, bold, italic, baseline, underline, strikethrough, ..Style::default() }
     }
 
     /// Effective paragraph format of a paragraph with style `pstyle` and direct props.
@@ -230,7 +261,37 @@ impl StyleTable {
             .or_else(|| self.chain_para(para, |p| p.page_break_before))
             .or(self.defaults_ppr.page_break_before)
             .unwrap_or(false);
-        ParagraphFormat { align, space_before, space_after, line_spacing, indent, page_break_before, ..ParagraphFormat::default() }
+        // A negative value is an automatic multiple: its percentage is kept, and the stored pitch is derived from the font.
+        let (line_spacing, line_spacing_percent) = if line_spacing < 0 {
+            (0, Some(crate::props::percent_of_auto(-line_spacing)))
+        } else {
+            (line_spacing, None)
+        };
+        ParagraphFormat { align, space_before, space_after, line_spacing, line_spacing_percent, indent, page_break_before, ..ParagraphFormat::default() }
+    }
+
+    /// Left indent (EMU, `ParaProps::left`) of a paragraph with style `pstyle` and direct props: its own, else the style
+    /// chain's. Document defaults are not searched.
+    pub fn para_left(&self, pstyle: Option<&str>, direct: &ParaProps) -> Option<i64> {
+        direct.left.or_else(|| self.chain_para(self.paragraph_chain_start(pstyle), |p| p.left))
+    }
+
+    /// Left, right and first-line indent (EMU) of a paragraph with style `pstyle`, its direct props and, when it is in
+    /// a list, the indents of that list level: Word's order is the paragraph's own, then its list level, then its
+    /// style chain. The first-line indent falls back to the document defaults, as `para_format` does.
+    pub fn para_indents(&self, pstyle: Option<&str>, direct: &ParaProps, level: Option<&LevelIndents>) -> ParaIndents {
+        let para = self.paragraph_chain_start(pstyle);
+        let level = level.cloned().unwrap_or_default();
+        ParaIndents {
+            left: direct.left.or(level.left).or_else(|| self.chain_para(para, |p| p.left)).unwrap_or(0),
+            right: direct.right.or(level.right).or_else(|| self.chain_para(para, |p| p.right)).unwrap_or(0),
+            indent: direct
+                .indent
+                .or(level.indent)
+                .or_else(|| self.chain_para(para, |p| p.indent))
+                .or(self.defaults_ppr.indent)
+                .unwrap_or(0),
+        }
     }
 
     /// Model entry for a named style: the style's own chain with defaults applied.
@@ -255,6 +316,9 @@ fn merge_run(target: &mut RunProps, over: &RunProps) {
     if over.font_size.is_some() {
         target.font_size = over.font_size;
     }
+    if over.baseline.is_some() {
+        target.baseline = over.baseline;
+    }
     if over.color.is_some() {
         target.color.clone_from(&over.color);
     }
@@ -264,6 +328,14 @@ fn merge_run(target: &mut RunProps, over: &RunProps) {
     if over.italic.is_some() {
         target.italic = over.italic;
     }
+}
+
+/// The indents of a paragraph (EMU): left, right and first line (negative is hanging).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ParaIndents {
+    pub left: i64,
+    pub right: i64,
+    pub indent: i64,
 }
 
 fn merge_para(target: &mut ParaProps, over: &ParaProps) {
@@ -304,6 +376,7 @@ pub fn write_style_overrides(bytes: &[u8], table: &StyleTable, overridden: &BTre
             color: def.rpr.color.clone().unwrap_or_default(),
             bold: def.rpr.bold.unwrap_or(false),
             italic: def.rpr.italic.unwrap_or(false),
+            baseline: def.rpr.baseline,
             ..Style::default()
         };
         props::apply_run_props(&mut rpr_parts, &direct, &values, &RunProps::default())?;
@@ -467,13 +540,14 @@ mod tests {
         // Sanity: Normal sets each field, so a missing style that falls back to pPrDefault would differ.
         assert_eq!(normal.align, "center");
         assert_eq!(normal.space_before, 120 * 635);
-        assert_ne!(normal.line_spacing, 0);
+        assert!(normal.line_spacing != 0 || normal.line_spacing_percent.is_some());
         assert_ne!(normal.indent, 0);
         assert!(normal.page_break_before);
         assert_eq!(normal.space_after, 160 * 635);
         assert_eq!(missing.align, normal.align);
         assert_eq!(missing.space_before, normal.space_before);
         assert_eq!(missing.line_spacing, normal.line_spacing);
+        assert_eq!(missing.line_spacing_percent, normal.line_spacing_percent);
         assert_eq!(missing.indent, normal.indent);
         assert_eq!(missing.page_break_before, normal.page_break_before);
         // space_after is not set by Normal, so both fall through to pPrDefault.
@@ -487,7 +561,7 @@ mod tests {
         let table = StyleTable::parse(Some(xml)).unwrap();
         let normal = table.run_style(Some("Normal"), None, &RunProps::default());
         let missing = table.run_style(Some("NoSuchStyle"), None, &RunProps::default());
-        // Sanity: Normal sets every run field, so a fallback to the document defaults (10 pt, Pretendard) would differ.
+        // Sanity: Normal sets every run field, so a fallback to the document defaults (10 pt, Calibri) would differ.
         assert_eq!(normal.font_family, "Batang");
         assert_eq!(normal.font_size, 14 * EMU_PER_PT);
         assert_eq!(normal.color, "#112233");
@@ -544,5 +618,24 @@ mod tests {
     fn units_for_font_size_match_half_points() {
         let (hp, applied) = units::to_half_points(16 * EMU_PER_PT).unwrap();
         assert_eq!((hp, applied), (32, 32 * 6_350));
+    }
+
+    #[test]
+    fn theme_font_references_resolve_through_the_theme_part() {
+        let styles: &[u8] = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:asciiTheme="minorHAnsi" w:eastAsiaTheme="minorEastAsia" w:hAnsiTheme="minorHAnsi" w:cstheme="minorBidi"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:basedOn w:val="Normal"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi"/></w:rPr></w:style></w:styles>"#;
+        let theme: &[u8] = br#"<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme name="Office"><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface=""/><a:cs typeface=""/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface=""/><a:cs typeface=""/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+        let table = StyleTable::parse_with_theme(Some(styles), Some(theme)).unwrap();
+        assert_eq!(table.run_style(None, None, &RunProps::default()).font_family, "Calibri");
+        assert_eq!(table.run_style(Some("Heading1"), None, &RunProps::default()).font_family, "Calibri Light");
+        // Without the theme part the references name no face, so the fallback applies.
+        let without_theme = StyleTable::parse(Some(styles)).unwrap();
+        assert_eq!(without_theme.run_style(None, None, &RunProps::default()).font_family, FALLBACK_FONT);
+    }
+
+    #[test]
+    fn a_chain_without_any_font_takes_the_office_minor_font() {
+        let table = StyleTable::parse(None).unwrap();
+        assert_eq!(table.run_style(None, None, &RunProps::default()).font_family, "Calibri");
+        assert_eq!(FALLBACK_FONT, "Calibri");
     }
 }

@@ -357,7 +357,7 @@ pub(crate) fn needs_expansion(doc: &CanvasDocument, operations: &[Operation]) ->
                 || carries_repeat(model::flatten(std::slice::from_ref(node)))
         }
         InsertPage { page, .. } => carries_repeat(model::flatten(&page.nodes)),
-        RemovePage { page_id } => sources.contains(page_id.as_str()),
+        RemovePage { page_id } | DuplicatePage { page_id, .. } => sources.contains(page_id.as_str()),
         RemoveNode { node_id } => subtree_has_source(node_id),
         MoveNode { page_id, parent_id, node_id, .. } => {
             component_pages.contains(page_id.as_str()) || subtree_has_source(node_id) || parent_id.as_deref().is_some_and(|id| sources.contains(id))

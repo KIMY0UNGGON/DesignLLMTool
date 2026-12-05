@@ -20,7 +20,10 @@ mod raster;
 mod region;
 mod shape;
 mod svg;
+mod transform;
 pub mod v12;
+mod preset;
+pub use preset::preset_shape;
 
 use designllm_contracts::*;
 use std::collections::HashMap;
@@ -37,6 +40,30 @@ pub use effects::{corner_radius, dash_pattern, gradient_line, image_fit_rect, op
 pub use shape::text_block_offset;
 pub use icon::{rasterize_icon, IconOptions, IconRaster};
 pub use region::page_region;
+
+/// The folder of the bundled fonts (`Pretendard-Regular.ttf` and `Pretendard-Bold.ttf`): `DESIGNLLM_FONT_DIR`, then `assets/fonts`
+/// next to the executable. Only debug builds also look in the source tree: a release package must carry its own fonts, and a
+/// fallback there would let an incomplete package pass on a machine that has the source tree.
+pub fn bundled_font_directory() -> DltResult<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(value) = std::env::var_os("DESIGNLLM_FONT_DIR") {
+        candidates.push(PathBuf::from(value));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("assets/fonts"));
+        }
+    }
+    if cfg!(debug_assertions) {
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.join("Pretendard-Regular.ttf").is_file() && path.join("Pretendard-Bold.ttf").is_file())
+        .ok_or_else(|| {
+            DltError::new(ErrorCode::NotFound, "Bundled fonts are missing: assets/fonts/Pretendard-Regular.ttf and Pretendard-Bold.ttf")
+        })
+}
 pub use shape::mul_div_round;
 
 /// Formats accepted by [`RenderProvider::encode`].
@@ -225,4 +252,137 @@ pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> DltResult<Vec<u8>>
         w.write_image_data(rgba).map_err(|e| DltError::new(ErrorCode::Internal, format!("PNG data: {e}")))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use designllm_contracts::{AssetRef, AssetStore, DltError, DltResult, FillRule, NodeTransform, PathCommand, PathSpec, Primitive, Rect, RenderPage, RenderProfile, RenderScene, Shadow, Size, Style, EMU_PER_INCH};
+
+    use crate::{decode_image, Renderer};
+
+    struct NoAssets;
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> { Err(DltError::invalid("no assets in this test")) }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> { Err(DltError::invalid("no assets in this test")) }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> { Err(DltError::invalid("no assets in this test")) }
+    }
+
+    /// A 4 x 4 inch page with one white 1 x 0.5 inch box at (1, 1) inch. The box casts a black shadow 0.25 inch in
+    /// the +x direction of its own frame. `turn` is the node's rotation in millidegrees; `None` leaves the node unturned.
+    fn scene(turn: Option<i32>) -> RenderScene {
+        let inch = EMU_PER_INCH;
+        let bounds = Rect { x: inch, y: inch, width: inch, height: inch / 2 };
+        let style = Style { stroke_width: 0, shadows: vec![Shadow { x: inch / 4, y: 0, blur: inch / 100, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None }], ..Style::default() };
+        let node_transforms = turn.map(|rotation_millidegrees| NodeTransform { node_id: "n".into(), bounds, rotation_millidegrees, flip_h: false, flip_v: false }).into_iter().collect();
+        let page = RenderPage {
+            id: "p".into(), page_index: 0, size: Size { width: 4 * inch, height: 4 * inch },
+            primitives: vec![Primitive::Shape { node_id: "n".into(), bounds, shape: "rect".into(), style }],
+            source_map: vec![], node_transforms,
+        };
+        RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(), links: vec![] }
+    }
+
+    /// The same box as `scene`, drawn as a path (a rectangle outline) instead of a rectangle shape. A preset shape is drawn
+    /// this way, so its shadow must follow the same rules.
+    fn path_scene(turn: Option<i32>) -> RenderScene {
+        let inch = EMU_PER_INCH;
+        let bounds = Rect { x: inch, y: inch, width: inch, height: inch / 2 };
+        let style = Style { stroke_width: 0, shadows: vec![Shadow { x: inch / 4, y: 0, blur: inch / 100, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None }], ..Style::default() };
+        let path = PathSpec {
+            view_box: Rect { x: 0, y: 0, width: inch, height: inch / 2 },
+            fill_rule: FillRule::Nonzero,
+            commands: vec![
+                PathCommand::MoveTo { x: 0, y: 0 },
+                PathCommand::LineTo { x: inch, y: 0 },
+                PathCommand::LineTo { x: inch, y: inch / 2 },
+                PathCommand::LineTo { x: 0, y: inch / 2 },
+                PathCommand::Close,
+            ],
+        };
+        let node_transforms = turn.map(|rotation_millidegrees| NodeTransform { node_id: "n".into(), bounds, rotation_millidegrees, flip_h: false, flip_v: false }).into_iter().collect();
+        let page = RenderPage {
+            id: "p".into(), page_index: 0, size: Size { width: 4 * inch, height: 4 * inch },
+            primitives: vec![Primitive::Path { node_id: "n".into(), bounds, path, style }],
+            source_map: vec![], node_transforms,
+        };
+        RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(), links: vec![] }
+    }
+
+    /// The red channel of the PNG pixel at (x, y) inches, at 144 dpi.
+    fn red_at(png: &[u8], x_in: f64, y_in: f64) -> u8 {
+        let (width, _, rgba) = decode_image(png).unwrap();
+        let (x, y) = ((x_in * 144.0) as u32, (y_in * 144.0) as u32);
+        rgba[((y * width + x) * 4) as usize]
+    }
+
+    fn renderer() -> Renderer {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        Renderer::bundled_only(&fonts).expect("bundled fonts")
+    }
+
+    #[test]
+    fn a_turned_shape_casts_its_shadow_in_its_own_frame() {
+        let renderer = renderer();
+        let profile = RenderProfile::default();
+        // Turned a quarter turn clockwise, the shadow's +x offset points down the page: the shadow lies under the box.
+        let turned = renderer.encode_region(&scene(Some(90_000)), "png", &profile, None, &NoAssets).unwrap().bytes;
+        let plain = renderer.encode_region(&scene(None), "png", &profile, None, &NoAssets).unwrap().bytes;
+        // Red channel at: under the turned box (the turned box spans y 0.75..1.75 in, its shadow 1.0..2.0 in), right of the
+        // turned box, right of the plain box, under the plain box.
+        let seen = [red_at(&turned, 1.5, 1.9), red_at(&turned, 2.1, 1.25), red_at(&plain, 2.1, 1.25), red_at(&plain, 1.5, 2.1)];
+        assert!(seen[0] < 128 && seen[1] > 240 && seen[2] < 128 && seen[3] > 240, "under turned, right of turned, right of plain, under plain: {seen:?}");
+    }
+
+    #[test]
+    fn a_turned_path_casts_its_shadow_in_its_own_frame() {
+        let renderer = renderer();
+        let profile = RenderProfile::default();
+        let turned = renderer.encode_region(&path_scene(Some(90_000)), "png", &profile, None, &NoAssets).unwrap().bytes;
+        let plain = renderer.encode_region(&path_scene(None), "png", &profile, None, &NoAssets).unwrap().bytes;
+        let seen = [red_at(&turned, 1.5, 1.9), red_at(&turned, 2.1, 1.25), red_at(&plain, 2.1, 1.25), red_at(&plain, 1.5, 2.1)];
+        assert!(seen[0] < 128 && seen[1] > 240 && seen[2] < 128 && seen[3] > 240, "under turned, right of turned, right of plain, under plain: {seen:?}");
+    }
+
+    /// The box of `scene`, its shadow moved right and down: a diagonal offset.
+    fn diagonal_scene() -> RenderScene {
+        let mut built = scene(None);
+        let inch = EMU_PER_INCH;
+        if let Primitive::Shape { style, .. } = &mut built.pages[0].primitives[0] {
+            style.shadows[0].y = inch / 4;
+        }
+        built
+    }
+
+    #[test]
+    fn a_diagonal_shadow_moves_in_both_axes() {
+        let renderer = renderer();
+        let profile = RenderProfile::default();
+        let diagonal = renderer.encode_region(&diagonal_scene(), "png", &profile, None, &NoAssets).unwrap().bytes;
+        // The box spans x 1..2 and y 1..1.5 in. Its shadow, moved 0.25 in right and down, spans x 1.25..2.25 and y 1.25..1.75 in.
+        // (2.1, 1.6) is inside the shadow and outside the box; a shadow moved only to the right would be white there.
+        assert!(red_at(&diagonal, 2.1, 1.6) < 128, "the shadow reaches down as well as right");
+        assert!(red_at(&diagonal, 2.4, 1.6) > 240, "the shadow ends at x 2.25 in");
+    }
+
+    #[test]
+    fn a_path_shadow_is_drawn_in_svg_and_pdf_not_refused() {
+        let renderer = renderer();
+        let profile = RenderProfile::default();
+        let svg = renderer.encode_region(&path_scene(None), "svg", &profile, None, &NoAssets).expect("svg draws a path shadow").bytes;
+        let text = String::from_utf8(svg).expect("svg is text");
+        assert!(text.contains("translate(") && text.contains("feGaussianBlur"), "the shadow is a blurred path moved by its offset: {text}");
+        let pdf = renderer.encode_region(&path_scene(None), "pdf", &profile, None, &NoAssets).expect("pdf draws a path shadow").bytes;
+        assert!(pdf.starts_with(b"%PDF"), "a PDF is written");
+    }
+
+    #[test]
+    fn a_turned_svg_node_is_drawn_in_a_transform_group() {
+        let renderer = renderer();
+        let profile = RenderProfile::default();
+        let turned = renderer.encode_region(&scene(Some(90_000)), "svg", &profile, None, &NoAssets).unwrap().bytes;
+        let turned = String::from_utf8(turned).unwrap();
+        assert!(turned.contains("<g transform=\"matrix("), "{turned}");
+        let plain = renderer.encode_region(&scene(None), "svg", &profile, None, &NoAssets).unwrap().bytes;
+        assert!(!String::from_utf8(plain).unwrap().contains("<g transform"));
+    }
 }

@@ -4,16 +4,53 @@
 
 use designllm_contracts::{Artifact, ArtifactBody, ArtifactKind, Feature, JobStatus};
 use eframe::egui::{
-    self, Align, Area, Context, CornerRadius, Frame, Layout, Margin, Order, Pos2, Rect, Response, Sense, Stroke,
+    self, Align, Area, Color32, Context, CornerRadius, Frame, Layout, Margin, Order, Pos2, Rect, Response, Sense, Stroke,
     TopBottomPanel, Ui, Vec2,
 };
 use serde_json::json;
 
-use super::{board::LeftTab, print_range, DesktopApp};
+use super::{
+    board::{LeftTab, RightTab},
+    print_range,
+    settings::dock_key,
+    DesktopApp,
+};
 use crate::{
     commands, frame, icons, notice::Severity, theme,
     widgets::{self, AgentState},
 };
+
+/// One tab of a dock's tab row (`dock_tab_row`).
+pub(super) struct DockTab {
+    pub label: &'static str,
+    pub on: bool,
+    /// An agent at work (the AI tab's dot).
+    pub dot: Option<Color32>,
+    /// Unread entries shown as a badge (0 shows none).
+    pub badge: u32,
+}
+
+/// The tab row of a dock (tokens `layout.sidebar.tabs`): a 40 px row with a line under it, the tabs as pills from its left and
+/// the close button at its right end, which the caller draws (`panel_close_button`). Returns the row and the index of the tab
+/// clicked, if one was.
+pub(super) fn dock_tab_row(ui: &mut Ui, palette: &theme::Palette, tabs: &[DockTab]) -> (Rect, Option<usize>) {
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let width = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(Vec2::new(width, theme::SIDEBAR_TABS_HEIGHT), Sense::hover());
+    ui.painter().hline(row.x_range(), row.bottom() - 0.5, Stroke::new(theme::hairline(ui.ctx()), palette.line));
+    // The tabs stop before the close button's space, so a narrow dock never draws a tab under the button.
+    let strip_rect = row.shrink2(Vec2::new(8.0, 0.0)).with_max_x(row.right() - 8.0 - theme::ICON_BUTTON - 8.0);
+    let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(strip_rect).layout(Layout::left_to_right(Align::Center)));
+    strip.spacing_mut().item_spacing = Vec2::new(theme::GROUP_GAP, 0.0);
+    let mut clicked = None;
+    for (index, tab) in tabs.iter().enumerate() {
+        let response = widgets::tab_badged(&mut strip, palette, tab.label, tab.on, tab.dot, tab.badge, tab.label);
+        if response.clicked() && clicked.is_none() {
+            clicked = Some(index);
+        }
+    }
+    (row, clicked)
+}
 
 /// Where each part of the window ended up in one frame (read by the layout tests).
 #[cfg_attr(not(test), allow(dead_code))]
@@ -30,6 +67,7 @@ pub(super) fn kind_icon(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Canvas => "kind-canvas",
         ArtifactKind::Slides => "kind-slides",
         ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp => "kind-document",
+        ArtifactKind::Xlsx | ArtifactKind::Xlsm => "kind-document",
         ArtifactKind::Figure => "kind-figure",
         ArtifactKind::WebCode => "kind-web",
     }
@@ -42,13 +80,15 @@ pub(super) fn origin_extension(kind: ArtifactKind) -> &'static str {
         ArtifactKind::Hwpx => ".hwpx",
         ArtifactKind::Hwp => ".hwp",
         ArtifactKind::Slides => ".pptx",
+        ArtifactKind::Xlsx => ".xlsx",
+        ArtifactKind::Xlsm => ".xlsm",
         _ => "",
     }
 }
 
 /// Whether the document is kept as its own file, so that it has a save button (§4, §12).
 pub(super) fn is_file_backed(kind: ArtifactKind) -> bool {
-    matches!(kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Slides)
+    matches!(kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Slides | ArtifactKind::Xlsx | ArtifactKind::Xlsm)
 }
 
 /// The letter on an app job's avatar.
@@ -83,8 +123,16 @@ impl DesktopApp {
         // would cover the board; the page picker stands in for it.
         if !self.view_ref().panels_placed && self.artifact.is_some() {
             let first = frame::editor_frame(screen, true, self.view_ref().left_width, true, self.view_ref().right_width);
+            // A document opens on the dock tabs its kind had last time (GUI settings, `remember_dock_tab`).
+            let (left, right) = self.remembered_dock_tabs();
             let view = self.view();
             view.panels_placed = true;
+            if let Some(tab) = left {
+                view.left_tab = tab;
+            }
+            if let Some(tab) = right {
+                view.right_tab = tab;
+            }
             if !first.left_docked {
                 view.left_open = false;
             }
@@ -92,6 +140,9 @@ impl DesktopApp {
         let view = self.view_ref();
         let geometry = frame::editor_frame(screen, view.left_open, view.left_width, view.right_open, view.right_width);
         self.draw_top_bar(ctx, &palette);
+        if self.view_ref().ribbon_open && self.active.is_some() {
+            self.draw_ribbon(ctx, &palette);
+        }
         let mut left_rect = None;
         if view.left_open && geometry.left_docked {
             let shown = egui::SidePanel::left("sidebar")
@@ -107,27 +158,7 @@ impl DesktopApp {
             left_rect = Some(shown.response.rect);
             self.view().left_width = shown.response.rect.width();
         }
-        let mut right_rect = None;
-        if view.right_open {
-            let max_width = (screen.width() - frame::BOARD_MIN_WITH_ONE).max(theme::PANEL_MIN);
-            let shown = egui::SidePanel::right("properties")
-                .resizable(true)
-                .show_separator_line(false)
-                .width_range(theme::PANEL_MIN..=max_width.min(theme::PANEL_MAX))
-                .default_width(view.right_width.min(max_width))
-                .frame(Frame::new().fill(palette.surface))
-                .show(ctx, |ui| {
-                    // The panel has no head row of its own: one as tall as the sidebar's tab row holds its close button.
-                    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), theme::SIDEBAR_TABS_HEIGHT), Sense::hover());
-                    self.panel_close_button(ui, &palette, row, "panel-right", "nav.toggle_right");
-                    self.draw_properties(ui, &palette)
-                });
-            // Only the left edge has a line (tokens `layout.panel.border`).
-            let rect = shown.response.rect;
-            ctx.layer_painter(egui::LayerId::background()).vline(rect.left() + 0.5, rect.y_range(), Stroke::new(theme::hairline(ctx), palette.line));
-            right_rect = Some(shown.response.rect);
-            self.view().right_width = shown.response.rect.width();
-        }
+        let right_rect = self.draw_right_dock(ctx, &palette, true);
         let center = egui::CentralPanel::default()
             .frame(Frame::NONE.fill(palette.board))
             .show(ctx, |ui| {
@@ -146,7 +177,7 @@ impl DesktopApp {
         if view.left_open && !geometry.left_docked {
             // Over the board, not beside it: the board keeps its full width.
             let rect = geometry.left.unwrap_or(center);
-            let rect = Rect::from_min_size(Pos2::new(rect.left(), rect.top()), rect.size());
+            let rect = Rect::from_min_max(Pos2::new(rect.left(), center.top()), Pos2::new(rect.right(), screen.bottom()));
             Area::new(egui::Id::new("sidebar-overlay"))
                 .order(Order::Foreground)
                 .fixed_pos(rect.min)
@@ -164,7 +195,10 @@ impl DesktopApp {
                 });
             left_rect = Some(rect);
         }
-        self.draw_floating_groups(ctx, &palette, center);
+        if !self.active.as_ref().is_some_and(|item| item.kind.is_workbook()) {
+            self.draw_floating_groups(ctx, &palette, center);
+        }
+        self.draw_office_editor(ctx);
         FrameLayout { top: geometry.top, left: left_rect, right: right_rect, center }
     }
 
@@ -191,6 +225,11 @@ impl DesktopApp {
         if self.icon(ui, palette, "home", "nav.home").clicked() {
             self.invoke_ui("nav.home", json!({}));
         }
+        let expanded = self.view_ref().ribbon_open;
+        let toggle = widgets::labeled_button_with(ui, palette,
+            Some(if expanded { "chev-up" } else { "chev-down" }), "리본", false, expanded, false)
+            .on_hover_text(crate::i18n::tr(&tooltip_for("nav.toggle_ribbon")));
+        if toggle.clicked() { self.invoke_ui("nav.toggle_ribbon", json!({})); }
         let title_response = self.title_button(ui, palette);
         if title_response.clicked() {
             self.recent_open = true;
@@ -222,30 +261,46 @@ impl DesktopApp {
         // The optional agent status must not change the action buttons' popup IDs.
         ui.scope_builder(egui::UiBuilder::new().id("editor-top-actions").layout(Layout::right_to_left(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = theme::GROUP_GAP;
-            // The button keeps `surface-2` while its popover is open (`label-button.open`); its id is the next auto id.
-            let open = egui::Popup::is_id_open(ui.ctx(), ui.next_auto_id().with("popup"));
-            let export = widgets::labeled_button_with(ui, palette, Some("export"), "내보내기", false, open, false);
-            if export.clicked() {
-                self.export_open = true;
-            }
-            if self.smoke_open.as_deref() == Some("export") {
-                self.smoke_open = None;
-                egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&export));
-            }
-            // tokens `export-popover.anchor` (lead r11): 4 below the top bar, right edges aligned with the button.
-            let gap = (theme::TOP_BAR_HEIGHT + 4.0 - export.rect.bottom()).max(4.0);
-            egui::Popup::from_toggle_button_response(&export)
-                .align(egui::RectAlign::BOTTOM_END)
-                .gap(gap)
-                // tokens `export-popover.padding` 8 (other menus keep 4).
-                .frame(Frame::popup(&ui.ctx().style()).inner_margin(Margin::same(8)))
-                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| self.export_menu(ui, palette));
-            // A closed popover drops its DPI pick: the view keeps the DPI it had.
-            if !egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&export)) {
-                self.export_dpi_draft = None;
+            if self.active.as_ref().is_some_and(|item| item.kind.is_workbook()) {
+                if widgets::labeled_button(ui, palette, Some("save"), "다른 이름으로 저장", false).clicked() {
+                    self.invoke_ui("file.save_as", json!({}));
+                }
+                // The file menu's print entry for workbooks: the print preview of the sheets (other kinds export instead).
+                if widgets::labeled_button(ui, palette, Some("eye"), "인쇄", false).clicked() {
+                    self.invoke_ui("workbook.page_preview", json!({}));
+                }
+            } else {
+                // The button keeps `surface-2` while its popover is open (`label-button.open`); its id is the next auto id.
+                let open = egui::Popup::is_id_open(ui.ctx(), ui.next_auto_id().with("popup"));
+                let export = widgets::labeled_button_with(ui, palette, Some("export"), "내보내기", false, open, false);
+                if export.clicked() {
+                    self.export_open = true;
+                }
+                if self.smoke_open.as_deref() == Some("export") {
+                    self.smoke_open = None;
+                    egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&export));
+                }
+                // tokens `export-popover.anchor` (lead r11): 4 below the top bar, right edges aligned with the button.
+                let gap = (theme::TOP_BAR_HEIGHT + 4.0 - export.rect.bottom()).max(4.0);
+                egui::Popup::from_toggle_button_response(&export)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .gap(gap)
+                    // tokens `export-popover.padding` 8 (other menus keep 4).
+                    .frame(Frame::popup(&ui.ctx().style()).inner_margin(Margin::same(8)))
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| self.export_menu(ui, palette));
+                // A closed popover drops its DPI pick: the view keeps the DPI it had.
+                if !egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&export)) {
+                    self.export_dpi_draft = None;
+                }
             }
             if let Some((kind, dirty)) = self.active.as_ref().map(|item| (item.kind, item.dirty)) {
+                if matches!(kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Slides) {
+                    self.replace_popover(ui, palette);
+                }
+                if let Some(label)=super::office_objects::label(kind) {
+                    if widgets::labeled_button(ui,palette,Some("data-sheet"),label,false).clicked(){self.open_office_editor();}
+                }
                 let show_save = is_file_backed(kind) || (self.home.project_folder.is_some() && self.feature_write_supported(Feature::NativeRoundtrip));
                 if show_save && widgets::labeled_button_with(ui, palette, Some("save"), "저장", false, false, dirty).clicked() {
                     self.invoke_ui("file.save", json!({}));
@@ -418,6 +473,7 @@ impl DesktopApp {
         let first = match self.active.as_ref().map(|item| item.kind) {
             Some(ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp) => "목차",
             Some(ArtifactKind::WebCode) => "파일",
+            Some(ArtifactKind::Xlsx | ArtifactKind::Xlsm) => "시트",
             _ => "레이어",
         };
         let mut tabs = vec![(first, LeftTab::Layers)];
@@ -425,19 +481,20 @@ impl DesktopApp {
             tabs.push(("도구", LeftTab::Tools));
         }
         tabs.push(("AI", LeftTab::Ai));
-        ui.spacing_mut().item_spacing = Vec2::ZERO;
-        let width = ui.available_width();
-        let (row, _) = ui.allocate_exact_size(Vec2::new(width, theme::SIDEBAR_TABS_HEIGHT), Sense::hover());
-        ui.painter().hline(row.x_range(), row.bottom() - 0.5, Stroke::new(theme::hairline(ui.ctx()), palette.line));
-        let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(row.shrink2(Vec2::new(8.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
-        strip.spacing_mut().item_spacing = Vec2::new(theme::GROUP_GAP, 0.0);
-        for (label, value) in tabs {
-            // An agent at work: a running job, or nodes an agent holds (reservations).
-            let working = self.job_running() || !self.reservations.is_empty();
-            let dot = (value == LeftTab::Ai && working && tab != LeftTab::Ai).then(|| palette.agent(0));
-            if widgets::tab(&mut strip, palette, label, tab == value, dot).clicked() {
-                self.left_tab_to(value);
-            }
+        // An agent at work: a running job, or nodes an agent holds (reservations).
+        let working = self.job_running() || !self.reservations.is_empty();
+        let items: Vec<DockTab> = tabs
+            .iter()
+            .map(|&(label, value)| DockTab {
+                label,
+                on: tab == value,
+                dot: (value == LeftTab::Ai && working && tab != LeftTab::Ai).then(|| palette.agent(0)),
+                badge: 0,
+            })
+            .collect();
+        let (row, clicked) = dock_tab_row(ui, palette, &items);
+        if let Some(index) = clicked {
+            self.pick_left_tab(tabs[index].1);
         }
         self.panel_close_button(ui, palette, row, "panel-left", "nav.toggle_left");
         match tab {
@@ -445,7 +502,11 @@ impl DesktopApp {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     egui::Frame::new().inner_margin(Margin::same(theme::TREE_PADDING as i8)).show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::ZERO;
-                        self.draw_layers(ui, palette);
+                        if self.active.as_ref().is_some_and(|item| item.kind.is_workbook()) {
+                            self.workbook_sheets(ui, palette, true);
+                        } else {
+                            self.draw_layers(ui, palette);
+                        }
                     });
                 });
             }
@@ -478,6 +539,106 @@ impl DesktopApp {
         view.left_open = true;
     }
 
+    /// A left tab the user picked (a click, `view.left_tab`): shown, and kept for the kind's next document.
+    pub(super) fn pick_left_tab(&mut self, tab: LeftTab) {
+        self.left_tab_to(tab);
+        self.remember_dock_tab("left", tab.name());
+    }
+
+    /// A right tab the user picked (a click, `view.right_tab`): shown, the dock opened, and kept for the kind's next document.
+    /// Picking the activity feed reads it, so its unread count goes.
+    pub(super) fn pick_right_tab(&mut self, tab: RightTab) {
+        let view = self.view();
+        view.right_tab = tab;
+        view.right_open = true;
+        if tab == RightTab::Activity {
+            self.live.unread = 0;
+        }
+        self.remember_dock_tab("right", tab.name());
+    }
+
+    /// The right dock's tabs in tab-row order: the properties (in the editor, not for a workbook) and the activity feed while
+    /// 작업 과정 보기 is on.
+    pub(super) fn right_dock_tabs(&self, editor: bool) -> Vec<RightTab> {
+        let mut tabs = Vec::new();
+        if editor && !self.active.as_ref().is_some_and(|item| item.kind.is_workbook()) {
+            tabs.push(RightTab::Properties);
+        }
+        if self.live.enabled {
+            tabs.push(RightTab::Activity);
+        }
+        tabs
+    }
+
+    /// The right tab shown: the chosen one when the dock still has it, else the dock's first tab.
+    pub(super) fn shown_right_tab(&self, editor: bool) -> Option<RightTab> {
+        let tabs = self.right_dock_tabs(editor);
+        let chosen = self.view_ref().right_tab;
+        tabs.contains(&chosen).then_some(chosen).or(tabs.first().copied())
+    }
+
+    /// The tabs the active document's kind had last time, per side (`dock_tabs` of the GUI settings).
+    fn remembered_dock_tabs(&self) -> (Option<LeftTab>, Option<RightTab>) {
+        let Some(kind) = self.active.as_ref().map(|item| item.kind) else { return (None, None) };
+        let left = self.dock_tabs.get(&dock_key("left", kind)).and_then(|name| LeftTab::from_name(name));
+        let right = self.dock_tabs.get(&dock_key("right", kind)).and_then(|name| RightTab::from_name(name));
+        (left, right)
+    }
+
+    /// The right side of the frame: one dock with the properties and the activity feed as tabs of one column (the `properties`
+    /// panel). The side's toggle hides all of it; a dock without a tab is not drawn. The editor and the home screen both draw
+    /// it; `editor` says whether the properties belong to it. Returns the column's rect.
+    pub(super) fn draw_right_dock(&mut self, ctx: &Context, palette: &theme::Palette, editor: bool) -> Option<Rect> {
+        // The home screen has no toggle for the dock, so its feed shows while 작업 과정 보기 is on, as it did before.
+        let open = !editor || self.view_ref().right_open;
+        let tabs = self.right_dock_tabs(editor);
+        let shown = self.shown_right_tab(editor);
+        self.live.activity_shown = open && shown == Some(RightTab::Activity);
+        if !open || tabs.is_empty() {
+            return None;
+        }
+        let max_width = (ctx.content_rect().width() - frame::BOARD_MIN_WITH_ONE).max(theme::PANEL_MIN);
+        let width = self.view_ref().right_width.min(max_width);
+        // The unread count shows on the activity tab while it is not the shown one; opening it clears the count.
+        let unread = self.live.unread as u32;
+        let items: Vec<DockTab> = tabs
+            .iter()
+            .map(|&tab| DockTab {
+                label: tab.label(),
+                on: Some(tab) == shown,
+                dot: None,
+                badge: if tab == RightTab::Activity && Some(tab) != shown { unread } else { 0 },
+            })
+            .collect();
+        let column = egui::SidePanel::right("properties")
+            .resizable(true)
+            .show_separator_line(false)
+            .width_range(theme::PANEL_MIN..=max_width.min(theme::PANEL_MAX))
+            .default_width(width)
+            .frame(Frame::new().fill(palette.surface))
+            .show(ctx, |ui| {
+                let (row, clicked) = dock_tab_row(ui, palette, &items);
+                // The home screen's dock has the activity tab only, and there is no document to keep a choice for.
+                if let (Some(index), true) = (clicked, editor) {
+                    self.pick_right_tab(tabs[index]);
+                }
+                self.panel_close_button(ui, palette, row, "panel-right", "nav.toggle_right");
+                match shown {
+                    Some(RightTab::Activity) => {
+                        self.draw_live_activity(ui);
+                    }
+                    _ => {
+                        self.draw_properties(ui, palette);
+                    }
+                }
+            });
+        // Only the left edge has a line (tokens `layout.panel.border`).
+        let rect = column.response.rect;
+        ctx.layer_painter(egui::LayerId::background()).vline(rect.left() + 0.5, rect.y_range(), Stroke::new(theme::hairline(ctx), palette.line));
+        self.view().right_width = rect.width();
+        Some(rect)
+    }
+
     pub(super) fn job_running(&self) -> bool {
         self.job.as_ref().is_some_and(|job| job_status_running(job.status))
     }
@@ -507,6 +668,10 @@ impl DesktopApp {
             if widgets::icon_button(ui, palette, "panel-left", &tooltip_for("nav.toggle_left"), view.left_open).clicked() {
                 self.invoke_ui("nav.toggle_left", json!({}));
             }
+            if widgets::icon_button(ui, palette, if view.ribbon_open { "chev-up" } else { "chev-down" },
+                &tooltip_for("nav.toggle_ribbon"), view.ribbon_open).clicked() {
+                self.invoke_ui("nav.toggle_ribbon", json!({}));
+            }
             if widgets::icon_button(ui, palette, "panel-right", &tooltip_for("nav.toggle_right"), view.right_open).clicked() {
                 self.invoke_ui("nav.toggle_right", json!({}));
             }
@@ -533,6 +698,8 @@ impl DesktopApp {
                             ui.close();
                         }
                     }
+                    widgets::menu_separator(ui, palette);
+                    self.live_view_menu_item(ui, palette);
                 });
         });
         self.view_group_rect = Some(group);

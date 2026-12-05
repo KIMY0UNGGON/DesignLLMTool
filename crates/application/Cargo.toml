@@ -14,6 +14,7 @@ designllm-hwpx.workspace = true
 designllm-hwp.workspace = true
 designllm-pptx.workspace = true
 designllm-slides.workspace = true
+designllm-xlsx.workspace = true
 designllm-figures.workspace = true
 designllm-canvas.workspace = true
 designllm-sources.workspace = true

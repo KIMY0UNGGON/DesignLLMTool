@@ -22,6 +22,10 @@ use std::{
 
 mod board;
 mod commands;
+mod workbook_rules;
+mod workbook_names;
+mod workbook_pivot;
+mod workbook_charts;
 mod common;
 mod dispatch;
 mod editor;
@@ -32,6 +36,7 @@ mod kind_commands;
 mod messages;
 mod properties;
 mod sidebar;
+mod web;
 
 /// The UI languages, in the order the selector shows them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,7 +192,7 @@ struct Template {
 }
 
 /// Every table of every area.
-fn areas() -> [&'static [(&'static str, &'static str)]; 12] {
+fn areas() -> [&'static [(&'static str, &'static str)]; 17] {
     [
         common::ENTRIES,
         home::ENTRIES,
@@ -197,10 +202,15 @@ fn areas() -> [&'static [(&'static str, &'static str)]; 12] {
         figure::ENTRIES,
         properties::ENTRIES,
         commands::ENTRIES,
+        workbook_rules::ENTRIES,
+        workbook_names::ENTRIES,
+        workbook_pivot::ENTRIES,
+        workbook_charts::ENTRIES,
         kind_commands::ENTRIES,
         dispatch::ENTRIES,
         messages::ENTRIES,
         engine::ENTRIES,
+        web::ENTRIES,
     ]
 }
 
@@ -450,6 +460,47 @@ mod tests {
         for (korean, _) in areas().into_iter().flatten() {
             assert_eq!(tr(korean), *korean);
             assert!(matches!(tr(korean), Cow::Borrowed(_)));
+        }
+    }
+
+    /// The chart texts (X5-F) have English entries.
+    #[test]
+    fn the_x5f_chart_texts_have_english_entries() {
+        let keys: Vec<&str> = areas().iter().flat_map(|area| area.iter().map(|(korean, _)| *korean)).collect();
+        for text in [
+            "차트 편집", "유형", "가로 축 제목", "세로 축 제목", "범례", "데이터 레이블", "데이터 범위", "계열 색", "세로 막대형",
+            "누적 세로 막대형", "가로 막대형", "누적 가로 막대형", "꺾은선형", "영역형", "누적 영역형", "원형", "도넛형", "분산형",
+            "차트로 만들 데이터 범위를 선택하세요", "차트 시트", "대화 상자 시트", "매크로 시트", "확인", "취소", "차트", "제목",
+            "없음", "위", "아래", "왼쪽", "오른쪽",
+        ] {
+            assert!(keys.contains(&text), "{text} has no English entry");
+        }
+    }
+
+    /// Every X5-C command label and the texts of the X5-C alerts and tables have an English entry.
+    #[test]
+    fn the_x5c_labels_and_texts_have_english_entries() {
+        let keys: Vec<&str> = areas().iter().flat_map(|area| area.iter().map(|(korean, _)| *korean)).collect();
+        for id in [
+            "workbook.cf_manage", "workbook.cf_new", "workbook.cf_add", "workbook.cf_edit", "workbook.cf_delete", "workbook.cf_move",
+            "workbook.cf_clear", "workbook.dv_open", "workbook.dv_set", "workbook.dv_clear", "workbook.dv_circles",
+            "workbook.data_dialog_open",
+            "workbook.dedupe_run",
+            "workbook.sort_run",
+            "workbook.subtotal_run",
+            "workbook.text_to_columns_run",
+            "workbook.outline_group",
+            "workbook.outline_levels",
+            "workbook.protect_sheet_run",
+            "workbook.unprotect_sheet_run",
+            "workbook.protect_workbook_run",
+            "workbook.unprotect_workbook_run",
+        ] {
+            let label = crate::commands::find(id).expect("the X5-C command is registered").label;
+            assert!(keys.contains(&label), "{id} label {label} has no English entry");
+        }
+        for text in ["이 값은 이 셀에 정의된 데이터 유효성 검사 제한에 부합하지 않습니다.", "조건부 서식 규칙 관리자", "데이터 유효성 검사", "새 서식 규칙"] {
+            assert!(keys.contains(&text), "{text} has no English entry");
         }
     }
 

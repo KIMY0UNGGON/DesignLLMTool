@@ -43,15 +43,60 @@ pub fn parse_colour(colour: &str) -> Option<(String, u8)> {
     }
 }
 
-/// The shadow with its colour in the stored form: upper case, and without an alpha of 255. The reader returns exactly this
-/// form, so a shadow stored in it is equal to its saved and re-read value.
+/// The shadow with its colour in the stored form: upper case, and without an alpha of 255. Its offset is in the form the
+/// reader gives back (`canonical_offset`), so a shadow stored in it is equal to its saved and re-read value.
 pub fn canonical_shadow(shadow: &Shadow) -> Shadow {
     let color = match parse_colour(&shadow.color) {
         Some((rgb, 255)) => format!("#{rgb}"),
         Some((rgb, alpha)) => format!("#{rgb}{alpha:02X}"),
         None => shadow.color.clone(),
     };
-    Shadow { x: shadow.x, y: shadow.y, blur: shadow.blur, spread: shadow.spread, color }
+    let hint = shadow.direction_60000ths.zip(shadow.distance_emu);
+    let (x, y, direction_60000ths, distance_emu) = canonical_offset(shadow.x, shadow.y, hint);
+    Shadow { x, y, blur: shadow.blur, spread: shadow.spread, color, direction_60000ths, distance_emu }
+}
+
+/// The offset (x, y) in EMU of a shadow `dist` EMU away in the direction `dir` (60000ths of a degree, clockwise from the
+/// x axis). The four axes are exact; any other direction is rounded to the nearest EMU on each axis.
+fn offset_of(dist: i64, dir: i64) -> (i64, i64) {
+    match dir {
+        DIR_RIGHT => (dist, 0),
+        DIR_DOWN => (0, dist),
+        DIR_LEFT => (-dist, 0),
+        DIR_UP => (0, -dist),
+        _ => {
+            let radians = (dir as f64 / 60_000.0).to_radians();
+            ((dist as f64 * radians.cos()).round() as i64, (dist as f64 * radians.sin()).round() as i64)
+        }
+    }
+}
+
+/// The direction and distance `(dir, dist)` of the offset (x, y). The hint, a direction and distance the shadow already
+/// has, is kept when it gives this offset back exactly; otherwise both are computed from the offset.
+fn dir_dist_of(x: i64, y: i64, hint: Option<(i64, i64)>) -> (i64, i64) {
+    if let Some((dir, dist)) = hint {
+        if (0..DIR_TURN).contains(&dir) && (0..=MAX_COORDINATE).contains(&dist) && offset_of(dist, dir) == (x, y) {
+            return (dir, dist);
+        }
+    }
+    let dist = (x as f64).hypot(y as f64).round() as i64;
+    let dir = ((y as f64).atan2(x as f64).to_degrees() * 60_000.0).round() as i64;
+    (dir.rem_euclid(DIR_TURN), dist)
+}
+
+/// The offset, direction and distance of a shadow in the form the reader gives back. An offset on an axis has no direction
+/// and distance (`None`), as the axis values are read; any other offset keeps its direction and distance, and its offset
+/// is the one they give.
+fn canonical_offset(x: i64, y: i64, hint: Option<(i64, i64)>) -> (i64, i64, Option<i64>, Option<i64>) {
+    if x == 0 || y == 0 {
+        return (x, y, None, None);
+    }
+    let (dir, dist) = dir_dist_of(x, y, hint);
+    let (x, y) = offset_of(dist, dir);
+    if x == 0 || y == 0 {
+        return (x, y, None, None);
+    }
+    (x, y, Some(dir), Some(dist))
 }
 
 /// `a:alpha` of a colour alpha `A` (0..=255): `round(A * 100000 / 255)`, half up.
@@ -77,8 +122,8 @@ fn colour_xml(colour: &str, node_id: &str) -> DltResult<String> {
 }
 
 /// `a:effectLst` with the one outer shadow of a shape, or nothing when it has none. A blur is written as `blurRad`, which
-/// A blur above 0 adds a loss entry because its appearance may change. The guard has checked the shadow already; a
-/// shadow outside the editable form is refused here as well.
+/// A blur above 0 adds a loss entry because its appearance may change. A distance beyond the largest coordinate is
+/// refused.
 pub(crate) fn effect_list_xml(shadows: &[Shadow], node_id: &str, losses: &mut Vec<Diagnostic>) -> DltResult<String> {
     let Some(shadow) = shadows.first() else { return Ok(String::new()) };
     if shadows.len() > 1 {
@@ -87,12 +132,10 @@ pub(crate) fn effect_list_xml(shadows: &[Shadow], node_id: &str, losses: &mut Ve
     if shadow.blur < 0 {
         return Err(DltError::invalid(format!("{node_id}: a shadow blur cannot be negative")));
     }
-    let (dist, dir) = match (shadow.x, shadow.y) {
-        (0, 0) => (0, 0),
-        (x, 0) => (x.abs(), if x > 0 { DIR_RIGHT } else { DIR_LEFT }),
-        (0, y) => (y.abs(), if y > 0 { DIR_DOWN } else { DIR_UP }),
-        _ => return Err(DltError::unsupported(format!("{node_id}: a diagonal shadow offset cannot be written exactly"))),
-    };
+    let (dir, dist) = dir_dist_of(shadow.x, shadow.y, shadow.direction_60000ths.zip(shadow.distance_emu));
+    if !(0..=MAX_COORDINATE).contains(&dist) {
+        return Err(DltError::unsupported(format!("{node_id}: the shadow distance is beyond the largest coordinate")));
+    }
     if shadow.blur > 0 {
         losses.push(v12::loss(node_id, "shadows", "the blur is written as blurRad; its appearance may change"));
     }
@@ -104,7 +147,8 @@ pub(crate) fn effect_list_xml(shadows: &[Shadow], node_id: &str, losses: &mut Ve
 }
 
 /// The outer shadows of an `a:effectLst`, when the list has the editable form: none, or one `a:outerShdw` of the form
-/// `effect_list_xml` writes. An unscaled, unskewed shadow that is not rotated with the shape is the only form read; `algn`
+/// `effect_list_xml` writes. An unscaled, unskewed shadow that is not rotated with the shape is the only form read, in any
+/// direction; `algn`
 /// does not move such a shadow, so any value is accepted. `None` for any other content, which then stays opaque.
 pub(crate) fn read_effect_list(list: XNode<'_, '_>) -> Option<Vec<Shadow>> {
     let mut shadows = Vec::new();
@@ -133,14 +177,7 @@ fn read_outer_shadow(node: XNode<'_, '_>) -> Option<Shadow> {
     if !(0..=MAX_COORDINATE).contains(&blur) || !(0..=MAX_COORDINATE).contains(&dist) || !(0..DIR_TURN).contains(&dir) {
         return None;
     }
-    let (x, y) = match (dist, dir) {
-        (0, _) => (0, 0),
-        (d, DIR_RIGHT) => (d, 0),
-        (d, DIR_DOWN) => (0, d),
-        (d, DIR_LEFT) => (-d, 0),
-        (d, DIR_UP) => (0, -d),
-        _ => return None,
-    };
+    let (x, y) = offset_of(dist, dir);
     let children: Vec<XNode<'_, '_>> = node.children().filter(|n| n.is_element()).collect();
     let [colour] = children.as_slice() else { return None };
     if !is_el(*colour, NS_A, "srgbClr") {
@@ -169,7 +206,8 @@ fn read_outer_shadow(node: XNode<'_, '_>) -> Option<Shadow> {
         _ => return None,
     };
     let color = if alpha == 255 { format!("#{}", rgb.to_ascii_uppercase()) } else { format!("#{}{alpha:02X}", rgb.to_ascii_uppercase()) };
-    Some(Shadow { x, y, blur, spread: 0, color })
+    let (x, y, direction_60000ths, distance_emu) = canonical_offset(x, y, Some((dir, dist)));
+    Some(Shadow { x, y, blur, spread: 0, color, direction_60000ths, distance_emu })
 }
 
 /// An integer attribute, with the schema default 0 when it is absent. `None` when the text does not parse.
@@ -280,11 +318,11 @@ mod tests {
     #[test]
     fn a_shadow_writes_its_axis_offset_and_reads_back_equal() {
         let cases = [
-            Shadow { x: 0, y: 0, blur: 0, spread: 0, color: "#000000".into() },
-            Shadow { x: 0, y: 2_000, blur: 0, spread: 0, color: "#000000FF".into() },
-            Shadow { x: -3_000, y: 0, blur: 4_000, spread: 0, color: "#00000040".into() },
-            Shadow { x: 0, y: -5_000, blur: 0, spread: 0, color: "#ABCDEF01".into() },
-            Shadow { x: 9_525, y: 0, blur: 0, spread: 0, color: "#ffffff00".into() },
+            Shadow { x: 0, y: 0, blur: 0, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None },
+            Shadow { x: 0, y: 2_000, blur: 0, spread: 0, color: "#000000FF".into(), direction_60000ths: None, distance_emu: None },
+            Shadow { x: -3_000, y: 0, blur: 4_000, spread: 0, color: "#00000040".into(), direction_60000ths: None, distance_emu: None },
+            Shadow { x: 0, y: -5_000, blur: 0, spread: 0, color: "#ABCDEF01".into(), direction_60000ths: None, distance_emu: None },
+            Shadow { x: 9_525, y: 0, blur: 0, spread: 0, color: "#ffffff00".into(), direction_60000ths: None, distance_emu: None },
         ];
         for shadow in cases {
             let mut losses = Vec::new();
@@ -298,8 +336,8 @@ mod tests {
     #[test]
     fn a_shadow_outside_the_editable_form_is_not_read() {
         let forms = [
-            // Diagonal direction.
-            "<a:effectLst><a:outerShdw dist=\"100\" dir=\"2700000\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"/></a:outerShdw></a:effectLst>",
+            // A direction outside the schema range.
+            "<a:effectLst><a:outerShdw dist=\"100\" dir=\"21600000\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"/></a:outerShdw></a:effectLst>",
             // Scaled shadow.
             "<a:effectLst><a:outerShdw dist=\"100\" dir=\"0\" sx=\"50000\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"/></a:outerShdw></a:effectLst>",
             // Not rotated with the shape is required explicitly.
@@ -326,8 +364,43 @@ mod tests {
         }
         // The value the writer gives alpha 254 is read.
         let form = "<a:effectLst><a:outerShdw dist=\"100\" dir=\"0\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"><a:alpha val=\"99608\"/></a:srgbClr></a:outerShdw></a:effectLst>";
-        let expected = Shadow { x: 100, y: 0, blur: 0, spread: 0, color: "#000000FE".into() };
+        let expected = Shadow { x: 100, y: 0, blur: 0, spread: 0, color: "#000000FE".into(), direction_60000ths: None, distance_emu: None };
         assert_eq!(with_element(form, read_effect_list), Some(vec![expected]));
+    }
+
+    #[test]
+    fn a_powerpoint_default_shadow_is_read_at_its_45_degrees() {
+        // PowerPoint's default outer shadow: 45 degrees, 38100 EMU, 40 % black. 38100 * cos(45) = 26940.77, so 26941 on each axis.
+        let form = "<a:effectLst><a:outerShdw blurRad=\"50800\" dist=\"38100\" dir=\"2700000\" algn=\"tl\" rotWithShape=\"0\"><a:srgbClr val=\"000000\"><a:alpha val=\"40000\"/></a:srgbClr></a:outerShdw></a:effectLst>";
+        let shadows = with_element(form, read_effect_list).expect("the 45 degree shadow is read");
+        let [shadow] = shadows.as_slice() else { panic!("one shadow is read: {shadows:?}") };
+        assert_eq!((shadow.x, shadow.y), (26_941, 26_941));
+        assert_eq!((shadow.direction_60000ths, shadow.distance_emu), (Some(2_700_000), Some(38_100)));
+        assert_eq!((shadow.blur, shadow.color.as_str()), (50_800, "#00000066"));
+    }
+
+    #[test]
+    fn a_stored_direction_and_distance_are_written_as_they_are() {
+        let shadow = canonical_shadow(&Shadow { x: 26_941, y: 26_941, blur: 0, spread: 0, color: "#000000".into(), direction_60000ths: Some(2_700_000), distance_emu: Some(38_100) });
+        let mut losses = Vec::new();
+        let xml = effect_list_xml(std::slice::from_ref(&shadow), "n", &mut losses).unwrap();
+        assert!(xml.contains("dist=\"38100\" dir=\"2700000\""), "{xml}");
+        assert_eq!(with_element(&xml, read_effect_list), Some(vec![shadow]), "{xml}");
+    }
+
+    #[test]
+    fn a_diagonal_offset_without_a_direction_gets_one_from_its_offset() {
+        let shadow = canonical_shadow(&Shadow { x: 3_000, y: -4_000, blur: 0, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None });
+        assert_eq!((shadow.x, shadow.y, shadow.distance_emu), (3_000, -4_000, Some(5_000)));
+        let mut losses = Vec::new();
+        let xml = effect_list_xml(std::slice::from_ref(&shadow), "n", &mut losses).unwrap();
+        assert_eq!(with_element(&xml, read_effect_list), Some(vec![shadow]), "{xml}");
+    }
+
+    #[test]
+    fn a_direction_is_dropped_when_the_offset_is_on_an_axis() {
+        let shadow = canonical_shadow(&Shadow { x: 0, y: 5_000, blur: 0, spread: 0, color: "#000000".into(), direction_60000ths: Some(2_700_000), distance_emu: Some(38_100) });
+        assert_eq!((shadow.x, shadow.y, shadow.direction_60000ths, shadow.distance_emu), (0, 5_000, None, None));
     }
 
     #[test]
@@ -385,9 +458,9 @@ mod tests {
 
     #[test]
     fn canonical_shadow_drops_an_opaque_alpha_and_upper_cases_the_colour() {
-        let shadow = canonical_shadow(&Shadow { x: 0, y: 1, blur: 0, spread: 0, color: "#abcdefff".into() });
+        let shadow = canonical_shadow(&Shadow { x: 0, y: 1, blur: 0, spread: 0, color: "#abcdefff".into(), direction_60000ths: None, distance_emu: None });
         assert_eq!(shadow.color, "#ABCDEF");
-        let shadow = canonical_shadow(&Shadow { x: 0, y: 1, blur: 0, spread: 0, color: "#abcdef40".into() });
+        let shadow = canonical_shadow(&Shadow { x: 0, y: 1, blur: 0, spread: 0, color: "#abcdef40".into(), direction_60000ths: None, distance_emu: None });
         assert_eq!(shadow.color, "#ABCDEF40");
     }
 }

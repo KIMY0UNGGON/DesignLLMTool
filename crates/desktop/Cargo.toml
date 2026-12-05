@@ -15,10 +15,13 @@ designllm-flow.workspace = true
 designllm-render.workspace = true
 designllm-runtimes.workspace = true
 designllm-web-preview.workspace = true
+designllm-workbook-render = { path = "../workbook-render" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 base64 = "0.22.1"
+fontdb = "=0.23.0"
+ironcalc = "=0.9.1"
 eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "glow", "wgpu"] }
 image = { version = "=0.25.10", default-features = false, features = ["png"] }
 raw-window-handle = "=0.6.2"
@@ -31,9 +34,11 @@ unicode-segmentation.workspace = true
 wgpu = { version = "=27.0.1", default-features = false, features = ["dx12"] }
 # Windows file dialogs (already in Cargo.lock through web-preview).
 # Win32_UI_WindowsAndMessaging: the tests count this process's visible windows (no dialog may open in a headless run).
-# Win32_System_Pipes lets the UI poll its preview child's READY without blocking the window.
+# Win32_Graphics_Gdi clips the embedded web board around egui controls.
 # Win32_UI_Input_KeyboardAndMouse: the system double-click time a layer row's double click follows (GetDoubleClickTime).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Pipes", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Time", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+# Win32_System_Threading: the web page's keyboard focus is handed back with AttachThreadInput (web_preview.rs).
+# Win32_UI_Input_Ime: the IME is closed for an ASCII web field (web_preview/edit.rs keep_ascii_input).
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "=27.0.1", default-features = false, features = ["metal"] }
@@ -48,6 +53,7 @@ eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wa
 windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 
 [dev-dependencies]
+designllm-xlsx.workspace = true
 # The real engine, store and renderer, so the figure-creation tests send the window's own change
 # sets to the same code the host runs. Tests only; the product reaches the host through the bridge.
 designllm-canvas.workspace = true

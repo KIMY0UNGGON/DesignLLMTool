@@ -79,6 +79,12 @@ impl DesktopApp {
             }
             return None;
         };
+        if active.kind.is_workbook() {
+            if let Some(grid) = self.workbook_grids.get_mut(&active.id) {
+                if !operations.iter().all(|op| matches!(op, Operation::EditOfficeObject { edit: designllm_contracts::OfficeEdit::CopyRange { .. }, .. })) { grid.clip = None; }
+                else if let Some(clip) = &mut grid.clip { clip.marquee = false; }
+            }
+        }
         let (actor, run_intents) = match &self.run_context {
             Some(run) => (run.actor.clone(), run.allowed_intents.clone()),
             None => ("desktop".to_owned(), allowed_intents.clone()),

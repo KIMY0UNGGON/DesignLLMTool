@@ -1895,7 +1895,7 @@ mod tests {
                     ],
                 }),
                 corner_radius: Some(8 * 9_525),
-                shadows: vec![Shadow { x: 0, y: 0, blur: 4 * 9_525, spread: 0, color: "#000000".into() }],
+                shadows: vec![Shadow { x: 0, y: 0, blur: 4 * 9_525, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None }],
                 ..Style::default()
             },
             asset: None,

@@ -45,6 +45,8 @@ pub const PROTECTED_CHANGED: &str = "docx.protected_subtree_changed";
 pub const PACKAGE_STRUCTURE: &str = "docx.package_structure";
 /// Blocking: the encoder could not represent part of the model.
 pub const ENCODE_BLOCKED: &str = "docx.encode_blocked";
+/// Non-blocking: `word/numbering.xml` cannot be read. Its lists are not shown, and the file keeps them.
+pub const NUMBERING_MALFORMED: &str = "docx.numbering_malformed";
 
 pub fn info(code: &str, message: impl Into<String>, node_id: Option<&Id>) -> Diagnostic {
     Diagnostic { code: code.to_string(), message: message.into(), node_id: node_id.cloned(), blocking: false, params: Default::default() }

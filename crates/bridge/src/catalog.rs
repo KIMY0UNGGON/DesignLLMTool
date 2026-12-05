@@ -145,6 +145,7 @@ fn schema_inspect() -> Value {
         json!({
             "artifact_id": string(),
             "node_ids": { "type": "array", "items": string() },
+            "office_objects": { "type": "boolean", "description": "Read editable native tables, chart data or workbook macro procedures." },
             "revision": integer(0),
         }),
         &["artifact_id"],
@@ -162,7 +163,7 @@ fn schema_export() -> Value {
 }
 /// Capability notes for the v1.2 items. Each note is appended after the contract's own doc comment, which stays as it is.
 const V12_NOTE: &str = "v1.2: support depends on the engine. artifact_validate returns the capability report (per feature: whether this engine supports it and why not). Unsupported values are refused with UNSUPPORTED_OPERATION; do not retry the same value unchanged.";
-const V12_OPEN_URL_NOTE: &str = "v1.2 (P2): Canvas supports OpenUrl for https:, mailto:, and tel: links in HTML/PDF. In mixed HTML action lists, OpenUrl runs at its stored position. The in-app WebView2 preview blocks external navigation and new windows. Give each link an accessible name; HTML export reports HTML_LINK_ACCESSIBLE_NAME_MISSING when one is absent. Other engines may refuse it with UNSUPPORTED_OPERATION; check the per-engine capability report.";
+const V12_OPEN_URL_NOTE: &str = "v1.2 (P2): Canvas supports OpenUrl for https:, mailto:, and tel: links in HTML/PDF. In mixed HTML action lists, OpenUrl runs at its stored position. The isolated WebView2 renderer blocks external navigation and new windows. Give each link an accessible name; HTML export reports HTML_LINK_ACCESSIBLE_NAME_MISSING when one is absent. Other engines may refuse it with UNSUPPORTED_OPERATION; check the per-engine capability report.";
 const V12_BACK_NOTE: &str = "v1.2 (P2): Canvas supports Back in exported HTML, returning to the previously shown page in that export; with no prior in-export page visit it does nothing. It does not use browser history. Other engines may refuse it with UNSUPPORTED_OPERATION; check the per-engine capability report.";
 const V12_EFFECTS_NOTE: &str = "v1.2 (P0): support depends on the engine. Canvas draws most of these values and a Figure some of them; a slide deck draws only an outer shadow; document engines refuse them. A value an engine does not draw is refused with UNSUPPORTED_OPERATION. The Effects feature of the capability report (artifact_validate) says what this engine supports and why not. Do not retry the same value unchanged.";
 const V12_VECTOR_NOTE: &str = "v1.2 (P0): Canvas supports this; other engines may refuse it with UNSUPPORTED_OPERATION. The VectorPaths feature of the capability report (artifact_validate) says whether this engine supports it and why not. Do not retry the same value unchanged.";
@@ -173,7 +174,7 @@ const V12_LISTS_NOTE: &str = "v1.2 (P2): Canvas supports bullet and numbered lis
 /// Style fields added in v1.2. Style and StylePatch use the same names.
 const V12_STYLE_FIELDS: &[&str] = &[
     "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
-    "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough",
+    "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "baseline",
 ];
 const V12_LAYOUT_FIELDS: &[&str] = &["justify", "padding_sides", "grid_columns", "row_gap", "align_self", "grid_span", "mode"];
 const V12_BREAKPOINT_FIELDS: &[&str] = &["grid_columns", "justify"];
@@ -188,6 +189,7 @@ const V12_PROPERTY_GROUPS: &[(&str, &[&str], &str)] = &[
     ("Node", &["path", "icon"], V12_VECTOR_NOTE),
     ("Node", &["image_fit", "alt", "name", "hidden", "locked"], V12_NOTE),
     ("Node", &["list"], V12_LISTS_NOTE),
+    ("Node", &["rotation_millidegrees", "flip_h", "flip_v"], V12_NOTE),
     ("Page", &["name"], V12_NOTE),
 ];
 
@@ -569,7 +571,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("artifact_inspect", "artifact.inspect", "Inspect artifact", "Returns the public view of an artifact, or the requested node ids.", READ, Post::None, schema_inspect),
         t("artifact_validate", "artifact.validate", "Validate artifact", "Returns diagnostics for the current revision and capabilities: the persisted Feature map plus optional string-keyed runtime capability_extensions such as lists and design_tokens. Use the live extension report to discover Canvas support. Does not change the artifact.", READ, Post::None, schema_artifact_id),
         t("artifact_save_state", "artifact.save_state", "Save state", "Returns the workspace revision, the last native-saved revision, the target hash, and whether the file changed outside the workspace.", READ, Post::None, schema_artifact_id),
-        t("artifact_save", "artifact.save", "Save to file", "Writes the artifact in its native format. In a project opened with --project, omit target_path to save in the project's artifacts folder and update that artifact's managed file on later saves. External changes and collisions are refused. For an explicit target_path, replacing a file requires overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_save),
+        t("artifact_save", "artifact.save", "Save to file", "Writes the artifact in its native format: .designllm for Canvas, Figure and WebCode, .pptx for Slides, and the document extension for documents. Use artifact_export for other formats. In a project opened with --project, omit target_path to save in the project's artifacts folder and update that artifact's managed file on later saves. External changes and collisions are refused. For an explicit target_path, replacing a file requires overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_save),
         t("artifact_export", "artifact.export", "Export file", "Exports PDF, SVG, PNG, PPTX, or HTML and reports editability and losses. A WebCode artifact exports only html (the entry page with its local files inlined) or zip (every project file in one archive), and refuses page_indices. page_indices selects pages by 0-based index for PDF, PNG, and SVG; PPTX, DOCX, HWPX, and HWP exports write the whole file and refuse page_indices with UNSUPPORTED_OPERATION. PNG and SVG write one file per page, so they export exactly one page: pass page_indices when the artifact has several. An engine refuses a format it does not write with UNSUPPORTED_OPERATION. Replaces a file only with overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_export),
         t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules. Does not change the artifact. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set),
         t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, set_interactions replaces the node's complete interaction list in supplied order; an empty list clears it. The existing set_interaction operation still replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged.", CHANGE, Post::None, schema_change_set),
@@ -603,7 +605,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("source_extract_pdf", "source.extract_pdf", "Extract PDF evidence", "Reads the requested pages of a PDF asset and returns evidence with page, region, and text. Pages are 0-based; an empty pages list reads every page. The result also has read_pages (every page whose content was read, with or without evidence), page_count (the count the reader verified against the page tree), and document_complete, which is true only when read_pages covers every page of the document. A page that cannot be read fails the whole request.", READ, Post::None, schema_source_extract_pdf),
         t("source_import_csv", "source.import_csv", "Import CSV dataset", "Parses a CSV asset into a dataset. Optional columns declare each column's data_type and unit. Malformed and ambiguous cells are reported, not guessed.", CHANGE, Post::None, schema_source_import_csv),
         t("figure_dataset_edit", "figure.dataset.edit", "Edit dataset cells", "Checks previous raw values, creates a derived immutable dataset version and atomically updates plots in this figure. Requires data intent.", CHANGE, Post::None, schema_dataset_edit),
-        t("web_materialize", "web.materialize", "Materialize web source", "Writes the web artifact's source files to a project folder in the workspace.", CHANGE, Post::None, schema_web_materialize),
+        t("web_materialize", "web.materialize", "Materialize web source", "Writes a copy of the revision's source files. The desktop web board loads and refreshes automatically on Windows with WebView2.", CHANGE, Post::None, schema_web_materialize),
         t("job_start", "job.start", "Start AI job", "Queues an AI job for an artifact. Optional figure_refs explicitly pins Figure artifact IDs and exact revisions that the job may render; source_refs authorizes asset hashes only. Optional deliver_as proposal makes the job deliver a proposal_create draft that the user previews and applies; core refuses every change the job would commit itself (changes_apply, history undo/redo, figure_dataset_edit) with CONTENT_LOCKED. The host starts the runtime with a job-bound MCP connection.", AGENT_START, Post::None, schema_job_start),
         t("job_get", "job.get", "Get job", "Returns the state of a job and its current attempt.", READ, Post::None, schema_job_id_only),
         t("job_cancel", "job.cancel", "Cancel job", "Cancels a job. If attempt_id is supplied, it must still be the current attempt or the cancellation is refused with JOB_NOT_ACTIVE; omitting it preserves job-id-only behavior. Changes committed before cancellation remain, and later changes from the canceled attempt are refused.", CHANGE, Post::None, schema_job_cancel),
@@ -662,6 +664,9 @@ pub fn validate_arguments(schema: &Value, arguments: &Value) -> Result<(), Strin
     let object: &Map<String, Value> = arguments
         .as_object()
         .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+    if schema["properties"].get("command_id").is_some() && object.get("command_id").and_then(Value::as_str) == Some("web.preview") {
+        return Err("web.preview was removed. Open the web artifact to see its page in the main window.".into());
+    }
     if let Some(required) = schema.get("required").and_then(Value::as_array) {
         for key in required.iter().filter_map(Value::as_str) {
             if !object.contains_key(key) {
@@ -685,6 +690,12 @@ mod tests {
     use super::*;
     use crate::protocol::CORE_METHODS;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn removed_web_preview_directs_the_agent_to_the_board() {
+        let err = validate_arguments(&schema_ui_run(), &json!({"command_id":"web.preview"})).unwrap_err();
+        assert!(err.contains("main window"));
+    }
 
     #[test]
     fn design_theme_tools_are_available_to_job_agents() {

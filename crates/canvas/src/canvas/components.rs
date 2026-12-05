@@ -349,7 +349,7 @@ pub(crate) fn guard_operation(doc: &CanvasDocument, operation: &designllm_contra
         SetStyle { node_ids, .. } => (node_ids.iter().map(String::as_str).collect(), true),
         SetGeometry { node_id, .. } | RemoveNode { node_id } | SetLayout { node_id, .. }
         | SetInteraction { node_id, .. } | SetInteractions { node_id, .. } | SetVariantStyle { node_id, .. }
-        | SetZOrder { node_id, .. } | SetNodeList { node_id, .. } | DetachInstance { instance_id: node_id } => (vec![node_id], false),
+        | SetZOrder { node_id, .. } | SetNodeTransform { node_id, .. } | SetNodeList { node_id, .. } | DetachInstance { instance_id: node_id } => (vec![node_id], false),
         SetNodeAppearance { node_ids, .. } | SetNodeInfo { node_ids, .. } => (node_ids.iter().map(String::as_str).collect(), false),
         MoveNode { node_id, parent_id, .. } => {
             if parent_id.as_deref().is_some_and(|parent| is_instance_subtree(doc, parent)) {

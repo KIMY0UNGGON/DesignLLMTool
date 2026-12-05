@@ -129,10 +129,11 @@ const FIGURE_EVIDENCE_FILTERS: &[(&str, &str)] = &[("근거 자료", "*.pdf;*.cs
 
 /// The formats the editor opens (SPEC §6): documents, slides, figures' data and images.
 const OPEN_FILTERS: &[(&str, &str)] = &[
-    ("지원하는 파일", "*.designllm;*.docx;*.hwpx;*.hwp;*.pptx;*.pdf;*.csv;*.tsv;*.png;*.jpg;*.jpeg"),
+    ("지원하는 파일", "*.designllm;*.docx;*.hwpx;*.hwp;*.pptx;*.xlsx;*.xlsm;*.pdf;*.csv;*.tsv;*.png;*.jpg;*.jpeg"),
     ("DesignLLMTool 작업물", "*.designllm"),
     ("문서", "*.docx;*.hwpx;*.hwp;*.pdf"),
     ("슬라이드", "*.pptx"),
+    ("스프레드시트", "*.xlsx;*.xlsm"),
     ("데이터", "*.csv;*.tsv"),
 ];
 
@@ -478,7 +479,7 @@ mod tests {
     #[test]
     fn the_open_filter_names_every_format_the_editor_reads() {
         let all = OPEN_FILTERS[0].1;
-        for extension in ["docx", "hwpx", "hwp", "pptx", "pdf", "csv", "tsv", "png"] {
+        for extension in ["docx", "hwpx", "hwp", "pptx", "xlsx", "pdf", "csv", "tsv", "png"] {
             assert!(all.contains(extension), "{extension} is missing from the open filter");
         }
     }

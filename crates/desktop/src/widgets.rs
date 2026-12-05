@@ -175,15 +175,21 @@ pub fn mini_button(ui: &mut Ui, palette: &Palette, icon: &str, tooltip: &str) ->
     response.on_hover_text(tr(tooltip))
 }
 
-/// A sidebar or panel tab (tokens `component.sidebar-tab`): 30 high, `surface-2` pill and bold when on,
-/// and an agent dot after the label when asked.
-pub fn tab(ui: &mut Ui, palette: &Palette, label: &str, on: bool, dot: Option<Color32>) -> Response {
+/// A tab with an unread count: a small accent pill after the label (`badge` 0 shows none; above 99 it reads `99+`).
+pub fn tab_badged(ui: &mut Ui, palette: &Palette, label: &str, on: bool, dot: Option<Color32>, badge: u32, record: &str) -> Response {
     let font = theme::font(if on { theme::Type::Strong } else { theme::Type::Body });
     let ink = if on { palette.ink } else { palette.ink_2 };
     let shown = tr(label);
     let label_width = text_width(ui, &shown, font.clone(), ink);
     let dot_width = if dot.is_some() { 6.0 + 6.0 } else { 0.0 };
-    let width = theme::SIDEBAR_TAB_PADDING_X * 2.0 + label_width + dot_width;
+    let badge_text = if badge > 99 { "99+".to_owned() } else { badge.to_string() };
+    let badge_font = theme::font(theme::Type::Micro);
+    let (badge_gap, badge_width) = if badge == 0 {
+        (0.0, 0.0)
+    } else {
+        (6.0, (text_width(ui, &badge_text, badge_font.clone(), palette.on_accent) + 8.0).max(14.0))
+    };
+    let width = theme::SIDEBAR_TAB_PADDING_X * 2.0 + label_width + dot_width + badge_gap + badge_width;
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, theme::SIDEBAR_TAB_HEIGHT), Sense::click());
     if on {
         ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
@@ -195,7 +201,15 @@ pub fn tab(ui: &mut Ui, palette: &Palette, label: &str, on: bool, dot: Option<Co
     if let Some(color) = dot {
         ui.painter().circle_filled(Pos2::new(x + label_width + 6.0 + 3.0, rect.center().y), 3.0, color);
     }
-    crate::ui_record::note(ui, label, &response);
+    if badge > 0 {
+        let pill = egui::Rect::from_min_size(
+            Pos2::new(x + label_width + dot_width + badge_gap, rect.center().y - 7.0),
+            egui::vec2(badge_width, 14.0),
+        );
+        ui.painter().rect_filled(pill, CornerRadius::same(7), palette.accent);
+        ui.painter().text(pill.center(), Align2::CENTER_CENTER, &badge_text, badge_font, palette.on_accent);
+    }
+    crate::ui_record::note(ui, record, &response);
     response
 }
 

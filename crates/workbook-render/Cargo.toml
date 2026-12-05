@@ -1,0 +1,15 @@
+[package]
+name = "designllm-workbook-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+designllm-contracts.workspace = true
+designllm-drawingml-chart = { path = "../drawingml-chart" }
+serde_json.workspace = true
+unicode-segmentation.workspace = true
+
+[dev-dependencies]
+designllm-render = { path = "../render" }

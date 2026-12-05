@@ -7,6 +7,7 @@ impl Operation {
     /// checks each name against the serde tag.
     pub fn name(&self) -> &'static str {
         match self {
+            Operation::EditOfficeObject { .. } => "edit_office_object",
             Operation::ReplaceText { .. } => "replace_text",
             Operation::SetText { .. } => "set_text",
             Operation::SetStyle { .. } => "set_style",
@@ -21,6 +22,7 @@ impl Operation {
             Operation::InsertFlowBlock { .. } => "insert_flow_block",
             Operation::InsertPage { .. } => "insert_page",
             Operation::RemovePage { .. } => "remove_page",
+            Operation::DuplicatePage { .. } => "duplicate_page",
             Operation::ReorderPages { .. } => "reorder_pages",
             Operation::SetPageNotes { .. } => "set_page_notes",
             Operation::ConnectDiagram { .. } => "connect_diagram",
@@ -48,6 +50,7 @@ impl Operation {
             Operation::MoveNode { .. } => "move_node",
             Operation::SetZOrder { .. } => "set_z_order",
             Operation::SetNodeAppearance { .. } => "set_node_appearance",
+            Operation::SetNodeTransform { .. } => "set_node_transform",
             Operation::SetNodeInfo { .. } => "set_node_info",
             Operation::SetNodeList { .. } => "set_node_list",
             Operation::SetNodePath { .. } => "set_node_path",
@@ -58,6 +61,7 @@ impl Operation {
             Operation::InstantiateComponent { .. } => "instantiate_component",
             Operation::DetachInstance { .. } => "detach_instance",
             Operation::RenamePage { .. } => "rename_page",
+            Operation::SetPageLayout { .. } => "set_page_layout",
             Operation::PutToken { .. } => "put_token",
             Operation::RemoveToken { .. } => "remove_token",
             Operation::SetTokenMode { .. } => "set_token_mode",

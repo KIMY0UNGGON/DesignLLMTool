@@ -7,17 +7,18 @@ use std::sync::OnceLock;
 use super::DesktopApp;
 
 /// The commands that open a WebView2 preview window.
-pub(super) const WEB_RUNTIME_COMMANDS: &[&str] = &["web.preview", "view.play"];
+pub(super) const WEB_RUNTIME_COMMANDS: &[&str] = &["view.play"];
 
 /// macOS and Linux have no WebView2: the preview is a Windows feature there.
-const NO_RUNTIME: &str = if cfg!(windows) {
-    "웹 미리보기를 사용하려면 WebView2 런타임을 설치한 뒤 앱을 다시 시작하세요. 코드 편집은 가능합니다."
+pub(super) const NO_RUNTIME: &str = if cfg!(windows) {
+    "웹 화면을 표시하려면 WebView2 런타임이 필요합니다."
 } else {
-    "웹 미리보기는 Windows에서만 열 수 있습니다. 코드 편집은 가능합니다."
+    "이 환경에서는 웹 화면을 표시할 수 없습니다."
 };
 
 /// The reason this process cannot open previews, or `None`. Asked once; the technical detail goes to the log of the run.
 pub(super) fn web_runtime_reason_at_start() -> Option<String> {
+    if !cfg!(windows) { return Some(NO_RUNTIME.to_owned()); }
     static REASON: OnceLock<Option<String>> = OnceLock::new();
     REASON
         .get_or_init(|| {
@@ -68,18 +69,15 @@ mod tests {
         let web = host.create("web_code", "웹");
         let mut window = Window::open(&mut host, &web);
         window.app.web_runtime_unavailable = Some(super::NO_RUNTIME.to_owned());
-        assert!(!window.app.command_enabled_for_current_kind("web.preview"), "no runtime: the web preview is off");
         assert!(window.app.command_enabled_for_current_kind("web.replace_source"), "the code editing stays");
-        assert_eq!(window.step(&mut host, "web.preview", json!({})), Err(super::NO_RUNTIME.to_owned()));
         window.draw(&mut host, 1.0);
         let output = window.ctx.run(screen(1.0, 1280.0, 800.0), |ctx| {
             window.app.draw_frame(ctx);
         });
         let shown = drawn_text(&output);
         assert!(shown.iter().any(|text| text == super::NO_RUNTIME), "the board shows the reason: {shown:?}");
-        if cfg!(windows) {
-            assert!(super::NO_RUNTIME.contains("설치한 뒤 앱을 다시 시작하세요"), "the reason explains when to restart");
+        for label in ["HTML 내보내기", "ZIP 내보내기"] {
+            assert!(shown.iter().any(|text| text == label), "{shown:?}");
         }
-        assert!(!shown.iter().any(|text| text == "웹 미리보기 열기"), "and no preview button");
     }
 }

@@ -3,6 +3,12 @@
 
 pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("디자인 시스템 탭은 이 빌드에 없습니다", "This build has no design-system tab"),
+    ("셀 변경을 적용하고 있습니다.", "Applying the cell edit."),
+    ("적용하지 않은 셀 입력이 있습니다. 문서로 돌아가 적용하거나 입력을 버리고 닫으세요.", "Return to the worksheet to apply your cell edit, or discard it and close."),
+    ("파일이 앱 밖에서 변경됐습니다. 다른 이름으로 저장하세요", "The file changed outside the app. Use Save as to keep your edits."),
+    ("저장 위치를 확인하지 못했습니다", "Could not read the save location"),
+    ("셀 입력을 적용한 뒤 다른 이름으로 저장하세요", "Apply the cell edit before using Save as"),
+    ("현재 글 입력을 마친 뒤 바꾸세요", "Finish editing the current text before replacing matches"),
     ("잠시 후 다시 시도해 주세요", "Try again in a moment"),
     ("입력 내용을 확인해 주세요", "Check what you entered"),
     ("작업물이나 파일을 찾을 수 없습니다", "The project or file can’t be found"),
@@ -163,7 +169,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("참조한 로컬 자원 파일이 없습니다. 결과를 확인해 주세요.", "A referenced local resource file is missing. Check the result."),
     ("시작 HTML의 자원 참조를 검사하지 못했습니다. 결과를 확인해 주세요.", "The resource references in the start HTML couldn’t be checked. Check the result."),
     ("로컬 파일을 HTML 안에 포함했습니다.", "Local files were embedded in the HTML."),
-    ("웹 소스 프로젝트는 장면이 아니라 미리보기로 확인합니다.", "Web source projects are checked in the preview, not on the scene."),
+    ("웹 소스 프로젝트는 장면이 아니라 보드에서 확인합니다.", "Web source projects are checked on the board, not on the scene."),
     ("디자인 시스템 연결에 작업물이 지정되어 있지 않습니다.", "The design system link doesn’t specify a project."),
     ("디자인 시스템 연결이 이 작업물 자신을 가리킵니다.", "The design system link points to this project itself."),
     ("디자인 시스템을 공개하는 작업물은 다른 디자인 시스템을 연결할 수 없습니다.", "A project that publishes a design system can’t link another design system."),

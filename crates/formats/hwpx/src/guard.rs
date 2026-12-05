@@ -12,7 +12,7 @@
 //! fails to compile until it is listed here.
 use designllm_contracts::{
     DltError, DltResult, ErrorCode, FlowBlock, FlowDocument, Interaction, LayoutSpec, Node, NodeKind, Operation, Page,
-    Style, StylePatch,
+    Style, StyleField, StylePatch,
 };
 
 use crate::diag;
@@ -54,6 +54,22 @@ fn check_style(style: &Style, subject: &str) -> DltResult<()> {
         Ok(())
     } else {
         Err(refuse(subject, &names))
+    }
+}
+
+/// A text run's style. HWPX reads underline and strikethrough from the character shape, draws them and keeps them on
+/// save, so only the other v1.2 fields are refused here. A patch that sets them is still refused by `check_patch`.
+fn check_run_style(style: &Style) -> DltResult<()> {
+    let names: Vec<String> = style
+        .non_default_v12_fields()
+        .into_iter()
+        .filter(|field| !matches!(field, StyleField::Underline | StyleField::Strikethrough))
+        .map(|field| field.name().to_string())
+        .collect();
+    if names.is_empty() {
+        Ok(())
+    } else {
+        Err(refuse("style fields", &names))
     }
 }
 
@@ -155,7 +171,7 @@ fn check_block(block: &FlowBlock) -> DltResult<()> {
     match block {
         FlowBlock::Paragraph(paragraph) => {
             for run in &paragraph.runs {
-                check_style(&run.style, "style fields")?;
+                check_run_style(&run.style)?;
             }
             Ok(())
         }
@@ -194,6 +210,7 @@ pub fn check_operations(operations: &[Operation]) -> DltResult<()> {
             Operation::SetPageSize { .. } => return Err(refuse_operation("set_page_size", &["size"])),
             Operation::MoveNode { .. } => return Err(refuse_operation("move_node", &[])),
             Operation::SetZOrder { .. } => return Err(refuse_operation("set_z_order", &[])),
+            Operation::SetNodeTransform { .. } => return Err(refuse_operation("set_node_transform", &[])),
             Operation::SetNodeAppearance { image_fit, locked, .. } => {
                 let mut carried = Vec::new();
                 if image_fit.is_some() {
@@ -223,6 +240,7 @@ pub fn check_operations(operations: &[Operation]) -> DltResult<()> {
             Operation::SetCanvasTableColumnWidths { .. } => return Err(refuse_operation("set_canvas_table_column_widths", &["table column widths"])),
             Operation::SetCanvasImageCrop { .. } => return Err(refuse_operation("set_canvas_image_crop", &["image crop"])),
             Operation::SetPageRole { .. } => return Err(refuse_operation("set_page_role", &["component page role"])),
+            Operation::SetPageLayout { .. } => return Err(refuse_operation("set_page_layout", &["layout"])),
             Operation::InstantiateComponent { .. } => return Err(refuse_operation("instantiate_component", &["component instance"])),
             Operation::DetachInstance { .. } => return Err(refuse_operation("detach_instance", &["component instance"])),
             Operation::RenamePage { .. } => return Err(refuse_operation("rename_page", &["name"])),
@@ -236,8 +254,9 @@ pub fn check_operations(operations: &[Operation]) -> DltResult<()> {
             | Operation::RemoveNode { .. }
             | Operation::SetParagraphFormat { .. }
             | Operation::SetPageSetup { .. }
-            | Operation::SetTableDimensions { .. }
+            | Operation::EditOfficeObject { .. } | Operation::SetTableDimensions { .. }
             | Operation::RemovePage { .. }
+            | Operation::DuplicatePage { .. }
             | Operation::ReorderPages { .. }
             | Operation::SetPageNotes { .. }
             | Operation::ConnectDiagram { .. }
@@ -284,4 +303,19 @@ pub fn check_body(document: &FlowDocument) -> DltResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn underline_and_strikethrough_of_a_run_are_kept_but_setting_them_and_other_v12_fields_is_refused() {
+        let decorated = Style { underline: Some(true), strikethrough: Some(true), ..Style::default() };
+        assert!(check_run_style(&decorated).is_ok());
+        let faded = Style { underline: Some(true), opacity_milli: Some(500), ..Style::default() };
+        assert!(check_run_style(&faded).is_err());
+        let patch = StylePatch { underline: Some(true), ..Default::default() };
+        assert!(check_patch(&patch, "style fields").is_err());
+    }
 }

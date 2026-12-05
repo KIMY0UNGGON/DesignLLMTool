@@ -279,7 +279,7 @@ fn deck_harness(slides: usize) -> Harness {
     let view_id = opening.iter().find(|request| request.1 == "context.read").and_then(|request| request.2["view_id"].as_str()).unwrap().to_owned();
     harness.answer(&opening, "context.read", Ok(context("a1", &view_id, 1)));
     let pages = (1..=slides).map(|number| Page::new(format!("slide-{number}"), Size::slide())).collect();
-    let mut deck = Artifact::new(ArtifactKind::Slides, "덱", "engine", ArtifactBody::Slides(SlideDocument { pages, styles: Default::default(), theme: None }));
+    let mut deck = Artifact::new(ArtifactKind::Slides, "덱", "engine", ArtifactBody::Slides(SlideDocument { pages, styles: Default::default(), theme: None, base_fonts: None, base_layouts: Vec::new(), page_layouts: Default::default() }));
     deck.id = "a1".into();
     deck.revision = 1;
     harness.answer(&opening, "artifact.inspect", Ok(serde_json::to_value(&deck).unwrap()));

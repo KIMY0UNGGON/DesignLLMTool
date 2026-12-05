@@ -171,6 +171,14 @@ pub(super) fn diagnostic_words(code: &str) -> Option<Words> {
         "WEB_MAP_VOID" => Refusal("빈 요소나 자체 닫힘 요소에는 글자가 없어 편집할 수 없습니다"),
         "WEB_MAP_RAW_TEXT" => Refusal("script와 style의 본문은 매핑으로 편집할 수 없습니다"),
         "WEB_MAP_CHILDREN" => Refusal("요소 안에 다른 마크업이 있어 글자를 한 덩어리로 편집할 수 없습니다"),
+        "WEB_CSS" => Refusal("CSS 구문이 맞지 않아 읽을 수 없습니다. 주석과 문자열, 블록을 닫고 각 선언에 콜론(:)을 넣어 주세요"),
+        "WEB_STYLE_VALUE" => Refusal("스타일 값에 선언에 쓸 수 없는 문자가 있습니다"),
+        "WEB_MAPPING" => Refusal("CSS 속성은 규칙을 sel:<선택자> 형식으로 지정해야 합니다"),
+        "WEB_NOT_CSS" => Refusal("CSS 파일도 HTML 파일도 아니어서 편집할 수 없습니다"),
+        "WEB_RULE_NOT_FOUND" => Refusal("이 선택자의 최상위 CSS 규칙이 파일에 없습니다"),
+        "WEB_RULE_AMBIGUOUS" => Refusal("같은 선택자의 최상위 CSS 규칙이 여러 개 있어 편집할 규칙을 정할 수 없습니다"),
+        "WEB_STRUCTURE" => Refusal("요소 구조상 이 작업을 할 수 없습니다. 닫는 태그가 없는 요소는 옮기거나 지울 수 없고, 빈 요소와 일반 요소는 서로 바꿀 수 없습니다"),
+        "WEB_NO_SIBLING" => Refusal("옮기거나 바꿀 형제 요소가 없습니다"),
         // The codes without the WEB_ prefix that the web engine shares with the canvas engine (crates/canvas/src/web, canvas).
         "ARTIFACT_ID" => Refusal("내보내기 요청이 다른 작업물을 가리켜 처리하지 않았습니다"),
         "DESIGN_SYSTEM_BODY" => Refusal("이 작업물에는 공유 디자인 토큰을 쓸 수 없습니다"),
@@ -212,7 +220,7 @@ pub(super) fn diagnostic_words(code: &str) -> Option<Words> {
         "WEB_MISSING_RESOURCE" => Warning("참조한 로컬 자원 파일이 없습니다. 결과를 확인해 주세요."),
         "WEB_HTML_UNSCANNED" => Warning("시작 HTML의 자원 참조를 검사하지 못했습니다. 결과를 확인해 주세요."),
         "WEB_INLINED" => Warning("로컬 파일을 HTML 안에 포함했습니다."),
-        "WEB_NO_SCENE" => Warning("웹 소스 프로젝트는 장면이 아니라 미리보기로 확인합니다."),
+        "WEB_NO_SCENE" => Warning("웹 소스 프로젝트는 장면이 아니라 보드에서 확인합니다."),
         "WEB_DESIGN_SYSTEM_ID" => Warning("디자인 시스템 연결에 작업물이 지정되어 있지 않습니다."),
         "WEB_DESIGN_SYSTEM_SELF" => Warning("디자인 시스템 연결이 이 작업물 자신을 가리킵니다."),
         "WEB_DESIGN_SYSTEM_PUBLISHER" => Warning("디자인 시스템을 공개하는 작업물은 다른 디자인 시스템을 연결할 수 없습니다."),
@@ -452,6 +460,8 @@ mod tests {
             "WEB_HASH_STALE", "WEB_FILE_TOO_LARGE", "WEB_TOTAL_TOO_LARGE", "WEB_NO_CHANGE", "WEB_PROPERTY",
             "WEB_MAPPING_NOT_FOUND", "WEB_MAPPING_AMBIGUOUS", "WEB_MAPPING_KEY", "WEB_ATTR_MISSING", "WEB_MAP_VOID",
             "WEB_MAP_RAW_TEXT", "WEB_MAP_CHILDREN",
+            "WEB_CSS", "WEB_STYLE_VALUE", "WEB_MAPPING", "WEB_NOT_CSS", "WEB_RULE_NOT_FOUND", "WEB_RULE_AMBIGUOUS",
+            "WEB_STRUCTURE", "WEB_NO_SIBLING",
         ];
         const INFORMATIONAL: &[&str] = &[
             "WEB_EXTERNAL_RESOURCE", "WEB_MISSING_RESOURCE", "WEB_HTML_UNSCANNED", "WEB_INLINED", "WEB_NO_SCENE",

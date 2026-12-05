@@ -127,7 +127,7 @@ fn a_range_is_offered_only_where_the_engine_applies_the_page_selection() {
 
 /// One section of a Word document, A4, with one paragraph.
 fn section(id: &str) -> Section {
-    let setup = PageSetup {
+    let setup = PageSetup { section_break: Default::default(), columns: Default::default(), 
         size: Size::a4(),
         margin_left: 25 * EMU_PER_MM,
         margin_top: 25 * EMU_PER_MM,
@@ -186,7 +186,7 @@ fn deck(pages: usize) -> Artifact {
     let pages = (1..=pages)
         .map(|number| Page::new(format!("slide-{number}"), Size::slide()))
         .collect();
-    let mut artifact = Artifact::new(ArtifactKind::Slides, "덱", "engine", ArtifactBody::Slides(SlideDocument { pages, styles: Default::default(), theme: None }));
+    let mut artifact = Artifact::new(ArtifactKind::Slides, "덱", "engine", ArtifactBody::Slides(SlideDocument { pages, styles: Default::default(), theme: None, base_fonts: None, base_layouts: Vec::new(), page_layouts: Default::default() }));
     artifact.id = "a1".into();
     artifact.revision = 1;
     artifact

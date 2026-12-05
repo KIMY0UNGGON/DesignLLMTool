@@ -8,6 +8,7 @@ use designllm_contracts::*;
 use designllm_contracts::media_header::{self, png_size, FIGURE_REPRESENTATIONS};
 use designllm_flow::{find_paragraph, LogicalParagraph};
 use rhwp::model::control::Control;
+use rhwp::model::shape::{TextWrap, VertRelTo};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -29,6 +30,9 @@ pub enum NativeEdit {
     PageDef { section: usize, props: Value },
     ColumnWidths { section: usize, para: usize, control: usize, widths: Vec<u32> },
     InsertParagraph { section: usize, para: usize },
+    /// New first paragraph of a section: the first paragraph is split at its start, as Hangul does on Enter there. The
+    /// section definition controls stay with the new (empty) first paragraph; the old text follows in the next one.
+    InsertLeadingParagraph { section: usize },
     DeleteParagraph { section: usize, para: usize },
     /// Table host paragraph at `para` plus the empty paragraph HWP keeps after a table.
     InsertTable { section: usize, para: usize, rows: u16, cols: u16 },
@@ -250,9 +254,46 @@ mod page_def_tests {
     }
 }
 
+/// Top-and-bottom tables of the first paragraph of `section` that are not treated as characters, as (control index in the
+/// first paragraph, control index in the second part after the split). The split moves the controls other than the section
+/// and column definitions to the second part, in order.
+fn leading_wrap_tables(doc: &rhwp::model::document::Document, section: usize) -> DltResult<Vec<(usize, usize)>> {
+    let para = doc.sections.get(section).and_then(|s| s.paragraphs.first()).ok_or_else(|| DltError::invalid("the section has no first paragraph"))?;
+    let mut out = Vec::new();
+    let mut moved = 0;
+    for (c, ctrl) in para.controls.iter().enumerate() {
+        if matches!(ctrl, Control::SectionDef(_) | Control::ColumnDef(_)) { continue; }
+        if let Control::Table(t) = ctrl {
+            if !t.common.treat_as_char && matches!(t.common.text_wrap, TextWrap::TopAndBottom) && matches!(t.common.vert_rel_to, VertRelTo::Para) {
+                out.push((c, moved));
+            }
+        }
+        moved += 1;
+    }
+    Ok(out)
+}
+
+fn set_table_wrap(core: &mut Core, section: usize, para: usize, control: usize, wrap: &str) -> DltResult<()> {
+    core.set_table_properties_native(section, para, control, &format!("{{\"textWrap\":\"{wrap}\"}}")).map(|_| ()).map_err(|e| native_err("table wrap", e))
+}
+
+/// Sets the wrap of the tables that `leading_wrap_tables` found back to top-and-bottom, in the second part of the split.
+fn restore_table_wraps(core: &mut Core, section: usize, tables: &[(usize, usize)]) -> DltResult<()> {
+    if tables.is_empty() { return Ok(()); }
+    let moved_ok = {
+        let paragraphs = &core.document().sections[section].paragraphs;
+        let first_keeps_only_definitions = paragraphs.first().is_some_and(|p| p.controls.iter().all(|c| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_))));
+        let second_has_them = paragraphs.get(1).is_some_and(|p| tables.iter().all(|&(_, j)| matches!(p.controls.get(j), Some(Control::Table(_)))));
+        first_keeps_only_definitions && second_has_them
+    };
+    if !moved_ok { return Err(unsupported("A table before the inserted leading paragraph did not move as expected in HWP")); }
+    for &(_, j) in tables { set_table_wrap(core, section, 1, j, "TopAndBottom")?; }
+    Ok(())
+}
+
 /// Apply one native edit to rhwp and record the permitted changes in `plan`.
 pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore, plan: &mut Plan) -> DltResult<()> {
-    let pages_before = matches!(edit, NativeEdit::InsertParagraph { .. } | NativeEdit::DeleteParagraph { .. } | NativeEdit::InsertTable { .. } | NativeEdit::InsertPicture { .. })
+    let pages_before = matches!(edit, NativeEdit::InsertParagraph { .. } | NativeEdit::InsertLeadingParagraph { .. } | NativeEdit::DeleteParagraph { .. } | NativeEdit::InsertTable { .. } | NativeEdit::InsertPicture { .. })
         .then(|| page_def_digests(core.document()));
     match edit {
         NativeEdit::Text { at, offset, delete, text } => {
@@ -272,7 +313,7 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
         NativeEdit::CharFormat { at, start, end, props } => {
             mark_paragraph(plan, at);
             plan.docinfo_append.insert(inspect::TAG_FACE_NAME);
-            let json = props.to_string();
+            let json = char_format_json(core, props)?;
             match at.cell {
                 None => { core.apply_char_format_native(at.section, at.para, *start, *end, &json).map_err(|e| native_err("character format", e))?; }
                 Some([c, cell, cp]) => { core.apply_char_format_in_cell_native(at.section, at.para, c, cell, cp, *start, *end, &json).map_err(|e| native_err("cell character format", e))?; }
@@ -305,6 +346,22 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
         NativeEdit::InsertParagraph { section, para } => {
             core.insert_paragraph_native(*section, *para).map_err(|e| native_err("paragraph insert", e))?;
             plan_insert(plan, *section, *para);
+            plan.docinfo_append.insert(inspect::TAG_CHAR_SHAPE);
+            plan.docinfo_append.insert(inspect::TAG_PARA_SHAPE);
+        }
+        NativeEdit::InsertLeadingParagraph { section } => {
+            // rhwp keeps the structure controls (section and column definitions) with the first part of a split, which is the
+            // new first paragraph; the text and the other controls move to the second part. Enter at the start of a paragraph
+            // with a top-and-bottom table that is not treated as a character is different in rhwp: the table stays in the first
+            // part and an empty paragraph follows it. Such a table gets square wrap for the split, and its wrap is set back
+            // after it, so the split is the ordinary one.
+            let tables = leading_wrap_tables(core.document(), *section)?;
+            for &(c, _) in &tables { set_table_wrap(core, *section, 0, c, "Square")?; }
+            core.split_paragraph_native(*section, 0, 0, None).map_err(|e| native_err("paragraph insert at the section start", e))?;
+            restore_table_wraps(core, *section, &tables)?;
+            plan_insert(plan, *section, 0);
+            plan.edited.insert((*section, 1));
+            plan.section_defs_moved.insert(*section);
             plan.docinfo_append.insert(inspect::TAG_CHAR_SHAPE);
             plan.docinfo_append.insert(inspect::TAG_PARA_SHAPE);
         }
@@ -407,6 +464,8 @@ fn char_mods(props: &Value, doc: &rhwp::model::document::Document) -> DltResult<
             "italic" => mods.italic = Some(v.as_bool().ok_or_else(bad)?),
             "fontSize" => mods.base_size = Some(v.as_i64().and_then(|x| i32::try_from(x).ok()).filter(|x| *x > 0).ok_or_else(bad)?),
             "textColor" => mods.text_color = Some(v.as_str().and_then(color_ref).ok_or_else(bad)?),
+            // The face name goes with `fontId`, which alone sets the index; named styles only use faces already in the file.
+            "fontFace" => {}
             "fontId" => {
                 let id = v.as_u64().and_then(|x| u16::try_from(x).ok()).ok_or_else(bad)?;
                 if doc.doc_info.font_faces.len() < 7 || doc.doc_info.font_faces.iter().any(|slot| slot.len() <= usize::from(id)) { return Err(bad()); }
@@ -732,6 +791,32 @@ fn rounding_diag(code_target: &str, requested: i64, applied_hu: i64) -> Option<D
     (applied != requested).then(|| Diagnostic { code: diag_codes::NATIVE_UNIT_ROUNDING.into(), message: format!("{code_target}: requested {requested} EMU, stored {applied} EMU ({applied_hu} HWPUNIT)"), node_id: None, blocking: false, params: Default::default() })
 }
 
+/// Registers `name` in every language slot when it is missing and returns its face index. Only a face with the same index
+/// in all seven slots is usable, so the other scripts keep their fonts.
+fn font_face_index(core: &mut Core, name: &str) -> DltResult<i64> {
+    let id = core.find_or_create_font_id_native(name);
+    if id < 0 { return Err(unsupported("The font could not be registered")); }
+    let faces = &core.document().doc_info.font_faces;
+    if faces.len() < 7 || faces.iter().any(|slot| slot.get(id as usize).map(|f| f.name.as_str()) != Some(name)) {
+        return Err(unsupported(format!("Font '{name}' does not have the same face index in all HWP language slots; changing it would alter other scripts")));
+    }
+    Ok(i64::from(id))
+}
+
+/// rhwp's character format JSON. A `fontFace` name is resolved on the document the edit is applied to, so an edit replayed
+/// on a file reopened from disk registers the face the translation registered. The stored `fontId` belongs to the
+/// translating document only.
+fn char_format_json(core: &mut Core, props: &Value) -> DltResult<String> {
+    let Some(name) = props.get("fontFace").and_then(Value::as_str) else { return Ok(props.to_string()) };
+    let id = font_face_index(core, name)?;
+    let mut out = props.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.remove("fontFace");
+        obj.insert("fontId".into(), json!(id));
+    }
+    Ok(out.to_string())
+}
+
 /// rhwp char-format properties for a style patch, or an error for fields HWP text cannot take.
 fn char_props(core: &mut Core, patch: &StylePatch, current_rel: u8, diags: &mut Vec<Diagnostic>) -> DltResult<Value> {
     let v12 = designllm_flow::guard::patch_v12(patch, "");
@@ -758,13 +843,9 @@ fn char_props(core: &mut Core, patch: &StylePatch, current_rel: u8, diags: &mut 
     if let Some(family) = &patch.font_family {
         let name = family.trim();
         if name.is_empty() { return Err(DltError::invalid("Font family must not be empty")); }
-        let id = core.find_or_create_font_id_native(name);
-        if id < 0 { return Err(unsupported("The font could not be registered")); }
-        let faces = &core.document().doc_info.font_faces;
-        if faces.len() < 7 || faces.iter().any(|slot| slot.get(id as usize).map(|f| f.name.as_str()) != Some(name)) {
-            return Err(unsupported(format!("Font '{name}' does not have the same face index in all HWP language slots; changing it would alter other scripts")));
-        }
+        let id = font_face_index(core, name)?;
         props.insert("fontId".into(), json!(id));
+        props.insert("fontFace".into(), json!(name));
     }
     if props.is_empty() { return Err(DltError::invalid("The style patch has no HWP character properties")); }
     Ok(Value::Object(props))
@@ -802,6 +883,47 @@ fn run_problems(runs: &[TextRun], written: &Style) -> Vec<(Id, Vec<String>)> {
         let fields = unwritten_style_fields(&r.style, written);
         (!fields.is_empty()).then(|| (r.id.clone(), fields.into_iter().map(|f| format!("style.{f}")).collect()))
     }).collect()
+}
+
+/// rhwp paragraph-shape JSON that turns a paragraph of format `current` and native shape `fmt` into `format`. A pitch that is
+/// not given (`line_spacing_given` false) keeps the paragraph's spacing.
+fn para_format_props(format: &ParagraphFormat, current: &ParagraphFormat, fmt: &view::ParaFmt, line_spacing_given: bool, node_id: &Id, diags: &mut Vec<Diagnostic>) -> serde_json::Map<String, Value> {
+    let mut props = serde_json::Map::new();
+    if format.align != current.align {
+        let keep_distribute = format.align == "justify" && matches!(fmt.alignment, 4 | 5);
+        if !keep_distribute { props.insert("alignment".into(), json!(format.align)); }
+    }
+    for (key, want, have, name) in [("spacingBefore", format.space_before, current.space_before, "space_before"), ("spacingAfter", format.space_after, current.space_after, "space_after"), ("indent", format.indent, current.indent, "indent")] {
+        if want != have {
+            let hu = round_hu(want);
+            diags.extend(rounding_diag(name, want, hu));
+            props.insert(key.into(), json!(hu * 2));
+        }
+    }
+    if !line_spacing_given { return props; }
+    // Task 25: a percentage decides, written as Percent (100 is single spacing). Without one the pitch is the
+    // request: 0 is single spacing, written as Percent 100, and any other pitch is Fixed, also when a
+    // proportional paragraph has that pitch now. The native shape tells whether the spacing changes.
+    let native_percent = (fmt.line_spacing_type == 0).then_some(fmt.line_spacing);
+    let single = format.line_spacing_percent.is_none() && format.line_spacing == 0;
+    let percent_edit = match format.line_spacing_percent {
+        Some(p) => (native_percent != Some(i64::from(p))).then_some(i64::from(p)),
+        None if single => (native_percent != Some(100)).then_some(100),
+        None => None,
+    };
+    if let Some(p) = percent_edit {
+        props.insert("lineSpacingType".into(), json!("Percent"));
+        props.insert("lineSpacing".into(), json!(p));
+        if single {
+            diags.push(Diagnostic { code: "hwp_line_spacing_mapped".into(), message: "Single line spacing is stored as 100% (proportional) in HWP".into(), node_id: Some(node_id.clone()), blocking: false, params: Default::default() });
+        }
+    } else if !single && format.line_spacing_percent.is_none() && (current.line_spacing_percent.is_some() || format.line_spacing != current.line_spacing) {
+        let hu = round_hu(format.line_spacing);
+        diags.extend(rounding_diag("line_spacing", format.line_spacing, hu));
+        props.insert("lineSpacingType".into(), json!("Fixed"));
+        props.insert("lineSpacing".into(), json!(hu * 2));
+    }
+    props
 }
 
 /// Paragraph format fields that would not be written; the default format means "not given". `page_break_before` is
@@ -851,7 +973,7 @@ fn native_insert_index(section: &Section, ids: &IdMap, index: usize, para_count:
         }
         here
     };
-    if q == 0 { return Err(unsupported("Inserting before the first paragraph of an HWP section (which holds the section definition) is not supported")); }
+    if para_count == 0 { return Err(unsupported("The HWP section has no paragraph to insert before")); }
     Ok(q)
 }
 
@@ -918,40 +1040,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             let current = &fp.format;
             let native = native_para(core.document(), &at)?;
             let fmt = view::rhwp_para_fmt(core.document(), native.para_shape_id).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "Paragraph shape missing"))?;
-            let mut props = serde_json::Map::new();
-            if format.align != current.align {
-                let keep_distribute = format.align == "justify" && matches!(fmt.alignment, 4 | 5);
-                if !keep_distribute { props.insert("alignment".into(), json!(format.align)); }
-            }
-            for (key, want, have, name) in [("spacingBefore", format.space_before, current.space_before, "space_before"), ("spacingAfter", format.space_after, current.space_after, "space_after"), ("indent", format.indent, current.indent, "indent")] {
-                if want != have {
-                    let hu = round_hu(want);
-                    diags.extend(rounding_diag(name, want, hu));
-                    props.insert(key.into(), json!(hu * 2));
-                }
-            }
-            // Task 25: a percentage decides, written as Percent (100 is single spacing). Without one the pitch is the
-            // request: 0 is single spacing, written as Percent 100, and any other pitch is Fixed, also when a
-            // proportional paragraph has that pitch now. The native shape tells whether the spacing changes.
-            let native_percent = (fmt.line_spacing_type == 0).then_some(fmt.line_spacing);
-            let single = format.line_spacing_percent.is_none() && format.line_spacing == 0;
-            let percent_edit = match format.line_spacing_percent {
-                Some(p) => (native_percent != Some(i64::from(p))).then_some(i64::from(p)),
-                None if single => (native_percent != Some(100)).then_some(100),
-                None => None,
-            };
-            if let Some(p) = percent_edit {
-                props.insert("lineSpacingType".into(), json!("Percent"));
-                props.insert("lineSpacing".into(), json!(p));
-                if single {
-                    diags.push(Diagnostic { code: "hwp_line_spacing_mapped".into(), message: "Single line spacing is stored as 100% (proportional) in HWP".into(), node_id: Some(paragraph_id.clone()), blocking: false, params: Default::default() });
-                }
-            } else if !single && format.line_spacing_percent.is_none() && (current.line_spacing_percent.is_some() || format.line_spacing != current.line_spacing) {
-                let hu = round_hu(format.line_spacing);
-                diags.extend(rounding_diag("line_spacing", format.line_spacing, hu));
-                props.insert("lineSpacingType".into(), json!("Fixed"));
-                props.insert("lineSpacing".into(), json!(hu * 2));
-            }
+            let props = para_format_props(format, current, &fmt, true, paragraph_id, &mut diags);
             let _ = alignment_name(fmt.alignment);
             let mut edits = Vec::new();
             if !props.is_empty() { edits.push(NativeEdit::ParaFormat { at: at.clone(), props: Value::Object(props) }); }
@@ -1013,13 +1102,22 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                     designllm_flow::line_spacing::validate_percent(&np.format)?;
                     let (style, format) = inherited_shapes(core.document(), s, q);
                     let mut problems = run_problems(&np.runs, &style);
-                    problems.extend(format_problem(&np.id, &np.format, &format));
                     problems.extend(style_ref_problem(&np.id, np.style_ref.as_deref()));
                     if !problems.is_empty() { return Err(not_written(problems, &style)); }
+                    // The paragraph format the new paragraph gives is written on it as set_paragraph_format writes it, so a
+                    // paragraph shape of its own is appended when it differs from the preceding paragraph's.
+                    let preceding = core.document().sections[s].paragraphs.get(q.saturating_sub(1)).and_then(|p| view::rhwp_para_fmt(core.document(), p.para_shape_id));
+                    let d = ParagraphFormat::default();
+                    let given = (&np.format.align, np.format.space_before, np.format.space_after, np.format.line_spacing, np.format.indent, np.format.line_spacing_percent) != (&d.align, d.space_before, d.space_after, d.line_spacing, d.indent, d.line_spacing_percent);
+                    let format_props = match preceding {
+                        Some(fmt) if given => para_format_props(&np.format, &format, &fmt, np.format.line_spacing_percent.is_some() || np.format.line_spacing != 0, &np.id, &mut diags),
+                        _ => serde_json::Map::new(),
+                    };
                     let text: String = np.runs.iter().map(|r| r.text.as_str()).collect();
                     hwp_text_ok(&text)?;
                     let at = ParaAt { section: s, para: q, cell: None };
-                    let mut edits = vec![NativeEdit::InsertParagraph { section: s, para: q }];
+                    let mut edits = vec![if q == 0 { NativeEdit::InsertLeadingParagraph { section: s } } else { NativeEdit::InsertParagraph { section: s, para: q } }];
+                    if !format_props.is_empty() { edits.push(NativeEdit::ParaFormat { at: at.clone(), props: Value::Object(format_props) }); }
                     if !text.is_empty() { edits.push(NativeEdit::Text { at: at.clone(), offset: 0, delete: 0, text }); }
                     // The explicit page break is set on the new paragraph, as SetParagraphFormat sets it on an existing one.
                     if np.format.page_break_before { edits.push(NativeEdit::PageBreak { at }); }
@@ -1029,6 +1127,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                 }
                 FlowBlock::Table(t) => {
                     if t.rows.is_empty() || t.column_widths.is_empty() { return Err(DltError::invalid("A new table needs rows and column widths")); }
+                    if q == 0 { return Err(unsupported("A new table cannot be inserted before the first paragraph of an HWP section (which holds the section definition)")); }
                     let (style, format) = inherited_shapes(core.document(), s, q);
                     let mut problems: Vec<(Id, Vec<String>)> = Vec::new();
                     let table_fields = unwritten_style_fields(&t.style, &project::table_style());
@@ -1408,6 +1507,30 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             for c in &table.cells {
                 let want: u32 = widths[c.col as usize..(c.col + c.col_span) as usize].iter().sum();
                 if c.width != want { return Err(mismatch(format!("Cell ({},{}) width {} != {}", c.row, c.col, c.width, want))); }
+            }
+            Ok(())
+        }
+        NativeEdit::InsertLeadingParagraph { section } => {
+            same_other_sections_and_page(before, after, *section)?;
+            let (bs, as_) = (&before.sections[*section].paras, &after.sections[*section].paras);
+            if bs.is_empty() || as_.len() != bs.len() + 1 { return Err(mismatch("Paragraph count did not change as requested")); }
+            let old = &bs[0];
+            let (moved, kept): (Vec<view::CtrlView>, Vec<view::CtrlView>) = old.ctrls.iter().cloned().partition(|c| matches!(c.id.as_str(), "secd" | "cold"));
+            let (lead, rest) = (&as_[0], &as_[1]);
+            if !lead.text.is_empty() || !lead.marks.is_empty() || !lead.tables.is_empty() || !lead.pictures.is_empty() || lead.unverifiable.is_some() || lead.page_break {
+                return Err(mismatch("The new first paragraph is not an empty paragraph that holds the section definition"));
+            }
+            if lead.ctrls != moved { return Err(mismatch("The section definition did not move to the new first paragraph")); }
+            if rest.text != old.text || rest.ctrls != kept || rest.marks != old.marks || rest.styles != old.styles || rest.format != old.format
+                || rest.page_break != old.page_break || rest.tables != old.tables || rest.pictures != old.pictures || rest.unverifiable != old.unverifiable {
+                return Err(mismatch("Splitting the first paragraph changed its text, controls or format"));
+            }
+            for (k, pb) in bs.iter().enumerate().skip(1) {
+                let pa = &as_[k + 1];
+                if pb.text != pa.text || pb.ctrls != pa.ctrls || pb.marks != pa.marks || pb.styles != pa.styles || pb.format != pa.format
+                    || pb.page_break != pa.page_break || pb.pictures != pa.pictures || pb.tables != pa.tables || pb.unverifiable != pa.unverifiable {
+                    return Err(mismatch(format!("Paragraph {k} changed when a paragraph was inserted before the section's first one")));
+                }
             }
             Ok(())
         }
@@ -1875,5 +1998,155 @@ mod inline_object_role_tests {
         }
         println!("{} fixtures: {} controls, {} inline objects, {} unknown", files.len(), counts[0], counts[1], counts[2]);
         assert!(counts[1] > 0);
+    }
+}
+
+#[cfg(test)]
+mod font_face_replay_tests {
+    //! A font family set by an edit is registered again when the edit is replayed on a file reopened from disk.
+    use super::*;
+
+    fn id_mappings(bytes: &[u8]) -> Vec<i32> {
+        let h = inspect::open(bytes).unwrap();
+        let doc = h.records.get("/DocInfo").unwrap();
+        let m = doc.iter().find(|r| r.tag == inspect::TAG_ID_MAPPINGS).unwrap();
+        m.payload.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn replayed_face_is_registered_in_every_slot_and_saved() {
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_world.hwp")).unwrap();
+        let before = id_mappings(&bytes);
+        let mut replay = open_core(&bytes).unwrap();
+        let props: Value = serde_json::from_str(&char_format_json(&mut replay, &json!({"fontFace": "맑은 고딕", "fontId": 99})).unwrap()).unwrap();
+        assert!(props.get("fontFace").is_none());
+        let id = props["fontId"].as_i64().unwrap();
+        assert_eq!(id, i64::from(before[1]), "the new face follows the existing Hangul faces");
+        for slot in &replay.document().doc_info.font_faces { assert_eq!(slot[id as usize].name, "맑은 고딕"); }
+        let again: Value = serde_json::from_str(&char_format_json(&mut replay, &json!({"fontFace": "맑은 고딕"})).unwrap()).unwrap();
+        assert_eq!(again["fontId"].as_i64(), Some(id), "a face already in the document is reused");
+        let saved = rhwp::serializer::serialize_hwp_with_report(replay.document()).unwrap().into_bytes();
+        let after = id_mappings(&saved);
+        for k in 1..=7 { assert_eq!(after[k], before[k] + 1, "DocInfo language slot {k}"); }
+    }
+}
+
+#[cfg(test)]
+mod new_paragraph_format_tests {
+    //! A new paragraph whose alignment differs from the preceding paragraph's gets its own paragraph shape.
+    use super::*;
+
+    struct NoAssets;
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> { Err(DltError::invalid("no assets in this test")) }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> { Err(DltError::invalid("no assets in this test")) }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> { Err(DltError::invalid("no assets in this test")) }
+    }
+
+    fn hello_world() -> Vec<u8> { std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_world.hwp")).unwrap() }
+
+    #[test]
+    fn new_paragraph_with_another_alignment_gets_its_own_shape() {
+        let bytes = hello_world();
+        let mut plan = Plan::identity(&inspect::open(&bytes).unwrap());
+        let mut core = open_core(&bytes).unwrap();
+        let first = core.document().sections[0].paragraphs[0].para_shape_id;
+        assert_ne!(alignment_name(view::rhwp_para_fmt(core.document(), first).unwrap().alignment), "center", "the fixture's first paragraph must not be centred already");
+        apply_native(&mut core, &NativeEdit::InsertParagraph { section: 0, para: 1 }, &NoAssets, &mut plan).unwrap();
+        let at = ParaAt { section: 0, para: 1, cell: None };
+        apply_native(&mut core, &NativeEdit::ParaFormat { at, props: json!({"alignment": "center"}) }, &NoAssets, &mut plan).unwrap();
+        let doc = core.document();
+        let own = doc.sections[0].paragraphs[1].para_shape_id;
+        assert_ne!(own, first, "the new paragraph has a shape of its own");
+        assert_eq!(alignment_name(view::rhwp_para_fmt(doc, own).unwrap().alignment), "center");
+        assert_eq!(doc.sections[0].paragraphs[0].para_shape_id, first, "the preceding paragraph keeps its shape");
+        assert!(plan.docinfo_append.contains(&inspect::TAG_PARA_SHAPE), "the appended paragraph shape is declared to the guard");
+    }
+
+    #[test]
+    fn a_pitch_that_is_not_given_keeps_the_paragraph_spacing() {
+        let bytes = hello_world();
+        let core = open_core(&bytes).unwrap();
+        let doc = core.document();
+        let id = doc.sections[0].paragraphs[0].para_shape_id;
+        let fmt = view::rhwp_para_fmt(doc, id).unwrap();
+        let current = project::paragraph_format_of(doc, id, 1000);
+        let mut wanted = current.clone();
+        wanted.align = "center".into();
+        let node = String::from("p");
+        let mut diags = Vec::new();
+        let not_given = para_format_props(&wanted, &current, &fmt, false, &node, &mut diags);
+        assert_eq!(not_given.get("alignment"), Some(&json!("center")));
+        assert!(!not_given.contains_key("lineSpacingType") && !not_given.contains_key("lineSpacing"));
+    }
+}
+
+#[cfg(test)]
+mod leading_paragraph_tests {
+    //! A paragraph inserted before a section's first paragraph takes the section definition, as Hangul lays it out.
+    use super::*;
+
+    struct NoAssets;
+    impl AssetStore for NoAssets {
+        fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> { Err(DltError::invalid("no assets in this test")) }
+        fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> { Err(DltError::invalid("no assets in this test")) }
+        fn lookup(&self, _: &str) -> DltResult<AssetRef> { Err(DltError::invalid("no assets in this test")) }
+    }
+
+    /// Applies one edit and runs the intent check that the translation runs after each native edit.
+    fn apply_checked(core: &mut Core, plan: &mut Plan, edit: &NativeEdit) -> DltResult<()> {
+        let before = view::rhwp_view(core.document());
+        apply_native(core, edit, &NoAssets, plan)?;
+        let after = view::rhwp_view(core.document());
+        check_intent(edit, &before, &after, core.document(), plan)
+    }
+
+    #[test]
+    fn the_section_definition_moves_to_the_new_first_paragraph() {
+        let bytes = std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/hello_world.hwp")).unwrap();
+        let original = inspect::open(&bytes).unwrap();
+        let mut plan = Plan::identity(&original);
+        let mut core = open_core(&bytes).unwrap();
+        let old_text = core.document().sections[0].paragraphs[0].text.clone();
+        apply_checked(&mut core, &mut plan, &NativeEdit::InsertLeadingParagraph { section: 0 }).unwrap();
+        apply_checked(&mut core, &mut plan, &NativeEdit::Text { at: ParaAt { section: 0, para: 0, cell: None }, offset: 0, delete: 0, text: "새 문단".into() }).unwrap();
+        let doc = core.document();
+        assert_eq!(doc.sections[0].paragraphs[0].text, "새 문단");
+        assert_eq!(doc.sections[0].paragraphs[1].text, old_text);
+        let views = view::rhwp_view(doc);
+        assert!(views.sections[0].paras[0].ctrls.iter().any(|c| c.id == "secd"), "the new first paragraph holds the section definition");
+        assert!(!views.sections[0].paras[1].ctrls.iter().any(|c| c.id == "secd"), "the old text no longer holds it");
+        let saved = rhwp::serializer::serialize_hwp_with_report(doc).unwrap().into_bytes();
+        let output = inspect::open(&saved).unwrap();
+        let report = crate::guard::check(&original, &output, &plan);
+        assert!(report.diagnostics.iter().all(|d| !d.blocking), "{:?}", report.diagnostics);
+        // Without the declared move the same output is a change to the original first paragraph.
+        plan.section_defs_moved.clear();
+        let report = crate::guard::check(&original, &output, &plan);
+        assert!(report.diagnostics.iter().any(|d| d.blocking), "the guard refuses a section definition that moved without being declared");
+    }
+    #[test]
+    fn a_leading_insert_keeps_every_cell_width_of_a_table_in_the_first_paragraph() {
+        let (bytes, _) = crate::table_structure::tests::fixture(2, 3, None);
+        let original = inspect::open(&bytes).unwrap();
+        let mut plan = Plan::identity(&original);
+        let mut core = open_core(&bytes).unwrap();
+        let table = core.document().sections[0].paragraphs[0].controls.iter().position(|c| matches!(c, Control::Table(_))).unwrap();
+        set_table_wrap(&mut core, 0, 0, table, "TopAndBottom").unwrap();
+        assert!(!leading_wrap_tables(core.document(), 0).unwrap().is_empty(), "the table takes the wrap path of a leading insert");
+        let widths = |doc: &rhwp::model::document::Document| -> Vec<i64> {
+            doc.sections[0].paragraphs.iter().flat_map(|p| p.controls.iter()).filter_map(|c| match c {
+                Control::Table(t) => Some(t.cells.iter().map(|cell| i64::from(cell.width)).collect::<Vec<i64>>()),
+                _ => None,
+            }).flatten().collect()
+        };
+        let before = widths(core.document());
+        apply_native(&mut core, &NativeEdit::InsertLeadingParagraph { section: 0 }, &NoAssets, &mut plan).unwrap();
+        let saved = rhwp::serializer::serialize_hwp_with_report(core.document()).unwrap().into_bytes();
+        let back = open_core(&saved).unwrap();
+        let after = widths(back.document());
+        assert_eq!(before.len(), 6, "the fixture has a 2 x 3 table");
+        assert!(after.iter().all(|w| *w > 0), "a cell width is 0 after the leading insert: {after:?}");
+        assert_eq!(after, before);
     }
 }

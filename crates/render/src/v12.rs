@@ -35,6 +35,7 @@ fn gradient_ok(g: &Gradient) -> bool {
 fn unsupported_names(style: &Style, kind: &str) -> Vec<String> {
     let mut names = Vec::new();
     let mut add = |f: StyleField| names.push(format!("style.{}", f.name()));
+    if style.baseline.is_some() { add(StyleField::Baseline); }
     if kind != "line" {
         if style.stroke_start.is_some() { add(StyleField::StrokeStart); }
         if style.stroke_end.is_some() { add(StyleField::StrokeEnd); }
@@ -49,7 +50,6 @@ fn unsupported_names(style: &Style, kind: &str) -> Vec<String> {
             if style.gradient.is_some() { add(StyleField::Gradient); }
             if !style.shadows.is_empty() { add(StyleField::Shadows); }
         }
-        "path" => if !style.shadows.is_empty() { add(StyleField::Shadows); },
         // An image style draws opacity, corner radius and shadows only; it has no paint or stroke of its own.
         "image" => {
             if style.gradient.is_some() { add(StyleField::Gradient); }

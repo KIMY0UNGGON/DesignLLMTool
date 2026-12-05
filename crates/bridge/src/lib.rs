@@ -16,6 +16,7 @@ pub mod catalog;
 pub mod client;
 pub mod frame;
 pub mod home;
+pub mod live_view;
 pub mod manual;
 pub mod mcp;
 pub mod operation_exposure;

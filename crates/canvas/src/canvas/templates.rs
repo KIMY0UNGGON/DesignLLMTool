@@ -1342,6 +1342,7 @@ mod tests {
             size: Size { width: px(200), height: px(200) },
             primitives: vec![button_shape],
             source_map: vec![],
+            node_transforms: Vec::new(),
         };
         let scene = RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: BTreeMap::new(), links: vec![] };
         // A 20 × 20 px button: the touch rule measures it in CSS px.
@@ -1402,6 +1403,7 @@ mod tests {
             size: Size { width: px(200), height: px(200) },
             primitives: vec![text_primitive],
             source_map: vec![],
+            node_transforms: Vec::new(),
         };
         let scene = RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: BTreeMap::new(), links: vec![] };
         let doc = document("p", px(200), px(200), vec![leaf("t", NodeKind::Text, px_rect(0, 0, 40, 12), text_style(px(12), "#FFFFFF", false, "left"), "Hi", None)]);

@@ -12,6 +12,8 @@
 //! - `Table.column_widths` is the grid; cells use HTML spans (covered positions have no cell).
 //! - Block images use `bounds.width/height`, aligned by `style.align`; too large images are
 //!   scaled to fit with a diagnostic.
+//! - A paragraph of form feeds (U+000C) only is a page break: an empty line, then a new page for each break.
+//! - A form feed (U+000C) inside a paragraph ends its line; the next line starts a new page.
 //! - Each section starts on a new page. A paragraph with `format.page_break_before` starts a new page too, unless
 //!   nothing is placed on the current page yet; its space before is dropped there, as after an automatic move.
 //!   Such a flag in a table cell has no effect. Text-only table rows may split at line boundaries.
@@ -51,7 +53,23 @@ pub fn layout_flow(document: &FlowDocument, context: &EngineContext<'_>) -> DltR
 /// [`layout_flow`] with the hyperlinks of text ranges (see `text_links`). A span with an empty range or with a URL that
 /// `check_interaction_url` refuses gives no link region.
 pub fn layout_flow_with_links(document: &FlowDocument, links: &[TextLinkSpan], context: &EngineContext<'_>) -> DltResult<RenderScene> {
-    layout_flow_folding(document, links, Folding::Off, context)
+    layout_flow_folding(document, links, Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), false, false, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, context)
+}
+
+/// A picture inside a text line (DOCX: an inline picture of a paragraph with text). Its protected run is laid out as a box
+/// of `width` by `height` (EMU) that sits on the baseline, and the picture is drawn in that box.
+#[derive(Debug, Clone)]
+pub struct InlinePicture {
+    pub width: i64,
+    pub height: i64,
+    pub asset: AssetRef,
+}
+
+/// DOCX: the marker of a list paragraph, a bullet glyph or a number, with the font it is drawn in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListMarker {
+    pub text: String,
+    pub style: Style,
 }
 
 /// Readings of the model that differ between source formats. The default is the DOCX and HWP reading: Word draws an
@@ -63,6 +81,50 @@ pub struct LayoutOptions<'a> {
     /// so they start the page and take no line. Every other paragraph, and every paragraph when this is `None`, keeps
     /// its line.
     pub page_break_carriers: Option<&'a HashSet<&'a str>>,
+    /// DOCX: the left indent (EMU) of paragraphs by id, which the model does not keep. With it a first line starts at the
+    /// left indent plus `ParagraphFormat::indent` and the following lines at the left indent, as Word places them. A
+    /// paragraph missing from the map keeps the model's `indent` alone.
+    pub left_indents: Option<&'a BTreeMap<Id, i64>>,
+    /// DOCX: the pictures inside text lines by the id of their protected run ([`InlinePicture`]). Such a run is drawn as its
+    /// picture instead of a placeholder box, takes the picture's width, and its line grows to the picture's height.
+    pub inline_pictures: Option<&'a BTreeMap<Id, InlinePicture>>,
+    /// DOCX: the floating anchors by the id of their protected run. Such a run takes no inline width (Word places an
+    /// anchored object without advancing the line); its placeholder stays at the pen position, where the object is drawn.
+    pub zero_advance: Option<&'a BTreeSet<Id>>,
+    /// DOCX: the list markers by paragraph id ([`ListMarker`]). The marker hangs at the first line's start, and the
+    /// first line's text starts after it (never before the left indent).
+    pub list_markers: Option<&'a BTreeMap<Id, ListMarker>>,
+    /// HWP: the line model of Hangul. A line is as tall as its font size at 100 percent, or as its spacing percentage (or
+    /// fixed pitch) of it; its text sits at 85 percent of the font size from the line top and the extra spacing is added
+    /// below the text. In a table cell the spacing below the last line is not counted. Off, a line is measured from the
+    /// font's own ascent and descent, which the other formats use.
+    pub hangul_lines: bool,
+    /// DOCX, Word's spacing model: the extra leading of a multiple line spacing (`ParagraphFormat::line_spacing_percent`) lies
+    /// below the text, so the first baseline stays where a single line puts it, and the page fit does not count it after the
+    /// last line; the space after a paragraph and the space before the next one are not added but the larger of the two is used.
+    /// Off, the extra leading is split evenly above and below, and the two spaces add up.
+    pub word_spacing: bool,
+    /// DOCX: the bottom margin of the first page of each section, by section id, where that page's footer makes its body end
+    /// at another height than the other pages (Word's footer rule). A section missing from the map keeps its bottom margin.
+    pub first_page_bottoms: Option<&'a BTreeMap<Id, i64>>,
+    /// The height in EMU of the note area each note reference adds to its page, by the id of the run that shows the reference
+    /// (DOCX footnotes). A line that shows a reference is placed only where its note fits above the body.
+    pub note_heights: Option<&'a BTreeMap<Id, i64>>,
+    /// The height in EMU of the separator above the notes of a page; it is counted once for each page that has notes.
+    pub note_separator: i64,
+    /// HWP: the frame of each table by its id ([`TableInsets`]). A table missing from the map keeps the default cell inset
+    /// and no outer margin.
+    pub table_insets: Option<&'a BTreeMap<Id, TableInsets>>,
+}
+
+/// The frame of one table in a Hangul document ([`LayoutOptions::table_insets`]): the inset of its cell text and its outer
+/// margin, in EMU. The left and top margins move the table; the top and bottom margins add space above and below it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TableInsets {
+    pub cell_padding_x: i64,
+    pub outside_left: i64,
+    pub outside_top: i64,
+    pub outside_bottom: i64,
 }
 
 /// Which page-break carriers take no line.
@@ -75,37 +137,74 @@ enum Folding<'a> {
 /// [`layout_flow_with_links`] with the readings of `options`.
 pub fn layout_flow_with_options(document: &FlowDocument, links: &[TextLinkSpan], options: LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<RenderScene> {
     let folding = options.page_break_carriers.map_or(Folding::Off, Folding::Listed);
-    layout_flow_folding(document, links, folding, context)
+    let no_indents = BTreeMap::new();
+    let no_pictures = BTreeMap::new();
+    let no_anchors = BTreeSet::new();
+    let no_markers = BTreeMap::new();
+    let no_insets = BTreeMap::new();
+    let no_bottoms = BTreeMap::new();
+    let no_notes = BTreeMap::new();
+    layout_flow_folding(document, links, folding, options.left_indents.unwrap_or(&no_indents), options.inline_pictures.unwrap_or(&no_pictures), options.zero_advance.unwrap_or(&no_anchors), options.list_markers.unwrap_or(&no_markers), options.hangul_lines, options.word_spacing, options.table_insets.unwrap_or(&no_insets), options.first_page_bottoms.unwrap_or(&no_bottoms), options.note_heights.unwrap_or(&no_notes), options.note_separator, context)
 }
 
 /// HWPX: [`layout_flow_with_links`] where the page-break carriers in `folded` take no line
 /// ([`LayoutOptions::page_break_carriers`]).
 pub fn layout_flow_with_carriers(document: &FlowDocument, links: &[TextLinkSpan], folded: &HashSet<&str>, context: &EngineContext<'_>) -> DltResult<RenderScene> {
-    layout_flow_folding(document, links, Folding::Listed(folded), context)
+    layout_flow_folding(document, links, Folding::Listed(folded), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), false, false, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, context)
 }
 
-fn layout_flow_folding(document: &FlowDocument, links: &[TextLinkSpan], folding: Folding<'_>, context: &EngineContext<'_>) -> DltResult<RenderScene> {
+fn layout_flow_folding(document: &FlowDocument, links: &[TextLinkSpan], folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, hangul_lines: bool, word_spacing: bool, table_insets: &BTreeMap<Id, TableInsets>, first_page_bottoms: &BTreeMap<Id, i64>, note_heights: &BTreeMap<Id, i64>, note_separator: i64, context: &EngineContext<'_>) -> DltResult<RenderScene> {
     // Contract v1.2 content is refused, not laid out without it (P0).
-    crate::guard::refuse_v12("Flow layouts", crate::guard::document_v12(document).into_iter().map(|f| (None, f)).collect())?;
+    crate::guard::refuse_v12("Flow layouts", crate::guard::document_v12_except_run_decorations(document).into_iter().map(|f| (None, f)).collect())?;
     let mut text_links: BTreeMap<Id, Vec<TextLinkSpan>> = BTreeMap::new();
     for span in links.iter().filter(|s| s.start < s.end && check_interaction_url(&s.url).is_ok()) {
         text_links.entry(span.paragraph_id.clone()).or_default().push(span.clone());
     }
-    layout_document(document, context.renderer, text_links, folding)
+    layout_document_lines(document, context.renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, hangul_lines, word_spacing, table_insets, first_page_bottoms, note_heights, note_separator)
 }
 
-/// The layout of `document` after its v1.2 content has been refused (see [`layout_flow`]).
-fn layout_document(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>) -> DltResult<RenderScene> {
+/// The layout of `document` after its v1.2 content has been refused (see [`layout_flow`]). The tests use it; the
+/// layout itself goes through [`layout_document_with`].
+#[cfg(test)]
+fn layout_document(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>) -> DltResult<RenderScene> {
+    layout_document_with(document, renderer, text_links, folding, left_indents, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new())
+}
+
+/// [`layout_document`] with the pictures inside text lines ([`LayoutOptions::inline_pictures`]).
+#[cfg(test)]
+fn layout_document_with(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>) -> DltResult<RenderScene> {
+    layout_document_lines(document, renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, false, false, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0)
+}
+
+/// [`layout_document_with`] with the Hangul line model on or off ([`LayoutOptions::hangul_lines`]).
+fn layout_document_lines(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, hangul_lines: bool, word_spacing: bool, table_insets: &BTreeMap<Id, TableInsets>, first_page_bottoms: &BTreeMap<Id, i64>, note_heights: &BTreeMap<Id, i64>, note_separator: i64) -> DltResult<RenderScene> {
     let mut link_targets = BTreeMap::new();
     for section in &document.sections { open_url_targets(&section.blocks, &mut link_targets)?; }
-    let mut l = Layouter { renderer, pages: Vec::new(), diagnostics: Vec::new(), seen: BTreeSet::new(), sections: Vec::new(), depth: 0, links: Vec::new(), link_targets, text_links, folding };
+    let mut l = Layouter { renderer, pages: Vec::new(), diagnostics: Vec::new(), seen: BTreeSet::new(), sections: Vec::new(), depth: 0, links: Vec::new(), link_targets, text_links, folding, left_indents: left_indents.clone(), inline_pictures: inline_pictures.clone(), zero_advance: zero_advance.clone(), list_markers: list_markers.clone(), hangul_lines, word_spacing, table_insets: table_insets.clone(), columns: Vec::new(), last_cursor: None, first_page_bottoms: first_page_bottoms.clone(), note_heights: note_heights.clone(), note_separator, page_notes: 0, page_has_notes: false, first_page: None };
     if document.sections.is_empty() {
         l.diag("empty_document", "The document has no sections; one blank page is shown", None, false);
         let setup = PageSetup::default();
         l.new_page("empty", setup.size);
     }
-    for section in &document.sections { l.section(section)?; }
+    for (index, section) in document.sections.iter().enumerate() {
+        let next_continuous = document.sections.get(index + 1).is_some_and(|next| next.setup.section_break == SectionBreak::Continuous);
+        l.section(section, next_continuous)?;
+    }
     Ok(l.finish())
+}
+
+/// The number of page breaks of a paragraph that holds nothing else: each form feed (U+000C) is one. The flow layout breaks the
+/// page for each one, after an empty line (see `Layouter::place_page_breaks`). `None` for any other block.
+fn page_break_count(block: &FlowBlock) -> Option<usize> {
+    let FlowBlock::Paragraph(paragraph) = block else { return None };
+    let mut breaks = 0;
+    for run in &paragraph.runs {
+        if run.protected || !run.text.chars().all(|c| c == '\u{000C}') {
+            return None;
+        }
+        breaks += run.text.chars().count();
+    }
+    (breaks > 0).then_some(breaks)
 }
 
 /// Whether `blocks[index]` is a page-break carrier: a paragraph with `page_break_before` and no content, right in
@@ -140,6 +239,11 @@ pub fn face_identity(face: &FontFaceRef) -> String {
 #[derive(Default)]
 struct Unit {
     height: i64,
+    /// Hangul line model: the spacing below the text of a line, which a table cell does not count after its last line.
+    trailing: i64,
+    /// DOCX: the extra leading of a multiple line spacing, which lies below the text. The page fit does not count it after
+    /// the last line of a page (Word fits a line whose extra space falls past the bottom margin).
+    fit_slack: i64,
     gap_before: i64,
     gap_after: i64,
     items: Vec<Primitive>,
@@ -150,6 +254,8 @@ struct Unit {
     outline: Option<TableOutline>,
     /// Link rectangles of hyperlinked text in the unit (see `line_unit`).
     text_links: Vec<TextLink>,
+    /// The line ends with a form feed (U+000C): a new page starts after this unit is placed (see `place`).
+    page_break_after: bool,
 }
 
 /// The link rectangle of a hyperlinked text range on one line, with the paragraph it belongs to and the URL.
@@ -173,7 +279,8 @@ enum Piece { Unit(Unit), Row(RowSplit) }
 fn row_unit(table_id: &str, style: &Style, cells: Vec<CellLayout>, height: i64, outline: TableOutline) -> Unit {
     let mut unit = Unit { height, blocks: vec![table_id.to_string()], outline: Some(outline), ..Default::default() };
     for mut cell in cells {
-        unit.items.push(Primitive::Shape { node_id: cell.id, bounds: cell.bounds, shape: "rect".into(), style: style.clone() });
+        let cell_style = table_cell_style(style, cell.fill.as_deref());
+        unit.items.push(Primitive::Shape { node_id: cell.id, bounds: cell.bounds, shape: "rect".into(), style: cell_style });
         unit.items.append(&mut cell.items);
         unit.regions.append(&mut cell.regions);
         unit.text_links.append(&mut cell.text_links);
@@ -182,10 +289,35 @@ fn row_unit(table_id: &str, style: &Style, cells: Vec<CellLayout>, height: i64, 
 }
 
 /// `text_lines` holds the line top of each text item in `items`, in order (see `split_table_row`).
-struct Column { height: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, text_lines: Vec<i64>, text_links: Vec<TextLink> }
+struct Column { height: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, text_lines: Vec<i64>, text_links: Vec<TextLink>, trailing: i64 }
 
-/// `text_lines` holds the line top of each text item in `items`, in order, in row coordinates.
-struct CellLayout { id: Id, bounds: Rect, content_end: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, text_lines: Vec<i64>, text_links: Vec<TextLink> }
+/// `text_lines` holds the line top of each text item in `items`, in order, in row coordinates. `pad_top` is the cell's top inset
+/// (where its first line may start) and `fill` its background colour, when it has one.
+struct CellLayout { id: Id, bounds: Rect, content_end: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, text_lines: Vec<i64>, text_links: Vec<TextLink>, pad_top: i64, fill: Option<String> }
+
+/// The space inside one cell on each side, in EMU.
+#[derive(Clone, Copy)]
+struct CellInsets { top: i64, bottom: i64, left: i64, right: i64 }
+
+/// A cell's own padding where it has one (DOCX cell margins), else the table default: `default_x` on the sides, `CELL_PADDING_Y`
+/// on top and bottom. `rule` is the width of the table border: half of it lies above the content and half below.
+fn cell_insets(cell: &TableCell, default_x: i64, rule: i64) -> CellInsets {
+    let padding = &cell.padding;
+    CellInsets {
+        top: padding.top.unwrap_or(CELL_PADDING_Y) + rule / 2,
+        bottom: padding.bottom.unwrap_or(CELL_PADDING_Y) + rule - rule / 2,
+        left: padding.left.unwrap_or(default_x),
+        right: padding.right.unwrap_or(default_x),
+    }
+}
+
+/// The border style of a table cell: the table style, with the cell's own background when it has one.
+fn table_cell_style(table: &Style, fill: Option<&str>) -> Style {
+    match fill {
+        Some(fill) => Style { fill: fill.to_string(), ..table.clone() },
+        None => table.clone(),
+    }
+}
 
 #[derive(Default)]
 struct Extents { order: Vec<(usize, Id)>, rects: HashMap<(usize, Id), Rect> }
@@ -227,9 +359,9 @@ fn cell_lines(cell: &CellLayout) -> Vec<(i64, i64)> {
 /// The spans of one cell's content that successive fragments of a row hold. Each span ends after a whole line: the first span has
 /// room `first`, the others `room`. The last span also takes the trailing space of the content when that fits, so no span holds
 /// only space. None when a line fits no span.
-fn cell_ranges(lines: &[(i64, i64)], content_end: i64, first: i64, room: i64) -> Option<Vec<(i64, i64)>> {
+fn cell_ranges(lines: &[(i64, i64)], content_end: i64, pad_top: i64, first: i64, room: i64) -> Option<Vec<(i64, i64)>> {
     let mut ranges = Vec::new();
-    let (mut start, mut next, mut span) = (CELL_PADDING_Y, 0, first);
+    let (mut start, mut next, mut span) = (pad_top, 0, first);
     while next < lines.len() {
         let limit = start.saturating_add(span);
         let fit = next + lines[next..].partition_point(|&(_, bottom)| bottom <= limit);
@@ -258,10 +390,10 @@ fn table_row_breaks(cells: &[CellLayout], height: i64, inset: i64, first_room: i
     for cell in cells {
         let lines = cell_lines(cell);
         has_lines |= !lines.is_empty();
-        if lines.iter().any(|&(top, bottom)| top < CELL_PADDING_Y || bottom > cell.content_end) {
+        if lines.iter().any(|&(top, bottom)| top < cell.pad_top || bottom > cell.content_end) {
             return None;
         }
-        parts.push(cell_ranges(&lines, cell.content_end, first, span)?);
+        parts.push(cell_ranges(&lines, cell.content_end, cell.pad_top, first, span)?);
     }
     has_lines.then_some(parts)
 }
@@ -353,9 +485,10 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>]) -> Vec<(Unit, bool)
             link_parts[page].push(link);
         }
 
+        let cell_style = table_cell_style(&style, cell.fill.as_deref());
         for (page, unit) in units.iter_mut().enumerate() {
             let bounds = Rect { x: cell.bounds.x, y: 0, width: cell.bounds.width, height: unit.height };
-            unit.items.push(Primitive::Shape { node_id: cell.id.clone(), bounds, shape: "rect".into(), style: style.clone() });
+            unit.items.push(Primitive::Shape { node_id: cell.id.clone(), bounds, shape: "rect".into(), style: cell_style.clone() });
             unit.regions.push(SourceRegion { node_id: cell.id.clone(), bounds, logical_range: None, grapheme_rects: vec![] });
             if page < ranges.len() {
                 unit.items.append(&mut item_parts[page]);
@@ -376,7 +509,37 @@ fn split_row(row: RowSplit, first_room: i64, room: i64) -> Result<Vec<(Unit, boo
     }
 }
 
-struct Cursor { y: i64, pending_gap: i64, has_content: bool, after_break: bool }
+/// Where the next unit goes. `column` is the text column of the section the cursor is in (0 for a section with one column).
+struct Cursor { y: i64, pending_gap: i64, has_content: bool, after_break: bool, column: usize }
+
+/// Page columns a section can have (DOCX allows 13).
+const MAX_COLUMNS: u32 = 13;
+
+/// A paragraph with no text and no protected run (an object or field), so it shows nothing.
+fn is_empty_paragraph(block: &FlowBlock) -> bool {
+    matches!(block, FlowBlock::Paragraph(p) if p.runs.iter().all(|run| run.text.is_empty() && !run.protected))
+}
+
+/// The text columns of a section as (x offset, width) from the content left, in EMU. A section with one column has no entries.
+fn column_grid(content_width: i64, columns: &Columns) -> Vec<(i64, i64)> {
+    let count = i64::from(columns.count.clamp(1, MAX_COLUMNS));
+    if count == 1 {
+        return Vec::new();
+    }
+    if !columns.equal_width && columns.widths.len() == count as usize {
+        let mut grid = Vec::with_capacity(columns.widths.len());
+        let mut x = 0;
+        for (index, width) in columns.widths.iter().enumerate() {
+            let width = (*width).max(1);
+            grid.push((x, width));
+            x += width + columns.spacings.get(index).copied().unwrap_or(0).max(0);
+        }
+        return grid;
+    }
+    let spacing = columns.spacing.max(0);
+    let width = ((content_width - spacing * (count - 1)) / count).max(1);
+    (0..count).map(|index| (index * (width + spacing), width)).collect()
+}
 
 struct Layouter<'r> {
     renderer: &'r dyn RenderProvider,
@@ -392,9 +555,71 @@ struct Layouter<'r> {
     /// The accepted hyperlink spans of each paragraph, by paragraph id (see `layout_flow_with_links`).
     text_links: BTreeMap<Id, Vec<TextLinkSpan>>,
     folding: Folding<'r>,
+    /// Left indents of paragraphs by id ([`LayoutOptions::left_indents`]).
+    left_indents: BTreeMap<Id, i64>,
+    /// Pictures inside text lines by the id of their protected run ([`LayoutOptions::inline_pictures`]).
+    inline_pictures: BTreeMap<Id, InlinePicture>,
+    /// Protected runs that take no inline width, by id ([`LayoutOptions::zero_advance`]).
+    zero_advance: BTreeSet<Id>,
+    /// List markers by paragraph id ([`LayoutOptions::list_markers`]).
+    list_markers: BTreeMap<Id, ListMarker>,
+    /// Hangul line model ([`LayoutOptions::hangul_lines`]).
+    hangul_lines: bool,
+    /// DOCX: the extra leading of a multiple line spacing goes below the text ([`LayoutOptions::word_spacing`]).
+    word_spacing: bool,
+    /// Table frames by table id ([`LayoutOptions::table_insets`]).
+    table_insets: BTreeMap<Id, TableInsets>,
+    /// The text columns of the section being laid out, as (x offset, width) from the content left; empty for one column.
+    columns: Vec<(i64, i64)>,
+    /// Where the last section stopped, for a continuous section that starts on the same page.
+    last_cursor: Option<Cursor>,
+    /// The bottom margin of the first page of each section, by section id ([`LayoutOptions::first_page_bottoms`]).
+    first_page_bottoms: BTreeMap<Id, i64>,
+    /// The note area each note reference adds to its page, by run id ([`LayoutOptions::note_heights`]).
+    note_heights: BTreeMap<Id, i64>,
+    /// The separator above the notes of a page ([`LayoutOptions::note_separator`]).
+    note_separator: i64,
+    /// The room the notes placed on the current page take at its bottom, its separator included.
+    page_notes: i64,
+    /// Whether a note is placed on the current page yet (its separator is counted with the first one).
+    page_has_notes: bool,
+    /// The page the section being laid out starts on, with its content area when that page's bottom differs.
+    first_page: Option<(usize, Rect)>,
 }
 
-struct RunShape { display: String, placeholder: bool, shaped: ShapedText, bounds: Vec<usize> }
+/// The style a run is drawn with, and the height its glyphs are raised above the line baseline (EMU, negative lowers).
+/// A superscript run is drawn at two thirds of its font size and raised by a third of it; a subscript run is drawn at
+/// two thirds and lowered by a sixth. These ratios are not calibrated against Word. Any other run is drawn as it is.
+fn baseline_draw(style: &Style) -> (Style, i64) {
+    let Some(placement) = style.baseline else { return (style.clone(), 0) };
+    let size = style.font_size;
+    let raise = match placement {
+        designllm_contracts::TextBaseline::Superscript => size / 3,
+        designllm_contracts::TextBaseline::Subscript => -(size / 6),
+    };
+    let drawn = Style { font_size: size * 2 / 3, baseline: None, ..style.clone() };
+    (drawn, raise)
+}
+
+struct RunShape { display: String, placeholder: bool, shaped: ShapedText, bounds: Vec<usize>, picture: Option<InlinePicture>, zero_advance: bool, raise: i64 }
+
+/// Hangul line metrics ([`LayoutOptions::hangul_lines`]): the ascent and descent of a line from its runs. A run is as tall as
+/// its font size, 85 percent of it above the base line; a raised or lowered run moves by its raise.
+fn hangul_metrics(p: &Paragraph, metric_runs: &[usize], runs: &[RunShape]) -> (i64, i64) {
+    let default_size = Style::default().font_size;
+    if metric_runs.is_empty() {
+        let up = default_size * 85 / 100;
+        return (up, default_size - up);
+    }
+    let (mut asc, mut desc) = (0i64, 0i64);
+    for &r in metric_runs {
+        let size = p.runs.get(r).map_or(default_size, |run| run.style.font_size);
+        let up = size * 85 / 100;
+        asc = asc.max(up + runs[r].raise);
+        desc = desc.max(size - up - runs[r].raise);
+    }
+    (asc, desc)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind { Text, Space, Tab, Break, Atom }
@@ -429,7 +654,9 @@ impl<'r> Layouter<'r> {
     fn new_page(&mut self, section_id: &str, size: Size) {
         let index = self.pages.len() as u32;
         let local = self.pages.iter().filter(|p| p.id.starts_with(&format!("{section_id}/page/"))).count();
-        self.pages.push(RenderPage { id: format!("{section_id}/page/{local}"), page_index: index, size, primitives: vec![], source_map: vec![] });
+        self.pages.push(RenderPage { id: format!("{section_id}/page/{local}"), page_index: index, size, primitives: vec![], source_map: vec![], node_transforms: Vec::new() });
+        self.page_notes = 0;
+        self.page_has_notes = false;
     }
 
     fn finish(self) -> RenderScene {
@@ -463,7 +690,9 @@ impl<'r> Layouter<'r> {
         Ok(shaped)
     }
 
-    fn section(&mut self, section: &Section) -> DltResult<()> {
+    /// Lays out one section. `next_continuous` says the next section starts on the same page: then an empty paragraph that ends
+    /// this section (the paragraph holding its break) takes no height, as Word draws it.
+    fn section(&mut self, section: &Section, next_continuous: bool) -> DltResult<()> {
         let setup = match page_setup_problem(&section.setup) {
             Some(problem) => {
                 self.diag("invalid_page_setup", format!("{problem}; the default A4 setup is used for display"), Some(section.id.clone()), true);
@@ -472,29 +701,140 @@ impl<'r> Layouter<'r> {
             None => section.setup.clone(),
         };
         let content = Rect { x: setup.margin_left, y: setup.margin_top, width: setup.size.width - setup.margin_left - setup.margin_right, height: setup.size.height - setup.margin_top - setup.margin_bottom };
-        let first_page = self.pages.len();
-        self.new_page(&section.id, setup.size);
-        let mut cursor = Cursor { y: content.y, pending_gap: 0, has_content: false, after_break: false };
+        self.columns = column_grid(content.width, &setup.columns);
+        // A continuous section starts on the page where the previous section stopped; any other section starts a new page.
+        let continuous = setup.section_break == SectionBreak::Continuous && self.last_cursor.is_some();
+        let first_page = if continuous { self.pages.len() - 1 } else { self.pages.len() };
+        let mut cursor = match self.last_cursor.take() {
+            Some(cursor) if continuous => Cursor { column: 0, ..cursor },
+            _ => {
+                self.start_section_page(&section.id, setup.size, setup.section_break);
+                Cursor { y: content.y, pending_gap: 0, has_content: false, after_break: false, column: 0 }
+            }
+        };
+        // The first page of the section may have its own bottom margin (see `first_page_bottoms`).
+        self.first_page = match self.first_page_bottoms.get(&section.id) {
+            Some(bottom) if !continuous => Some((self.pages.len() - 1, Rect { height: setup.size.height - setup.margin_top - bottom, ..content })),
+            _ => None,
+        };
         let mut extents = Extents::default();
         for (block_index, block) in section.blocks.iter().enumerate() {
+            if let Some(breaks) = page_break_count(block) {
+                self.place_page_breaks(block, breaks, &mut cursor, content, &section.id, setup.size, &mut extents)?;
+                continue;
+            }
             let starts_page = matches!(block, FlowBlock::Paragraph(p) if p.format.page_break_before);
             let carrier = is_page_break_carrier(&section.blocks, block_index)
                 && match (self.folding, block) {
                     (Folding::Listed(ids), FlowBlock::Paragraph(p)) => ids.contains(p.id.as_str()),
                     _ => false,
                 };
-            for (index, piece) in self.block_pieces(block, content.width, Some(content.height))?.into_iter().enumerate() {
+            let vanishing = next_continuous && block_index + 1 == section.blocks.len() && is_empty_paragraph(block);
+            // A block is laid out at the width of the column it starts in.
+            let width = self.column_rect(content, cursor.column).width;
+            for (index, piece) in self.block_pieces(block, width, Some(content.height))?.into_iter().enumerate() {
                 if index == 0 && starts_page { self.break_page(&mut cursor, content, &section.id, setup.size); }
                 match piece {
+                    Piece::Unit(unit) if vanishing => self.place_vanishing(unit, &mut cursor, content, &section.id, setup.size, &mut extents),
                     Piece::Unit(unit) if carrier => self.place_carrier(unit, &mut cursor, content, &section.id, setup.size, &mut extents),
                     Piece::Unit(unit) => self.place(unit, &mut cursor, content, &section.id, setup.size, &mut extents),
                     Piece::Row(row) => self.place_row(row, &mut cursor, content, &section.id, setup.size, &mut extents),
                 }
             }
         }
+        if setup.columns.separator && self.columns.len() > 1 {
+            self.draw_column_separators(&extents, content, &section.id);
+        }
         for (page, region) in extents.take() { self.pages[page].source_map.push(region); }
+        self.last_cursor = Some(cursor);
+        self.columns.clear();
+        self.first_page = None;
         self.sections.push(json!({"id": section.id, "first_page": first_page, "page_count": self.pages.len() - first_page}));
         Ok(())
+    }
+
+    /// The rectangle of text column `column` in the page content area `page`. A section with one column has the whole area.
+    fn column_rect(&self, page: Rect, column: usize) -> Rect {
+        match self.columns.get(column) {
+            Some(&(x, width)) => Rect { x: page.x + x, y: page.y, width, height: page.height },
+            None => page,
+        }
+    }
+
+    /// The content area of the page the layout is on: the first page of a section may have its own bottom margin.
+    fn current_content(&self, content: Rect) -> Rect {
+        match self.first_page {
+            Some((page, first)) if page + 1 == self.pages.len() => first,
+            _ => content,
+        }
+    }
+
+    /// The number of text columns of the section being laid out; one when it has none.
+    fn column_count(&self) -> usize {
+        self.columns.len().max(1)
+    }
+
+    /// Starts the page of a section. An even or odd page break starts the next page of that parity, after a blank page when the
+    /// next page has the other parity. The first section has no break before it, so it always starts page 1.
+    fn start_section_page(&mut self, section_id: &str, size: Size, section_break: SectionBreak) {
+        let had_pages = !self.pages.is_empty();
+        self.new_page(section_id, size);
+        let even = match section_break {
+            SectionBreak::EvenPage => true,
+            SectionBreak::OddPage => false,
+            SectionBreak::NextPage | SectionBreak::Continuous => return,
+        };
+        // `pages.len()` is the 1-based number of the page just started.
+        if had_pages && (self.pages.len() % 2 == 0) != even {
+            self.new_page(section_id, size);
+        }
+    }
+
+    /// Draws a separator line in each gutter between two columns, over the vertical extent of the section's content on each page.
+    fn draw_column_separators(&mut self, extents: &Extents, content: Rect, section_id: &str) {
+        let mut spans: BTreeMap<usize, (i64, i64)> = BTreeMap::new();
+        for ((page, _), rect) in &extents.rects {
+            let span = spans.entry(*page).or_insert((rect.y, rect.y + rect.height));
+            span.0 = span.0.min(rect.y);
+            span.1 = span.1.max(rect.y + rect.height);
+        }
+        let width = EMU_PER_PT / 2;
+        let style = Style { fill: "#000000".into(), stroke: "none".into(), stroke_width: 0, ..Style::default() };
+        for (page, (top, bottom)) in spans {
+            for pair in self.columns.windows(2) {
+                let (left, right) = (pair[0], pair[1]);
+                let mid = content.x + left.0 + left.1 + (right.0 - left.0 - left.1) / 2;
+                let bounds = Rect { x: mid - width / 2, y: top, width, height: (bottom - top).max(0) };
+                self.pages[page].primitives.push(Primitive::Shape { node_id: section_id.to_string(), bounds, shape: "rect".into(), style: style.clone() });
+            }
+        }
+    }
+
+    /// Lays out a paragraph of form feeds (see `page_break_count`): its empty line, then a new page for each break.
+    fn place_page_breaks(&mut self, block: &FlowBlock, breaks: usize, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) -> DltResult<()> {
+        let FlowBlock::Paragraph(paragraph) = block else { return Ok(()) };
+        let empty = FlowBlock::Paragraph(Paragraph {
+            runs: paragraph.runs.iter().map(|run| TextRun { text: String::new(), ..run.clone() }).collect(),
+            ..paragraph.clone()
+        });
+        let width = self.column_rect(content, cur.column).width;
+        for piece in self.block_pieces(&empty, width, Some(content.height))? {
+            match piece {
+                Piece::Unit(unit) => self.place(unit, cur, content, section_id, size, extents),
+                Piece::Row(row) => self.place_row(row, cur, content, section_id, size, extents),
+            }
+        }
+        for _ in 0..breaks {
+            self.force_break(cur, content, section_id, size);
+        }
+        Ok(())
+    }
+
+    /// A page break written in the text (see `page_break_count`). Unlike `break_page` it starts a new page even when the
+    /// current page is empty, as an explicit break does.
+    fn force_break(&mut self, cur: &mut Cursor, content: Rect, section_id: &str, size: Size) {
+        self.new_page(section_id, size);
+        *cur = Cursor { y: content.y, pending_gap: 0, has_content: false, after_break: true, column: 0 };
     }
 
     /// Starts a new page before a paragraph with `page_break_before`, unless nothing is placed on the current page yet.
@@ -502,7 +842,7 @@ impl<'r> Layouter<'r> {
     fn break_page(&mut self, cur: &mut Cursor, content: Rect, section_id: &str, size: Size) {
         if cur.has_content {
             self.new_page(section_id, size);
-            *cur = Cursor { y: content.y, pending_gap: 0, has_content: false, after_break: true };
+            *cur = Cursor { y: content.y, pending_gap: 0, has_content: false, after_break: true, column: 0 };
         }
     }
 
@@ -519,15 +859,44 @@ impl<'r> Layouter<'r> {
         cur.has_content = has_content;
     }
 
-    fn place(&mut self, mut unit: Unit, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
-        let gap = if cur.has_content { cur.pending_gap + unit.gap_before } else if cur.after_break { 0 } else { unit.gap_before };
+    /// Places an empty paragraph that holds the break of a continuous section: it takes no height and no space after, so the
+    /// next section starts after the space after the paragraph before it. The paragraph keeps its (zero-height) region.
+    fn place_vanishing(&mut self, mut unit: Unit, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
+        unit.height = 0;
+        unit.gap_before = 0;
+        unit.gap_after = 0;
+        for region in &mut unit.regions { region.bounds.height = 0; }
+        let has_content = cur.has_content;
+        self.place(unit, cur, content, section_id, size, extents);
+        cur.has_content = has_content;
+    }
+
+    fn place(&mut self, mut unit: Unit, cur: &mut Cursor, page_content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
+        let mut content = self.column_rect(self.current_content(page_content), cur.column);
+        let gap = if cur.has_content {
+            if self.word_spacing { cur.pending_gap.max(unit.gap_before) } else { cur.pending_gap + unit.gap_before }
+        } else if cur.after_break {
+            0
+        } else {
+            unit.gap_before
+        };
         let mut top = cur.y + gap;
-        if top + unit.height > content.y + content.height {
+        // The notes of the references in the unit take room at the bottom of the page, with the separator while the page has none.
+        let mut notes = self.notes_needed(&unit.items);
+        if top + unit.height - unit.fit_slack > content.y + content.height - self.page_notes - notes {
             // The first unit of a section already starts a fresh page: a leading space that does not fit
             // is dropped there instead of placing the unit off the page without a diagnostic.
             if cur.has_content {
-                self.new_page(section_id, size);
+                // The next text column of the page, else the next page.
+                if cur.column + 1 < self.column_count() {
+                    cur.column += 1;
+                } else {
+                    self.new_page(section_id, size);
+                    cur.column = 0;
+                }
                 cur.after_break = true;
+                content = self.column_rect(self.current_content(page_content), cur.column);
+                notes = self.notes_needed(&unit.items);
             } else if gap > 0 {
                 // No page is started here, so this space is lost on the section's first page. Report it as a
                 // blocking loss on its paragraph, with the space and the room left for it (overflow measures).
@@ -556,9 +925,30 @@ impl<'r> Layouter<'r> {
         page.primitives.append(&mut unit.items);
         page.source_map.append(&mut unit.regions);
         for id in &unit.blocks { extents.add(page_index, id, Rect { x: content.x, y: top, width: content.width, height: unit.height }); }
+        self.page_notes += notes;
+        self.page_has_notes |= notes > 0;
         cur.y = top + unit.height;
         cur.pending_gap = unit.gap_after;
         cur.has_content = true;
+        if unit.page_break_after {
+            let rect = self.current_content(page_content);
+            self.force_break(cur, rect, section_id, size);
+        }
+    }
+
+    /// The room the notes of the references in `items` take at the bottom of the current page: the height of each note, and the
+    /// separator when the page has no note yet. Zero when no reference is in `items`.
+    fn notes_needed(&self, items: &[Primitive]) -> i64 {
+        let mut room = 0;
+        for item in items {
+            if let Primitive::Text { node_id, .. } = item {
+                room += self.note_heights.get(node_id).copied().unwrap_or(0);
+            }
+        }
+        if room > 0 && !self.page_has_notes {
+            room += self.note_separator;
+        }
+        room
     }
 
     /// Adds a link region for each region of a linked node in `regions`, which is on the page at `page_index`. Each placed unit adds
@@ -577,6 +967,7 @@ impl<'r> Layouter<'r> {
     /// do; when no line fits there, the row starts on the next page instead. Each fragment is placed like any unit, so a page break
     /// falls between fragments only where the room runs out. A row that cannot be split is placed whole.
     fn place_row(&mut self, row: RowSplit, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
+        let content = self.current_content(content);
         let gap = if cur.has_content { cur.pending_gap } else { 0 };
         let room = (content.y + content.height).saturating_sub(cur.y + gap);
         let table_id = row.table_id.clone();
@@ -676,6 +1067,7 @@ impl<'r> Layouter<'r> {
         let mut y = 0;
         let mut pending = 0;
         let mut first = true;
+        let mut last_trailing = 0;
         let mut items = Vec::new();
         let mut regions = Vec::new();
         let mut text_lines = Vec::new();
@@ -692,10 +1084,11 @@ impl<'r> Layouter<'r> {
             for id in &unit.blocks { extents.add(0, id, Rect { x: 0, y: top, width, height: unit.height }); }
             y = top + unit.height;
             pending = unit.gap_after;
+            last_trailing = unit.trailing;
             first = false;
         }
         regions.extend(extents.take().into_iter().map(|(_, r)| r));
-        Ok(Column { height: y + pending, items, regions, text_lines, text_links })
+        Ok(Column { height: y + pending, items, regions, text_lines, text_links, trailing: last_trailing })
     }
 
     // ------------------------------------------------------------------ paragraphs
@@ -706,19 +1099,22 @@ impl<'r> Layouter<'r> {
         for run in &p.runs {
             let placeholder = run.protected && (run.text.is_empty() || run.text == "\u{FFFC}");
             let display = if placeholder { String::new() } else { run.text.clone() };
-            let shaped = self.shape(&display, &run.style, &run.id)?;
+            let (drawn, raise) = baseline_draw(&run.style);
+            let shaped = self.shape(&display, &drawn, &run.id)?;
             let bounds = grapheme_bounds(&display);
-            if placeholder {
+            let picture = if placeholder { self.inline_pictures.get(&run.id).cloned() } else { None };
+            if placeholder && picture.is_none() {
                 self.diag("inline_object_placeholder", "An inline object is shown as a placeholder box", Some(run.id.clone()), true);
             }
-            runs.push(RunShape { display, placeholder, shaped, bounds });
+            let zero_advance = placeholder && self.zero_advance.contains(&run.id);
+            runs.push(RunShape { display, placeholder, shaped, bounds, picture, zero_advance, raise });
         }
         if lp.text.chars().any(is_rtl) {
             self.diag("bidi_unsupported", "Right-to-left text is laid out left-to-right", Some(p.id.clone()), true);
         }
         let default_style = Style::default();
         let empty_shape = if p.runs.is_empty() { Some(self.shape("", &default_style, &p.id)?) } else { None };
-        let clusters = build_clusters(&lp, p, &runs);
+        let clusters = build_clusters(&lp, p, &runs, self.hangul_lines);
         let lines = self.break_lines(&clusters, &p.format, width, &p.id);
         let mut units = Vec::with_capacity(lines.len());
         let line_count = lines.len();
@@ -732,13 +1128,32 @@ impl<'r> Layouter<'r> {
         Ok(units)
     }
 
+    /// The left of a line of paragraph `pid`. The first line of a list paragraph starts after its marker, which hangs
+    /// at the first line's start, and never before the left indent.
+    fn line_left_of(&self, format: &ParagraphFormat, line_no: usize, pid: &str) -> i64 {
+        let base = self.left_indents.get(pid).copied();
+        if line_no == 0 {
+            if let Some(marker) = self.list_markers.get(pid) {
+                let base_value = base.unwrap_or(0).max(0);
+                let marker_x = (base_value + format.indent).max(0);
+                if let Ok(shaped) = self.renderer.shape_text(&marker.text, &marker.style) {
+                    // Hangul leaves half an em between a marker and the text.
+                    let gap = if self.hangul_lines { marker.style.font_size / 2 } else { 0 };
+                    return (marker_x + shaped.size.width + gap).max(base_value);
+                }
+            }
+        }
+        line_left(format, line_no, base)
+    }
+
     fn break_lines(&mut self, clusters: &[Cluster], format: &ParagraphFormat, width: i64, pid: &str) -> Vec<Line> {
         let mut lines = Vec::new();
         let n = clusters.len();
         let mut i = 0;
         while i < n {
-            let left = line_left(format, lines.len());
-            let avail = (width - left).max(1);
+            let left = self.line_left_of(format, lines.len(), pid);
+            // The right indent narrows every line of the paragraph, as Word places its text.
+            let avail = (width - left - format.right_indent.max(0)).max(1);
             let start = i;
             let mut x = 0i64;
             let mut last_op: Option<usize> = None;
@@ -774,8 +1189,8 @@ impl<'r> Layouter<'r> {
 
     #[allow(clippy::too_many_arguments)]
     fn line_unit(&mut self, p: &Paragraph, lp: &LogicalParagraph, runs: &[RunShape], clusters: &[Cluster], line: &Line, line_no: usize, line_count: usize, width: i64, empty_shape: Option<&ShapedText>) -> Unit {
-        let left = line_left(&p.format, line_no);
-        let avail = (width - left).max(1);
+        let left = self.line_left_of(&p.format, line_no, &p.id);
+        let avail = (width - left - p.format.right_indent.max(0)).max(1);
         let slice = &clusters[line.start..line.end];
         // Line metrics from the runs on the line, or the insertion run for an empty line.
         let mut metric_runs: Vec<usize> = slice.iter().flat_map(|c| c.pieces.iter().map(|pc| pc.run)).collect();
@@ -788,20 +1203,32 @@ impl<'r> Layouter<'r> {
         let (mut asc, mut desc, mut gap) = (0i64, 0i64, 0i64);
         for &r in &metric_runs {
             let s = &runs[r].shaped;
-            asc = asc.max(s.ascent);
-            desc = desc.max(s.descent);
+            asc = asc.max(s.ascent + runs[r].raise);
+            desc = desc.max(s.descent - runs[r].raise);
             gap = gap.max(s.line_gap);
         }
         if metric_runs.is_empty() {
             if let Some(s) = empty_shape { asc = s.ascent; desc = s.descent; gap = s.line_gap; }
         }
+        if self.hangul_lines {
+            (asc, desc) = hangul_metrics(p, &metric_runs, runs);
+            gap = 0;
+        }
+        let has_picture = metric_runs.iter().any(|&r| runs[r].picture.is_some());
+        for &r in &metric_runs {
+            if let Some(picture) = &runs[r].picture { asc = asc.max(picture.height); }
+        }
         let pitch = crate::line_spacing::layout_pitch(p);
         let (height, baseline) = if pitch > 0 {
-            let h = pitch;
-            (h, (h - (asc + desc)) / 2 + asc)
+            // A line with a picture is at least as tall as the picture and its text; a multiple spacing cannot shrink it below that.
+            let h = if has_picture { pitch.max(asc + desc) } else { pitch };
+            (h, if self.hangul_lines { asc } else if self.word_spacing && !has_picture && p.format.line_spacing_percent.is_some() { gap / 2 + asc } else { (h - (asc + desc)) / 2 + asc })
         } else {
-            (asc + desc + gap, gap / 2 + asc)
+            (asc + desc + gap, if self.hangul_lines { asc } else { gap / 2 + asc })
         };
+        // An empty line keeps its spacing below: the cell rule drops only the spacing after a line with text.
+        let below_text = if self.hangul_lines && !has_picture && !slice.is_empty() { (height - (asc + desc)).max(0) } else { 0 };
+        let fit_slack = if self.word_spacing && !has_picture && p.format.line_spacing_percent.is_some() { (height - (asc + desc + gap)).max(0) } else { 0 };
         // Horizontal positions.
         let mut widths: Vec<i64> = Vec::with_capacity(slice.len());
         let mut x = 0i64;
@@ -838,7 +1265,9 @@ impl<'r> Layouter<'r> {
             widths[k] = widths[k].min((right - start).max(0));
         }
 
-        let mut unit = Unit { height, ..Default::default() };
+        // A form feed on the line ends its page after the line (see `place`).
+        let page_break_after = line.forced && slice.last().is_some_and(|c| c.kind == Kind::Break && c.text == "\u{000C}");
+        let mut unit = Unit { height, trailing: below_text, fit_slack, page_break_after, ..Default::default() };
         // Text primitives: consecutive pieces of the same run.
         let mut group: Vec<(PieceX, i64, i64)> = Vec::new();
         let mut group_run: Option<usize> = None;
@@ -862,6 +1291,21 @@ impl<'r> Layouter<'r> {
             }
         }
         if let Some(r) = group_run.take() { self.emit_group(p, &runs[r], r, &group, baseline, &mut unit.items); }
+        if line_no == 0 {
+            if let Some(marker) = self.list_markers.get(&p.id).cloned() {
+                let marker_x = (self.left_indents.get(&p.id).copied().unwrap_or(0).max(0) + p.format.indent).max(0);
+                if let Ok(shaped) = self.renderer.shape_text(&marker.text, &marker.style) {
+                    unit.items.push(Primitive::Text {
+                        node_id: format!("{}#marker", p.id),
+                        bounds: Rect { x: marker_x, y: baseline - shaped.ascent, width: shaped.size.width, height: shaped.ascent + shaped.descent },
+                        origin: Point { x: marker_x, y: baseline },
+                        text: marker.text.clone(),
+                        style: marker.style.clone(),
+                        shaped,
+                    });
+                }
+            }
+        }
 
         // Source regions: consecutive clusters of the same run.
         let mut k = 0;
@@ -911,8 +1355,13 @@ impl<'r> Layouter<'r> {
         let shaped = &rs.shaped;
         if rs.placeholder {
             let (x0, x1) = (group[0].1, group[group.len() - 1].2);
-            let style = Style { fill: "none".into(), stroke: "#9AA3AF".into(), stroke_width: EMU_PER_PT / 2, ..run.style.clone() };
-            out.push(Primitive::Shape { node_id: run.id.clone(), bounds: Rect { x: x0, y: baseline - shaped.ascent, width: (x1 - x0).max(1), height: (shaped.ascent + shaped.descent).max(1) }, shape: "rect".into(), style });
+            if let Some(picture) = &rs.picture {
+                out.push(Primitive::Image { node_id: run.id.clone(), bounds: Rect { x: x0, y: baseline - picture.height, width: (x1 - x0).max(1), height: picture.height }, asset: picture.asset.clone(), fit: None, image_crop_pixel_rect: None, style: None });
+                return;
+            }
+            // Drawn as the superscript or subscript text of the run would be: reduced size, raised or lowered, no baseline.
+            let style = Style { fill: "none".into(), stroke: "#9AA3AF".into(), stroke_width: EMU_PER_PT / 2, ..baseline_draw(&run.style).0 };
+            out.push(Primitive::Shape { node_id: run.id.clone(), bounds: Rect { x: x0, y: baseline - rs.raise - shaped.ascent, width: (x1 - x0).max(1), height: (shaped.ascent + shaped.descent).max(1) }, shape: "rect".into(), style });
             return;
         }
         let b_start = group[0].0.bytes.start;
@@ -958,12 +1407,13 @@ impl<'r> Layouter<'r> {
             baseline: shaped.baseline, ascent: shaped.ascent, descent: shaped.descent, line_gap: shaped.line_gap, cap_height: shaped.cap_height,
             glyphs, caret_x, grapheme_rects, fonts_used, missing_glyphs,
         };
+        let raised = baseline - rs.raise;
         out.push(Primitive::Text {
             node_id: run.id.clone(),
-            bounds: Rect { x: origin_x, y: baseline - shaped.ascent, width, height: shaped.ascent + shaped.descent },
-            origin: Point { x: origin_x, y: baseline },
+            bounds: Rect { x: origin_x, y: raised - shaped.ascent, width, height: shaped.ascent + shaped.descent },
+            origin: Point { x: origin_x, y: raised },
             text: text.to_string(),
-            style: run.style.clone(),
+            style: baseline_draw(&run.style).0,
             shaped: sub,
         });
     }
@@ -971,6 +1421,8 @@ impl<'r> Layouter<'r> {
     // ------------------------------------------------------------------ tables
 
     fn table_pieces(&mut self, t: &Table, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece>> {
+        let pad_x = self.table_insets.get(&t.id).map_or(CELL_PADDING_X, |frame| frame.cell_padding_x);
+        let frame = self.table_insets.get(&t.id).copied().unwrap_or_default();
         if self.depth >= MAX_NESTING { return Err(DltError::unsupported(format!("Tables nested deeper than {MAX_NESTING} levels are not supported"))); }
         let nrows = t.rows.len();
         if nrows == 0 {
@@ -1010,27 +1462,39 @@ impl<'r> Layouter<'r> {
             self.diag("table_grid_mismatch", "Table cells do not match the column grid; extra grid columns were added for display", Some(t.id.clone()), false);
         }
         let mut col_x = vec![0i64; cols.len() + 1];
+        col_x[0] = frame.outside_left;
         for (i, w) in cols.iter().enumerate() { col_x[i + 1] = col_x[i] + w; }
         let outline = TableOutline { width: col_x[cols.len()], stroke: painted_stroke(&t.style) };
         if col_x[cols.len()] > width {
             self.overflow("table_overflow", "The table is wider than the text area", Some(t.id.clone()), false, "width", col_x[cols.len()], width);
         }
+        // A table whose cells carry their own padding (DOCX cell margins) follows Word's row model: each row is as tall as its
+        // content plus one border width (`rule`).
+        let own_padding = t.rows.iter().flatten().any(|cell| !cell.padding.is_empty());
+        let rule = if own_padding { painted_stroke(&t.style) } else { 0 };
         self.depth += 1;
         let mut contents = Vec::with_capacity(placed.len());
         for pc in &placed {
-            let inner = (col_x[pc.col + pc.cs] - col_x[pc.col] - 2 * CELL_PADDING_X).max(1);
-            let cell_max_height = max_height.map(|height| height.saturating_sub(2 * CELL_PADDING_Y).max(1));
+            let insets = cell_insets(pc.cell, pad_x, rule);
+            let inner = (col_x[pc.col + pc.cs] - col_x[pc.col] - insets.left - insets.right).max(1);
+            let cell_max_height = max_height.map(|height| height.saturating_sub(insets.top + insets.bottom).max(1));
             let column = self.column(&pc.cell.blocks, inner, cell_max_height);
-            match column { Ok(c) => contents.push(c), Err(e) => { self.depth -= 1; return Err(e); } }
+            match column { Ok(mut c) => { c.height -= c.trailing; contents.push(c) } Err(e) => { self.depth -= 1; return Err(e); } }
         }
         self.depth -= 1;
-        let mut row_h = vec![2 * CELL_PADDING_Y + 1; nrows];
+        // A row that no cell starts in (every cell continues from above) has the minimum height of the default padding. A table
+        // whose cells carry their own padding (DOCX cell margins) has no such minimum.
+        let empty_row = if own_padding { 1 } else { 2 * CELL_PADDING_Y + 1 };
+        let mut row_h = vec![empty_row; nrows];
         for (pc, content) in placed.iter().zip(&contents) {
-            if pc.rs == 1 { row_h[pc.row] = row_h[pc.row].max(content.height + 2 * CELL_PADDING_Y); }
+            let insets = cell_insets(pc.cell, pad_x, rule);
+            if pc.rs == 1 { row_h[pc.row] = row_h[pc.row].max(content.height + insets.top + insets.bottom); }
         }
         for (pc, content) in placed.iter().zip(&contents) {
             if pc.rs > 1 {
-                let need = content.height + 2 * CELL_PADDING_Y;
+                let insets = cell_insets(pc.cell, pad_x, rule);
+                // A cell that spans rows carries one border width for each of them.
+                let need = content.height + insets.top + insets.bottom + rule * (pc.rs as i64 - 1);
                 let have: i64 = row_h[pc.row..pc.row + pc.rs].iter().sum();
                 if need > have { row_h[pc.row + pc.rs - 1] += need - have; }
             }
@@ -1047,20 +1511,31 @@ impl<'r> Layouter<'r> {
                 if reach > end { end = reach; } else { break; }
             }
             let y0 = row_y[r];
-            let height = row_y[end] - y0;
+            // The outer margins: the top one is a band above the first piece's rows, the bottom one is added below the last.
+            let band = if r == 0 { frame.outside_top } else { 0 };
+            let height = row_y[end] - y0 + band + if end == nrows { frame.outside_bottom } else { 0 };
             let mut cells = Vec::new();
             for (k, pc) in placed.iter().enumerate() {
                 if pc.row < r || pc.row >= end { continue; }
-                let rect = Rect { x: col_x[pc.col], y: row_y[pc.row] - y0, width: col_x[pc.col + pc.cs] - col_x[pc.col], height: row_y[pc.row + pc.rs] - row_y[pc.row] };
+                let rect = Rect { x: col_x[pc.col], y: row_y[pc.row] - y0 + band, width: col_x[pc.col + pc.cs] - col_x[pc.col], height: row_y[pc.row + pc.rs] - row_y[pc.row] };
+                let insets = cell_insets(pc.cell, pad_x, rule);
                 let mut cell = CellLayout {
-                    id: pc.cell.id.clone(), bounds: rect, content_end: rect.y + CELL_PADDING_Y, items: vec![],
+                    id: pc.cell.id.clone(), bounds: rect, content_end: rect.y + insets.top, items: vec![],
                     regions: vec![SourceRegion { node_id: pc.cell.id.clone(), bounds: rect, logical_range: None, grapheme_rects: vec![] }],
-                    text_lines: vec![], text_links: vec![],
+                    text_lines: vec![], text_links: vec![], pad_top: insets.top, fill: pc.cell.fill.clone(),
                 };
                 if let Some(mut content) = contents[k].take() {
-                    cell.content_end += content.height;
-                    translate_all(&mut content.items, &mut content.regions, &mut content.text_links, rect.x + CELL_PADDING_X, rect.y + CELL_PADDING_Y);
-                    cell.text_lines = content.text_lines.iter().map(|top| top + rect.y + CELL_PADDING_Y).collect();
+                    // The content starts at the top inset, or centred or at the bottom of the room the insets leave in the row.
+                    let room = (rect.height - insets.top - insets.bottom - content.height).max(0);
+                    let offset = match pc.cell.vertical_align.as_deref() {
+                        Some("center") => room / 2,
+                        Some("bottom") => room,
+                        _ => 0,
+                    };
+                    let top = rect.y + insets.top + offset;
+                    cell.content_end += offset + content.height;
+                    translate_all(&mut content.items, &mut content.regions, &mut content.text_links, rect.x + insets.left, top);
+                    cell.text_lines = content.text_lines.iter().map(|line| line + top).collect();
                     cell.items.append(&mut content.items);
                     cell.regions.append(&mut content.regions);
                     cell.text_links.append(&mut content.text_links);
@@ -1189,13 +1664,18 @@ fn mul_div(a: i64, b: i64, c: i64) -> i64 {
     (q + if 2 * r.abs() >= c.abs() { n.signum() * c.signum() } else { 0 }) as i64
 }
 
-fn build_clusters(lp: &LogicalParagraph, p: &Paragraph, runs: &[RunShape]) -> Vec<Cluster> {
+fn build_clusters(lp: &LogicalParagraph, p: &Paragraph, runs: &[RunShape], hangul: bool) -> Vec<Cluster> {
     lp.graphemes.iter().enumerate().map(|(index, g)| {
         let text = lp.text[g.logical.clone()].to_string();
         if g.protected {
             let r = g.pieces[0].run;
             let rs = &runs[r];
-            let width = if rs.placeholder { p.runs[r].style.font_size.max(1) } else { rs.shaped.size.width };
+            let width = match (&rs.picture, rs.placeholder) {
+                (Some(picture), _) => picture.width.max(1),
+                (None, true) if rs.zero_advance => 0,
+                (None, true) => p.runs[r].style.font_size.max(1),
+                (None, false) => rs.shaped.size.width,
+            };
             return Cluster { index: index as u32, kind: Kind::Atom, width, pieces: vec![PieceX { run: r, bytes: 0..rs.display.len(), x0: 0, x1: width }], run: r, text };
         }
         let pieces: Vec<PieceX> = g.pieces.iter().map(|pc| {
@@ -1203,7 +1683,12 @@ fn build_clusters(lp: &LogicalParagraph, p: &Paragraph, runs: &[RunShape]) -> Ve
             PieceX { run: pc.run, bytes: pc.bytes.clone(), x0: x_at(rs, pc.bytes.start), x1: x_at(rs, pc.bytes.end) }
         }).collect();
         let kind = if is_forced_break(&text) { Kind::Break } else if text == "\t" { Kind::Tab } else if text.chars().all(is_space) { Kind::Space } else { Kind::Text };
-        let width = match kind { Kind::Break | Kind::Tab => 0, _ => pieces.iter().map(|pc| pc.x1 - pc.x0).sum() };
+        let width = match kind {
+            Kind::Break | Kind::Tab => 0,
+            // Hangul: a space is half the font size wide, whatever the font's own space is.
+            Kind::Space if hangul => p.runs.get(g.pieces[0].run).map_or(0, |run| run.style.font_size / 2),
+            _ => pieces.iter().map(|pc| pc.x1 - pc.x0).sum(),
+        };
         Cluster { index: index as u32, kind, width, run: g.pieces[0].run, pieces, text }
     }).collect()
 }
@@ -1217,8 +1702,16 @@ fn cluster_advance(c: &Cluster, x: i64) -> i64 {
     c.width
 }
 
-fn line_left(format: &ParagraphFormat, line_no: usize) -> i64 {
-    if line_no == 0 { format.indent.max(0) } else { (-format.indent).max(0) }
+/// Start of a line from the left margin. With the paragraph's left indent `base` (`None` when the file gives none), the
+/// first line starts at `base` plus `indent` and the following lines at `base`, as Word places them. Without `base` the
+/// model's `indent` alone: a first-line indent starts the first line and a hanging indent the following lines.
+fn line_left(format: &ParagraphFormat, line_no: usize, base: Option<i64>) -> i64 {
+    match (base, line_no) {
+        (Some(base), 0) => (base + format.indent).max(0),
+        (Some(base), _) => base.max(0),
+        (None, 0) => format.indent.max(0),
+        (None, _) => (-format.indent).max(0),
+    }
 }
 
 fn line_width(clusters: &[Cluster], start: usize, end: usize, left: i64) -> i64 {
@@ -1324,6 +1817,33 @@ mod link_tests {
         FlowDocument { sections: vec![Section { id: "s1".into(), setup: PageSetup::default(), blocks }], styles: Default::default() }
     }
 
+    #[test]
+    fn a_form_feed_inside_a_paragraph_breaks_the_page_after_its_line() {
+        let text = |runs: &str| FlowBlock::Paragraph(Paragraph { id: "b".into(), runs: vec![TextRun::new("b-r", runs)], style_ref: None, format: ParagraphFormat::default() });
+        let pages = |block: FlowBlock| layout_document(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).expect("laid out").pages.len();
+        assert_eq!(pages(text("a\u{000C}b")), 2, "the text after a form feed starts the next page");
+        assert_eq!(pages(text("a\u{000C}")), 2, "a trailing form feed leaves its empty line on the next page");
+        assert_eq!(pages(text("\u{000C}b")), 2, "a leading form feed ends its own line, and the text starts the next page");
+        assert_eq!(pages(text("ab")), 1, "without a form feed the text stays on one page");
+    }
+
+    /// A paragraph of `breaks` form feeds: a page break of the layout.
+    fn page_breaks(id: &str, breaks: usize) -> FlowBlock {
+        FlowBlock::Paragraph(Paragraph { id: id.into(), runs: vec![TextRun::new(format!("{id}-r"), "\u{000C}".repeat(breaks))], style_ref: None, format: ParagraphFormat::default() })
+    }
+
+    #[test]
+    fn a_paragraph_of_form_feeds_breaks_the_page_after_its_empty_line_for_each_break() {
+        let pages = |blocks: Vec<FlowBlock>| {
+            layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).expect("laid out").pages.len()
+        };
+        assert_eq!(pages(vec![paragraph("a"), page_breaks("b", 1), paragraph("c")]), 2, "the text after a break starts the next page");
+        assert_eq!(pages(vec![paragraph("a"), page_breaks("b", 2), paragraph("c")]), 3, "two breaks in a row leave a blank page");
+        assert_eq!(pages(vec![paragraph("a"), page_breaks("b", 1)]), 2, "a trailing break leaves an empty last page");
+        assert_eq!(pages(vec![page_breaks("b", 1), paragraph("c")]), 2, "a break at the top leaves an empty first page");
+        assert_eq!(pages(vec![paragraph("a"), paragraph("c")]), 1, "without a break the text stays on one page");
+    }
+
     /// The drawn bounds of the picture or placeholder of `node_id` on page `page`.
     fn drawn(scene: &RenderScene, page: usize, node_id: &str) -> Rect {
         scene.pages[page].primitives.iter().find_map(|primitive| match primitive {
@@ -1336,7 +1856,7 @@ mod link_tests {
     fn a_linked_image_gets_one_region_where_it_is_drawn() {
         let assets = Assets::default();
         let blocks = vec![paragraph("p1"), image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, Some(picture(&assets)), Some(URL)), paragraph("p2")];
-        let scene = layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off).unwrap();
+        let scene = layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         let link = &scene.links[0];
         assert_eq!((link.page_id.as_str(), link.node_id.as_str(), link.url.as_str()), ("s1/page/0", "img", URL));
@@ -1352,7 +1872,7 @@ mod link_tests {
             image("tall", 40 * EMU_PER_MM, 200 * EMU_PER_MM, Some(picture(&assets)), None),
             image("linked", 40 * EMU_PER_MM, 100 * EMU_PER_MM, Some(picture(&assets)), Some(URL)),
         ];
-        let scene = layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off).unwrap();
+        let scene = layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
         assert_eq!(scene.pages.len(), 2);
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         assert_eq!(scene.links[0].page_id, "s1/page/1");
@@ -1363,9 +1883,9 @@ mod link_tests {
     #[test]
     fn a_linked_image_in_a_table_cell_is_linked_where_the_cell_draws_it() {
         let assets = Assets::default();
-        let cell = TableCell { id: "cell".into(), blocks: vec![image("cell-img", 30 * EMU_PER_MM, 20 * EMU_PER_MM, Some(picture(&assets)), Some(URL))], column_span: 1, row_span: 1 };
+        let cell = TableCell { fill: None, vertical_align: None, padding: Default::default(),  id: "cell".into(), blocks: vec![image("cell-img", 30 * EMU_PER_MM, 20 * EMU_PER_MM, Some(picture(&assets)), Some(URL))], column_span: 1, row_span: 1 };
         let table = Table { id: "t".into(), column_widths: vec![170 * EMU_PER_MM], rows: vec![vec![cell]], style: Style::default() };
-        let scene = layout_document(&document(vec![FlowBlock::Table(table)]), &renderer(), BTreeMap::new(), Folding::Off).unwrap();
+        let scene = layout_document(&document(vec![FlowBlock::Table(table)]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         assert_eq!((scene.links[0].page_id.as_str(), scene.links[0].node_id.as_str()), ("s1/page/0", "cell-img"));
         assert_eq!(scene.links[0].bounds, drawn(&scene, 0, "cell-img"));
@@ -1374,7 +1894,7 @@ mod link_tests {
 
     #[test]
     fn a_linked_image_without_an_asset_links_its_placeholder() {
-        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, None, Some(URL))]), &renderer(), BTreeMap::new(), Folding::Off).unwrap();
+        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, None, Some(URL))]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         assert_eq!(scene.links[0].bounds, drawn(&scene, 0, "img"));
     }
@@ -1383,7 +1903,7 @@ mod link_tests {
     fn a_linked_scene_writes_uri_annotations_into_the_pdf() {
         let assets = Assets::default();
         let renderer = renderer();
-        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, Some(picture(&assets)), Some(URL))]), &renderer, BTreeMap::new(), Folding::Off).unwrap();
+        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, Some(picture(&assets)), Some(URL))]), &renderer, BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
         let output = renderer.encode(&scene, "pdf", &RenderProfile::default(), &assets).unwrap();
         for needle in ["/Annots", "/Link", "/URI", URL] {
             assert!(output.bytes.windows(needle.len()).any(|window| window == needle.as_bytes()), "the PDF lacks {needle}");
@@ -1394,7 +1914,300 @@ mod link_tests {
     fn two_open_urls_on_one_image_are_refused() {
         let FlowBlock::Image(mut node) = image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, None, Some(URL)) else { unreachable!() };
         node.interactions.push(Interaction::OpenUrl { url: "mailto:a@example.com".into() });
-        let error = layout_document(&document(vec![FlowBlock::Image(node)]), &renderer(), BTreeMap::new(), Folding::Off).unwrap_err();
+        let error = layout_document(&document(vec![FlowBlock::Image(node)]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument, "{}", error.message);
+    }
+
+    #[test]
+    fn an_inline_picture_takes_its_size_in_the_line_and_is_drawn_there() {
+        let picture = InlinePicture { width: 20 * EMU_PER_MM, height: 30 * EMU_PER_MM, asset: AssetRef { sha256: "0".repeat(64), mime: "image/png".into(), bytes: 1 } };
+        let block = FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun::new("p1-a", "Before "), TextRun { protected: true, ..TextRun::new("p1-pic", "\u{FFFC}") }, TextRun::new("p1-b", " after")],
+            style_ref: None,
+            format: ParagraphFormat::default(),
+        });
+        let mut pictures = BTreeMap::new();
+        pictures.insert("p1-pic".to_string(), picture);
+        let scene = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &pictures, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let margin = PageSetup::default().margin_left;
+        let drawn: Vec<Rect> = scene.pages[0].primitives.iter().filter_map(|p| match p {
+            Primitive::Image { node_id, bounds, .. } if node_id.as_str() == "p1-pic" => Some(*bounds),
+            _ => None,
+        }).collect();
+        assert_eq!(drawn.len(), 1, "the picture is drawn once");
+        assert_eq!((drawn[0].width, drawn[0].height), (20 * EMU_PER_MM, 30 * EMU_PER_MM), "the picture keeps its size");
+        assert!(drawn[0].x > margin, "the picture follows the text before it: {}", drawn[0].x);
+        let after = scene.pages[0].primitives.iter().find_map(|p| match p {
+            Primitive::Text { node_id, origin, .. } if node_id.as_str() == "p1-b" => Some(origin.x),
+            _ => None,
+        });
+        assert!(after.is_some_and(|x| x >= drawn[0].x + drawn[0].width), "the text after the picture starts at or after its right edge: after={after:?} picture={:?}", drawn[0]);
+        assert!(scene.diagnostics.iter().all(|d| d.code != "inline_object_placeholder"), "no placeholder diagnostic for a drawn picture");
+    }
+
+    #[test]
+    fn a_right_indent_narrows_every_line_of_the_paragraph() {
+        let block = |right_indent: i64| {
+            FlowBlock::Paragraph(Paragraph {
+                id: "p1".into(),
+                runs: vec![TextRun::new("p1-r", "word ".repeat(150))],
+                style_ref: None,
+                format: ParagraphFormat { right_indent, ..ParagraphFormat::default() },
+            })
+        };
+        // The lines of the paragraph over all pages: one text primitive per line.
+        let lines = |right_indent: i64| -> usize {
+            let scene = layout_document(&document(vec![block(right_indent)]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+            scene
+                .pages
+                .iter()
+                .flat_map(|page| page.primitives.iter())
+                .filter(|primitive| matches!(primitive, Primitive::Text { node_id, .. } if node_id.as_str() == "p1-r"))
+                .count()
+        };
+        let plain = lines(0);
+        let narrowed = lines(60 * EMU_PER_MM);
+        assert!(narrowed > plain, "a 60 mm right indent wraps the text into more lines: {plain} without, {narrowed} with");
+    }
+
+    #[test]
+    fn a_hanging_first_line_starts_at_the_left_indent_less_the_hang() {
+        let margin = PageSetup::default().margin_left;
+        let block = FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun::new("p1-r", "word ".repeat(150))],
+            style_ref: None,
+            format: ParagraphFormat { indent: -10 * EMU_PER_MM, ..ParagraphFormat::default() },
+        });
+        let starts = |left: Option<i64>| -> Vec<i64> {
+            let mut indents = BTreeMap::new();
+            if let Some(left) = left {
+                indents.insert("p1".to_string(), left);
+            }
+            let scene = layout_document(&document(vec![block.clone()]), &renderer(), BTreeMap::new(), Folding::Off, &indents).unwrap();
+            scene.pages[0]
+                .primitives
+                .iter()
+                .filter_map(|primitive| match primitive {
+                    Primitive::Text { node_id, origin, .. } if node_id.as_str() == "p1-r" => Some(origin.x),
+                    _ => None,
+                })
+                .collect()
+        };
+        let without = starts(None);
+        assert!(without.len() > 2, "the paragraph wraps: {without:?}");
+        assert_eq!(without[0], margin, "without a left indent the first line starts at the margin");
+        assert_eq!(without[1], margin + 10 * EMU_PER_MM, "the following lines start at the hang");
+        let with = starts(Some(30 * EMU_PER_MM));
+        assert_eq!(with[0], margin + 20 * EMU_PER_MM, "the first line starts at the left indent less the hang");
+        assert_eq!(with[1], margin + 30 * EMU_PER_MM, "the following lines start at the left indent");
+    }
+
+    #[test]
+    fn a_zero_advance_anchor_takes_no_inline_width() {
+        let anchor = TextRun { protected: true, ..TextRun::new("p1-anchor", "\u{FFFC}") };
+        let width = anchor.style.font_size;
+        let block = FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun::new("p1-a", "Before"), anchor, TextRun::new("p1-b", " after")],
+            style_ref: None,
+            format: ParagraphFormat::default(),
+        });
+        let anchors: BTreeSet<Id> = ["p1-anchor".to_string()].into_iter().collect();
+        let plain = layout_document_with(&document(vec![block.clone()]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let anchored = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &anchors, &BTreeMap::new()).unwrap();
+        let text_x = |scene: &RenderScene, id: &str| scene.pages[0].primitives.iter().find_map(|p| match p {
+            Primitive::Text { node_id, origin, .. } if node_id.as_str() == id => Some(origin.x),
+            _ => None,
+        });
+        let anchor_x = |scene: &RenderScene| scene.pages[0].primitives.iter().find_map(|p| match p {
+            Primitive::Shape { node_id, bounds, .. } if node_id.as_str() == "p1-anchor" => Some(bounds.x),
+            _ => None,
+        });
+        let plain_after = text_x(&plain, "p1-b").expect("the text after the anchor is drawn");
+        let anchored_after = text_x(&anchored, "p1-b").expect("the text after the anchor is drawn");
+        assert_eq!(plain_after - anchored_after, width, "the anchor takes no inline width");
+        assert_eq!(anchor_x(&anchored), Some(anchored_after), "the anchor sits at the pen position");
+    }
+
+    /// A superscript run is drawn at two thirds of its font size, raised by a third of it above the plain text of the
+    /// line, with no baseline left on the drawn style. A subscript run is lowered by a sixth.
+    #[test]
+    fn a_superscript_run_is_drawn_smaller_and_raised() {
+        let size = 12 * EMU_PER_PT;
+        let mut sup = TextRun::new("p1-sup", "2");
+        sup.style = Style { font_size: size, baseline: Some(designllm_contracts::TextBaseline::Superscript), ..Style::default() };
+        let mut sub = TextRun::new("p1-sub", "3");
+        sub.style = Style { font_size: size, baseline: Some(designllm_contracts::TextBaseline::Subscript), ..Style::default() };
+        let block = FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun::new("p1-a", "x"), sup, sub],
+            style_ref: None,
+            format: ParagraphFormat::default(),
+        });
+        let scene = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let text_of = |id: &str| {
+            scene.pages[0].primitives.iter().find_map(|p| match p {
+                Primitive::Text { node_id, origin, style, .. } if node_id.as_str() == id => Some((origin.y, style.clone())),
+                _ => None,
+            }).unwrap_or_else(|| panic!("no text primitive for {id}"))
+        };
+        let (plain_y, plain_style) = text_of("p1-a");
+        let (sup_y, sup_style) = text_of("p1-sup");
+        let (sub_y, sub_style) = text_of("p1-sub");
+        assert_eq!(plain_style.font_size, size, "the plain run keeps its size");
+        assert_eq!((sup_style.font_size, sub_style.font_size), (size * 2 / 3, size * 2 / 3), "drawn at two thirds");
+        assert!(sup_style.baseline.is_none() && sub_style.baseline.is_none(), "no baseline on the drawn style");
+        assert_eq!(plain_y - sup_y, size / 3, "a superscript is raised by a third of the font size");
+        assert_eq!(sub_y - plain_y, size / 6, "a subscript is lowered by a sixth of the font size");
+    }
+
+    #[test]
+    fn a_list_marker_hangs_before_the_text_and_the_text_starts_at_the_left_indent() {
+        let text = "A list item whose text is long enough to wrap onto more than one line in the column of this page, so that the second line can be checked against the left indent. ".repeat(3);
+        let block = FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun::new("p1-a", text.as_str())],
+            style_ref: None,
+            format: ParagraphFormat { indent: -10 * EMU_PER_MM, ..ParagraphFormat::default() },
+        });
+        let mut indents = BTreeMap::new();
+        indents.insert("p1".to_string(), 20 * EMU_PER_MM);
+        let mut markers = BTreeMap::new();
+        markers.insert("p1".to_string(), ListMarker { text: "1.".into(), style: Style::default() });
+        let scene = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &markers).unwrap();
+        let margin = PageSetup::default().margin_left;
+        let marker_x = scene.pages[0].primitives.iter().find_map(|p| match p {
+            Primitive::Text { node_id, origin, .. } if node_id.as_str() == "p1#marker" => Some(origin.x),
+            _ => None,
+        });
+        assert_eq!(marker_x, Some(margin + 10 * EMU_PER_MM), "the marker hangs at the left indent less the hang");
+        let starts: Vec<i64> = scene.pages[0].primitives.iter().filter_map(|p| match p {
+            Primitive::Text { node_id, origin, .. } if node_id.as_str() == "p1-a" => Some(origin.x),
+            _ => None,
+        }).collect();
+        assert!(starts.len() >= 2, "the item wraps: {starts:?}");
+        assert!(starts.iter().all(|x| *x == margin + 20 * EMU_PER_MM), "the first and the following lines start at the left indent: {starts:?}");
+        let without = layout_document_with(&document(vec![FlowBlock::Paragraph(Paragraph {
+            id: "p1".into(),
+            runs: vec![TextRun::new("p1-a", "Plain")],
+            style_ref: None,
+            format: ParagraphFormat::default(),
+        })]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        assert!(without.pages[0].primitives.iter().all(|p| !matches!(p, Primitive::Text { node_id, .. } if node_id.as_str().ends_with("#marker"))), "no marker without one");
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    //! Continuous sections, text columns, and the cell fill and vertical alignment of a table cell.
+    use super::*;
+    use designllm_render::Renderer;
+    use std::path::PathBuf;
+
+    fn renderer() -> Renderer { Renderer::bundled_only(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")).unwrap() }
+
+    fn paragraph(id: &str) -> FlowBlock {
+        FlowBlock::Paragraph(Paragraph { id: id.into(), runs: vec![TextRun::new(format!("{id}-r"), "본문")], style_ref: None, format: ParagraphFormat::default() })
+    }
+
+    fn empty_paragraph(id: &str) -> FlowBlock {
+        FlowBlock::Paragraph(Paragraph { id: id.into(), runs: vec![], style_ref: None, format: ParagraphFormat::default() })
+    }
+
+    fn section(id: &str, section_break: SectionBreak, columns: Columns, blocks: Vec<FlowBlock>) -> Section {
+        Section { id: id.into(), setup: PageSetup { section_break, columns, ..Default::default() }, blocks }
+    }
+
+    fn lay_out(sections: Vec<Section>) -> RenderScene {
+        layout_document(&FlowDocument { sections, styles: Default::default() }, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap()
+    }
+
+    /// The top of the source region of block `id` on page 0.
+    fn top_of(scene: &RenderScene, id: &str) -> i64 {
+        scene.pages[0].source_map.iter().find(|r| r.node_id.as_str() == id).unwrap().bounds.y
+    }
+
+    #[test]
+    fn a_second_column_takes_the_lines_the_first_column_cannot_hold() {
+        let columns = Columns { count: 2, spacing: 10 * EMU_PER_MM, ..Default::default() };
+        let blocks: Vec<FlowBlock> = (0..90).map(|index| paragraph(&format!("p{index}"))).collect();
+        let scene = lay_out(vec![section("s1", SectionBreak::NextPage, columns, blocks)]);
+        // A4 with 20 mm margins: the content is 170 mm wide, so the second of two 80 mm columns starts 90 mm into it.
+        let second_column = 110 * EMU_PER_MM;
+        assert!(scene.pages[0].primitives.iter().any(|p| matches!(p, Primitive::Text { bounds, .. } if bounds.x < 100 * EMU_PER_MM)));
+        assert!(scene.pages[0].primitives.iter().any(|p| matches!(p, Primitive::Text { bounds, .. } if bounds.x >= second_column)));
+    }
+
+    #[test]
+    fn a_continuous_section_starts_on_the_page_of_the_section_before_it() {
+        let continuous = lay_out(vec![
+            section("s1", SectionBreak::NextPage, Columns::default(), vec![paragraph("a")]),
+            section("s2", SectionBreak::Continuous, Columns::default(), vec![paragraph("b")]),
+        ]);
+        assert_eq!(continuous.pages.len(), 1);
+        let next_page = lay_out(vec![
+            section("s1", SectionBreak::NextPage, Columns::default(), vec![paragraph("a")]),
+            section("s2", SectionBreak::NextPage, Columns::default(), vec![paragraph("b")]),
+        ]);
+        assert_eq!(next_page.pages.len(), 2);
+    }
+
+    #[test]
+    fn an_empty_break_paragraph_before_a_continuous_section_takes_no_height() {
+        let without = lay_out(vec![
+            section("s1", SectionBreak::NextPage, Columns::default(), vec![paragraph("a")]),
+            section("s2", SectionBreak::Continuous, Columns::default(), vec![paragraph("b")]),
+        ]);
+        let with_break = lay_out(vec![
+            section("s1", SectionBreak::NextPage, Columns::default(), vec![paragraph("a"), empty_paragraph("e")]),
+            section("s2", SectionBreak::Continuous, Columns::default(), vec![paragraph("b")]),
+        ]);
+        assert_eq!(top_of(&with_break, "b"), top_of(&without, "b"));
+    }
+
+    /// Lays out `sections` with the note height of each run in `notes` (run id to EMU) and the separator height.
+    fn lay_out_with_notes(sections: Vec<Section>, notes: &BTreeMap<Id, i64>, separator: i64) -> RenderScene {
+        let document = FlowDocument { sections, styles: Default::default() };
+        layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), false, false, &BTreeMap::new(), &BTreeMap::new(), notes, separator).unwrap()
+    }
+
+    #[test]
+    fn a_note_reference_takes_its_note_and_the_separator_from_the_bottom_of_its_page() {
+        // 60 one-line paragraphs fill more than a page. The reference in paragraph 0 has a note of 60 mm and the page a separator
+        // of 5 mm, so nothing on page 0 reaches below 297 mm less the 20 mm bottom margin, the note and the separator: 212 mm.
+        let blocks: Vec<FlowBlock> = (0..60).map(|index| paragraph(&format!("p{index}"))).collect();
+        let sections = || vec![section("s1", SectionBreak::NextPage, Columns::default(), blocks.clone())];
+        let lowest = |scene: &RenderScene| {
+            scene.pages[0].primitives.iter().filter_map(|p| match p { Primitive::Text { bounds, .. } => Some(bounds.y + bounds.height), _ => None }).max().unwrap()
+        };
+        let notes: BTreeMap<Id, i64> = BTreeMap::from([("p0-r".into(), 60 * EMU_PER_MM)]);
+        let plain = lay_out_with_notes(sections(), &BTreeMap::new(), 0);
+        let noted = lay_out_with_notes(sections(), &notes, 5 * EMU_PER_MM);
+        assert!(lowest(&plain) > 250 * EMU_PER_MM, "without notes the page is filled down to the margin");
+        assert!(lowest(&noted) <= 212 * EMU_PER_MM, "the note and its separator stay free at the bottom of the page");
+        assert!(noted.pages.len() >= 2, "the paragraphs that do not fit move to the next page");
+    }
+
+    #[test]
+    fn a_cell_fill_and_vertical_alignment_are_drawn_in_the_cell() {
+        let cell = |id: &str, lines: usize, fill: Option<&str>, vertical_align: Option<&str>| TableCell {
+            fill: fill.map(str::to_string),
+            vertical_align: vertical_align.map(str::to_string),
+            padding: Default::default(),
+            id: id.into(),
+            blocks: (0..lines).map(|index| paragraph(&format!("{id}-{index}"))).collect(),
+            column_span: 1,
+            row_span: 1,
+        };
+        let table = |align: Option<&str>| {
+            FlowBlock::Table(Table { id: "t".into(), column_widths: vec![60 * EMU_PER_MM, 60 * EMU_PER_MM], rows: vec![vec![cell("a", 1, Some("#FFFF00"), align), cell("b", 4, None, None)]], style: Style::default() })
+        };
+        let top_aligned = lay_out(vec![section("s1", SectionBreak::NextPage, Columns::default(), vec![table(None)])]);
+        let centred = lay_out(vec![section("s1", SectionBreak::NextPage, Columns::default(), vec![table(Some("center"))])]);
+        let filled = centred.pages[0].primitives.iter().any(|p| matches!(p, Primitive::Shape { node_id, style, .. } if node_id.as_str() == "a" && style.fill.as_str() == "#FFFF00"));
+        assert!(filled, "the cell with a fill is drawn with that fill");
+        assert!(top_of(&centred, "a-0") > top_of(&top_aligned, "a-0"), "a centred cell moves its content down");
     }
 }

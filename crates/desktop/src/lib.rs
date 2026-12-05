@@ -203,6 +203,7 @@ fn run_app(workspace: &Path, smoke_output: Option<&Path>) -> DltResult<()> {
             Ok(Box::new(
                 app::DesktopApp::new(worker, workspace_name.clone(), smoke_path, result_for_app)
                     .with_workspace(&workspace_path)
+                    .with_live_view(&workspace_path, &cc.egui_ctx)
                     .with_host_starter(host_starter.clone())
                     .with_ui_test_input(ui_test),
             ))

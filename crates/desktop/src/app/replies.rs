@@ -13,6 +13,7 @@ impl DesktopApp {
             }
         }
         for reply in replies {
+            self.live.completed(reply.ticket, &reply.result);
             self.note_host_reply(reply.ticket, reply.result.as_ref().err());
             if reply.result.is_err() {
                 self.pending_figure_create_profiles.remove(&reply.ticket);
@@ -23,6 +24,8 @@ impl DesktopApp {
             }
             // A request sent from a draft is answered here, whether or not the window still shows its editor (drafts.rs).
             self.answer_sent_drafts(reply.ticket, &reply.result);
+            self.answer_workbook_edit(reply.ticket, &reply.result);
+            if let Err(error)=&reply.result { self.office_edit_failed(reply.ticket,&error.message); }
             // A refused commit an agent's run started brings no selection, so its ticket is forgotten now (`remember_agent_commit`).
             if reply.result.is_err() {
                 self.ui.take_agent_commit(reply.ticket);
@@ -155,9 +158,6 @@ impl DesktopApp {
                 }
                 if let Some(run) = &ui_run {
                     match &reply.result {
-                        Ok(_) if matches!(pending.action, PendingAction::MaterializeWeb) => self.complete_ui_run(&run.run_id, None, Some(
-                            DltError::new(ErrorCode::RevisionConflict, "미리보기를 준비하는 동안 작업물이 바뀌었습니다"),
-                        )),
                         Ok(_) if pending.action.prepares_figure_change() => self.complete_ui_run(&run.run_id, None, Some(
                             run.prepare_error(DltError::new(ErrorCode::RevisionConflict, "그림을 준비하는 동안 작업물이 바뀌어 변경을 적용하지 않았습니다")),
                         )),
@@ -173,6 +173,14 @@ impl DesktopApp {
                     self.thumb_reply(ctx, ticket, reply.result);
                     continue;
                 }
+                PendingAction::PrintPreview(ticket) => {
+                    self.print_preview_reply(ctx, reply.ticket, ticket, reply.result);
+                    continue;
+                }
+                PendingAction::Chart(ticket) => {
+                    self.chart_reply(ctx, ticket, reply.result);
+                    continue;
+                }
                 other => other,
             };
             let user_action = action.user_initiated();
@@ -185,6 +193,10 @@ impl DesktopApp {
                         continue;
                     }
                     match &action {
+                        PendingAction::MaterializeWeb => {
+                            self.web_load_failed(reply.ticket, &error);
+                            continue;
+                        }
                         PendingAction::GetParkedJob { job_id } => {
                             // The host does not know the job, so it can never finish: its warnings and polls go with it.
                             if error.code == ErrorCode::NotFound {
@@ -477,6 +489,10 @@ impl DesktopApp {
                     if matches!(action, PendingAction::StopForEdit) {
                         continue;
                     }
+                    // A refused cell entry is answered by its own alert (workbook.rs), so it raises no notice here.
+                    if super::workbook::refusal_alert(&error).is_some() {
+                        continue;
+                    }
                     self.raise_error(Some(&method), friendly);
                 }
                 Ok(payload) => {
@@ -488,11 +504,8 @@ impl DesktopApp {
                         }
                     }
                     if matches!(action, PendingAction::MaterializeWeb) {
-                        if let Err(error) = self.open_materialized_web_preview(payload, ui_run.as_deref()) {
-                            self.set_error(error.message.clone());
-                            if let Some(run) = ui_run {
-                                self.complete_ui_run(&run.run_id, None, Some(error));
-                            }
+                        if let Err(error) = self.open_materialized_web_preview(reply.ticket, payload) {
+                            self.web_load_failed(reply.ticket, &error);
                         }
                         continue;
                     }

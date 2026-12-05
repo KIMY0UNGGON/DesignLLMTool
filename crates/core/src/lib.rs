@@ -71,7 +71,7 @@ pub const METHODS: &[&str] = &[
 /// Methods for the GUI view itself (docs/UI_CHANNEL.md) and for the bridge of a job (`job.set_client`,
 /// after MCP `initialize`). Routed like [`METHODS`], but they are not agent tools: an MCP bridge
 /// does not expose them.
-pub const CLIENT_METHODS: &[&str] = &["ui.state.publish", "ui.command.complete", "job.set_client", "render.pixels"];
+pub const CLIENT_METHODS: &[&str] = &["ui.state.publish", "ui.command.complete", "job.set_client", "render.pixels", "render.chart"];
 /// Methods a job-bound connection may call. Artifact access stays in the job artifact; Figure rendering has an exact `figure_refs` scope.
 pub const BOUND_JOB_METHODS: &[&str] = &[
     "system.hello", "workspace.list", "design_themes.search", "design_themes.record", "design_themes.apply", "artifact.inspect", "artifact.validate", "artifact.save_state",
@@ -736,6 +736,7 @@ impl Workspace {
             "history.undo_change" => self.undo_change(params, job),
             "render.get" => self.render_get(parse(params)?),
             "render.pixels" => Err(render_split::pixels_in_process()),
+            "render.chart" => self.render_chart(parse(params)?),
             "render.hit_test" | "render.caret_rect" | "render.selection_rects" => self.render_query(method, parse(params)?),
             "asset.import" => self.asset_import(parse(params)?),
             "asset.read" => self.asset_read(parse(params)?, job),

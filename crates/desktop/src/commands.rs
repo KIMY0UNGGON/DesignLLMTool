@@ -32,6 +32,37 @@ pub struct CommandSpec {
 }
 
 const NONE: &str = r#"{"type":"object","properties":{}}"#;
+const FILTER_APPLY: &str = r#"{"type":"object","required":["column","criteria"],"properties":{"column":{"type":"integer","minimum":0,"description":"AutoFilter 범위 안의 열 번호. A열은 0."},"criteria":{"type":"object","description":"kind로 종류를 고릅니다: custom(first, second, and), values(values, blanks), top10(top, percent, value), average(above)."}}}"#;
+const FILTER_CLEAR: &str = r#"{"type":"object","properties":{"column":{"type":"integer","minimum":0,"description":"지울 열 번호. 없으면 모든 조건을 지웁니다. A열은 0."}}}"#;
+const FILTER_SORT: &str = r#"{"type":"object","required":["column"],"properties":{"column":{"type":"integer","minimum":0,"description":"정렬 기준 열 번호. A열은 0."},"descending":{"type":"boolean"}}}"#;
+const CF_RANGE: &str = r#"{"type":"object","properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."}}}"#;
+const CF_ADD: &str = r#"{"type":"object","required":["rule"],"properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"rule":{"type":"object","description":"조건부 서식 규칙(WorkbookCfRule): priority, stop_if_true, kind, format. 새 규칙은 맨 위에 놓입니다."},"bar_options":{"type":"object","description":"데이터 막대 옵션(WorkbookDataBarOptions). 데이터 막대 규칙에만 씁니다. 생략하면 엔진 기본값."}}}"#;
+const CF_EDIT: &str = r#"{"type":"object","required":["priority","rule"],"properties":{"priority":{"type":"integer","minimum":1,"description":"고칠 규칙의 우선 순위(1이 가장 먼저 적용됨)."},"range":{"type":"string","description":"새 적용 범위. 생략하면 그대로 둡니다."},"rule":{"type":"object","description":"바꿀 조건부 서식 규칙(WorkbookCfRule)."},"bar_options":{"type":"object","description":"데이터 막대 옵션(WorkbookDataBarOptions). 데이터 막대 규칙에만 씁니다. 생략하면 파일의 옵션을 그대로 둡니다."}}}"#;
+const CF_PRIORITY: &str = r#"{"type":"object","required":["priority"],"properties":{"priority":{"type":"integer","minimum":1,"description":"규칙의 우선 순위(1이 가장 먼저 적용됨)."}}}"#;
+const CF_MOVE: &str = r#"{"type":"object","required":["priority","to"],"properties":{"priority":{"type":"integer","minimum":1,"description":"옮길 규칙의 우선 순위."},"to":{"type":"integer","minimum":1,"description":"옮길 위치(1이 가장 먼저 적용됨)."}}}"#;
+const NAME_ADD: &str = r#"{"type":"object","required":["name","refers_to"],"properties":{"name":{"type":"string","description":"이름. 공백과 기호는 쓸 수 없습니다."},"scope":{"type":["integer","null"],"minimum":0,"description":"범위(시트의 0부터 시작하는 번호). 생략하거나 null이면 통합 문서."},"refers_to":{"type":"string","description":"참조 대상. 예: Sheet1!$A$1:$B$2"},"comment":{"type":["string","null"],"description":"설명."}}}"#;
+const NAME_EDIT: &str = r#"{"type":"object","required":["name","new_name","refers_to"],"properties":{"name":{"type":"string","description":"고칠 이름."},"scope":{"type":["integer","null"],"minimum":0,"description":"고칠 이름의 범위. 생략하거나 null이면 통합 문서."},"new_name":{"type":"string","description":"바꿀 이름. 바뀌면 수식과 다른 이름이 따라갑니다."},"new_scope":{"type":["integer","null"],"minimum":0,"description":"바꿀 범위. 생략하거나 null이면 통합 문서."},"refers_to":{"type":"string","description":"참조 대상."},"hidden":{"type":"boolean","description":"숨긴 이름 여부. 생략하면 false."},"comment":{"type":["string","null"],"description":"설명."}}}"#;
+const NAME_DELETE: &str = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","description":"지울 이름."},"scope":{"type":["integer","null"],"minimum":0,"description":"지울 이름의 범위. 생략하거나 null이면 통합 문서."}}}"#;
+const NAME_CREATE: &str = r#"{"type":"object","properties":{"range":{"type":"string","description":"레이블이 있는 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"top":{"type":"boolean","description":"첫 행의 값으로 이름 만들기."},"left":{"type":"boolean","description":"왼쪽 열의 값으로 이름 만들기."},"bottom":{"type":"boolean","description":"끝 행의 값으로 이름 만들기."},"right":{"type":"boolean","description":"오른쪽 열의 값으로 이름 만들기."}}}"#;
+const PIVOT_CREATE: &str = r#"{"type":"object","properties":{"source":{"type":"object","required":["sheet","range"],"description":"원본 범위. 생략하면 선택 영역.","properties":{"sheet":{"type":"integer","minimum":0,"description":"원본 시트 번호. 첫 시트는 0."},"range":{"type":"string","description":"원본 A1 범위(예: A1:C20). 첫 행은 필드 이름입니다."}}},"cell":{"type":"string","description":"본문의 왼쪽 위 셀(예: E3). 생략하면 원본 오른쪽 두 열 건너, 원본 첫 행."},"name":{"type":["string","null"],"description":"피벗 테이블 이름. 생략하면 PivotTable1, PivotTable2 ..."},"spec":{"type":"object","description":"피벗 테이블 설정. 필드 이름은 원본 첫 행의 머리글과 같아야 합니다.","properties":{"rows":{"type":"array","items":{"type":"string"},"description":"행 영역 필드."},"columns":{"type":"array","items":{"type":"string"},"description":"열 영역 필드."},"pages":{"type":"array","items":{"type":"object","required":["field"],"properties":{"field":{"type":"string"},"item":{"type":["string","null"],"description":"선택한 항목. 없으면 (모두)."}}}},"values":{"type":"array","items":{"type":"object","required":["field"],"properties":{"field":{"type":"string"},"function":{"type":"string","enum":["sum","count","average","max","min","product","count_nums","std_dev","std_dev_p","var","var_p"],"description":"요약 함수. 기본은 sum(합계)."},"name":{"type":["string","null"],"description":"값 필드 이름. 없으면 함수 : 필드."},"number_format":{"type":["string","null"],"description":"표시 형식(예: 천 단위 구분 기호 #,##0 형식의 문자열)."},"show_as":{"type":"string","enum":["none","percent_of_total","percent_of_row","percent_of_column"]}}}},"layout":{"type":"string","enum":["compact","outline","tabular"]},"row_grand_totals":{"type":"boolean","description":"행 총합계(오른쪽 열). 기본 true."},"column_grand_totals":{"type":"boolean","description":"열 총합계(아래 행). 기본 true."},"subtotals_off":{"type":"array","items":{"type":"string"},"description":"부분합을 끌 행 필드."},"filters":{"type":"array","items":{"type":"object","required":["field","hidden"],"properties":{"field":{"type":"string"},"hidden":{"type":"array","items":{"type":"string"}}}}},"sorts":{"type":"array","items":{"type":"object","required":["field","descending"],"properties":{"field":{"type":"string"},"descending":{"type":"boolean"}}}},"style":{"type":["string","null"],"description":"피벗 스타일 이름."}}}}}"#;
+const PIVOT_REFRESH: &str = r#"{"type":"object","properties":{"name":{"type":["string","null"],"description":"새로 고칠 피벗 테이블 이름. 생략하면 모든 피벗 테이블."}}}"#;
+const PIVOT_SET_SPEC: &str = r#"{"type":"object","required":["name","spec"],"properties":{"name":{"type":"string","description":"고칠 피벗 테이블 이름."},"spec":{"type":"object","description":"피벗 테이블 설정(피벗 테이블 만들기의 spec과 같은 형식).","properties":{"rows":{"type":"array","items":{"type":"string"},"description":"행 영역 필드."},"columns":{"type":"array","items":{"type":"string"},"description":"열 영역 필드."},"pages":{"type":"array","items":{"type":"object","required":["field"],"properties":{"field":{"type":"string"},"item":{"type":["string","null"],"description":"선택한 항목. 없으면 (모두)."}}}},"values":{"type":"array","items":{"type":"object","required":["field"],"properties":{"field":{"type":"string"},"function":{"type":"string","enum":["sum","count","average","max","min","product","count_nums","std_dev","std_dev_p","var","var_p"],"description":"요약 함수. 기본은 sum(합계)."},"name":{"type":["string","null"],"description":"값 필드 이름. 없으면 함수 : 필드."},"number_format":{"type":["string","null"],"description":"표시 형식."},"show_as":{"type":"string","enum":["none","percent_of_total","percent_of_row","percent_of_column"]}}}},"layout":{"type":"string","enum":["compact","outline","tabular"]},"row_grand_totals":{"type":"boolean","description":"행 총합계(오른쪽 열). 기본 true."},"column_grand_totals":{"type":"boolean","description":"열 총합계(아래 행). 기본 true."},"subtotals_off":{"type":"array","items":{"type":"string"},"description":"부분합을 끌 행 필드."},"filters":{"type":"array","items":{"type":"object","required":["field","hidden"],"properties":{"field":{"type":"string"},"hidden":{"type":"array","items":{"type":"string"}}}}},"sorts":{"type":"array","items":{"type":"object","required":["field","descending"],"properties":{"field":{"type":"string"},"descending":{"type":"boolean"}}}},"style":{"type":["string","null"],"description":"피벗 스타일 이름."}}}}}"#;
+const PIVOT_SET_SOURCE: &str = r#"{"type":"object","required":["name","source"],"properties":{"name":{"type":"string","description":"고칠 피벗 테이블 이름."},"source":{"type":"object","required":["sheet","range"],"description":"새 원본 범위.","properties":{"sheet":{"type":"integer","minimum":0,"description":"원본 시트 번호. 첫 시트는 0."},"range":{"type":"string","description":"원본 A1 범위. 첫 행은 필드 이름입니다."}}}}}"#;
+const PIVOT_DELETE: &str = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","description":"지울 피벗 테이블 이름."}}}"#;
+const DV_SET: &str =r#"{"type":"object","required":["rule"],"properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"rule":{"type":"object","description":"데이터 유효성 규칙(WorkbookValidation): kind, ignore_blank, in_cell_dropdown, input, alert."}}}"#;
+const DATA_DIALOG: &str = r#"{"type":"object","required":["dialog"],"properties":{"dialog":{"type":"string","enum":["dedupe","sort","subtotal","outline_group","outline_ungroup","text_to_columns","protect_sheet","unprotect_sheet","protect_workbook","unprotect_workbook"],"description":"열 대화 상자 이름."},"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."}}}"#;
+const DEDUPE_RUN: &str = r#"{"type":"object","required":["columns"],"properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"columns":{"type":"array","items":{"type":"integer","minimum":1},"description":"중복 값을 판단할 시트의 열 번호(1부터)."},"header":{"type":"boolean","description":"첫 행을 머리글로 보고 제외합니다."}}}"#;
+const SORT_RUN: &str = r#"{"type":"object","required":["keys"],"properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"keys":{"type":"array","minItems":1,"items":{"type":"object","required":["column"],"properties":{"column":{"type":"integer","minimum":1,"description":"시트의 열 번호(1부터)."},"descending":{"type":"boolean"},"on":{"type":"string","enum":["values","cell_color","font_color"]},"colour":{"type":"string","description":"셀 색 또는 글꼴 색 기준의 색: rgb:AARRGGBB, theme:N:TINT, indexed:N."},"custom_order":{"type":"array","items":{"type":"string"}}}}},"header":{"type":"boolean"},"match_case":{"type":"boolean"}}}"#;
+const SUBTOTAL_RUN: &str = r#"{"type":"object","required":["group_column","function","columns"],"properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"group_column":{"type":"integer","minimum":1,"description":"그룹화할 시트의 열 번호(1부터)."},"function":{"type":"string","enum":["average","count","count_numbers","max","min","product","std_dev","std_dev_p","sum","var","var_p"]},"columns":{"type":"array","items":{"type":"integer","minimum":1}},"header":{"type":"boolean"}}}"#;
+const TEXT_RUN: &str = r#"{"type":"object","required":["split"],"properties":{"columns":{"type":"array","items":{"type":"string","enum":["general","text","mdy","dmy","ymd","ydm","myd","dym","skip"]},"description":"나뉜 부분마다의 열 데이터 서식(위치 순서). general 일반, text 텍스트, mdy/dmy/ymd/ydm/myd/dym 날짜 순서, skip 열 가져 안 함. 생략하면 모두 일반."},"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"split":{"type":"object","description":"kind가 delimited(tab, semicolon, comma, space, other, consecutive, qualifier) 또는 fixed(breaks)인 나누기 방식."}}}"#;
+const OUTLINE_GROUP: &str = r#"{"type":"object","required":["axis"],"properties":{"range":{"type":"string","description":"적용 범위(A1 또는 A1:B5). 생략하면 선택 영역."},"axis":{"type":"string","enum":["rows","columns"]},"ungroup":{"type":"boolean"}}}"#;
+const OUTLINE_LEVELS: &str = r#"{"type":"object","required":["axis","level"],"properties":{"axis":{"type":"string","enum":["rows","columns"]},"level":{"type":"integer","minimum":1,"maximum":8,"description":"표시할 윤곽 레벨(1부터 8까지)."}}}"#;
+const PROTECT_SHEET: &str = r#"{"type":"object","properties":{"password":{"type":"string","description":"암호. 생략하면 암호 없이 보호합니다."},"allow":{"type":"object","description":"보호된 시트에서도 허용할 작업(true가 허용). 키: select_locked_cells, select_unlocked_cells, format_cells, format_columns, format_rows, insert_columns, insert_rows, insert_hyperlinks, delete_columns, delete_rows, sort, autofilter, pivot_tables, edit_objects, edit_scenarios."}}}"#;
+const PASSWORD: &str = r#"{"type":"object","properties":{"password":{"type":"string","description":"암호. 생략하면 암호 없이 시도합니다."}}}"#;
+const PROTECT_WORKBOOK: &str = r#"{"type":"object","properties":{"password":{"type":"string","description":"암호. 생략하면 암호 없이 보호합니다."},"structure":{"type":"boolean","description":"시트의 추가, 삭제, 이름 변경, 이동을 막습니다."},"windows":{"type":"boolean","description":"통합 문서 창의 위치와 크기를 고정합니다."}}}"#;
+const DOCK_LEFT_TAB: &str = r#"{"type":"object","required":["tab"],"properties":{"tab":{"type":"string","enum":["layers","tools","ai"]}}}"#;
+const DOCK_RIGHT_TAB: &str = r#"{"type":"object","required":["tab"],"properties":{"tab":{"type":"string","enum":["properties","activity"]}}}"#;
+const SHEET: &str = r#"{"type":"object","properties":{"sheet":{"type":"integer","minimum":1}}}"#;
 const NODE: &str = r#"{"type":"object","required":["node_id"],"properties":{"node_id":{"type":"string"}}}"#;
 const NUMBER_PX: &str = r#"{"type":"object","required":["value"],"properties":{"value":{"type":"number"}}}"#;
 const COLOR: &str = r#"{"type":"object","required":["color"],"properties":{"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}}}"#;
@@ -53,7 +84,7 @@ const FILE_EXPORT: &str = r#"{"type":"object","required":["format","target_path"
 const FILE_SAVE: &str = r#"{"type":"object","required":["target_path"],"properties":{"target_path":{"type":"string"},"overwrite":{"type":"boolean"},"expected_target_hash":{"type":"string"}}}"#;
 const AI_CANCEL: &str = r#"{"type":"object","required":["job_id","attempt_id"],"properties":{"job_id":{"type":"string"},"attempt_id":{"type":"string"}}}"#;
 const PROPOSAL_ID: &str = r#"{"type":"object","required":["proposal_id"],"properties":{"proposal_id":{"type":"string","minLength":1}}}"#;
-const CREATE: &str = r#"{"type":"object","required":["tile"],"description":"tile로 작업물 종류를 고릅니다. 크기와 실행기 설정은 생략하면 현재 홈의 값을 사용합니다.","properties":{"tile":{"type":"string","enum":["blank","mobile","ui","wireframe","slides","document","resume","poster","social","figure","diagram","web","animation"]},"prompt":{"type":"string"},"preset":{"type":"string"},"runtime":{"type":"string","enum":["claude","agy","codex"]},"model":{"type":"string"},"effort":{"type":"string","enum":["minimal","low","medium","high","xhigh","max"]},"mode":{"type":"string","enum":["design","code"],"description":"홈 탭 표시 모드. 생성할 작업물은 tile이 결정합니다."}}}"#;
+const CREATE: &str = r#"{"type":"object","required":["tile"],"description":"tile로 작업물 종류를 고릅니다. 크기와 실행기 설정은 생략하면 현재 홈의 값을 사용합니다.","properties":{"tile":{"type":"string","enum":["blank","mobile","ui","wireframe","slides","document","workbook","resume","poster","social","figure","diagram","web","animation"]},"prompt":{"type":"string"},"preset":{"type":"string"},"runtime":{"type":"string","enum":["claude","agy","codex"]},"model":{"type":"string"},"effort":{"type":"string","enum":["minimal","low","medium","high","xhigh","max"]},"mode":{"type":"string","enum":["design","code"],"description":"홈 탭 표시 모드. 생성할 작업물은 tile이 결정합니다."}}}"#;
 /// The optional placement of an inserted object (68g): `at` names the page and the object's centre in the document's units
 /// (px for canvas and slides, mm for text documents), measured from the page's top left. Without it the object goes to the
 /// fixed place of the page. An `at` outside the page is refused.
@@ -61,6 +92,8 @@ const ARG_AT: &str = r#"{"type":"object","properties":{"at":{"type":"object","de
 const ARG_ICON: &str = r##"{"type":"object","required":["icon"],"properties":{"icon":{"type":"string"},"size":{"type":"number","minimum":8},"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},"at":{"type":"object","description":"삽입할 위치(add.text와 같은 뜻). 아이콘의 가운데 점을 줍니다.","required":["x","y"],"properties":{"page_index":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}}}}}"##;
 /// `add.shape`: one recipe of the shared shape library (contracts `shape_library`), in library order, and the drop point.
 const ARG_SHAPE: &str = r#"{"type":"object","required":["shape"],"properties":{"shape":{"type":"string","enum":["trapezoid_narrowing_right","trapezoid_widening_right","trapezoid_narrowing_up","trapezoid_widening_up","parallelogram","cylinder","circle_plus","circle_times","circle","diamond","hexagon","cuboid","triangle","block_arrow_right","document"]},"at":{"type":"object","description":"삽입할 위치. 개체의 가운데 점을 쪽의 왼쪽 위에서 잰 x, y(캔버스는 px)로 줍니다. page_index를 생략하면 현재 쪽입니다. 쪽 밖이면 거부합니다.","required":["x","y"],"properties":{"page_index":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}}}}}"#;
+const ARG_FUNCTION: &str = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"#;
+const ARG_FUNCTION_DIALOG: &str = r#"{"type":"object","properties":{"category":{"type":"integer","minimum":0}}}"#;
 const ARG_PATH: &str = r#"{"type":"object","required":["d","view_box"],"properties":{"d":{"type":"string"},"view_box":{"type":"string"}}}"#;
 const ARG_NODE_PATH: &str = r#"{"type":"object","required":["d","view_box"],"properties":{"d":{"type":"string"},"view_box":{"type":"string"},"node_id":{"type":"string"}}}"#;
 const TOKEN_PUT_ARGS: &str = r##"{"type":"object","required":["token_id","name","values"],"description":"선택한 캔버스 작업물의 로컬 디자인 토큰을 추가하거나 갱신합니다.","properties":{"token_id":{"type":"string","minLength":1},"name":{"type":"string","minLength":1},"values":{"type":"object","description":"font_size, spacing, radius의 숫자 값은 정수 EMU입니다. 예: 16 CSS px = 152400 EMU. GUI의 px 입력은 한 번만 EMU로 변환됩니다.","oneOf":[{"type":"object","required":["kind","light","dark"],"properties":{"kind":{"type":"string","enum":["color"]},"light":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},"dark":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"}},"additionalProperties":false},{"type":"object","required":["kind","light","dark"],"properties":{"kind":{"type":"string","enum":["font_family"]},"light":{"type":"string","minLength":1},"dark":{"type":"string","minLength":1}},"additionalProperties":false},{"type":"object","required":["kind","light","dark"],"properties":{"kind":{"type":"string","enum":["font_size","spacing","radius"]},"light":{"type":"integer"},"dark":{"type":"integer"}},"additionalProperties":false}]}}}"##;
@@ -80,20 +113,185 @@ const IMAGE_REPLACE: &str = r#"{"type":"object","required":["node_id","asset_sha
 const IMAGE_CROP: &str = r#"{"type":"object","required":["node_id","expected_asset_sha256"],"description":"캔버스 이미지를 원본 픽셀 사각형(x, y, width, height)으로 자릅니다. 네 값을 모두 빼면 자르기를 지웁니다.","properties":{"node_id":{"type":"string"},"expected_asset_sha256":{"type":"string"},"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}}}"#;
 const BOARD_MEMOS_SET: &str = r#"{"type":"object","required":["page_id","expected","memos"],"description":"페이지의 보드 메모 목록을 바꿉니다. expected는 지금 목록이고 memos는 바꿀 목록입니다.","properties":{"page_id":{"type":"string"},"expected":{"type":"array"},"memos":{"type":"array"}}}"#;
 const PAGE_SECTIONS_SET: &str = r#"{"type":"object","required":["expected","sections"],"description":"캔버스 페이지 섹션 목록을 바꿉니다. expected는 지금 목록이고 sections는 바꿀 목록입니다.","properties":{"expected":{"type":"array"},"sections":{"type":"array"}}}"#;
+// Workbook page layout (X5-E): the sheet's print settings, print area, print titles and manual page breaks.
+const PAGE_MARGINS: &str = r#"{"type":"object","description":"여백 종류(preset)를 고르거나 여백을 인치로 직접 줍니다. 준 값만 바꾸고 나머지는 그대로 둡니다.","properties":{"preset":{"type":"string","enum":["normal","wide","narrow"]},"left":{"type":"number","minimum":0,"maximum":10},"right":{"type":"number","minimum":0,"maximum":10},"top":{"type":"number","minimum":0,"maximum":10},"bottom":{"type":"number","minimum":0,"maximum":10},"header":{"type":"number","minimum":0,"maximum":10},"footer":{"type":"number","minimum":0,"maximum":10},"center_horizontally":{"type":"boolean"},"center_vertically":{"type":"boolean"}}}"#;
+const PAGE_ORIENTATION: &str = r#"{"type":"object","required":["orientation"],"properties":{"orientation":{"type":"string","enum":["portrait","landscape"]}}}"#;
+const PAGE_SIZE: &str = r#"{"type":"object","required":["paper_size"],"description":"OOXML 용지 코드: 1 Letter, 3 Tabloid, 5 Legal, 8 A3, 9 A4, 11 A5, 12 B4(JIS), 13 B5(JIS).","properties":{"paper_size":{"type":"integer","enum":[1,3,5,8,9,11,12,13]}}}"#;
+const PAGE_AXIS: &str = r#"{"type":"object","required":["axis"],"description":"선택한 셀의 행이나 열 위치에 페이지 나누기를 넣거나 뺍니다. 첫 행과 첫 열에는 넣을 수 없습니다.","properties":{"axis":{"type":"string","enum":["row","column"]}}}"#;
+const PAGE_TITLES: &str = r#"{"type":"object","required":["target"],"description":"인쇄 제목으로 반복할 대상. rows는 행, columns는 열, both는 둘 다입니다.","properties":{"target":{"type":"string","enum":["rows","columns","both"]}}}"#;
+const PAGE_SCALE: &str = r#"{"type":"object","required":["percent"],"properties":{"percent":{"type":"integer","minimum":10,"maximum":400}}}"#;
+const PAGE_FIT: &str = r#"{"type":"object","description":"가로와 세로 쪽 수. 0은 그 방향을 제한하지 않습니다. 생략하면 가로 1쪽, 세로 제한 없음입니다.","properties":{"width":{"type":"integer","minimum":0,"maximum":999},"height":{"type":"integer","minimum":0,"maximum":999}}}"#;
 
 /// Every command, grouped as in the design: navigation and view, selection, editing, adding,
 /// properties, text, AI requests, files and home.
+const PAINTER_ARGS: &str = r#"{"type":"object","properties":{"sticky":{"type":"boolean","description":"true면 Esc를 누를 때까지 여러 번 복사합니다."}}}"#;
+const NAME_ARGS: &str = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","description":"셀 스타일 이름"}}}"#;
+const TABLE_STYLE_ARGS: &str = r#"{"type":"object","required":["style"],"properties":{"style":{"type":"string","description":"표 스타일 이름. 예: TableStyleMedium2"}}}"#;
+const ON_ARGS: &str = r#"{"type":"object","required":["on"],"properties":{"on":{"type":"boolean"}}}"#;
+const OPTIONAL_NAME_ARGS: &str = r#"{"type":"object","properties":{"name":{"type":"string","description":"고칠 셀 스타일 이름. 없으면 활성 셀의 서식으로 새 셀 스타일을 엽니다"}}}"#;
+const TABLE_NAME_ARGS: &str = r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string","description":"새 표 이름"}}}"#;
+const RANGE_ARGS: &str = r#"{"type":"object","required":["range"],"properties":{"range":{"type":"string","description":"표의 새 범위. A1 형식, 예: A1:D10"}}}"#;
+const TABLE_TOTAL_ARGS: &str = r#"{"type":"object","required":["column","function"],"properties":{"column":{"type":"integer","minimum":0,"description":"표 안의 열 번호. 첫 열은 0."},"function":{"type":"string","enum":["none","average","count","count_numbers","max","min","std_dev","sum","var"]}}}"#;
+const GOTO_ARGS: &str = r#"{"type":"object","properties":{"range":{"type":"string","description":"이동할 셀 또는 범위. 예: B2, A1:C5. 생략하면 이동 대화 상자를 엽니다."}}}"#;
+
 pub const COMMANDS: &[CommandSpec] = &[
     // Screens and navigation.
     CommandSpec { id: "nav.home", label: "홈", permission: Permission::Read, shortcut: "", args: NONE },
     CommandSpec { id: "nav.new", label: "새로 만들기", permission: Permission::Read, shortcut: "Ctrl+N", args: NONE },
     CommandSpec { id: "nav.open_project", label: "작업물 열기", permission: Permission::Read, shortcut: "", args: ARTIFACT },
-    CommandSpec { id: "nav.open_file", label: "파일 열기", permission: Permission::Content, shortcut: "Ctrl+O", args: r#"{"type":"object","required":["path"],"description":"열 파일의 절대 경로를 지정합니다.","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["canvas","web_code","slides","docx","hwpx","hwp","figure"],"description":"작업물 종류. 빼면 확장자나 이 도구의 파일에 적힌 종류로 정합니다."}}}"# },
+    CommandSpec { id: "nav.open_file", label: "파일 열기", permission: Permission::Content, shortcut: "Ctrl+O", args: r#"{"type":"object","required":["path"],"description":"열 파일의 절대 경로를 지정합니다.","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["canvas","web_code","slides","docx","hwpx","hwp","figure","xlsx","xlsm"],"description":"작업물 종류. 빼면 확장자나 이 도구의 파일에 적힌 종류로 정합니다."}}}"# },
+    CommandSpec { id: "nav.toggle_ribbon", label: "리본", permission: Permission::Read, shortcut: "Ctrl+F1", args: NONE },
+    CommandSpec { id: "nav.ribbon_tab", label: "리본 탭 선택", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["tab"],"properties":{"tab":{"type":"string","enum":["home","insert","page_layout","formulas","data","review","view","table_design"]}}}"# },
+    CommandSpec { id: "workbook.copy", label: "복사", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.cut", label: "잘라내기", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.paste", label: "붙여넣기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.paste_values", label: "값 붙여넣기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.paste_formats", label: "서식 붙여넣기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.add_sheet", label: "시트 추가", permission: Permission::Content, shortcut: "", args: SHEET },
+    CommandSpec { id: "workbook.rename_sheet", label: "시트 이름 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"sheet":{"type":"integer","minimum":1}}}"# },
+    CommandSpec { id: "workbook.delete_sheet", label: "시트 삭제", permission: Permission::Content, shortcut: "", args: SHEET },
+    CommandSpec { id: "workbook.hide_sheet", label: "시트 숨기기", permission: Permission::Content, shortcut: "", args: SHEET },
+    CommandSpec { id: "workbook.unhide_sheet", label: "시트 숨기기 취소", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["sheet"],"properties":{"sheet":{"type":"integer","minimum":1}}}"# },
+    CommandSpec { id: "workbook.sum", label: "합계", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.average", label: "평균", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.count", label: "숫자 개수", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.max", label: "최대값", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.min", label: "최소값", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.clear_contents", label: "내용 지우기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.clear_all", label: "모두 지우기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.clear_formats", label: "서식 지우기", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.sort_ascending", label: "오름차순 정렬", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.sort_descending", label: "내림차순 정렬", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.freeze_panes", label: "틀 고정", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.freeze_top_row", label: "첫 행 고정", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.freeze_first_column", label: "첫 열 고정", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.unfreeze", label: "틀 고정 취소", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.filter_toggle", label: "필터", permission: Permission::Data, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.filter_apply", label: "필터 조건 적용", permission: Permission::Data, shortcut: "", args: FILTER_APPLY },
+    CommandSpec { id: "workbook.filter_clear", label: "필터 지우기", permission: Permission::Data, shortcut: "", args: FILTER_CLEAR },
+    CommandSpec { id: "workbook.filter_reapply", label: "필터 다시 적용", permission: Permission::Data, shortcut: "", args: NONE }, CommandSpec { id: "workbook.calc_mode_automatic", label: "계산 옵션: 자동", permission: Permission::Data, shortcut: "", args: NONE }, CommandSpec { id: "workbook.calc_mode_auto_except_tables", label: "계산 옵션: 데이터 표만 수동", permission: Permission::Data, shortcut: "", args: NONE }, CommandSpec { id: "workbook.calc_mode_manual", label: "계산 옵션: 수동", permission: Permission::Data, shortcut: "", args: NONE }, CommandSpec { id: "workbook.calc_now", label: "지금 계산", permission: Permission::Data, shortcut: "F9", args: NONE }, CommandSpec { id: "workbook.calc_sheet", label: "시트 계산", permission: Permission::Data, shortcut: "Shift+F9", args: NONE },
+    CommandSpec { id: "workbook.filter_sort", label: "필터 정렬", permission: Permission::Content, shortcut: "", args: FILTER_SORT },
+    CommandSpec { id: "workbook.cf_manage", label: "규칙 관리…", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.cf_new", label: "새 규칙…", permission: Permission::Read, shortcut: "", args: CF_RANGE },
+    CommandSpec { id: "workbook.cf_add", label: "조건부 서식 추가", permission: Permission::Design, shortcut: "", args: CF_ADD },
+    CommandSpec { id: "workbook.cf_edit", label: "조건부 서식 편집", permission: Permission::Design, shortcut: "", args: CF_EDIT },
+    CommandSpec { id: "workbook.cf_delete", label: "조건부 서식 삭제", permission: Permission::Design, shortcut: "", args: CF_PRIORITY },
+    CommandSpec { id: "workbook.cf_move", label: "조건부 서식 순서 변경", permission: Permission::Design, shortcut: "", args: CF_MOVE },
+    CommandSpec { id: "workbook.cf_clear", label: "조건부 서식 지우기", permission: Permission::Design, shortcut: "", args: CF_RANGE },
+    CommandSpec { id: "workbook.dv_open", label: "데이터 유효성 검사…", permission: Permission::Read, shortcut: "", args: CF_RANGE },
+    CommandSpec { id: "workbook.dv_set", label: "데이터 유효성 설정", permission: Permission::Data, shortcut: "", args: DV_SET },
+    CommandSpec { id: "workbook.dv_clear", label: "데이터 유효성 지우기", permission: Permission::Data, shortcut: "", args: CF_RANGE },
+    CommandSpec { id: "workbook.dv_circles", label: "잘못된 데이터 표시", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.data_dialog_open", label: "데이터 도구 대화 상자 열기", permission: Permission::Read, shortcut: "", args: DATA_DIALOG },
+    CommandSpec { id: "workbook.dedupe_run", label: "중복 값 제거 실행", permission: Permission::Data, shortcut: "", args: DEDUPE_RUN },
+    CommandSpec { id: "workbook.sort_run", label: "정렬 실행", permission: Permission::Data, shortcut: "", args: SORT_RUN },
+    CommandSpec { id: "workbook.subtotal_run", label: "부분합 실행", permission: Permission::Data, shortcut: "", args: SUBTOTAL_RUN },
+    CommandSpec { id: "workbook.text_to_columns_run", label: "텍스트 나누기 실행", permission: Permission::Data, shortcut: "", args: TEXT_RUN },
+    CommandSpec { id: "workbook.outline_group", label: "윤곽 그룹 설정", permission: Permission::Data, shortcut: "", args: OUTLINE_GROUP },
+    CommandSpec { id: "workbook.outline_levels", label: "윤곽 레벨 표시", permission: Permission::Data, shortcut: "", args: OUTLINE_LEVELS },
+    CommandSpec { id: "workbook.protect_sheet_run", label: "시트 보호 실행", permission: Permission::Data, shortcut: "", args: PROTECT_SHEET },
+    CommandSpec { id: "workbook.unprotect_sheet_run", label: "시트 보호 해제 실행", permission: Permission::Data, shortcut: "", args: PASSWORD },
+    CommandSpec { id: "workbook.protect_workbook_run", label: "통합 문서 보호 실행", permission: Permission::Data, shortcut: "", args: PROTECT_WORKBOOK },
+    CommandSpec { id: "workbook.unprotect_workbook_run", label: "통합 문서 보호 해제 실행", permission: Permission::Data, shortcut: "", args: PASSWORD },
+    CommandSpec { id: "workbook.name_manage", label: "이름 관리자", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.name_new", label: "이름 정의...", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.name_from_selection", label: "선택 영역에서 만들기...", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.name_add", label: "이름 추가", permission: Permission::Data, shortcut: "", args: NAME_ADD },
+    CommandSpec { id: "workbook.name_edit", label: "이름 편집", permission: Permission::Data, shortcut: "", args: NAME_EDIT },
+    CommandSpec { id: "workbook.name_delete", label: "이름 삭제", permission: Permission::Data, shortcut: "", args: NAME_DELETE },
+    CommandSpec { id: "workbook.name_create", label: "이름 만들기", permission: Permission::Data, shortcut: "", args: NAME_CREATE },
+    CommandSpec { id: "workbook.audit_precedents", label: "참조되는 셀 추적", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.audit_dependents", label: "참조하는 셀 추적", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.audit_remove_precedents", label: "참조되는 셀 연결선 제거", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.audit_remove_dependents", label: "참조하는 셀 연결선 제거", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.audit_remove_all", label: "모든 연결선 제거", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.error_check_options", label: "오류 검사...", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.evaluate_formula_dialog", label: "수식 계산", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.name_use", label: "수식에서 사용", permission: Permission::Read, shortcut: "", args: ARG_FUNCTION },
+    CommandSpec { id: "workbook.function_insert_dialog", label: "함수 삽입...", permission: Permission::Read, shortcut: "", args: ARG_FUNCTION_DIALOG },
+    CommandSpec { id: "workbook.function_insert", label: "함수 삽입", permission: Permission::Read, shortcut: "", args: ARG_FUNCTION },
+    CommandSpec { id: "workbook.pivot_new", label: "피벗 테이블", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.pivot_create", label: "피벗 테이블 만들기", permission: Permission::Data, shortcut: "", args: PIVOT_CREATE },
+    CommandSpec { id: "workbook.pivot_fields", label: "피벗 테이블 필드", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.pivot_refresh", label: "피벗 테이블 새로 고침", permission: Permission::Data, shortcut: "", args: PIVOT_REFRESH },
+    CommandSpec { id: "workbook.pivot_refresh_all", label: "모두 새로 고침", permission: Permission::Data, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.pivot_set_spec", label: "피벗 테이블 필드 적용", permission: Permission::Data, shortcut: "", args: PIVOT_SET_SPEC },
+    CommandSpec { id: "workbook.pivot_set_source", label: "피벗 테이블 원본 바꾸기", permission: Permission::Data, shortcut: "", args: PIVOT_SET_SOURCE },
+    CommandSpec { id: "workbook.pivot_delete", label: "피벗 테이블 삭제", permission: Permission::Data, shortcut: "", args: PIVOT_DELETE },
+    CommandSpec { id: "workbook.page_margins", label: "여백", permission: Permission::Design, shortcut: "", args: PAGE_MARGINS },
+    CommandSpec { id: "workbook.page_orientation", label: "용지 방향", permission: Permission::Design, shortcut: "", args: PAGE_ORIENTATION },
+    CommandSpec { id: "workbook.page_size", label: "용지 크기", permission: Permission::Design, shortcut: "", args: PAGE_SIZE },
+    CommandSpec { id: "workbook.page_print_area", label: "인쇄 영역 설정", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.page_print_area_clear", label: "인쇄 영역 지우기", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.page_print_titles", label: "인쇄 제목 설정", permission: Permission::Design, shortcut: "", args: PAGE_TITLES },
+    CommandSpec { id: "workbook.page_print_titles_clear", label: "인쇄 제목 지우기", permission: Permission::Design, shortcut: "", args: PAGE_TITLES },
+    CommandSpec { id: "workbook.page_break_insert", label: "페이지 나누기 삽입", permission: Permission::Design, shortcut: "", args: PAGE_AXIS },
+    CommandSpec { id: "workbook.page_break_remove", label: "페이지 나누기 제거", permission: Permission::Design, shortcut: "", args: PAGE_AXIS },
+    CommandSpec { id: "workbook.page_break_reset", label: "페이지 나누기 모두 지우기", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.page_scale", label: "인쇄 배율", permission: Permission::Design, shortcut: "", args: PAGE_SCALE },
+    CommandSpec { id: "workbook.page_fit", label: "자동 맞춤", permission: Permission::Design, shortcut: "", args: PAGE_FIT },
+    CommandSpec { id: "workbook.page_print_gridlines", label: "눈금선 인쇄", permission: Permission::Design, shortcut: "", args: BOOL },
+    CommandSpec { id: "workbook.page_print_headings", label: "행·열 머리글 인쇄", permission: Permission::Design, shortcut: "", args: BOOL },
+    CommandSpec { id: "workbook.page_preview", label: "인쇄 미리 보기", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.page_break_preview", label: "페이지 나누기 미리 보기", permission: Permission::Read, shortcut: "", args: BOOL },
+    CommandSpec { id: "workbook.border_all", label: "모든 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_outside", label: "바깥쪽 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_none", label: "테두리 없음", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_bottom", label: "아래쪽 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_top", label: "위쪽 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_left", label: "왼쪽 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_right", label: "오른쪽 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.border_thick_outside", label: "굵은 바깥쪽 테두리", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.number_format", label: "표시 형식", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["value"],"properties":{"value":{"type":"string","enum":["general","number","currency","accounting","short_date","long_date","time","percentage","fraction","scientific","text"]}}}"# },
+    CommandSpec { id: "workbook.percent_style", label: "백분율 스타일", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.comma_style", label: "쉼표 스타일", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.decimal_increase", label: "자릿수 늘림", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.decimal_decrease", label: "자릿수 줄임", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.font_family", label: "글꼴", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["value"],"properties":{"value":{"type":"string"}}}"# },
+    CommandSpec { id: "workbook.font_size", label: "글꼴 크기", permission: Permission::Design, shortcut: "", args: NUMBER_PX },
+    CommandSpec { id: "workbook.font_grow", label: "글꼴 크기 크게", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.font_shrink", label: "글꼴 크기 작게", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.bold", label: "굵게", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.italic", label: "기울임", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.underline", label: "밑줄", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.underline_double", label: "이중 밑줄", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.indent_increase", label: "들여쓰기 늘림", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.indent_decrease", label: "들여쓰기 줄임", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.strikethrough", label: "취소선", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.fill_color", label: "채우기 색", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["color"],"properties":{"color":{"type":"string"}}}"# },
+    CommandSpec { id: "workbook.font_color", label: "글꼴 색", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["color"],"properties":{"color":{"type":"string"}}}"# },
+    CommandSpec { id: "workbook.align_top", label: "위쪽 맞춤", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.align_middle", label: "중간 맞춤", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.align_bottom", label: "아래쪽 맞춤", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.align_left", label: "왼쪽 맞춤", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.align_center", label: "가운데 맞춤", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.align_right", label: "오른쪽 맞춤", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.wrap_text", label: "텍스트 줄 바꿈", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.merge_center", label: "병합하고 가운데 맞춤", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.merge_across", label: "가로로 병합", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.merge_cells", label: "셀 병합", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.unmerge", label: "병합 해제", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.insert_rows", label: "시트 행 삽입", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.insert_columns", label: "시트 열 삽입", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.delete_rows", label: "시트 행 삭제", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.insert_cells_right", label: "셀 오른쪽으로 밀기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.insert_cells_down", label: "셀 아래로 밀기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.delete_cells_left", label: "셀 왼쪽으로 밀기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.delete_cells_up", label: "셀 위로 밀기", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.delete_columns", label: "시트 열 삭제", permission: Permission::Content, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.row_height", label: "행 높이…", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["value"],"properties":{"value":{"type":"number","minimum":0,"maximum":409}}}"# },
+    CommandSpec { id: "workbook.hide_rows", label: "행 숨기기", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.unhide_rows", label: "행 숨기기 취소", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.hide_columns", label: "열 숨기기", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.unhide_columns", label: "열 숨기기 취소", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.column_width", label: "열 너비…", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["value"],"properties":{"value":{"type":"number","minimum":0,"maximum":255}}}"# },
     CommandSpec { id: "nav.toggle_left", label: "왼쪽 사이드바", permission: Permission::Read, shortcut: "Alt+1", args: NONE },
     CommandSpec { id: "nav.toggle_right", label: "속성 패널", permission: Permission::Read, shortcut: "Ctrl+\\", args: NONE },
     CommandSpec { id: "nav.toggle_panels", label: "패널 모두", permission: Permission::Read, shortcut: "Ctrl+Shift+\\", args: NONE },
     CommandSpec { id: "nav.ai", label: "AI 탭 열기", permission: Permission::Read, shortcut: "Ctrl+J", args: NONE },
     CommandSpec { id: "nav.tab", label: "탭 고르기", permission: Permission::Read, shortcut: "", args: TAB },
+    CommandSpec { id: "view.left_tab", label: "왼쪽 탭 고르기", permission: Permission::Read, shortcut: "", args: DOCK_LEFT_TAB },
+    CommandSpec { id: "view.right_tab", label: "오른쪽 탭 고르기", permission: Permission::Read, shortcut: "", args: DOCK_RIGHT_TAB },
     CommandSpec { id: "nav.page", label: "페이지로 가기", permission: Permission::Read, shortcut: "", args: PAGE_INDEX },
     CommandSpec { id: "nav.focus_request", label: "요청 상자에 포커스", permission: Permission::Read, shortcut: "", args: NONE },
     // View.
@@ -107,6 +305,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "view.zoom_page", label: "이 페이지만 보기", permission: Permission::Read, shortcut: "", args: PAGE_INDEX },
     CommandSpec { id: "view.toggle_guides", label: "안내선 보기", permission: Permission::Read, shortcut: "", args: NONE },
     CommandSpec { id: "view.toggle_snap", label: "안내선에 맞춤", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "view.live_view", label: "작업 과정 보기", permission: Permission::FileWrite, shortcut: "", args: NONE },
     // Selection.
     CommandSpec { id: "select.node", label: "선택", permission: Permission::Read, shortcut: "", args: NODE },
     CommandSpec { id: "select.many", label: "여러 개 선택", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["node_ids"],"properties":{"node_ids":{"type":"array","items":{"type":"string"}}}}"# },
@@ -119,6 +318,9 @@ pub const COMMANDS: &[CommandSpec] = &[
     // History.
     CommandSpec { id: "edit.undo", label: "실행 취소", permission: Permission::Content, shortcut: "Ctrl+Z", args: NONE },
     CommandSpec { id: "edit.redo", label: "다시 실행", permission: Permission::Content, shortcut: "Ctrl+Y", args: NONE },
+    // UI only: open the find/replace popover on the field the command names (no change to the document).
+    CommandSpec { id: "edit.find", label: "찾기", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "edit.replace", label: "바꾸기", permission: Permission::Read, shortcut: "", args: NONE },
     // Node operations.
     CommandSpec { id: "edit.delete", label: "삭제", permission: Permission::Content, shortcut: "Delete", args: NONE },
     CommandSpec { id: "edit.copy", label: "복사", permission: Permission::Read, shortcut: "Ctrl+C", args: NONE },
@@ -151,6 +353,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "add.memo", label: "메모", permission: Permission::Content, shortcut: "N", args: NONE },
     CommandSpec { id: "add.image", label: "이미지", permission: Permission::Content, shortcut: "Ctrl+Shift+K", args: ARG_AT },
     CommandSpec { id: "add.table", label: "표", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"rows":{"type":"integer","minimum":1},"columns":{"type":"integer","minimum":1}}}"# },
+    CommandSpec { id: "add.page_break", label: "페이지 나누기", permission: Permission::Content, shortcut: "", args: NONE },
     CommandSpec { id: "canvas.table.add", label: "표", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"rows":{"type":"integer","minimum":1},"columns":{"type":"integer","minimum":1,"maximum":24},"at":{"type":"object","description":"삽입할 위치(add.text와 같은 뜻). 표의 가운데 점을 줍니다.","required":["x","y"],"properties":{"page_index":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}}}}}"# },
     CommandSpec { id: "canvas.table.add_row", label: "행 추가", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["table_id"],"properties":{"table_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"# },
     CommandSpec { id: "canvas.table.remove_row", label: "행 삭제", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["table_id"],"properties":{"table_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"# },
@@ -196,7 +399,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "props.stroke_remove", label: "테두리 없애기", permission: Permission::Design, shortcut: "", args: NONE },
     CommandSpec { id: "props.shadow", label: "그림자", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"blur":{"type":"number","minimum":0},"spread":{"type":"number"},"color":{"type":"string"},"opacity":{"type":"number","minimum":0,"maximum":100}}}"# },
     CommandSpec { id: "props.shadow_remove", label: "그림자 없애기", permission: Permission::Design, shortcut: "", args: NONE },
-    CommandSpec { id: "props.text_style", label: "글자 모양", permission: Permission::Design, shortcut: "Ctrl+B", args: r#"{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"strikethrough":{"type":"boolean"},"font_size":{"type":"number","minimum":1},"color":{"type":"string"}}}"# },
+    CommandSpec { id: "props.text_style", label: "글자 모양", permission: Permission::Design, shortcut: "Ctrl+B", args: r#"{"type":"object","properties":{"bold":{"type":"boolean"},"italic":{"type":"boolean"},"strikethrough":{"type":"boolean"},"underline":{"type":"boolean"},"font_family":{"type":"string"},"font_size":{"type":"number","minimum":1},"color":{"type":"string"}}}"# },
     CommandSpec { id: "canvas.token.put", label: "토큰 저장", permission: Permission::Design, shortcut: "", args: TOKEN_PUT_ARGS },
     CommandSpec { id: "design_theme.apply", label: "디자인 테마 적용", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["entry"],"properties":{"entry":{"type":"object"}}}"# },
     CommandSpec { id: "canvas.token.remove", label: "토큰 삭제", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["token_id"],"description":"사용 중이 아닌 로컬 디자인 토큰을 삭제합니다.","properties":{"token_id":{"type":"string","minLength":1}}}"# },
@@ -214,6 +417,10 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "props.layout_gap", label: "간격", permission: Permission::Design, shortcut: "", args: NUMBER_PX },
     CommandSpec { id: "props.layout_padding", label: "안쪽 여백", permission: Permission::Design, shortcut: "", args: NUMBER_PX },
     CommandSpec { id: "props.align", label: "정렬 6", permission: Permission::Design, shortcut: "Alt+A", args: ALIGN },
+    CommandSpec { id: "props.rotate_right", label: "오른쪽으로 90도 회전", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "props.rotate_left", label: "왼쪽으로 90도 회전", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "props.flip_horizontal", label: "좌우 대칭", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "props.flip_vertical", label: "상하 대칭", permission: Permission::Design, shortcut: "", args: NONE },
     CommandSpec { id: "props.distribute", label: "균등 분배", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["axis"],"properties":{"axis":{"type":"string","enum":["h","v"]}}}"# },
     CommandSpec { id: "props.page_size", label: "페이지 크기", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"preset":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"}}}"# },
     CommandSpec { id: "props.rename_page", label: "페이지 이름", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"# },
@@ -247,6 +454,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     // Pages of canvases and slides.
     CommandSpec { id: "page.remove", label: "페이지 삭제", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"page_index":{"type":"integer","minimum":0}}}"# },
     CommandSpec { id: "page.reorder", label: "페이지 순서", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["to_index"],"properties":{"page_index":{"type":"integer","minimum":0},"to_index":{"type":"integer","minimum":0}}}"# },
+    CommandSpec { id: "slide.set_layout", label: "레이아웃", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["layout"],"properties":{"layout":{"type":"string"}}}"# },
     CommandSpec { id: "page.notes", label: "노트", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["notes"],"properties":{"notes":{"type":"string"},"page_index":{"type":"integer","minimum":0}}}"# },
     CommandSpec { id: "slides.theme", label: "테마", permission: Permission::Design, shortcut: "", args: SLIDES_THEME },
     CommandSpec { id: "canvas.guides.set", label: "안내선 설정", permission: Permission::Design, shortcut: "", args: GUIDES_SET },
@@ -281,17 +489,19 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "figure.image_transform", label: "그림 자르기·회전", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["crop","rotation_millidegrees"],"properties":{"panel_id":{"type":"string"},"crop":{"description":"자를 영역(그림 픽셀). null이면 자르기를 해제합니다.","oneOf":[{"type":"object","required":["x","y","width","height"],"properties":{"x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},"width":{"type":"integer","minimum":1},"height":{"type":"integer","minimum":1}}},{"type":"null"}]},"rotation_millidegrees":{"type":"integer","minimum":-359999,"maximum":359999,"description":"회전 각도(1/1000도). 360도 이상은 쓸 수 없습니다."}}}"# },
     CommandSpec { id: "figure.image_calibration", label: "측정 보정", permission: Permission::Data, shortcut: "", args: r#"{"type":"object","required":["calibration"],"properties":{"panel_id":{"type":"string"},"calibration":{"description":"측정 보정. null이면 보정을 지웁니다.","oneOf":[{"type":"object","required":["length","unit","pixel_span"],"properties":{"length":{"type":"string","minLength":1,"description":"실제 길이. 0보다 큰 십진수 문자열"},"unit":{"type":"string","minLength":1},"pixel_span":{"type":"string","minLength":1,"description":"같은 길이의 픽셀 간격. 0보다 큰 십진수 문자열"},"evidence_id":{"type":"string","minLength":1}}},{"type":"null"}]}}}"# },
     // Text documents.
-    CommandSpec { id: "doc.paragraph_format", label: "문단 서식", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"align":{"type":"string","enum":["left","center","right","justify"]},"indent":{"type":"number"},"space_before":{"type":"number","minimum":0},"space_after":{"type":"number","minimum":0},"line_spacing":{"type":"number","minimum":0}}}"# },
+    CommandSpec { id: "doc.paragraph_format", label: "문단 서식", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"align":{"type":"string","enum":["left","center","right","justify"]},"indent":{"type":"number"},"space_before":{"type":"number","minimum":0},"space_after":{"type":"number","minimum":0},"line_spacing":{"type":"number","minimum":0},"line_spacing_percent":{"type":"number","minimum":1,"maximum":1000},"left_indent":{"type":"number","minimum":0},"list":{"type":"string","enum":["bullet","numbered","none"]},"marker":{"type":"string","minLength":1,"maxLength":32}}}"# },
     CommandSpec { id: "doc.page_setup", label: "쪽 설정", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"section_id":{"type":"string"},"paper":{"type":"string","enum":["a4","letter"]},"orientation":{"type":"string","enum":["portrait","landscape"]},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1},"margin_left":{"type":"number","minimum":0},"margin_top":{"type":"number","minimum":0},"margin_right":{"type":"number","minimum":0},"margin_bottom":{"type":"number","minimum":0}}}"# },
     CommandSpec { id: "doc.named_style", label: "스타일 바꾸기", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"font_family":{"type":"string"},"font_size":{"type":"number","minimum":1},"color":{"type":"string"},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"clear_overrides":{"type":"boolean"}}}"# },
     CommandSpec { id: "doc.table_columns", label: "열 너비", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["column_widths"],"properties":{"table_id":{"type":"string"},"column_widths":{"type":"array","items":{"type":"number"}}}}"# },
     // Text.
     CommandSpec { id: "text.set", label: "글 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["node_id","text"],"properties":{"node_id":{"type":"string"},"text":{"type":"string"}}}"# },
+    CommandSpec { id: "text.replace_all", label: "모두 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["find","text"],"properties":{"find":{"type":"string","minLength":1},"text":{"type":"string"}}}"# },
     CommandSpec { id: "text.replace", label: "문단 글 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string"},"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}}}"# },
     CommandSpec { id: "text.style_range", label: "고른 글자 모양", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strikethrough":{"type":"boolean"},"font_size":{"type":"number","minimum":1},"font_family":{"type":"string"},"color":{"type":"string"}}}"# },
     CommandSpec { id: "text.list", label: "목록", permission: Permission::Content, shortcut: "", args: TEXT_LIST },
     CommandSpec { id: "web.replace_source", label: "소스 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["content"],"properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_hash":{"type":"string"}}}"# },
     CommandSpec { id: "web.mapped_edit", label: "매핑 값 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["mapping_id","property","value"],"properties":{"path":{"type":"string"},"mapping_id":{"type":"string","minLength":1},"property":{"type":"string","minLength":1},"value":{"type":"string"},"expected_hash":{"type":"string"}}}"# },
+    CommandSpec { id: "web.edit_mode", label: "편집 모드", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"on":{"type":"boolean"}}}"# },
     CommandSpec { id: "web.open_file", label: "파일 열기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string","minLength":1}}}"# },
     // AI requests.
     CommandSpec { id: "ai.request", label: "요청 보내기", permission: Permission::Content, shortcut: "Ctrl+Enter", args: PROMPT },
@@ -315,7 +525,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "figure.update_link", label: "그림 갱신", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"node_id":{"type":"string"}}}"# },
     CommandSpec { id: "figure.open_source", label: "원본 열기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"node_id":{"type":"string"}}}"# },
     CommandSpec { id: "web.refresh", label: "새로 고침", permission: Permission::Read, shortcut: "", args: NONE },
-    CommandSpec { id: "web.preview", label: "웹 미리보기 열기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","description":"현재 웹 작업물을 미리보기로 열고 페이지가 준비되면 작업물 ID와 판 번호를 반환합니다."}"# },
     // Home.
     CommandSpec { id: "home.create", label: "만들기", permission: Permission::Content, shortcut: "Enter", args: CREATE },
     CommandSpec { id: "home.attach", label: "첨부", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["path"],"properties":{"path":{"type":"string"}}}"# },
@@ -324,13 +533,41 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "home.star", label: "별표", permission: Permission::Read, shortcut: "", args: ARTIFACT },
     CommandSpec { id: "home.mode", label: "디자인 또는 코드", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["mode"],"properties":{"mode":{"type":"string","enum":["design","code"]}}}"# },
     CommandSpec { id: "home.design_system", label: "디자인 시스템 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"design_system":{"type":"string","enum":[""]}}}"# },
-    CommandSpec { id: "home.tile", label: "타일 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["tile"],"properties":{"tile":{"type":"string","enum":["blank","mobile","ui","wireframe","slides","document","resume","poster","social","figure","diagram","web","animation"]}}}"# },
+    CommandSpec { id: "home.tile", label: "타일 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["tile"],"properties":{"tile":{"type":"string","enum":["blank","mobile","ui","wireframe","slides","document","workbook","resume","poster","social","figure","diagram","web","animation"]}}}"# },
     CommandSpec { id: "home.tab", label: "홈 탭", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["tab"],"properties":{"tab":{"type":"string","enum":["projects","templates"]}}}"# },
     CommandSpec { id: "home.preset", label: "크기 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"preset":{"type":"string"},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1}}}"# },
     CommandSpec { id: "home.runner", label: "실행기 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"runtime":{"type":"string","enum":["claude","agy","codex"]},"model":{"type":"string"},"effort":{"type":"string","enum":["minimal","low","medium","high","xhigh","max"]}}}"# },
     CommandSpec { id: "home.search", label: "프로젝트 찾기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}"# },
     CommandSpec { id: "home.use_template", label: "템플릿으로 만들기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["template"],"properties":{"template":{"type":"string","enum":["mobile_app","login","landing_page","dashboard","social_post","poster_a3","resume","invitation","banner","webgl_animation"]},"title":{"type":"string"},"kind":{"type":"string","enum":["canvas","web_code"]}}}"# },
     CommandSpec { id: "home.workspace", label: "작업공간 열기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"path":{"type":"string"}}}"# },
+    CommandSpec { id: "workbook.format_painter", label: "서식 복사", permission: Permission::Read, shortcut: "", args: PAINTER_ARGS },
+    CommandSpec { id: "workbook.cell_style_apply", label: "셀 스타일 적용", permission: Permission::Design, shortcut: "", args: NAME_ARGS },
+    CommandSpec { id: "workbook.cell_style_new", label: "새 셀 스타일", permission: Permission::Design, shortcut: "", args: NAME_ARGS },
+    CommandSpec { id: "workbook.cell_style_modify", label: "셀 스타일 수정", permission: Permission::Design, shortcut: "", args: NAME_ARGS },
+    CommandSpec { id: "workbook.cell_style_delete", label: "셀 스타일 삭제", permission: Permission::Design, shortcut: "", args: NAME_ARGS },
+    CommandSpec { id: "workbook.table_style", label: "표로 서식 지정", permission: Permission::Design, shortcut: "", args: TABLE_STYLE_ARGS },
+    CommandSpec { id: "workbook.table_totals", label: "요약 행", permission: Permission::Data, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.table_total_function", label: "요약 행 계산", permission: Permission::Data, shortcut: "", args: TABLE_TOTAL_ARGS },
+    CommandSpec { id: "workbook.table_banded_rows", label: "가로 띠 행", permission: Permission::Design, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.table_banded_columns", label: "세로 띠 열", permission: Permission::Design, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.table_first_column", label: "첫 열", permission: Permission::Design, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.table_last_column", label: "마지막 열", permission: Permission::Design, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.find", label: "찾기", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.replace", label: "바꾸기", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.goto", label: "이동", permission: Permission::Read, shortcut: "", args: GOTO_ARGS },
+    CommandSpec { id: "workbook.view_gridlines", label: "눈금선", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.view_headings", label: "머리글", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.view_formula_bar", label: "수식 입력줄", permission: Permission::Read, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.zoom_100", label: "100%", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.zoom_selection", label: "선택 영역 확대/축소", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.split", label: "나누기", permission: Permission::Design, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.cell_style_dialog", label: "셀 스타일 대화상자", permission: Permission::Read, shortcut: "", args: OPTIONAL_NAME_ARGS },
+    CommandSpec { id: "workbook.cell_style_duplicate", label: "셀 스타일 복제", permission: Permission::Design, shortcut: "", args: NAME_ARGS },
+    CommandSpec { id: "workbook.table_header", label: "머리글 행", permission: Permission::Design, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.table_filter", label: "필터 단추", permission: Permission::Design, shortcut: "", args: ON_ARGS },
+    CommandSpec { id: "workbook.table_resize", label: "표 크기 조정", permission: Permission::Data, shortcut: "", args: RANGE_ARGS },
+    CommandSpec { id: "workbook.table_to_range", label: "범위로 변환", permission: Permission::Data, shortcut: "", args: NONE },
+    CommandSpec { id: "workbook.table_rename", label: "표 이름 바꾸기", permission: Permission::Data, shortcut: "", args: TABLE_NAME_ARGS },
 ];
 
 /// Commands whose engine path or control is not built yet. They stay in the registry, agents see
@@ -377,7 +614,10 @@ pub fn ui_intents_for(spec: &CommandSpec, kind: ArtifactKind) -> BTreeSet<Intent
     if spec.id == "canvas.design_system.set" {
         return design_system_link_intents(kind);
     }
-    if spec.id == "add.figure_image" {
+    if spec.id == "workbook.filter_sort" {
+        return [Intent::Content, Intent::Design, Intent::Data].into_iter().collect();
+    }
+    if spec.id == "add.figure_image" || spec.id == "workbook.merge_center" || spec.id == "workbook.clear_all" || matches!(spec.id, "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.sort_ascending" | "workbook.sort_descending" | "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats") {
         return [Intent::Content, Intent::Design].into_iter().collect();
     }
     // An output profile restyles the panels (design) and, when the figure has a common legend whose swatches show the
@@ -634,9 +874,18 @@ fn key_named(name: &str) -> Option<Key> {
         "Enter" => Key::Enter,
         "Esc" => Key::Escape,
         "Tab" => Key::Tab,
+        "F1" => Key::F1,
         "F2" => Key::F2,
         "F3" => Key::F3,
+        "F4" => Key::F4,
         "F5" => Key::F5,
+        "F6" => Key::F6,
+        "F7" => Key::F7,
+        "F8" => Key::F8,
+        "F9" => Key::F9,
+        "F10" => Key::F10,
+        "F11" => Key::F11,
+        "F12" => Key::F12,
         "\\" => Key::Backslash,
         "]" => Key::CloseBracket,
         "[" => Key::OpenBracket,
@@ -684,15 +933,58 @@ pub fn is_bare_key(spec: &CommandSpec) -> bool {
 pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
     Some(match id {
         // Views and home state: no core call.
-        "nav.home" | "nav.new" | "nav.toggle_left" | "nav.toggle_right" | "nav.toggle_panels" | "nav.ai" | "nav.tab" | "nav.page"
+        "nav.home" | "nav.new" | "nav.toggle_ribbon" | "nav.ribbon_tab" | "nav.toggle_left" | "nav.toggle_right" | "nav.toggle_panels" | "nav.ai" | "nav.tab" | "view.left_tab" | "view.right_tab" | "nav.page"
         | "nav.focus_request" | "view.zoom_in" | "view.zoom_out" | "view.zoom_100" | "view.zoom_fit" | "view.zoom_selection"
         | "view.zoom_set" | "view.zoom_page" | "ai.toggle_intent" | "home.view" | "home.starred_only" | "home.mode" | "home.attach" | "add.chart"
         | "add.csv" | "add.evidence" | "home.star" | "home.design_system" | "home.tile" | "home.tab" | "home.preset" | "home.runner"
-        | "layer.find" | "edit.copy" | "edit.copy_properties"
-        | "home.search" | "view.toggle_guides" | "view.toggle_snap" => &[] as &[&str],
+        | "layer.find" | "edit.copy" | "edit.copy_properties" | "workbook.copy" | "workbook.cut"
+        | "home.search" | "view.toggle_guides" | "view.toggle_snap" | "view.live_view" | "edit.find" | "edit.replace" => &[] as &[&str],
         "layer.find.next" | "layer.find.previous" => &["selection.set"][..],
         "nav.open_project" => &["view.transform.set"][..],
         "nav.open_file" => &["artifact.open", "view.transform.set"][..],
+        "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats" => &["changes.apply:edit_office_object"][..],
+        "workbook.add_sheet" => &["changes.apply:insert_page"][..],
+        "workbook.rename_sheet" => &["changes.apply:rename_page"][..],
+        "workbook.delete_sheet" => &["changes.apply:remove_page"][..],
+        "workbook.hide_sheet" | "workbook.unhide_sheet" => &["changes.apply:edit_office_object"][..],
+        "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" => &["changes.apply:set_text", "changes.apply:edit_office_object"][..],
+        "workbook.clear_contents" | "workbook.clear_all" | "workbook.clear_formats" | "workbook.sort_ascending" | "workbook.sort_descending" => &["changes.apply:edit_office_object"][..],
+        "workbook.border_all" | "workbook.border_outside" | "workbook.border_none" | "workbook.border_bottom" | "workbook.border_top" | "workbook.border_left" | "workbook.border_right" | "workbook.border_thick_outside" => &["changes.apply:edit_office_object"][..],
+        "workbook.number_format" | "workbook.percent_style" | "workbook.comma_style" | "workbook.decimal_increase" | "workbook.decimal_decrease" => &["changes.apply:edit_office_object"][..],
+        "workbook.font_family" | "workbook.font_size" | "workbook.font_grow" | "workbook.font_shrink"
+        | "workbook.bold" | "workbook.italic" | "workbook.underline" | "workbook.strikethrough"
+        | "workbook.fill_color" | "workbook.font_color" => &["changes.apply:set_style"][..],
+        "workbook.align_top" | "workbook.align_middle" | "workbook.align_bottom" | "workbook.align_left" | "workbook.align_center" | "workbook.align_right" => &["changes.apply:set_style"][..],
+        "workbook.wrap_text" | "workbook.merge_across" | "workbook.merge_cells" | "workbook.unmerge" => &["changes.apply:edit_office_object"][..],
+        "workbook.merge_center" => &["changes.apply:edit_office_object", "changes.apply:set_style"][..],
+        "workbook.insert_rows" | "workbook.insert_columns" | "workbook.delete_rows" | "workbook.delete_columns"
+        | "workbook.row_height" | "workbook.column_width" | "workbook.hide_rows" | "workbook.unhide_rows" | "workbook.hide_columns" | "workbook.unhide_columns" => &["changes.apply:edit_office_object"][..],
+        "workbook.underline_double" | "workbook.indent_increase" | "workbook.indent_decrease" | "workbook.insert_cells_right" | "workbook.insert_cells_down" | "workbook.delete_cells_left" | "workbook.delete_cells_up" => &["changes.apply:edit_office_object"][..],
+        "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.filter_toggle" | "workbook.filter_apply" | "workbook.filter_clear" | "workbook.filter_reapply" | "workbook.filter_sort" | "workbook.calc_mode_automatic" | "workbook.calc_mode_auto_except_tables" | "workbook.calc_mode_manual" | "workbook.calc_now" | "workbook.calc_sheet" => &["changes.apply:edit_office_object"][..],
+        "workbook.page_margins" | "workbook.page_orientation" | "workbook.page_size" | "workbook.page_print_area" | "workbook.page_print_area_clear"
+        | "workbook.page_print_titles" | "workbook.page_print_titles_clear" | "workbook.page_break_insert" | "workbook.page_break_remove" | "workbook.page_break_reset"
+        | "workbook.page_scale" | "workbook.page_fit" | "workbook.page_print_gridlines" | "workbook.page_print_headings" => &["changes.apply:edit_office_object"][..],
+        "workbook.page_preview" => &["render.get"][..],
+        "workbook.format_painter" | "workbook.find" | "workbook.replace" | "workbook.goto" | "workbook.view_formula_bar" | "workbook.cell_style_dialog" => &[] as &[&str],
+        "workbook.cell_style_apply" | "workbook.cell_style_new" | "workbook.cell_style_modify" | "workbook.cell_style_delete" | "workbook.table_style"
+        | "workbook.table_totals" | "workbook.table_total_function" | "workbook.table_banded_rows" | "workbook.table_banded_columns"
+        | "workbook.table_first_column" | "workbook.table_last_column" | "workbook.view_gridlines" | "workbook.view_headings"
+        | "workbook.zoom_100" | "workbook.zoom_selection" | "workbook.split"
+        | "workbook.cell_style_duplicate" | "workbook.table_header" | "workbook.table_filter" | "workbook.table_resize" | "workbook.table_to_range" | "workbook.table_rename" => &["changes.apply:edit_office_object"][..],
+        "workbook.dedupe_run" | "workbook.sort_run" | "workbook.subtotal_run" | "workbook.text_to_columns_run" | "workbook.outline_group" | "workbook.outline_levels" | "workbook.protect_sheet_run" | "workbook.unprotect_sheet_run" | "workbook.protect_workbook_run" | "workbook.unprotect_workbook_run" => &["changes.apply:edit_office_object"][..],
+        "workbook.data_dialog_open" => &[] as &[&str],
+        "workbook.page_break_preview" => &[] as &[&str],
+        "workbook.cf_add" | "workbook.cf_edit" | "workbook.cf_delete" | "workbook.cf_move" | "workbook.cf_clear" | "workbook.dv_set" | "workbook.dv_clear" => &["changes.apply:edit_office_object"][..],
+        "workbook.cf_manage" | "workbook.cf_new" | "workbook.dv_open" | "workbook.dv_circles" => &[] as &[&str],
+        "workbook.name_add" | "workbook.name_edit" | "workbook.name_delete" | "workbook.name_create" => &["changes.apply:edit_office_object"][..],
+        "workbook.name_manage" | "workbook.name_new" | "workbook.name_from_selection" => &[] as &[&str],
+        "workbook.evaluate_formula_dialog" => &["artifact.inspect"][..],
+        "workbook.name_use" => &[] as &[&str],
+        "workbook.function_insert_dialog" | "workbook.function_insert" | "workbook.error_check_options" | "workbook.audit_precedents" | "workbook.audit_dependents" | "workbook.audit_remove_precedents" | "workbook.audit_remove_dependents" | "workbook.audit_remove_all" => &[] as &[&str],
+        "workbook.pivot_create" | "workbook.pivot_refresh" | "workbook.pivot_refresh_all" | "workbook.pivot_set_spec" | "workbook.pivot_set_source" | "workbook.pivot_delete" => {
+            &["changes.apply:edit_office_object"][..]
+        }
+        "workbook.pivot_new" | "workbook.pivot_fields" => &[] as &[&str],
         "select.node" | "select.many" | "select.clear" | "select.next" | "select.previous" => &["selection.set"][..],
         "edit.undo" => &["history.undo", "selection.set"][..],
         "edit.redo" => &["history.redo", "selection.set"][..],
@@ -707,6 +999,9 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
             &["changes.apply:set_z_order", "selection.set"][..]
         }
         "edit.lock" | "edit.unlock" => &["changes.apply:set_node_appearance", "selection.set"][..],
+        "props.rotate_right" | "props.rotate_left" | "props.flip_horizontal" | "props.flip_vertical" => {
+            &["changes.apply:set_node_transform", "selection.set"][..]
+        }
         "edit.hide" | "edit.show" | "edit.rename" => &["changes.apply:set_node_info", "selection.set"][..],
         "edit.nudge" => &["changes.apply:set_geometry", "selection.set"][..],
         "add.text" | "add.rect" | "add.frame" | "add.oval" | "add.line" => &["changes.apply:add_node", "selection.set"][..],
@@ -717,6 +1012,7 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "add.figure_image" => &["asset.import", "changes.apply:add_panel", "changes.apply:arrange_panels"][..],
         "data.edit_cell" | "data.add_column" | "data.add_row" | "data.remove_row" | "data.remove_column" => &["figure.dataset.edit"][..],
         "add.table" => &["changes.apply:insert_flow_block", "selection.set"][..],
+        "add.page_break" => &["changes.apply:insert_flow_block", "selection.set"][..],
         "canvas.table.add" => &["changes.apply:add_node", "selection.set"][..],
         "canvas.table.add_row" | "canvas.table.add_column" => &["changes.apply:add_node", "changes.apply:set_canvas_table_structure", "selection.set"][..],
         "canvas.table.remove_row" | "canvas.table.remove_column" => &["changes.apply:remove_node", "changes.apply:set_canvas_table_structure", "selection.set"][..],
@@ -755,6 +1051,7 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "page.remove" => &["selection.set", "changes.apply:remove_page"][..],
         "page.reorder" => &["changes.apply:reorder_pages"][..],
         "page.notes" => &["changes.apply:set_page_notes"][..],
+        "slide.set_layout" => &["changes.apply:set_page_layout"][..],
         "slides.theme" => &["changes.apply:set_theme"][..],
         "design_theme.apply" => &["design_themes.apply"][..],
         // A change made while something is selected is followed by the window's selection refresh (see props.variant_style).
@@ -777,7 +1074,7 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "fix.grow_to_min" | "fix.grow_box" | "fix.grow_parent" | "fix.move_into_page" => &["changes.apply:set_geometry", "selection.set"][..],
         "fix.darken_text" | "fix.shrink_text" => &["changes.apply:set_style", "selection.set"][..],
         "layer.move_to" => &["changes.apply:move_node", "changes.apply:set_geometry", "selection.set"][..],
-        "text.replace" => &["changes.apply:replace_text", "selection.set"][..],
+        "text.replace_all" | "text.replace" => &["changes.apply:replace_text", "selection.set"][..],
         "text.style_range" => &["changes.apply:set_text_style_range", "selection.set"][..],
         "text.list" => &["changes.apply:set_node_list", "selection.set"][..],
         "doc.paragraph_format" => &["changes.apply:set_paragraph_format", "selection.set"][..],
@@ -787,6 +1084,7 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "web.replace_source" => &["changes.apply:replace_web_source"][..],
         "web.mapped_edit" => &["changes.apply:mapped_web_edit"][..],
         "web.open_file" => &["selection.set"][..],
+        "web.edit_mode" => &[] as &[&str],
         "add.page" | "add.slide" => &["changes.apply:insert_page", "selection.set"][..],
         "props.position" | "props.size" | "props.align" | "props.distribute" => &["changes.apply:set_geometry", "selection.set"][..],
         "props.image_fit" => &["changes.apply:set_node_appearance", "selection.set"][..],
@@ -821,7 +1119,6 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         // Dialogs, saving and exporting, jobs and the web preview: declared from the arms (not run by the test).
         "file.save" | "file.save_as" => &["artifact.save"][..],
         "file.export" | "file.dismiss_loss" | "file.export_selection" => &["artifact.export"][..],
-        "web.preview" => &["web.materialize"][..],
         // With evidence files in a Figure's list, each file is imported before the job starts (figure_ai_attach.rs).
         "ai.request" | "ai.retry" => &["asset.import", "job.start"][..],
         "ai.cancel" => &["job.cancel"][..],
@@ -840,7 +1137,9 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
 const ONE_CHANGE_SET: &[&str] =
     &["repeat.create", "canvas.table.add_row", "canvas.table.remove_row", "canvas.table.add_column", "canvas.table.remove_column",
         // The panel styles and, with a common legend, its recolouring: one change set (figure_profile.rs).
-        "figure.output_profile"];
+        "figure.output_profile", "workbook.merge_center",
+        // AutoSum-family results: the formula and the copied number format go in one change set (workbook.rs).
+        "workbook.sum", "workbook.average", "workbook.count", "workbook.max", "workbook.min"];
 
 /// Whether the command changes the document with one `changes.apply` call and sends nothing else but `selection.set`, as
 /// `core_calls` and `ONE_CHANGE_SET` declare it. The UI channel follows such a change to its one reply.
@@ -912,6 +1211,73 @@ mod tests {
     use designllm_contracts::figure_rules::{DIAGRAM_ORIGINS, IMAGE_ROTATION_LIMIT_MILLIDEG};
     use serde_json::json;
     use std::collections::{BTreeSet, HashSet};
+
+    #[test]
+    fn the_dock_tab_commands_take_the_tabs_of_their_own_side() {
+        let left = find("view.left_tab").expect("view.left_tab is registered");
+        assert!(validate(left, &serde_json::json!({"tab":"ai"})).is_ok());
+        assert!(validate(left, &serde_json::json!({"tab":"activity"})).is_err());
+        let right = find("view.right_tab").expect("view.right_tab is registered");
+        assert!(validate(right, &serde_json::json!({"tab":"activity"})).is_ok());
+        assert!(validate(right, &serde_json::json!({"tab":"ai"})).is_err());
+        assert_eq!(ui_permission(right), UiPermission::Read);
+        assert!(available("view.left_tab") && available("view.right_tab"));
+    }
+
+    /// X5-C: the conditional-format and data-validation commands are registered once, with their Korean label, permission
+    /// class, a JSON argument schema, the core call that changes the workbook, and the intents of their edits.
+    #[test]
+    fn the_x5c_commands_are_registered_with_permissions_arguments_and_core_calls() {
+        // The last column is the intent of an edit (None for the commands that only open a dialog or show a view).
+        let x5c = [
+            ("workbook.cf_manage", Permission::Read, "규칙 관리…", None),
+            ("workbook.cf_new", Permission::Read, "새 규칙…", None),
+            ("workbook.cf_add", Permission::Design, "조건부 서식 추가", Some(Intent::Design)),
+            ("workbook.cf_edit", Permission::Design, "조건부 서식 편집", Some(Intent::Design)),
+            ("workbook.cf_delete", Permission::Design, "조건부 서식 삭제", Some(Intent::Design)),
+            ("workbook.cf_move", Permission::Design, "조건부 서식 순서 변경", Some(Intent::Design)),
+            ("workbook.cf_clear", Permission::Design, "조건부 서식 지우기", Some(Intent::Design)),
+            ("workbook.dv_open", Permission::Read, "데이터 유효성 검사…", None),
+            ("workbook.dv_set", Permission::Data, "데이터 유효성 설정", Some(Intent::Data)),
+            ("workbook.dv_clear", Permission::Data, "데이터 유효성 지우기", Some(Intent::Data)),
+            ("workbook.dv_circles", Permission::Read, "잘못된 데이터 표시", None),
+            ("workbook.data_dialog_open", Permission::Read, "데이터 도구 대화 상자 열기", None),
+            ("workbook.dedupe_run", Permission::Data, "중복 값 제거 실행", Some(Intent::Data)),
+            ("workbook.sort_run", Permission::Data, "정렬 실행", Some(Intent::Data)),
+            ("workbook.subtotal_run", Permission::Data, "부분합 실행", Some(Intent::Data)),
+            ("workbook.text_to_columns_run", Permission::Data, "텍스트 나누기 실행", Some(Intent::Data)),
+            ("workbook.outline_group", Permission::Data, "윤곽 그룹 설정", Some(Intent::Data)),
+            ("workbook.outline_levels", Permission::Data, "윤곽 레벨 표시", Some(Intent::Data)),
+            ("workbook.protect_sheet_run", Permission::Data, "시트 보호 실행", Some(Intent::Data)),
+            ("workbook.unprotect_sheet_run", Permission::Data, "시트 보호 해제 실행", Some(Intent::Data)),
+            ("workbook.protect_workbook_run", Permission::Data, "통합 문서 보호 실행", Some(Intent::Data)),
+            ("workbook.unprotect_workbook_run", Permission::Data, "통합 문서 보호 해제 실행", Some(Intent::Data)),
+        ];
+        for (id, permission, label, intent) in x5c {
+            assert_eq!(COMMANDS.iter().filter(|spec| spec.id == id).count(), 1, "{id} is registered once");
+            let spec = find(id).expect("the X5-C command is registered");
+            assert_eq!((spec.permission, spec.label), (permission, label), "{id}");
+            let args: Value = serde_json::from_str(spec.args).expect("the argument schema is JSON");
+            assert_eq!(args["type"], "object", "{id} takes an object");
+            let calls = core_calls(id).expect("the X5-C command has a core-call entry");
+            match intent {
+                Some(intent) => {
+                    assert_eq!(calls, &["changes.apply:edit_office_object"], "{id} edits the workbook through the change set");
+                    assert!(ui_intents_for(spec, ArtifactKind::Xlsx).contains(&intent), "{id} names its edit intent");
+                }
+                None => assert!(calls.is_empty(), "{id} changes nothing"),
+            }
+        }
+        let add = find("workbook.cf_add").expect("registered");
+        assert!(validate(add, &json!({"rule": {"kind": {"type": "cell_is"}}})).is_ok());
+        assert!(validate(add, &json!({})).is_err(), "a rule is required");
+        let mv = find("workbook.cf_move").expect("registered");
+        assert!(validate(mv, &json!({"priority": 2, "to": 1})).is_ok());
+        assert!(validate(mv, &json!({"priority": 2})).is_err(), "the target position is required");
+        let dv = find("workbook.dv_set").expect("registered");
+        assert!(validate(dv, &json!({"range": "B2:B11", "rule": {"kind": {"type": "whole"}}})).is_ok());
+        assert!(validate(dv, &json!({})).is_err(), "a validation is required");
+    }
 
     #[test]
     fn every_command_id_is_unique_and_dotted() {

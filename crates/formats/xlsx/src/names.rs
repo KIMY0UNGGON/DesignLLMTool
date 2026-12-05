@@ -1,0 +1,777 @@
+//! Defined names of a workbook (X5-D): the `<definedNames>` of the workbook part, the name rules, the changes Excel makes
+//! when a name is renamed, and 선택 영역에서 만들기 (names from the labels of a range).
+//!
+//! The model reads the names when it loads the file, so a formula that uses a name evaluates against the name's
+//! reference. Names are kept in the file as the workbook part writes them; `_xlnm.` names (print areas, filters) are
+//! built in and are neither listed nor renamed.
+use crate::{invalid, sheet};
+use designllm_contracts::DltResult;
+use designllm_package::{xml, Package};
+use ironcalc::base::{cell::CellValue, expressions::utils::{number_to_column, parse_reference_a1, parse_reference_r1c1}, types::CellType, Model};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+const BOOK: &str = "xl/workbook.xml";
+const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+/// The workbook elements that follow `definedNames` (CT_Workbook order).
+const AFTER_DEFINED: [&str; 10] = ["calcPr", "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes", "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"];
+
+/// A user-visible defined name. `scope` is the zero-based sheet index, `None` for the workbook. `value` is the 값 the engine
+/// computed for a formula name that the desktop cannot read from its text (`engine_values`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DefinedName {
+    pub(crate) name: String,
+    pub(crate) scope: Option<u32>,
+    pub(crate) refers_to: String,
+    pub(crate) hidden: bool,
+    pub(crate) comment: Option<String>,
+    pub(crate) value: Option<String>,
+}
+
+/// The user-visible names of the workbook, in file order.
+pub(crate) fn list(package: &Package) -> DltResult<Vec<DefinedName>> {
+    let book = sheet::document(package.part(BOOK)?)?;
+    Ok(book
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "definedName")
+        .filter_map(|node| {
+            let name = node.attribute("name")?;
+            if name.starts_with("_xlnm.") {
+                return None;
+            }
+            Some(DefinedName {
+                name: name.to_owned(),
+                scope: node.attribute("localSheetId").and_then(|v| v.parse().ok()),
+                refers_to: node.text().unwrap_or("").to_owned(),
+                hidden: matches!(node.attribute("hidden"), Some("1" | "true")),
+                comment: node.attribute("comment").map(str::to_owned),
+                value: None,
+            })
+        })
+        .collect())
+}
+
+/// The names as the desktop shows them: `{name, scope, refers_to, hidden, comment}`, `scope` a sheet index or null, and
+/// `value` when the engine computed one.
+pub(crate) fn to_json(names: &[DefinedName]) -> Value {
+    Value::Array(
+        names
+            .iter()
+            .map(|n| {
+                let mut item = json!({ "name": n.name, "scope": n.scope, "refers_to": n.refers_to, "hidden": n.hidden, "comment": n.comment });
+                if let Some(value) = &n.value {
+                    item["value"] = json!(value);
+                }
+                item
+            })
+            .collect(),
+    )
+}
+
+/// Whether `name` may be a defined name, by Excel's rules: a letter, `_` or `\` first, then letters, digits, `_`, `.` or `\`;
+/// not `TRUE`, `FALSE`, `R` or `C`; and not a cell reference in A1 or R1C1 style. Non-ASCII letters are allowed.
+pub(crate) fn valid(name: &str) -> DltResult<()> {
+    let first = name.chars().next().ok_or_else(|| invalid("the name is empty"))?;
+    if name.chars().count() > 255 {
+        return Err(invalid("the name is longer than 255 characters"));
+    }
+    if !(first.is_alphabetic() || first == '_' || first == '\\') || !name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')) {
+        return Err(invalid(format!("the name {name} contains characters that a name cannot use")));
+    }
+    let upper = name.to_uppercase();
+    if matches!(upper.as_str(), "TRUE" | "FALSE" | "R" | "C") || r1c1_like(name) || parse_reference_a1(&upper).is_some() || parse_reference_r1c1(&upper).is_some() {
+        return Err(invalid(format!("the name {name} looks like a cell reference")));
+    }
+    Ok(())
+}
+
+/// `R`, `C`, `R1`, `C1`, `R1C1`, `RC`, `R[1]`-style row and column letters that a reference would read as R1C1.
+fn r1c1_like(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix('R') {
+        let (row, column) = match rest.find('C') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        return row.chars().all(|c| c.is_ascii_digit()) && column.map_or(true, |c| c.chars().all(|d| d.is_ascii_digit()));
+    }
+    upper.strip_prefix('C').is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn same_name(node: &roxmltree::Node, name: &str, scope: Option<u32>) -> bool {
+    node.is_element()
+        && node.tag_name().name() == "definedName"
+        && node.attribute("name").is_some_and(|n| n.eq_ignore_ascii_case(name))
+        && node.attribute("localSheetId").and_then(|v| v.parse::<u32>().ok()) == scope
+}
+
+fn fragment(name: &str, scope: Option<u32>, refers_to: &str, hidden: bool, comment: Option<&str>) -> DltResult<String> {
+    let mut attributes = format!(r#"name="{}""#, xml::escape_attr(name)?);
+    if let Some(scope) = scope {
+        attributes.push_str(&format!(r#" localSheetId="{scope}""#));
+    }
+    if hidden {
+        attributes.push_str(r#" hidden="1""#);
+    }
+    if let Some(comment) = comment.filter(|c| !c.is_empty()) {
+        attributes.push_str(&format!(r#" comment="{}""#, xml::escape_attr(comment)?));
+    }
+    Ok(format!(r#"<definedName xmlns="{NS}" {attributes}>{}</definedName>"#, xml::escape_text(refers_to)?))
+}
+
+/// Adds a name. A name that already exists in the same scope is an error.
+pub(crate) fn add(package: &mut Package, name: &str, scope: Option<u32>, refers_to: &str, hidden: bool, comment: Option<&str>) -> DltResult<()> {
+    valid(name)?;
+    if list(package)?.iter().any(|n| n.name.eq_ignore_ascii_case(name) && n.scope == scope) {
+        return Err(invalid(format!("the name {name} already exists")));
+    }
+    let text = fragment(name, scope, refers_to, hidden, comment)?;
+    let updated = {
+        let bytes = package.part(BOOK)?;
+        let book = sheet::document(bytes)?;
+        let root = book.root_element();
+        let edit = match root.children().find(|n| n.is_element() && n.tag_name().name() == "definedNames") {
+            Some(defined) => xml::insert_child(bytes, &defined.range(), None, &text)?,
+            None => {
+                let before = root.children().find(|n| n.is_element() && AFTER_DEFINED.contains(&n.tag_name().name())).map(|n| n.range().start);
+                xml::insert_child(bytes, &root.range(), before, &format!(r#"<definedNames xmlns="{NS}">{text}</definedNames>"#))?
+            }
+        };
+        xml::apply_checked(bytes, vec![edit])?
+    };
+    package.set_part(BOOK, updated)?;
+    Ok(())
+}
+
+/// Changes the name `name` in `scope`. A new name is renamed everywhere: in the formulas of every sheet and in the other
+/// names that use it.
+pub(crate) fn edit(package: &mut Package, name: &str, scope: Option<u32>, new_name: &str, new_scope: Option<u32>, refers_to: &str, hidden: bool, comment: Option<&str>) -> DltResult<()> {
+    valid(new_name)?;
+    let existing = list(package)?;
+    if !existing.iter().any(|n| n.name.eq_ignore_ascii_case(name) && n.scope == scope) {
+        return Err(invalid(format!("the name {name} does not exist")));
+    }
+    if (!name.eq_ignore_ascii_case(new_name) || scope != new_scope) && existing.iter().any(|n| n.name.eq_ignore_ascii_case(new_name) && n.scope == new_scope) {
+        return Err(invalid(format!("the name {new_name} already exists")));
+    }
+    if !name.eq_ignore_ascii_case(new_name) {
+        rename_everywhere(package, name, new_name)?;
+    }
+    let text = fragment(new_name, new_scope, refers_to, hidden, comment)?;
+    let updated = {
+        let bytes = package.part(BOOK)?;
+        let book = sheet::document(bytes)?;
+        let node = book.descendants().find(|n| same_name(n, name, scope)).ok_or_else(|| invalid("the name does not exist"))?;
+        xml::apply_checked(bytes, vec![xml::replace_element(&node.range(), &text)])?
+    };
+    package.set_part(BOOK, updated)?;
+    Ok(())
+}
+
+/// Deletes the name `name` in `scope`. Formulas that use it keep the name, which then evaluates to #NAME?, as in Excel.
+pub(crate) fn delete(package: &mut Package, name: &str, scope: Option<u32>) -> DltResult<()> {
+    let updated = {
+        let bytes = package.part(BOOK)?;
+        let book = sheet::document(bytes)?;
+        let node = book.descendants().find(|n| same_name(n, name, scope)).ok_or_else(|| invalid("the name does not exist"))?;
+        xml::apply_checked(bytes, vec![xml::remove_element(&node.range())])?
+    };
+    package.set_part(BOOK, updated)?;
+    Ok(())
+}
+
+/// Replaces the identifier `old` (any case) with `new` in a formula. String literals, sheet names, function names and
+/// cell references are left as they are.
+pub(crate) fn rename_in_formula(formula: &str, old: &str, new: &str) -> String {
+    let chars: Vec<char> = formula.chars().collect();
+    let mut out = String::with_capacity(formula.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '"' || c == '\'' {
+            // A string literal or a quoted sheet name: copy to the closing quote (a doubled quote stays inside).
+            let start = i;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == c {
+                    if i + 1 < chars.len() && chars[i + 1] == c {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.extend(&chars[start..i]);
+        } else if c.is_alphabetic() || c == '_' || c == '\\' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || matches!(chars[i], '_' | '.' | '\\')) {
+                i += 1;
+            }
+            let token: String = chars[start..i].iter().collect();
+            let next = chars.get(i).copied();
+            if token.eq_ignore_ascii_case(old) && !matches!(next, Some('(' | '!')) {
+                out.push_str(new);
+            } else {
+                out.push_str(&token);
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Rewrites every formula of the workbook and every other name that uses the name `old`.
+fn rename_everywhere(package: &mut Package, old: &str, new: &str) -> DltResult<()> {
+    for part in sheet::parts(package)? {
+        if sheet::part_kind(package, &part)? != "worksheet" {
+            continue;
+        }
+        let updated = {
+            let bytes = package.part(&part)?;
+            let doc = sheet::document(bytes)?;
+            let mut edits = Vec::new();
+            for f in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "f") {
+                let Some(text) = f.text() else { continue };
+                let rewritten = rename_in_formula(text, old, new);
+                if rewritten != text {
+                    edits.push(xml::set_text(bytes, &f.range(), &rewritten)?);
+                }
+            }
+            if edits.is_empty() { None } else { Some(xml::apply_checked(bytes, edits)?) }
+        };
+        if let Some(updated) = updated {
+            package.set_part(&part, updated)?;
+        }
+    }
+    let updated = {
+        let bytes = package.part(BOOK)?;
+        let book = sheet::document(bytes)?;
+        let mut edits = Vec::new();
+        for node in book.descendants().filter(|n| n.is_element() && n.tag_name().name() == "definedName") {
+            let Some(text) = node.text() else { continue };
+            let rewritten = rename_in_formula(text, old, new);
+            if rewritten != text {
+                edits.push(xml::set_text(bytes, &node.range(), &rewritten)?);
+            }
+        }
+        if edits.is_empty() { None } else { Some(xml::apply_checked(bytes, edits)?) }
+    };
+    if let Some(updated) = updated {
+        package.set_part(BOOK, updated)?;
+    }
+    Ok(())
+}
+
+/// The name Excel makes from a text label: each character a name cannot use becomes `_`, then the trailing `_` are dropped
+/// ("Tax%" is "Tax", "Price (USD) total" is "Price__USD__total"). A label that starts with a digit or reads as a cell
+/// reference gets a `_` in front ("2024 sales" is "_2024_sales", "R1" is "_R1"). `None` when nothing usable is left.
+pub(crate) fn name_from_label(label: &str) -> Option<String> {
+    let mut name: String = label
+        .trim()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || matches!(c, '_' | '.' | '\\') { c } else { '_' })
+        .collect();
+    while name.ends_with('_') {
+        name.pop();
+    }
+    if name.is_empty() {
+        return None;
+    }
+    let upper = name.to_uppercase();
+    if name.starts_with(|c: char| c.is_ascii_digit()) || r1c1_like(&name) || parse_reference_a1(&upper).is_some() || parse_reference_r1c1(&upper).is_some() {
+        name.insert(0, '_');
+    }
+    valid(&name).ok().map(|_| name)
+}
+
+/// The sheet name as a formula writes it: quoted when it has a space or a character a formula cannot use bare.
+fn sheet_reference(sheet: &str) -> String {
+    if sheet.chars().all(|c| c.is_alphanumeric() || c == '_') && !sheet.is_empty() {
+        sheet.to_owned()
+    } else {
+        format!("'{}'", sheet.replace('\'', "''"))
+    }
+}
+
+/// 선택 영역에서 만들기: one workbook name per label, referring to the cells the label names. `flags` are top row,
+/// left column, bottom row and right column. A name that exists is replaced.
+pub(crate) fn from_selection(package: &mut Package, model: &Model, sheet_index: usize, sheet_name: &str, range: &str, flags: [bool; 4]) -> DltResult<()> {
+    let ((r1, c1), (r2, c2)) = sheet::bounds(range)?;
+    let sheet_ref = sheet_reference(sheet_name);
+    // Only text cells are labels: a number, a boolean or an empty cell makes no name.
+    let label = |r: i32, c: i32| -> DltResult<Option<String>> {
+        Ok(match model.get_cell_value_by_index(sheet_index as u32, r, c).map_err(invalid)? {
+            CellValue::String(text) => Some(text),
+            _ => None,
+        })
+    };
+    let column = |c: i32| number_to_column(c).ok_or_else(|| invalid("invalid column"));
+    let mut made: Vec<(String, String)> = Vec::new();
+    let [top, left, bottom, right] = flags;
+    if (top || bottom) && r2 > r1 {
+        for c in c1..=c2 {
+            for (row_label, first, last) in [(top.then_some(r1), r1 + 1, r2), (bottom.then_some(r2), r1, r2 - 1)] {
+                let Some(row_label) = row_label else { continue };
+                let Some(text) = label(row_label, c)? else { continue };
+                let (name, col) = (name_from_label(&text), column(c)?);
+                if let (Some(name), true) = (name, first <= last) {
+                    made.push((name, format!("{sheet_ref}!${col}${first}:${col}${last}")));
+                }
+            }
+        }
+    }
+    if (left || right) && c2 > c1 {
+        for r in r1..=r2 {
+            for (col_label, first, last) in [(left.then_some(c1), c1 + 1, c2), (right.then_some(c2), c1, c2 - 1)] {
+                let Some(col_label) = col_label else { continue };
+                let Some(text) = label(r, col_label)? else { continue };
+                let name = name_from_label(&text);
+                if let (Some(name), true) = (name, first <= last) {
+                    made.push((name, format!("{sheet_ref}!${}${r}:${}${r}", column(first)?, column(last)?)));
+                }
+            }
+        }
+    }
+    for (name, refers_to) in made {
+        if list(package)?.iter().any(|n| n.name.eq_ignore_ascii_case(&name) && n.scope.is_none()) {
+            delete(package, &name, None)?;
+        }
+        add(package, &name, None, &refers_to, false, None)?;
+    }
+    Ok(())
+}
+
+/// The largest array whose 값 lists every element; a larger one shows `{...}`. Ranges have the same limit on the desktop
+/// (measured, `LIST_CELL_LIMIT` in defined_names.rs); arrays the engine computes are assumed to follow it.
+const ARRAY_CELL_LIMIT: i64 = 100_000;
+const LAST_ROW: i32 = 1_048_576;
+const LAST_COLUMN: i32 = 16_384;
+
+/// Whether the desktop leaves a name's 값 to the engine. `name_value` (defined_names.rs) shows the text of a text constant, a
+/// number, a formula with a function, a parenthesis or a percent sign (`{...}`), a 3-D reference (`{...}`) and a reference to
+/// a cell or a range of a sheet that exists. Any other formula (`TaxRate*100`, `1/0`, `"a"&"b"`) is the engine's.
+pub(crate) fn engine_needed(refers_to: &str, sheets: &[String]) -> bool {
+    let text = refers_to.trim();
+    if text_constant(text).is_some() || is_number_literal(text) || is_array_formula(text) {
+        return false;
+    }
+    let Some((sheet_part, address)) = text.rsplit_once('!') else { return true };
+    if sheet_part.contains(':') {
+        return false;
+    }
+    let sheet = sheet_part.trim_matches('\'').replace("''", "'");
+    !(is_range(&address.replace('$', "")) && sheets.contains(&sheet))
+}
+
+/// One name's probe cells in the scratch model: its formula at `value`, and ROWS and COLUMNS of it at `rows` and `columns`.
+struct Probe {
+    index: usize,
+    sheet: u32,
+    value: (i32, i32),
+    rows: (i32, i32),
+    columns: (i32, i32),
+}
+
+/// Where `evaluate` writes its scratch cells: the sheet the workbook names are evaluated on, and every cell it writes.
+#[derive(Default)]
+struct Scratch {
+    sheet: Option<u32>,
+    cells: Vec<(u32, i32, i32)>,
+}
+
+/// Sets `value` of each name that `engine_needed` picks, as Excel's 이름 관리자 shows it.
+///
+/// The formulas are evaluated in `model`, the calculation model the caller has read the sheets from and saves nothing from
+/// again. A workbook name is evaluated on a sheet of its own, and a sheet name on its own sheet, far from the data, so that the
+/// sheet's names resolve as they do in Excel. Beside each formula, ROWS and COLUMNS of it give the size of its result. A single
+/// value is read from its cell. An array is written as an array formula over an area of that size and read element by element.
+/// The model is evaluated once for the values and once more when an array has to be written, and not at all when no name needs
+/// the engine. Afterwards each cell written is removed and the scratch sheet is deleted, so the model holds the cells the file
+/// gave it again.
+pub(crate) fn engine_values(model: &mut Model<'_>, rows: &mut [DefinedName]) -> DltResult<()> {
+    let mut scratch = Scratch::default();
+    evaluate(model, rows, &mut scratch);
+    for (sheet, row, column) in scratch.cells {
+        if let Ok(worksheet) = model.workbook.worksheet_mut(sheet) {
+            worksheet.sheet_data.remove_cell(row, column);
+        }
+    }
+    if let Some(sheet) = scratch.sheet {
+        // The scratch sheet was added last, so the sheets before it keep their indices.
+        let _ = model.delete_sheet(sheet);
+    }
+    Ok(())
+}
+
+fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scratch) {
+    let sheets: Vec<String> = model.get_worksheets_properties().into_iter().map(|p| p.name).collect();
+    let pending: Vec<usize> = (0..rows.len()).filter(|&i| engine_needed(&rows[i].refers_to, &sheets)).collect();
+    if pending.is_empty() {
+        return;
+    }
+    let mut probes: Vec<Probe> = Vec::new();
+    let mut workbook_probes = 0;
+    let mut sheet_probes: HashMap<u32, i32> = HashMap::new();
+    for index in pending {
+        let (sheet, value, rows_at, columns_at) = match rows[index].scope {
+            None => {
+                let sheet = *scratch.sheet.get_or_insert_with(|| model.new_sheet().1);
+                workbook_probes += 1;
+                (sheet, (workbook_probes, 1), (workbook_probes, 2), (workbook_probes, 3))
+            }
+            Some(sheet) if (sheet as usize) < sheets.len() => {
+                let used = sheet_probes.entry(sheet).or_insert(0);
+                let row = LAST_ROW - *used;
+                *used += 1;
+                (sheet, (row, LAST_COLUMN), (row, LAST_COLUMN - 1), (row, LAST_COLUMN - 2))
+            }
+            Some(_) => continue,
+        };
+        scratch.cells.extend([value, rows_at, columns_at].map(|(row, column)| (sheet, row, column)));
+        probes.push(Probe { index, sheet, value, rows: rows_at, columns: columns_at });
+    }
+    let mut live: Vec<Probe> = Vec::new();
+    for probe in probes {
+        let formula = rows[probe.index].refers_to.clone();
+        let written = [(probe.value, format!("={formula}")), (probe.rows, format!("=ROWS({formula})")), (probe.columns, format!("=COLUMNS({formula})"))]
+            .into_iter()
+            .all(|((row, column), text)| model.set_user_input(probe.sheet, row, column, text).is_ok());
+        if written {
+            live.push(probe);
+        }
+    }
+    model.evaluate();
+    let mut arrays: Vec<(Probe, i32, i32)> = Vec::new();
+    for probe in live {
+        let (height, width) = (count_at(model, probe.sheet, probe.rows), count_at(model, probe.sheet, probe.columns));
+        match (height, width) {
+            (Some(height), Some(width)) if height * width > 1 => {
+                if height * width > ARRAY_CELL_LIMIT {
+                    rows[probe.index].value = Some("{...}".into());
+                } else {
+                    arrays.push((probe, height as i32, width as i32));
+                }
+            }
+            _ => rows[probe.index].value = Some(cell_text(model, probe.sheet, probe.value.0, probe.value.1, false)),
+        }
+    }
+    if arrays.is_empty() {
+        return;
+    }
+    // Each array is written over an area of its own: a workbook name's arrays stack down the scratch sheet from column E, a
+    // sheet name's stack up from the bottom of its sheet, left of the probe columns.
+    let mut workbook_top = 1;
+    let mut sheet_bottom: HashMap<u32, i32> = HashMap::new();
+    let mut areas: Vec<(usize, u32, i32, i32, i32, i32)> = Vec::new();
+    for (probe, height, width) in arrays {
+        let sheet = probe.sheet;
+        let (top, left) = match rows[probe.index].scope {
+            None => {
+                let top = workbook_top;
+                workbook_top += height;
+                (top, 5)
+            }
+            Some(_) => {
+                let bottom = sheet_bottom.entry(sheet).or_insert(LAST_ROW);
+                let top = *bottom - height + 1;
+                *bottom = top - 1;
+                (top, LAST_COLUMN - 10 - width + 1)
+            }
+        };
+        let fits = top >= 1 && top + height - 1 <= LAST_ROW && left >= 1 && left + width - 1 <= LAST_COLUMN;
+        if !fits {
+            rows[probe.index].value = Some("{...}".into());
+            continue;
+        }
+        let formula = format!("={}", rows[probe.index].refers_to);
+        scratch.cells.extend((top..top + height).flat_map(|row| (left..left + width).map(move |column| (sheet, row, column))));
+        if model.set_user_array_formula(sheet, top, left, width, height, &formula).is_ok() {
+            areas.push((probe.index, sheet, top, left, height, width));
+        }
+    }
+    if areas.is_empty() {
+        return;
+    }
+    model.evaluate();
+    for (index, sheet, top, left, height, width) in areas {
+        let lines: Vec<String> = (0..height)
+            .map(|r| (0..width).map(|c| cell_text(model, sheet, top + r, left + c, true)).collect::<Vec<_>>().join(","))
+            .collect();
+        rows[index].value = Some(format!("{{{}}}", lines.join(";")));
+    }
+}
+
+/// The count a probe cell holds (ROWS or COLUMNS of a formula), when it is a whole number of at least 1.
+fn count_at(model: &Model<'_>, sheet: u32, (row, column): (i32, i32)) -> Option<i64> {
+    match model.get_cell_value_by_index(sheet, row, column) {
+        Ok(CellValue::Number(n)) if n >= 1.0 && n.fract() == 0.0 => Some(n as i64),
+        _ => None,
+    }
+}
+
+/// The 값 text of a cell as Excel's 이름 관리자 writes it: a number in General form, TRUE or FALSE, an error or a text as it
+/// is. Inside an array (`quoted`) a text is in quotes with a quote inside doubled, and an empty cell is `""`.
+fn cell_text(model: &Model<'_>, sheet: u32, row: i32, column: i32, quoted: bool) -> String {
+    let is_error = model.get_cell_type(sheet, row, column).is_ok_and(|kind| kind == CellType::ErrorValue);
+    match model.get_cell_value_by_index(sheet, row, column) {
+        Ok(CellValue::Number(n)) => general_15(n),
+        Ok(CellValue::Boolean(b)) => (if b { "TRUE" } else { "FALSE" }).to_owned(),
+        Ok(CellValue::String(text)) if is_error => text,
+        Ok(CellValue::String(text)) if quoted => format!("\"{}\"", text.replace('"', "\"\"")),
+        Ok(CellValue::String(text)) => text,
+        _ if quoted => "\"\"".to_owned(),
+        _ => String::new(),
+    }
+}
+
+/// A number in Excel's General format as the 값 column writes it: 15 significant digits, rounded, without trailing zeros.
+/// From 1E+15 up and below 0.0001 it is scientific, with E+ or E- and at least two exponent digits (measured: 2^70 is
+/// `1.18059162071741E+21`). The rule between 1E+15 and 0.0001 is Excel's General format, not measured here.
+fn general_15(value: f64) -> String {
+    if value == 0.0 {
+        return "0".into();
+    }
+    let scientific = format!("{value:.14e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific.as_str(), "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if exponent >= 15 || exponent < -4 {
+        let sign = if exponent < 0 { '-' } else { '+' };
+        return format!("{}E{sign}{:02}", trim_zeros(mantissa), exponent.unsigned_abs());
+    }
+    let decimals = (14 - exponent).max(0) as usize;
+    trim_zeros(&format!("{value:.decimals$}"))
+}
+
+/// The text without the zeros after its decimal point, and without the point when nothing follows it.
+fn trim_zeros(text: &str) -> String {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The text of a text constant (`"hello"`), without its quotes; two quotes inside it are one quote. None for other text.
+/// The same reading as the desktop's (defined_names.rs `text_constant`).
+fn text_constant(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' && chars.next() != Some('"') {
+            return None;
+        }
+        out.push(c);
+    }
+    Some(out)
+}
+
+/// Whether the text is a plain number (`6.28318`, `-2`, `1E+3`). The same reading as the desktop's (`is_number_literal`).
+fn is_number_literal(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')) && text.parse::<f64>().is_ok()
+}
+
+/// Whether a formula has a function call, a parenthesis or a percent sign outside its quoted texts and sheet names. The same
+/// reading as the desktop's (`is_array_formula`).
+fn is_array_formula(text: &str) -> bool {
+    let mut quote: Option<char> = None;
+    for c in text.chars() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None => match c {
+                '"' | '\'' => quote = Some(c),
+                '(' | '%' => return true,
+                _ => {}
+            },
+        }
+    }
+    false
+}
+
+/// Whether the text is one cell (`B2`) or a range (`B2:D9`) in A1 style, read as the desktop reads it (`range_bounds`): each
+/// part is a column of one to three letters and a row from 1 to 1048576, and a third part is not looked at.
+fn is_range(text: &str) -> bool {
+    let mut parts = text.split(':');
+    let Some(first) = parts.next() else { return false };
+    is_cell(first) && parts.next().is_none_or(is_cell)
+}
+
+fn is_cell(text: &str) -> bool {
+    let upper = text.trim().to_ascii_uppercase();
+    let letters = upper.bytes().take_while(u8::is_ascii_uppercase).count();
+    if !(1..=3).contains(&letters) {
+        return false;
+    }
+    let (column, row) = upper.split_at(letters);
+    let column = column.bytes().fold(0u32, |n, b| n * 26 + u32::from(b - b'A' + 1));
+    row.parse::<u32>().is_ok_and(|row| (1..=1_048_576).contains(&row)) && column <= 16_384
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{blank, read_model};
+
+    fn workbook() -> Package {
+        let mut pkg = Package::open(&blank().unwrap()).unwrap();
+        pkg.set_part(
+            "xl/worksheets/sheet1.xml",
+            br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>5</v></c><c r="B1"><f>Sales*2</f><v>0</v></c></row></sheetData></worksheet>"#.to_vec(),
+        )
+        .unwrap();
+        pkg
+    }
+
+    #[test]
+    fn a_name_evaluates_against_its_reference() {
+        let mut pkg = workbook();
+        add(&mut pkg, "Sales", None, "Sheet1!$A$1", false, None).unwrap();
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "10");
+    }
+
+    #[test]
+    fn add_edit_delete_round_trip_and_reject_duplicates() {
+        let mut pkg = workbook();
+        add(&mut pkg, "Sales", None, "Sheet1!$A$1", false, Some("note")).unwrap();
+        assert!(add(&mut pkg, "sales", None, "Sheet1!$A$2", false, None).is_err());
+        add(&mut pkg, "Sales", Some(0), "Sheet1!$A$2", true, None).unwrap();
+        let names = list(&pkg).unwrap();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].comment.as_deref(), Some("note"));
+        assert!(names[1].hidden);
+        edit(&mut pkg, "Sales", None, "Sales", None, "Sheet1!$A$3", false, None).unwrap();
+        assert_eq!(list(&pkg).unwrap()[0].refers_to, "Sheet1!$A$3");
+        delete(&mut pkg, "Sales", Some(0)).unwrap();
+        assert_eq!(list(&pkg).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rename_updates_formulas_and_other_names() {
+        let mut pkg = workbook();
+        add(&mut pkg, "Sales", None, "Sheet1!$A$1", false, None).unwrap();
+        add(&mut pkg, "Double", None, "Sales*2", false, None).unwrap();
+        edit(&mut pkg, "Sales", None, "Revenue", None, "Sheet1!$A$1", false, None).unwrap();
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "10");
+        let names = list(&pkg).unwrap();
+        assert_eq!(names.iter().find(|n| n.name == "Double").unwrap().refers_to, "Revenue*2");
+    }
+
+    #[test]
+    fn rename_leaves_strings_sheet_names_and_functions_alone() {
+        assert_eq!(rename_in_formula(r#"=Sales&"Sales"&Sales!A1&SUM(Sales)"#, "Sales", "Rev"), r#"=Rev&"Sales"&Sales!A1&SUM(Rev)"#);
+        assert_eq!(rename_in_formula("=sales+'My Sales'!A1", "SALES", "Rev"), "=Rev+'My Sales'!A1");
+    }
+
+    #[test]
+    fn names_from_labels_follow_excel_rules() {
+        // Each expectation is what Excel's Range.CreateNames made from the same label.
+        for (label, name) in [
+            ("Unit price (USD)", "Unit_price__USD"),
+            ("Price (USD) total", "Price__USD__total"),
+            ("2024 sales", "_2024_sales"),
+            ("Net-profit", "Net_profit"),
+            ("Tax%", "Tax"),
+            ("a.b", "a.b"),
+            ("R1", "_R1"),
+            ("C2", "_C2"),
+            ("Sales Q1", "Sales_Q1"),
+            ("Ünit", "Ünit"),
+            ("x)", "x"),
+        ] {
+            assert_eq!(name_from_label(label).as_deref(), Some(name), "label {label:?}");
+        }
+        assert_eq!(name_from_label("   "), None);
+        assert_eq!(name_from_label("%%"), None);
+    }
+
+    #[test]
+    fn names_must_not_read_as_references() {
+        for bad in ["A1", "TAX1", "tax1", "R1C1", "RC", "R", "C", "TRUE", "false", "R1", "C2"] {
+            assert!(valid(bad).is_err(), "{bad} should be refused");
+        }
+        for good in ["Tax_rate", "Rate", "Cost", "R2D2", "x", "Ünit", "a.b"] {
+            assert!(valid(good).is_ok(), "{good} should be allowed");
+        }
+    }
+
+    fn sheet_with(rows: &str) -> Package {
+        let mut pkg = Package::open(&blank().unwrap()).unwrap();
+        pkg.set_part(
+            "xl/worksheets/sheet1.xml",
+            format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{rows}</sheetData></worksheet>"#).into_bytes(),
+        )
+        .unwrap();
+        pkg
+    }
+
+    fn made(pkg: &Package) -> Vec<(String, String)> {
+        let mut names: Vec<(String, String)> = list(pkg).unwrap().into_iter().map(|n| (n.name, n.refers_to)).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn create_from_the_top_row_matches_excel() {
+        let mut pkg = sheet_with(concat!(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Unit price (USD)</t></is></c><c r="B1" t="inlineStr"><is><t>Qty</t></is></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>4</v></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>5</v></c><c r="B3"><v>6</v></c></row>"#,
+        ));
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        from_selection(&mut pkg, &model, 0, "Sheet1", "A1:B3", [true, false, false, false]).unwrap();
+        assert_eq!(made(&pkg), vec![("Qty".into(), "Sheet1!$B$2:$B$3".into()), ("Unit_price__USD".into(), "Sheet1!$A$2:$A$3".into())]);
+    }
+
+    #[test]
+    fn create_from_the_left_column_skips_numeric_labels() {
+        let mut pkg = sheet_with(concat!(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Rate</t></is></c><c r="B1"><v>0.5</v></c><c r="C1"><v>0.6</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>0.1</v></c><c r="B2"><v>7</v></c><c r="C2"><v>8</v></c></row>"#,
+            r#"<row r="3"><c r="A3"><v>0.2</v></c><c r="B3"><v>9</v></c><c r="C3"><v>10</v></c></row>"#,
+        ));
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        from_selection(&mut pkg, &model, 0, "Sheet1", "A1:C3", [false, true, false, false]).unwrap();
+        assert_eq!(made(&pkg), vec![("Rate".into(), "Sheet1!$B$1:$C$1".into())]);
+    }
+
+    #[test]
+    fn create_from_the_bottom_row_matches_excel() {
+        let mut pkg = sheet_with(concat!(
+            r#"<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>"#,
+            r#"<row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>4</v></c></row>"#,
+            r#"<row r="3"><c r="A3" t="inlineStr"><is><t>Total</t></is></c><c r="B3" t="inlineStr"><is><t>Sum</t></is></c></row>"#,
+        ));
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        from_selection(&mut pkg, &model, 0, "Sheet1", "A1:B3", [false, false, true, false]).unwrap();
+        assert_eq!(made(&pkg), vec![("Sum".into(), "Sheet1!$B$1:$B$2".into()), ("Total".into(), "Sheet1!$A$1:$A$2".into())]);
+    }
+
+    #[test]
+    fn create_from_a_right_column_of_numbers_makes_no_names() {
+        let mut pkg = sheet_with(concat!(
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t>Rate</t></is></c><c r="B1"><v>0.1</v></c><c r="C1"><v>0.2</v></c></row>"#,
+            r#"<row r="2"><c r="A2" t="inlineStr"><is><t>Tax</t></is></c><c r="B2"><v>0.3</v></c><c r="C2"><v>0.4</v></c></row>"#,
+        ));
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        from_selection(&mut pkg, &model, 0, "Sheet1", "A1:C2", [false, false, false, true]).unwrap();
+        assert!(made(&pkg).is_empty());
+    }
+
+    #[test]
+    fn a_name_follows_a_row_insert() {
+        // Row bands are zero-based: `at` 0 inserts above row 1, `at` 1 inserts above row 2.
+        let mut pkg = workbook();
+        add(&mut pkg, "Sales", None, "Sheet1!$A$1", false, None).unwrap();
+        crate::structural::apply(&mut pkg, 0, crate::refshift::Axis::Row, 1, 1, true).unwrap();
+        assert_eq!(list(&pkg).unwrap()[0].refers_to, "Sheet1!$A$1", "a row inserted below the name leaves it in place");
+        crate::structural::apply(&mut pkg, 0, crate::refshift::Axis::Row, 0, 1, true).unwrap();
+        assert_eq!(list(&pkg).unwrap()[0].refers_to, "Sheet1!$A$2", "a row inserted above the name moves it down");
+    }
+}

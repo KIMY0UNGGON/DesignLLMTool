@@ -1,22 +1,12 @@
 use super::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindow, PostMessageW, GA_ROOT, GW_OWNER};
+use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, PostMessageW, GA_ROOT};
 
 #[test]
-fn z_order_handover_requires_both_window_and_fallback_pairs() {
-    assert_eq!(parse_z_order("42,7,43,8"), Some(((42, 7), (43, 8))));
-    assert_eq!(parse_z_order("0,0,0,0"), Some(((0, 0), (0, 0))));
-    for invalid in ["42,7", "42,7,43,8,9", "x,7,43,8", "42,-1,43,8"] {
-        assert_eq!(parse_z_order(invalid), None);
-    }
-}
-
-#[test]
-fn anchored_preview_is_an_unowned_top_level_window() {
+fn embedded_host_starts_as_a_hidden_child() {
     let owner = create_host_window(None, true).unwrap();
     let preview = create_host_window(Some(owner), true).unwrap();
     unsafe {
-        assert_eq!(GetAncestor(preview, GA_ROOT), preview);
-        assert!(GetWindow(preview, GW_OWNER).is_err());
+        assert_eq!(GetAncestor(preview, GA_ROOT), owner);
         assert!(!IsWindowVisible(preview).as_bool());
         let _ = DestroyWindow(preview);
         let _ = DestroyWindow(owner);
@@ -51,6 +41,5 @@ fn destroyed_owner_ends_the_preview_session() {
     unsafe { PostMessageW(Some(owner), WM_CLOSE, WPARAM(0), LPARAM(0)).unwrap(); }
     assert!(matches!(pump_until(&receiver, Duration::from_secs(1), "startup", None, preview, Some(owner)), Err(HostError::Cancelled("startup"))));
     assert!(window_gone(preview, Some(owner)));
-    assert!(unsafe { IsWindow(Some(preview)).as_bool() }, "the lifetime anchor does not own the preview window");
-    if unsafe { IsWindow(Some(preview)).as_bool() } { unsafe { let _ = DestroyWindow(preview); } }
+    assert!(!unsafe { IsWindow(Some(preview)).as_bool() });
 }

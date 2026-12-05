@@ -57,7 +57,9 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
     let mut embedded = BTreeMap::new();
     let mut not_embedded: BTreeSet<String> = BTreeSet::new();
     let mut ids = 0usize;
+    let turns = crate::transform::Turns::new(page);
     for primitive in &page.primitives {
+        let start = body.len();
         match primitive {
             Primitive::Path { node_id, bounds, path, style } => fx::path(&mut body, &mut defs, &mut ids, diags, node_id, *bounds, path, style),
             Primitive::Shape { node_id, bounds, shape, style } if crate::v12::has_effects(style) => {
@@ -189,6 +191,11 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
                     let _ = writeln!(body, "<line data-node-id=\"{id}\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"{stroke} stroke-width=\"{width}\"/>", from.x, from.y, to.x, to.y);
                 }
             }
+        }
+        // A turned node's primitives, and their shadows, are drawn in the node's frame and turned together as one group.
+        if let Some(turn) = turns.of(primitive) {
+            body.insert_str(start, &format!("<g transform=\"{}\">\n", turn.svg_matrix()));
+            body.push_str("</g>\n");
         }
     }
     let mut style_css = String::new();
@@ -391,8 +398,8 @@ mod fx {
     }
 
     /// The path in page EMU (view box stretched onto the bounds, coordinates rounded to whole EMU).
-    #[allow(clippy::too_many_arguments)]
-    pub fn path(body: &mut String, defs: &mut String, ids: &mut usize, diags: &mut Diags, node: &str, bounds: Rect, path: &PathSpec, style: &Style) {
+    /// The SVG path data of `path` mapped onto `bounds`.
+    fn path_data(path: &PathSpec, bounds: Rect) -> String {
         let (sx, sy, ox, oy) = effects::path_transform(path, bounds);
         let p = |x: i64, y: i64| ((ox + x as f64 * sx).round() as i64, (oy + y as f64 * sy).round() as i64);
         let mut d = String::new();
@@ -404,7 +411,37 @@ mod fx {
                 PathCommand::Close => { d.push('Z'); Ok(()) }
             };
         }
+        d
+    }
+
+    /// CSS outer shadows of a path: the path moved by the shadow's offset and blurred (sigma = blur / 2), masked to outside
+    /// the path. A path has no spread, so the shadow's spread is not applied, as in the raster encoder.
+    #[allow(clippy::too_many_arguments)]
+    fn path_shadows(body: &mut String, defs: &mut String, ids: &mut usize, diags: &mut Diags, node: &str, bounds: Rect, d: &str, style: &Style, opacity: f32) {
+        for s in &style.shadows {
+            let Some(c) = diags.color(&s.color, node) else { continue };
+            let c = faded(c, opacity);
+            let sigma = effects::shadow_sigma(s.blur);
+            let pad = (sigma * 3.0).ceil() as i64 + 1;
+            let (x0, y0) = (bounds.x.min(bounds.x + s.x) - pad, bounds.y.min(bounds.y + s.y) - pad);
+            let (x1, y1) = ((bounds.x + bounds.width).max(bounds.x + bounds.width + s.x) + pad, (bounds.y + bounds.height).max(bounds.y + bounds.height + s.y) + pad);
+            let (fid, mid) = (next(ids, "s"), next(ids, "m"));
+            let area = format!("x=\"{x0}\" y=\"{y0}\" width=\"{}\" height=\"{}\"", x1 - x0, y1 - y0);
+            let blur = if sigma > 0.0 {
+                let _ = writeln!(defs, "<filter id=\"{fid}\" filterUnits=\"userSpaceOnUse\" {area} color-interpolation-filters=\"sRGB\"><feGaussianBlur stdDeviation=\"{sigma}\"/></filter>");
+                format!(" filter=\"url(#{fid})\"")
+            } else { String::new() };
+            let _ = writeln!(defs, "<mask id=\"{mid}\" maskUnits=\"userSpaceOnUse\" {area}><rect {area} fill=\"#FFFFFF\"/><path d=\"{d}\" fill=\"#000000\"/></mask>");
+            let alpha = if c.a < 255 { format!(" fill-opacity=\"{:.4}\"", f64::from(c.a) / 255.0) } else { String::new() };
+            let _ = writeln!(body, "<g data-node-id=\"{}\" mask=\"url(#{mid})\"><path d=\"{d}\" transform=\"translate({},{})\" fill=\"{}\"{alpha}{blur}/></g>", esc(node), s.x, s.y, hex(c));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn path(body: &mut String, defs: &mut String, ids: &mut usize, diags: &mut Diags, node: &str, bounds: Rect, path: &PathSpec, style: &Style) {
+        let d = path_data(path, bounds);
         let op = effects::opacity(style);
+        path_shadows(body, defs, ids, diags, node, bounds, &d, style, op);
         let rule = if path.fill_rule == FillRule::Evenodd { " fill-rule=\"evenodd\"" } else { "" };
         let fill = fill(defs, ids, diags, style, bounds, node, op);
         let stroke = stroke(diags, style, style.stroke_width, node, op);

@@ -59,7 +59,7 @@ fn named(list: &[(&str, bool)]) -> String {
 }
 
 /// Every Style field, in contract order. `field_policy` decides each one, and a test checks the count.
-pub(crate) const STYLE_FIELDS: [StyleField; 24] = [
+pub(crate) const STYLE_FIELDS: [StyleField; 25] = [
     StyleField::FontFamily,
     StyleField::FontSize,
     StyleField::Color,
@@ -84,6 +84,7 @@ pub(crate) const STYLE_FIELDS: [StyleField; 24] = [
     StyleField::Strikethrough,
     StyleField::StrokeStart,
     StyleField::StrokeEnd,
+    StyleField::Baseline,
 ];
 
 /// What a style belongs to. Which v1.2 fields an element takes depends on what it is.
@@ -170,6 +171,7 @@ pub(crate) fn field_policy(field: StyleField, element: Element) -> FieldPolicy {
         StyleField::FontWeight => Refuse("planned for a later phase; bundled fonts are regular and bold only"),
         StyleField::Underline | StyleField::Strikethrough => Refuse("planned for a later phase"),
         StyleField::StrokeStart | StyleField::StrokeEnd => Refuse("line end markers are not supported in paper figures"),
+        StyleField::Baseline => Refuse("superscript and subscript are not supported in paper figures"),
     }
 }
 
@@ -485,6 +487,7 @@ fn operation(op: &Operation, out: &mut Refusals, kinds: &mut BTreeMap<String, El
         Operation::SetPageSize { page_id, .. } => refuse(out, page_id, "operation set_page_size"),
         Operation::MoveNode { node_id, .. } => refuse(out, node_id, "operation move_node"),
         Operation::SetZOrder { node_id, .. } => refuse(out, node_id, "operation set_z_order"),
+        Operation::SetNodeTransform { node_id, .. } => refuse(out, node_id, "operation set_node_transform"),
         Operation::SetNodeAppearance { node_ids, image_fit, locked } => {
             let fields = named(&[("image_fit", image_fit.is_some()), ("locked", locked.is_some())]);
             for id in node_ids {
@@ -510,6 +513,7 @@ fn operation(op: &Operation, out: &mut Refusals, kinds: &mut BTreeMap<String, El
         Operation::ReplaceImageAsset { node_id, .. } => refuse(out, node_id, "operation replace_image_asset"),
         Operation::SetCanvasImageCrop { node_id, .. } => refuse(out, node_id, "operation set_canvas_image_crop"),
         Operation::SetPageRole { page_id, .. } => refuse(out, page_id, "operation set_page_role"),
+        Operation::SetPageLayout { page_id, .. } => refuse(out, page_id, "operation set_page_layout"),
         Operation::InstantiateComponent { instance_id, .. } => refuse(out, instance_id, "operation instantiate_component"),
         Operation::DetachInstance { instance_id } => refuse(out, instance_id, "operation detach_instance"),
         Operation::RenamePage { page_id, .. } => refuse(out, page_id, "operation rename_page"),
@@ -523,9 +527,10 @@ fn operation(op: &Operation, out: &mut Refusals, kinds: &mut BTreeMap<String, El
         | Operation::RemoveNode { .. }
         | Operation::SetParagraphFormat { .. }
         | Operation::SetPageSetup { .. }
-        | Operation::SetTableDimensions { .. }
+        | Operation::EditOfficeObject { .. } | Operation::SetTableDimensions { .. }
         | Operation::InsertFlowBlock { .. }
         | Operation::RemovePage { .. }
+        | Operation::DuplicatePage { .. }
         | Operation::ReorderPages { .. }
         | Operation::SetPageNotes { .. }
         | Operation::RemovePanel { .. }
@@ -618,7 +623,7 @@ mod tests {
     fn style_fields_lists_each_variant_once() {
         let names: BTreeSet<&str> = STYLE_FIELDS.iter().map(|f| f.name()).collect();
         assert_eq!(names.len(), STYLE_FIELDS.len());
-        assert_eq!(STYLE_FIELDS.len(), 24, "StyleField has 24 variants: list a new one in STYLE_FIELDS and field_policy");
+        assert_eq!(STYLE_FIELDS.len(), 25, "StyleField has 25 variants: list a new one in STYLE_FIELDS and field_policy");
     }
 
     #[test]
@@ -655,7 +660,7 @@ mod tests {
         assert_eq!(on(StyleField::VerticalAlign), vec![Element::Rectangle, Element::Ellipse]);
         assert_eq!(on(StyleField::StrokeCap), vec![Element::Connector, Element::PlotPanel]);
         assert_eq!(on(StyleField::StrokeJoin), vec![Element::Rectangle, Element::PlotPanel]);
-        for field in [StyleField::Shadows, StyleField::Gradient, StyleField::FontWeight, StyleField::Underline, StyleField::Strikethrough, StyleField::StrokeStart, StyleField::StrokeEnd] {
+        for field in [StyleField::Shadows, StyleField::Gradient, StyleField::FontWeight, StyleField::Underline, StyleField::Strikethrough, StyleField::StrokeStart, StyleField::StrokeEnd, StyleField::Baseline] {
             assert!(on(field).is_empty(), "{field} is refused everywhere");
         }
     }

@@ -442,6 +442,9 @@ fn command_labels() -> BTreeMap<String, Option<&'static str>> {
             labels.entry(text).and_modify(|id| *id = None).or_insert(Some(spec.id));
         }
     }
+    for name in ["리본 홈", "리본 삽입", "리본 보기"] {
+        labels.insert(name.into(), Some("nav.ribbon_tab"));
+    }
     labels
 }
 
@@ -859,6 +862,7 @@ impl DesktopApp {
             let stored = |id: &str| egui::panel::PanelState::load(ctx, egui::Id::new(id)).map(|state| state.rect);
             panel("top_bar", stored("top-bar"), None);
             if self.screen_is_editor() {
+                if view.ribbon_open { panel("ribbon", stored("editor-ribbon"), Some(view.ribbon_tab.id())); }
                 if view.left_open {
                     let docked = frame::editor_frame(screen, true, view.left_width, view.right_open, view.right_width).left_docked;
                     let rect = if docked { stored("sidebar") } else { ctx.memory(|memory| memory.area_rect(egui::Id::new("sidebar-overlay"))) };

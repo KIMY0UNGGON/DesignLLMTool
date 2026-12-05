@@ -174,11 +174,13 @@ impl DesktopApp {
 
     pub(super) fn copy_held_edit(&self, ctx: &Context, held_id: &str) {
         let Some(held) = self.held_edits.iter().find(|held| held.id == held_id) else { return };
-        let operation = json!({
+        let mut operation = json!({
             "artifact_id": held.apply.artifact_id,
             "base_revision": held.apply.base_revision,
             "operations": &held.apply.operations,
         });
+        // The clipboard outlives the window, so a password goes out as its redacted stand-in.
+        designllm_contracts::office_password::redact_passwords(&mut operation);
         if let Ok(copy) = serde_json::to_string_pretty(&operation) {
             ctx.copy_text(copy);
         }

@@ -9,6 +9,8 @@
 //! caret sticks to the end of the preceding grapheme (end of a visual line at a wrap boundary).
 use designllm_contracts::*;
 
+use crate::transform::Turns;
+
 struct TextRegion<'a> { region: &'a SourceRegion, range: &'a TextRange, rects: Vec<Rect> }
 
 fn text_regions(page: &RenderPage) -> Vec<TextRegion<'_>> {
@@ -60,26 +62,31 @@ fn position_in(t: &TextRegion<'_>, x: i64) -> TextPosition {
     TextPosition { paragraph_id: t.range.paragraph_id.clone(), grapheme_index: end, trailing: end > start }
 }
 
-/// Node and logical text position at a page point.
+/// Node and logical text position at a page point. A turned node is hit where it is drawn: the point is taken into the
+/// node's layout frame (where its text and boxes were laid out) before the regions are tested.
 pub fn hit_test(page: &RenderPage, point: Point) -> DltResult<Option<HitTestResult>> {
     let regions = text_regions(page);
+    let turns = Turns::new(page);
+    let layout = |region: &SourceRegion| turns.of_source(region).map_or(point, |m| m.invert_point(point));
     // 1. A text line box containing the point.
-    if let Some(t) = regions.iter().rev().find(|t| t.region.bounds.contains(point)) {
-        return Ok(Some(HitTestResult { node_id: t.region.node_id.clone(), position: Some(position_in(t, point.x)) }));
+    let line = regions.iter().rev().find_map(|t| { let p = layout(t.region); t.region.bounds.contains(p).then_some((t, p)) });
+    if let Some((t, p)) = line {
+        return Ok(Some(HitTestResult { node_id: t.region.node_id.clone(), position: Some(position_in(t, p.x)) }));
     }
     // 2. Same visual line of a paragraph whose block contains the point, or the nearest line.
-    let paragraph_blocks: Vec<&SourceRegion> = page.source_map.iter()
-        .filter(|r| r.logical_range.is_none() && r.bounds.contains(point) && regions.iter().any(|t| t.range.paragraph_id == r.node_id))
+    let blocks: Vec<(&SourceRegion, Point)> = page.source_map.iter()
+        .filter(|r| r.logical_range.is_none() && regions.iter().any(|t| t.range.paragraph_id == r.node_id))
+        .filter_map(|r| { let p = layout(r); r.bounds.contains(p).then_some((r, p)) })
         .collect();
-    if let Some(block) = paragraph_blocks.iter().min_by_key(|r| i128::from(r.bounds.width) * i128::from(r.bounds.height)) {
+    if let Some(&(block, p)) = blocks.iter().min_by_key(|(r, _)| i128::from(r.bounds.width) * i128::from(r.bounds.height)) {
         let lines: Vec<&TextRegion> = regions.iter().filter(|t| t.range.paragraph_id == block.node_id).collect();
-        if let Some(best) = lines.iter().min_by_key(|t| (vertical_distance(t.region.bounds, point.y), horizontal_distance(t.region.bounds, point.x))) {
-            return Ok(Some(HitTestResult { node_id: best.region.node_id.clone(), position: Some(position_in(best, point.x)) }));
+        if let Some(best) = lines.iter().min_by_key(|t| (vertical_distance(t.region.bounds, p.y), horizontal_distance(t.region.bounds, p.x))) {
+            return Ok(Some(HitTestResult { node_id: best.region.node_id.clone(), position: Some(position_in(best, p.x)) }));
         }
     }
     // 3. The smallest non-text region containing the point.
     let hit = page.source_map.iter()
-        .filter(|r| r.logical_range.is_none() && r.bounds.contains(point))
+        .filter(|r| r.logical_range.is_none() && r.bounds.contains(layout(*r)))
         .min_by_key(|r| i128::from(r.bounds.width) * i128::from(r.bounds.height));
     if let Some(r) = hit { return Ok(Some(HitTestResult { node_id: r.node_id.clone(), position: None })); }
     // 4. Primitives without regions (engines that only emit primitives).
@@ -91,7 +98,8 @@ pub fn hit_test(page: &RenderPage, point: Point) -> DltResult<Option<HitTestResu
                 (node_id, Rect { x: from.x.min(to.x) - pad, y: from.y.min(to.y) - pad, width: (from.x - to.x).abs() + 2 * pad, height: (from.y - to.y).abs() + 2 * pad })
             }
         };
-        if bounds.contains(point) { return Ok(Some(HitTestResult { node_id: id.clone(), position: None })); }
+        let p = turns.of(primitive).map_or(point, |m| m.invert_point(point));
+        if bounds.contains(p) { return Ok(Some(HitTestResult { node_id: id.clone(), position: None })); }
     }
     Ok(None)
 }
@@ -152,4 +160,38 @@ pub fn selection_rects(page: &RenderPage, range: &TextRange) -> DltResult<Vec<Re
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 100 x 50 box turned 90 degrees clockwise about its centre (50, 25): drawn over x 25..75 and y -25..75.
+    fn turned_box(with_region: bool) -> RenderPage {
+        let bounds = Rect { x: 0, y: 0, width: 100, height: 50 };
+        RenderPage {
+            id: "p".into(),
+            page_index: 0,
+            size: Size { width: 1000, height: 1000 },
+            primitives: vec![Primitive::Shape { node_id: "n".into(), bounds, shape: "rect".into(), style: Style::default() }],
+            source_map: if with_region { vec![SourceRegion { node_id: "n".into(), bounds, logical_range: None, grapheme_rects: vec![] }] } else { vec![] },
+            node_transforms: vec![NodeTransform { node_id: "n".into(), bounds, rotation_millidegrees: 90_000, flip_h: false, flip_v: false }],
+        }
+    }
+
+    #[test]
+    fn a_turned_node_is_hit_where_it_is_drawn_through_a_region() {
+        let page = turned_box(true);
+        let hit = hit_test(&page, Point { x: 50, y: -10 }).unwrap().expect("the drawn box is hit");
+        assert_eq!(hit.node_id, "n");
+        // Inside the unturned box but outside the drawn one: no hit.
+        assert!(hit_test(&page, Point { x: 10, y: 10 }).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_turned_node_is_hit_where_it_is_drawn_through_its_primitive() {
+        let page = turned_box(false);
+        assert_eq!(hit_test(&page, Point { x: 50, y: -10 }).unwrap().map(|h| h.node_id), Some("n".to_string()));
+        assert!(hit_test(&page, Point { x: 10, y: 10 }).unwrap().is_none());
+    }
 }

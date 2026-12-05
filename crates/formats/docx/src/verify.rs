@@ -6,9 +6,10 @@
 //! XML comments and processing instructions of every XML part (by part, element names, and bytes), and package
 //! structure through the shared OPC verifier. The output is re-parsed; nothing is trusted from the writer.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use designllm_contracts::{sha256, Artifact, ArtifactBody, FigureLink, Id, PartFingerprint, PreservationVerification};
+use designllm_contracts::{sha256, Artifact, ArtifactBody, FigureLink, FlowBlock, FlowDocument, Id, PartFingerprint, PreservationVerification};
 use designllm_package::opc;
 use designllm_package::parts::{compare_parts, payload_sha256, PartState};
 use designllm_package::Package;
@@ -17,6 +18,7 @@ use crate::diag;
 use crate::model;
 use crate::parse;
 use crate::styles::StyleTable;
+use crate::theme;
 use crate::write::{main_document_part, read_rels, CT_DOCUMENT_MAIN, CT_STYLES, REL_OFFICE_DOCUMENT, REL_STYLES, STYLES_PART};
 
 /// One XML comment or processing instruction: its part, the qualified names of its element ancestors from
@@ -136,7 +138,8 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
         .cloned()
         .unwrap_or_else(|| STYLES_PART.to_string());
     let styles_bytes = package.part(&styles_name).ok().map(|b| b.to_vec());
-    let styles = match StyleTable::parse(styles_bytes.as_deref()) {
+    let theme_bytes = written_theme_bytes(&package, &doc_part, &rels);
+    let styles = match StyleTable::parse_with_theme(styles_bytes.as_deref(), theme_bytes.as_deref()) {
         Ok(styles) => styles,
         Err(error) => {
             result.diagnostics.push(diag::blocking(diag::VERIFY_MISMATCH, format!("styles cannot be read: {}", error.message), None));
@@ -152,9 +155,21 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
         }
     };
 
-    // Semantic content, in document order, aligned by position.
-    let model_flat = model::flatten(model_document);
-    let out_flat = model::flatten(&parsed.document);
+    // Semantic content, in document order, aligned by position. A document with tracked changes is compared as the file
+    // reads them back (see `read_back_form`); any other document is compared as it is.
+    let records = model::records_from_mappings(&native.mappings).ok();
+    let tracked = records.as_ref().is_some_and(has_tracked_changes);
+    let model_view: Cow<'_, FlowDocument> = match (&records, tracked) {
+        (Some(records), true) => Cow::Owned(read_back_form(model_document, Some(records))),
+        _ => Cow::Borrowed(model_document),
+    };
+    let out_view: Cow<'_, FlowDocument> = if tracked {
+        Cow::Owned(read_back_form(&parsed.document, None))
+    } else {
+        Cow::Borrowed(&parsed.document)
+    };
+    let model_flat = model::flatten(&model_view);
+    let out_flat = model::flatten(&out_view);
     if model_flat.len() != out_flat.len() {
         result.diagnostics.push(diag::blocking(
             diag::VERIFY_MISMATCH,
@@ -213,6 +228,60 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
         result.diagnostics.push(diag::blocking(diag::PACKAGE_STRUCTURE, error, None));
     }
     result
+}
+
+/// The theme part of the written package, found through the document's relationships. Theme font references in the
+/// styles resolve through it, as they do when the model is read (see `engine`).
+fn written_theme_bytes(package: &Package, doc_part: &str, rels: &[opc::Relationship]) -> Option<Vec<u8>> {
+    let name = rels
+        .iter()
+        .find(|r| r.rel_type == theme::REL_THEME && !r.external)
+        .and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
+        .unwrap_or_else(|| theme::THEME_PART.to_string());
+    package.part(&name).ok().map(|b| b.to_vec())
+}
+
+/// Whether the model holds a tracked change written by this engine.
+fn has_tracked_changes(records: &model::Records) -> bool {
+    records.values().any(|rec| matches!(rec, model::Rec::Run { revision: Some(_), .. }))
+}
+
+/// The document as the written file reads it back, for a document with tracked changes. The reader keeps a tracked
+/// insertion as a protected run, so the model's inserted runs are protected here. A tracked deletion has no text and
+/// reads back as an empty run; empty runs are left out on both sides, so both sides compare the same runs.
+fn read_back_form(document: &FlowDocument, inserted: Option<&model::Records>) -> FlowDocument {
+    let mut view = document.clone();
+    for section in view.sections.iter_mut() {
+        normalize_read_back(&mut section.blocks, inserted);
+    }
+    view
+}
+
+fn normalize_read_back(blocks: &mut [FlowBlock], inserted: Option<&model::Records>) {
+    for block in blocks.iter_mut() {
+        match block {
+            FlowBlock::Paragraph(p) => {
+                for run in p.runs.iter_mut() {
+                    let is_insertion = matches!(
+                        inserted.and_then(|records| records.get(&run.id)),
+                        Some(model::Rec::Run { revision: Some(model::Revision::Inserted { .. }), .. })
+                    );
+                    if is_insertion {
+                        run.protected = true;
+                    }
+                }
+                p.runs.retain(|run| !run.text.is_empty());
+            }
+            FlowBlock::Table(table) => {
+                for row in table.rows.iter_mut() {
+                    for cell in row.iter_mut() {
+                        normalize_read_back(&mut cell.blocks, inserted);
+                    }
+                }
+            }
+            FlowBlock::Image(_) | FlowBlock::Opaque { .. } => {}
+        }
+    }
 }
 
 /// Every recorded part counts as checked. An immutable part must keep its payload hash; a changed or a missing one
@@ -311,5 +380,55 @@ mod tests {
         assert_eq!(metadata_difference(&before, &lost).as_deref(), Some("word/document.xml 1 -> 0"));
         let altered = vec![node("word/document.xml", "a/b", "9"), node("word/styles.xml", "c", "2")];
         assert_eq!(metadata_difference(&before, &altered).as_deref(), Some("word/document.xml content or location changed"));
+    }
+
+    fn run(id: &str, text: &str, protected: bool) -> designllm_contracts::TextRun {
+        designllm_contracts::TextRun { id: id.to_string(), text: text.to_string(), style: Default::default(), protected }
+    }
+
+    fn one_paragraph(runs: Vec<designllm_contracts::TextRun>) -> FlowDocument {
+        let paragraph = designllm_contracts::Paragraph { id: "p".to_string(), runs, style_ref: None, format: Default::default() };
+        let mut document = FlowDocument::default();
+        document.sections.push(designllm_contracts::Section {
+            id: "s".to_string(),
+            setup: Default::default(),
+            blocks: vec![FlowBlock::Paragraph(paragraph)],
+        });
+        document
+    }
+
+    /// A tracked replacement reads back the same as the model: the inserted run is protected in the model's view, and
+    /// the deleted run (empty) is left out on both sides.
+    #[test]
+    fn a_tracked_change_compares_as_the_file_reads_it_back() {
+        let model = one_paragraph(vec![run("a", "Hello ", false), run("d", "", false), run("i", "there", false)]);
+        let mut records = model::Records::new();
+        records.insert("d".into(), model::Rec::Run { origin: None, atom: false, direct: Default::default(), rstyle: None, lead: Vec::new(), revision: Some(model::Revision::Deleted { date: "2026-01-01T00:00:00Z".into(), text: "world".into() }) });
+        records.insert("i".into(), model::Rec::Run { origin: None, atom: false, direct: Default::default(), rstyle: None, lead: Vec::new(), revision: Some(model::Revision::Inserted { date: "2026-01-01T00:00:00Z".into() }) });
+        // The file reads the deletion as an empty protected run and the insertion as a protected run.
+        let written = one_paragraph(vec![run("a", "Hello ", false), run("x", "", true), run("y", "there", true)]);
+        assert!(has_tracked_changes(&records));
+        let model_view = read_back_form(&model, Some(&records));
+        let written_view = read_back_form(&written, None);
+        assert_eq!(model::flatten(&model_view), model::flatten(&written_view));
+    }
+
+    /// The written styles resolve theme font references through the theme part, as the model's table does. Without the
+    /// theme, a reference to the major theme face falls back to Calibri, so the written view and the model would differ.
+    #[test]
+    fn the_written_styles_resolve_theme_fonts_through_the_theme_part() {
+        let bytes = crate::template::blank_package(None, "t").unwrap();
+        let package = Package::open(&bytes).unwrap();
+        let doc_part = main_document_part(&package).unwrap();
+        let rels = read_rels(&package, &doc_part).unwrap();
+        let theme_bytes = written_theme_bytes(&package, &doc_part, &rels);
+        let styles_bytes: &[u8] = br#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:rFonts w:asciiTheme="majorHAnsi"/></w:rPr></w:style></w:styles>"#;
+        let resolved = StyleTable::parse_with_theme(Some(styles_bytes), theme_bytes.as_deref()).unwrap();
+        let plain = StyleTable::parse(Some(styles_bytes)).unwrap();
+        let heading = |table: &StyleTable| {
+            table.run_style(Some("Heading1"), None, &crate::props::RunProps::default()).font_family
+        };
+        assert_eq!(heading(&resolved), "Calibri Light");
+        assert_eq!(heading(&plain), crate::styles::FALLBACK_FONT);
     }
 }

@@ -5,7 +5,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("범례 항목 ‘{}’은 패널마다 다른 계열의 색이라 그대로 두었습니다", "Kept the colour of legend item ‘{}’: it stands for different series in different panels"),
     ("산점도", "Scatter"),
     ("범주", "Category"),
-    ("숫자", "Numeric"),
+
     ("개수", "Count"),
     ("이 종류의 X축으로 쓸 수 있는 열이 없습니다", "No column can be used as the X axis for this type"),
     ("Y축으로 쓸 수 있는 숫자 열이 없습니다", "No numeric column can be used as the Y axis"),

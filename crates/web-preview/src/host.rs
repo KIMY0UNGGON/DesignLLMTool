@@ -2,7 +2,7 @@
 //!
 //! Window modes:
 //! - `smoke` / invisible: a popup window kept off-screen with no WS_VISIBLE. It is never shown and never activated.
-//! - anchored (`parent` given, visible): an independent top-level window whose lifetime follows the desktop window.
+//! - embedded: a child of the desktop board, created hidden and clipped by its parent.
 //! - standalone visible (no parent, not invisible): a normal window for an explicit user request.
 //!
 //! Isolation: navigation is limited to the preview origin, external URI schemes (mailto:, tel:, ...) never launch
@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use designllm_contracts::{DltError, DltResult, ErrorCode};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Environment, ICoreWebView2EnvironmentOptions,
-    ICoreWebView2WebResourceResponse, ICoreWebView2_18, ICoreWebView2_2, ICoreWebView2_4, COREWEBVIEW2_PERMISSION_STATE_DENY,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2WebResourceResponse, ICoreWebView2_18, ICoreWebView2_4, COREWEBVIEW2_PERMISSION_STATE_DENY,
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
@@ -39,29 +39,30 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
-    ContentLoadingEventHandler, DOMContentLoadedEventHandler, DownloadStartingEventHandler, LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
+    DownloadStartingEventHandler, LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
     ProcessFailedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
 };
 use windows::core::{w, Interface, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{E_FAIL, HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{CoInitializeEx, IStream, COINIT_APARTMENTTHREADED, STREAM_SEEK_SET};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows, EnumWindows,
-    GetClientRect, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassW, SetWindowPlacement, SetWindowPos, ShowWindow,
-    TranslateMessage, CW_USEDEFAULT, HWND_TOP, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOWPLACEMENT, WM_CLOSE, WNDCLASSW,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassW, SetWindowPos,
+    TranslateMessage, CW_USEDEFAULT, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WM_CLOSE, WNDCLASSW,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::isolation::{self, Containment};
 use crate::runtime::RuntimeSelection;
-use crate::{PREVIEW_ORIGIN, READY_MESSAGE};
+use crate::{edit, PREVIEW_ORIGIN, READY_MESSAGE};
 
 #[path = "host_bounds.rs"]
 mod bounds;
+#[path = "board_load.rs"]
+mod board;
 
 #[cfg(test)]
 #[path = "host_tests.rs"]
@@ -83,6 +84,7 @@ pub(crate) struct SessionOptions<'a> {
     pub folder: &'a Path,
     pub entry_url: String,
     pub parent: Option<isize>,
+    pub board_hash: Option<&'a str>,
     pub invisible: bool,
     /// Smoke sessions return when the page posts the ready message, or fail at the deadline.
     pub smoke: bool,
@@ -203,77 +205,16 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
     ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
 }
 
-fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe { GetMonitorInfoW(monitor, &mut info).as_bool() }.then_some(info)
-}
-
-fn restored_window_placement() -> Option<(RECT, RECT, u32, u32)> {
-    let (rect, show, flags) = bounds::parse_placement(&std::env::var("DESIGNLLM_PREVIEW_RECT").ok()?)?;
-    let info = monitor_info(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) })?;
-    let screen = bounds::clamp_rect(rect, info.rcWork)?;
-    Some((screen, bounds::workspace_rect(screen, info.rcMonitor, info.rcWork)?, show, flags))
-}
-
-fn initial_window_rect(owner: HWND) -> Result<RECT, HostError> {
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(owner, &mut rect)?; }
-    let info = monitor_info(unsafe { MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST) })
-        .ok_or_else(|| HostError::Win("could not get the owner's monitor work area".into()))?;
-    bounds::initial_rect(rect, info.rcWork).ok_or_else(|| HostError::Win("invalid monitor work area".into()))
-}
-
-fn parse_z_order(value: &str) -> Option<((isize, u32), (isize, u32))> {
-    let mut parts = value.split(',');
-    let result = ((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?), (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?));
-    parts.next().is_none().then_some(result)
-}
-
-fn restore_z_order(hwnd: HWND) {
-    let Some((previous, editor)) = std::env::var("DESIGNLLM_PREVIEW_Z_AFTER").ok().and_then(|value| parse_z_order(&value)) else { return; };
-    for (after, pid) in [previous, editor] {
-        let target = if after == 0 && pid == 0 && previous == (0, 0) { HWND_TOP } else {
-            let target = HWND(after as *mut _);
-            let mut actual_pid = 0;
-            if pid == 0 || target == hwnd || !unsafe { IsWindow(Some(target)).as_bool() } { continue; }
-            unsafe { GetWindowThreadProcessId(target, Some(&mut actual_pid)); }
-            if actual_pid != pid { continue; }
-            target
-        };
-        if unsafe { SetWindowPos(hwnd, Some(target), 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE) }.is_ok() { break; }
-    }
-}
-
 fn create_host_window(parent: Option<HWND>, invisible: bool) -> Result<HWND, HostError> {
     register_class()?;
     let module = unsafe { GetModuleHandleW(None)? };
     let instance = Some(windows::Win32::Foundation::HINSTANCE(module.0));
     let hwnd = match parent {
-        Some(p) => {
-            let title = wide(&std::env::var("DESIGNLLM_PREVIEW_TITLE").unwrap_or_else(|_| "DesignLLM Web Preview".into()));
-            let restored = if invisible { None } else { restored_window_placement() };
-            let style = if invisible { WS_POPUP } else if restored.is_some_and(|(_, _, show, _)| show == 3) {
-                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_MAXIMIZE
-            } else { WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN };
-            let rect = if invisible { None } else { Some(match restored { Some((screen, _, _, _)) => screen, None => initial_window_rect(p)? }) };
-            let (x, y, width, height) = rect.map_or((CW_USEDEFAULT, CW_USEDEFAULT, 1024, 768), |r| (r.left, r.top, r.right - r.left, r.bottom - r.top));
-            let hwnd = unsafe { CreateWindowExW(Default::default(), w!("DesignLLMWebPreviewHost"), PCWSTR(title.as_ptr()), style, x, y, width, height, None, None, instance, None)? };
-            if !invisible { restore_z_order(hwnd); }
-            if let Some((_, normal, show, flags)) = restored {
-                let mut placement = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                let result = unsafe { GetWindowPlacement(hwnd, &mut placement) }.and_then(|()| {
-                    bounds::apply_placement(&mut placement, normal, show, flags);
-                    unsafe { SetWindowPlacement(hwnd, &placement) }
-                });
-                if let Err(error) = result {
-                    unsafe { let _ = DestroyWindow(hwnd); }
-                    return Err(error.into());
-                }
-                unsafe { let _ = ShowWindow(hwnd, bounds::show_without_activation(show)); }
-            } else if !invisible { unsafe { let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE); } }
-            if !invisible { restore_z_order(hwnd); }
-            hwnd
-        }
+        Some(parent) => unsafe {
+            let (width, height) = client_size(parent);
+            CreateWindowExW(Default::default(), w!("DesignLLMWebPreviewHost"), w!(""),
+                WS_CHILD | WS_CLIPCHILDREN, 0, 0, width, height, Some(parent), None, instance, None)?
+        },
         None if invisible => unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW,
@@ -411,17 +352,15 @@ pub(crate) fn run_session(options: SessionOptions<'_>) -> DltResult<SessionRepor
     let overall_deadline = options.total_timeout.map(|timeout| Instant::now() + timeout);
     // Before WebView2 starts: its processes inherit the job when they are created.
     let containment = if options.contain { Some(Containment::enter()?) } else { None };
-    let _in_use = isolation::hold_folder(options.folder)
-        .map_err(|e| DltError::new(ErrorCode::Io, format!("preview folder {} cannot be opened: {e}", options.folder.display())))?;
     init_com_sta().map_err(|e| to_dlt(e, ErrorCode::Internal))?;
     std::fs::create_dir_all(options.user_data)?;
     let parent_hwnd = options.parent.map(|v| HWND(v as *mut core::ffi::c_void));
-    let hwnd = create_host_window(parent_hwnd, options.invisible).map_err(|e| to_dlt(e, ErrorCode::Internal))?;
-
-    if std::env::var_os("DESIGNLLM_PREVIEW_REPORT_WINDOW").is_some() {
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(b"\ndesignllm.preview.window.ready\n").and_then(|()| out.flush());
+    if let Some(parent) = parent_hwnd.filter(|_| options.board_hash.is_some()) {
+        use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
+        unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(parent)); }
     }
+    let board_parent = parent_hwnd.filter(|_| options.board_hash.is_some() || options.invisible);
+    let hwnd = create_host_window(board_parent, options.invisible).map_err(|e| to_dlt(e, ErrorCode::Internal))?;
 
     // Everything after window creation runs inside this guard, so the window is destroyed on every error path.
     struct WindowGuard(HWND);
@@ -468,7 +407,13 @@ fn memory_stream(bytes: &[u8]) -> windows::core::Result<IStream> {
 fn preview_response(env: &ICoreWebView2Environment, folder: &Path, uri: &str) -> windows::core::Result<ICoreWebView2WebResourceResponse> {
     let found = isolation::preview_file(folder, PREVIEW_ORIGIN, uri)
         .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() <= isolation::MAX_PREVIEW_FILE_BYTES))
-        .and_then(|path| std::fs::read(&path).ok().map(|bytes| (isolation::content_type(&path), bytes)));
+        .and_then(|path| {
+            std::fs::read(&path).ok().map(|bytes| {
+                let mime = isolation::content_type(&path);
+                // The served copy of an HTML file carries the source ids of its elements (X6). The file on disk does not.
+                (mime, edit::served_bytes(folder, &path, mime, bytes))
+            })
+        });
     let (status, reason, mime, stream) = match found.and_then(|(mime, bytes)| memory_stream(&bytes).ok().map(|stream| (mime, stream))) {
         Some((mime, stream)) => (200, "OK", mime, Some(stream)),
         None => (404, "Not Found", "text/plain", None),
@@ -525,7 +470,9 @@ fn run_inside(
     overall_deadline: Option<Instant>,
     containment: Option<&Containment>,
 ) -> DltResult<()> {
-    let served_folder = std::fs::canonicalize(options.folder)?;
+    let first_root = std::fs::canonicalize(options.folder)?;
+    let mut folder_lock = isolation::hold_folder(&first_root)?;
+    let served_folder = Rc::new(std::cell::RefCell::new(first_root.clone()));
     let user_w = wide_path(options.user_data);
     let browser_w = options.runtime.fixed_folder.as_deref().map(wide_path);
     let browser_ptr = match &browser_w {
@@ -638,7 +585,6 @@ fn run_inside(
     let remove_webrtc = !KEEP_WEBRTC.load(Ordering::SeqCst);
     #[cfg(not(test))]
     let remove_webrtc = true;
-    let mut ready_id = std::env::var(crate::REPORT_READY_ENV).ok().filter(|_| options.parent.is_some() && !options.smoke);
     if remove_webrtc {
         let (tx, rx) = mpsc::channel::<windows::core::Result<()>>();
         let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, _id| {
@@ -658,42 +604,16 @@ fn run_inside(
         }
     }
 
+    // The page runtime of the edit mode (X6). Only board sessions use it, and it does nothing until the desktop turns edit
+    // mode on.
+    if options.board_hash.is_some() {
+        add_document_script(&webview, edit::EDIT_RUNTIME, overall_deadline, options.cancellation.as_deref(), hwnd, parent_hwnd_of(options))?;
+    }
+
     // Navigate below starts the first top-level preview navigation. Its ID survives same-document
     // history changes and distinguishes its DOM event from about:blank or a later document.
     let entry_navigation = Rc::new(Cell::new(None));
-    let entry_dom_ready = Rc::new(Cell::new(false));
     let entry_served = Rc::new(Cell::new(None));
-    if ready_id.is_some() {
-        let is_entry = Rc::new(Cell::new(false));
-        let current = Rc::clone(&is_entry);
-        let entry = Rc::clone(&entry_navigation);
-        let ready = Rc::clone(&entry_dom_ready);
-        let loading = ContentLoadingEventHandler::create(Box::new(move |_sender, args| {
-            if let Some(args) = args {
-                let mut id = 0;
-                let mut error_page = BOOL(0);
-                unsafe { args.NavigationId(&mut id)?; args.IsErrorPage(&mut error_page)?; }
-                current.set(entry.get() == Some(id) && !error_page.as_bool());
-                ready.set(false);
-            }
-            Ok(())
-        }));
-        let mut token = 0;
-        unsafe { webview.add_ContentLoading(&loading, &mut token).map_err(|e| to_dlt(HostError::from(e), ErrorCode::Internal))? };
-        let entry = Rc::clone(&entry_navigation);
-        let ready = Rc::clone(&entry_dom_ready);
-        let handler = DOMContentLoadedEventHandler::create(Box::new(move |_sender, args| {
-            if let Some(args) = args {
-                let mut id = 0;
-                unsafe { args.NavigationId(&mut id)? };
-                if is_entry.get() && entry.get() == Some(id) { ready.set(true); }
-            }
-            Ok(())
-        }));
-        let webview2 = webview.cast::<ICoreWebView2_2>().map_err(|e| to_dlt(HostError::from(e), ErrorCode::Unavailable))?;
-        unsafe { webview2.add_DOMContentLoaded(&handler, &mut token).map_err(|e| to_dlt(HostError::from(e), ErrorCode::Internal))? };
-    }
-
     // Navigation outside the preview origin is cancelled.
     {
         let blocked = Arc::clone(&blocked_navigations);
@@ -796,6 +716,7 @@ fn run_inside(
         let blocked = Arc::clone(&blocked_requests);
         let env = environment.clone();
         let served = Rc::clone(&entry_served);
+        let served_folder = Rc::clone(&served_folder);
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
             if let Some(args) = args {
                 let request = unsafe { args.Request()? };
@@ -803,7 +724,7 @@ fn run_inside(
                 unsafe { request.Uri(&mut p)? };
                 let uri = take_pwstr(p);
                 if uri.starts_with(PREVIEW_ORIGIN) {
-                    let response = preview_response(&env, &served_folder, &uri)?;
+                    let response = preview_response(&env, &served_folder.borrow(), &uri)?;
                     if served.get().is_none() {
                         let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         unsafe { args.ResourceContext(&mut context)? };
@@ -855,7 +776,7 @@ fn run_inside(
     // Navigation completion. A failed navigation ends a smoke session immediately.
     {
         let entry = Rc::clone(&entry_navigation);
-        let awaiting_entry = ready_id.is_some();
+        let awaiting_entry = options.board_hash.is_some();
         let handler = NavigationCompletedEventHandler::create(Box::new(move |_sender, args| {
             let success = match args {
                 Some(args) => {
@@ -886,6 +807,9 @@ fn run_inside(
     let deadline = overall_deadline.map_or(page_deadline, |overall| overall.min(page_deadline));
     bounds::sync_bounds(&mut last_size, client_size(hwnd), |rect| unsafe { controller.SetBounds(rect) })
         .map_err(|e| to_dlt(HostError::from(e), ErrorCode::Internal))?;
+    let mut board = options.board_hash.map(|hash| board::Loads::new(hash, &options.entry_url));
+    let mut parent_size = (0, 0);
+    let mut parent_position = None;
     let mut ready = false;
     #[cfg(test)]
     let mut input_step: isize = 0;
@@ -921,33 +845,32 @@ fn run_inside(
             }
         }
         while let Ok(message) = msg_rx.try_recv() {
+            // Page edit messages go to the desktop, not to the report (which keeps the readiness message of smoke sessions).
+            if let (Some(line), Some(board)) = (edit::edit_line(&message), board.as_ref()) {
+                board.forward(&line)?;
+                continue;
+            }
             report.messages.push(message.clone());
             if message == READY_MESSAGE {
                 ready = true;
             }
         }
         while let Ok(success) = nav_rx.try_recv() {
+            if let Some(board) = &mut board {
+                board.completed(success && entry_served.get() == Some(true), &webview, hwnd, parent_hwnd_of(options))?;
+            }
             // Only the load of the preview decides. A later navigation the host refused (to another origin or an
             // external scheme) completes unsuccessfully and leaves the loaded page in place.
             if report.navigation_success {
                 continue;
             }
             report.navigation_success = success;
-            if !success && (options.smoke || ready_id.is_some()) {
+            if !success && options.smoke {
                 return Err(DltError::new(ErrorCode::Internal, "preview navigation failed"));
             }
         }
-        if ready_id.is_some() && entry_served.get() == Some(false) {
-            return Err(DltError::new(ErrorCode::NotFound, "preview entry could not be served"));
-        }
         if !options.smoke && window_gone(hwnd, parent_hwnd_of(options)) {
             break;
-        }
-        if let Some(id) = ready_id.as_ref().filter(|_| entry_dom_ready.get() && entry_served.get() == Some(true)) {
-            let mut out = std::io::stdout().lock();
-            write!(out, "\n{READY_MESSAGE} {id}\n")?;
-            out.flush()?;
-            ready_id = None;
         }
         if options.smoke {
             // A fast inline script may post readiness before NavigationCompleted is delivered.
@@ -964,12 +887,49 @@ fn run_inside(
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
+            if let (Some(board), Some(parent)) = (&mut board, parent_hwnd_of(options)) {
+                let size = client_size(parent);
+                if parent_size != size {
+                    unsafe { SetWindowPos(hwnd, None, 0, 0, size.0, size.1,
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW) }
+                        .map_err(|e| to_dlt(e.into(), ErrorCode::Unavailable))?;
+                    parent_size = size;
+                }
+                let mut screen = RECT::default();
+                if unsafe { GetWindowRect(parent, &mut screen) }.is_ok() && parent_position != Some((screen.left, screen.top)) {
+                    unsafe { controller.NotifyParentWindowPositionChanged() }
+                        .map_err(|e| to_dlt(e.into(), ErrorCode::Unavailable))?;
+                    parent_position = Some((screen.left, screen.top));
+                }
+                match board.next()? {
+                    Some(edit::Control::Load(load)) => {
+                        let target = load.target()?;
+                        let root = std::fs::canonicalize(&target.folder)?;
+                        if root.parent() != first_root.parent() {
+                            return Err(DltError::invalid("web revision belongs to another artifact"));
+                        }
+                        let new_lock = isolation::hold_folder(&root)?;
+                        board.prepare(&target.url, &load.source_hash, &webview, hwnd, parent)?;
+                        *served_folder.borrow_mut() = root;
+                        folder_lock = new_lock;
+                        entry_navigation.set(None);
+                        entry_served.set(None);
+                        let url = wide(&target.url);
+                        unsafe { webview.Navigate(PCWSTR(url.as_ptr())) }
+                            .map_err(|e| to_dlt(e.into(), ErrorCode::Unavailable))?;
+                    }
+                    Some(edit::Control::Mode(on)) => board.set_mode(&webview, on)?,
+                    Some(edit::Control::Restore(json)) => board.restore(&webview, &json)?,
+                    None => {}
+                }
+            }
             let size = client_size(hwnd);
             let _ = bounds::sync_bounds(&mut last_size, size, |rect| unsafe { controller.SetBounds(rect) });
         }
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    drop(folder_lock);
     let (host_visible, child_windows, visible_children) = visibility(hwnd);
     report.host_visible = host_visible;
     report.child_windows = child_windows;
@@ -982,6 +942,30 @@ fn run_inside(
     report.new_windows_blocked = new_windows.load(Ordering::SeqCst);
 
     Ok(())
+}
+
+/// Adds `script` to every document of the webview, before the document's own scripts run, and waits until WebView2 has it.
+fn add_document_script(
+    webview: &ICoreWebView2,
+    script: &str,
+    overall_deadline: Option<Instant>,
+    cancellation: Option<&AtomicBool>,
+    hwnd: HWND,
+    parent: Option<HWND>,
+) -> DltResult<()> {
+    let (tx, rx) = mpsc::channel::<windows::core::Result<()>>();
+    let handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |result, _id| {
+        let _ = tx.send(result);
+        Ok(())
+    }));
+    let text = wide(script);
+    unsafe { webview.AddScriptToExecuteOnDocumentCreated(PCWSTR(text.as_ptr()), &handler) }
+        .map_err(|e| to_dlt(HostError::from(e), ErrorCode::Internal))?;
+    match pump_until(&rx, remaining_timeout(overall_deadline, ENVIRONMENT_TIMEOUT), "page runtime", cancellation, hwnd, parent) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(to_dlt(HostError::from(e), ErrorCode::Internal)),
+        Err(e) => Err(to_dlt(e, ErrorCode::Internal)),
+    }
 }
 
 fn parent_hwnd_of(options: &SessionOptions<'_>) -> Option<HWND> {

@@ -100,6 +100,7 @@ impl DesktopApp {
 
     /// Uses the project's managed copy, or asks for a file path in a standalone workspace.
     pub(super) fn save_active(&mut self) {
+        if self.defer_workbook_save() { return; }
         let Some(active) = self.active.as_ref() else {
             self.set_error(String::from("작업물이 열려 있지 않습니다"));
             return;
@@ -108,6 +109,22 @@ impl DesktopApp {
             self.set_error(String::from("이 작업물의 원본 형식 저장은 지원되지 않습니다"));
             return;
         }
+        if self.home.project_folder.is_none() && super::chrome::is_file_backed(active.kind) && self.save_path.is_empty() {
+            if let Some((path, _)) = self.saved_files.get(&active.id) {
+                self.save_path.clone_from(path);
+            } else {
+                let action = PendingAction::NativeSaveTarget {artifact_id: active.id.clone(), revision: active.revision};
+                if !self.pending.values().any(|p| matches!(&p.action, PendingAction::NativeSaveTarget {artifact_id, ..} if artifact_id == &active.id)) {
+                    self.call("artifact.save_state", json!({"artifact_id":active.id}), action);
+                }
+                return;
+            }
+        }
+        self.save_to_current_path();
+    }
+
+    pub(super) fn save_to_current_path(&mut self) {
+        let Some(active) = self.active.as_ref() else { return };
         let managed = self.home.project_folder.is_some();
         if !managed && self.save_path.trim().is_empty() {
             let Some(path) = crate::dialogs::save_document(self.parent_hwnd, active.title.clone(), active.kind) else {
@@ -119,13 +136,15 @@ impl DesktopApp {
             };
             self.save_path = path.to_string_lossy().into_owned();
         }
+        let expected_target_hash = self.saved_files.get(&active.id)
+            .filter(|(path, _)| !managed && path == self.save_path.trim()).map(|(_, hash)| hash.clone());
         let request = SaveRequest {
             request_id: new_id(),
             artifact_id: active.id.clone(),
             expected_revision: active.revision,
             target_path: if managed { String::new() } else { self.save_path.trim().into() },
-            overwrite: false,
-            expected_target_hash: None,
+            overwrite: expected_target_hash.is_some(),
+            expected_target_hash,
         };
         if let Err(message) = self.enqueue_save_request(request) {
             self.set_error(message);
@@ -133,6 +152,9 @@ impl DesktopApp {
     }
 
     pub(super) fn save_active_to(&mut self, args: &Value) -> Result<(), String> {
+        if self.run_context.is_none() && self.active.as_ref().and_then(|a| self.workbook_grids.get(&a.id)).is_some_and(|grid| grid.has_edits()) {
+            return Err("셀 입력을 적용한 뒤 다른 이름으로 저장하세요".into());
+        }
         let target_path = args
             .get("target_path")
             .and_then(Value::as_str)
@@ -259,7 +281,7 @@ impl DesktopApp {
         let kind = self.active.as_ref().map_or(ArtifactKind::Canvas, |item| item.kind);
         match self.shown_page_count() {
             Some(count) => count > 1,
-            None => !matches!(kind, ArtifactKind::WebCode | ArtifactKind::Figure),
+            None => !matches!(kind, ArtifactKind::WebCode | ArtifactKind::Figure | ArtifactKind::Xlsx | ArtifactKind::Xlsm),
         }
     }
 
@@ -704,7 +726,7 @@ fn native_kind(path: &std::path::Path) -> Option<ArtifactKind> {
         format: Option<String>,
     }
     let extension = path.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if matches!(extension.as_str(), "pptx" | "docx" | "hwpx" | "hwp" | "pdf") {
+    if matches!(extension.as_str(), "pptx" | "docx" | "hwpx" | "hwp" | "xlsx" | "xlsm" | "pdf") {
         return None;
     }
     if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {

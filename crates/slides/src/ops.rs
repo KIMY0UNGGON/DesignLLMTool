@@ -5,19 +5,23 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use designllm_contracts::{
     sha256, AssetRef, AssetStore, Diagnostic, DltError, DltResult, EngineContext, ErrorCode, FigureLink, Id, Node,
-    NodeKind, Operation, Page, Rect, Style, StyleField, StylePatch, TextRange, ThemePatch,
+    NodeKind, OpaqueRegion, Operation, Page, Rect, Style, StyleField, StylePatch, TextListKind, TextRange, ThemePatch,
 };
 use designllm_contracts::media_header::{self, FIGURE_REPRESENTATIONS};
 use designllm_package::opc;
 use designllm_package::Package;
 use designllm_pptx::model::to_value;
 use designllm_pptx::ns::magic_matches;
-use designllm_pptx::text::{ParaProps, RichText};
+use designllm_pptx::text::{ParaProps, RichText, Unit, NUMBERING_SCHEMES};
 use designllm_pptx::v12::MAX_LINE_WIDTH_EMU;
+use designllm_pptx::model::DisplayItem;
 use designllm_pptx::{BodyMap, PageMap, SegmentMap, ShapeMap};
 use serde_json::Value;
 
 use crate::{find_node, ids_in_use, invalid, page_map, shape_map, unsupported, SlideState};
+
+/// Largest margin or first-line indent PresentationML allows, in EMU.
+const MAX_MARGIN_EMU: i64 = 51_206_400;
 
 /// EMU per hundredth of a point. Font sizes and spacing are stored on this grid.
 const CENTIPOINT_EMU: i64 = 127;
@@ -54,8 +58,7 @@ fn apply_one(
             let mut map = shape_map(&state.mappings, node_id)?;
             let node = &mut state.pages[page].nodes[index];
             let mut rich = RichText::from_parts(&node.text, &map.paragraphs)?;
-            let end = rich.flat_len();
-            rich.replace(0, end, text, None)?;
+            rich.set_text_with_fallback(text, &node.style)?;
             store(node, &mut map, &rich);
             state.mappings.insert(node_id.clone(), to_value(&map)?);
             changed.insert(node_id.clone());
@@ -81,8 +84,22 @@ fn apply_one(
                 let (page, index) = locate(state, node_id)?;
                 let kind = state.pages[page].nodes[index].kind;
                 let font = font_part(patch, kind, diagnostics, node_id)?;
+                check_decoration_kinds(patch, kind, node_id)?;
                 let mut map = shape_map(&state.mappings, node_id)?;
-                // The preset is in the mapping record, not in the node: a shadow is only read on `rect` and `ellipse`.
+                // A font change is written to the characters. A shape without characters has none to carry it, so the
+                // change is refused here rather than dropped.
+                if font_is_set(&font) {
+                    let carries_text = matches!(kind, NodeKind::Text | NodeKind::Rectangle | NodeKind::Ellipse)
+                        && has_characters(&RichText::from_parts(&state.pages[page].nodes[index].text, &map.paragraphs)?);
+                    if !carries_text {
+                        return Err(unsupported(format!("node {node_id} has no text; add text to it before changing its font")));
+                    }
+                }
+                if patch.vertical_align.is_some() && !map.has_text_body {
+                    return Err(unsupported(format!("node {node_id} has no text body; vertical alignment does not apply")));
+                }
+                // The preset is in the mapping record, not in the node. A new shadow is refused on a preset other than `rect`
+                // and `ellipse`; a shadow imported on another preset stays as read.
                 if patch.shadows.as_ref().is_some_and(|shadows| !shadows.is_empty()) {
                     designllm_pptx::guard::check_shadow_preset(&map.geometry, node_id, "in slides")?;
                 }
@@ -105,6 +122,14 @@ fn apply_one(
                 }
                 let node = &mut state.pages[page].nodes[index];
                 apply_shape_patch(node, patch, kind, node_id, diagnostics)?;
+                if patch.clear.contains(&StyleField::VerticalAlign) {
+                    // Unset is written as the default anchor, top.
+                    map.body.anchor = "t".to_string();
+                }
+                if let Some(align) = patch.vertical_align {
+                    // The text body's anchor is what the writer saves for a new body; the layout reads the node style.
+                    map.body.anchor = anchor_of(align).to_string();
+                }
                 if kind == NodeKind::Line && (start_marker_touched || end_marker_touched) {
                     if patch.clear.contains(&StyleField::StrokeStart) && patch.stroke_start.is_none() {
                         map.custom_head_end_size = false;
@@ -160,6 +185,39 @@ fn apply_one(
             state.pages[page].nodes[index].bounds = *bounds;
             changed.insert(node_id.clone());
         }
+        // A slide's node order is its stacking order: the first node is the back-most. The index is the position the node
+        // has after the move, so moving one step forward is `current + 1`.
+        Operation::SetZOrder { node_id, index } => {
+            let (page, current) = locate(state, node_id)?;
+            let nodes = &mut state.pages[page].nodes;
+            if *index as usize >= nodes.len() {
+                return Err(invalid(format!("z-order index {index} is out of range: the slide has {} shapes", nodes.len())));
+            }
+            let node = nodes.remove(current);
+            nodes.insert(*index as usize, node);
+            changed.insert(node_id.clone());
+        }
+        Operation::SetNodeTransform { node_id, rotation_millidegrees, flip_h, flip_v } => {
+            let rotation = match rotation_millidegrees {
+                Some(degrees) if !(0..360_000).contains(degrees) => {
+                    return Err(invalid(format!("rotation of {node_id} must be 0 to 359.999 degrees, not {degrees} millidegrees")));
+                }
+                Some(0) | None => None,
+                Some(degrees) => Some(*degrees),
+            };
+            let (page, index) = locate(state, node_id)?;
+            let mut map = shape_map(&state.mappings, node_id)?;
+            let node = &mut state.pages[page].nodes[index];
+            node.ext.rotation_millidegrees = rotation;
+            node.ext.flip_h = *flip_h;
+            node.ext.flip_v = *flip_v;
+            // The mapping keeps the source's units: 60000ths of a degree, as the writer writes `a:xfrm/@rot`.
+            map.rotation = rotation.map_or(0, |degrees| i64::from(degrees) * 60);
+            map.flip_h = *flip_h;
+            map.flip_v = *flip_v;
+            state.mappings.insert(node_id.clone(), to_value(&map)?);
+            changed.insert(node_id.clone());
+        }
         Operation::AddNode { page_id, parent_id, node } => {
             if parent_id.is_some() {
                 return Err(unsupported("nodes can only be added to a slide; groups are not supported"));
@@ -191,8 +249,20 @@ fn apply_one(
             if format.line_spacing != 0 {
                 return Err(unsupported("line spacing is not supported for slides yet; leave line_spacing at 0"));
             }
-            if format.indent != 0 {
-                return Err(unsupported("paragraph indent is not supported for slides yet; leave indent at 0"));
+            if !(0..=MAX_MARGIN_EMU).contains(&format.left_indent) || !(0..=MAX_MARGIN_EMU).contains(&format.right_indent) {
+                return Err(invalid("left and right indents must be 0 to 51206400 EMU"));
+            }
+            if !(-MAX_MARGIN_EMU..=MAX_MARGIN_EMU).contains(&format.indent) {
+                return Err(invalid("the first-line indent must be -51206400 to 51206400 EMU"));
+            }
+            if let Some(list) = &format.list {
+                if list.level > 8 {
+                    return Err(invalid("the list level must be 0 to 8"));
+                }
+                let scheme_known = list.marker.as_deref().map_or(true, |scheme| NUMBERING_SCHEMES.contains(&scheme));
+                if matches!(list.kind, TextListKind::Numbered) && !scheme_known {
+                    return Err(invalid(format!("numbering scheme {:?} is not one PPTX has", list.marker.as_deref().unwrap_or_default())));
+                }
             }
             if !ALIGNMENTS.contains(&format.align.as_str()) {
                 return Err(invalid(format!("unknown alignment {:?}", format.align)));
@@ -211,6 +281,21 @@ fn apply_one(
             props.align = format.align.clone();
             props.space_before = space_before;
             props.space_after = space_after;
+            // The format sets points, so a percentage spacing from the source no longer applies.
+            props.space_before_pct = 0;
+            props.space_after_pct = 0;
+            props.left_indent = format.left_indent;
+            props.right_indent = format.right_indent;
+            props.indent = format.indent;
+            // A new list takes the text's own bullet colour, font, size, and start number, so none of the old list's
+            // bullet values carries over.
+            if props.list != format.list {
+                props.bullet_color = None;
+                props.bullet_font = None;
+                props.bullet_size_pct = None;
+                props.start_at = None;
+                props.list = format.list.clone();
+            }
             rich.set_props(paragraph, props)?;
             store(node, &mut map, &rich);
             state.mappings.insert(node_id.clone(), to_value(&map)?);
@@ -222,8 +307,19 @@ fn apply_one(
         Operation::RemovePage { page_id } => {
             remove_page(state, page_id, package, changed)?;
         }
+        Operation::DuplicatePage { page_id, index } => {
+            duplicate_page(state, page_id, *index, package, assets, changed, diagnostics)?;
+        }
         Operation::ReorderPages { page_ids } => {
             reorder_pages(state, page_ids, changed)?;
+        }
+        Operation::SetPageLayout { page_id, layout } => {
+            page_index(state, page_id)?;
+            if !state.base_layouts.iter().any(|known| &known.part == layout) {
+                return Err(invalid(format!("layout {layout} is not a slide layout of this deck")));
+            }
+            state.page_layouts.insert(page_id.clone(), layout.clone());
+            changed.insert(page_id.clone());
         }
         Operation::SetPageNotes { page_id, notes } => {
             let index = page_index(state, page_id)?;
@@ -447,7 +543,7 @@ fn flat_of(rich: &RichText, paragraph: usize, range: &TextRange) -> DltResult<(u
 
 /// Font-only part of a patch, with sizes on the 1/100 pt grid. Reports rounding.
 fn font_part(patch: &StylePatch, kind: NodeKind, diagnostics: &mut Vec<Diagnostic>, node_id: &str) -> DltResult<StylePatch> {
-    if patch.font_family.is_some() || patch.font_size.is_some() || patch.bold.is_some() || patch.italic.is_some() || patch.color.is_some() {
+    if patch.font_family.is_some() || patch.font_size.is_some() || patch.bold.is_some() || patch.italic.is_some() || patch.color.is_some() || patch.underline.is_some() || patch.strikethrough.is_some() {
         if matches!(kind, NodeKind::Image | NodeKind::Line) {
             return Err(unsupported(format!("node {node_id} has no text; text formatting does not apply")));
         }
@@ -458,6 +554,8 @@ fn font_part(patch: &StylePatch, kind: NodeKind, diagnostics: &mut Vec<Diagnosti
         color: None,
         bold: patch.bold,
         italic: patch.italic,
+        underline: patch.underline,
+        strikethrough: patch.strikethrough,
         ..StylePatch::default()
     };
     if let Some(family) = &font.font_family {
@@ -478,7 +576,41 @@ fn font_part(patch: &StylePatch, kind: NodeKind, diagnostics: &mut Vec<Diagnosti
 }
 
 fn font_is_set(patch: &StylePatch) -> bool {
-    patch.font_family.is_some() || patch.font_size.is_some() || patch.color.is_some() || patch.bold.is_some() || patch.italic.is_some()
+    patch.font_family.is_some()
+        || patch.font_size.is_some()
+        || patch.color.is_some()
+        || patch.bold.is_some()
+        || patch.italic.is_some()
+        || patch.underline.is_some()
+        || patch.strikethrough.is_some()
+}
+
+/// True when the text holds a character or an atom, the units a font change restyles.
+fn has_characters(rich: &RichText) -> bool {
+    rich.paragraphs.iter().flat_map(|p| p.units.iter()).any(|unit| matches!(unit, Unit::Char { .. } | Unit::Atom { .. }))
+}
+
+/// Refuses decorations on a kind that cannot carry them: underline, strikethrough and vertical alignment need text, and
+/// the dash needs an outline, which a text box does not have.
+fn check_decoration_kinds(patch: &StylePatch, kind: NodeKind, node_id: &str) -> DltResult<()> {
+    if (patch.underline.is_some() || patch.strikethrough.is_some() || patch.vertical_align.is_some())
+        && matches!(kind, NodeKind::Image | NodeKind::Line | NodeKind::Path)
+    {
+        return Err(unsupported(format!("node {node_id} has no text; underline, strikethrough and vertical alignment do not apply")));
+    }
+    if patch.stroke_dash.is_some() && kind == NodeKind::Text {
+        return Err(unsupported(format!("node {node_id} is a text box without an outline; stroke_dash does not apply")));
+    }
+    Ok(())
+}
+
+/// The `anchor` of a text body for a vertical alignment.
+fn anchor_of(align: designllm_contracts::VerticalAlign) -> &'static str {
+    match align {
+        designllm_contracts::VerticalAlign::Top => "t",
+        designllm_contracts::VerticalAlign::Middle => "ctr",
+        designllm_contracts::VerticalAlign::Bottom => "b",
+    }
 }
 
 fn refresh_line_marker_mapping(map: &mut ShapeMap, node: &Node) {
@@ -526,6 +658,18 @@ fn apply_shape_patch(
         if width != node.style.stroke_width {
             node.style.stroke_width = checked_outline_width(width, node_id)?;
         }
+    }
+    if patch.clear.contains(&StyleField::StrokeDash) {
+        node.style.stroke_dash = None;
+    }
+    if let Some(dash) = patch.stroke_dash {
+        node.style.stroke_dash = Some(dash);
+    }
+    if patch.clear.contains(&StyleField::VerticalAlign) {
+        node.style.vertical_align = None;
+    }
+    if let Some(align) = patch.vertical_align {
+        node.style.vertical_align = Some(align);
     }
     if patch.clear.contains(&StyleField::StrokeStart) {
         node.style.stroke_start = None;
@@ -878,6 +1022,9 @@ fn insert_page(
         rel_id: String::new(),
         notes_part: allocation.notes_part,
         max_shape_id: 1,
+        copy_of: None,
+        hidden: false,
+        display: Vec::new(),
     };
     state.mappings.insert(page.id.clone(), to_value(&record)?);
     // A page name is refused before this point (`guard::check_operations`), so `name` is always empty here. Nothing is
@@ -925,9 +1072,145 @@ fn remove_page(state: &mut SlideState, page_id: &str, package: &Package, changed
     }
     state.figure_links.retain(|link| !removed.nodes.iter().any(|node| node.id == link.target_node_id));
     state.mappings.remove(page_id);
+    state.page_layouts.remove(page_id);
     state.opaque.retain(|r| r.part != record.part && Some(&r.part) != record.notes_part.as_ref());
     changed.insert(page_id.to_string());
     Ok(())
+}
+
+/// Copies the page `page_id` to position `index`. The copy's page id is `<page_id>-copy`, and its node ids are
+/// `<node_id>-copy`. Each is numbered (`-2`, `-3`, ...) when taken, so the same operation on the same document always
+/// gives the same ids.
+///
+/// A slide from the original package is copied at the part level (see `insert_part_copy`). A slide added in this
+/// session has no part in the original package, so it is rebuilt from its model the way `insert_page` builds it.
+fn duplicate_page(
+    state: &mut SlideState,
+    page_id: &str,
+    index: u32,
+    package: &Package,
+    assets: &dyn AssetStore,
+    changed: &mut BTreeSet<Id>,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> DltResult<()> {
+    let source_index = page_index(state, page_id)?;
+    if index as usize > state.pages.len() {
+        return Err(invalid(format!("duplicate index {index} is beyond the last slide")));
+    }
+    let source = state.pages[source_index].clone();
+    let record = page_map_of(state, source_index)?;
+    let mut taken: BTreeSet<String> = ids_in_use(&state.pages);
+    taken.extend(state.mappings.keys().cloned());
+    let copy_id = next_free_id(&format!("{page_id}-copy"), &mut taken);
+    let mut node_ids: Vec<(String, String)> = Vec::with_capacity(source.nodes.len());
+    let mut nodes = Vec::with_capacity(source.nodes.len());
+    for node in &source.nodes {
+        let copy_node_id = next_free_id(&format!("{}-copy", node.id), &mut taken);
+        node_ids.push((node.id.clone(), copy_node_id.clone()));
+        nodes.push(Node { id: copy_node_id, ..node.clone() });
+    }
+    let page = Page { notes: source.notes.clone(), nodes, ..Page::new(copy_id, source.size) };
+    if record.origin == designllm_pptx::ORIGIN_ADDED {
+        insert_page(state, index, &page, package, assets, changed, diagnostics)?;
+    } else {
+        insert_part_copy(state, index as usize, &page, &record, &node_ids, package, changed)?;
+    }
+    if let Some(layout) = state.page_layouts.get(&source.id).cloned() {
+        state.page_layouts.insert(page.id.clone(), layout);
+    }
+    copy_figure_links(state, &node_ids);
+    Ok(())
+}
+
+/// Writes a copy of an original slide as a new part. The copy's shapes are the original's (same mapping records, with
+/// the copy's node ids), its pictures share the original's media parts, and its relationships and opaque regions are
+/// the original's under the new part names. Its notes slide is new and carries the copied notes text.
+fn insert_part_copy(
+    state: &mut SlideState,
+    at: usize,
+    page: &Page,
+    record: &PageMap,
+    node_ids: &[(String, String)],
+    package: &Package,
+    changed: &mut BTreeSet<Id>,
+) -> DltResult<()> {
+    // The part of the original package: the slide itself, or the part a copy was made from.
+    let original_part = record.copy_of.clone().unwrap_or_else(|| record.part.clone());
+    let allocation = designllm_pptx::allocate_page(package, &state.mappings, !page.notes.is_empty())?;
+    let copy_part = allocation.part.clone();
+    // Display items name the source's nodes by id. The copy's nodes have new ids, so each anchor follows its node.
+    let display = record
+        .display
+        .iter()
+        .map(|item| DisplayItem {
+            after: item.after.as_ref().map(|after| node_ids.iter().find(|(source, _)| source == after).map_or_else(|| after.clone(), |(_, copy)| copy.clone())),
+            node: item.node.clone(),
+            map: item.map.clone(),
+        })
+        .collect();
+    let copy_record = PageMap {
+        kind: designllm_pptx::model::KIND_PAGE.to_string(),
+        origin: designllm_pptx::ORIGIN_COPY.to_string(),
+        part: allocation.part,
+        sld_id: allocation.sld_id,
+        rel_id: String::new(),
+        notes_part: allocation.notes_part,
+        max_shape_id: record.max_shape_id,
+        copy_of: Some(original_part),
+        hidden: record.hidden,
+        display,
+    };
+    state.mappings.insert(page.id.clone(), to_value(&copy_record)?);
+    for (source_node, copy_node) in node_ids {
+        let map = shape_map(&state.mappings, source_node)?;
+        state.mappings.insert(copy_node.clone(), to_value(&map)?);
+    }
+    // Opaque regions of the slide part and of its relationships move to the copy's part names. The notes regions stay
+    // with the original notes slide, because the copy's notes slide is written from its text.
+    let source_part = record.part.clone();
+    let source_rels = opc::rels_part_for(&source_part);
+    let copy_rels = opc::rels_part_for(&copy_part);
+    let mut regions: Vec<OpaqueRegion> = Vec::new();
+    for region in &state.opaque {
+        if region.part == source_part {
+            regions.push(OpaqueRegion { part: copy_part.clone(), ..region.clone() });
+        } else if region.part == source_rels {
+            regions.push(OpaqueRegion { part: copy_rels.clone(), ..region.clone() });
+        }
+    }
+    state.opaque.extend(regions);
+    state.pages.insert(at, page.clone());
+    changed.insert(page.id.clone());
+    for node in &page.nodes {
+        changed.insert(node.id.clone());
+    }
+    Ok(())
+}
+
+/// A copy of a picture keeps the figure link of the original, aimed at the copy.
+fn copy_figure_links(state: &mut SlideState, node_ids: &[(String, String)]) {
+    let copies: Vec<FigureLink> = state
+        .figure_links
+        .iter()
+        .filter_map(|link| {
+            let (_, copy) = node_ids.iter().find(|(source, _)| *source == link.target_node_id)?;
+            Some(FigureLink { target_node_id: copy.clone(), ..link.clone() })
+        })
+        .collect();
+    state.figure_links.extend(copies);
+    state.figure_links.sort_by(|a, b| a.target_node_id.cmp(&b.target_node_id));
+}
+
+/// `base`, or `base-2`, `base-3`, ... for the first one not in `taken`. The id chosen is added to `taken`.
+fn next_free_id(base: &str, taken: &mut BTreeSet<String>) -> String {
+    let mut candidate = base.to_string();
+    let mut number = 2usize;
+    while taken.contains(&candidate) {
+        candidate = format!("{base}-{number}");
+        number += 1;
+    }
+    taken.insert(candidate.clone());
+    candidate
 }
 
 fn reorder_pages(state: &mut SlideState, page_ids: &[Id], changed: &mut BTreeSet<Id>) -> DltResult<()> {
@@ -1016,5 +1299,38 @@ mod media_header_tests {
         assert_eq!(table, [("P1 normal", true), ("P2 no signature", false), ("P3 IHDR length 14", false), ("P4 zero width", false), ("P5 no IEND", true)]);
         assert_eq!(png_pixel_size(&png_file(0x7FFF_FFFF, 13)), Some((0x7FFF_FFFF, 2)));
         assert_eq!(png_pixel_size(&png_file(0x8000_0000, 13)), None, "slides keep the PNG limit of 2^31 - 1 pixels");
+    }
+
+    #[test]
+    fn stroke_dash_and_vertical_align_are_set_on_the_shape_style_and_cleared_again() {
+        let mut node = Node {
+            id: "slide-1:2".to_string(),
+            kind: NodeKind::Rectangle,
+            bounds: Rect { x: 0, y: 0, width: 10, height: 10 },
+            text: String::new(),
+            style: Style::default(),
+            asset: None,
+            children: vec![],
+            layout: None,
+            interactions: vec![],
+            variants: BTreeMap::new(),
+            ext: Default::default(),
+        };
+        let mut diagnostics = Vec::new();
+        let set = StylePatch {
+            stroke_dash: Some(designllm_contracts::StrokeDash::Dotted),
+            vertical_align: Some(designllm_contracts::VerticalAlign::Middle),
+            ..Default::default()
+        };
+        apply_shape_patch(&mut node, &set, NodeKind::Rectangle, "slide-1:2", &mut diagnostics).unwrap();
+        assert_eq!(node.style.stroke_dash, Some(designllm_contracts::StrokeDash::Dotted));
+        assert_eq!(node.style.vertical_align, Some(designllm_contracts::VerticalAlign::Middle));
+        let clear = StylePatch {
+            clear: [StyleField::StrokeDash, StyleField::VerticalAlign].into_iter().collect(),
+            ..Default::default()
+        };
+        apply_shape_patch(&mut node, &clear, NodeKind::Rectangle, "slide-1:2", &mut diagnostics).unwrap();
+        assert_eq!(node.style.stroke_dash, None);
+        assert_eq!(node.style.vertical_align, None);
     }
 }

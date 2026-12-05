@@ -2,10 +2,10 @@
 //! its parts, opaque regions, model, header, manifest, caches, preview parts, unmodeled markup, and
 //! figure links are compared with the source and with the target model. A failed check is a
 //! blocking diagnostic.
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use designllm_contracts::{
-    AssetStore, Diagnostic, EMU_PER_HWPUNIT, FigureLink, FlowBlock, FlowDocument, Node, PartFingerprint, PreservationVerification,
+    AssetStore, Diagnostic, EMU_PER_HWPUNIT, FigureLink, FlowBlock, FlowDocument, Node, PartFingerprint, PreservationVerification, Table,
 };
 use designllm_package::parts::{compare_parts, PartState};
 use designllm_package::Package;
@@ -16,7 +16,7 @@ use crate::doc::{self, Loaded, Region};
 use crate::header::{child_els, is_el, paragraph_font_size, NativeLine};
 use crate::ops::{all_blocks, new_host_line, paragraph_line, NativeLines};
 use crate::package::{self, Role, HEADER, PREVIEW_IMAGE, PREVIEW_TEXT};
-use crate::section::{cache_keys, PBlock, PImage, PSection};
+use crate::section::{cache_keys, PBlock, PImage, PSection, PTable};
 use crate::writer::{format_eq, preview_text};
 use crate::xmlx::{declared_namespace_attributes, Xml, NS_HH};
 
@@ -62,7 +62,7 @@ fn compare_value(a: &Value, b: &Value, path: &str, paragraph: bool) -> Option<St
             for k in keys {
                 match (x.get(k), y.get(k)) {
                     (Some(p), Some(q)) => {
-                        if paragraph && k == "runs" && same_runs_after_omitting_empty(p, q) {
+                        if paragraph && k == "runs" && same_visible_runs(p, q) {
                             continue;
                         }
                         let paragraph_value = k == "value" && x.get("type").and_then(Value::as_str) == Some("paragraph")
@@ -86,13 +86,14 @@ fn compare_value(a: &Value, b: &Value, path: &str, paragraph: bool) -> Option<St
     }
 }
 
-fn same_runs_after_omitting_empty(a: &Value, b: &Value) -> bool {
+/// Whether two run lists of a paragraph show the same text in the same styles. The file keeps one run per character shape,
+/// and neighboring runs of one style are read back as one run, so the split of the model is not compared.
+fn same_visible_runs(a: &Value, b: &Value) -> bool {
     let (Some(x), Some(y)) = (a.as_array(), b.as_array()) else { return false };
-    x.iter().chain(y).any(|r| r["text"] == "" && r["protected"] == false)
-        && visible_runs(x).is_some_and(|runs| Some(runs) == visible_runs(y))
+    visible_runs(x).is_some_and(|runs| Some(runs) == visible_runs(y))
 }
 
-// With an empty run omitted, neighboring text of the same style may reopen as one run.
+// Empty runs are omitted, and neighboring unprotected text of the same style is one run.
 fn visible_runs(runs: &[Value]) -> Option<Vec<(String, &Value, bool)>> {
     let mut visible: Vec<(String, &Value, bool)> = Vec::new();
     for run in runs {
@@ -263,17 +264,28 @@ fn target_picture_in_doc<'a>(doc: &'a FlowDocument, id: &str) -> Option<&'a Node
 /// figure update replaced, and every element under a paragraph that the change removed.
 struct Exemptions {
     hosts: Vec<String>,
+    /// Cells that a merge or a row or column edit removed: their anchors are exempt in the source only.
+    cells: Vec<String>,
     children: HashSet<(String, String)>,
 }
 
 impl Exemptions {
     fn new(orig: &Loaded, target: &FlowDocument, figure_links: &[FigureLink]) -> Self {
         let mut hosts = Vec::new();
+        let mut cells = Vec::new();
         for (osec, tsec) in orig.sections.iter().zip(&target.sections) {
             let target_ids: HashSet<&str> = tsec.blocks.iter().map(block_id).collect();
             for block in &osec.blocks {
                 if !target_ids.contains(block.id()) {
                     hosts.push(block.host_key().to_string());
+                }
+                // A table cell that the target no longer has was covered by a merge or removed by a row or column edit:
+                // its element goes with it.
+                if let (PBlock::Table(table), Some(FlowBlock::Table(target_table))) =
+                    (block, tsec.blocks.iter().find(|b| block_id(b) == block.id()))
+                {
+                    let target_cells: HashSet<&str> = target_table.rows.iter().flatten().map(|c| c.id.as_str()).collect();
+                    cells.extend(table.rows.iter().flatten().filter(|c| !target_cells.contains(c.id.as_str())).map(|c| c.key.clone()));
                 }
             }
         }
@@ -289,10 +301,15 @@ impl Exemptions {
                 }
             }
         }
-        Exemptions { hosts, children }
+        Exemptions { hosts, cells, children }
     }
 
     fn covers(&self, part: &str, anchor: &str) -> bool {
+        self.covers_out(part, anchor) || self.cells.iter().any(|cell| anchor_matches_prefix(anchor, cell))
+    }
+
+    /// Covered in the saved document too. Removed cells are not: a moved cell can take the anchor of one that was removed.
+    fn covers_out(&self, part: &str, anchor: &str) -> bool {
         self.children.contains(&(part.to_string(), anchor.to_string()))
             || self.hosts.iter().any(|host| anchor_matches_prefix(anchor, host))
     }
@@ -426,6 +443,72 @@ fn section_head_relocations(orig_pkg: &Package, out_pkg: &Package, orig: &Loaded
         }
     }
     (maps, problems)
+}
+
+/// Every table of `blocks`, including the tables in their cells.
+fn pt_tables<'a>(blocks: &'a [PBlock], out: &mut Vec<&'a PTable>) {
+    for block in blocks {
+        if let PBlock::Table(table) = block {
+            out.push(table);
+            for cell in table.rows.iter().flatten() {
+                pt_tables(&cell.blocks, out);
+            }
+        }
+    }
+}
+
+/// The flow table with `id`, including the tables in cells.
+fn flow_table<'a>(blocks: &'a [FlowBlock], id: &str) -> Option<&'a Table> {
+    blocks.iter().find_map(|block| match block {
+        FlowBlock::Table(t) if t.id == id => Some(t),
+        FlowBlock::Table(t) => t.rows.iter().flatten().find_map(|cell| flow_table(&cell.blocks, id)),
+        _ => None,
+    })
+}
+
+/// Anchor prefix mappings `(part, from, to)` for the table cells that a row or column edit moved. A cell keeps its id
+/// in the artifact, and the saved table holds it at the grid position the artifact gives it, so the source cell is
+/// paired with the saved cell at that position. Its element and regions keep their bytes under the new anchor.
+fn table_cell_relocations(orig: &Loaded, out: &Loaded, target: &FlowDocument) -> Vec<(String, String, String)> {
+    let mut saved: Vec<(&str, &PTable)> = Vec::new();
+    for section in &out.sections {
+        let mut tables = Vec::new();
+        pt_tables(&section.blocks, &mut tables);
+        saved.extend(tables.into_iter().map(|table| (section.part.as_str(), table)));
+    }
+    let mut maps = Vec::new();
+    for section in &orig.sections {
+        let mut tables = Vec::new();
+        pt_tables(&section.blocks, &mut tables);
+        for table in tables {
+            let Some(artifact) = target.sections.iter().find_map(|s| flow_table(&s.blocks, &table.id)) else { continue };
+            let Some((_, saved_table)) = saved.iter().find(|entry| entry.1.id == table.id) else { continue };
+            let spans: Vec<Vec<(u32, u32)>> =
+                artifact.rows.iter().map(|row| row.iter().map(|c| (c.column_span, c.row_span)).collect()).collect();
+            let Ok(placed) = crate::table_edit::place(&spans, artifact.column_widths.len()) else { continue };
+            let grid = &placed;
+            let at: HashMap<&str, (usize, usize)> = artifact
+                .rows
+                .iter()
+                .enumerate()
+                .flat_map(|(r, row)| row.iter().enumerate().map(move |(i, cell)| (cell.id.as_str(), (r, grid[r][i].0))))
+                .collect();
+            let saved_at: HashMap<(usize, usize), &crate::section::PCell> = saved_table
+                .rows
+                .iter()
+                .enumerate()
+                .flat_map(|(r, row)| row.iter().map(move |cell| ((r, cell.col as usize), cell)))
+                .collect();
+            for cell in table.rows.iter().flatten() {
+                let Some(&pos) = at.get(cell.id.as_str()) else { continue };
+                let Some(moved) = saved_at.get(&pos) else { continue };
+                if moved.key != cell.key {
+                    maps.push((section.part.clone(), cell.key.clone(), moved.key.clone()));
+                }
+            }
+        }
+    }
+    maps
 }
 
 fn anchor_matches_prefix(anchor: &str, prefix: &str) -> bool {
@@ -694,6 +777,7 @@ pub fn verify(
         blocking(&mut report, diag::VERIFY_REGION_MISSING, problem);
     }
     let exempt = Exemptions::new(&orig, target, figure_links);
+    let cell_maps = table_cell_relocations(&orig, &out, target);
     let orig_regions: BTreeMap<(String, String), String> = region_map(&orig.regions)
         .into_iter()
         .map(|((part, anchor), sha)| {
@@ -701,9 +785,13 @@ pub fn verify(
             ((part, mapped), sha)
         })
         .filter(|((part, anchor), _)| !exempt.covers(part, anchor))
+        .map(|((part, anchor), sha)| {
+            let moved = remap_anchor(&cell_maps, &part, &anchor);
+            ((part, moved), sha)
+        })
         .collect();
     let out_regions: BTreeMap<(String, String), String> =
-        region_map(&out.regions).into_iter().filter(|((part, anchor), _)| !exempt.covers(part, anchor)).collect();
+        region_map(&out.regions).into_iter().filter(|((part, anchor), _)| !exempt.covers_out(part, anchor)).collect();
     for ((part, anchor), sha) in &orig_regions {
         report.checked_regions += 1;
         match out_regions.get(&(part.clone(), anchor.clone())) {
@@ -738,14 +826,18 @@ pub fn verify(
         let (Ok(xo), Ok(xu)) = (Xml::parse(before), Xml::parse(after)) else { continue };
         let inv_before: BTreeMap<String, BTreeSet<String>> = foreign_inventory(&xo)
             .into_iter()
-            .map(|(anchor, entries)| (remap_anchor(&relocations, name, &anchor), entries))
+            .filter(|(anchor, _)| !exempt.cells.iter().any(|cell| anchor_matches_prefix(anchor, cell)))
+            .map(|(anchor, entries)| (remap_anchor(&cell_maps, name, &remap_anchor(&relocations, name, &anchor)), entries))
             .collect();
         let inv_after = foreign_inventory(&xu);
         let mut anchors: BTreeSet<String> = inv_before.keys().cloned().collect();
         anchors.extend(
             inv_after
                 .keys()
-                .filter(|a| xo.node(a.as_str()).is_some() || relocations.iter().any(|(p, _, to)| p == name && anchor_matches_prefix(a, to)))
+                .filter(|a| {
+                    xo.node(a.as_str()).is_some()
+                        || relocations.iter().chain(cell_maps.iter()).any(|(p, _, to)| p == name && anchor_matches_prefix(a, to))
+                })
                 .cloned(),
         );
         let empty = BTreeSet::new();
@@ -981,10 +1073,179 @@ mod tests {
 
     #[test]
     fn exemptions_cover_only_the_anchor_and_its_descendants() {
-        let exempt = Exemptions { hosts: vec!["hs:sec#0/hp:p[id=5]#1".into()], children: HashSet::new() };
+        let exempt = Exemptions { hosts: vec!["hs:sec#0/hp:p[id=5]#1".into()], cells: Vec::new(), children: HashSet::new() };
         assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1"));
         assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1/hp:pic[id=9]#0/hc:img#0"));
         assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#10"));
         assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1x"));
+    }
+
+    use designllm_contracts::{sha256, AssetRef, AssetStore, DltError, DltResult, ErrorCode, Operation, StylePatch, TextRange};
+
+    struct NoAssets;
+
+    impl AssetStore for NoAssets {
+        fn put(&self, bytes: &[u8], mime: &str) -> DltResult<AssetRef> {
+            Ok(AssetRef { sha256: sha256(bytes), mime: mime.to_string(), bytes: bytes.len() as u64 })
+        }
+        fn read(&self, _asset: &AssetRef) -> DltResult<Vec<u8>> {
+            Err(DltError::new(ErrorCode::NotFound, "the run tests store no asset"))
+        }
+        fn lookup(&self, _hash: &str) -> DltResult<AssetRef> {
+            Err(DltError::new(ErrorCode::NotFound, "the run tests store no asset"))
+        }
+    }
+
+    const SECTION_PART: &str = "Contents/section0.xml";
+
+    /// A blank package with five character shapes: 0 plain, 1 plain with another id, 2 bold, 3 underlined, 4 struck
+    /// through. Its body is one paragraph
+    /// with one run per `(charPr, text)` item, in the style `Style` (바탕글).
+    fn package_with_runs(runs: &[(u32, &str)]) -> Vec<u8> {
+        use crate::template::{blank_package, A4_HEIGHT_HU, A4_WIDTH_HU, DEFAULT_MARGINS_HU};
+        let blank = blank_package(A4_WIDTH_HU, A4_HEIGHT_HU, DEFAULT_MARGINS_HU).expect("blank");
+        let mut pkg = crate::package::open(&blank).expect("package");
+        let header = String::from_utf8(pkg.part(crate::package::HEADER).expect("header").to_vec()).expect("utf-8");
+        let start = header.find("<hh:charPr ").expect("charPr");
+        let end = start + header[start..].find("</hh:charPr>").expect("charPr end") + "</hh:charPr>".len();
+        let plain = header[start..end].to_string();
+        let copy = plain.replacen("id=\"0\"", "id=\"1\"", 1);
+        let bold = plain.replacen("id=\"0\"", "id=\"2\"", 1).replacen("<hh:underline", "<hh:bold/><hh:underline", 1);
+        let underlined = plain.replacen("id=\"0\"", "id=\"3\"", 1).replacen("<hh:underline type=\"NONE\"", "<hh:underline type=\"BOTTOM\"", 1);
+        let struck = plain.replacen("id=\"0\"", "id=\"4\"", 1).replacen("<hh:strikeout shape=\"NONE\"", "<hh:strikeout shape=\"SOLID\"", 1);
+        let header = header
+            .replacen("<hh:charProperties itemCnt=\"1\">", "<hh:charProperties itemCnt=\"5\">", 1)
+            .replacen(&plain, &format!("{plain}{copy}{bold}{underlined}{struck}"), 1);
+        pkg.set_part(crate::package::HEADER, header.into_bytes()).expect("header");
+        let section = String::from_utf8(pkg.part(SECTION_PART).expect("section").to_vec()).expect("utf-8");
+        let body: String = runs.iter().map(|(cp, text)| format!(r#"<hp:run charPrIDRef="{cp}"><hp:t>{text}</hp:t></hp:run>"#)).collect();
+        let paragraph = format!(r#"<hp:p id="1" paraPrIDRef="0" styleIDRef="0" pageBreak="0" columnBreak="0" merged="0">{body}</hp:p>"#);
+        pkg.set_part(SECTION_PART, section.replacen("</hs:sec>", &format!("{paragraph}</hs:sec>"), 1).into_bytes()).expect("section");
+        pkg.encode().expect("encode")
+    }
+
+    fn paragraph_id(source: &[u8], text: &str) -> String {
+        let (_, loaded) = crate::doc::load_bytes(source, &NoAssets).expect("load");
+        let mut found = None;
+        designllm_flow::tree::for_each_paragraph(&loaded.flow, |p| {
+            if crate::text::plain_text(&p.runs) == text {
+                found = Some(p.id.clone());
+            }
+        });
+        found.expect("paragraph with the text")
+    }
+
+    /// The runs of the last paragraph that has text, as `(text, bold)`.
+    fn last_runs(bytes: &[u8]) -> Vec<(String, bool)> {
+        let (_, loaded) = crate::doc::load_bytes(bytes, &NoAssets).expect("load");
+        let mut runs = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&loaded.flow, |p| {
+            if !crate::text::plain_text(&p.runs).is_empty() {
+                runs = p.runs.iter().map(|r| (r.text.clone(), r.style.bold)).collect();
+            }
+        });
+        runs
+    }
+
+    /// The runs of the last paragraph that has text, as `(text, underline, strikethrough)`.
+    fn last_decorations(bytes: &[u8]) -> Vec<(String, bool, bool)> {
+        let (_, loaded) = crate::doc::load_bytes(bytes, &NoAssets).expect("load");
+        let mut runs = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&loaded.flow, |p| {
+            if !crate::text::plain_text(&p.runs).is_empty() {
+                runs = p.runs.iter().map(|r| (r.text.clone(), r.style.underline == Some(true), r.style.strikethrough == Some(true))).collect();
+            }
+        });
+        runs
+    }
+
+    /// Adjacent runs of one weight become one, so the comparison does not depend on how the file splits its runs.
+    fn by_weight(runs: &[(String, bool)]) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = Vec::new();
+        for (text, bold) in runs {
+            match out.last_mut() {
+                Some((prefix, last)) if last == bold => prefix.push_str(text),
+                _ => out.push((text.clone(), *bold)),
+            }
+        }
+        out
+    }
+
+    /// Applies `operations` to the source body as a change does, saves the result and verifies it. Returns the saved bytes
+    /// and the messages of the blocking diagnostics.
+    fn change_save_verify(source: &[u8], operations: &[Operation]) -> (Vec<u8>, Vec<String>) {
+        let (_, loaded) = crate::doc::load_bytes(source, &NoAssets).expect("load");
+        let locked: HashSet<String> = HashSet::new();
+        let source_blocks: HashSet<String> = HashSet::new();
+        let removable: HashSet<String> = HashSet::new();
+        let inputs = crate::ops::ChangeInputs {
+            assets: &NoAssets,
+            figure_links: &[],
+            locked_paragraphs: &locked,
+            source_blocks: &source_blocks,
+            removable_pictures: &removable,
+            loaded: &loaded,
+        };
+        let mut lines = crate::ops::NativeLines::new();
+        let prepared = crate::ops::prepare(&loaded.flow, operations, &inputs, &mut lines).expect("prepare");
+        let written = crate::writer::encode(source.to_vec(), &prepared.body, &lines, &NoAssets, &BTreeMap::new()).expect("encode");
+        let report = verify(&prepared.body, &lines, source, &written.bytes, &NoAssets, &[]);
+        let blocking = report.diagnostics.iter().filter(|d| d.blocking).map(|d| d.message.clone()).collect();
+        (written.bytes, blocking)
+    }
+
+    #[test]
+    fn a_replacement_across_runs_keeps_each_run_and_verifies() {
+        // 일 (plain) | 반 (plain, another shape id) | 가나 (bold). Replacing 일 must keep the three runs.
+        let source = package_with_runs(&[(0, "일"), (1, "반"), (2, "가나")]);
+        let range = TextRange { paragraph_id: paragraph_id(&source, "일반가나"), start: 0, end: 1 };
+        let (saved, blocking) = change_save_verify(&source, &[Operation::ReplaceText { range, text: "ZZ".into() }]);
+        assert!(blocking.is_empty(), "{blocking:?}");
+        assert_eq!(last_runs(&saved), vec![("ZZ".to_string(), false), ("반".to_string(), false), ("가나".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_named_style_change_across_runs_verifies_with_the_same_text() {
+        let source = package_with_runs(&[(0, "일"), (1, "반"), (2, "가나")]);
+        let patch = StylePatch { bold: Some(true), ..Default::default() };
+        let op = Operation::SetNamedStyle { name: "바탕글".into(), patch, clear_overrides: false };
+        let (saved, blocking) = change_save_verify(&source, &[op]);
+        assert!(blocking.is_empty(), "{blocking:?}");
+        assert_eq!(by_weight(&last_runs(&saved)), vec![("일반가나".to_string(), true)]);
+    }
+
+    #[test]
+    fn adjacent_runs_of_one_style_are_one_run_to_the_verifier() {
+        let plain = serde_json::json!({"bold": false});
+        let bold = serde_json::json!({"bold": true});
+        let run = |text: &str, style: &serde_json::Value| serde_json::json!({"text": text, "style": style, "protected": false});
+        let split = serde_json::json!([run("ZZ", &plain), run("반", &plain), run("가나", &bold)]);
+        let merged = serde_json::json!([run("ZZ반", &plain), run("가나", &bold)]);
+        assert!(same_visible_runs(&split, &merged));
+        assert!(same_visible_runs(&merged, &split));
+        let other = serde_json::json!([run("ZZ반", &bold), run("가나", &bold)]);
+        assert!(!same_visible_runs(&split, &other));
+    }
+
+    #[test]
+    fn an_underlined_run_is_read_and_keeps_its_underline_when_its_text_is_replaced() {
+        // 일 (underlined) | 반 (plain). Replacing 일 keeps the underline of its run.
+        let source = package_with_runs(&[(3, "일"), (0, "반")]);
+        assert_eq!(last_decorations(&source), vec![("일".to_string(), true, false), ("반".to_string(), false, false)]);
+        let range = TextRange { paragraph_id: paragraph_id(&source, "일반"), start: 0, end: 1 };
+        let (saved, blocking) = change_save_verify(&source, &[Operation::ReplaceText { range, text: "ZZ".into() }]);
+        assert!(blocking.is_empty(), "{blocking:?}");
+        assert_eq!(last_decorations(&saved), vec![("ZZ".to_string(), true, false), ("반".to_string(), false, false)]);
+    }
+
+    #[test]
+    fn a_struck_run_is_read_and_keeps_its_strikethrough_when_its_text_is_replaced() {
+        // 가 (struck through) | 나 (plain). Replacing 가 keeps the strikethrough of its run.
+        let source = package_with_runs(&[(4, "가"), (0, "나")]);
+        assert_eq!(last_decorations(&source), vec![("가".to_string(), false, true), ("나".to_string(), false, false)]);
+        let range = TextRange { paragraph_id: paragraph_id(&source, "가나"), start: 0, end: 1 };
+        let (saved, blocking) = change_save_verify(&source, &[Operation::ReplaceText { range, text: "ZZ".into() }]);
+        assert!(blocking.is_empty(), "{blocking:?}");
+        assert_eq!(last_decorations(&saved), vec![("ZZ".to_string(), false, true), ("나".to_string(), false, false)]);
     }
 }

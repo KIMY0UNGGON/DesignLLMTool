@@ -91,6 +91,7 @@ pub(crate) fn undrawn_style_fields(style: &Style, kind: Option<NodeKind>) -> Vec
         return style.non_default_v12_fields().into_iter().map(|field| field.name()).collect();
     }
     let mut out = Vec::new();
+    if style.baseline.is_some() { out.push("baseline"); }
     if kind != Some(NodeKind::Line) {
         if style.stroke_start.is_some() { out.push("stroke_start"); }
         if style.stroke_end.is_some() { out.push("stroke_end"); }
@@ -126,6 +127,7 @@ pub(crate) fn undrawn_style_fields(style: &Style, kind: Option<NodeKind>) -> Vec
 /// Fields no primitive draws, plus text fields on a node with no text.
 fn patch_undrawn(patch: &StylePatch, kind: Option<NodeKind>) -> Vec<&'static str> {
     let mut out = Vec::new();
+    if patch.baseline.is_some() { out.push("baseline"); }
 
     if matches!(kind, Some(NodeKind::Image | NodeKind::Video | NodeKind::Line | NodeKind::Path | NodeKind::Group)) {
         if patch.font_weight.is_some() { out.push("font_weight"); }
@@ -151,7 +153,7 @@ fn patch_items(out: &mut Refusals, patch: &StylePatch, node_id: Option<&str>, ki
             out.field(format!("patch.clear.{}", field.name()), node_id);
         }
         if matches!(kind, Some(NodeKind::Image | NodeKind::Video | NodeKind::Line | NodeKind::Path | NodeKind::Group))
-            && matches!(field, StyleField::FontWeight | StyleField::Underline | StyleField::Strikethrough)
+            && matches!(field, StyleField::FontWeight | StyleField::Underline | StyleField::Strikethrough | StyleField::Baseline)
         {
             out.field(format!("patch.clear.{}", field.name()), node_id);
         }
@@ -178,6 +180,16 @@ fn node_items(out: &mut Refusals, node: &Node) {
     // Math is a figure Diagram node field (open/18); the canvas renderer does not typeset it.
     if node.ext.math.is_some() {
         out.field("node.math", id);
+    }
+    // The renderer does not rotate or mirror a node yet; an identity value (0 degrees, no flip) changes nothing.
+    if node.ext.rotation_millidegrees.is_some_and(|degrees| degrees != 0) {
+        out.field("node.rotation_millidegrees", id);
+    }
+    if node.ext.flip_h {
+        out.field("node.flip_h", id);
+    }
+    if node.ext.flip_v {
+        out.field("node.flip_v", id);
     }
     for field in undrawn_style_fields(&node.style, Some(node.kind)) {
         out.field(format!("node.style.{field}"), id);

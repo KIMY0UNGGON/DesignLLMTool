@@ -18,7 +18,7 @@ mod native;
 mod web;
 
 pub use canvas::{CanvasEngine, CANVAS_NATIVE_MIME};
-pub use web::{WebEngine, WEB_NATIVE_MIME};
+pub use web::{served_html, WebEngine, WEB_NATIVE_MIME};
 
 /// Engine ID stored in `Artifact.engine_id` for canvas artifacts.
 pub const CANVAS_ENGINE_ID: &str = "designllm-canvas";

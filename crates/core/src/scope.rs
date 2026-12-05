@@ -56,9 +56,38 @@ fn include_canvas_page_sections(artifact: &Artifact, page_roots: &BTreeSet<Strin
 pub(crate) fn closed_ids(artifact: &Artifact, roots: &BTreeSet<String>) -> DltResult<BTreeSet<String>> {
     let mut allowed = roots.clone();
     inside(&json_of(artifact)?, roots, &mut allowed);
+    include_workbook_cells(artifact, roots, &mut allowed);
     include_canvas_page_memos(artifact, roots, &mut allowed);
     include_canvas_page_sections(artifact, roots, &mut allowed);
     Ok(allowed)
+}
+
+fn include_workbook_cells(artifact: &Artifact, roots: &BTreeSet<String>, out: &mut BTreeSet<String>) {
+    if !matches!(artifact.kind, ArtifactKind::Xlsx | ArtifactKind::Xlsm) { return; }
+    fn coordinate(value: &str) -> Option<(u32, u32)> {
+        let split = value.bytes().take_while(u8::is_ascii_uppercase).count();
+        if !(1..=3).contains(&split) { return None; }
+        let (letters, row) = value.split_at(split);
+        if row.starts_with('0') || !row.bytes().all(|b| b.is_ascii_digit()) { return None; }
+        let row: u32 = row.parse().ok()?;
+        let col = letters.bytes().fold(0u32, |n, b| n * 26 + u32::from(b - b'A' + 1));
+        (row >= 1 && row <= 1_048_576 && col <= 16_384).then_some((row, col))
+    }
+    for id in roots {
+        let Some((sheet, range)) = id.split_once('!') else { continue };
+        let Some(sheet) = sheet.parse::<usize>().ok().filter(|n| *n > 0) else { continue };
+        let (first, last) = range.split_once(':').unwrap_or((range, range));
+        let (Some((r1, c1)), Some((r2, c2))) = (coordinate(first), coordinate(last)) else { continue };
+        if r1 > r2 || c1 > c2 || u64::from(r2-r1+1) * u64::from(c2-c1+1) > 100_000 { continue; }
+        for row in r1..=r2 {
+            for col in c1..=c2 {
+                let mut n = col;
+                let mut letters = Vec::new();
+                while n > 0 { n -= 1; letters.push((b'A' + (n % 26) as u8) as char); n /= 26; }
+                out.insert(format!("{sheet}!{}{row}", letters.iter().rev().collect::<String>()));
+            }
+        }
+    }
 }
 
 /// What one operation needs in scope and what it creates. `None`: the document as a whole.
@@ -97,6 +126,13 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
             }
             (targets, created)
         }
+        EditOfficeObject {edit: designllm_contracts::OfficeEdit::RunMacro{..} | designllm_contracts::OfficeEdit::ChartValue{..}
+            | designllm_contracts::OfficeEdit::InsertRows{..} | designllm_contracts::OfficeEdit::DeleteRows{..}
+            | designllm_contracts::OfficeEdit::InsertColumns{..} | designllm_contracts::OfficeEdit::DeleteColumns{..}
+            | designllm_contracts::OfficeEdit::CopyRange{..} | designllm_contracts::OfficeEdit::MoveRange{..} | designllm_contracts::OfficeEdit::AutoFill{..}
+            | designllm_contracts::OfficeEdit::InsertCells{..} | designllm_contracts::OfficeEdit::DeleteCells{..}, ..} => return None,
+        EditOfficeObject {object_id, edit: designllm_contracts::OfficeEdit::CellFormat { range, .. } | designllm_contracts::OfficeEdit::ClearCells { range, .. } | designllm_contracts::OfficeEdit::SortRange { range, .. } | designllm_contracts::OfficeEdit::SetBorders { range, .. } | designllm_contracts::OfficeEdit::CellIndent { range, .. } | designllm_contracts::OfficeEdit::CellUnderline { range, .. }} => (vec![format!("{object_id}!{range}")], BTreeSet::new()),
+        EditOfficeObject {object_id,..} => (vec![object_id.clone()], BTreeSet::new()),
         SetCanvasBoardMemos { page_id, expected, memos } => {
             let mut targets = vec![page_id.clone()];
             let mut created = BTreeSet::new();
@@ -109,7 +145,7 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
         SetCanvasPageGuides { page_id, .. } => (vec![page_id.clone()], BTreeSet::new()),
         // Whole document (2026-11-18 decision; op_targets still reserves its ids).
         SetCanvasPageSections { .. } => return None,
-        SetPageSize { page_id, .. } | RenamePage { page_id, .. } => (vec![page_id.clone()], BTreeSet::new()),
+        SetPageSize { page_id, .. } | RenamePage { page_id, .. } | SetPageLayout { page_id, .. } => (vec![page_id.clone()], BTreeSet::new()),
         SetPageRole { page_id, .. } => (vec![page_id.clone()], BTreeSet::new()),
         InstantiateComponent { page_id, parent_id, instance_id, component_page_id, .. } => {
             let mut addressed = vec![component_page_id.clone(), parent_id.clone().unwrap_or_else(|| page_id.clone())];
@@ -123,8 +159,8 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
         PutDataset { dataset } => upsert(&dataset.id),
         PutEvidence { evidence } => upsert(&evidence.id),
         // Whole-document operations: no target. InsertPage and AddPanel keep it by the 2026-11-18 decision (pinned by
-        // tests/job_targets_canvas_figure.rs). SetCaption has no target in op_targets either.
-        InsertPage { .. } | AddPanel { .. } | SetCaption { .. } => return None,
+        // tests/job_targets_canvas_figure.rs). DuplicatePage adds a page the same way. SetCaption has no target in op_targets either.
+        InsertPage { .. } | DuplicatePage { .. } | AddPanel { .. } | SetCaption { .. } => return None,
         // A theme change restyles every slide: a whole-document change. op_targets still reserves "theme".
         SetTheme { .. } => return None,
         // Each of these addresses what op_targets lists and creates nothing. Listed, not `_`: an Operation added to the
@@ -137,7 +173,7 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
         | SetAxisTicks { .. } | SetPanelLabel { .. } | SetDiagramProvenance { .. } | SetFigureImageTransform { .. }
         | SetFigureImageCalibration { .. } | SetCommonLegend { .. } | SetFigureVisualReview { .. }
         | ArrangePanels { .. } | UpdateFigureLink { .. } | ReplaceWebSource { .. } | MappedWebEdit { .. }
-        | SetZOrder { .. } | SetNodeAppearance { .. } | SetNodeInfo { .. } | SetNodeList { .. } | SetNodePath { .. }
+        | SetZOrder { .. } | SetNodeAppearance { .. } | SetNodeTransform { .. } | SetNodeInfo { .. } | SetNodeList { .. } | SetNodePath { .. }
         | BindToken { .. } | UnbindToken { .. } | PutToken { .. } | RemoveToken { .. } | SetTokenMode { .. }
         // SetGroupRepeat: the group, and the table and component page of the new and the current spec (op_targets).
         | SetGroupRepeat { .. } | SetGroupCondition { .. } => {
@@ -295,7 +331,9 @@ impl Workspace {
     /// (`Views::busy`). An empty actor and no job own nothing: every reservation counts.
     pub(crate) fn check_changed(&mut self, artifact_id: &str, changed: &BTreeSet<String>, actor: &str, job: Option<&str>, candidate: &Artifact) -> DltResult<()> {
         let extra = self.candidate_holds(artifact_id, candidate)?;
-        match self.views.busy_with(artifact_id, changed, actor, job, &extra) {
+        let mut expanded = changed.clone();
+        include_workbook_cells(candidate, changed, &mut expanded);
+        match self.views.busy_with(artifact_id, &expanded, actor, job, &extra) {
             Some((ids, owner)) => Err(err(ErrorCode::TargetBusy, format!("changed targets are reserved by {owner:?}")).ids(ids)),
             None => Ok(()),
         }
@@ -411,6 +449,60 @@ pub(crate) fn copied_source_ids(node: &Node, out: &mut Vec<String>) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn workbook_range_holds_its_cells_and_normalizes_sheet_numbers() {
+        let workbook = Artifact::new(ArtifactKind::Xlsx, "test", "workbook.xlsx.v1", ArtifactBody::Workbook(vec![]));
+        let roots = BTreeSet::from(["01!B2:C3".to_string()]);
+        let held = closed_ids(&workbook, &roots).unwrap();
+        for id in ["1!B2", "1!C2", "1!B3", "1!C3"] { assert!(held.contains(id)); }
+        assert!(!held.contains("1!D3"));
+        let changed = BTreeSet::from(["1!C3:D4".to_string()]);
+        let mut expanded = changed.clone();
+        include_workbook_cells(&workbook, &changed, &mut expanded);
+        assert!(expanded.intersection(&held).any(|id| id == "1!C3"));
+    }
+
+    #[test]
+    fn workbook_cell_format_scopes_the_range() {
+        let op = Operation::EditOfficeObject { object_id: "1".into(), edit: designllm_contracts::OfficeEdit::CellFormat { range: "B2:C3".into(), number_format: None, wrap_text: Some(true) } };
+        let (targets, _) = op_scope(&op, &BTreeSet::new()).unwrap();
+        assert_eq!(targets, ["1!B2:C3"]);
+        assert_eq!(op_targets(&op), targets);
+        let workbook = Artifact::new(ArtifactKind::Xlsx, "test", "workbook.xlsx.v1", ArtifactBody::Workbook(vec![]));
+        let held = closed_ids(&workbook, &targets.into_iter().collect()).unwrap();
+        assert!(held.contains("1!C3"));
+    }
+
+    #[test]
+    fn workbook_indent_and_underline_scope_the_range_and_cell_moves_scope_the_document() {
+        use designllm_contracts::{DeleteShift, InsertShift, OfficeEdit, UnderlineKind};
+        for edit in [
+            OfficeEdit::CellIndent { range: "B2:C3".into(), delta: 1 },
+            OfficeEdit::CellUnderline { range: "B2:C3".into(), kind: UnderlineKind::Double },
+        ] {
+            let op = Operation::EditOfficeObject { object_id: "1".into(), edit };
+            let (targets, _) = op_scope(&op, &BTreeSet::new()).unwrap();
+            assert_eq!(targets, ["1!B2:C3"]);
+            assert_eq!(op_targets(&op), targets);
+        }
+        for edit in [
+            OfficeEdit::InsertCells { range: "B2:C3".into(), shift: InsertShift::Right },
+            OfficeEdit::DeleteCells { range: "B2:C3".into(), shift: DeleteShift::Up },
+        ] {
+            let op = Operation::EditOfficeObject { object_id: "1".into(), edit };
+            assert!(op_scope(&op, &BTreeSet::new()).is_none());
+        }
+    }
+
+    #[test]
+    fn workbook_structure_changes_require_whole_document_scope() {
+        use designllm_contracts::OfficeEdit::*;
+        for edit in [InsertRows { row: 0, count: 1 }, DeleteRows { row: 0, count: 1 }, InsertColumns { column: 0, count: 1 }, DeleteColumns { column: 0, count: 1 }, CopyRange { from: "A1".into(), to: "B1".into(), mode: Default::default() }, MoveRange { from: "A1".into(), to: "B1".into() }, AutoFill { source: "A1".into(), destination: "A1:A2".into(), kind: Default::default() }] {
+            let op = Operation::EditOfficeObject { object_id: "1".into(), edit };
+            assert!(op_scope(&op, &BTreeSet::new()).is_none());
+        }
+    }
 
     fn set(ids: &[&str]) -> BTreeSet<String> { ids.iter().map(|s| s.to_string()).collect() }
 
@@ -729,6 +821,8 @@ mod tests {
             Operation::ReorderPanels { panel_ids: vec!["panel".into(), "other".into()] },
             Operation::SetPageSize { page_id: "page".into(), size: Size::slide() },
             Operation::RenamePage { page_id: "page".into(), name: None },
+            Operation::EditOfficeObject { object_id: "sheet".into(), edit: designllm_contracts::OfficeEdit::CellIndent { range: "B2:C3".into(), delta: 1 } },
+            Operation::EditOfficeObject { object_id: "sheet".into(), edit: designllm_contracts::OfficeEdit::CellUnderline { range: "B2:C3".into(), kind: designllm_contracts::UnderlineKind::Single } },
         ];
         let existing = set(&["page", "parent", "moved", "other", "panel", "component"]);
         for operation in &operations {

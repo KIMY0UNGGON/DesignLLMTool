@@ -52,7 +52,9 @@ const VISIBLE_UNMODELED_LABELS: &[&str] = &[
 /// line. The preview and the visual export both lay out through here, so they give the same pages.
 pub fn layout(body: &FlowDocument, sections: &[PSection], links: &[TextLinkSpan], lines: &NativeLines, ctx: &EngineContext<'_>) -> DltResult<RenderScene> {
     let carriers = crate::writer::folded_carriers(sections, body, lines);
-    let mut scene = designllm_flow::layout_flow_with_carriers(body, links, &carriers, ctx)?;
+    // HWPX files are laid out with the same Hangul line model as HWP (line height, baseline, space width, cell rules).
+    let options = designllm_flow::LayoutOptions { page_break_carriers: Some(&carriers), hangul_lines: true, ..Default::default() };
+    let mut scene = designllm_flow::layout_flow_with_options(body, links, options, ctx)?;
     scene.metadata.insert("layout_origin".into(), json!("fresh"));
     scene.metadata.insert("engine".into(), json!("hwpx"));
     scene.metadata.insert("line_cache".into(), json!("invalidated_on_reflow_not_replayed"));
@@ -416,7 +418,10 @@ mod projection_tests {
     const OBJ: char = OBJECT_REPLACEMENT;
     /// The digest of the dumps of all inputs, the same before and after the projection was shared (48-formats20). A change of
     /// the parsed model (`PSection` debug form) or of the export projection changes it; a deliberate one updates it.
-    const PROJECTION_DIGEST: &str = "a83d7d6fd27db6c259afa13fe859fea530dd2dfeeb4dbd9a6e77037f18dc8647";
+    /// Updated for the page setup of `section.rs`: the body starts below the header distance and ends above the footer distance
+    /// (as the HWP projection does), the gutter belongs to the left margin, and the section break and the columns are parsed.
+    /// The paragraph lines (texts, ids and field ranges of the 41 compared paragraphs) are the same as before this change.
+    const PROJECTION_DIGEST: &str = "afecc229271c9fdc3524b79eb7dd31143732375307ca072bc79f56a6a796c40a";
 
     fn fixture(relative: &str) -> Vec<u8> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures").join(relative);

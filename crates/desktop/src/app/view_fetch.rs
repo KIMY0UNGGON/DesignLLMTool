@@ -77,6 +77,8 @@ impl DesktopApp {
         self.cancel_video_insert_before_switch();
         self.pending_image_replacement = None;
         if self.active.as_ref().is_none_or(|active| active.id != summary.id) {
+            self.office_editor=None;
+            self.save_path.clear();
             self.leave_drafts_for_switch();
             self.layer_find_query.clear();
             self.layer_find_open = false;
@@ -178,7 +180,7 @@ impl DesktopApp {
     pub(super) fn has_page_scene(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|active| active.kind != ArtifactKind::WebCode)
+            .is_some_and(|active| !matches!(active.kind, ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm))
     }
 
     pub(super) fn fetch_context(&mut self) {

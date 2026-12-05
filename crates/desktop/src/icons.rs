@@ -24,6 +24,9 @@ pub fn exists(name: &str) -> bool {
 
 /// The SVG of a UI icon, or of a content icon named `content:<name>` (the icon picker's previews).
 fn source(name: &str) -> Option<&'static str> {
+    if name == "cut" {
+        return Some(r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="6.5" r="2.5"/><circle cx="5.5" cy="17.5" r="2.5"/><path d="M7.5 8l12 10M7.5 16l12-10"/></svg>"#);
+    }
     if let Some(content) = name.strip_prefix("content:") {
         return crate::content_icons::source(content);
     }

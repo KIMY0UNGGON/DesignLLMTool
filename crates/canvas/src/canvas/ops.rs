@@ -913,7 +913,7 @@ pub(super) fn node_targets(operation: &Operation) -> Vec<&str> {
     match operation {
         SetText { node_id, .. } | SetGeometry { node_id, .. } | RemoveNode { node_id } | SetLayout { node_id, .. }
         | SetInteraction { node_id, .. } | SetInteractions { node_id, .. } | SetVariantStyle { node_id, .. } | SetZOrder { node_id, .. }
-        | SetNodeList { node_id, .. } | SetNodePath { node_id, .. } | MoveNode { node_id, .. } | DetachInstance { instance_id: node_id }
+        | SetNodeTransform { node_id, .. } | SetNodeList { node_id, .. } | SetNodePath { node_id, .. } | MoveNode { node_id, .. } | DetachInstance { instance_id: node_id }
         | ReplaceImageAsset { node_id, .. } | SetCanvasImageCrop { node_id, .. }
         | SetGroupRepeat { node_id, .. } | SetGroupCondition { node_id, .. } => vec![node_id.as_str()],
         UpdateFigureLink { link } => vec![link.target_node_id.as_str()],
@@ -925,9 +925,9 @@ pub(super) fn node_targets(operation: &Operation) -> Vec<&str> {
         AddNode { .. } | InsertPage { .. } | RemovePage { .. } | SetPageRole { .. } | InstantiateComponent { .. }
         | PutToken { .. } | SetTokenMode { .. } | RemoveToken { .. } => Vec::new(),
         // Page/document metadata or operations belonging to another engine.
-        ReorderPages { .. } | SetPageSize { .. } | RenamePage { .. } | SetPageNotes { .. } | SetNamedStyle { .. }
+        ReorderPages { .. } | DuplicatePage { .. } | SetPageSize { .. } | RenamePage { .. } | SetPageLayout { .. } | SetPageNotes { .. } | SetNamedStyle { .. }
         | SetCanvasBoardMemos { .. } | SetCanvasPageGuides { .. } | SetCanvasPageSections { .. }
-        | SetTextStyleRange { .. } | SetParagraphFormat { .. } | SetPageSetup { .. } | SetTableDimensions { .. } | InsertFlowBlock { .. }
+        | SetTextStyleRange { .. } | SetParagraphFormat { .. } | SetPageSetup { .. } | EditOfficeObject { .. } | SetTableDimensions { .. } | InsertFlowBlock { .. }
         | AddDiagramNode { .. } | ConnectDiagram { .. } | SetDiagramProvenance { .. } | AddPanel { .. } | RemovePanel { .. }
         | ReorderPanels { .. } | ArrangePanels { .. } | SetPanelLabel { .. } | SetCaption { .. } | PutEvidence { .. } | PutDataset { .. }
         | SetPlot { .. } | SetPlotDisplay { .. } | SetAxisLabel { .. } | SetAxisTicks { .. } | SetCommonLegend { .. }
@@ -1364,6 +1364,7 @@ fn drop_value(patch: &mut StylePatch, field: designllm_contracts::StyleField) {
         StyleField::Strikethrough => patch.strikethrough = None,
         StyleField::StrokeStart => patch.stroke_start = None,
         StyleField::StrokeEnd => patch.stroke_end = None,
+        StyleField::Baseline => patch.baseline = None,
     }
 }
 

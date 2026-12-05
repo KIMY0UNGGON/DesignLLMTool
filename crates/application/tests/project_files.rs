@@ -16,6 +16,37 @@ fn save(id: &Value, revision: u64) -> Value {
 }
 
 #[test]
+fn native_project_save_rejects_other_formats_and_preserves_legacy_extensions() {
+    let root = std::env::temp_dir().join(new_id());
+    let mut ws = create_workspace(&root.join("workspace")).unwrap();
+    let mut fresh = create_workspace(&root.join("fresh")).unwrap();
+    for (kind, legacy) in [("canvas", "canvas"), ("figure", "figure"), ("web_code", "web")] {
+        let doc = call(&mut ws, "artifact.create", json!({"actor":"test","request_id":new_id(),"kind":kind,"title":"Draft"})).unwrap();
+        for ext in ["pptx", "PDF", "png", "svg", "html", "zip", "docx"] {
+            let path = root.join(format!("{kind}.{ext}"));
+            fs::write(&path, b"existing file").unwrap();
+            let mut request = save(&doc["id"], 0);
+            request["target_path"] = json!(path);
+            request["overwrite"] = json!(true);
+            request["expected_target_hash"] = json!(sha256(b"existing file"));
+            assert_eq!(call(&mut ws, "artifact.save", request).unwrap_err().code, ErrorCode::InvalidArgument, "{kind}.{ext}");
+            assert_eq!(fs::read(&path).unwrap(), b"existing file");
+        }
+        for ext in ["designllm", legacy] {
+            let path = root.join(format!("{kind}.{ext}"));
+            let mut request = save(&doc["id"], 0);
+            request["target_path"] = json!(path);
+            call(&mut ws, "artifact.save", request).unwrap();
+            let imported = call(&mut fresh, "artifact.open", json!({"actor":"test","request_id":new_id(),"kind":kind,"path":path})).unwrap();
+            assert_eq!(imported["kind"], kind);
+        }
+    }
+    drop(fresh);
+    drop(ws);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn project_files_reopen_in_another_workspace_and_keep_their_checked_destination() {
     let project = std::env::temp_dir().join(new_id());
     let store = project.join(PROJECT_STORE_DIR);

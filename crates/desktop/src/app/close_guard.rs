@@ -11,6 +11,12 @@ impl DesktopApp {
         let crop_work = self.image_crop_editor.as_ref().is_some_and(ImageCropEditor::has_close_work);
         let video_work = self.video_insert.as_ref().is_some_and(PendingVideoInsert::close_work);
         let video_wait = self.video_insert.as_ref().is_some_and(PendingVideoInsert::close_wait_required);
+        if self.workbook_grids.values().any(|grid| grid.waiting()) {
+            return Some("셀 변경을 적용하고 있습니다.".into());
+        }
+        if self.workbook_grids.values().any(|grid| grid.has_edits()) {
+            return Some("적용하지 않은 셀 입력이 있습니다. 문서로 돌아가 적용하거나 입력을 버리고 닫으세요.".into());
+        }
         let memo_pending = self.board_memo_request_in_flight();
         let memo_work = self.board_memo_editor.is_some() || self.board_memo_mutation.is_some() || self.board_memo_gesture.is_some();
         let section_pending = self.page_section_request_in_flight();
@@ -123,7 +129,7 @@ impl DesktopApp {
     }
 
     pub(super) fn has_non_figure_close_work(&self) -> bool {
-        !self.held_edits.is_empty() || self.inline_text_has_close_work()
+        self.workbook_grids.values().any(|grid| grid.has_edits()) || !self.held_edits.is_empty() || self.inline_text_has_close_work()
             || self.board_memo_editor.is_some() || self.board_memo_mutation.is_some() || self.board_memo_gesture.is_some()
             || self.page_section_editor.is_some() || self.page_section_mutation.is_some()
             || self.image_crop_editor.as_ref().is_some_and(ImageCropEditor::has_close_work)
@@ -226,7 +232,7 @@ impl DesktopApp {
 
     /// Closes after dropping the held edits. With `save_drafts`, a draft file that cannot be written keeps the window open.
     fn close_discarding(&mut self, ctx: &Context, save_drafts: bool) {
-        if self.board_memo_request_in_flight() || self.page_section_request_in_flight() || self.image_crop_apply_pending()
+        if self.workbook_grids.values().any(|grid| grid.waiting()) || self.board_memo_request_in_flight() || self.page_section_request_in_flight() || self.image_crop_apply_pending()
             || self.export_in_flight()
             || self.video_insert.as_ref().is_some_and(PendingVideoInsert::close_wait_required) {
             self.close_confirmation_open = true;
@@ -260,6 +266,7 @@ impl DesktopApp {
         self.refusal = None;
         self.refusal_ids.clear();
         self.refusal_fixes.clear();
+        self.workbook_grids.clear();
         self.board_memo_editor = None;
         self.board_memo_mutation = None;
         self.board_memo_gesture = None;
@@ -537,7 +544,9 @@ impl DesktopApp {
                 ui.label(crate::i18n::tr("초안을 저장하지 못했습니다. 그래도 닫을까요?"));
             }
             let mut answers = Vec::new();
-            if self.image_crop_apply_pending() {
+            if self.workbook_grids.values().any(|grid| grid.waiting()) {
+                answers.push(keep);
+            } else if self.image_crop_apply_pending() {
                 ui.label(crate::i18n::tr("이미지 자르기 적용 결과를 기다리는 동안에는 닫을 수 없습니다."));
                 answers.push(keep);
             } else if self.video_insert.as_ref().is_some_and(PendingVideoInsert::close_wait_required) {

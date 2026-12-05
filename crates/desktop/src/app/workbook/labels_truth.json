@@ -1,0 +1,1026 @@
+{
+  "captured": "2026-12-05",
+  "method": "Korean Excel 16, instance started for this work (DispatchEx, visible; the user's instance was not used). Ribbon labels: UI Automation (from the earlier writer, unchanged). Dialogs and menus that expose no UIA children (bosa_sdm_XL9 windows: 수식 계산, 함수 마법사, 이름 관리자, 새 이름, 이름 편집, 선택 영역에서 이름 만들기): MSAA (IAccessible) children; the smart tag menus (error button) were read from screenshots, since their MSAA children have no names; list headers via the SysHeader32 child. Excel Options (NUIDialog, title 'Excel 옵션') and the 함수 더 보기 submenu: UI Automation. The 수식 계산, 이름 관리자, and 함수 마법사 dialogs were also checked on screen (screenshots in the scratchpad).",
+  "mnemonics": "Excel shows a mnemonic in parentheses after some labels, for example 계산(E). The app shows the label without the mnemonic: 'text' is the label the app uses, 'excel' is the text Excel exposes. Options page and menu labels expose no mnemonic.",
+  "english": "English values in workbook_names.rs checked against Microsoft Support pages (support.microsoft.com, en-us): Detect formula errors in Excel (error checking rules, Ignore Error, Reset Ignored Errors, Enable background error checking); Evaluate a nested formula one step at a time (Evaluate, Step In, Step Out, Restart, Close); Insert Function in Excel (Insert Function, Search for a function, Or select a category, Select a function); Use the Name Manager in Excel (Name, Value, Refers To, Scope, Comment; New Name, Edit Name, OK, Refers to:). Statistical, Engineering, Cube, Information, Compatibility, Web, Financial, Logical, Text, Date & Time, Lookup & Reference, Math & Trig, Database, Most Recently Used, All: standard Excel English names used by the ribbon and the dialog; the docs pages list the category names only partly.",
+  "verified": [
+    {
+      "control": "TabItem",
+      "text": "수식"
+    },
+    {
+      "control": "Group",
+      "text": "함수 라이브러리"
+    },
+    {
+      "control": "Group",
+      "text": "정의된 이름"
+    },
+    {
+      "control": "Group",
+      "text": "수식 분석"
+    },
+    {
+      "control": "Group",
+      "text": "계산"
+    },
+    {
+      "control": "SplitButton",
+      "text": "자동 합계"
+    },
+    {
+      "control": "Button",
+      "text": "합계"
+    },
+    {
+      "control": "MenuItem",
+      "text": "최근 사용 항목"
+    },
+    {
+      "control": "MenuItem",
+      "text": "재무"
+    },
+    {
+      "control": "MenuItem",
+      "text": "논리"
+    },
+    {
+      "control": "MenuItem",
+      "text": "텍스트"
+    },
+    {
+      "control": "MenuItem",
+      "text": "날짜 및 시간"
+    },
+    {
+      "control": "MenuItem",
+      "text": "찾기/참조 영역"
+    },
+    {
+      "control": "MenuItem",
+      "text": "수학/삼각"
+    },
+    {
+      "control": "MenuItem",
+      "text": "함수 더 보기"
+    },
+    {
+      "control": "Button",
+      "text": "함수 삽입..."
+    },
+    {
+      "control": "Button",
+      "text": "이름 관리자"
+    },
+    {
+      "control": "SplitButton",
+      "text": "이름 정의"
+    },
+    {
+      "control": "Button",
+      "text": "이름 정의..."
+    },
+    {
+      "control": "MenuItem",
+      "text": "수식에서 사용"
+    },
+    {
+      "control": "Button",
+      "text": "선택 영역에서 만들기..."
+    },
+    {
+      "control": "Button",
+      "text": "참조되는 셀 추적"
+    },
+    {
+      "control": "Button",
+      "text": "참조하는 셀 추적"
+    },
+    {
+      "control": "SplitButton",
+      "text": "연결선 제거"
+    },
+    {
+      "control": "Button",
+      "text": "수식 표시"
+    },
+    {
+      "control": "SplitButton",
+      "text": "오류 검사..."
+    },
+    {
+      "control": "Button",
+      "text": "수식 계산"
+    },
+    {
+      "control": "Button",
+      "text": "조사식 창"
+    },
+    {
+      "control": "MenuItem",
+      "text": "계산 옵션"
+    },
+    {
+      "control": "Button",
+      "text": "지금 계산"
+    },
+    {
+      "control": "Button",
+      "text": "시트 계산"
+    },
+    {
+      "control": "Edit",
+      "text": "수식 입력줄"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Window",
+      "text": "수식 계산",
+      "excel": "수식 계산",
+      "read_from": "MSAA root of the dialog (class bosa_sdm_XL9)"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Text",
+      "text": "참조:",
+      "excel": "참조(R):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Text",
+      "text": "계산:",
+      "excel": "계산(V):",
+      "read_from": "MSAA static text (Evaluation box label)"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Text",
+      "text": "밑줄이 그어진 식의 결과를 표시하려면 [계산]을 클릭하십시오. 가장 최근 결과는 기울임꼴로 나타납니다.",
+      "excel": "밑줄이 그어진 식의 결과를 표시하려면 [계산]을 클릭하십시오. 가장 최근 결과는 기울임꼴로 나타납니다.",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Button",
+      "text": "계산",
+      "excel": "계산(E)",
+      "read_from": "MSAA push button, first state (Evaluate)"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Button",
+      "text": "다시 시작",
+      "excel": "다시 시작(E)",
+      "read_from": "MSAA button name in the restart state, after the last step (role 0x2B)"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Button",
+      "text": "들어가기",
+      "excel": "들어가기(I)",
+      "read_from": "MSAA push button (Step In)"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Button",
+      "text": "나가기",
+      "excel": "나가기(O)",
+      "read_from": "MSAA push button (Step Out)"
+    },
+    {
+      "dialog": "evaluate",
+      "control": "Button",
+      "text": "닫기",
+      "excel": "닫기(C)",
+      "read_from": "MSAA push button (Close)"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Group",
+      "text": "Excel 옵션",
+      "excel": "Excel 옵션",
+      "read_from": "UIA root of the NUIDialog, opened from the backstage 옵션 item; page 수식 selected"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Group",
+      "text": "오류 검사",
+      "excel": "오류 검사",
+      "read_from": "UIA Group on the Formulas page"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "text": "다른 작업을 수행하면서 오류 검사",
+      "excel": "다른 작업을 수행하면서 오류 검사",
+      "read_from": "UIA CheckBox"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Text",
+      "text": "오류 표시 색",
+      "excel": "오류 표시 색",
+      "read_from": "UIA Text"
+    },
+    {
+      "dialog": "indicator_colour",
+      "control": "ListItem",
+      "text": "자동",
+      "excel": "자동",
+      "read_from": "UIA ListItem of the 오류 표시 색 gallery at the popup row (point lookup, S2-0s)"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Button",
+      "text": "무시한 오류를 원래대로",
+      "excel": "무시한 오류를 원래대로",
+      "read_from": "UIA Button"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Text",
+      "text": "오류 검사 규칙",
+      "excel": "오류 검사 규칙",
+      "read_from": "UIA Text on the Formulas page (the 9 rules follow in UIA Group 오류 검사 규칙)"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 1,
+      "text": "오류를 반환하는 수식이 있는 셀",
+      "excel": "오류를 반환하는 수식이 있는 셀",
+      "read_from": "UIA CheckBox, rule 1 in Excel's order"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 2,
+      "text": "한 표에서 다른 계산된 열 수식이 사용된 셀 표시",
+      "excel": "한 표에서 다른 계산된 열 수식이 사용된 셀 표시",
+      "read_from": "UIA CheckBox, rule 2"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 3,
+      "text": "2자리로 표시된 연도가 있는 셀",
+      "excel": "2자리로 표시된 연도가 있는 셀",
+      "read_from": "UIA CheckBox, rule 3"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 4,
+      "text": "앞에 아포스트로피가 있거나 텍스트로 서식이 지정된 숫자",
+      "excel": "앞에 아포스트로피가 있거나 텍스트로 서식이 지정된 숫자",
+      "read_from": "UIA CheckBox, rule 4"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 5,
+      "text": "한 영역에서 다른 수식이 사용된 셀 표시",
+      "excel": "한 영역에서 다른 수식이 사용된 셀 표시",
+      "read_from": "UIA CheckBox, rule 5"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 6,
+      "text": "수식에 사용된 영역에 누락된 셀 있음 표시",
+      "excel": "수식에 사용된 영역에 누락된 셀 있음 표시",
+      "read_from": "UIA CheckBox, rule 6"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 7,
+      "text": "수식을 포함한 셀 잠그지 않음",
+      "excel": "수식을 포함한 셀 잠그지 않음",
+      "read_from": "UIA CheckBox, rule 7"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 8,
+      "text": "빈 셀을 참조하는 수식 사용",
+      "excel": "빈 셀을 참조하는 수식 사용",
+      "read_from": "UIA CheckBox, rule 8"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "CheckBox",
+      "order": 9,
+      "text": "표 데이터 유효성 오류",
+      "excel": "표 데이터 유효성 오류",
+      "read_from": "UIA CheckBox, rule 9"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Button",
+      "text": "확인",
+      "excel": "확인",
+      "read_from": "UIA Button"
+    },
+    {
+      "dialog": "options_formulas",
+      "control": "Button",
+      "text": "취소",
+      "excel": "취소",
+      "read_from": "UIA Button"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "0으로 나누기 오류",
+      "excel": "0으로 나누기 오류",
+      "read_from": "screenshot, case R1_DIV (target/agile/s2-0j/measure/R1_DIV_menu_x2.png); the same header shows in case E_MULTI, where the cell is also an inconsistent formula"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "이 오류에 대한 도움말",
+      "excel": "이 오류에 대한 도움말",
+      "read_from": "screenshot, case R1_DIV (target/agile/s2-0j/measure/R1_DIV_menu_x2.png)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "계산 단계 표시...",
+      "excel": "계산 단계 표시...",
+      "read_from": "screenshot, case R1_DIV (target/agile/s2-0j/measure/R1_DIV_menu_x2.png); the item reads 계산 단계 표시(C)..."
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "오류 무시",
+      "excel": "오류 무시",
+      "read_from": "screenshot, case R1_DIV (target/agile/s2-0j/measure/R1_DIV_menu_x2.png)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "수식 입력줄에서 편집",
+      "excel": "수식 입력줄에서 편집",
+      "read_from": "screenshot, case R1_DIV (target/agile/s2-0j/measure/R1_DIV_menu_x2.png)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "오류 검사 옵션...",
+      "excel": "오류 검사 옵션...",
+      "read_from": "screenshot, case R1_DIV (target/agile/s2-0j/measure/R1_DIV_menu_x2.png); the item reads 오류 검사 옵션(O)..."
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "값 오류",
+      "excel": "값 오류",
+      "read_from": "screenshot, case R1_VALUE (target/agile/s2-0j/measure/R1_VALUE_menu_x2.png); error #VALUE!"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "잘못된 셀 참조 오류",
+      "excel": "잘못된 셀 참조 오류",
+      "read_from": "screenshot, case E_REF (target/agile/s2-0j/measure/E_REF_menu_x2.png); error #REF!"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "잘못된 이름 오류",
+      "excel": "잘못된 이름 오류",
+      "read_from": "screenshot, case E_NAME (target/agile/s2-0j/measure/E_NAME_menu_x2.png); error #NAME?"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "숫자 오류",
+      "excel": "숫자 오류",
+      "read_from": "screenshot, case E_NUM (target/agile/s2-0j/measure/E_NUM_menu_x2.png); error #NUM!"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "Null 오류",
+      "excel": "Null 오류",
+      "read_from": "screenshot, case E_NULL (target/agile/s2-0j/measure/E_NULL_menu_x2.png); error #NULL!"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "텍스트 날짜를 2자리 연도로 표시",
+      "excel": "텍스트 날짜를 2자리 연도로 표시",
+      "read_from": "screenshot, case R2_YEAR (target/agile/s2-0j/measure/R2_YEAR_menu_x2.png, header crop R2_YEAR_header_x2.png); the cell shows 1/1/30 as text"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "XX을(를) 19XX(으)로 변환",
+      "excel": "XX을(를) 19XX(으)로 변환",
+      "read_from": "screenshot, case R2_YEAR (target/agile/s2-0j/measure/R2_YEAR_menu_x2.png); the item reads XX을(를) 19XX(으)로 변환(C) with XX as written by Excel"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "XX을(를) 20XX(으)로 변환",
+      "excel": "XX을(를) 20XX(으)로 변환",
+      "read_from": "screenshot, case R2_YEAR (target/agile/s2-0j/measure/R2_YEAR_menu_x2.png); the item reads XX을(를) 20XX(으)로 변환(V)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "텍스트 형식으로 저장된 숫자",
+      "excel": "텍스트 형식으로 저장된 숫자",
+      "read_from": "screenshot, case R3_TEXT_NUMBER (target/agile/s2-0j/measure/R3_TEXT_NUMBER_menu_x2.png); the cell shows 123 as text"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "숫자로 변환",
+      "excel": "숫자로 변환",
+      "read_from": "screenshot, case R3_TEXT_NUMBER (target/agile/s2-0j/measure/R3_TEXT_NUMBER_menu_x2.png); the item reads 숫자로 변환(C)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "일치하지 않는 수식",
+      "excel": "일치하지 않는 수식",
+      "read_from": "screenshot, case R4_INCONSISTENT (target/agile/s2-0j/measure/R4_INCONSISTENT_menu_x2.png); the formula differs from the agreeing cells above"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "위쪽에서 수식 복사",
+      "excel": "위쪽에서 수식 복사",
+      "read_from": "screenshot, case R4_INCONSISTENT (target/agile/s2-0j/measure/R4_INCONSISTENT_menu_x2.png); the item reads 위쪽에서 수식 복사(A)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "왼쪽에서 수식 복사",
+      "excel": "왼쪽에서 수식 복사",
+      "read_from": "screenshot, case R4_LEFT2 (target/agile/s2-0j/measure/R4_LEFT2_menu_x2.png); the formula differs from the agreeing cells on the left and right, the item reads 왼쪽에서 수식 복사(L)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "수식에서 인접한 셀 생략",
+      "excel": "수식에서 인접한 셀 생략",
+      "read_from": "screenshot, case R5_OMITTED (target/agile/s2-0j/measure/R5_OMITTED_menu_x2.png)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "수식 업데이트하여 셀 포함",
+      "excel": "수식 업데이트하여 셀 포함",
+      "read_from": "screenshot, case R5_OMITTED (target/agile/s2-0j/measure/R5_OMITTED_menu_x2.png); the item reads 수식 업데이트하여 셀 포함(U)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "보호되지 않는 수식",
+      "excel": "보호되지 않는 수식",
+      "read_from": "screenshot, case R6_UNLOCKED (target/agile/s2-0j/measure/R6_UNLOCKED_menu_x2.png)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "셀 잠금",
+      "excel": "셀 잠금",
+      "read_from": "screenshot, case R6_UNLOCKED (target/agile/s2-0j/measure/R6_UNLOCKED_menu_x2.png); the item reads 셀 잠금(L)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "수식에서 빈 셀 참조",
+      "excel": "수식에서 빈 셀 참조",
+      "read_from": "screenshot, case R7_EMPTY_REF (target/agile/s2-0j/measure/R7_EMPTY_REF_menu_x2.png)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "빈 셀 추적",
+      "excel": "빈 셀 추적",
+      "read_from": "screenshot, case R7_EMPTY_REF (target/agile/s2-0j/measure/R7_EMPTY_REF_menu_x2.png); the item reads 빈 셀 추적(T)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "데이터 유효성 오류",
+      "excel": "데이터 유효성 오류",
+      "read_from": "screenshot, case R9_TABLE_DV (target/agile/s2-0j/measure/R9_TABLE_DV_menu_x2.png); a table column with a list validation and a value outside it"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "형식 정보 표시",
+      "excel": "형식 정보 표시",
+      "read_from": "screenshot, case R9_TABLE_DV (target/agile/s2-0j/measure/R9_TABLE_DV_menu_x2.png); the item reads 형식 정보 표시(D)"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "Text",
+      "text": "다른 계산된 열 수식",
+      "excel": "다른 계산된 열 수식",
+      "read_from": "screenshot, case R2_CALC_COLUMN (target/agile/s2-0j/measure/R2_CALC_COLUMN_menu_x2.png); a table calculated column with one constant cell"
+    },
+    {
+      "dialog": "smart_tag",
+      "control": "MenuItem",
+      "text": "계산된 열 수식으로 복원",
+      "excel": "계산된 열 수식으로 복원",
+      "read_from": "screenshot, case R2_CALC_COLUMN (target/agile/s2-0j/measure/R2_CALC_COLUMN_menu_x2.png); the item reads 계산된 열 수식으로 복원(R)"
+    },
+    {
+      "dialog": "function_submenu",
+      "control": "MenuItem",
+      "text": "통계",
+      "excel": "통계",
+      "read_from": "UIA MenuItem under 함수 더 보기 (UIA name, no mnemonic; the visible text adds one, e.g. 통계(S))"
+    },
+    {
+      "dialog": "function_submenu",
+      "control": "MenuItem",
+      "text": "공학",
+      "excel": "공학",
+      "read_from": "UIA MenuItem under 함수 더 보기 (UIA name, no mnemonic; the visible text adds one, e.g. 통계(S))"
+    },
+    {
+      "dialog": "function_submenu",
+      "control": "MenuItem",
+      "text": "정육면체",
+      "excel": "정육면체",
+      "read_from": "UIA MenuItem under 함수 더 보기 (UIA name, no mnemonic; the visible text adds one, e.g. 통계(S))"
+    },
+    {
+      "dialog": "function_submenu",
+      "control": "MenuItem",
+      "text": "정보",
+      "excel": "정보",
+      "read_from": "UIA MenuItem under 함수 더 보기 (UIA name, no mnemonic; the visible text adds one, e.g. 통계(S))"
+    },
+    {
+      "dialog": "function_submenu",
+      "control": "MenuItem",
+      "text": "호환성",
+      "excel": "호환성",
+      "read_from": "UIA MenuItem under 함수 더 보기 (UIA name, no mnemonic; the visible text adds one, e.g. 통계(S))"
+    },
+    {
+      "dialog": "function_submenu",
+      "control": "MenuItem",
+      "text": "웹",
+      "excel": "웹",
+      "read_from": "UIA MenuItem under 함수 더 보기 (UIA name, no mnemonic; the visible text adds one, e.g. 통계(S))"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Window",
+      "text": "함수 마법사",
+      "excel": "함수 마법사",
+      "read_from": "MSAA root of the dialog (class bosa_sdm_XL9); opened by 함수 삽입..."
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Text",
+      "text": "함수 검색:",
+      "excel": "함수 검색(S):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Button",
+      "text": "검색",
+      "excel": "검색(G)",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Text",
+      "text": "범주 선택:",
+      "excel": "범주 선택(C):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Text",
+      "text": "함수 선택:",
+      "excel": "함수 선택(N):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Help (role 0x1E)",
+      "text": "도움말",
+      "excel": "도움말",
+      "read_from": "MSAA of the 함수 마법사 dialog (role 0x1E)"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Button",
+      "text": "확인",
+      "excel": "확인",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "Button",
+      "text": "취소",
+      "excel": "취소",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 1,
+      "text": "최근에 사용한 함수",
+      "excel": "최근에 사용한 함수",
+      "read_from": "MSAA of 범주 선택 list, in order"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 2,
+      "text": "모두",
+      "excel": "모두",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 3,
+      "text": "재무",
+      "excel": "재무",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 4,
+      "text": "날짜/시간",
+      "excel": "날짜/시간",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 5,
+      "text": "수학/삼각",
+      "excel": "수학/삼각",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 6,
+      "text": "통계",
+      "excel": "통계",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 7,
+      "text": "찾기/참조 영역",
+      "excel": "찾기/참조 영역",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 8,
+      "text": "데이터베이스",
+      "excel": "데이터베이스",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 9,
+      "text": "텍스트",
+      "excel": "텍스트",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 10,
+      "text": "논리",
+      "excel": "논리",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 11,
+      "text": "정보",
+      "excel": "정보",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 12,
+      "text": "공학",
+      "excel": "공학",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 13,
+      "text": "큐브",
+      "excel": "큐브",
+      "read_from": "MSAA of 범주 선택 list (the same category is 정육면체 in the 함수 더 보기 menu)"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 14,
+      "text": "호환성",
+      "excel": "호환성",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "insert_function",
+      "control": "ComboBox item",
+      "order": 15,
+      "text": "웹",
+      "excel": "웹",
+      "read_from": "MSAA of 범주 선택 list"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Window",
+      "text": "이름 관리자",
+      "excel": "이름 관리자",
+      "read_from": "MSAA root of the dialog (class bosa_sdm_XL9); opened by 이름 관리자"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Header",
+      "order": 1,
+      "text": "이름",
+      "excel": "이름",
+      "read_from": "MSAA of the SysHeader32 child"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Header",
+      "order": 2,
+      "text": "값",
+      "excel": "값",
+      "read_from": "MSAA of the SysHeader32 child"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Header",
+      "order": 3,
+      "text": "참조 대상",
+      "excel": "참조 대상",
+      "read_from": "MSAA of the SysHeader32 child"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Header",
+      "order": 4,
+      "text": "범위",
+      "excel": "범위",
+      "read_from": "MSAA of the SysHeader32 child"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Header",
+      "order": 5,
+      "text": "설명",
+      "excel": "설명",
+      "read_from": "MSAA of the SysHeader32 child"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Button",
+      "text": "새로 만들기...",
+      "excel": "새로 만들기(N)...",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Button",
+      "text": "편집...",
+      "excel": "편집(E)...",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Button",
+      "text": "삭제",
+      "excel": "삭제(D)",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Button",
+      "text": "필터",
+      "excel": "필터(F)",
+      "read_from": "MSAA push button (drop-down)"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Text",
+      "text": "참조 대상:",
+      "excel": "참조 대상(R):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_manager",
+      "control": "Button",
+      "text": "닫기",
+      "excel": "닫기",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_new",
+      "control": "Window",
+      "text": "새 이름",
+      "excel": "새 이름",
+      "read_from": "MSAA root of the dialog (class bosa_sdm_XL9); opened by 새로 만들기..."
+    },
+    {
+      "dialog": "name_new",
+      "control": "Text",
+      "text": "이름:",
+      "excel": "이름(N):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_new",
+      "control": "Text",
+      "text": "범위:",
+      "excel": "범위(S):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_new",
+      "control": "ComboBox item",
+      "order": 1,
+      "text": "통합 문서",
+      "excel": "통합 문서",
+      "read_from": "MSAA of the 범위 combo box"
+    },
+    {
+      "dialog": "name_new",
+      "control": "Text",
+      "text": "설명:",
+      "excel": "설명(O):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_new",
+      "control": "Text",
+      "text": "참조 대상:",
+      "excel": "참조 대상(R):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_new",
+      "control": "Button",
+      "text": "확인",
+      "excel": "확인",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_new",
+      "control": "Button",
+      "text": "취소",
+      "excel": "취소",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Window",
+      "text": "이름 편집",
+      "excel": "이름 편집",
+      "read_from": "MSAA root of the dialog (class bosa_sdm_XL9); opened by 편집... for the name Sales"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Text",
+      "text": "이름:",
+      "excel": "이름(N):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Text",
+      "text": "범위:",
+      "excel": "범위(S):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "ComboBox item",
+      "order": 1,
+      "text": "통합 문서",
+      "excel": "통합 문서",
+      "read_from": "MSAA of the 범위 combo box in the 이름 편집 dialog (first item)"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Text",
+      "text": "설명:",
+      "excel": "설명(O):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Text",
+      "text": "참조 대상:",
+      "excel": "참조 대상(R):",
+      "read_from": "MSAA static text"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Button",
+      "text": "확인",
+      "excel": "확인",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_edit",
+      "control": "Button",
+      "text": "취소",
+      "excel": "취소",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "Window",
+      "text": "선택 영역에서 이름 만들기",
+      "excel": "선택 영역에서 이름 만들기",
+      "read_from": "MSAA root of the dialog (class bosa_sdm_XL9); opened by 선택 영역에서 만들기..."
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "Text",
+      "text": "이름 만들기",
+      "excel": "이름 만들기",
+      "read_from": "MSAA static text (group label)"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "CheckBox",
+      "order": 1,
+      "text": "첫 행",
+      "excel": "첫 행(T)",
+      "read_from": "MSAA check button"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "CheckBox",
+      "order": 2,
+      "text": "왼쪽 열",
+      "excel": "왼쪽 열(L)",
+      "read_from": "MSAA check button"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "CheckBox",
+      "order": 3,
+      "text": "끝 행",
+      "excel": "끝 행(B)",
+      "read_from": "MSAA check button"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "CheckBox",
+      "order": 4,
+      "text": "오른쪽 열",
+      "excel": "오른쪽 열(R)",
+      "read_from": "MSAA check button"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "Button",
+      "text": "확인",
+      "excel": "확인",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "name_from_selection",
+      "control": "Button",
+      "text": "취소",
+      "excel": "취소",
+      "read_from": "MSAA push button"
+    },
+    {
+      "dialog": "error_check",
+      "control": "Window",
+      "text": "오류 검사 옵션",
+      "excel": "오류 검사 옵션...",
+      "read_from": "Smart tag menu item 오류 검사 옵션... (MSAA). The Excel dialog it opens is titled 'Excel 옵션' (see options_formulas)"
+    }
+  ],
+  "unverified": []
+}

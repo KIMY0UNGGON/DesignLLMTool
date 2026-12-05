@@ -210,6 +210,9 @@ pub struct McpServer {
     /// The connection of an app job: `initialize` reports the MCP client to the job (`job.set_client`).
     job_bound: bool,
     startup: Option<Startup>,
+    live_workspace: Option<std::path::PathBuf>,
+    live: std::sync::OnceLock<Option<std::sync::mpsc::Sender<crate::live_view::Activity>>>,
+    client_label: Mutex<String>,
     /// Whether this connection must deliver an artifact's design guide before its first change (workspace clients). A job's
     /// connection does not: the job's prompt already carries the guide (`manual::job_design_guidance`).
     guide_gate: bool,
@@ -238,6 +241,9 @@ impl McpServer {
             permits: Permits { used: Mutex::new(0), freed: Condvar::new() },
             job_bound: false,
             startup: None,
+            live_workspace: None,
+            live: Default::default(),
+            client_label: Mutex::new("AI".into()),
             guide_gate: false,
             guides: Mutex::new(GuideState::default()),
             update: None,
@@ -545,9 +551,9 @@ impl McpServer {
             "tools/list" if self.ready() => {
                 let tools: Vec<Value> = self.tools.iter().map(|tool| {
                     let mut definition = tool.to_mcp();
-                    if self.startup.is_some() {
+                    if self.startup.is_some() && !self.job_bound {
                         definition["inputSchema"]["properties"]["background"] = json!({
-                            "type":"boolean", "description":"Set true when the user explicitly requests background work. Otherwise the desktop window opens by default."
+                            "type":"boolean", "description":"Set true for background work. The user's Show agent work setting takes precedence."
                         });
                     }
                     definition
@@ -617,6 +623,7 @@ impl McpServer {
             LATEST_PROTOCOL_VERSION
         };
         if let Some((name, version)) = Self::client_identity(params) {
+            *lock(&self.client_label) = name.chars().take(64).collect();
             self.backend.announce_client(&name, version.as_deref());
         }
         if self.job_bound {
@@ -657,7 +664,7 @@ impl McpServer {
             Some(value) => value.clone(),
         };
         let mut background = false;
-        if self.startup.is_some() {
+        if self.startup.is_some() && !self.job_bound {
             if let Some(value) = arguments.as_object_mut().and_then(|args| args.remove("background")) {
                 let Some(requested) = value.as_bool() else {
                     return Routed::Reply(result_reply(id, tool_failure_text("background must be a boolean")));
@@ -691,6 +698,14 @@ impl McpServer {
             Err(error) => tool_failure(&error),
         };
         self.attach_update_notice(&mut result);
+        if let Some(root) = self.live_workspace.as_ref().filter(|_| crate::live_view::enabled()) {
+            if let Some(tx) = self.live.get_or_init(|| crate::live_view::publisher(root)) {
+                let mut activity = crate::live_view::Activity::from_call(call.tool.method, &lock(&self.client_label), &call.arguments, &result["structuredContent"]);
+                activity.failed = result["isError"].as_bool().unwrap_or(false);
+                if activity.failed { activity.operations.clear(); activity.ids.clear(); activity.range = None; }
+                let _ = tx.send(activity);
+            }
+        }
         self.permits.release();
         (result, delivered)
     }
@@ -1003,6 +1018,10 @@ pub fn run_stdio_with_startup(
     run_stdio_backend(workspace, None, Some(Startup { start: Box::new(start), gate: Mutex::new(()) }), update)
 }
 
+pub fn run_job_stdio_with_startup(workspace: &Path, job: JobRef, start: impl Fn(bool) -> DltResult<()> + Send + Sync + 'static) -> DltResult<()> {
+    run_stdio_backend(workspace, Some(job), Some(Startup { start: Box::new(start), gate: Mutex::new(()) }), None)
+}
+
 fn run_stdio_backend(workspace: &Path, bound_job: Option<JobRef>, startup: Option<Startup>, update: Option<UpdateSlot>) -> DltResult<()> {
     let (scope, client) = match bound_job {
         Some(job) => (Scope::JobBound, Client::with_job(workspace, job)),
@@ -1010,6 +1029,7 @@ fn run_stdio_backend(workspace: &Path, bound_job: Option<JobRef>, startup: Optio
     };
     let mut server = McpServer::new(Arc::new(ClientBackend::new(client)), scope);
     server.startup = startup;
+    server.live_workspace = Some(workspace.to_owned());
     server.update = update;
     let stdin = io::stdin();
     serve_stdio(stdin.lock(), io::stdout(), Arc::new(server)).map_err(DltError::from)

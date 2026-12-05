@@ -21,9 +21,20 @@ DesignLLMTool is a desktop design app for Windows, macOS, and Linux with a built
 | --- | --- | --- |
 | `Canvas` | Screens, landing pages, posters, social posts, paper architecture diagrams | Native file |
 | `Slides` | Decks | `PPTX` |
+| `XLSX`, `XLSM` | Workbooks with cells, formulas, worksheets and VBA macros | Original workbook format |
 | `Figure` | Data plots from CSV with evidence from PDF | Native file |
 | `DOCX`, `HWPX`, `HWP` | Documents | Their own format |
 | `Web code` | Web projects | Native file |
+
+Open a project to see the ribbon under the title bar. **Home** contains file and formatting commands, **Insert** offers items supported by the current document, and **View** controls the panels and zoom. Click **Ribbon** in the upper left or press **Ctrl+F1** to show or hide it. Each open document remembers its ribbon state for the session, like its side panels.
+
+Choose **Document** on the home screen for a Word document, or select **HWP · A4** or **HWPX · A4** in its size menu. In documents and slide decks, use the top-bar search button or **Ctrl+H** to replace matching text throughout the editable content.
+
+Choose **Spreadsheet** for a new workbook or **Open file** for an existing XLSX. Select a cell, enter a value or a formula such as `=SUM(A1:A3)` in the formula bar, and press **Enter**. Choose **Add sheet** to insert another worksheet. Calculation and XLSX saving run inside the app.
+
+Double-click a native PowerPoint chart or table, or use **Edit charts and tables**. Changing a chart series name, category or value also updates its linked cell in the embedded workbook. PowerPoint and HWP tables support rectangular cell merges and splitting a merged cell. Text from the merged cells stays in the top-left cell after splitting.
+
+Open an Excel macro-enabled workbook (`.xlsm`) and select **Macros** to run a public, argument-free `Sub` from a standard module. The built-in interpreter supports workbook values and formulas, ranges, and VBA control flow. External COM automation and Excel add-ins are outside its execution surface. Saving the XLSM retains its VBA project.
 
 Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine refuses a format it does not write.
 
@@ -129,7 +140,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 ## Installer and client setup
 
 > [!IMPORTANT]
-> When an existing `designllm` entry runs an executable from this same clone (`release/DesignLLMTool-*-mcp-*/` or `target/package/DesignLLMTool-*-mcp-*/`, for example an older version), the installer replaces it with the current executable and reports it as updated (unless its arguments differ from this run's options, or for `Claude Code` it is not in user scope). Entries pointing anywhere else (another clone, another program) are never changed; for those, change or remove that entry in the client settings where it is defined, then run `install.ps1` (or `install.sh`) again.
+> To update a server from this clone, rerun the installer with the original project folder and options. It checks the resulting registration and restores the previous command and arguments if the update leaves the entry empty.
 
 > [!NOTE]
 > For `Gemini CLI`, `install.ps1` and `install.sh` print the `mcpServers` entry instead of registering it. Check `gemini mcp list` first because an extension can provide `designllm`.
@@ -156,7 +167,8 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 <details>
 <summary>Installer behaviour details</summary>
 
-- **Existing registrations**: An existing `designllm` entry whose command is an executable of this same clone (`release/DesignLLMTool-*-mcp-*/` or `target/package/DesignLLMTool-*-mcp-*/`, for example an older version) is replaced with the current executable and reported as updated; environment variables set by hand on a replaced entry are not carried over. It is kept, with a message, when its arguments differ from this run's options, or for `Claude Code` when the entry is not in user scope. Entries pointing anywhere else (another clone, another program) are never changed, because they can hold settings the installer cannot restore or come from project settings; for those, change or remove that entry in the client settings where it is defined, then run `install.ps1` (or `install.sh`) again.
+- **Existing registrations.** The installer updates entries that run this clone's `release/DesignLLMTool-*-mcp-*/` or `target/package/DesignLLMTool-*-mcp-*/` executable with matching arguments. Claude Code entries must be in user scope. If the client reports additional settings such as environment variables, a timeout or disabled status, or the installer cannot verify the entry, it keeps it. To switch clones, edit the command in the relevant client settings.
+- **Update recovery.** Codex CLI and AGY update in place. Claude Code requires removal followed by addition. After a failed update the installer checks the entry again, restores the previous command and arguments if it is empty, and leaves an unexpected entry alone. A failed update exits with code `1`. AGY's server list omits settings, so the installer also checks `~/.gemini/config/mcp_config.json`.
 - **Verification and unreadable clients**: After each registration, the installer reads the entry back and counts it as registered only when it runs this copy's `DesignLLMTool.exe` (or `DesignLLMTool` on macOS and Linux). If a client does not report clearly or its server list cannot be read, the installer leaves it unchanged and reports it as not registered.
 - **`Gemini CLI`**: The installer skips `gemini mcp add` because it rewrites the entire Gemini settings file (including other servers) and can report success without saving. It prints the `mcpServers` entry instead; check `gemini mcp list` first because an extension can provide `designllm`.
 - **Batch shims**: On Windows, when a client runs through a `.cmd` or `.bat` shim and a path contains a character `cmd.exe` would interpret, the installer leaves that client unregistered, reports it as not registered, and prints the configuration. For `Codex CLI`, it also prints a `[mcp_servers.designllm]` TOML entry and the Codex settings path (`%USERPROFILE%\.codex\config.toml`, or `config.toml` in `CODEX_HOME`).

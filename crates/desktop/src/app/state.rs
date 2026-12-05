@@ -166,7 +166,10 @@ pub(super) enum PendingAction {
     DesignSystemSource { consumer_id: String, source_id: String, source_revision: u64, generation: u64 },
     DesignSystemChange { refresh_systems: bool },
     Render { page_index: u32 },
+    /// A chart picture of the workbook grid: its `render.chart` and the asset read of its PNG (workbook/charts.rs).
+    Chart(super::workbook::charts::ChartTicket),
     FlowFindPage { request: FlowFindPageRequest },
+    LivePage,
     PreviewAsset { snapshot: RenderSnapshot, page_index: u32 },
     Transform,
     /// `changes.apply` of `add.path`, with the document and the form's text: a refusal puts the text back in that document's
@@ -192,6 +195,11 @@ pub(super) enum PendingAction {
     LintWarnings { artifact_id: String },
     PdfEvidenceImport,
     History,
+    OfficeObjects { artifact_id: String, revision: u64 },
+    /// One query of 수식 계산 (`artifact.inspect` with `evaluate_step`): kept only while the dialog is on this frame and step.
+    EvaluateStep { artifact_id: String, revision: u64, sheet: u32, cell: String, step: u32 },
+    OfficeEdit { artifact_id: String },
+    NativeSaveTarget { artifact_id: String, revision: u64 },
     Save { request_id: String, artifact_id: String },
     Export,
     UiExport,
@@ -244,6 +252,8 @@ pub(super) enum PendingAction {
     VideoInsertApply { token: String },
     /// A home thumbnail (render or asset read) for a document that need not be open.
     Thumb(thumbs::ThumbTicket),
+    /// A page of the workbook print preview (`print_preview.rs`): its engine layout, then its picture.
+    PrintPreview(print_preview::PrintTicket),
     ImageReplacementImport { token: String },
     ImageReplacementApply { token: String },
     ImageCropLookup { token: String },
@@ -295,6 +305,8 @@ impl PendingAction {
                 | Self::LintWarnings { .. }
                 | Self::Render { .. }
                 | Self::FlowFindPage { .. }
+                | Self::MaterializeWeb
+                | Self::LivePage
                 | Self::PreviewAsset { .. }
                 | Self::Reservations
                 | Self::Transform { .. }

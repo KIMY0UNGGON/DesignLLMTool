@@ -18,6 +18,7 @@
 
 pub mod diag;
 mod doc;
+mod table_edit;
 mod export;
 mod figure;
 mod guard;
@@ -229,12 +230,36 @@ impl EngineAdapter for HwpxEngine {
         context: &EngineContext<'_>,
     ) -> DltResult<PreservationVerification> {
         guard::check_body(body(artifact)?)?;
+        if !designllm_hwp::convert::is_hwpx(bytes) {
+            // The HWP file of an HWPX artifact saved as `.hwp`: read back with rhwp and compared with the document.
+            let native = self.encode_native(artifact, context)?;
+            let source = designllm_hwp::convert::read_hwpx(&native.bytes)?;
+            let diagnostics = match designllm_hwp::edit::open_core(bytes) {
+                Ok(written) => designllm_hwp::convert::difference(&source, written.document())
+                    .map(|problem| vec![diag::blocking("hwp_conversion_differs", format!("The saved HWP differs from the HWPX document: {problem}"), None)])
+                    .unwrap_or_default(),
+                Err(e) => vec![diag::blocking("hwp_output_unreadable", format!("Saved HWP cannot be read: {}", e.message), None)],
+            };
+            return Ok(PreservationVerification { checked_parts: source.sections.len() as u32, checked_regions: 0, diagnostics });
+        }
         let original = context.assets.read(&native(artifact)?.asset)?;
         Ok(verify::verify(body(artifact)?, &native_lines(artifact)?, &original, bytes, context.assets, &artifact.figure_links))
     }
 
     fn export(&self, artifact: &Artifact, request: &ExportRequest, context: &EngineContext<'_>) -> DltResult<EncodedOutput> {
         guard::check_body(body(artifact)?)?;
+        if request.format.eq_ignore_ascii_case("hwp") {
+            designllm_flow::page_select::refuse_page_selection("hwp", request.page_indices.as_deref())?;
+            let native = self.encode_native(artifact, context)?;
+            let bytes = designllm_hwp::convert::hwpx_to_hwp(&native.bytes)?;
+            let mut diagnostics = native.diagnostics;
+            let source = designllm_hwp::convert::read_hwpx(&native.bytes)?;
+            let written = designllm_hwp::edit::open_core(&bytes)?;
+            if let Some(problem) = designllm_hwp::convert::difference(&source, written.document()) {
+                diagnostics.push(diag::blocking("hwp_conversion_differs", format!("The HWP file differs from the HWPX document: {problem}"), None));
+            }
+            return Ok(EncodedOutput { bytes, mime: designllm_hwp::MIME_HWP.into(), editability: Editability::NativeData, diagnostics });
+        }
         if request.format.eq_ignore_ascii_case("hwpx") {
             designllm_flow::page_select::refuse_page_selection("hwpx", request.page_indices.as_deref())?;
             let mut output = self.encode_native(artifact, context)?;
@@ -505,7 +530,7 @@ pub fn capability_report(artifact: &Artifact) -> CapabilityReport {
     // Contract v1.2 (P0): refused by the guards in guard.rs before any change, save, render, or export.
     report.insert(
         Feature::Effects,
-        support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "not supported: corner radius, opacity, shadows, gradients, line height, letter spacing, vertical align, font weight, stroke dash, cap and join, underline and strikethrough are refused; HWPX stores none of them"),
+        support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "not supported: corner radius, opacity, shadows, gradients, line height, letter spacing, vertical align, font weight, stroke dash, cap and join are refused; HWPX stores none of them, except underline and strikethrough of text runs, which are read, drawn and kept on save (setting them is refused)"),
     );
     report.insert(
         Feature::VectorPaths,

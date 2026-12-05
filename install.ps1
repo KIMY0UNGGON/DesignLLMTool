@@ -7,9 +7,10 @@
     it as the MCP server "designllm" with Claude Code, Codex CLI and AGY when they are installed. An existing "designllm"
     server that runs another package of this clone (release\DesignLLMTool-*-mcp-*\DesignLLMTool.exe or
     target\package\DesignLLMTool-*-mcp-*\DesignLLMTool.exe, such as the previous version after "git pull") with the same
-    arguments is replaced by this copy (for Claude Code only in its user settings): that is how an update reaches the
-    clients. Any other existing registration is never removed or changed: to register this copy, change or remove that
-    entry where it is defined (user or project settings), then run the script again. After each
+    arguments and no other settings is replaced by this copy (for Claude Code only in its user settings): that is how an
+    update reaches the clients. When this copy is not registered after that, the previous entry is put back. Any other
+    existing registration is never removed or changed: to register this copy, change or remove that entry where it is
+    defined (user or project settings), then run the script again. After each
     registration it reads the entry back and counts it only when its command is this copy's executable. For Gemini CLI
     and other clients (Claude Desktop, Cursor, VS Code) it prints the configuration to paste. A client behind a batch
     shim with a cmd.exe character in a path is not registered and is left to that configuration (for Codex CLI, a
@@ -176,14 +177,14 @@ function Get-Registration([string]$name, [string]$cli, [string]$server) {
     return (& $answer "absent" "")
 }
 
-# Whether a registration's command is this installer's executable (not merely a path somewhere in its arguments): the
-# "Command:" line of `mcp get` (Claude Code, Codex CLI), or the command column of an AGY row, which follows the status.
-function Test-RunsThisCopy($registration) {
+# Whether a registration's command is $command with this run's arguments (not merely a path somewhere in its arguments):
+# the "Command:" line of `mcp get` (Claude Code, Codex CLI), or the command column of an AGY row, which follows the status.
+function Test-RunsCommand($registration, [string]$command) {
     if ($registration.State -ne "present") { return $false }
     # Both forms show the arguments joined by spaces: the stored command (a Windows path, compared without regard to case)
     # and the arguments (compared exactly, as DesignLLMTool.exe reads its flags) must be what was registered.
     $arguments = $serverArgs -join ' '
-    $samePath = { param($a) $a.Trim().Trim('"').Equals($exePath, [System.StringComparison]::OrdinalIgnoreCase) }
+    $samePath = { param($a) $a.Trim().Trim('"').Equals($command, [System.StringComparison]::OrdinalIgnoreCase) }
     $commandLine = [regex]::Match($registration.Text, '(?im)^\s*command:\s*(.+?)\s*$')
     # The arguments run from after "args: " to the end of the line, kept as they are: a stored argument with a trailing
     # space is a different argument.
@@ -197,11 +198,13 @@ function Test-RunsThisCopy($registration) {
     $row = [regex]::Match($registration.Text, '^\S+\s+(stdio|sse|http)\s+(enabled|disabled)\s+(.+?)\s*$')
     if ($row.Success) {
         $rest = $row.Groups[3].Value
-        if ($rest.Length -le $exePath.Length -or -not (& $samePath $rest.Substring(0, $exePath.Length))) { return $false }
-        return [string]::Equals($rest.Substring($exePath.Length), " $arguments", [System.StringComparison]::Ordinal)
+        if ($rest.Length -le $command.Length -or -not (& $samePath $rest.Substring(0, $command.Length))) { return $false }
+        return [string]::Equals($rest.Substring($command.Length), " $arguments", [System.StringComparison]::Ordinal)
     }
     return $false
 }
+
+function Test-RunsThisCopy($registration) { return (Test-RunsCommand $registration $exePath) }
 
 # Whether $text starts with the executable of a package of this clone, <root>\release\DesignLLMTool-*-mcp-*\DesignLLMTool.exe
 # or <root>\target\package\DesignLLMTool-*-mcp-*\DesignLLMTool.exe (the package folder one path component, the path compared
@@ -239,15 +242,80 @@ function Get-OwnPackageEntry($registration) {
     return $null
 }
 
+# Whether an entry of this clone ($own, from Get-OwnPackageEntry) holds nothing but its command and these arguments, so that
+# this script can write it again exactly: to update it, and to put it back when the update fails. `mcp add` on these
+# clients writes only a command and arguments, so anything else (environment variables, a timeout, a disabled state, tool
+# lists, or a line or key this script does not know) would be lost: such an entry is not replaced. Values are only
+# compared, never printed.
+function Test-PlainEntry([string]$name, $registration, $own) {
+    $lines = @($registration.Text -split "`r?`n" | Where-Object { $_.Trim() -ne "" })
+    $known = $null
+    if ($name -eq "claude") {
+        # `claude mcp get`: two-space fields, with environment variables as four-space KEY=value lines under "Environment:".
+        $first = "${ServerName}:"
+        $known = '^(  (Scope|Status|Issue|Command|Args): .*|  Type: stdio|  Environment:|To remove this server, run: .*)$'
+    } elseif ($name -eq "codex") {
+        # `codex mcp get`: "env: KEY=*****", "cwd: <folder>", "startup_timeout_sec: ..." and the like when they are set.
+        $first = $ServerName
+        $known = '^(  (command|args|remove): .*|  enabled: true|  transport: stdio|  cwd: -|  env: -)$'
+    }
+    if ($known) {
+        if ($lines.Count -lt 2 -or -not [string]::Equals($lines[0], $first, [System.StringComparison]::Ordinal)) { return $false }
+        return (@($lines | Select-Object -Skip 1 | Where-Object { $_ -cnotmatch $known }).Count -eq 0)
+    }
+    # AGY lists no environment variables or other settings, so the entry is read from the file where AGY keeps its
+    # servers, %USERPROFILE%\.gemini\config\mcp_config.json: an enabled entry with only "command", "args" and
+    # "disabled": false, the same command and arguments as its row.
+    if ($registration.Text -notmatch '^\S+\s+stdio\s+enabled\s') { return $false }
+    $named = { param($object, $key) $object.PSObject.Properties | Where-Object { [string]::Equals($_.Name, $key, [System.StringComparison]::Ordinal) } }
+    try {
+        $config = Get-Content -LiteralPath (Join-Path $env:USERPROFILE ".gemini\config\mcp_config.json") -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch { return $false }
+    if ($config -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $servers = @(& $named $config "mcpServers")
+    if ($servers.Count -ne 1 -or $servers[0].Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $entry = @(& $named $servers[0].Value $ServerName)
+    if ($entry.Count -ne 1 -or $entry[0].Value -isnot [System.Management.Automation.PSCustomObject]) { return $false }
+    $command = $null; $arguments = $null
+    foreach ($property in $entry[0].Value.PSObject.Properties) {
+        if ([string]::Equals($property.Name, "command", [System.StringComparison]::Ordinal)) { $command = $property.Value }
+        elseif ([string]::Equals($property.Name, "args", [System.StringComparison]::Ordinal)) { $arguments = $property.Value }
+        elseif (-not ([string]::Equals($property.Name, "disabled", [System.StringComparison]::Ordinal) -and $property.Value -is [bool] -and -not $property.Value)) { return $false }
+    }
+    if ($command -isnot [string] -or -not [string]::Equals($command, $own.Exe, [System.StringComparison]::Ordinal)) { return $false }
+    if ($arguments -isnot [array] -or $arguments.Count -ne $serverArgs.Count) { return $false }
+    for ($i = 0; $i -lt $serverArgs.Count; $i++) {
+        if ($arguments[$i] -isnot [string] -or -not [string]::Equals($arguments[$i], $serverArgs[$i], [System.StringComparison]::Ordinal)) { return $false }
+    }
+    return $true
+}
+
+# After an update that did not register this copy ($current is what the client reports now): puts back the entry it
+# replaced, $previous with these arguments, unless the client now has a '$ServerName' entry this script did not write.
+# Returns "unchanged" (the previous entry is still there), "restored", "foreign" (another entry has the name and is left
+# alone), "unknown" (the client gave no clear answer, so nothing is changed) or "lost".
+function Restore-Previous([string]$name, [string]$cli, $steps, [string]$previous, $current) {
+    if (Test-RunsCommand $current $previous) { return "unchanged" }
+    if ($current.State -eq "failed") { return "unknown" }
+    # Even another same-clone entry can belong to a different project. Only restore into an empty slot.
+    if ($current.State -eq "present") { return "foreign" }
+    [void](Invoke-Cli $cli ($steps.Prefix + @($previous) + $serverArgs))
+    if (Test-RunsCommand (Get-Registration $name $cli $ServerName) $previous) { return "restored" }
+    return "lost"
+}
+
+# Prefix + executable + arguments adds the server. InPlace: `mcp add` replaces an entry of the same name (Codex CLI, and AGY
+# "add or update"), so an update needs no removal first; Claude Code refuses a name it already has.
 $registrations = [ordered]@{
-    claude = @{ Add = @("mcp", "add", "--scope", "user", $ServerName, "--", $exePath) + $serverArgs; Remove = @("mcp", "remove", "--scope", "user", $ServerName) }
-    codex  = @{ Add = @("mcp", "add", $ServerName, "--", $exePath) + $serverArgs; Remove = @("mcp", "remove", $ServerName) }
+    claude = @{ Prefix = @("mcp", "add", "--scope", "user", $ServerName, "--"); Remove = @("mcp", "remove", "--scope", "user", $ServerName); InPlace = $false }
+    codex  = @{ Prefix = @("mcp", "add", $ServerName, "--"); Remove = @("mcp", "remove", $ServerName); InPlace = $true }
     # Gemini CLI is not registered automatically: its `mcp add` rewrites the whole settings file (other servers' entries
     # included), replaces an existing key, and can report success when the file could not be written. The entry to add by
     # hand is printed below.
     gemini = $null
-    agy    = @{ Add = @("mcp", "add", $ServerName, "--", $exePath) + $serverArgs; Remove = @("mcp", "remove", $ServerName) }
+    agy    = @{ Prefix = @("mcp", "add", $ServerName, "--"); Remove = @("mcp", "remove", $ServerName); InPlace = $true }
 }
+foreach ($steps in @($registrations.Values | Where-Object { $_ })) { $steps.Add = $steps.Prefix + @($exePath) + $serverArgs }
 
 $done = @(); $updated = @(); $kept = @(); $failed = @(); $manual = @(); $codexToml = $false
 if ($Client -ne "print") {
@@ -280,9 +348,9 @@ if ($Client -ne "print") {
                 continue
             }
             if ($current.State -eq "present") {
-                # An existing registration is removed only when it runs another package of this clone with the same
-                # arguments, in the settings this script registers in: any other entry may hold settings this script
-                # cannot restore, and it may come from a project's settings rather than the user's.
+                # An existing registration is replaced only when it runs another package of this clone with the same
+                # arguments and nothing else, in the settings this script registers in: any other entry may hold settings
+                # this script cannot restore, and it may come from a project's settings rather than the user's.
                 if (Test-RunsThisCopy $current) {
                     Write-Host "$name already has a '$ServerName' server that runs this copy; kept as it is."
                     $kept += $name
@@ -306,19 +374,50 @@ if ($Client -ne "print") {
                     $kept += $name
                     continue
                 }
-                $replace = $true
-                Write-Host "$name has a '$ServerName' server that runs $($own.Exe); replacing it with this copy."
-                if (-not (Invoke-Cli $cli $steps.Remove)) {
-                    Write-Warning "$name did not remove its '$ServerName' server, so it still runs $($own.Exe). Remove it by hand, then run install.ps1 again: $(Format-Command $cli $steps.Remove)"
-                    $failed += $name
+                if (-not (Test-PlainEntry $name $current $own)) {
+                    Write-Host "$name has a '$ServerName' server that runs $($own.Exe) with settings besides its command and arguments (such as environment variables, a timeout or a disabled state), which this script cannot carry over; kept as it is. To update it, change its command to $exePath where it is defined in the $name settings."
+                    $kept += $name
                     continue
+                }
+                $replace = $true
+                $previous = $own.Exe
+                Write-Host "$name has a '$ServerName' server that runs $previous; replacing it with this copy."
+                # Claude Code's entry is removed first, and put back below when this copy is not registered.
+                if (-not $steps.InPlace -and -not (Invoke-Cli $cli $steps.Remove)) {
+                    $current = Get-Registration $name $cli $ServerName
+                    # An entry that is gone despite the error is handled like a removed one.
+                    if ($current.State -ne "absent") {
+                        if (Test-RunsCommand $current $previous) {
+                            Write-Warning "$name did not remove its '$ServerName' server, so it still runs $previous. Remove it by hand, then run install.ps1 again: $(Format-Command $cli $steps.Remove)"
+                        } else {
+                            Write-Warning "$name reported an error removing its '$ServerName' server and no longer shows that server, so nothing more was changed. Check with: $(Format-Command $cli @('mcp', 'list'))"
+                        }
+                        $failed += $name
+                        continue
+                    }
                 }
             }
         }
         $added = Invoke-Cli $cli $steps.Add
         # A client can report success without having saved the entry, or another entry can have taken the name meanwhile:
         # read it back and check that it runs this copy.
-        if ($added -and -not $DryRun) { $added = Test-RunsThisCopy (Get-Registration $name $cli $ServerName) }
+        if ($replace) {
+            $current = Get-Registration $name $cli $ServerName
+            $added = Test-RunsThisCopy $current
+            if (-not $added) {
+                $restore = $steps.Prefix + @($previous) + $serverArgs
+                $byHand = "Register this copy by hand: $(Format-Command $cli $steps.Add)"
+                switch (Restore-Previous $name $cli $steps $previous $current) {
+                    "unchanged" { Write-Warning "$name did not register this copy; its '$ServerName' server still runs $previous. $byHand" }
+                    "restored" { Write-Warning "$name did not register this copy, so its previous '$ServerName' server, which runs $previous, was registered again. $byHand" }
+                    "foreign" { Write-Warning "$name did not register this copy and now has a '$ServerName' server that this script did not write; kept as it is. The previous one ran $previous. Check its settings, then run install.ps1 again." }
+                    "unknown" { Write-Warning "$name did not register this copy and did not report clearly which '$ServerName' server it has now, so nothing more was changed. Check with: $(Format-Command $cli @('mcp', 'list')). $byHand, or put back the previous one: $(Format-Command $cli $restore)" }
+                    default { Write-Warning "$name did not register this copy, and its previous '$ServerName' server, which ran $previous, could not be registered again. $byHand, or put back the previous one: $(Format-Command $cli $restore)" }
+                }
+                $failed += $name
+                continue
+            }
+        } elseif ($added -and -not $DryRun) { $added = Test-RunsThisCopy (Get-Registration $name $cli $ServerName) }
         if ($added) {
             if ($replace) { $updated += $name } else { $done += $name }
             # The clients print arguments joined by spaces, so a project path with a space cannot be told from two
@@ -326,9 +425,6 @@ if ($Client -ne "print") {
             if (-not $DryRun -and ($serverArgs | Where-Object { $_ -match '\s' })) {
                 Write-Warning "$name shows the arguments joined by spaces, so this script could not check that the project path stayed one argument. If the server does not start, register it by hand with the JSON configuration printed below."
             }
-        } elseif ($replace) {
-            Write-Warning "$name removed its old '$ServerName' server but did not register this copy. Check its settings, or register it by hand: $(Format-Command $cli $steps.Add)"
-            $failed += $name
         } else {
             Write-Warning "$name did not register '$ServerName' for this copy. Check its settings, or register it by hand: $(Format-Command $cli $steps.Add)"
             $failed += $name
@@ -357,7 +453,7 @@ $vscodeEntry = [ordered]@{ type = "stdio"; command = $exePath; args = $serverArg
 Write-Host (([ordered]@{ servers = [ordered]@{ $ServerName = $vscodeEntry } }) | ConvertTo-Json -Depth 5)
 Write-Host ""
 if ($DryRun) {
-    if ($done.Count -gt 0) { Write-Host ("Dry run: would register '{0}' with: {1} (each one only if it has no '{0}' server yet, or one that runs another package of this clone with the same arguments, which is removed first)." -f $ServerName, ($done -join ", ")) }
+    if ($done.Count -gt 0) { Write-Host ("Dry run: would register '{0}' with: {1} (each one only if it has no '{0}' server yet, or one that runs another package of this clone with the same arguments and no other settings, which is replaced and put back if this copy is not registered)." -f $ServerName, ($done -join ", ")) }
 } else {
     if ($done.Count -gt 0) {
         Write-Host ("Registered '{0}' with: {1}. Restart the client, then ask it to call the design_guide tool to check the connection." -f $ServerName, ($done -join ", "))

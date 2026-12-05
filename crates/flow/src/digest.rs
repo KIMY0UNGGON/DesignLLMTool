@@ -92,7 +92,7 @@ mod tests {
         FlowBlock::Image(Node { id: id.into(), kind: NodeKind::Image, bounds: Rect { x: 0, y: 0, width: 100, height: 100 }, text: String::new(), style: Style::default(), asset: Some(AssetRef { sha256: hash.into(), mime: "image/png".into(), bytes: 1 }), children: vec![], layout: None, interactions: vec![], variants: Default::default(), ext: Default::default() })
     }
     fn table(id: &str, texts: [&str; 2]) -> FlowBlock {
-        let cell = |k: usize| TableCell { id: format!("{id}c{k}"), blocks: vec![para(&format!("{id}p{k}"), texts[k])], column_span: 1, row_span: 1 };
+        let cell = |k: usize| TableCell { fill: None, vertical_align: None, padding: Default::default(),  id: format!("{id}c{k}"), blocks: vec![para(&format!("{id}p{k}"), texts[k])], column_span: 1, row_span: 1 };
         FlowBlock::Table(Table { id: id.into(), column_widths: vec![1000, 1000], rows: vec![vec![cell(0), cell(1)]], style: Style::default() })
     }
     fn rich(ids: &str) -> FlowDocument {

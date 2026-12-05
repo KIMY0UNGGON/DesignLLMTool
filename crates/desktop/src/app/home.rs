@@ -33,6 +33,7 @@ pub(super) const TILES: &[(&str, &str, &str)] = &[
     ("wireframe", "와이어프레임", "tpl-wireframe"),
     ("slides", "슬라이드", "tpl-slides"),
     ("document", "문서", "tpl-document"),
+    ("workbook", "스프레드시트", "data-sheet"),
     ("resume", "이력서", "tpl-resume"),
     ("poster", "포스터 · 전단", "tpl-poster"),
     ("social", "소셜 게시물", "tpl-social"),
@@ -126,6 +127,7 @@ pub(super) fn tile_recipe(tile: &str) -> (ArtifactKind, Option<Size>, Option<&'s
         "mobile" => (ArtifactKind::Canvas, Some(designllm_contracts::frame_preset("phone").map_or(Size::a4(), |p| p.size)), Some("mobile_app")),
         "ui" => (ArtifactKind::Canvas, Some(designllm_contracts::frame_preset("desktop").map_or(Size::a4(), |p| p.size)), None),
         "slides" => (ArtifactKind::Slides, Some(Size::slide()), None),
+        "workbook" => (ArtifactKind::Xlsx, None, None),
         "document" => (ArtifactKind::Docx, Some(Size::a4()), None),
         "resume" => (ArtifactKind::Canvas, Some(Size::a4()), Some("resume")),
         "poster" => (ArtifactKind::Canvas, Some(Size { width: 297 * designllm_contracts::EMU_PER_MM, height: 420 * designllm_contracts::EMU_PER_MM }), Some("poster_a3")),
@@ -159,7 +161,7 @@ impl DesktopApp {
             if tile == "resume" && preset != "a4" {
                 return Err("이력서 템플릿은 A4 크기만 지원합니다".into());
             }
-            if designllm_contracts::frame_preset(preset).is_none() && custom_size(preset).is_none()
+            if !(tile == "document" && matches!(preset, "hwp_a4" | "hwpx_a4")) && designllm_contracts::frame_preset(preset).is_none() && custom_size(preset).is_none()
                 && !(matches!(tile, "figure" | "diagram") && designllm_contracts::figure_rules::figure_output_profile(preset).is_some()) {
                 return Err("없는 크기입니다".into());
             }
@@ -170,6 +172,11 @@ impl DesktopApp {
         // size; without a choice it keeps its own page (size None). A size it cannot fit comes back
         // as `TEMPLATE_FIT`.
         let preset = text("preset").unwrap_or(&self.home_preset);
+        let kind = match (tile, preset) {
+            ("document", "hwp_a4") => ArtifactKind::Hwp,
+            ("document", "hwpx_a4") => ArtifactKind::Hwpx,
+            _ => kind,
+        };
         let profile = if matches!(tile, "figure" | "diagram") { designllm_contracts::figure_rules::figure_output_profile(preset) } else { None };
         let chosen = profile.map(|profile| Size { width: profile.width_emu, height: profile.height_emu }).or_else(|| designllm_contracts::frame_preset(preset).map(|preset| preset.size)).or_else(|| {
             custom_size(preset).map(|(width, height)| {
@@ -354,6 +361,7 @@ impl DesktopApp {
             .show_separator_line(false)
             .frame(Frame::new().fill(palette.surface).inner_margin(egui::Margin { left: 12, right: 8, top: 0, bottom: 0 }))
             .show(ctx, |ui| self.home_top_bar(ui, &palette));
+        self.draw_right_dock(ctx, &palette, false);
         egui::CentralPanel::default().frame(Frame::new().fill(palette.home)).show(ctx, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let available = ui.available_width();
@@ -438,6 +446,7 @@ impl DesktopApp {
             }
             // The UI language, each in its own name; the choice shows from the next frame on.
             widgets::menu_separator(ui, palette);
+            self.live_view_menu_item(ui, palette);
             for language in crate::i18n::Language::ALL {
                 // "" keeps the icon place of 프로젝트 폴더 열기 above, so every label of the menu starts in one column.
                 if widgets::menu_item(ui, palette, Some(""), language.native_name(), "", self.language == language).clicked() {
@@ -543,7 +552,7 @@ impl DesktopApp {
             let response = ui.interact(cell, ui.id().with(("home-template", &template.id)), Sense::click());
             ui.painter().rect_filled(thumb, CornerRadius::same(theme::RADIUS_FLOAT), if response.hovered() { palette.surface_3 } else { palette.board });
             if template.kind == ArtifactKind::WebCode {
-                // WebCode has no static RenderScene thumbnail. Its live animation is previewed in WebView2 after creation.
+                // WebCode has no static RenderScene thumbnail. Its live page is shown on the board (WebView2) after creation.
                 ui.painter().text(thumb.center(), Align2::CENTER_CENTER, "WEBGL", theme::font(theme::Type::Body), palette.ink_3);
             } else if let Some(page) = self.paint_thumb(ui, ThumbSource::Template(template), thumb, Fit::Contain { margin: 12.0 }, CornerRadius::ZERO) {
                 page_shadow(ui, page);
@@ -656,6 +665,7 @@ impl DesktopApp {
             self.invoke_ui("home.runner", change);
         }
 
+        if self.home.tile == "workbook" { return; }
         let (_, size, _) = tile_recipe(&self.home.tile);
         let (value, icon) = self.size_chip_value();
         let size_width = 10.0 + 16.0 + 6.0 + text_width(ui, &value, &body) + 6.0 + 16.0 + 10.0;
@@ -679,7 +689,7 @@ impl DesktopApp {
             .or_else(|| presets.iter().copied().find(|id| designllm_contracts::frame_preset(id).map(|p| p.size) == size));
         let custom_allowed = custom_size_allowed(&self.home.tile);
         let custom_checked = self.home_preset.starts_with("custom:");
-        let current = if custom_checked { None } else { current };
+        let current = if custom_checked || matches!(self.home_preset.as_str(), "hwp_a4" | "hwpx_a4") { None } else { current };
         let slides_tile = self.home.tile == "slides";
         let unit = if print_tile(&self.home.tile) { "mm" } else { "px" };
         if !open {
@@ -691,6 +701,14 @@ impl DesktopApp {
             if let Some(id) = preset_menu(ui, palette, presets, current) {
                 chosen = Some(id);
                 ui.close();
+            }
+            if self.home.tile == "document" {
+                for (id, label) in [("hwp_a4", "HWP"), ("hwpx_a4", "HWPX")] {
+                    if widgets::menu_item_value(ui, palette, Some("kind-document"), label, "A4", self.home_preset == id).clicked() {
+                        chosen = Some(id);
+                        ui.close();
+                    }
+                }
             }
             if matches!(self.home.tile.as_str(), "figure" | "diagram") {
                 for profile in designllm_contracts::figure_rules::FIGURE_OUTPUT_PROFILES {
@@ -727,6 +745,13 @@ impl DesktopApp {
     /// The size chip's value and icon: a chosen preset, a user size (`custom:<w>x<h>`), or the tile's own size.
     fn size_chip_value(&self) -> (String, &'static str) {
         let (kind, size, _) = tile_recipe(&self.home.tile);
+        if self.home.tile == "document" {
+            match self.home_preset.as_str() {
+                "hwp_a4" => return ("HWP · A4".into(), "kind-document"),
+                "hwpx_a4" => return ("HWPX · A4".into(), "kind-document"),
+                _ => {}
+            }
+        }
         if let Some(preset) = designllm_contracts::frame_preset(&self.home_preset) {
             return (preset_value(preset), super::tools::preset_icon(preset.id));
         }

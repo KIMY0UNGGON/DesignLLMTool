@@ -126,6 +126,8 @@ pub const ICONS: &[(&str, &str)] = &[
     ("underline", include_str!("../../../design/icons/ui/underline.svg")),
     ("strike", include_str!("../../../design/icons/ui/strike.svg")),
     ("text-color", include_str!("../../../design/icons/ui/text-color.svg")),
+    ("indent-decrease", include_str!("../../../design/icons/ui/indent-decrease.svg")),
+    ("indent-increase", include_str!("../../../design/icons/ui/indent-increase.svg")),
     ("text-align-left", include_str!("../../../design/icons/ui/text-align-left.svg")),
     ("text-align-center", include_str!("../../../design/icons/ui/text-align-center.svg")),
     ("text-align-right", include_str!("../../../design/icons/ui/text-align-right.svg")),

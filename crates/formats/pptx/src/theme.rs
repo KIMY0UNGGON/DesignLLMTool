@@ -41,8 +41,17 @@ pub enum ColorBase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FillStyle {
     Solid(ColorSpec),
-    /// Gradient, pattern, or picture fills. Named for diagnostics.
+    /// Linear gradient: `a:lin/@ang` (60000ths of a degree, clockwise from the x axis) and the stops in document order.
+    Linear { angle: i64, stops: Vec<ColorStop> },
+    /// Radial gradient, pattern, or picture fills. Named for diagnostics.
     Other(String),
+}
+
+/// One stop of a gradient: position in 1000ths of a percent (0 to 100000) and colour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ColorStop {
+    pub pos: i64,
+    pub color: ColorSpec,
 }
 
 /// Theme line style from `a:fmtScheme/a:lnStyleLst`.
@@ -166,7 +175,9 @@ impl Theme {
             ColorBase::Srgb(hex) | ColorBase::System(hex) => Some(hex.clone()),
             ColorBase::Scheme(name) => {
                 if name == "phClr" {
-                    context.placeholder.clone()
+                    // `resolve` writes `#RRGGBB`, and `parse_hex` takes the six digits only. Without the strip, every
+                    // style fill and line from `fillRef` or `lnRef` failed to resolve.
+                    context.placeholder.as_deref().map(|h| h.trim_start_matches('#').to_string())
                 } else {
                     let theme_name = context.map.map.get(name.as_str()).cloned().unwrap_or_else(|| name.clone());
                     self.colors.get(&theme_name).cloned()
@@ -187,13 +198,15 @@ impl Theme {
                     rgb = hsl_to_rgb(h, s, l2.clamp(0.0, 1.0));
                 }
                 "tint" => {
+                    // Mixed with white in linear light, as Office does: a tint of t keeps t of the light and adds 1 - t.
                     let t = (*value as f64 / 100_000.0).clamp(0.0, 1.0);
-                    rgb = rgb.map(|c| (c as f64 * t + 255.0 * (1.0 - t)).round() as u8);
+                    rgb = rgb.map(|c| from_linear(to_linear(c) * t + (1.0 - t)));
                     notes.push("color_tint_approximated".to_string());
                 }
                 "shade" => {
+                    // Scaled in linear light, as Office does. A plain sRGB multiply is darker than Office's result.
                     let s = (*value as f64 / 100_000.0).clamp(0.0, 1.0);
-                    rgb = rgb.map(|c| (c as f64 * s).round() as u8);
+                    rgb = rgb.map(|c| from_linear(to_linear(c) * s));
                     notes.push("color_shade_approximated".to_string());
                 }
                 other => notes.push(format!("color_modifier_{other}_ignored")),
@@ -201,6 +214,19 @@ impl Theme {
         }
         Resolved { hex: Some(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])), notes }
     }
+}
+
+/// sRGB channel to linear light, 0 to 1.
+fn to_linear(channel: u8) -> f64 {
+    let c = f64::from(channel) / 255.0;
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Linear light, 0 to 1, to an sRGB channel.
+fn from_linear(light: f64) -> u8 {
+    let light = light.clamp(0.0, 1.0);
+    let c = if light <= 0.003_130_8 { 12.92 * light } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 };
+    (c * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Parses a colour element (`srgbClr`, `schemeClr`, `sysClr`) and its modifier children.
@@ -249,7 +275,56 @@ fn parse_fill_style(node: Node<'_, '_>) -> FillStyle {
             return FillStyle::Solid(spec);
         }
     }
+    if let Some((angle, stops)) = linear_gradient(node) {
+        return FillStyle::Linear { angle, stops };
+    }
     FillStyle::Other(node.tag_name().name().to_string())
+}
+
+/// Angle and stops of a linear `a:gradFill`. A path (radial or shape) gradient, a gradient without a readable stop,
+/// and any other element give None.
+pub fn linear_gradient(node: Node<'_, '_>) -> Option<(i64, Vec<ColorStop>)> {
+    if !is_el(node, NS_A, "gradFill") || child(node, NS_A, "path").is_some() {
+        return None;
+    }
+    let stops: Vec<ColorStop> = children(child(node, NS_A, "gsLst")?, NS_A, "gs")
+        .into_iter()
+        .filter_map(|gs| {
+            let pos = attr_i64(gs, "pos")?;
+            let color = gs.children().find(|c| c.is_element()).and_then(parse_color_element)?;
+            Some(ColorStop { pos, color })
+        })
+        .collect();
+    if stops.is_empty() {
+        return None;
+    }
+    let angle = child(node, NS_A, "lin").and_then(|lin| attr_i64(lin, "ang")).unwrap_or(0);
+    Some((angle, stops))
+}
+
+#[cfg(test)]
+mod gradient_tests {
+    use super::*;
+
+    #[test]
+    fn a_linear_gradient_reads_its_angle_and_stops_in_order() {
+        let xml = r#"<a:gradFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:gsLst><a:gs pos="0"><a:schemeClr val="phClr"/></a:gs><a:gs pos="100000"><a:srgbClr val="ffffff"/></a:gs></a:gsLst><a:lin ang="5400000" scaled="0"/></a:gradFill>"#;
+        let (doc, _) = crate::xmlx::parse(xml.as_bytes()).unwrap();
+        let (angle, stops) = linear_gradient(doc.root_element()).unwrap();
+        assert_eq!(angle, 5_400_000);
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0].pos, 0);
+        assert_eq!(stops[0].color, ColorSpec { base: ColorBase::Scheme("phClr".into()), modifiers: vec![] });
+        assert_eq!(stops[1].pos, 100_000);
+        assert_eq!(stops[1].color, ColorSpec { base: ColorBase::Srgb("FFFFFF".into()), modifiers: vec![] });
+    }
+
+    #[test]
+    fn a_path_gradient_is_not_read_as_linear() {
+        let xml = r#"<a:gradFill xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:gsLst><a:gs pos="0"><a:srgbClr val="000000"/></a:gs></a:gsLst><a:path path="circle"/></a:gradFill>"#;
+        let (doc, _) = crate::xmlx::parse(xml.as_bytes()).unwrap();
+        assert!(linear_gradient(doc.root_element()).is_none());
+    }
 }
 
 fn parse_hex(hex: &str) -> Option<[u8; 3]> {
@@ -568,6 +643,34 @@ mod tests {
         assert_eq!(normalize_hex("#17365D").as_deref(), Some("#17365D"));
         assert_eq!(normalize_hex("1736"), None);
         assert_eq!(normalize_hex("GGGGGG"), None);
+    }
+
+    #[test]
+    fn placeholder_colour_of_a_style_reference_resolves_from_the_hex_that_resolve_returns() {
+        let theme = Theme::default();
+        let map = ColorMap::default();
+        let context = ColorContext { theme: &theme, map: &map, placeholder: Some("#4472C4".into()) };
+        let phclr = ColorSpec { base: ColorBase::Scheme("phClr".into()), modifiers: vec![] };
+        assert_eq!(theme.resolve(&phclr, &context).hex.as_deref(), Some("#4472C4"));
+        let unset = ColorContext { theme: &theme, map: &map, placeholder: None };
+        assert_eq!(theme.resolve(&phclr, &unset).hex, None);
+    }
+
+    #[test]
+    fn shade_scales_linear_light_as_office_does() {
+        let theme = Theme::default();
+        let map = ColorMap::default();
+        let context = ColorContext { theme: &theme, map: &map, placeholder: None };
+        // accent1 4472C4 at a 50 % shade: PowerPoint shows 2F528F. A plain sRGB halving gives 223962.
+        let shaded = theme.resolve(
+            &ColorSpec { base: ColorBase::Srgb("4472C4".into()), modifiers: vec![("shade".into(), 50_000)] },
+            &context,
+        );
+        let hex = shaded.hex.expect("a resolved colour");
+        let channel = |i: usize| i64::from_str_radix(&hex[1 + 2 * i..3 + 2 * i], 16).unwrap();
+        for (i, want) in [0x2F_i64, 0x52, 0x8F].into_iter().enumerate() {
+            assert!((channel(i) - want).abs() <= 2, "{hex}");
+        }
     }
 
     #[test]

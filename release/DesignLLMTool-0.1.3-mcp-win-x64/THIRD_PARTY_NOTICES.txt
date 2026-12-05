@@ -35,3 +35,5 @@ Rust dependencies
 - Crates that ship no license text file are listed with their Cargo metadata (CRATE-METADATA.txt): 17 crate(s).
 
 The package contains no source tree, build cache, test data, Office, Hancom, Python or Node component.
+
+VBA interpreter: oxivba-core 0.8.0 (Mozilla Public License 2.0, distributed unmodified). Its corresponding source is available at https://crates.io/api/v1/crates/oxivba-core/0.8.0/download . The license is included under third-party-licenses\oxivba-core-0.8.0\.

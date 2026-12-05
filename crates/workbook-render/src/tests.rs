@@ -1,0 +1,622 @@
+//! Layout tests. A stub renderer gives every glyph half an em of advance, so widths are easy to predict:
+//! at 11 pt one character is 5.5 pt wide.
+
+use crate::{charts, layout, select_pages, LayoutOptions};
+use designllm_contracts::{
+    AssetStore, DltError, DltResult, EncodedOutput, HitTestResult, Point, Primitive, Rect, RenderPage, RenderProfile,
+    RenderProvider, RenderScene, ShapedText, Size, Style, TextPosition, TextRange, WorkbookCell, WorkbookPageSetup,
+    Worksheet,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+struct Stub;
+
+impl RenderProvider for Stub {
+    fn shape_text(&self, text: &str, style: &Style) -> DltResult<ShapedText> {
+        let em = style.font_size;
+        let chars = text.chars().count() as i64;
+        let ascent = em * 9 / 10;
+        let descent = em / 5;
+        Ok(ShapedText {
+            size: Size { width: chars * em / 2, height: ascent + descent },
+            baseline: ascent,
+            ascent,
+            descent,
+            line_gap: 0,
+            cap_height: em * 7 / 10,
+            glyphs: Vec::new(),
+            caret_x: Vec::new(),
+            grapheme_rects: Vec::new(),
+            fonts_used: Vec::new(),
+            missing_glyphs: Vec::new(),
+        })
+    }
+
+    fn encode(&self, _scene: &RenderScene, _format: &str, _profile: &RenderProfile, _assets: &dyn AssetStore) -> DltResult<EncodedOutput> {
+        Err(DltError::unsupported("the stub renderer does not encode"))
+    }
+
+    fn font_catalog_fingerprint(&self) -> String {
+        "stub".into()
+    }
+
+    fn available_fonts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn hit_test(&self, _page: &RenderPage, _point: Point) -> DltResult<Option<HitTestResult>> {
+        Ok(None)
+    }
+
+    fn caret_rect(&self, _page: &RenderPage, _position: &TextPosition) -> DltResult<Rect> {
+        Err(DltError::unsupported("the stub renderer has no carets"))
+    }
+
+    fn selection_rects(&self, _page: &RenderPage, _range: &TextRange) -> DltResult<Vec<Rect>> {
+        Ok(Vec::new())
+    }
+}
+
+fn sheet(name: &str) -> Worksheet {
+    Worksheet {
+        name: name.into(),
+        sheet_kind: None,
+        visible: true,
+        very_hidden: false,
+        rows: 0,
+        columns: 0,
+        cells: BTreeMap::new(),
+        merges: Vec::new(),
+        column_widths: Vec::new(),
+        row_heights: BTreeMap::new(),
+        frozen_panes: None,
+        default_column_width: None,
+        default_row_height: None,
+        hidden_rows: BTreeSet::new(),
+        auto_filter: None,
+        normal_font_family: None,
+        normal_font_size: None,
+        page_setup: None,
+        conditional_formats: Vec::new(),
+        data_validations: Vec::new(),
+        tables: Vec::new(),
+        drawings: Vec::new(),
+        pivot_tables: Vec::new(),
+        show_grid_lines: true,
+        show_headers: true,
+        zoom_scale: None,
+        split_panes: None,
+        cell_styles: Vec::new(),
+        ignored_errors: Vec::new(),
+    }
+}
+
+fn text_cell(display: &str) -> WorkbookCell {
+    WorkbookCell {
+        unlocked: false,
+        input: display.into(),
+        display: display.into(),
+        bold: false,
+        italic: false,
+        color: None,
+        fill: None,
+        number_format: String::new(),
+        font_family: String::new(),
+        font_size: 0.0,
+        underline: false,
+        underline_kind: None,
+        value_kind: Some("text".into()),
+        numeric_value: None,
+        strikethrough: false,
+        align: "general".into(),
+        vertical_align: String::new(),
+        wrap: false,
+        indent: 0,
+        text_rotation: 0,
+        border: serde_json::Value::Null,
+    }
+}
+
+fn number_cell(display: &str, value: f64) -> WorkbookCell {
+    WorkbookCell { value_kind: Some("number".into()), numeric_value: Some(value), ..text_cell(display) }
+}
+
+/// Column 1 with the stored OOXML width `stored`. The model keeps the displayed width (stored minus the Calibri padding).
+fn column(stored: f64) -> designllm_contracts::WorkbookColumnWidth {
+    designllm_contracts::WorkbookColumnWidth { min: 1, max: 1, width: stored - 5.0 / 7.0, hidden: false }
+}
+
+/// Texts of the text primitives on a page, in drawing order.
+fn texts(page: &RenderPage) -> Vec<String> {
+    page.primitives
+        .iter()
+        .filter_map(|p| match p {
+            Primitive::Text { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn layout_one(ws: &Worksheet) -> Vec<RenderPage> {
+    layout(std::slice::from_ref(ws), &Stub, &LayoutOptions::default()).expect("layout").pages
+}
+
+#[test]
+fn column_letters_map_to_one_based_indices() {
+    use crate::column_index;
+    assert_eq!(column_index("A"), Some(1));
+    assert_eq!(column_index("Z"), Some(26));
+    assert_eq!(column_index("AA"), Some(27));
+    assert_eq!(column_index("XFD"), Some(16_384));
+    assert_eq!(column_index("XFE"), None);
+}
+
+#[test]
+fn a_default_column_prints_at_the_measured_device_width_and_a_range_parses_with_a_sheet_prefix() {
+    use crate::{parse_range, Span};
+    let font = designllm_contracts::workbook_metrics::print_metrics("Malgun Gothic", 11.0, Some(17.0));
+    let default_pt = designllm_contracts::workbook_metrics::column_device_px(font.default_width, &font) * crate::geometry::DEVICE_PT;
+    assert!((default_pt - 53.04).abs() < 1e-9);
+    assert_eq!(parse_range("Sheet1!$B$2:$D$5"), Some(Span { r0: 2, r1: 5, c0: 2, c1: 4 }));
+}
+
+#[test]
+fn a_number_too_wide_for_its_cell_shows_number_signs() {
+    let mut ws = sheet("S");
+    ws.column_widths.push(column(3.0));
+    ws.cells.insert("A1".into(), number_cell("1234567", 1_234_567.0));
+    let pages = layout_one(&ws);
+    assert_eq!(texts(&pages[0]), vec!["##".to_string()]);
+}
+
+#[test]
+fn text_spills_into_blank_neighbours_and_is_cut_at_a_filled_one() {
+    let mut blank_right = sheet("S");
+    blank_right.column_widths.push(column(3.0));
+    blank_right.cells.insert("A1".into(), text_cell("abcdefghijklmnop"));
+    // An empty B1 keeps column B inside the used range. The text runs past B into the blank column C, and the print range
+    // takes the columns the overflow reaches (Excel 16, H05), so the whole text prints.
+    blank_right.cells.insert("B1".into(), text_cell(""));
+    assert_eq!(texts(&layout_one(&blank_right)[0]), vec!["abcdefghijklmnop".to_string()]);
+
+    let mut filled_right = blank_right.clone();
+    filled_right.cells.insert("B1".into(), text_cell("x"));
+    // B1 holds a value, so the text stays in A and 12.75 pt fits 2 characters.
+    assert_eq!(texts(&layout_one(&filled_right)[0]), vec!["ab".to_string(), "x".to_string()]);
+}
+
+#[test]
+fn wrapped_text_breaks_at_spaces_into_lines() {
+    let mut ws = sheet("S");
+    ws.column_widths.push(column(10.0));
+    ws.row_heights.insert("1".into(), 60.0);
+    let mut cell = text_cell("alpha beta gamma");
+    cell.wrap = true;
+    ws.cells.insert("A1".into(), cell);
+    assert_eq!(texts(&layout_one(&ws)[0]), vec!["alpha", "beta", "gamma"]);
+}
+
+#[test]
+fn wrapped_lines_that_do_not_fit_the_row_are_clipped() {
+    let mut ws = sheet("S");
+    ws.column_widths.push(column(10.0));
+    let mut cell = text_cell("alpha beta gamma");
+    cell.wrap = true;
+    ws.cells.insert("A1".into(), cell);
+    // Excel shows the first ceil(inner height / line height) lines (cal_clip). A 15 pt row holds fewer lines than the
+    // three the column wraps to, so the shown lines are a prefix of them and fewer than all three.
+    let shown = texts(&layout_one(&ws)[0]);
+    assert!(!shown.is_empty() && shown.len() < 3, "shown {shown:?}");
+    assert_eq!(shown[0], "alpha");
+}
+
+#[test]
+fn indent_moves_left_aligned_text_and_rotation_adds_a_node_transform() {
+    let mut ws = sheet("S");
+    ws.column_widths.push(column(10.0));
+    let mut indented = text_cell("x");
+    indented.align = "left".into();
+    indented.indent = 2;
+    ws.cells.insert("A1".into(), indented);
+    let page = &layout_one(&ws)[0];
+    let x_of = |page: &designllm_contracts::RenderPage| match &page.primitives[0] {
+        designllm_contracts::Primitive::Text { bounds, .. } => bounds.x,
+        other => panic!("expected text, got {other:?}"),
+    };
+    let mut plain = text_cell("x");
+    plain.align = "left".into();
+    ws.cells.insert("A1".into(), plain);
+    let plain_x = x_of(&layout_one(&ws)[0]);
+    assert!(x_of(page) > plain_x, "an indent moves the text right");
+    let mut turned = text_cell("x");
+    turned.text_rotation = 90;
+    ws.cells.insert("A1".into(), turned);
+    let rotated = &layout_one(&ws)[0];
+    assert_eq!(rotated.node_transforms.len(), 1);
+    assert_eq!(rotated.node_transforms[0].rotation_millidegrees, -90_000, "text turned up is turned back clockwise by 90 degrees");
+}
+
+#[test]
+fn a_tall_sheet_splits_at_100_percent_and_fits_on_one_page_when_asked() {
+    let mut ws = sheet("S");
+    for row in 1..=60 {
+        ws.cells.insert(format!("A{row}"), text_cell("x"));
+    }
+    // 60 rows of 15 pt are 900 pt; A4 has 733.9 pt between the margins.
+    assert_eq!(layout_one(&ws).len(), 2);
+
+    ws.page_setup = Some(WorkbookPageSetup { fit_to_page: true, fit_to_width: 1, fit_to_height: 1, ..WorkbookPageSetup::default() });
+    assert_eq!(layout_one(&ws).len(), 1);
+}
+
+#[test]
+fn page_indices_run_across_sheets_and_selection_keeps_the_order_asked() {
+    let mut first = sheet("One");
+    first.cells.insert("A1".into(), text_cell("a"));
+    let mut second = sheet("Two");
+    second.cells.insert("A1".into(), text_cell("b"));
+    let scene = layout(&[first, second], &Stub, &LayoutOptions::default()).expect("layout");
+    let indices: Vec<u32> = scene.pages.iter().map(|p| p.page_index).collect();
+    assert_eq!(indices, vec![0, 1]);
+    let picked = select_pages(&scene, Some(&[1, 0]));
+    assert_eq!(picked.pages.iter().map(|p| p.page_index).collect::<Vec<_>>(), vec![1, 0]);
+}
+
+#[test]
+fn a_hidden_sheet_and_an_empty_sheet_print_nothing() {
+    let mut hidden = sheet("Hidden");
+    hidden.visible = false;
+    hidden.cells.insert("A1".into(), text_cell("x"));
+    assert!(layout_one(&hidden).is_empty());
+    assert!(layout_one(&sheet("Empty")).is_empty());
+}
+
+#[test]
+fn page_numbers_and_totals_run_across_the_sheets_of_one_job() {
+    use designllm_contracts::WorkbookHeaderFooter;
+    let footer = WorkbookHeaderFooter { left: String::new(), center: "&P of &N".into(), right: String::new() };
+    let setup = WorkbookPageSetup { footer, ..WorkbookPageSetup::default() };
+    let mut first = sheet("One");
+    first.cells.insert("A1".into(), text_cell("a"));
+    first.page_setup = Some(setup.clone());
+    let mut second = sheet("Two");
+    second.cells.insert("A1".into(), text_cell("b"));
+    second.page_setup = Some(setup);
+    let scene = layout(&[first, second], &Stub, &LayoutOptions::default()).expect("layout");
+    let pages: Vec<String> = scene.pages.iter().map(|p| texts(p).join("|")).collect();
+    assert_eq!(pages, vec!["a|1 of 2", "b|2 of 2"]);
+}
+
+// Drawings (X5-E): placed by their anchors, cut at page edges, shapes printed once.
+
+fn anchor(col: u32, row: u32) -> designllm_contracts::WorkbookAnchor {
+    designllm_contracts::WorkbookAnchor { col, col_off: 0, row, row_off: 0 }
+}
+
+/// A drawing from the zero-based corner `from` to `to` (both cell corners, no offsets).
+fn drawing(from: (u32, u32), to: (u32, u32), kind: designllm_contracts::WorkbookDrawingKind) -> designllm_contracts::WorkbookDrawing {
+    designllm_contracts::WorkbookDrawing {
+        name: String::new(),
+        from: anchor(from.0, from.1),
+        to: Some(anchor(to.0, to.1)),
+        size_emu: (0, 0),
+        flip_h: false,
+        flip_v: false,
+        kind,
+    }
+}
+
+/// A sheet of 60 rows with text in column A: it prints on two pages.
+fn tall_sheet() -> Worksheet {
+    let mut ws = sheet("S");
+    for row in 1..=60 {
+        ws.cells.insert(format!("A{row}"), text_cell("x"));
+    }
+    ws
+}
+
+/// The node of a drawn object (its id has `-obj`), when the primitive is one.
+fn drawn_node(primitive: &Primitive) -> Option<&str> {
+    let node = match primitive {
+        Primitive::Text { node_id, .. } | Primitive::Shape { node_id, .. } | Primitive::Line { node_id, .. } | Primitive::Image { node_id, .. } => node_id,
+        _ => return None,
+    };
+    node.contains("-obj").then_some(node.as_str())
+}
+
+#[test]
+fn a_chart_without_a_picture_is_a_bordered_frame_with_its_title() {
+    use designllm_contracts::WorkbookDrawingKind;
+    let mut ws = tall_sheet();
+    ws.drawings.push(drawing((1, 2), (4, 8), WorkbookDrawingKind::Chart { title: "Sales".into(), media: None, part: String::new(), spec: None }));
+    let pages = layout_one(&ws);
+    let frames = pages.iter().flat_map(|p| p.primitives.iter()).filter(|p| matches!(p, Primitive::Shape { shape, .. } if shape == "rect") && drawn_node(p).is_some()).count();
+    assert_eq!(frames, 1);
+    assert!(texts(&pages[0]).contains(&"Sales".to_string()));
+}
+
+#[test]
+fn a_picture_crossing_a_page_break_prints_each_part_on_its_page_and_the_parts_add_up() {
+    use designllm_contracts::{AssetRef, PixelRect, WorkbookDrawingKind};
+    let mut ws = tall_sheet();
+    ws.drawings.push(drawing((0, 45), (2, 55), WorkbookDrawingKind::Picture { media: "xl/media/image1.png".into(), crop: [0.0; 4] }));
+    let mut options = LayoutOptions::default();
+    let asset = AssetRef { sha256: "00".into(), mime: "image/png".into(), bytes: 1 };
+    options.images.insert("xl/media/image1.png".into(), crate::WorkbookImage { asset, width_px: 80, height_px: 100 });
+    let pages = layout(std::slice::from_ref(&ws), &Stub, &options).expect("layout").pages;
+    assert_eq!(pages.len(), 2);
+    let crops: Vec<PixelRect> = pages
+        .iter()
+        .flat_map(|p| p.primitives.iter())
+        .filter_map(|p| match p {
+            Primitive::Image { image_crop_pixel_rect: Some(rect), .. } => Some(rect.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(crops.len(), 2, "one piece on each page");
+    assert!(crops.iter().all(|r| r.x == 0 && r.width == 80));
+    assert_eq!(crops[0].y, 0, "the first piece starts at the top of the picture");
+    let total: u32 = crops.iter().map(|r| r.height).sum();
+    assert!((i64::from(total) - 100).abs() <= 1, "the pieces add up to the picture: {total} of 100 px");
+}
+
+#[test]
+fn a_picture_without_its_part_prints_nothing() {
+    use designllm_contracts::WorkbookDrawingKind;
+    let mut ws = tall_sheet();
+    ws.drawings.push(drawing((0, 2), (2, 4), WorkbookDrawingKind::Picture { media: "xl/media/missing.png".into(), crop: [0.0; 4] }));
+    let pages = layout_one(&ws);
+    assert!(pages.iter().flat_map(|p| p.primitives.iter()).all(|p| !matches!(p, Primitive::Image { .. })));
+}
+
+#[test]
+fn a_shape_prints_once_on_the_page_of_its_top_left_corner() {
+    use designllm_contracts::WorkbookDrawingKind;
+    let mut ws = tall_sheet();
+    let kind = WorkbookDrawingKind::Shape {
+        preset: "rect".into(),
+        fill: Some("#FFFF00".into()),
+        line: None,
+        line_width_emu: 0,
+        arrow_end: false,
+        text: vec!["Box".into()],
+        text_size_pt: 11.0,
+        text_color: None,
+        bold: false,
+        align: "ctr".into(),
+        anchor_middle: true,
+    };
+    ws.drawings.push(drawing((0, 45), (2, 55), kind));
+    let pages = layout_one(&ws);
+    let shapes = pages.iter().flat_map(|p| p.primitives.iter()).filter(|p| matches!(p, Primitive::Shape { .. }) && drawn_node(p).is_some()).count();
+    assert_eq!(shapes, 1, "a shape is printed whole, once");
+    let boxes = pages.iter().map(|p| texts(p).iter().filter(|t| *t == "Box").count()).sum::<usize>();
+    assert_eq!(boxes, 1);
+}
+
+#[test]
+fn a_connector_runs_corner_to_corner_and_its_flips_mirror_it() {
+    use designllm_contracts::{Point, WorkbookDrawingKind};
+    let kind = WorkbookDrawingKind::Shape {
+        preset: "straightConnector1".into(),
+        fill: None,
+        line: Some("#000000".into()),
+        line_width_emu: 12_700,
+        arrow_end: true,
+        text: Vec::new(),
+        text_size_pt: 11.0,
+        text_color: None,
+        bold: false,
+        align: "l".into(),
+        anchor_middle: false,
+    };
+    let mut ws = tall_sheet();
+    ws.drawings.push(drawing((0, 2), (2, 4), kind.clone()));
+    let mut flipped = drawing((0, 2), (2, 4), kind);
+    flipped.flip_h = true;
+    ws.drawings.push(flipped);
+    let pages = layout_one(&ws);
+    let lines: Vec<(Point, Point, bool)> = pages[0]
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            Primitive::Line { from, to, arrow, .. } if drawn_node(p).is_some() => Some((*from, *to, *arrow)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let (from, to, arrow) = lines[0];
+    assert!(from.x < to.x && from.y < to.y && arrow, "top-left to bottom-right, with its arrowhead");
+    let (from, to, _) = lines[1];
+    assert!(from.x > to.x && from.y < to.y, "a horizontal flip runs top-right to bottom-left");
+}
+
+#[test]
+fn a_drawing_alone_gives_a_printed_page() {
+    use designllm_contracts::WorkbookDrawingKind;
+    let mut ws = sheet("S");
+    ws.drawings.push(drawing((2, 4), (5, 9), WorkbookDrawingKind::Chart { title: String::new(), media: None, part: String::new(), spec: None }));
+    let pages = layout_one(&ws);
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].primitives.iter().any(|p| matches!(p, Primitive::Shape { .. })));
+}
+
+#[test]
+fn a_data_bar_is_a_gradient_as_wide_as_its_share_of_the_cell() {
+    use designllm_contracts::{WorkbookCfKind, WorkbookCfPoint, WorkbookCfRule, WorkbookConditionalFormat};
+    let mut ws = sheet("S");
+    for (row, value) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
+        ws.cells.insert(format!("A{}", row + 1), number_cell(&format!("{value}"), value));
+    }
+    let point = |kind: &str| WorkbookCfPoint { kind: kind.into(), value: String::new() };
+    let kind = WorkbookCfKind::DataBar { min: point("min"), max: point("max"), color: "#638EC6".into(), show_value: true };
+    ws.conditional_formats.push(WorkbookConditionalFormat {
+        ranges: vec!["A1:A4".into()],
+        rules: vec![WorkbookCfRule { priority: 1, stop_if_true: false, kind, format: None }],
+    });
+    let pages = layout_one(&ws);
+    // Shares 0, 1/3, 2/3 and 1 of the cell: the lowest value's bar is empty and prints nothing.
+    let bars: Vec<(i64, bool)> = pages[0]
+        .primitives
+        .iter()
+        .filter_map(|p| match p {
+            Primitive::Shape { node_id, bounds, style, .. } if node_id.contains("databar") => Some((bounds.width, style.gradient.is_some())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bars.len(), 3, "bars for 20, 30 and 40");
+    assert!(bars.iter().all(|(_, gradient)| *gradient), "each bar is a gradient");
+    let (w1, w2, w3) = (bars[0].0 as f64, bars[1].0 as f64, bars[2].0 as f64);
+    assert!((w2 / w1 - 2.0).abs() < 0.01 && (w3 / w1 - 3.0).abs() < 0.01, "widths 1 : 2 : 3, got {w1} {w2} {w3}");
+}
+
+#[test]
+fn printed_headings_give_the_column_letters_and_row_numbers() {
+    let mut ws = sheet("S");
+    ws.cells.insert("B2".into(), text_cell("x"));
+    ws.page_setup = Some(WorkbookPageSetup { print_headings: true, ..WorkbookPageSetup::default() });
+    let pages = layout_one(&ws);
+    let labels = texts(&pages[0]);
+    for label in ["A", "B", "1", "2"] {
+        assert!(labels.contains(&label.to_string()), "{label} is printed among {labels:?}");
+    }
+    ws.page_setup = Some(WorkbookPageSetup::default());
+    let plain = texts(&layout_one(&ws)[0]);
+    assert!(!plain.contains(&"A".to_string()), "no headings unless they are asked for");
+}
+
+// X5-F: chart references are read from the current cells.
+
+fn chart_xml(category: &str, value: &str) -> Vec<u8> {
+    format!(
+        r#"<?xml version="1.0"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea><c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:ser><c:idx val="0"/><c:order val="0"/><c:cat><c:strRef><c:f>{category}</c:f></c:strRef></c:cat><c:val><c:numRef><c:f>{value}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="4"/><c:pt idx="0"><c:v>1</c:v></c:pt><c:pt idx="1"><c:v>2</c:v></c:pt></c:numCache></c:numRef></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart></c:plotArea></c:chart></c:chartSpace>"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn a_chart_reads_its_values_from_the_current_cells_with_blanks_as_gaps_and_text_as_zero() {
+    let mut data = sheet("Data");
+    data.cells.insert("B2".into(), number_cell("4.5", 4.5));
+    data.cells.insert("B3".into(), text_cell("n/a"));
+    data.cells.insert("B5".into(), number_cell("7", 7.0));
+    let parts = BTreeMap::from([("xl/charts/chart1.xml".to_string(), chart_xml("Data!$A$2:$A$5", "Data!$B$2:$B$5"))]);
+    let sheets = [data];
+    let source = charts::ChartSource { parts: &parts, sheets: &sheets };
+    let chart = charts::drawn_chart(&source, "xl/charts/chart1.xml").expect("the chart is drawn");
+    assert_eq!(chart.series[0].values, vec![Some(4.5), Some(0.0), None, Some(7.0)]);
+}
+
+#[test]
+fn a_quoted_sheet_name_gives_the_categories_and_a_missing_sheet_keeps_the_cached_values() {
+    let mut sales = sheet("Sales 2026");
+    sales.cells.insert("A2".into(), text_cell("Q1"));
+    sales.cells.insert("A3".into(), text_cell("Q2"));
+    let parts = BTreeMap::from([
+        ("xl/charts/chart1.xml".to_string(), chart_xml("'Sales 2026'!$A$2:$A$3", "Other!$B$2:$B$3")),
+    ]);
+    let sheets = [sales];
+    let source = charts::ChartSource { parts: &parts, sheets: &sheets };
+    let chart = charts::drawn_chart(&source, "xl/charts/chart1.xml").expect("the chart is drawn");
+    assert_eq!(chart.categories[..2], ["Q1".to_string(), "Q2".to_string()]);
+    assert_eq!(chart.series[0].values, vec![Some(1.0), Some(2.0), None, None], "a sheet the workbook lacks keeps the cached values");
+}
+
+// X5-F: chart frames for the visual check. Ignored by default; run with `-- --ignored chart_frames`.
+
+struct NoAssets;
+
+impl designllm_contracts::AssetStore for NoAssets {
+    fn put(&self, _bytes: &[u8], _mime: &str) -> designllm_contracts::DltResult<designllm_contracts::AssetRef> {
+        Err(designllm_contracts::DltError::invalid("no assets in the chart frames"))
+    }
+    fn read(&self, _asset: &designllm_contracts::AssetRef) -> designllm_contracts::DltResult<Vec<u8>> {
+        Err(designllm_contracts::DltError::invalid("no assets in the chart frames"))
+    }
+    fn lookup(&self, _hash: &str) -> designllm_contracts::DltResult<designllm_contracts::AssetRef> {
+        Err(designllm_contracts::DltError::invalid("no assets in the chart frames"))
+    }
+}
+
+/// A sheet with four quarters and two series, and the chart part written from `spec` over it.
+fn chart_fixture(spec: &designllm_contracts::WorkbookChartSpec) -> (Worksheet, BTreeMap<String, Vec<u8>>) {
+    let mut ws = sheet("Data");
+    ws.cells.insert("B1".into(), text_cell("North"));
+    ws.cells.insert("C1".into(), text_cell("South"));
+    let rows = [("Q1", 4.3, 2.4), ("Q2", 2.5, 4.4), ("Q3", 3.5, 1.8), ("Q4", 4.5, 2.8)];
+    for (i, (label, a, b)) in rows.iter().enumerate() {
+        let row = i + 2;
+        ws.cells.insert(format!("A{row}"), text_cell(label));
+        ws.cells.insert(format!("B{row}"), number_cell(&a.to_string(), *a));
+        ws.cells.insert(format!("C{row}"), number_cell(&b.to_string(), *b));
+    }
+    let cache = designllm_drawingml_chart::write::ChartCache {
+        categories: rows.iter().map(|r| r.0.to_string()).collect(),
+        series: vec![
+            designllm_drawingml_chart::write::SeriesCache { name: "North".into(), values: rows.iter().map(|r| Some(r.1)).collect(), x_values: rows.iter().map(|r| Some(r.1)).collect() },
+            designllm_drawingml_chart::write::SeriesCache { name: "South".into(), values: rows.iter().map(|r| Some(r.2)).collect(), x_values: rows.iter().map(|r| Some(r.2)).collect() },
+        ],
+    };
+    let xml = designllm_drawingml_chart::write::write(spec, &cache);
+    (ws, BTreeMap::from([("xl/charts/chart1.xml".to_string(), xml.into_bytes())]))
+}
+
+#[test]
+#[ignore = "writes chart frames for the X5-F visual check"]
+fn chart_frames() {
+    use designllm_contracts::{RenderProfile, WorkbookChartSeries, WorkbookChartSpec, WorkbookChartType};
+    let dir = designllm_render::bundled_font_directory().expect("bundled fonts");
+    let renderer = designllm_render::Renderer::new(&dir).expect("renderer");
+    let out = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/agile/x5/frames"));
+    std::fs::create_dir_all(out).unwrap();
+    let kinds = [
+        ("column_clustered", WorkbookChartType::ColumnClustered),
+        ("column_stacked", WorkbookChartType::ColumnStacked),
+        ("bar_clustered", WorkbookChartType::BarClustered),
+        ("bar_stacked", WorkbookChartType::BarStacked),
+        ("line", WorkbookChartType::Line),
+        ("area", WorkbookChartType::Area),
+        ("area_stacked", WorkbookChartType::AreaStacked),
+        ("pie", WorkbookChartType::Pie),
+        ("doughnut", WorkbookChartType::Doughnut),
+        ("scatter", WorkbookChartType::Scatter),
+    ];
+    for (name, chart_type) in kinds {
+        let scatter = chart_type == WorkbookChartType::Scatter;
+        let pie = matches!(chart_type, WorkbookChartType::Pie | WorkbookChartType::Doughnut);
+        let series = if pie {
+            vec![WorkbookChartSeries { name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: None, color: None }]
+        } else {
+            vec![
+                WorkbookChartSeries { name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: scatter.then(|| "Data!$B$2:$B$5".to_string()), color: None },
+                WorkbookChartSeries { name_ref: Some("Data!$C$1".into()), name: None, values: "Data!$C$2:$C$5".into(), x_values: scatter.then(|| "Data!$C$2:$C$5".to_string()), color: None },
+            ]
+        };
+        let spec = WorkbookChartSpec {
+            chart_type,
+            series,
+            categories: (!scatter).then(|| "Data!$A$2:$A$5".to_string()),
+            title: Some(name.replace('_', " ")),
+            x_axis_title: None,
+            y_axis_title: Some("Units".into()),
+            legend: Some("b".into()),
+            data_labels: true,
+        };
+        let (ws, parts) = chart_fixture(&spec);
+        let mut sheet_ws = ws;
+        sheet_ws.drawings.push(drawing((0, 6), (8, 24), designllm_contracts::WorkbookDrawingKind::Chart {
+            title: String::new(),
+            media: None,
+            part: "xl/charts/chart1.xml".into(),
+            spec: Some(spec.clone()),
+        }));
+        let options = LayoutOptions { charts: parts, ..LayoutOptions::default() };
+        let scene = layout(&[sheet_ws], &renderer, &options).expect("layout");
+        assert!(!scene.pages.is_empty(), "{name} lays out a page");
+        let bytes = renderer
+            .encode_region(&scene, "png", &RenderProfile { dpi: 144, transparent: false }, None, &NoAssets)
+            .expect("png")
+            .bytes;
+        std::fs::write(out.join(format!("c_render_{name}.png")), bytes).unwrap();
+    }
+}

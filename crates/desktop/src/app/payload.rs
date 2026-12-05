@@ -86,6 +86,7 @@ impl DesktopApp {
             (PendingAction::LintWarnings { artifact_id }, RpcPayload::Json(value)) => self.take_lint(&artifact_id, &value),
             (PendingAction::Context, RpcPayload::Json(value)) => { self.context_read(value); self.ensure_agent_revision_reads(); }
             (PendingAction::Inspect, RpcPayload::Json(value)) => { self.artifact_inspected(&value); self.ensure_agent_revision_reads(); }
+            (PendingAction::LivePage, RpcPayload::Json(value)) => self.live_page_read(value),
             (PendingAction::DesignSystemList, RpcPayload::Json(value)) => self.design_systems_listed(value),
             (PendingAction::DesignThemesList { query }, RpcPayload::Json(value)) => {
                 if query != self.design_theme_query { return; }
@@ -253,7 +254,40 @@ impl DesktopApp {
                 self.figure_form = None;
                 self.pdf_path.clear();
             }
-            (PendingAction::Save { request_id, artifact_id }, RpcPayload::Json(_)) => {
+            (PendingAction::OfficeObjects { artifact_id,revision },RpcPayload::Json(value))=>{
+                self.office_objects_read(&artifact_id,revision,value);
+            }
+            (PendingAction::EvaluateStep { artifact_id, revision, sheet, cell, step }, RpcPayload::Json(value))=>{
+                if !self.shows_revision(&artifact_id, revision) { return; }
+                self.evaluate_read(&artifact_id, sheet, &cell, step, value);
+            }
+            (PendingAction::OfficeEdit {artifact_id},RpcPayload::Json(value))=>{
+                self.committed(&value);
+                if let Some(revision)=value["revision"].as_u64() {
+                    self.refresh_office_editor(&artifact_id,revision,&value["diagnostics"]);
+                }
+            }
+            (PendingAction::NativeSaveTarget { artifact_id, revision }, RpcPayload::Json(value)) => {
+                if !self.shows_revision(&artifact_id, revision) { return; }
+                let Ok(state) = serde_json::from_value::<designllm_contracts::SaveState>(value) else {
+                    self.set_error("저장 위치를 확인하지 못했습니다".into());
+                    return;
+                };
+                if state.artifact_id != artifact_id || state.workspace_revision != revision { return; }
+                if state.externally_modified {
+                    self.set_error("파일이 앱 밖에서 변경됐습니다. 다른 이름으로 저장하세요".into());
+                    return;
+                }
+                if let Some((path, hash)) = state.target_path.zip(state.target_hash) {
+                    self.save_path.clone_from(&path);
+                    self.saved_files.insert(artifact_id, (path, hash));
+                }
+                self.save_to_current_path();
+            }
+            (PendingAction::Save { request_id, artifact_id }, RpcPayload::Json(value)) => {
+                if let (Some(path), Some(hash)) = (value["target_path"].as_str(), value["target_hash"].as_str()) {
+                    self.saved_files.insert(artifact_id.clone(), (path.to_owned(), hash.to_owned()));
+                }
                 self.save_succeeded(&request_id, &artifact_id);
                 self.refresh_active();
             }
@@ -263,7 +297,7 @@ impl DesktopApp {
                 if let Some(message) = export_warning(&value) {
                     self.notices.warning(message, Instant::now());
                 }
-                if let Err(error) = self.launch_web_preview(&path, None) {
+                if let Err(error) = self.launch_canvas_playback(&path) {
                     self.set_error(error.message);
                 }
             }
@@ -657,6 +691,10 @@ impl DesktopApp {
             // Empty space answered after the edit opened leaves the edit's selection alone too.
             Ok(None) if self.inline_text_edit.is_some() => {}
             Ok(Some(hit)) => {
+                if self.active.as_ref().is_some_and(|a|a.kind==ArtifactKind::Slides) && self.artifact.as_ref().is_some_and(|a|super::doc_tree::find_node(a,&hit.node_id).is_none()) {
+                    if edit_text && !additive {self.open_office_object(Some(hit.node_id));}
+                    return;
+                }
                 let covered_cell_anchor = self.artifact.as_ref()
                     .and_then(|artifact| canvas_table_anchor_for_covered_cell(artifact, page_index, &hit.node_id));
                 let target_node_id = covered_cell_anchor.as_ref().map_or_else(|| hit.node_id.clone(), |(anchor_id, _)| anchor_id.clone());

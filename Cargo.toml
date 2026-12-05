@@ -3,12 +3,16 @@ members = [
     "crates/contracts",
     "crates/core",
     "crates/render",
+    "crates/workbook-render",
+    "crates/workbook-parity",
     "crates/flow",
     "crates/formats/package",
     "crates/formats/docx",
+    "crates/drawingml-chart",
     "crates/formats/hwpx",
     "crates/formats/hwp",
     "crates/formats/pptx",
+    "crates/formats/xlsx",
     "crates/slides",
     "crates/figures",
     "crates/canvas",
@@ -30,7 +34,7 @@ rust-version = "1.93.1"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["float_roundtrip"] }
 schemars = { version = "0.8.22", features = ["derive"] }
 thiserror = "2"
 sha2 = "0.10"
@@ -45,6 +49,7 @@ designllm-docx = { path = "crates/formats/docx" }
 designllm-hwpx = { path = "crates/formats/hwpx" }
 designllm-hwp = { path = "crates/formats/hwp" }
 designllm-pptx = { path = "crates/formats/pptx" }
+designllm-xlsx = { path = "crates/formats/xlsx" }
 designllm-slides = { path = "crates/slides" }
 designllm-figures = { path = "crates/figures" }
 designllm-canvas = { path = "crates/canvas" }

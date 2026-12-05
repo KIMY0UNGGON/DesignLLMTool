@@ -236,6 +236,7 @@ impl Host {
             Arc::new(designllm_figures::FigureEngine::default()),
             Arc::new(designllm_canvas::CanvasEngine::default()),
             Arc::new(designllm_canvas::WebEngine::default()),
+            Arc::new(designllm_xlsx::WorkbookEngine),
             Arc::new(designllm_slides::SlidesEngine::default()),
             Arc::new(designllm_docx::DocxEngine::default()),
             Arc::new(designllm_hwpx::HwpxEngine::default()),

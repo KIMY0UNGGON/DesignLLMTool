@@ -238,6 +238,64 @@ pub fn palette(ctx: &Context) -> Palette {
     }
 }
 
+/// The ribbon band's tones. They are not `Palette` tokens (`design/tokens.json` does not list them), so they live
+/// here; `ribbon_tones` maps them onto the `Palette` fields that the ribbon's shared controls read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Band {
+    /// The tab row: the band behind the tabs.
+    pub tabs: Color32,
+    /// The command strip, and the selected tab, which has this colour so that it joins the strip.
+    pub strip: Color32,
+    /// The hover fill of a tab or a button.
+    pub hover: Color32,
+    /// The pressed fill of a button.
+    pub pressed: Color32,
+    /// Group labels, split chevrons, and disabled text and icons.
+    pub muted: Color32,
+    /// The 1 px line under the band, and the dividers between groups.
+    pub separator: Color32,
+}
+
+/// Light: neutrals tinted towards the accent's blue, so the band reads against the white title row and the grey board.
+pub const BAND_LIGHT: Band = Band {
+    tabs: rgb(0xC7D0E0),
+    strip: rgb(0xD2DCEE),
+    hover: rgb(0xEEF2F9),
+    pressed: rgb(0xB9C6DC),
+    muted: rgb(0x4F5769),
+    separator: rgb(0xB3BDCF),
+};
+
+/// Dark: the same tint at the dark surfaces' lightness.
+pub const BAND_DARK: Band = Band {
+    tabs: rgb(0x313746),
+    strip: rgb(0x3A414F),
+    hover: rgb(0x4A5162),
+    pressed: rgb(0x262B36),
+    muted: rgb(0xC3CAD6),
+    separator: rgb(0x4B5263),
+};
+
+/// The band tones in effect for this frame.
+pub fn band(ctx: &Context) -> Band {
+    if ctx.theme() == Theme::Dark {
+        BAND_DARK
+    } else {
+        BAND_LIGHT
+    }
+}
+
+/// `base` with the ribbon's tones in the fields its shared controls read: `surface_2` (hover), `surface_3` (pressed),
+/// `line` (separators), `ink_2` (enabled icons, which take the ink), and `ink_3` (labels, chevrons, disabled controls).
+pub fn ribbon_tones(base: Palette, band: Band) -> Palette {
+    Palette { surface_2: band.hover, surface_3: band.pressed, line: band.separator, ink_2: base.ink, ink_3: band.muted, ..base }
+}
+
+/// The palette the ribbon draws with.
+pub fn ribbon_palette(ctx: &Context) -> Palette {
+    ribbon_tones(palette(ctx), band(ctx))
+}
+
 // Sizes (logical points, §4, §5.3, §5.6).
 pub const TOP_BAR_HEIGHT: f32 = 44.0;
 pub const SIDEBAR_WIDTH: f32 = 272.0;
@@ -604,6 +662,76 @@ mod tests {
         assert!(ratio(DARK.on_accent, DARK.accent) >= 4.5);
         for agent in DARK.agents {
             assert!(ratio(DARK.on_agent, agent) >= 4.5, "{agent:?}");
+        }
+    }
+
+    /// WCAG 2.x relative luminance and contrast ratio.
+    fn wcag_luminance(c: Color32) -> f64 {
+        let channel = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+
+    fn wcag_contrast(a: Color32, b: Color32) -> f64 {
+        let (la, lb) = (wcag_luminance(a), wcag_luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// CIE L*a*b* (D65) and the CIE76 colour difference.
+    fn lab(c: Color32) -> [f64; 3] {
+        let channel = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        let (r, g, b) = (channel(c.r()), channel(c.g()), channel(c.b()));
+        let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let z = (0.0193 * r + 0.1192 * g + 0.9505 * b) / 1.08883;
+        let f = |t: f64| if t > 0.008856 { t.cbrt() } else { 7.787 * t + 16.0 / 116.0 };
+        [116.0 * f(y) - 16.0, 500.0 * (f(x) - f(y)), 200.0 * (f(y) - f(z))]
+    }
+
+    fn delta_e(a: Color32, b: Color32) -> f64 {
+        lab(a).iter().zip(lab(b)).map(|(x, y)| (x - y).powi(2)).sum::<f64>().sqrt()
+    }
+
+    #[test]
+    fn ribbon_text_and_icons_reach_4_5_to_1_in_every_state() {
+        for (theme, base, band) in [("light", LIGHT, BAND_LIGHT), ("dark", DARK, BAND_DARK)] {
+            let ribbon = ribbon_tones(base, band);
+            // Enabled text and icons (ink): the tab row, the strip, hover, pressed, and a selected button's fill.
+            for (state, fill) in [("tab row", band.tabs), ("strip", band.strip), ("hover", band.hover), ("pressed", band.pressed), ("selected", base.accent_soft)] {
+                let ratio = wcag_contrast(ribbon.ink, fill);
+                assert!(ratio >= 4.5, "{theme} ink on {state}: {ratio:.2}");
+            }
+            // Group labels, split chevrons, and disabled text and icons (muted): every state that a control shows them in.
+            // Pressed is enabled-only, so it is not listed.
+            for (state, fill) in [("tab row", band.tabs), ("strip", band.strip), ("hover", band.hover)] {
+                let ratio = wcag_contrast(ribbon.ink_3, fill);
+                assert!(ratio >= 4.5, "{theme} muted on {state}: {ratio:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_ribbon_band_is_distinct_from_the_title_row_and_the_board_and_is_a_tinted_neutral() {
+        for (theme, base, band) in [("light", LIGHT, BAND_LIGHT), ("dark", DARK, BAND_DARK)] {
+            // The title row is `surface`, the board is `board`: the tab row and the strip both stand off from each.
+            for (name, colour) in [("tab row", band.tabs), ("strip", band.strip)] {
+                assert!(delta_e(colour, base.surface) >= 8.0, "{theme} {name} against the title row: {:.1}", delta_e(colour, base.surface));
+                assert!(delta_e(colour, base.board) >= 8.0, "{theme} {name} against the board: {:.1}", delta_e(colour, base.board));
+            }
+            // The selected tab (strip) differs from the tab row, the hover differs from the strip, and the 1 px line shows on the board.
+            assert!(delta_e(band.strip, band.tabs) >= 3.0, "{theme} strip against the tab row");
+            assert!(delta_e(band.hover, band.strip) >= 6.0, "{theme} hover against the strip");
+            assert!(delta_e(band.separator, base.board) >= 8.0, "{theme} separator against the board");
+            // A tinted neutral, not a stock colour: the channels of each tone lie within 40 of each other (the accent spans 209).
+            for colour in [band.tabs, band.strip, band.hover, band.pressed, band.muted, band.separator] {
+                let spread = colour.r().max(colour.g()).max(colour.b()) - colour.r().min(colour.g()).min(colour.b());
+                assert!(spread <= 40, "{theme} {colour:?} is not a neutral tint (channel spread {spread})");
+            }
         }
     }
 

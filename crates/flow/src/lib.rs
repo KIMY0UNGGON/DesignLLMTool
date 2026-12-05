@@ -25,7 +25,7 @@ pub mod tree;
 
 pub use designllm_contracts::{FlowDocument, RenderScene};
 pub use digest::{block_value, content_digest, CONTENT_DIGEST_VERSION};
-pub use layout::{face_identity, grapheme_bounds, is_page_break_carrier, layout_flow, layout_flow_with_carriers, layout_flow_with_links, layout_flow_with_options, scene_font_fingerprint, LayoutOptions, CELL_PADDING_X, CELL_PADDING_Y, DEFAULT_TAB_STOP, LAYOUT_ENGINE, LAYOUT_VERSION};
+pub use layout::{ListMarker, face_identity, grapheme_bounds, is_page_break_carrier, layout_flow, layout_flow_with_carriers, layout_flow_with_links, layout_flow_with_options, scene_font_fingerprint, InlinePicture, LayoutOptions, TableInsets, CELL_PADDING_X, CELL_PADDING_Y, DEFAULT_TAB_STOP, LAYOUT_ENGINE, LAYOUT_VERSION};
 pub use text_links::{grapheme_span, OBJECT_REPLACEMENT_BYTES, TextLinkSpan};
 
 /// Test support shared by the format crates' tests: the hyperlink targets their link tests run through each format.

@@ -1616,6 +1616,7 @@ pub(crate) fn layout_pages(doc: &CanvasDocument, renderer: &dyn RenderProvider, 
             size: page.size,
             primitives: painter.primitives,
             source_map: painter.regions,
+            node_transforms: Vec::new(),
         });
     }
     // Node-level diagnostics are unique per node and code, so repeated shaping does not repeat them.

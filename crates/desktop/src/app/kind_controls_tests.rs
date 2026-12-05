@@ -10,10 +10,7 @@ use super::{board::LeftTab, test_support::*, Screen};
 use crate::i18n::{self, Language};
 
 /// The commands only the canvas engine takes (every other engine's guard refuses their operations).
-const CANVAS_ONLY: [&str; 9] = [
-    "edit.order_forward", "edit.order_backward", "edit.order_front", "edit.order_back", "layer.move", "layer.move_to",
-    "props.page_size", "props.rename_page", "edit.rename",
-];
+const CANVAS_ONLY: [&str; 5] = ["layer.move", "layer.move_to", "props.page_size", "props.rename_page", "edit.rename"];
 
 fn open(host: &mut Host, artifact: &str) -> Window {
     let mut window = Window::open(host, artifact);
@@ -88,7 +85,6 @@ fn a_deck_does_not_list_the_commands_its_engine_refuses_and_the_engine_does_refu
     };
     let content: std::collections::BTreeSet<Intent> = [Intent::Content, Intent::Design].into_iter().collect();
     for operation in [
-        Operation::SetZOrder { node_id: node.clone(), index: 0 },
         Operation::SetPageSize { page_id: page_id.clone(), size: Size::a4() },
         Operation::RenamePage { page_id, name: Some("Intro".into()) },
         Operation::SetNodeInfo { node_ids: vec![node], alt: None, name: Some("Box".into()), hidden: None },

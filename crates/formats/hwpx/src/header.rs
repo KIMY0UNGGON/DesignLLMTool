@@ -60,6 +60,7 @@ pub struct PCharPr {
     pub bold_key: Option<String>,
     pub italic_key: Option<String>,
     pub underline_key: Option<String>,
+    pub strike_key: Option<String>,
     pub font_ref_key: Option<String>,
     /// Derived run style. Fields HWPX cannot store keep the model defaults.
     pub style: Style,
@@ -167,6 +168,8 @@ pub struct PHeader {
     pub para_list_key: Option<String>,
     pub style_list_key: Option<String>,
     pub border_fill_ids: Vec<u32>,
+    /// `faceColor` (`#RRGGBB`) of each border fill that has a solid brush, by its id.
+    pub border_fill_faces: BTreeMap<u32, String>,
     pub char_prs: Vec<PCharPr>,
     pub para_prs: Vec<PParaPr>,
     pub styles: Vec<PStyle>,
@@ -258,6 +261,12 @@ pub fn parse(xml: &Xml<'_>) -> Result<PHeader, String> {
     if let Some(list) = child_el(ref_list, NS_HH, "borderFills") {
         header.item_counts.push((xml.key(list).unwrap_or_default().to_string(), attr_count(list, "itemCnt"), child_els(list, NS_HH, "borderFill").len()));
         header.border_fill_ids = child_els(list, NS_HH, "borderFill").iter().filter_map(|n| xml.attr_u32(*n, "id")).collect();
+        for node in child_els(list, NS_HH, "borderFill") {
+            let face = child_el(node, NS_HC, "fillBrush").and_then(|brush| child_el(brush, NS_HC, "winBrush")).and_then(|brush| brush.attribute("faceColor"));
+            if let (Some(id), Some(face)) = (xml.attr_u32(node, "id"), face.filter(|f| f.starts_with('#'))) {
+                header.border_fill_faces.insert(id, face.to_string());
+            }
+        }
     }
 
     if let Some(list) = child_el(ref_list, NS_HH, "charProperties") {
@@ -321,7 +330,13 @@ fn parse_char_pr(xml: &Xml<'_>, node: Node<'_, '_>, fonts: &[FontList]) -> Resul
     }
     let bold = child_el(node, NS_HH, "bold").and_then(|n| xml.key(n).map(str::to_string));
     let italic = child_el(node, NS_HH, "italic").and_then(|n| xml.key(n).map(str::to_string));
-    let underline = child_el(node, NS_HH, "underline").and_then(|n| xml.key(n).map(str::to_string));
+    // An underline is on when its type is not NONE, a strikethrough when its shape is not NONE.
+    let underline_node = child_el(node, NS_HH, "underline");
+    let underline = underline_node.and_then(|n| xml.key(n).map(str::to_string));
+    let underlined = underline_node.and_then(|n| n.attribute("type")).is_some_and(|kind| kind != "NONE");
+    let strike_node = child_el(node, NS_HH, "strikeout");
+    let strike = strike_node.and_then(|n| xml.key(n).map(str::to_string));
+    let struck = strike_node.and_then(|n| n.attribute("shape")).is_some_and(|shape| shape != "NONE");
     let face = font_face_for(fonts, 0, font_ids[0]);
     let style = Style {
         font_family: face,
@@ -329,6 +344,8 @@ fn parse_char_pr(xml: &Xml<'_>, node: Node<'_, '_>, fonts: &[FontList]) -> Resul
         color: text_color,
         bold: bold.is_some(),
         italic: italic.is_some(),
+        underline: underlined.then_some(true),
+        strikethrough: struck.then_some(true),
         ..Style::default()
     };
     Ok(PCharPr {
@@ -337,6 +354,7 @@ fn parse_char_pr(xml: &Xml<'_>, node: Node<'_, '_>, fonts: &[FontList]) -> Resul
         bold_key: bold,
         italic_key: italic,
         underline_key: underline,
+        strike_key: strike,
         font_ref_key: font_ref.and_then(|n| xml.key(n).map(str::to_string)),
         style,
     })
@@ -475,6 +493,16 @@ impl HeaderPlan {
         ov.set_attr(&base.key, "textColor", style.color.clone());
         toggle_child(&mut ov, base.bold_key.as_deref(), style.bold, base.underline_key.as_deref(), "bold", base.key.as_str());
         toggle_child(&mut ov, base.italic_key.as_deref(), style.italic, base.underline_key.as_deref(), "italic", base.key.as_str());
+        if (style.underline == Some(true)) != (base.style.underline == Some(true)) {
+            let key = base.underline_key.clone().ok_or("charPr without underline cannot change underline")?;
+            let kind = if style.underline == Some(true) { "BOTTOM" } else { "NONE" };
+            ov.set_attr(&key, "type", kind.to_string());
+        }
+        if (style.strikethrough == Some(true)) != (base.style.strikethrough == Some(true)) {
+            let key = base.strike_key.clone().ok_or("charPr without strikeout cannot change strikethrough")?;
+            let shape = if style.strikethrough == Some(true) { "SOLID" } else { "NONE" };
+            ov.set_attr(&key, "shape", shape.to_string());
+        }
         self.intern(xml, &base.key, ov, 'c')
     }
 
@@ -620,5 +648,75 @@ fn toggle_child(ov: &mut Overrides, child: Option<&str>, want: bool, underline: 
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::template::{blank_package, A4_HEIGHT_HU, A4_WIDTH_HU, DEFAULT_MARGINS_HU};
+    use crate::xmlx::render_part;
+
+    /// The header of a blank package. With `decorated`, its only character shape is underlined and struck through.
+    fn header_text(decorated: bool) -> String {
+        let blank = blank_package(A4_WIDTH_HU, A4_HEIGHT_HU, DEFAULT_MARGINS_HU).expect("blank");
+        let pkg = crate::package::open(&blank).expect("package");
+        let text = String::from_utf8(pkg.part(crate::package::HEADER).expect("header").to_vec()).expect("utf-8");
+        if !decorated {
+            return text;
+        }
+        text.replacen("<hh:underline type=\"NONE\"", "<hh:underline type=\"BOTTOM\"", 1)
+            .replacen("<hh:strikeout shape=\"NONE\"", "<hh:strikeout shape=\"SOLID\"", 1)
+    }
+
+    /// Derives a character shape from charPr 0 of `text` with `style`, saves the header and reads it back.
+    fn derived_shape(text: &str, style: Style) -> (PHeader, u32) {
+        let xml = Xml::parse(text).expect("xml");
+        let h = parse(&xml).expect("header");
+        let base = h.char_pr(0).expect("charPr 0").clone();
+        let mut plan = HeaderPlan::new(&xml, &h).expect("plan");
+        let id = plan.char_pr_for(&xml, &h, &base, &style).expect("char pr");
+        let ov = plan.finish(&xml, &h).expect("finish");
+        let saved = String::from_utf8(render_part(&xml, &ov).expect("render")).expect("utf-8");
+        let saved_xml = Xml::parse(&saved).expect("saved xml");
+        (parse(&saved_xml).expect("saved header"), id)
+    }
+
+    #[test]
+    fn underline_and_strikethrough_are_read_from_the_character_shape() {
+        let text = header_text(true);
+        let xml = Xml::parse(&text).expect("xml");
+        let h = parse(&xml).expect("header");
+        let shape = &h.char_pr(0).expect("charPr 0").style;
+        assert_eq!((shape.underline, shape.strikethrough), (Some(true), Some(true)));
+        let text = header_text(false);
+        let xml = Xml::parse(&text).expect("xml");
+        let h = parse(&xml).expect("header");
+        let shape = &h.char_pr(0).expect("charPr 0").style;
+        assert_eq!((shape.underline, shape.strikethrough), (None, None));
+    }
+
+    #[test]
+    fn a_derived_shape_writes_underline_and_strikethrough() {
+        let text = header_text(false);
+        let xml = Xml::parse(&text).expect("xml");
+        let base_style = parse(&xml).expect("header").char_pr(0).expect("charPr 0").style.clone();
+        let style = Style { underline: Some(true), strikethrough: Some(true), ..base_style };
+        let (saved, id) = derived_shape(&text, style);
+        let shape = &saved.char_pr(id).expect("new shape").style;
+        assert_eq!((shape.underline, shape.strikethrough), (Some(true), Some(true)));
+        assert_eq!(saved.char_pr(0).expect("charPr 0").style.underline, None);
+    }
+
+    #[test]
+    fn a_derived_shape_without_them_clears_the_base_underline_and_strikethrough() {
+        let text = header_text(true);
+        let xml = Xml::parse(&text).expect("xml");
+        let base_style = parse(&xml).expect("header").char_pr(0).expect("charPr 0").style.clone();
+        let style = Style { underline: None, strikethrough: None, ..base_style };
+        let (saved, id) = derived_shape(&text, style);
+        let shape = &saved.char_pr(id).expect("new shape").style;
+        assert_eq!((shape.underline, shape.strikethrough), (None, None));
+        assert_eq!(saved.char_pr(0).expect("charPr 0").style.underline, Some(true));
     }
 }

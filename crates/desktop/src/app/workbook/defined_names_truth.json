@@ -1,0 +1,164 @@
+{
+  "about": "Excel 16.0 ko-KR 이름 관리자 (Name Manager) truth for defined_names.rs. Measured 2026-12-05 on copies of the files, with the user's Excel never touched: the list read from the dialog (UI Automation tree plus a screenshot of the list; the 값 texts read from the screenshot), and the Name objects read through COM (Visible, RefersTo, scope). A row with gap true is a formula whose 값 only the engine can compute (operators such as TaxRate*100, 1/0, 10/4); name_value shows blank for it unless the engine's value is passed in. Every other row's 값 follows from its text alone: a function, a parenthesis or a percent sign makes the 값 {...}.",
+  "fixture": {
+    "file": "crates/formats/xlsx/testdata/05_defined_names.xlsx",
+    "listed": [
+      { "name": "AllSheetsB2", "value": "{...}", "refers_to": "=Sheet1:Sheet2!$B$2", "scope": null, "comment": "" },
+      { "name": "ConstPi", "value": "6.28318", "refers_to": "=6.28318", "scope": null, "comment": "" },
+      { "name": "Local_Total", "value": "7", "refers_to": "=Sheet2!$C$5", "scope": "Sheet2", "comment": "" },
+      { "name": "NetPrice", "value": "10", "refers_to": "=TaxRate*100", "scope": null, "comment": "", "gap": true },
+      { "name": "Qty", "value": "{\"10\";\"20\";\"30\"}", "refers_to": "=Sheet1!$B$3:$B$5", "scope": null, "comment": "" },
+      { "name": "TaxRate", "value": "0.25", "refers_to": "=Sheet2!$B$3", "scope": "Sheet2", "comment": "" },
+      { "name": "TaxRate", "value": "0.1", "refers_to": "=Sheet1!$B$2", "scope": null, "comment": "" },
+      { "name": "세율", "value": "0.1", "refers_to": "=Sheet1!$B$2", "scope": null, "comment": "" }
+    ],
+    "not_listed": ["Secret_Hidden"]
+  },
+  "probe": {
+    "file": "made by target/agile/s20n/make_probe.py from the fixture: the same nine names in another file order, plus six names (Zeta_Row, Grid2D, TextConst, SumQty, ThreeDArea, DivErr)",
+    "cells": {
+      "Sheet1": { "A1": "Rate", "B2": "0.1", "B3": "10", "B4": "20", "B5": "30" },
+      "Sheet2": { "B2": "15", "C2": "17", "D2": "0.2", "E2": "12.56636", "B3": "0.25", "C5": "7" }
+    },
+    "file_order": [
+      { "name": "세율", "scope": null, "refers_to": "Sheet1!$B$2", "hidden": false },
+      { "name": "TaxRate", "scope": null, "refers_to": "Sheet1!$B$2", "hidden": false },
+      { "name": "TaxRate", "scope": "Sheet2", "refers_to": "Sheet2!$B$3", "hidden": false },
+      { "name": "Secret_Hidden", "scope": null, "refers_to": "Sheet1!$A$1", "hidden": true },
+      { "name": "Zeta_Row", "scope": null, "refers_to": "Sheet2!$B$2:$E$2", "hidden": false },
+      { "name": "Qty", "scope": null, "refers_to": "Sheet1!$B$3:$B$5", "hidden": false },
+      { "name": "Grid2D", "scope": null, "refers_to": "Sheet2!$B$2:$C$3", "hidden": false },
+      { "name": "NetPrice", "scope": null, "refers_to": "TaxRate*100", "hidden": false },
+      { "name": "Local_Total", "scope": "Sheet2", "refers_to": "Sheet2!$C$5", "hidden": false },
+      { "name": "ConstPi", "scope": null, "refers_to": "6.28318", "hidden": false },
+      { "name": "AllSheetsB2", "scope": null, "refers_to": "Sheet1:Sheet2!$B$2", "hidden": false },
+      { "name": "ThreeDArea", "scope": null, "refers_to": "Sheet1:Sheet2!$B$3:$B$5", "hidden": false },
+      { "name": "TextConst", "scope": null, "refers_to": "\"hello\"", "hidden": false },
+      { "name": "SumQty", "scope": null, "refers_to": "SUM(Sheet1!$B$3:$B$5)", "hidden": false },
+      { "name": "DivErr", "scope": null, "refers_to": "1/0", "hidden": false }
+    ],
+    "listed": [
+      { "name": "AllSheetsB2", "value": "{...}", "refers_to": "=Sheet1:Sheet2!$B$2", "scope": null, "comment": "" },
+      { "name": "ConstPi", "value": "6.28318", "refers_to": "=6.28318", "scope": null, "comment": "" },
+      { "name": "DivErr", "value": "#DIV/0!", "refers_to": "=1/0", "scope": null, "comment": "", "gap": true },
+      { "name": "Grid2D", "value": "{\"15\",\"17\";\"0.25\",\"\"}", "refers_to": "=Sheet2!$B$2:$C$3", "scope": null, "comment": "" },
+      { "name": "Local_Total", "value": "7", "refers_to": "=Sheet2!$C$5", "scope": "Sheet2", "comment": "" },
+      { "name": "NetPrice", "value": "10", "refers_to": "=TaxRate*100", "scope": null, "comment": "", "gap": true },
+      { "name": "Qty", "value": "{\"10\";\"20\";\"30\"}", "refers_to": "=Sheet1!$B$3:$B$5", "scope": null, "comment": "" },
+      { "name": "SumQty", "value": "{...}", "refers_to": "=SUM(Sheet1!$B$3:$B$5)", "scope": null, "comment": "" },
+      { "name": "TaxRate", "value": "0.25", "refers_to": "=Sheet2!$B$3", "scope": "Sheet2", "comment": "" },
+      { "name": "TaxRate", "value": "0.1", "refers_to": "=Sheet1!$B$2", "scope": null, "comment": "" },
+      { "name": "TextConst", "value": "hello", "refers_to": "=\"hello\"", "scope": null, "comment": "" },
+      { "name": "ThreeDArea", "value": "{...}", "refers_to": "=Sheet1:Sheet2!$B$3:$B$5", "scope": null, "comment": "" },
+      { "name": "Zeta_Row", "value": "{\"15\",\"17\",\"0.2\",\"12.56636\"}", "refers_to": "=Sheet2!$B$2:$E$2", "scope": null, "comment": "" },
+      { "name": "세율", "value": "0.1", "refers_to": "=Sheet1!$B$2", "scope": null, "comment": "" }
+    ],
+    "not_listed": ["Secret_Hidden"]
+  },
+  "m1": {
+    "file": "built by scratchpad s2-0q make_m.py (not in the repo): the same name on Sheet1 and Sheet2, empty cells, text ranges. The probe cells above give the same values.",
+    "file_order": [
+      { "name": "Dup", "scope": "Sheet1", "refers_to": "Sheet1!$B$2" },
+      { "name": "Dup", "scope": "Sheet2", "refers_to": "Sheet1!$B$3" },
+      { "name": "EmptyCell", "scope": null, "refers_to": "Sheet1!$C$7" },
+      { "name": "EmptySheetCell", "scope": "Sheet2", "refers_to": "Sheet2!$A$9" },
+      { "name": "NetPrice", "scope": null, "refers_to": "TaxRate*100" },
+      { "name": "TaxRate", "scope": "Sheet2", "refers_to": "Sheet2!$B$3" },
+      { "name": "TaxRate", "scope": null, "refers_to": "Sheet1!$B$2" },
+      { "name": "TextCol", "scope": null, "refers_to": "Sheet1!$A$1:$A$2" },
+      { "name": "TextRow", "scope": null, "refers_to": "Sheet1!$A$1:$C$1" }
+    ],
+    "listed": [
+      { "name": "Dup", "value": "0.1", "refers_to": "=Sheet1!$B$2", "scope": "Sheet1" },
+      { "name": "Dup", "value": "10", "refers_to": "=Sheet1!$B$3", "scope": "Sheet2" },
+      { "name": "EmptyCell", "value": "", "refers_to": "=Sheet1!$C$7", "scope": null },
+      { "name": "EmptySheetCell", "value": "", "refers_to": "=Sheet2!$A$9", "scope": "Sheet2" },
+      { "name": "NetPrice", "value": "10", "refers_to": "=TaxRate*100", "scope": null, "gap": true },
+      { "name": "TaxRate", "value": "0.25", "refers_to": "=Sheet2!$B$3", "scope": "Sheet2" },
+      { "name": "TaxRate", "value": "0.1", "refers_to": "=Sheet1!$B$2", "scope": null },
+      { "name": "TextCol", "value": "{\"Rate\";\"\"}", "refers_to": "=Sheet1!$A$1:$A$2", "scope": null },
+      { "name": "TextRow", "value": "{\"Rate\",\"\",\"\"}", "refers_to": "=Sheet1!$A$1:$C$1", "scope": null }
+    ]
+  },
+  "m2": {
+    "file": "built by scratchpad s2-0q make_m.py (not in the repo): one-line formulas; Sheet1 has A1 Rate and B3:B5 = 10, 20, 30. The probe cells give the same values for the rows that read them.",
+    "listed": [
+      { "name": "F_ArrMul", "value": "{20;40;60}", "refers_to": "=Sheet1!$B$3:$B$5*2", "scope": null, "gap": true },
+      { "name": "F_Big", "value": "1.18059162071741E+21", "refers_to": "=2^70", "scope": null, "gap": true },
+      { "name": "F_Bool", "value": "TRUE", "refers_to": "=1=1", "scope": null, "gap": true },
+      { "name": "F_Len", "value": "{...}", "refers_to": "=LEN(Sheet1!$A$1)", "scope": null },
+      { "name": "F_Max", "value": "{...}", "refers_to": "=MAX(Sheet1!$B$3:$B$5)", "scope": null },
+      { "name": "F_NA", "value": "{...}", "refers_to": "=NA()", "scope": null },
+      { "name": "F_Neg", "value": "-0.5", "refers_to": "=-0.5", "scope": null },
+      { "name": "F_NoName", "value": "#NAME?", "refers_to": "=NoSuchName+1", "scope": null, "gap": true },
+      { "name": "F_Ref1", "value": "10", "refers_to": "=Sheet1!$B$3:$B$3", "scope": null },
+      { "name": "F_Sum01", "value": "0.3", "refers_to": "=0.1+0.2", "scope": null, "gap": true },
+      { "name": "F_Sum12", "value": "{...}", "refers_to": "=SUM(1,2)", "scope": null },
+      { "name": "F_SumOne", "value": "{...}", "refers_to": "=SUM(Sheet1!$B$3:$B$3)", "scope": null },
+      { "name": "F_Text", "value": "ab", "refers_to": "=\"a\"&\"b\"", "scope": null, "gap": true },
+      { "name": "F_Third", "value": "0.333333333333333", "refers_to": "=1/3", "scope": null, "gap": true },
+      { "name": "F_Times2", "value": "20", "refers_to": "=Sheet1!$B$3*2", "scope": null, "gap": true }
+    ]
+  },
+  "m4": {
+    "file": "built by scratchpad s2-0q make_m45.py (not in the repo): one formula per name, Sheet1 as in m2.",
+    "listed": [
+      { "name": "G_AbsOp", "value": "{...}", "refers_to": "=ABS(-2)+1", "scope": null },
+      { "name": "G_Cmp", "value": "TRUE", "refers_to": "=1<2", "scope": null, "gap": true },
+      { "name": "G_Concat", "value": "{...}", "refers_to": "=CONCATENATE(\"a\",\"b\")", "scope": null },
+      { "name": "G_Div", "value": "2.5", "refers_to": "=10/4", "scope": null, "gap": true },
+      { "name": "G_ErrConst", "value": "#DIV/0!", "refers_to": "=#DIV/0!", "scope": null, "gap": true },
+      { "name": "G_IfConst", "value": "{...}", "refers_to": "=IF(TRUE,1,2)", "scope": null },
+      { "name": "G_Index", "value": "{...}", "refers_to": "=INDEX(Sheet1!$B$3:$B$5,2)", "scope": null },
+      { "name": "G_Neg", "value": "{...}", "refers_to": "=-(2*3)", "scope": null },
+      { "name": "G_NestLen", "value": "{...}", "refers_to": "=1+LEN(\"abc\")", "scope": null },
+      { "name": "G_Paren", "value": "{...}", "refers_to": "=(1+2)", "scope": null },
+      { "name": "G_Pct", "value": "{...}", "refers_to": "=50%", "scope": null },
+      { "name": "G_Pi", "value": "{...}", "refers_to": "=PI()", "scope": null },
+      { "name": "G_Pow", "value": "8", "refers_to": "=2^3", "scope": null, "gap": true },
+      { "name": "G_RefErr", "value": "#VALUE!", "refers_to": "=Sheet1!$B$3+Sheet1!$A$1", "scope": null, "gap": true },
+      { "name": "G_Round", "value": "{...}", "refers_to": "=ROUND(1.2345,2)", "scope": null },
+      { "name": "G_SumPlus", "value": "{...}", "refers_to": "=SUM(Sheet1!$B$3:$B$5)+1", "scope": null },
+      { "name": "G_TextCat", "value": "Ratex", "refers_to": "=Sheet1!$A$1&\"x\"", "scope": null, "gap": true },
+      { "name": "G_TextRef", "value": "Rate", "refers_to": "=Sheet1!$A$1", "scope": null },
+      { "name": "G_TrueF", "value": "TRUE", "refers_to": "=TRUE", "scope": null, "gap": true }
+    ]
+  },
+  "constants": {
+    "file": "built by scratchpad s2-0q make_m6.py (not in the repo): typed is what was entered; refers_to is what the file stores; value is the screenshot of 이름 관리자.",
+    "listed": [
+      { "name": "C_Big", "typed": "123456789012345678", "refers_to": "=123456789012345000", "value": "123456789012345000" },
+      { "name": "C_Int", "typed": "1E+20", "refers_to": "=100000000000000000000", "value": "100000000000000000000" },
+      { "name": "C_Long", "typed": "3.14159265358979323846", "refers_to": "=3.14159265358979", "value": "3.14159265358979" },
+      { "name": "C_Neg", "typed": "-2.5", "refers_to": "=-2.5", "value": "-2.5" },
+      { "name": "C_Round", "typed": "0.1234567890123449", "refers_to": "=0.123456789012344", "value": "0.123456789012344" },
+      { "name": "C_Sci", "typed": "1.5E-10", "refers_to": "=0.00000000015", "value": "0.00000000015" },
+      { "name": "C_Small", "typed": "0.00000012345", "refers_to": "=0.00000012345", "value": "0.00000012345" },
+      { "name": "C_Ten", "typed": "10.0", "refers_to": "=10", "value": "10" },
+      { "name": "C_Third", "typed": "0.3333333333333333333", "refers_to": "=0.333333333333333", "value": "0.333333333333333" }
+    ]
+  },
+  "arrays": {
+    "about": "Name Manager lists a range element by element. Every size below was shown as an element list, none as {...}. The measurement books hold numbers 1..N in column A (the prefix seen is 1, 2, 3, ...) and 100-character texts in column E. The screenshots cut the tail of each list, so only the prefix and the element count are known from them.",
+    "measured": [
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$10", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$50", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$100", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$200", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$255", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$256", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$300", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$500", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$1000", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$4096", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$4097", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$A$5000", "shown": "element list" },
+      { "book": "m3", "refers_to": "=Sheet3!$A$1:$B$1", "shown": "{\"1\",\"\"}" },
+      { "book": "m3", "refers_to": "=Sheet3!$D$1:$D$3", "shown": "element list; the first element starts with L1-" },
+      { "book": "m5", "refers_to": "=Sheet3!$A$1:$A$6000", "shown": "element list" },
+      { "book": "m5", "refers_to": "=Sheet3!$A$1:$A$10000", "shown": "element list" },
+      { "book": "m5", "refers_to": "=Sheet3!$A$1:$A$100000", "shown": "element list" },
+      { "book": "m5", "refers_to": "=Sheet3!$E$1:$E$500", "shown": "element list of 100-character texts; the first element starts with {\"001xxx" }
+    ]
+  }
+}

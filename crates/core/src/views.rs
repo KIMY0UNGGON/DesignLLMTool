@@ -60,6 +60,16 @@ pub struct Views {
 }
 impl Views {
     pub fn prune(&mut self) { let now = Instant::now(); self.reservations.retain(|_, r| r.job_id.is_some() || r.expires > now); }
+    pub fn busy_any(&mut self, artifact_id: &str, actor: &str, job: Option<&str>) -> Option<(Vec<String>, String)> {
+        self.prune();
+        self.reservations.values().find(|r| {
+            r.artifact_id == artifact_id && match (r.job_id.as_deref(), job) {
+                (Some(holder), Some(writer)) => holder != writer,
+                (None, None) => r.owner != actor,
+                _ => true,
+            }
+        }).map(|r| (r.node_ids.iter().cloned().collect(), r.owner.clone()))
+    }
     /// Reserved ids among `ids` held by someone other than the writer: `actor` for a user write,
     /// `job` (its job id) for a job write. A user passes their own reservation, a job passes only
     /// its own job reservation; users never pass a job's and jobs never pass a user's.
@@ -267,6 +277,15 @@ pub fn emu_to_screen(t: &ViewTransform, r: Rect) -> DltResult<ScreenRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn whole_workbook_change_respects_other_reservations() {
+        let mut views = Views::default();
+        let ids = BTreeSet::from(["2!A1".to_string()]);
+        views.reserve_job("reservation".into(), "book", "job", "owner".into(), ids.clone(), ids);
+        assert!(views.busy_any("book", "other", None).is_some());
+        assert!(views.busy_any("book", "owner", Some("job")).is_none());
+        assert!(views.busy_any("other-book", "other", None).is_none());
+    }
     fn t(dpi: u32, zoom: u32, ox: i64, oy: i64, crop: Option<Rect>) -> ViewTransform { ViewTransform { id: "t".into(), dpi, zoom_milli: zoom, offset_x_micropx: ox, offset_y_micropx: oy, crop } }
     #[test]
     fn transform_roundtrip_and_rounding() {

@@ -1,0 +1,12 @@
+[package]
+name = "designllm-drawingml-chart"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Format-neutral DrawingML chart reader and painter (bar, line, pie, doughnut) from cached values, shared by DOCX and PPTX"
+
+[dependencies]
+designllm-contracts.workspace = true
+# MIT OR Apache-2.0. Read-only XML tree, the same pinned version as the DOCX and package crates.
+roxmltree = "=0.21.2"

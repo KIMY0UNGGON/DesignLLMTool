@@ -25,6 +25,12 @@ pub(super) struct GuiSettings {
     /// Per Figure artifact id: the output profile chosen for it and its PNG export DPI. They are the window's choices, not
     /// the document's, so they live here and come back when the Figure opens again.
     pub figure_outputs: BTreeMap<String, FigureOutput>,
+    /// The dock tab last picked per side and artifact kind (`left.canvas` → `ai`, `right.slides` → `properties`). A document
+    /// of that kind opens on it, so the choice comes back after a restart.
+    pub dock_tabs: BTreeMap<String, String>,
+    /// The 오류 표시 색 of the error triangles (`workbook::error_check`): empty is 자동, else `#RRGGBB`. Excel keeps it for the
+    /// application; here it comes back with the other window settings.
+    pub error_indicator: String,
 }
 
 /// What this window changed in its settings and has not written yet. A write reads the file again and puts only these into
@@ -40,6 +46,10 @@ pub(super) struct SettingsChanges {
     /// so a DPI chosen in one window keeps the profile another window chose.
     pub figure_profiles: BTreeSet<String>,
     pub figure_dpis: BTreeSet<String>,
+    /// Dock tabs (`GuiSettings::dock_tabs` keys) this window picked.
+    pub dock_tabs: BTreeSet<String>,
+    /// The 오류 표시 색 this window confirmed in the options dialog.
+    pub error_indicator: bool,
 }
 
 impl SettingsChanges {
@@ -59,6 +69,23 @@ pub(super) struct FigureOutput {
 /// What the window says while one of its settings changes could not be written. It is said again on every document the
 /// window shows until a save succeeds, so opening a document (which clears the notices) does not hide it.
 pub(super) const SETTINGS_SAVE_FAILED: &str = "화면 설정을 저장하지 못했습니다";
+
+/// The key of a side's remembered dock tab for an artifact kind (`left.canvas`, `right.slides`).
+pub(super) fn dock_key(side: &str, kind: designllm_contracts::ArtifactKind) -> String {
+    use designllm_contracts::ArtifactKind;
+    let name = match kind {
+        ArtifactKind::Canvas => "canvas",
+        ArtifactKind::WebCode => "web_code",
+        ArtifactKind::Slides => "slides",
+        ArtifactKind::Docx => "docx",
+        ArtifactKind::Hwpx => "hwpx",
+        ArtifactKind::Hwp => "hwp",
+        ArtifactKind::Figure => "figure",
+        ArtifactKind::Xlsx => "xlsx",
+        ArtifactKind::Xlsm => "xlsm",
+    };
+    format!("{side}.{name}")
+}
 
 /// Where the settings of `workspace` are kept.
 pub(super) fn settings_path(workspace: &Path) -> PathBuf {
@@ -219,6 +246,9 @@ impl DesktopApp {
         self.ai_model = settings.model.clone();
         self.home.workspace_info.seen_backups = settings.seen_store_backups;
         self.language = crate::i18n::Language::from_code(&settings.language);
+        if !settings.error_indicator.is_empty() {
+            super::workbook::error_check::load_indicator_setting(&settings.error_indicator);
+        }
         // A Figure opened later starts with the profile and DPI chosen for it before (`board::EditorView`).
         for (artifact_id, output) in &settings.figure_outputs {
             let view = self.editor_views.entry(artifact_id.clone()).or_default();
@@ -227,6 +257,7 @@ impl DesktopApp {
                 view.figure_export_dpi = output.dpi;
             }
         }
+        self.dock_tabs = settings.dock_tabs.clone();
         self.figure_outputs = settings.figure_outputs;
         crate::i18n::set_language(self.language);
         self.settings_path = Some(path);
@@ -258,6 +289,12 @@ impl DesktopApp {
     /// Saves the runner choice (runtime, model, effort).
     pub(super) fn save_runner(&mut self) {
         self.settings_changes.runner = true;
+        self.save_settings();
+    }
+
+    /// 오류 표시 색 was confirmed in the options dialog: it is written with the other window settings.
+    pub(super) fn save_error_indicator(&mut self) {
+        self.settings_changes.error_indicator = true;
         self.save_settings();
     }
 
@@ -299,6 +336,9 @@ impl DesktopApp {
             if changes.language {
                 settings.language = self.language.code().to_owned();
             }
+            if changes.error_indicator {
+                settings.error_indicator = super::workbook::error_check::indicator_setting();
+            }
             for artifact_id in changes.figure_profiles.union(&changes.figure_dpis) {
                 let Some(mine) = self.figure_outputs.get(artifact_id) else { continue };
                 let saved = settings.figure_outputs.entry(artifact_id.clone()).or_insert_with(|| mine.clone());
@@ -307,6 +347,11 @@ impl DesktopApp {
                 }
                 if changes.figure_dpis.contains(artifact_id) {
                     saved.dpi = mine.dpi;
+                }
+            }
+            for key in &changes.dock_tabs {
+                if let Some(tab) = self.dock_tabs.get(key) {
+                    settings.dock_tabs.insert(key.clone(), tab.clone());
                 }
             }
             settings.seen_store_backups.extend(self.home.workspace_info.seen_backups.iter().cloned());
@@ -332,6 +377,16 @@ impl DesktopApp {
         self.settings_changes.figure_profiles.insert(artifact_id.to_owned());
         self.settings_changes.figure_dpis.insert(artifact_id.to_owned());
         self.figure_outputs.insert(artifact_id.to_owned(), output);
+        self.save_settings();
+    }
+
+    /// Keeps the tab `tab` ("properties", "activity", "layers", "tools", "ai") that `side` ("left" or "right") shows for the
+    /// active document's kind, and writes it. Nothing is kept without an active document.
+    pub(super) fn remember_dock_tab(&mut self, side: &str, tab: &str) {
+        let Some(kind) = self.active.as_ref().map(|item| item.kind) else { return };
+        let key = dock_key(side, kind);
+        self.dock_tabs.insert(key.clone(), tab.to_owned());
+        self.settings_changes.dock_tabs.insert(key);
         self.save_settings();
     }
 
@@ -365,6 +420,8 @@ mod tests {
             seen_store_backups: ["backups/a.db".to_owned()].into_iter().collect(),
             language: "en".into(),
             figure_outputs: [("fig".to_owned(), FigureOutput { profile: Some("high_res_print".into()), dpi: 600 })].into_iter().collect(),
+            dock_tabs: [("right.canvas".to_owned(), "activity".to_owned())].into_iter().collect(),
+            error_indicator: "#FF0000".into(),
         };
         store(&path, &settings).expect("written");
         assert_eq!(load(&path), settings);

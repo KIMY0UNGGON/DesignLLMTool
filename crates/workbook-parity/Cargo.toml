@@ -1,0 +1,14 @@
+[package]
+name = "designllm-workbook-parity"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Parity export tool for X5-E: writes the workbook layout of xlsx files as PDF for comparison with Excel's own PDF output.
+[dependencies]
+designllm-contracts.workspace = true
+designllm-render.workspace = true
+designllm-xlsx.workspace = true
+designllm-workbook-render = { path = "../workbook-render" }
+serde_json.workspace = true

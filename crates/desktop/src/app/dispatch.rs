@@ -13,7 +13,7 @@ use designllm_contracts::{
 use eframe::egui::{Context, Pos2, Rect};
 use serde_json::{json, Value};
 
-use super::{board::LeftTab, properties::TokenChangeBaseline, DesktopApp, FigureForm, PendingAction};
+use super::{board::{LeftTab, RightTab}, properties::TokenChangeBaseline, DesktopApp, FigureForm, PendingAction};
 use crate::commands::{self, CommandSpec, COMMANDS};
 #[path = "slides_theme.rs"] mod slides_theme;
 
@@ -149,6 +149,7 @@ fn style_copy_patch(style: &Style) -> StylePatch {
         (StyleField::Strikethrough, style.strikethrough.is_some()),
         (StyleField::StrokeStart, style.stroke_start.is_some()),
         (StyleField::StrokeEnd, style.stroke_end.is_some()),
+        (StyleField::Baseline, style.baseline.is_some()),
     ] {
         if !present {
             clear.insert(field);
@@ -177,6 +178,7 @@ fn style_copy_patch(style: &Style) -> StylePatch {
         stroke_join: style.stroke_join,
         underline: style.underline,
         strikethrough: style.strikethrough,
+        baseline: style.baseline,
         stroke_start: style.stroke_start,
         stroke_end: style.stroke_end,
         clear,
@@ -278,6 +280,9 @@ impl DesktopApp {
 
     /// Checks the arguments against the command's schema, then runs it.
     pub(super) fn invoke(&mut self, id: &str, args: Value) -> Result<(), String> {
+        if id == "web.preview" {
+            return Err("웹 작업물을 열면 본창에 바로 표시됩니다.".into());
+        }
         let spec = commands::find(id).ok_or_else(|| format!("알 수 없는 명령: {id}"))?;
         if !self.command_enabled_for_current_kind(id) {
             return Err(self.web_runtime_refusal(id).unwrap_or("현재 작업물에서는 사용할 수 없는 명령입니다").into());
@@ -355,6 +360,15 @@ impl DesktopApp {
         self.handle_nudge_keys(ctx);
         let typing = ctx.wants_keyboard_input();
         for spec in COMMANDS {
+            if spec.id == "select.clear" && self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                continue;
+            }
+            if matches!(spec.id, "edit.copy" | "edit.paste") && self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                continue;
+            }
+            if spec.id == "edit.delete" && self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                continue;
+            }
             if !self.command_enabled_for_current_kind(spec.id) {
                 continue;
             }
@@ -833,6 +847,67 @@ impl DesktopApp {
                 }
                 Ok(())
             }
+            "nav.toggle_ribbon" => {
+                let view = self.view();
+                view.ribbon_open = !view.ribbon_open;
+                Ok(())
+            }
+            "workbook.copy" | "workbook.cut" | "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats" => self.workbook_clipboard_command(id),
+            "workbook.add_sheet" => self.add_workbook_sheet(args),
+            "workbook.rename_sheet" | "workbook.delete_sheet" | "workbook.hide_sheet" | "workbook.unhide_sheet" => self.workbook_sheet_command(id, args),
+            "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.clear_contents" | "workbook.clear_all" | "workbook.clear_formats" | "workbook.sort_ascending" | "workbook.sort_descending" => self.workbook_edit_command(id),
+            "workbook.indent_increase" | "workbook.indent_decrease" | "workbook.underline_double" => self.workbook_indent_command(id), "workbook.calc_mode_automatic" | "workbook.calc_mode_auto_except_tables" | "workbook.calc_mode_manual" | "workbook.calc_now" | "workbook.calc_sheet" => self.workbook_calc_command(id),
+            id if super::workbook::x5g::handles(id) => self.workbook_x5g_command(id, &args),
+            "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.filter_toggle" | "workbook.filter_apply" | "workbook.filter_clear" | "workbook.filter_reapply" | "workbook.filter_sort" => self.workbook_filter_command(id, &args),
+            "workbook.border_all" | "workbook.border_outside" | "workbook.border_none" | "workbook.border_bottom" | "workbook.border_top" | "workbook.border_left" | "workbook.border_right" | "workbook.border_thick_outside" => self.workbook_border_command(id),
+            "workbook.number_format" | "workbook.percent_style" | "workbook.comma_style" | "workbook.decimal_increase" | "workbook.decimal_decrease" => self.workbook_number_command(id, args),
+            "workbook.font_family" | "workbook.font_size" | "workbook.font_grow" | "workbook.font_shrink"
+            | "workbook.bold" | "workbook.italic" | "workbook.underline" | "workbook.strikethrough"
+            | "workbook.fill_color" | "workbook.font_color" => self.workbook_font_command(id, args),
+            "workbook.align_top" | "workbook.align_middle" | "workbook.align_bottom" | "workbook.align_left" | "workbook.align_center" | "workbook.align_right"
+            | "workbook.wrap_text" | "workbook.merge_center" | "workbook.merge_across" | "workbook.merge_cells" | "workbook.unmerge" => self.workbook_alignment_command(id),
+            "workbook.insert_rows" | "workbook.delete_rows" | "workbook.insert_columns" | "workbook.delete_columns" | "workbook.insert_cells_right" | "workbook.insert_cells_down" | "workbook.delete_cells_left" | "workbook.delete_cells_up"
+            | "workbook.row_height" | "workbook.column_width" | "workbook.hide_rows" | "workbook.unhide_rows" | "workbook.hide_columns" | "workbook.unhide_columns" => self.workbook_cell_command(id, args),
+            "workbook.page_margins" | "workbook.page_orientation" | "workbook.page_size" | "workbook.page_print_area" | "workbook.page_print_area_clear"
+            | "workbook.page_print_titles" | "workbook.page_print_titles_clear" | "workbook.page_break_insert" | "workbook.page_break_remove" | "workbook.page_break_reset"
+            | "workbook.page_scale" | "workbook.page_fit" | "workbook.page_print_gridlines" | "workbook.page_print_headings" => self.workbook_page_command(id, args),
+            "workbook.cf_manage" | "workbook.cf_new" | "workbook.cf_add" | "workbook.cf_edit" | "workbook.cf_delete" | "workbook.cf_move" | "workbook.cf_clear" => self.workbook_cf_command(id, args),
+            "workbook.dv_open" | "workbook.dv_set" | "workbook.dv_clear" | "workbook.dv_circles" => self.workbook_dv_command(id, args),
+            "workbook.data_dialog_open" | "workbook.dedupe_run" | "workbook.sort_run" | "workbook.subtotal_run" | "workbook.text_to_columns_run"
+            | "workbook.outline_group" | "workbook.outline_levels" | "workbook.protect_sheet_run" | "workbook.unprotect_sheet_run"
+            | "workbook.protect_workbook_run" | "workbook.unprotect_workbook_run" => self.data_tools_command(id, args),
+            "workbook.error_check_options" => self.workbook_error_command(id),
+            "workbook.evaluate_formula_dialog" => self.workbook_evaluate_command(id),
+            "workbook.name_use" => self.workbook_name_use_command(id, args),
+            "workbook.function_insert_dialog" | "workbook.function_insert" => self.workbook_function_command(id, args),
+            "workbook.audit_precedents" | "workbook.audit_dependents" | "workbook.audit_remove_precedents" | "workbook.audit_remove_dependents" | "workbook.audit_remove_all" => self.workbook_audit_command(id),
+            "workbook.name_manage" | "workbook.name_new" | "workbook.name_from_selection" | "workbook.name_add" | "workbook.name_edit" | "workbook.name_delete" | "workbook.name_create" => self.workbook_names_command(id, args),
+            "workbook.pivot_new" | "workbook.pivot_create" | "workbook.pivot_fields" | "workbook.pivot_refresh" | "workbook.pivot_refresh_all"
+            | "workbook.pivot_set_spec" | "workbook.pivot_set_source" | "workbook.pivot_delete" => self.workbook_pivot_command(id, args),
+            "workbook.page_preview" => self.open_print_preview(),
+            "workbook.page_break_preview" => self.set_page_break_preview(args),
+            "nav.ribbon_tab" => {
+                let tab = super::ribbon::Tab::parse(text(args, "tab").unwrap_or(""))?;
+                if tab == super::ribbon::Tab::Insert && self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::WebCode) {
+                    return Err("웹 코드에는 삽입 탭이 없습니다".into());
+                }
+                if tab == super::ribbon::Tab::PageLayout && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                    return Err("통합 문서에만 페이지 레이아웃 탭이 있습니다".into());
+                }
+                if tab == super::ribbon::Tab::Formulas && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                    return Err("통합 문서에만 수식 탭이 있습니다".into());
+                }
+                if tab == super::ribbon::Tab::Data && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                    return Err("통합 문서에만 데이터 탭이 있습니다".into());
+                }
+                if tab == super::ribbon::Tab::Review && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                    return Err("통합 문서에만 검토 탭이 있습니다".into());
+                }
+                let view = self.view();
+                view.ribbon_tab = tab;
+                view.ribbon_open = true;
+                Ok(())
+            }
             "nav.toggle_left" => {
                 let open = self.view_ref().left_open;
                 self.view().left_open = !open;
@@ -853,6 +928,31 @@ impl DesktopApp {
             "nav.ai" => {
                 self.view().left_tab = LeftTab::Ai;
                 self.view().left_open = true;
+                Ok(())
+            }
+            "view.left_tab" => {
+                let tab = match text(args, "tab").and_then(LeftTab::from_name) {
+                    // The toolbox tab is a canvas's or a slide deck's (68g); elsewhere there is none to show.
+                    Some(LeftTab::Tools) if !self.toolbox_shown() => return Err("도구 탭은 캔버스와 슬라이드에만 있습니다".into()),
+                    Some(tab) => tab,
+                    None => return Err("알 수 없는 왼쪽 탭입니다".into()),
+                };
+                self.pick_left_tab(tab);
+                Ok(())
+            }
+            "view.right_tab" => {
+                let tab = match text(args, "tab").and_then(RightTab::from_name) {
+                    Some(tab) => tab,
+                    None => return Err("알 수 없는 오른쪽 탭입니다".into()),
+                };
+                // The properties belong to a document's selection; a workbook has none. The feed exists while 작업 과정 보기 is on.
+                if tab == RightTab::Properties && self.active.as_ref().is_some_and(|item| item.kind.is_workbook()) {
+                    return Err("이 문서에는 속성 탭이 없습니다".into());
+                }
+                if tab == RightTab::Activity && !self.live.enabled {
+                    return Err("작업 기록 탭은 작업 과정 보기를 켠 뒤에 있습니다".into());
+                }
+                self.pick_right_tab(tab);
                 Ok(())
             }
             "nav.tab" => {
@@ -907,15 +1007,22 @@ impl DesktopApp {
                 Ok(())
             }
             // View.
+            "view.live_view" => self.live.toggle(),
             "view.zoom_in" | "view.zoom_out" | "view.zoom_100" | "view.zoom_set" | "view.zoom_fit" | "view.zoom_selection" => {
                 let Some(rect) = self.board_rect else {
                     return Ok(());
                 };
+                let workbook = self.active.as_ref().is_some_and(|a| a.kind.is_workbook());
                 match id {
+                    "view.zoom_in" if workbook => self.set_zoom(rect, (self.view_ref().zoom + 0.1).clamp(0.1, 4.0)),
+                    "view.zoom_out" if workbook => self.set_zoom(rect, (self.view_ref().zoom - 0.1).clamp(0.1, 4.0)),
                     "view.zoom_in" => self.zoom_about(rect, rect.center(), 1.25),
                     "view.zoom_out" => self.zoom_about(rect, rect.center(), 0.8),
                     "view.zoom_100" => self.set_zoom(rect, 1.0),
-                    "view.zoom_set" => self.set_zoom(rect, (number(args, "percent").unwrap_or(100.0) / 100.0) as f32),
+                    "view.zoom_set" => {
+                        let zoom = (number(args, "percent").unwrap_or(100.0) / 100.0) as f32;
+                        self.set_zoom(rect, if workbook { zoom.clamp(0.1, 4.0) } else { zoom });
+                    }
                     "view.zoom_fit" => {
                         self.view().fitted = false;
                     }
@@ -970,6 +1077,15 @@ impl DesktopApp {
             // History.
             "edit.undo" => self.history(false),
             "edit.redo" => self.history(true),
+            // Find and replace: the popover opens on the field the command names.
+            "edit.find" => {
+                self.find_replace_focus = Some(super::replace_all::FindField::Find);
+                Ok(())
+            }
+            "edit.replace" => {
+                self.find_replace_focus = Some(super::replace_all::FindField::Replace);
+                Ok(())
+            }
             // Node operations.
             "edit.delete" => {
                 let ids = self.delete_targets()?;
@@ -995,6 +1111,29 @@ impl DesktopApp {
                     _ => 0,
                 };
                 self.change(vec![Operation::SetZOrder { node_id: node.id, index: index as u32 }], &[Intent::Content])
+            }
+            "props.rotate_right" | "props.rotate_left" | "props.flip_horizontal" | "props.flip_vertical" => {
+                let artifact = self.artifact.as_ref().ok_or("회전할 대상을 고르세요")?;
+                let operations: Vec<Operation> = self
+                    .selected_ids()
+                    .iter()
+                    .filter_map(|node_id| super::doc_tree::find_node(artifact, node_id))
+                    .map(|node| {
+                        let degrees = node.ext.rotation_millidegrees.unwrap_or(0);
+                        let (flip_h, flip_v) = (node.ext.flip_h, node.ext.flip_v);
+                        let (rotation, flip_h, flip_v) = match id {
+                            "props.rotate_right" => ((degrees + 90_000).rem_euclid(360_000), flip_h, flip_v),
+                            "props.rotate_left" => ((degrees + 270_000).rem_euclid(360_000), flip_h, flip_v),
+                            "props.flip_horizontal" => (degrees, !flip_h, flip_v),
+                            _ => (degrees, flip_h, !flip_v),
+                        };
+                        Operation::SetNodeTransform { node_id: node.id.clone(), rotation_millidegrees: (rotation != 0).then_some(rotation), flip_h, flip_v }
+                    })
+                    .collect();
+                if operations.is_empty() {
+                    return Err("회전할 대상을 고르세요".into());
+                }
+                self.change(operations, &[Intent::Design])
             }
             "layer.move" => {
                 let node_id = text(args, "node_id").unwrap_or_default().to_owned();
@@ -1193,6 +1332,8 @@ impl DesktopApp {
                     blur: (number(args, "blur").unwrap_or(12.0) * scale).round() as i64,
                     spread: (number(args, "spread").unwrap_or(0.0) * scale).round() as i64,
                     color: shadow_color(text(args, "color").unwrap_or("#101622"), number(args, "opacity")),
+                    direction_60000ths: None,
+                    distance_emu: None,
                 };
                 self.style_change(StylePatch { shadows: Some(vec![shadow]), ..Default::default() })
             }
@@ -1202,6 +1343,8 @@ impl DesktopApp {
                     bold: args.get("bold").and_then(Value::as_bool),
                     italic: args.get("italic").and_then(Value::as_bool),
                     strikethrough: args.get("strikethrough").and_then(Value::as_bool),
+                    underline: args.get("underline").and_then(Value::as_bool),
+                    font_family: text(args, "font_family").map(str::to_owned),
                     font_size: number(args, "font_size").map(|pt| (pt * EMU_PER_PT as f64).round() as i64),
                     color: text(args, "color").map(str::to_owned),
                     ..Default::default()
@@ -1392,6 +1535,19 @@ impl DesktopApp {
                 };
                 self.change(vec![Operation::SetPageSize { page_id, size }], &[Intent::Design])
             }
+            "slide.set_layout" => {
+                let (_, page_id) = self.current_page_id().ok_or("페이지를 고르세요")?;
+                let layout = text(args, "layout").ok_or("레이아웃을 고르세요")?.to_owned();
+                // Only a layout the deck lists is applied. The refusal is returned here, before any change is queued.
+                let listed = match self.artifact.as_ref().map(|artifact| &artifact.body) {
+                    Some(designllm_contracts::ArtifactBody::Slides(document)) => document.base_layouts.iter().any(|known| known.part == layout),
+                    _ => false,
+                };
+                if !listed {
+                    return Err("이 덱에 없는 레이아웃입니다".into());
+                }
+                self.change(vec![Operation::SetPageLayout { page_id, layout }], &[Intent::Content])
+            }
             "props.rename_page" => {
                 let (_, page_id) = self.current_page_id().ok_or("페이지를 고르세요")?;
                 let name = text(args, "name").unwrap_or_default().to_owned();
@@ -1564,10 +1720,6 @@ impl DesktopApp {
                 self.apply_export_losses();
                 Ok(())
             }
-            "web.preview" => {
-                self.start_materialized_web_preview();
-                Ok(())
-            }
             // Home.
             "home.create" => self.create_from_home_command(args),
             "home.view" => {
@@ -1633,7 +1785,7 @@ impl DesktopApp {
                     return Ok(());
                 }
                 let preset = text(args, "preset").unwrap_or_default().to_owned();
-                if !preset.is_empty() && designllm_contracts::frame_preset(&preset).is_none()
+                if !(self.home.tile == "document" && matches!(preset.as_str(), "hwp_a4" | "hwpx_a4")) && !preset.is_empty() && designllm_contracts::frame_preset(&preset).is_none()
                     && super::home::custom_size(&preset).is_none()
                     && !(matches!(self.home.tile.as_str(), "figure" | "diagram") && designllm_contracts::figure_rules::figure_output_profile(&preset).is_some()) {
                     return Err("없는 크기입니다".into());
@@ -1709,7 +1861,7 @@ impl DesktopApp {
         self.add_node(kind, at)
     }
 
-    fn current_page_id(&self) -> Option<(usize, designllm_contracts::Id)> {
+    pub(super) fn current_page_id(&self) -> Option<(usize, designllm_contracts::Id)> {
         let index = self.view_ref().page_index as usize;
         let artifact = self.artifact.as_ref()?;
         match &artifact.body {
@@ -1952,7 +2104,8 @@ impl DesktopApp {
             || patch.stroke_cap.is_some()
             || patch.stroke_join.is_some()
             || patch.underline.is_some()
-            || patch.strikethrough.is_some();
+            || patch.strikethrough.is_some()
+            || patch.baseline.is_some();
         if !supports_effects {
             if has_effects {
                 return Err("대상 작업물이 복사한 효과나 글꼴 속성을 지원하지 않습니다".into());
@@ -1966,7 +2119,7 @@ impl DesktopApp {
                 let mut patch = patch.clone();
                 let target_fields = node.style.non_default_v12_fields();
                 patch.clear.retain(|field| target_fields.contains(field));
-                let text_only_clears = [StyleField::FontWeight, StyleField::Underline, StyleField::Strikethrough];
+                let text_only_clears = [StyleField::FontWeight, StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline];
                 if !patch.clear.is_empty() && !supports_effects {
                     return Err("대상 작업물에서 기존 효과를 지울 수 없습니다".into());
                 }

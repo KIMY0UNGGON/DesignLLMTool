@@ -953,7 +953,7 @@ mod tests {
     }
 
     fn shadowed(id: &str, blur_px: i64, color: &str) -> Node {
-        node(id, NodeKind::Rectangle, "", Style { stroke_width: 0, shadows: vec![Shadow { x: 0, y: 0, blur: px(blur_px), spread: 0, color: color.into() }], ..Style::default() })
+        node(id, NodeKind::Rectangle, "", Style { stroke_width: 0, shadows: vec![Shadow { x: 0, y: 0, blur: px(blur_px), spread: 0, color: color.into(), direction_60000ths: None, distance_emu: None }], ..Style::default() })
     }
 
     /// One 1920 x 1080 px page with the given nodes.
@@ -1300,7 +1300,7 @@ mod tests {
         use crate::{FillRule, PathCommand, PathSpec};
         let frames = BTreeMap::from([("item".to_owned(), rect(0, 0, 1920, 1080))]);
         let mut style = purple("#7C3AED", "#4338CA");
-        style.shadows.push(Shadow { x: 0, y: 0, blur: px(40), spread: 0, color: "#000000".into() });
+        style.shadows.push(Shadow { x: 0, y: 0, blur: px(40), spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None });
         for kind in [NodeKind::Rectangle, NodeKind::Ellipse] {
             let found = codes(&pages(vec![node("item", kind, "", style.clone())]), &frames);
             assert!(found.contains(&FILL_STOCK_GRADIENT.to_owned()));
@@ -1330,7 +1330,7 @@ mod tests {
             NodeKind::Rectangle,
             "",
             Style {
-                shadows: vec![Shadow { x: 0, y: 0, blur: px(40), spread: 0, color: "#00000080".into() }],
+                shadows: vec![Shadow { x: 0, y: 0, blur: px(40), spread: 0, color: "#00000080".into(), direction_60000ths: None, distance_emu: None }],
                 opacity_milli: Some(400),
                 ..Style::default()
             },
@@ -1655,7 +1655,7 @@ mod tests {
     }
 
     fn with_shadow(id: &str, x: i64, y: i64, blur: i64, color: &str) -> Node {
-        node(id, NodeKind::Rectangle, "", Style { fill: "#FFFFFF".into(), stroke_width: 0, shadows: vec![Shadow { x: px(x), y: px(y), blur: px(blur), spread: 0, color: color.into() }], ..Style::default() })
+        node(id, NodeKind::Rectangle, "", Style { fill: "#FFFFFF".into(), stroke_width: 0, shadows: vec![Shadow { x: px(x), y: px(y), blur: px(blur), spread: 0, color: color.into(), direction_60000ths: None, distance_emu: None }], ..Style::default() })
     }
 
     fn count(nodes: Vec<Node>, frames: Vec<(&str, Rect)>, code: &str) -> usize {

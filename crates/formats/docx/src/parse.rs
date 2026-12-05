@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use designllm_contracts::{
-    new_id, sha256, AssetRef, Diagnostic, DltError, DltResult, FlowBlock, FlowDocument, Id, NodeKind, PageSetup, Paragraph,
-    ParagraphFormat, Rect, Section, Size, Style, Table, TableCell, TextRun,
+    new_id, sha256, AssetRef, CellPadding, Columns, Diagnostic, DltError, DltResult, FlowBlock, FlowDocument, Id, NodeKind, PageSetup, Paragraph,
+    ParagraphFormat, ParagraphList, Rect, Section, SectionBreak, Size, Style, Table, TableCell, TextRun,
 };
 use designllm_contracts::page_losses::{PAGE_BACKGROUND_NOT_RENDERED, PAGE_BORDER_NOT_RENDERED};
 use roxmltree::Node;
@@ -17,7 +17,9 @@ use serde_json::Value;
 use designllm_package::xml::direct_text;
 
 use crate::diag;
-use crate::model::{self, Rec, Records};
+use crate::header_footer::field_token;
+use crate::model::{self, LevelIndents, ListRef, Rec, Records};
+use crate::numbering::{marker_of, Numbering};
 use crate::props::{ParaProps, RunProps};
 use crate::styles::StyleTable;
 use crate::tree::{self, elements, is_ns, is_w, qkey, w_attr, w_text, Tree, NS_A, NS_M, NS_MC, NS_PIC, NS_R, NS_WP};
@@ -41,7 +43,6 @@ const NS_V: &str = "urn:schemas-microsoft-com:vml";
 pub struct SectBreak {
     pub setup: PageSetup,
     pub path: Vec<usize>,
-    pub has_header_footer: bool,
     pub has_page_borders: bool,
 }
 
@@ -94,18 +95,40 @@ pub fn parse_document(
         .enumerate()
         .find(|(_, n)| is_w(*n, "body"))
         .ok_or_else(|| tree::malformed("w:body is missing"))?;
+    // A numbering part that cannot be read leaves its lists out (the file keeps them), and the document says so.
+    let (numbering, numbering_diagnostic) = match Numbering::parse(read_part("word/numbering.xml").as_deref()) {
+        Ok(numbering) => (numbering, None),
+        Err(error) => (
+            Numbering::default(),
+            Some(diag::info(
+                diag::NUMBERING_MALFORMED,
+                format!("word/numbering.xml cannot be read, its lists are not shown: {}", error.message),
+                None,
+            )),
+        ),
+    };
     let mut parser = Parser {
         styles,
         rels,
         read_part,
         records: Records::new(),
         atoms: BTreeMap::new(),
+        footnote_refs: 0,
+        endnote_refs: 0,
+        current_note: None,
+        note_numbers: BTreeMap::new(),
         canon_by_path: BTreeMap::new(),
         section_by_path: BTreeMap::new(),
         diagnostics: Vec::new(),
         image_bytes: BTreeMap::new(),
         pictures: BTreeMap::new(),
+        part_mode: false,
+        part_left: BTreeMap::new(),
+        numbering: &numbering,
     };
+    if let Some(found) = numbering_diagnostic {
+        parser.diagnostics.push(found);
+    }
     if elements(root).into_iter().any(|n| is_w(n, "background") && paints_background(n)) {
         parser.diagnostics.push(diag::info(
             PAGE_BACKGROUND_NOT_RENDERED,
@@ -115,8 +138,12 @@ pub fn parse_document(
     }
     let sections = parser.parse_body(&tree, body, vec![body_index])?;
     let style_map: BTreeMap<String, Style> = styles.styles.keys().map(|id| (id.clone(), styles.model_style(id))).collect();
+    let mut document = FlowDocument { sections, styles: style_map };
+    // Provisional pitch of an automatic multiple (percent of the font size); `pitch` sets it from the natural line height
+    // when the document is opened or laid out.
+    designllm_flow::tree::for_each_paragraph_mut(&mut document, designllm_flow::line_spacing::refresh_pitch);
     Ok(Parsed {
-        document: FlowDocument { sections, styles: style_map },
+        document,
         records: parser.records,
         atoms: parser.atoms,
         canon_by_path: parser.canon_by_path,
@@ -125,6 +152,197 @@ pub fn parse_document(
         image_bytes: parser.image_bytes,
         pictures: parser.pictures,
     })
+}
+
+/// The blocks of a header or footer part (`w:hdr` or `w:ftr`) for the layout in [`crate::header_footer`].
+pub struct PartBlocks {
+    pub blocks: Vec<FlowBlock>,
+    /// Left indent (EMU) of each paragraph that has one, by its id; the flow layout takes it as side data.
+    pub left_indents: BTreeMap<Id, i64>,
+    /// False when a block or a diagnostic shows content the preview does not draw in full.
+    pub drawable: bool,
+}
+
+/// Parses a header or footer part. `rels` maps the relationship ids of the document part, as for [`parse_document`].
+pub fn parse_part(
+    part_bytes: &[u8],
+    styles: &StyleTable,
+    rels: &BTreeMap<String, String>,
+    read_part: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> DltResult<PartBlocks> {
+    let tree = Tree::parse(part_bytes)?;
+    // A header or footer part has no numbering part of its own: its lists take the document's numbering as it is read
+    // with the document (the lists of a header are kept in the file and not drawn with a marker).
+    let numbering = Numbering::parse(read_part("word/numbering.xml").as_deref()).unwrap_or_default();
+    let mut parser = Parser {
+        styles,
+        rels,
+        read_part,
+        records: Records::new(),
+        atoms: BTreeMap::new(),
+        footnote_refs: 0,
+        endnote_refs: 0,
+        current_note: None,
+        note_numbers: BTreeMap::new(),
+        canon_by_path: BTreeMap::new(),
+        section_by_path: BTreeMap::new(),
+        diagnostics: Vec::new(),
+        image_bytes: BTreeMap::new(),
+        pictures: BTreeMap::new(),
+        part_mode: true,
+        part_left: BTreeMap::new(),
+        numbering: &numbering,
+    };
+    let mut blocks = Vec::new();
+    let mut drawable = true;
+    for child in elements(tree.root()) {
+        if is_w(child, "p") {
+            let (block, _) = parser.parse_paragraph(&tree, child, Vec::new())?;
+            blocks.push(block);
+        } else if is_w(child, "tbl") {
+            blocks.push(parser.parse_table(&tree, child, Vec::new())?);
+        } else {
+            drawable = false;
+            blocks.push(parser.opaque_block(&tree, child, Vec::new()));
+        }
+    }
+    Ok(PartBlocks { blocks, left_indents: parser.part_left, drawable: drawable && parser.diagnostics.is_empty() })
+}
+
+/// One note of a footnotes or endnotes part: its key (`f<id>` for a footnote, `e<id>` for an endnote) and its blocks.
+pub(crate) struct NoteBody {
+    pub(crate) key: String,
+    pub(crate) blocks: Vec<FlowBlock>,
+}
+
+/// Parses the notes of a footnotes or endnotes part. `numbers` maps a note key to the number its mark shows (the number of its
+/// reference in the body). Word's separator notes are left out.
+pub(crate) fn parse_note_part(
+    part_bytes: &[u8],
+    styles: &StyleTable,
+    rels: &BTreeMap<String, String>,
+    read_part: &dyn Fn(&str) -> Option<Vec<u8>>,
+    numbers: &BTreeMap<String, String>,
+) -> DltResult<Vec<NoteBody>> {
+    let tree = Tree::parse(part_bytes)?;
+    let numbering = Numbering::parse(read_part("word/numbering.xml").as_deref()).unwrap_or_default();
+    let mut parser = Parser {
+        styles,
+        rels,
+        read_part,
+        records: Records::new(),
+        atoms: BTreeMap::new(),
+        footnote_refs: 0,
+        endnote_refs: 0,
+        canon_by_path: BTreeMap::new(),
+        section_by_path: BTreeMap::new(),
+        diagnostics: Vec::new(),
+        image_bytes: BTreeMap::new(),
+        pictures: BTreeMap::new(),
+        part_mode: true,
+        part_left: BTreeMap::new(),
+        numbering: &numbering,
+        current_note: None,
+        note_numbers: numbers.clone(),
+    };
+    let mut notes = Vec::new();
+    for note in elements(tree.root()) {
+        let prefix = if is_w(note, "footnote") {
+            "f"
+        } else if is_w(note, "endnote") {
+            "e"
+        } else {
+            continue;
+        };
+        if matches!(w_attr(note, "type"), Some("separator" | "continuationSeparator" | "continuationNotice")) {
+            continue;
+        }
+        let Some(id) = w_attr(note, "id") else { continue };
+        let key = format!("{prefix}{id}");
+        parser.current_note = Some(key.clone());
+        let mut blocks = Vec::new();
+        for child in elements(note) {
+            if is_w(child, "p") {
+                let (block, _) = parser.parse_paragraph(&tree, child, Vec::new())?;
+                blocks.push(block);
+            } else if is_w(child, "tbl") {
+                blocks.push(parser.parse_table(&tree, child, Vec::new())?);
+            }
+        }
+        notes.push(NoteBody { key, blocks });
+    }
+    Ok(notes)
+}
+
+/// What a field result run shows in a header or footer part: the field's placeholder, or nothing for a later run of
+/// the same result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldMark {
+    Show(&'static str),
+    Hide,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FldChar {
+    Begin,
+    Separate,
+    End,
+}
+
+fn fld_char_kind(run: Node<'_, '_>) -> Option<FldChar> {
+    let kind = elements(run).into_iter().find(|c| is_w(*c, "fldChar")).and_then(|c| w_attr(c, "fldCharType"))?;
+    match kind {
+        "begin" => Some(FldChar::Begin),
+        "separate" => Some(FldChar::Separate),
+        "end" => Some(FldChar::End),
+        _ => None,
+    }
+}
+
+/// The instruction text of a run (its `w:instrText` elements).
+fn instr_text(run: Node<'_, '_>) -> String {
+    elements(run).into_iter().filter(|c| is_w(*c, "instrText")).map(|c| c.text().unwrap_or_default().to_string()).collect()
+}
+
+/// Marks the result runs of complex `PAGE`, `NUMPAGES` and `SECTIONPAGES` fields among a paragraph's children (by child
+/// index): the first result run with text shows the placeholder and the later ones are hidden. Other fields keep their
+/// cached result.
+fn field_marks(kids: &[Node<'_, '_>]) -> BTreeMap<usize, FieldMark> {
+    let mut marks = BTreeMap::new();
+    let mut instruction: Option<String> = None;
+    let mut result: Option<(&'static str, bool)> = None;
+    for (index, child) in kids.iter().enumerate() {
+        if !is_w(*child, "r") {
+            continue;
+        }
+        match fld_char_kind(*child) {
+            Some(FldChar::Begin) => {
+                instruction = Some(String::new());
+                result = None;
+                continue;
+            }
+            Some(FldChar::Separate) => {
+                result = instruction.take().and_then(|text| field_token(&text)).map(|token| (token, false));
+                continue;
+            }
+            Some(FldChar::End) => {
+                instruction = None;
+                result = None;
+                continue;
+            }
+            None => {}
+        }
+        if let Some(text) = instruction.as_mut() {
+            text.push_str(&instr_text(*child));
+        } else if let Some((token, shown)) = result.as_mut() {
+            if elements(*child).into_iter().any(|c| is_w(c, "t")) {
+                let mark = if *shown { FieldMark::Hide } else { FieldMark::Show(*token) };
+                marks.insert(index, mark);
+                *shown = true;
+            }
+        }
+    }
+    marks
 }
 
 struct Parser<'a> {
@@ -138,6 +356,19 @@ struct Parser<'a> {
     diagnostics: Vec<Diagnostic>,
     image_bytes: BTreeMap<String, (String, Vec<u8>)>,
     pictures: BTreeMap<Vec<usize>, OriginalPicture>,
+    /// Set by `parse_part`: field results show their page value, and paragraphs keep their left indent.
+    part_mode: bool,
+    part_left: BTreeMap<Id, i64>,
+    /// The lists of the document (`word/numbering.xml`); none for a header or footer part.
+    numbering: &'a Numbering,
+    /// Footnote references read so far, in document order: each one shows its number (Word numbers them in order).
+    footnote_refs: u32,
+    /// Endnote references read so far, in document order: each one shows its lower-case Roman numeral.
+    endnote_refs: u32,
+    /// The note being read (`f<id>` or `e<id>`, see [`parse_note_part`]): the mark that opens it shows its number.
+    current_note: Option<String>,
+    /// The number each note shows, by note key: the number of its reference in the body.
+    note_numbers: BTreeMap<String, String>,
 }
 
 /// Page setup from a `w:sectPr`. Missing values take the contract defaults (A4, 20 mm margins).
@@ -166,13 +397,50 @@ fn setup_from(sect: Node<'_, '_>) -> PageSetup {
             if let Some(v) = get("bottom") {
                 setup.margin_bottom = v;
             }
+        } else if is_w(child, "type") {
+            setup.section_break = match w_attr(child, "val") {
+                Some("continuous") => SectionBreak::Continuous,
+                Some("evenPage") => SectionBreak::EvenPage,
+                Some("oddPage") => SectionBreak::OddPage,
+                _ => SectionBreak::NextPage,
+            };
+        } else if is_w(child, "cols") {
+            setup.columns = columns_from(child);
         }
     }
     setup
 }
 
-fn has_header_or_footer(sect: Node<'_, '_>) -> bool {
-    elements(sect).into_iter().any(|c| is_w(c, "headerReference") || is_w(c, "footerReference"))
+/// The text columns of a `w:cols` element. Word's defaults: one column; 720 twips between columns when `w:space` is absent;
+/// equal widths unless `w:equalWidth` is off and a `w:col` gives each width.
+fn columns_from(cols: Node<'_, '_>) -> Columns {
+    let emu = |value: Option<&str>| value.and_then(units::parse_int).and_then(|twips| units::twips_to_emu(twips).ok());
+    let count = w_attr(cols, "num").and_then(units::parse_int).unwrap_or(1).clamp(1, 13);
+    if count == 1 {
+        return Columns::default();
+    }
+    let count = count as u32;
+    let on = |value: Option<&str>| matches!(value, Some("1" | "true" | "on"));
+    let explicit_children: Vec<Node<'_, '_>> = elements(cols).into_iter().filter(|c| is_w(*c, "col")).collect();
+    let equal_width = w_attr(cols, "equalWidth").map_or(true, |value| on(Some(value)));
+    let explicit = !equal_width && explicit_children.len() == count as usize;
+    let mut widths = Vec::new();
+    let mut spacings = Vec::new();
+    if explicit {
+        for col in &explicit_children {
+            widths.push(emu(w_attr(*col, "w")).unwrap_or(0));
+            spacings.push(emu(w_attr(*col, "space")).unwrap_or(0));
+        }
+        spacings.pop();
+    }
+    Columns {
+        count,
+        spacing: emu(w_attr(cols, "space")).unwrap_or(720 * 635),
+        equal_width: !explicit,
+        widths,
+        spacings,
+        separator: on(w_attr(cols, "sep")),
+    }
 }
 
 /// Whether the `w:pgBorders` of a `w:sectPr` draws a line on a side of the page (`w:val` other than `none` and `nil`).
@@ -211,7 +479,7 @@ fn is_floating(node: Node<'_, '_>) -> bool {
     })
 }
 
-fn mime_for(part: &str) -> &'static str {
+pub(crate) fn mime_for(part: &str) -> &'static str {
     let ext = part.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {
         "png" => "image/png",
@@ -268,7 +536,7 @@ fn is_plain_run(run: Node<'_, '_>) -> bool {
             continue;
         } else if is_w(child, "br") {
             match w_attr(child, "type") {
-                None | Some("textWrapping") => {}
+                None | Some("textWrapping") | Some("page") => {}
                 Some(_) => return false,
             }
         } else {
@@ -285,6 +553,9 @@ fn plain_run_text(run: Node<'_, '_>) -> String {
             out.push_str(&direct_text(child));
         } else if is_w(child, "tab") {
             out.push('\t');
+        } else if is_w(child, "br") && w_attr(child, "type") == Some("page") {
+            // A page break is a form feed: the layout breaks the page there, and the writer writes the break again.
+            out.push('\u{000C}');
         } else if is_w(child, "br") || is_w(child, "cr") {
             out.push('\n');
         }
@@ -305,6 +576,47 @@ fn contains_object(node: Node<'_, '_>) -> bool {
     })
 }
 
+const NS_WPS: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+
+/// Whether the engine draws the picture or the text box of a run: an inline picture or a floating picture (a `pic`
+/// graphic with a blip), or a floating `wps` shape or text box. VML (`w:pict`) alone is not drawn.
+fn drawn_object(run: Node<'_, '_>) -> bool {
+    run.descendants().filter(|n| is_ns(*n, NS_WP, "inline") || is_ns(*n, NS_WP, "anchor")).any(|object| {
+        let floating = is_ns(object, NS_WP, "anchor");
+        object.descendants().filter(|g| is_ns(*g, NS_A, "graphicData")).any(|graphic| {
+            let picture = graphic.attribute("uri") == Some(NS_PIC) && graphic.descendants().any(|b| is_ns(b, NS_A, "blip"));
+            let shape = floating && graphic.attribute("uri") == Some(NS_WPS) && graphic.descendants().any(|s| is_ns(s, NS_WPS, "wsp"));
+            picture || shape
+        })
+    })
+}
+
+/// The size (EMU) and the asset of the inline picture of a run (a `wp:inline` with a picture) read from the package, for the
+/// flow (`flow::InlinePicture`). `None` when the run has no such picture or its image is missing.
+pub(crate) fn inline_picture_of(run: Node<'_, '_>, rels: &BTreeMap<String, String>, read_part: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<(i64, i64, AssetRef)> {
+    let inline = run.descendants().find(|n| is_ns(*n, NS_WP, "inline"))?;
+    let extent = elements(inline).into_iter().find(|n| is_ns(*n, NS_WP, "extent"))?;
+    let cx = extent.attribute("cx").and_then(units::parse_int)?;
+    let cy = extent.attribute("cy").and_then(units::parse_int)?;
+    if cx <= 0 || cy <= 0 {
+        return None;
+    }
+    let graphic = inline.descendants().find(|n| is_ns(*n, NS_A, "graphicData"))?;
+    if graphic.attribute("uri") == Some(crate::chart::NS_CHART) {
+        return match crate::chart::frame(graphic, rels, read_part)? {
+            crate::chart::Frame::Supported { asset, .. } => Some((cx, cy, asset)),
+            crate::chart::Frame::Unsupported => None,
+        };
+    }
+    if graphic.attribute("uri") != Some(NS_PIC) {
+        return None;
+    }
+    let blip = inline.descendants().find(|n| is_ns(*n, NS_A, "blip"))?;
+    let part = rels.get(blip.attribute((NS_R, "embed"))?)?.clone();
+    let bytes = read_part(&part)?;
+    Some((cx, cy, AssetRef { sha256: sha256(&bytes), mime: mime_for(&part).to_string(), bytes: bytes.len() as u64 }))
+}
+
 fn placeholder_if_empty(text: String) -> String {
     if text.is_empty() {
         OBJECT_CHAR.to_string()
@@ -313,19 +625,40 @@ fn placeholder_if_empty(text: String) -> String {
     }
 }
 
+/// Lower-case Roman numeral of `n` (1 is "i"): the number of an endnote reference.
+fn roman_lower(mut n: u32) -> String {
+    const DIGITS: [(u32, &str); 13] = [
+        (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+    ];
+    let mut out = String::new();
+    for (value, digits) in DIGITS {
+        while n >= value {
+            out.push_str(digits);
+            n -= value;
+        }
+    }
+    out
+}
+
 /// Display text of a protected atom, and the informational diagnostic it carries (code, message).
 fn atom_display(child: Node<'_, '_>) -> (String, Option<(&'static str, String)>) {
     let key = qkey(child);
     let text = w_text(child);
     match key.as_str() {
         "w:r" => {
+            // A page break run is a protected atom: the model keeps it, and the layout breaks the page where it stands (see `page_break`).
+            if crate::page_break::is_break_run(child) {
+                return (placeholder_if_empty(text), None);
+            }
             if child.descendants().any(|n| is_w(n, "drawing") || is_w(n, "pict") || is_w(n, "object")) {
                 let diagnostic = if is_floating(child) {
                     (diag::FLOATING_OBJECT_NOT_RENDERED, "floating picture kept in the package and not drawn".to_string())
                 } else {
                     (diag::INLINE_IMAGE_PLACEHOLDER, "inline picture inside a text paragraph is drawn as a placeholder".to_string())
                 };
-                return (placeholder_if_empty(text), Some(diagnostic));
+                // The run's own text only: the text of a text box sits under its drawing and is not part of the line.
+                let own: String = elements(child).into_iter().filter(|c| is_w(*c, "t")).map(|t| direct_text(t)).collect();
+                return (placeholder_if_empty(own), Some(diagnostic));
             }
             if contains_object(child) {
                 let diagnostic = (diag::PROTECTED_INLINE, "object kept as protected inline content".to_string());
@@ -354,7 +687,8 @@ fn atom_display(child: Node<'_, '_>) -> (String, Option<(&'static str, String)>)
                 .filter(|n| is_ns(*n, NS_MC, "Fallback"))
                 .map(w_text)
                 .find(|t| !t.is_empty());
-            let display = placeholder_if_empty(choice.or(fallback).unwrap_or_default());
+            // A floating object's text is its text box content: the box draws it, the line shows the placeholder only.
+            let display = if is_floating(child) { OBJECT_CHAR.to_string() } else { placeholder_if_empty(choice.or(fallback).unwrap_or_default()) };
             if is_floating(child) {
                 let message = "floating object in mc:AlternateContent kept in the package and not drawn".to_string();
                 return (display, Some((diag::FLOATING_OBJECT_NOT_RENDERED, message)));
@@ -395,6 +729,8 @@ struct TableShape<'n, 'i> {
     /// Per row: the row child index and its cells.
     rows: Vec<(usize, Vec<CellShape<'n, 'i>>)>,
     style: Style,
+    /// The table's default cell margins (`w:tblPr/w:tblCellMar`).
+    margins: CellMargins,
 }
 
 impl<'a> Parser<'a> {
@@ -412,8 +748,8 @@ impl<'a> Parser<'a> {
                     return Err(DltError::unsupported("a body-level w:sectPr must be the last body element"));
                 }
                 let setup = setup_from(child);
-                let (has_hf, has_borders) = (has_header_or_footer(child), has_page_borders(child));
-                let section = self.make_section(setup, std::mem::take(&mut blocks), Some(path), has_hf, has_borders);
+                let has_borders = has_page_borders(child);
+                let section = self.make_section(setup, std::mem::take(&mut blocks), Some(path), has_borders);
                 sections.push(section);
                 closed_by_body_sect = true;
                 continue;
@@ -421,8 +757,8 @@ impl<'a> Parser<'a> {
             if is_w(child, "p") {
                 let (block, section_break) = self.parse_paragraph(t, child, path)?;
                 blocks.push(block);
-                if let Some(SectBreak { setup, path, has_header_footer, has_page_borders }) = section_break {
-                    let section = self.make_section(setup, std::mem::take(&mut blocks), Some(path), has_header_footer, has_page_borders);
+                if let Some(SectBreak { setup, path, has_page_borders }) = section_break {
+                    let section = self.make_section(setup, std::mem::take(&mut blocks), Some(path), has_page_borders);
                     sections.push(section);
                 }
             } else if is_w(child, "tbl") {
@@ -439,25 +775,18 @@ impl<'a> Parser<'a> {
             }
         }
         if !closed_by_body_sect {
-            let section = self.make_section(PageSetup::default(), blocks, None, false, false);
+            let section = self.make_section(PageSetup::default(), blocks, None, false);
             sections.push(section);
         }
         Ok(sections)
     }
 
-    fn make_section(&mut self, setup: PageSetup, blocks: Vec<FlowBlock>, sect_path: Option<Vec<usize>>, has_hf: bool, has_borders: bool) -> Section {
+    fn make_section(&mut self, setup: PageSetup, blocks: Vec<FlowBlock>, sect_path: Option<Vec<usize>>, has_borders: bool) -> Section {
         let id = new_id();
         let section = Section { id: id.clone(), setup, blocks };
         self.records.insert(id.clone(), Rec::Section { sect: sect_path.clone() });
         if let Some(path) = sect_path {
             self.section_by_path.insert(path, model::canon_section(&section));
-        }
-        if has_hf {
-            self.diagnostics.push(diag::info(
-                diag::HEADER_FOOTER_NOT_RENDERED,
-                "headers and footers are preserved in the package and not drawn in the preview",
-                Some(&id),
-            ));
         }
         if has_borders {
             self.diagnostics.push(diag::info(
@@ -484,7 +813,6 @@ impl<'a> Parser<'a> {
                 section_break = Some(SectBreak {
                     setup: setup_from(sect_node),
                     path: sect_path,
-                    has_header_footer: has_header_or_footer(sect_node),
                     has_page_borders: has_page_borders(sect_node),
                 });
             }
@@ -493,7 +821,7 @@ impl<'a> Parser<'a> {
             .and_then(|n| elements(n).into_iter().find(|c| is_w(*c, "pStyle")))
             .and_then(|c| w_attr(c, "val"))
             .map(str::to_string);
-        if section_break.is_none() {
+        if section_break.is_none() && !self.part_mode {
             if let Some(block) = self.try_image_paragraph(p, &path, ppr) {
                 return Ok((block, None));
             }
@@ -501,37 +829,93 @@ impl<'a> Parser<'a> {
 
         let para_id = new_id();
         let direct_pp = ParaProps::parse(ppr);
-        let format: ParagraphFormat = self.styles.para_format(pstyle.as_deref(), &direct_pp);
+        let mut format: ParagraphFormat = self.styles.para_format(pstyle.as_deref(), &direct_pp);
+        // A list membership is a numbering reference above 0 (0 is no list). The list level gives the indents the
+        // paragraph does not set itself, and the style chain gives the rest (`para_indents`).
+        let list = direct_pp
+            .num
+            .filter(|(num_id, _)| *num_id > 0)
+            .and_then(|(num_id, ilvl)| self.numbering.level(num_id, ilvl).map(|level| (num_id, ilvl, level)));
+        let level_indents = list.as_ref().map(|(_, _, level)| LevelIndents { left: level.left, right: level.right, indent: level.indent });
+        let ind = self.styles.para_indents(pstyle.as_deref(), &direct_pp, level_indents.as_ref());
+        format.left_indent = ind.left;
+        format.right_indent = ind.right;
+        format.indent = ind.indent;
+        if let Some((_, ilvl, level)) = &list {
+            let kind = level.fmt.kind();
+            format.list = Some(ParagraphList { marker: marker_of(&kind, *ilvl, &level.text), kind, level: *ilvl });
+        }
+        if self.part_mode {
+            let left = direct_pp
+                .left
+                .or(level_indents.as_ref().and_then(|l| l.left))
+                .or_else(|| self.styles.para_left(pstyle.as_deref(), &ParaProps::default()));
+            if let Some(left) = left {
+                self.part_left.insert(para_id.clone(), left);
+            }
+        }
         let mut runs: Vec<TextRun> = Vec::new();
         let mut atoms: Vec<AtomRec> = Vec::new();
         // Zero-width markers are not model runs (flow counts every protected run as one grapheme).
         // They are written back at their original place, before the next run or after the last one.
         let mut pending_lead: Vec<usize> = Vec::new();
+        let marks = if self.part_mode { field_marks(&kids) } else { BTreeMap::new() };
         for (index, child) in kids.iter().enumerate() {
             if is_w(*child, "pPr") {
                 continue;
+            }
+            let mark = marks.get(&index).copied();
+            if mark == Some(FieldMark::Hide) {
+                continue;
+            }
+            if self.part_mode && is_w(*child, "fldSimple") {
+                if let Some(token) = w_attr(*child, "instr").and_then(field_token) {
+                    let run_id = new_id();
+                    let rpr = elements(*child).into_iter().find(|n| is_w(*n, "r")).and_then(|r| elements(r).into_iter().find(|c| is_w(*c, "rPr")));
+                    let direct = RunProps::parse(rpr, &self.styles.theme);
+                    let style = self.styles.run_style(pstyle.as_deref(), None, &direct);
+                    runs.push(TextRun { style, ..TextRun::new(run_id, token.to_string()) });
+                    continue;
+                }
             }
             let key = qkey(*child);
             if is_w(*child, "r") && is_plain_run(*child) {
                 let run_id = new_id();
                 let rpr = elements(*child).into_iter().find(|n| is_w(*n, "rPr"));
-                let direct = RunProps::parse(rpr);
+                let direct = RunProps::parse(rpr, &self.styles.theme);
                 let rstyle = rpr
                     .and_then(|r| elements(r).into_iter().find(|c| is_w(*c, "rStyle")))
                     .and_then(|c| w_attr(c, "val"))
                     .map(str::to_string);
                 let style = self.styles.run_style(pstyle.as_deref(), rstyle.as_deref(), &direct);
                 let names: BTreeSet<String> = direct.direct();
-                let text = plain_run_text(*child);
+                let text = match mark {
+                    Some(FieldMark::Show(token)) => token.to_string(),
+                    _ => plain_run_text(*child),
+                };
                 runs.push(TextRun { style, ..TextRun::new(run_id.clone(), text) });
                 let lead = std::mem::take(&mut pending_lead);
-                self.records.insert(run_id, Rec::Run { origin: Some(index), atom: false, direct: names, rstyle, lead });
+                self.records.insert(run_id, Rec::Run { origin: Some(index), atom: false, direct: names, rstyle, lead, revision: None });
                 continue;
             }
             let occ = atoms.iter().filter(|a| a.qname == key).count() as u32;
             let sha = sha256(t.raw(&t.span(*child)));
             atoms.push(AtomRec { qname: key, occ, sha });
             let (display, diagnostic) = atom_display(*child);
+            // A footnote or endnote reference shows its number, as a superscript run (the run keeps its own bytes on save).
+            // Word numbers footnotes 1, 2, ... and endnotes i, ii, ... (the defaults when no number format is declared).
+            let (display, diagnostic) = if is_w(*child, "r") && child.descendants().any(|n| is_w(n, "footnoteReference")) {
+                self.footnote_refs += 1;
+                (self.footnote_refs.to_string(), None)
+            } else if is_w(*child, "r") && child.descendants().any(|n| is_w(n, "endnoteReference")) {
+                self.endnote_refs += 1;
+                (roman_lower(self.endnote_refs), None)
+            } else if is_w(*child, "r") && child.descendants().any(|n| is_w(n, "footnoteRef") || is_w(n, "endnoteRef")) {
+                // The mark that opens a note shows the number of its reference in the body.
+                (self.current_note.as_ref().and_then(|key| self.note_numbers.get(key)).cloned().unwrap_or_default(), None)
+            } else {
+                (display, diagnostic)
+            };
             if display.is_empty() {
                 pending_lead.push(index);
                 if let Some((code, message)) = diagnostic {
@@ -540,21 +924,51 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let run_id = new_id();
-            if let Some((code, message)) = diagnostic {
+            // A picture or text box the engine draws is not reported as a placeholder (see `drawn_object`).
+            let drawn = is_w(*child, "r") && (drawn_object(*child) || crate::chart::supported_in_run(*child, self.rels, self.read_part));
+            if drawn {
+                self.store_blips(*child);
+            }
+            if let Some((code, message)) = diagnostic.filter(|_| !drawn) {
                 self.diagnostics.push(diag::info(code, message, Some(&run_id)));
             }
-            runs.push(TextRun { protected: true, ..TextRun::new(run_id.clone(), display) });
+            // The atom shows with the run style of its own `w:r` (a picture's run keeps its size and colour), not the
+            // contract default.
+            let atom_rpr = if is_w(*child, "r") { elements(*child).into_iter().find(|n| is_w(*n, "rPr")) } else { None };
+            let atom_direct = RunProps::parse(atom_rpr, &self.styles.theme);
+            let atom_rstyle = atom_rpr
+                .and_then(|r| elements(r).into_iter().find(|c| is_w(*c, "rStyle")))
+                .and_then(|c| w_attr(c, "val"));
+            let style = self.styles.run_style(pstyle.as_deref(), atom_rstyle, &atom_direct);
+            runs.push(TextRun { protected: true, style, ..TextRun::new(run_id.clone(), display) });
             let lead = std::mem::take(&mut pending_lead);
             self.records.insert(
                 run_id,
-                Rec::Run { origin: Some(index), atom: true, direct: BTreeSet::new(), rstyle: None, lead },
+                Rec::Run {
+                    origin: Some(index),
+                    atom: true,
+                    direct: atom_direct.direct(),
+                    rstyle: atom_rstyle.map(str::to_string),
+                    lead,
+                    revision: None,
+                },
             );
         }
 
         let paragraph = Paragraph { id: para_id.clone(), runs, style_ref: pstyle, format };
         self.records.insert(
             para_id.clone(),
-            Rec::Paragraph { path: Some(path.clone()), direct: direct_pp.direct(), tail: pending_lead },
+            Rec::Paragraph {
+                path: Some(path.clone()),
+                direct: direct_pp.direct(),
+                tail: pending_lead,
+                revision: None,
+                list: list.as_ref().map(|(num_id, _, _)| ListRef {
+                    num_id: *num_id,
+                    created: None,
+                    indents: level_indents.clone().unwrap_or_default(),
+                }),
+            },
         );
         if !atoms.is_empty() {
             self.atoms.insert(para_id, atoms);
@@ -565,6 +979,18 @@ impl<'a> Parser<'a> {
     }
 
     /// A paragraph whose only content is one inline picture (no text, no other children) becomes a picture block.
+    /// Keeps the bytes of the pictures a drawn run shows, so the asset store has them (see [`drawn_object`]).
+    fn store_blips(&mut self, run: Node<'_, '_>) {
+        for blip in run.descendants().filter(|n| is_ns(*n, NS_A, "blip")) {
+            let Some(rel_id) = blip.attribute((NS_R, "embed")) else { continue };
+            let Some(part) = self.rels.get(rel_id).cloned() else { continue };
+            let Some(bytes) = (self.read_part)(&part) else { continue };
+            let sha = sha256(&bytes);
+            let mime = mime_for(&part).to_string();
+            self.image_bytes.entry(sha).or_insert((mime, bytes));
+        }
+    }
+
     fn try_image_paragraph(&mut self, p: Node<'_, '_>, path: &[usize], ppr: Option<Node<'_, '_>>) -> Option<FlowBlock> {
         let content: Vec<Node<'_, '_>> = elements(p).into_iter().filter(|n| !is_w(*n, "pPr")).collect();
         if content.len() != 1 || !is_w(content[0], "r") {
@@ -696,7 +1122,22 @@ impl<'a> Parser<'a> {
                         blocks.push(self.opaque_block(t, child, child_path));
                     }
                 }
+                let tcpr = elements(cell.node).into_iter().find(|n| is_w(*n, "tcPr"));
+                let child = |name: &str| tcpr.and_then(|pr| elements(pr).into_iter().find(|n| is_w(*n, name)));
+                let fill = child("shd").and_then(shading_fill);
+                let vertical_align = child("vAlign")
+                    .and_then(|n| w_attr(n, "val"))
+                    .and_then(|val| match val {
+                        "center" => Some("center"),
+                        "bottom" => Some("bottom"),
+                        _ => None,
+                    })
+                    .map(str::to_string);
+                let padding = CellMargins::padding_of(CellMargins::read(child("tcMar")), shape.margins);
                 row.push(TableCell {
+                    fill,
+                    vertical_align,
+                    padding,
                     id: new_id(),
                     blocks,
                     column_span: cell.span as u32,
@@ -793,7 +1234,48 @@ fn table_shape<'n, 'i>(tbl: Node<'n, 'i>) -> Result<TableShape<'n, 'i>, String> 
             }
         }
     }
-    Ok(TableShape { grid, rows, style: table_style(tbl) })
+    let tbl_pr = elements(tbl).into_iter().find(|n| is_w(*n, "tblPr"));
+    let margins = CellMargins::read(tbl_pr.and_then(|pr| elements(pr).into_iter().find(|n| is_w(*n, "tblCellMar"))));
+    Ok(TableShape { grid, rows, style: table_style(tbl), margins })
+}
+
+/// Cell margins per side in EMU, from `w:tblCellMar` (the table) or `w:tcMar` (a cell). A side the element does not give is None.
+#[derive(Clone, Copy, Default)]
+struct CellMargins { top: Option<i64>, left: Option<i64>, bottom: Option<i64>, right: Option<i64> }
+
+/// Word's default cell margin on the left and right when no table or cell gives one: 108 twips. Top and bottom default to 0.
+const WORD_SIDE_CELL_MARGIN: i64 = 108 * 635;
+
+impl CellMargins {
+    /// Reads the sides of a margin element; `start` and `end` are the names of the left and right sides in strict OOXML.
+    fn read(node: Option<Node<'_, '_>>) -> CellMargins {
+        let Some(node) = node else { return CellMargins::default() };
+        let side = |names: &[&str]| {
+            elements(node)
+                .into_iter()
+                .find(|n| names.iter().any(|name| is_w(*n, name)) && matches!(w_attr(*n, "type"), None | Some("dxa")))
+                .and_then(|n| w_attr(n, "w").and_then(units::parse_int))
+                .and_then(|twips| units::twips_to_emu(twips).ok())
+        };
+        CellMargins { top: side(&["top"]), left: side(&["left", "start"]), bottom: side(&["bottom"]), right: side(&["right", "end"]) }
+    }
+
+    /// The padding of a cell: its own margins over the table's, with Word's defaults for a side neither gives.
+    fn padding_of(cell: CellMargins, table: CellMargins) -> CellPadding {
+        CellPadding {
+            top: Some(cell.top.or(table.top).unwrap_or(0)),
+            right: Some(cell.right.or(table.right).unwrap_or(WORD_SIDE_CELL_MARGIN)),
+            bottom: Some(cell.bottom.or(table.bottom).unwrap_or(0)),
+            left: Some(cell.left.or(table.left).unwrap_or(WORD_SIDE_CELL_MARGIN)),
+        }
+    }
+}
+
+/// The background of a cell from `w:shd`: its `w:fill` colour, or its `w:color` for a solid pattern. None when the colour is automatic.
+fn shading_fill(shd: Node<'_, '_>) -> Option<String> {
+    let attr = if w_attr(shd, "val") == Some("solid") { "color" } else { "fill" };
+    let hex = w_attr(shd, attr)?;
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", hex.to_ascii_uppercase()))
 }
 
 /// Row span per cell: an origin spans its own row plus the continuation rows below it; a continuation
@@ -838,4 +1320,67 @@ fn table_style(tbl: Node<'_, '_>) -> Style {
         }
     }
     style
+}
+
+#[cfg(test)]
+mod atom_style_tests {
+    use super::*;
+    use designllm_contracts::EMU_PER_PT;
+
+    #[test]
+    fn a_protected_run_takes_the_style_of_its_own_run() {
+        let styles = StyleTable::parse(None).unwrap();
+        let xml = br#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Before</w:t></w:r><w:r><w:rPr><w:sz w:val="20"/><w:color w:val="112233"/></w:rPr><w:drawing/></w:r></w:p></w:body></w:document>"#;
+        let parsed = parse_document(xml, &styles, &BTreeMap::new(), &|_| None).unwrap();
+        let FlowBlock::Paragraph(p) = &parsed.document.sections[0].blocks[0] else { panic!("paragraph expected") };
+        let atom = p.runs.iter().find(|r| r.protected).expect("the picture run is a protected atom");
+        // The picture's run sets 10 pt and #112233; the contract default (12 pt, #20252D) must not show.
+        assert_eq!(atom.style.font_size, 10 * EMU_PER_PT);
+        assert_eq!(atom.style.color, "#112233");
+    }
+
+    #[test]
+    fn a_drawn_object_is_not_reported_as_a_placeholder_but_vml_alone_is() {
+        let styles = StyleTable::parse(None).unwrap();
+        let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:v="urn:schemas-microsoft-com:vml""#;
+        let picture = r#"<w:r><w:drawing><wp:inline><wp:extent cx="100" cy="100"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="rIdX"/></pic:blipFill></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#.to_string();
+        let vml = r#"<w:r><w:pict><v:shape style="position:absolute"/></w:pict></w:r>"#;
+        let xml = format!("<w:document {ns}><w:body><w:p><w:r><w:t>Before</w:t></w:r>{picture}</w:p><w:p><w:r><w:t>After</w:t></w:r>{vml}</w:p></w:body></w:document>");
+        let read = |_: &str| Some(vec![7u8; 3]);
+        let mut rels = BTreeMap::new();
+        rels.insert("rIdX".to_string(), "word/media/pic.png".to_string());
+        let parsed = parse_document(xml.as_bytes(), &styles, &rels, &read).unwrap();
+        let codes: Vec<&str> = parsed.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert!(!codes.contains(&diag::INLINE_IMAGE_PLACEHOLDER), "an inline picture the flow draws is not a placeholder: {codes:?}");
+        assert!(parsed.image_bytes.values().any(|(mime, bytes)| mime == "image/png" && bytes.len() == 3), "the picture's bytes are kept for the asset store");
+        let vml_placeholders = codes.iter().filter(|c| **c == diag::FLOATING_OBJECT_NOT_RENDERED).count();
+        assert_eq!(vml_placeholders, 1, "a VML object alone is still reported: {codes:?}");
+    }
+
+    #[test]
+    fn a_text_box_text_is_not_part_of_the_line() {
+        let styles = StyleTable::parse(None).unwrap();
+        let ns = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006""#;
+        let text_box = r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps"><w:drawing><wp:anchor><wp:extent cx="100" cy="100"/><a:graphic><a:graphicData uri="http://schemas.microsoft.com/office/word/2010/wordprocessingShape"><wps:wsp><wps:txbx><w:txbxContent><w:p><w:r><w:t>Inside</w:t></w:r></w:p></w:txbxContent></wps:txbx></wps:wsp></a:graphicData></a:graphic></wp:anchor></w:drawing></mc:Choice></mc:AlternateContent></w:r>"#;
+        let xml = format!("<w:document {ns}><w:body><w:p><w:r><w:t>Before</w:t></w:r>{text_box}</w:p></w:body></w:document>");
+        let parsed = parse_document(xml.as_bytes(), &styles, &BTreeMap::new(), &|_| None).unwrap();
+        let FlowBlock::Paragraph(p) = &parsed.document.sections[0].blocks[0] else { panic!("paragraph expected") };
+        assert!(p.runs.iter().all(|r| !r.text.contains("Inside")), "the text box text is drawn in the box, not in the line");
+        let object = p.runs.iter().find(|r| r.protected).expect("the text box is a protected atom");
+        assert_eq!(object.text, OBJECT_CHAR.to_string());
+    }
+}
+
+#[cfg(test)]
+mod page_break_run_tests {
+    use super::{is_plain_run, plain_run_text};
+
+    #[test]
+    fn a_page_break_run_is_plain_text_with_a_form_feed() {
+        let xml = r#"<w:r xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t>가</w:t><w:br w:type="page"/></w:r>"#;
+        let document = roxmltree::Document::parse(xml).expect("xml");
+        let run = document.root_element();
+        assert!(is_plain_run(run), "a page break is plain text, not a protected atom");
+        assert_eq!(plain_run_text(run), "가\u{000C}");
+    }
 }

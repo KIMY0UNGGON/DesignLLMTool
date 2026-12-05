@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use designllm_contracts::{DltError, DltResult, ErrorCode, Style};
+use designllm_contracts::{DltError, DltResult, ErrorCode, Node, Style};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -16,6 +16,8 @@ pub const KIND_PICTURE: &str = "picture";
 pub const KIND_CONNECTOR: &str = "connector";
 pub const ORIGIN_SOURCE: &str = "source";
 pub const ORIGIN_ADDED: &str = "added";
+/// A slide copied from a slide of the original package. Its part is new; its shapes and relationships come from `copy_of`.
+pub const ORIGIN_COPY: &str = "copy";
 
 fn is_false(value: &bool) -> bool { !*value }
 
@@ -34,7 +36,36 @@ pub struct PageMap {
     pub notes_part: Option<String>,
     /// Largest `p:cNvPr/@id` in the slide, including unmodelled objects. New shapes use the next id.
     pub max_shape_id: u32,
+    /// For a copy (`ORIGIN_COPY`): the slide part of the original package that the copy is made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<String>,
+    /// The slide is hidden (`p:sld/@show="0"`). PDF export skips it, as PowerPoint does.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hidden: bool,
+    /// Drawn with the slide but not part of it: the background, the layout's and the master's shapes, and SmartArt
+    /// drawings. Display only. It is never edited and never written back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub display: Vec<DisplayItem>,
 }
+
+/// A display-only item of a slide (`PageMap.display`). `after` names the slide node the item is drawn after; `None`
+/// draws it before every node of the slide.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DisplayItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    pub node: Node,
+    pub map: ShapeMap,
+}
+
+/// Compared by their JSON form, because `Node` has no equality. A `PageMap` keeps its derived equality.
+impl PartialEq for DisplayItem {
+    fn eq(&self, other: &Self) -> bool {
+        serde_json::to_value(self).ok() == serde_json::to_value(other).ok()
+    }
+}
+
+impl Eq for DisplayItem {}
 
 /// Mapping of a shape, picture, or connector (`Node.id`).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -45,6 +76,9 @@ pub struct ShapeMap {
     pub cnvpr_id: u32,
     /// Preset geometry name, for example `rect`, `roundRect`, `ellipse`, `line`.
     pub geometry: String,
+    /// Adjust values of the preset geometry (`a:prstGeom/a:avLst`), by guide name. Empty: the preset defaults.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjust: Vec<(String, i64)>,
     /// True for `p:cNvSpPr/@txBox="1"`.
     pub text_box: bool,
     /// True when the source has a `p:txBody` (or the node was created with one).
@@ -102,12 +136,50 @@ impl Default for BodyMap {
 pub struct ParagraphMap {
     /// `left`, `center`, `right`, `justify`, or `distributed`.
     pub align: String,
-    /// `a:spcBef` in EMU (stored as whole hundredths of a point times 127).
+    /// `a:spcBef` in EMU (stored as whole hundredths of a point times 127). Zero when the spacing is a percentage.
     pub space_before: i64,
     pub space_after: i64,
+    /// `a:spcBef` / `a:spcAft` as whole percent of the line. Zero is left out of the JSON.
+    #[serde(default, skip_serializing_if = "is_zero_pct")]
+    pub space_before_pct: u32,
+    #[serde(default, skip_serializing_if = "is_zero_pct")]
+    pub space_after_pct: u32,
     /// `a:lnSpc/a:spcPct` in whole percent (100 = single).
     pub line_spacing_pct: u32,
+    /// `a:lnSpc/a:spcPts` in EMU. Zero when the line spacing is a percentage. Zero is left out of the JSON.
+    #[serde(default, skip_serializing_if = "is_zero_emu")]
+    pub line_spacing_pts: i64,
+    /// `a:pPr/@marL`, `@indent` (first line, negative = hanging), and `@marR` in EMU. Zero is left out of the JSON,
+    /// so mappings without indents keep their bytes.
+    #[serde(default, skip_serializing_if = "is_zero_emu")]
+    pub left_indent: i64,
+    #[serde(default, skip_serializing_if = "is_zero_emu")]
+    pub indent: i64,
+    #[serde(default, skip_serializing_if = "is_zero_emu")]
+    pub right_indent: i64,
+    /// The bullet or number of the paragraph, from its own bullet element or the list style it inherits. `None` is left
+    /// out of the JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<designllm_contracts::ParagraphList>,
+    /// `buClr` as `#RRGGBB`, `buFont/@typeface`, `buSzPct` in whole percent, and `buAutoNum/@startAt`. Each is left out
+    /// of the JSON while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_font: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bullet_size_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_at: Option<u32>,
     pub segments: Vec<SegmentMap>,
+}
+
+fn is_zero_emu(value: &i64) -> bool {
+    *value == 0
+}
+
+fn is_zero_pct(value: &u32) -> bool {
+    *value == 0
 }
 
 /// A run of characters with one style, a line break, or a protected inline element.

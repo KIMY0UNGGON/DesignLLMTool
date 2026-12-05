@@ -103,6 +103,7 @@ fn body(value: &Value, path: &str) -> DltResult<()> {
         "web_code" => web_document,
         "flow" => flow_document,
         "figure" => figure_document,
+        "workbook" => |v, p| array(v, p, worksheet),
         _ => return Err(err(ErrorCode::SchemaUnsupported, format!("persisted Artifact body has unknown type {kind:?} at {}", child(path, "type")))),
     })
 }
@@ -162,11 +163,15 @@ fn slide_document(value: &Value, path: &str) -> DltResult<()> {
     canvas_like_document(value, path, "SlideDocument")
 }
 
+fn slide_layout(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "SlideLayoutInfo", &["part", "name"])
+}
+
 fn canvas_like_document(value: &Value, path: &str, model: &str) -> DltResult<()> {
     let fields: &[&str] = if model == "CanvasDocument" {
         &["pages", "board_memos", "page_sections", "layout_guides", "styles", "tokens", "bindings", "token_mode"]
     } else {
-        &["pages", "styles", "theme"]
+        &["pages", "styles", "theme", "base_fonts", "base_layouts", "page_layouts"]
     };
     keys(value, path, model, fields)?;
     field(value, "pages", path, |v, p| array(v, p, page))?;
@@ -174,6 +179,8 @@ fn canvas_like_document(value: &Value, path: &str, model: &str) -> DltResult<()>
     if model == "SlideDocument" {
         // `colors` is a dynamic map of slot name to colour.
         field(value, "theme", path, |v, p| keys(v, p, "ThemePatch", &["colors", "major_latin", "minor_latin", "major_ea", "minor_ea"]))?;
+        field(value, "base_fonts", path, |v, p| keys(v, p, "ThemeFonts", &["major_latin", "minor_latin", "major_ea", "minor_ea"]))?;
+        field(value, "base_layouts", path, |v, p| array(v, p, slide_layout))?;
     }
     if model == "CanvasDocument" {
         field(value, "board_memos", path, |v, p| array(v, p, canvas_board_memo))?;
@@ -370,7 +377,7 @@ fn canvas_table_row(value: &Value, path: &str) -> DltResult<()> {
 const NODE_KEYS: &[&str] = &[
     "id", "kind", "bounds", "text", "style", "asset", "children", "layout", "interactions", "variants",
     "path", "icon", "image_fit", "image_crop_pixel_rect", "video_poster_asset", "alt", "name", "hidden", "locked", "list", "instance", "table",
-    "repeat", "condition", "math",
+    "repeat", "condition", "math", "rotation_millidegrees", "flip_h", "flip_v",
 ];
 
 fn node(value: &Value, path: &str) -> DltResult<()> {
@@ -405,9 +412,9 @@ fn math_syntax(value: &Value, path: &str) -> DltResult<()> {
 
 fn style(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "Style", &[
-        "font_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
+        "font_family", "east_asia_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
         "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
-        "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end",
+        "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline",
     ])?;
     field(value, "shadows", path, |v, p| array(v, p, shadow))?;
     field(value, "gradient", path, gradient)
@@ -417,13 +424,15 @@ fn style_patch(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "StylePatch", &[
         "font_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
         "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
-        "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "clear",
+        "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline", "clear",
     ])?;
     field(value, "shadows", path, |v, p| array(v, p, shadow))?;
     field(value, "gradient", path, gradient)
 }
 
-fn shadow(value: &Value, path: &str) -> DltResult<()> { keys(value, path, "Shadow", &["x", "y", "blur", "spread", "color"]) }
+fn shadow(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "Shadow", &["x", "y", "blur", "spread", "color", "direction_60000ths", "distance_emu"])
+}
 fn gradient(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "Gradient", &["angle_millideg", "stops"])?;
     field(value, "stops", path, |v, p| array(v, p, gradient_stop))
@@ -502,8 +511,12 @@ fn section(value: &Value, path: &str) -> DltResult<()> {
     field(value, "blocks", path, |v, p| array(v, p, flow_block))
 }
 fn page_setup(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "PageSetup", &["size", "margin_left", "margin_top", "margin_right", "margin_bottom"])?;
-    field(value, "size", path, size)
+    keys(value, path, "PageSetup", &["size", "margin_left", "margin_top", "margin_right", "margin_bottom", "section_break", "columns"])?;
+    field(value, "size", path, size)?;
+    field(value, "columns", path, columns)
+}
+fn columns(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "Columns", &["count", "spacing", "equal_width", "widths", "spacings", "separator"])
 }
 fn flow_block(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "FlowBlock", &["type", "value"])?;
@@ -526,7 +539,12 @@ fn text_run(value: &Value, path: &str) -> DltResult<()> {
     field(value, "style", path, style)
 }
 fn paragraph_format(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "ParagraphFormat", &["align", "space_before", "space_after", "line_spacing", "indent", "page_break_before", "line_spacing_percent"])
+    keys(value, path, "ParagraphFormat", &["align", "space_before", "space_after", "line_spacing", "indent", "page_break_before", "line_spacing_percent", "left_indent", "right_indent", "list"])?;
+    field(value, "list", path, paragraph_list)
+}
+
+fn paragraph_list(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "ParagraphList", &["kind", "level", "marker"])
 }
 fn table(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "Table", &["id", "column_widths", "rows", "style"])?;
@@ -534,8 +552,150 @@ fn table(value: &Value, path: &str) -> DltResult<()> {
     field(value, "rows", path, |v, p| array(v, p, |row, row_path| array(row, row_path, table_cell)))
 }
 fn table_cell(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "TableCell", &["id", "blocks", "column_span", "row_span"])?;
-    field(value, "blocks", path, |v, p| array(v, p, flow_block))
+    keys(value, path, "TableCell", &["id", "blocks", "column_span", "row_span", "fill", "vertical_align", "padding"])?;
+    field(value, "blocks", path, |v, p| array(v, p, flow_block))?;
+    field(value, "padding", path, cell_padding)
+}
+fn cell_padding(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "CellPadding", &["top", "right", "bottom", "left"])
+}
+
+fn worksheet(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "Worksheet", &["name", "sheet_kind", "visible", "very_hidden", "rows", "columns", "cells", "merges", "column_widths", "row_heights", "frozen_panes", "default_column_width", "default_row_height", "hidden_rows", "auto_filter", "page_setup", "normal_font_family", "normal_font_size", "conditional_formats", "data_validations", "tables", "drawings", "pivot_tables", "show_grid_lines", "show_headers", "zoom_scale", "split_panes", "cell_styles", "ignored_errors"])?;
+    field(value, "split_panes", path, |v, p| keys(v, p, "WorkbookSplitPanes", &["x_split", "y_split", "top_left_cell", "active_pane", "view_top_left_cell"]))?;
+    field(value, "cell_styles", path, |v, p| array(v, p, workbook_cell_style))?;
+    field(value, "ignored_errors", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookIgnoredError", &["sqref", "rules"])))?;
+    field(value, "column_widths", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookColumnWidth", &["min", "max", "width", "hidden"])))?;
+    field(value, "frozen_panes", path, |v, p| keys(v, p, "WorkbookFrozenPanes", &["x_split", "y_split", "top_left_cell", "active_pane", "view_top_left_cell"]))?;
+    field(value, "auto_filter", path, auto_filter)?;
+    field(value, "page_setup", path, workbook_page_setup)?;
+    field(value, "conditional_formats", path, |v, p| array(v, p, conditional_format))?;
+    field(value, "data_validations", path, |v, p| array(v, p, data_validation))?;
+    field(value, "tables", path, |v, p| array(v, p, workbook_table))?;
+    field(value, "drawings", path, |v, p| array(v, p, workbook_drawing))?;
+    field(value, "pivot_tables", path, |v, p| array(v, p, pivot_table))?;
+    field(value, "cells", path, |v, p| map_values(v, p, |cell, at|
+        keys(cell, at, "WorkbookCell", &["input", "display", "bold", "italic", "color", "fill", "number_format", "font_family", "font_size", "underline", "underline_kind", "value_kind", "numeric_value", "strikethrough", "align", "vertical_align", "wrap", "indent", "text_rotation", "border", "unlocked"])))
+}
+
+fn pivot_table(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookPivotTable", &["name", "source_sheet", "source_range", "range", "fields", "spec", "items"])?;
+    field(value, "spec", path, pivot_spec)?;
+    field(value, "items", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookPivotItems", &["field", "items", "hidden"])))
+}
+
+fn pivot_spec(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookPivotSpec", &["rows", "columns", "pages", "values", "layout", "row_grand_totals", "column_grand_totals", "subtotals_off", "filters", "sorts", "style"])?;
+    field(value, "pages", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookPivotPage", &["field", "item"])))?;
+    field(value, "values", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookPivotValue", &["field", "function", "name", "number_format", "show_as"])))?;
+    field(value, "filters", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookPivotFilter", &["field", "hidden"])))?;
+    field(value, "sorts", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookPivotSort", &["field", "descending"])))
+}
+
+fn workbook_table(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookTable", &["name", "range", "header_row", "totals_row", "style", "show_first_column", "show_last_column", "show_row_stripes", "show_column_stripes", "columns", "totals"])
+}
+
+fn workbook_cell_style(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookCellStyle", &["name", "builtin_id", "font_name", "font_size", "bold", "italic", "font_color", "fill", "border_color", "number_format", "halign", "includes", "locked", "hidden"])?;
+    field(value, "includes", path, |v, p| keys(v, p, "WorkbookStyleIncludes", &["number", "font", "alignment", "border", "fill", "protection"]))
+}
+
+fn workbook_drawing(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookDrawing", &["name", "from", "to", "size_emu", "flip_h", "flip_v", "kind"])?;
+    field(value, "from", path, workbook_anchor)?;
+    field(value, "to", path, workbook_anchor)?;
+    field(value, "kind", path, workbook_drawing_kind)
+}
+
+fn workbook_anchor(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookAnchor", &["col", "col_off", "row", "row_off"])
+}
+
+fn workbook_drawing_kind(value: &Value, path: &str) -> DltResult<()> {
+    let Some(kind) = value.get("type").and_then(Value::as_str) else { return keys(value, path, "WorkbookDrawingKind::missing_tag", &["type"]) };
+    let (model, fields): (&str, &[&str]) = match kind {
+        "picture" => ("WorkbookDrawingKind::picture", &["type", "media", "crop"]),
+        "shape" => ("WorkbookDrawingKind::shape", &["type", "preset", "fill", "line", "line_width_emu", "arrow_end", "text", "text_size_pt", "text_color", "bold", "align", "anchor_middle"]),
+        "chart" => ("WorkbookDrawingKind::chart", &["type", "title", "media", "part", "spec"]),
+        "unsupported" => ("WorkbookDrawingKind::unsupported", &["type", "what"]),
+        _ => return Err(err(ErrorCode::SchemaUnsupported, format!("snapshot has unknown WorkbookDrawingKind {kind:?} at {}", child(path, "type")))),
+    };
+    keys(value, path, model, fields)?;
+    field(value, "spec", path, workbook_chart_spec)
+}
+
+/// The spec of a chart frame (X5-F): its type, sheet ranges, titles, legend and series.
+fn workbook_chart_spec(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookChartSpec", &["chart_type", "series", "categories", "title", "x_axis_title", "y_axis_title", "legend", "data_labels"])?;
+    field(value, "series", path, |v, p| array(v, p, workbook_chart_series))
+}
+
+fn workbook_chart_series(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookChartSeries", &["name_ref", "name", "values", "x_values", "color"])
+}
+
+fn conditional_format(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookConditionalFormat", &["ranges", "rules"])?;
+    field(value, "rules", path, |v, p| array(v, p, cf_rule))
+}
+fn cf_rule(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookCfRule", &["priority", "stop_if_true", "kind", "format"])?;
+    field(value, "kind", path, cf_kind)?;
+    field(value, "format", path, dxf)
+}
+fn cf_kind(value: &Value, path: &str) -> DltResult<()> {
+    match value.get("type").and_then(Value::as_str) {
+        Some("data_bar") => {
+            field(value, "min", path, cf_point)?;
+            field(value, "max", path, cf_point)
+        }
+        Some("color_scale") | Some("icon_set") => field(value, "points", path, |v, p| array(v, p, cf_point)),
+        _ => Ok(()),
+    }
+}
+fn cf_point(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookCfPoint", &["kind", "value"])
+}
+fn dxf(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookDxf", &["fill", "font_color", "bold", "italic", "strikethrough"])
+}
+fn data_validation(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookDataValidation", &["ranges", "rule"])?;
+    field(value, "rule", path, validation)
+}
+fn validation(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookValidation", &["kind", "ignore_blank", "in_cell_dropdown", "input", "alert"])?;
+    field(value, "input", path, validation_message)?;
+    field(value, "alert", path, validation_alert)
+}
+fn validation_message(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookValidationMessage", &["title", "text"])
+}
+fn validation_alert(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookValidationAlert", &["style", "title", "text"])
+}
+
+fn auto_filter(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookAutoFilter", &["range", "columns"])?;
+    field(value, "columns", path, |v, p| array(v, p, |item, at| {
+        keys(item, at, "WorkbookFilterColumn", &["column", "criteria"])?;
+        field(item, "criteria", at, filter_criteria)
+    }))
+}
+fn filter_criteria(value: &Value, path: &str) -> DltResult<()> {
+    if value.get("kind").and_then(Value::as_str) != Some("custom") { return Ok(()); }
+    let condition: fn(&Value, &str) -> DltResult<()> = |v, p| keys(v, p, "FilterCondition", &["operator", "value"]);
+    field(value, "first", path, condition)?;
+    if value.get("second").is_some_and(Value::is_object) { field(value, "second", path, condition)?; }
+    Ok(())
+}
+
+fn workbook_page_setup(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "WorkbookPageSetup", &["paper_size", "orientation", "scale", "fit_to_page", "fit_to_width", "fit_to_height", "margins", "center_horizontally", "center_vertically", "print_gridlines", "print_headings", "use_first_page_number", "first_page_number", "print_area", "print_title_rows", "print_title_columns", "header", "footer", "row_breaks", "column_breaks"])?;
+    field(value, "margins", path, |v, p| keys(v, p, "WorkbookPageMargins", &["left", "right", "top", "bottom", "header", "footer"]))?;
+    field(value, "header", path, |v, p| keys(v, p, "WorkbookHeaderFooter", &["left", "center", "right"]))?;
+    field(value, "footer", path, |v, p| keys(v, p, "WorkbookHeaderFooter", &["left", "center", "right"]))
 }
 
 fn figure_document(value: &Value, path: &str) -> DltResult<()> {
@@ -771,7 +931,7 @@ mod tests {
         let tagged_enums = [
             ("ArtifactBody", "type"), ("PathCommand", "type"), ("Interaction", "action"),
             ("FlowBlock", "type"), ("PanelBody", "type"), ("ErrorValues", "type"), ("DataTransform", "type"),
-            ("TokenValues", "kind"), ("BindTarget", "kind"),
+            ("TokenValues", "kind"), ("BindTarget", "kind"), ("WorkbookDrawingKind", "type"),
         ];
         for (name, tag) in tagged_enums {
             let definition = definitions.get(name).unwrap_or_else(|| panic!("Artifact schema is missing tagged enum {name}"));
@@ -865,6 +1025,13 @@ mod tests {
                 .and_then(|types| types.iter().filter_map(Value::as_str).find(|kind| *kind != "null"))
         });
         if schema_type == Some("array") {
+            // A tuple such as `(i64, i64)` gives one schema per position as an `items` array.
+            if let Some(positions) = schema.get("items").and_then(Value::as_array) {
+                let tuple = positions.iter()
+                    .map(|position| schema_samples(position, root, visiting).into_iter().next().unwrap_or(Value::Null))
+                    .collect();
+                return vec![Value::Array(tuple)];
+            }
             let mut items = schema.get("items").map(|items| schema_samples(items, root, visiting)).unwrap_or_default();
             let minimum = schema.get("minItems").and_then(Value::as_u64).unwrap_or(0) as usize;
             if let Some(first) = items.first().cloned() {
@@ -1297,7 +1464,7 @@ mod tests {
 
     fn complete_style() -> Value {
         json!({
-            "font_family": "F", "font_size": 1, "color": "#000000", "fill": "transparent", "stroke": "#000000",
+            "font_family": "F", "east_asia_family": null, "font_size": 1, "color": "#000000", "fill": "transparent", "stroke": "#000000",
             "stroke_width": 1, "bold": false, "italic": false, "align": "left", "corner_radius": null,
             "opacity_milli": null, "shadows": [{ "x": 0, "y": 0, "blur": 0, "spread": 0, "color": "#000000" }],
             "gradient": { "angle_millideg": 0, "stops": [{ "pos_milli": 0, "color": "#000000" }] },

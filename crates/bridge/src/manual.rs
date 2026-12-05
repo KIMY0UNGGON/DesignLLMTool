@@ -25,23 +25,23 @@ pub const OPERATION_INTENTS: &[(&str, &[&str])] = &[
             "set_style", "set_text_style_range", "set_named_style", "set_geometry", "set_paragraph_format",
             "set_page_setup", "set_table_dimensions", "set_canvas_table_column_widths", "arrange_panels", "set_layout", "set_axis_ticks",
             "put_token", "remove_token", "set_token_mode", "bind_token", "unbind_token",
-            "set_variant_style", "set_page_size", "set_node_appearance", "set_figure_image_transform",
+            "set_variant_style", "set_page_size", "set_node_appearance", "set_node_transform", "set_figure_image_transform",
             "set_plot_display", "set_canvas_page_guides", "set_canvas_image_crop", "set_theme",
         ],
     ),
     (
         "content",
         &[
-            "replace_text", "set_text", "add_node", "remove_node", "insert_flow_block", "insert_page", "remove_page",
+            "replace_text", "set_text", "add_node", "remove_node", "insert_flow_block", "insert_page", "remove_page", "duplicate_page",
             "reorder_pages", "set_page_notes", "connect_diagram", "add_diagram_node", "add_panel", "remove_panel",
             "reorder_panels", "set_caption", "put_evidence", "set_axis_label", "set_panel_label", "update_figure_link",
             "set_interaction", "set_interactions", "set_canvas_table_structure", "replace_web_source", "mapped_web_edit", "move_node", "set_z_order", "set_node_info", "set_node_list", "set_node_path", "rename_page",
-            "set_page_role", "instantiate_component", "detach_instance", "set_diagram_provenance", "set_common_legend",
+            "set_page_role", "set_page_layout", "instantiate_component", "detach_instance", "set_diagram_provenance", "set_common_legend",
             "set_figure_visual_review", "replace_image_asset", "set_canvas_board_memos", "set_canvas_page_sections",
-            "set_group_repeat", "set_group_condition",
+            "set_group_repeat", "set_group_condition", "edit_office_object",
         ],
     ),
-    ("data", &["set_plot", "put_dataset", "set_figure_image_calibration"]),
+    ("data", &["set_plot", "put_dataset", "set_figure_image_calibration", "edit_office_object"]),
 ];
 
 /// One manual page.
@@ -71,7 +71,7 @@ const INDEX: Page = Page {
     ],
     steps: &[
         "For design work, start with the design-workflow page and the task guide. Every task prompt includes the shared design workflow. The design_guide tool returns the same guides for clients that do not read MCP resources or prompts. The first change to an artifact is refused with GUIDE_REQUIRED until its guide has been delivered on this connection; the refusal carries the guide, so read it and send the call again.",
-        "Read the page for your task before you call tools. Task pages: mobile-screen, landing-page, social-post, poster, slides, document-edit, paper-diagram (model architecture, pipeline, method overview), paper-figure (data plots), web-code. Shared Canvas design systems have a procedure on the design-system page; non-rectangular shapes are on the shapes page.",
+        "Read the page for your task before you call tools. Task pages: mobile-screen, landing-page, social-post, poster, slides, document-edit, workbook-edit, paper-diagram (model architecture, pipeline, method overview), paper-figure (data plots), web-code. Shared Canvas design systems have a procedure on the design-system page; non-rectangular shapes are on the shapes page.",
         "Call workspace_list first. It returns workspace_id and each artifact with its current revision. A workspace-scoped response may include project_folder, artifacts_folder, and workspace_notices about migration, backup, or recovery. Read notices when present.",
         "For local project work, start DesignLLMTool with --project <existing folder>; a workspace MCP client adds --mcp. Each committed revision is stored in the project's .designllm folder and can be opened again through the workspace from any MCP client. When the user wants a native file, use artifact_save without target_path to save or update the managed copy in the project's artifacts folder.",
         "When another owner holds a node, a change to it is refused with TARGET_BUSY. The collaboration page explains reservations and job scope.",
@@ -106,7 +106,7 @@ const REFUSALS: Page = Page {
         "A non-empty clear in a style patch is refused unless the engine supports clearing that field.",
         "Page names, the new operations (set_page_size, move_node, set_z_order, set_node_appearance, set_node_info, set_node_list, set_interactions, rename_page) and the new interactions (open_url, back) follow the same rule.",
         "On Canvas, set_interactions replaces the node's complete interaction list in the supplied order; an empty list clears it. The existing set_interaction operation still replaces the list with one action.",
-        "When OpenUrl is combined with other interactions, Canvas HTML playback executes it in the saved action order. The in-app WebView2 preview blocks external navigation and new windows.",
+        "When OpenUrl is combined with other interactions, Canvas HTML playback executes it in the saved action order. The isolated WebView2 renderer blocks external navigation and new windows.",
         "Give each OpenUrl link an alternative text or visible label. Path and Image links may use the layer name as a fallback. A Group link does not use its layer name or guess from child text, which can be hidden, duplicated or unrelated. Without its own alternative text or visible text, HTML export reports the non-blocking HTML_LINK_ACCESSIBLE_NAME_MISSING diagnostic.",
         "Canvas HTML playback supports the back interaction within the exported pages; it returns to the previous page in that export and does nothing when no previous in-export page exists. It does not navigate browser history.",
     ],
@@ -120,6 +120,9 @@ const INTENTS: Page = Page {
     task: false,
     tools: &["changes_apply"],
     steps: &[
+        "edit_office_object takes design intent for cell_format, cell_indent, cell_underline, column_width and row_height; data intent for chart_value; and content intent for table_text, merge, split and run_macro.",
+        "Table edits that write cells also need content intent: create_table with header true, resize_table, rename_table, set_table_calculated_column, set_table_totals_row, set_table_total, convert_table_to_range, set_table_header_row, and set_table_filter_button with visible true. The workbook-edit page gives each table action's intents.",
+        "For a workbook, edit_office_object with design intent takes insert_chart (data: the A1 range whose first row names the series and first column holds the categories when they are text; place: the A1 range to draw the chart over; chart_type: column_clustered, column_stacked, bar_clustered, bar_stacked, line, area, area_stacked, pie, doughnut or scatter), edit_chart (index, spec: the chart spec fields), set_chart_data (index, data: an A1 range), set_drawing_anchor (index, from, to) and delete_drawing (index). index is the drawing's zero-based position among the sheet's drawings.",
         "allowed_intents is a set of design, content and data. A change set is refused when one of its operations needs an intent that is not in the set.",
         "For jobs, the job's allowed_intents limit what its agent may change.",
         "Canvas set_canvas_table_structure is a content operation that replaces one table's ordered row and cell ids. AddNode or RemoveNode operations for changed cells must be in the same ChangeSet; one ChangeSet may replace each table only once. This build supports equal-width columns without merged cells. Engines without Canvas table support refuse this operation.",
@@ -373,13 +376,14 @@ const SLIDES: Page = Page {
     tools: &["design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "render_get", "artifact_export", "figure_render_link"],
     steps: &[
         "Work in this order: plan the deck (slides-planning page), choose the look (slides-styles page), build each slide from a named layout (slides-layouts page), then review. The three pages follow below in the slides guide; design_guide topic slides-example returns a worked three-slide deck as one changes_apply.",
+        "For an imported PPTX, artifact_inspect with office_objects=true identifies original tables and chart fields. Use edit_office_object on the returned object_id. Table actions table_text (row, column, text), merge (row, column, row_span, column_span) and split (row, column) use content intent. Chart action chart_value takes the returned series, field, index and a replacement value with data intent. Indices are zero-based. Save as PPTX to keep native objects.",
         "artifact_create with kind slides and size slide_16_9: 12192000 x 6858000 EMU (960 x 540 pt).",
         "artifact_inspect the artifact to get its page ids and revision.",
         "Slide node kinds are text, rectangle, ellipse, line, path and image; groups and tables are refused. Slide styles take font_family, font_size, color, fill, stroke, stroke_width, bold, italic and align, plus stroke_start and stroke_end on lines and one shadow on a rectangle or ellipse. vertical_align, line_height_milli, letter_spacing, font_weight, stroke_dash, underline, corner_radius, opacity_milli and gradient are refused with UNSUPPORTED_OPERATION, so text sits at the top of its box: place each text box where its first line belongs. A new text, rectangle or ellipse node without a style gets a white fill and a 1 pt blue-grey outline, so give every text box fill \"none\", stroke \"none\" and stroke_width 0, and give every shape its fill and stroke explicitly. Colours are #RRGGBB or \"none\".",
         "A data chart comes from a Figure artifact (paper-figure page): after the user approves its visual review, figure_render_link with representation png returns an asset; add it to the slide as an image node whose asset is that result's asset. A simple bar or line chart with a handful of values may instead be drawn with rectangles, lines and text on the slide.",
-        "Add pages with insert_page (content). Reorder with reorder_pages and remove with remove_page (content). Set speaker notes with set_page_notes (content).",
+        "Add pages with insert_page (content). Copy a page with duplicate_page (content): give the page id and the index of the copy. The copy keeps the shapes, pictures and speaker notes of the original; its page id is <page_id>-copy and its node ids are <node_id>-copy, numbered when taken. Reorder with reorder_pages and remove with remove_page (content). Set speaker notes with set_page_notes (content).",
         "Add text and shapes to a page with add_node and set_text (content).",
-        "A shadow on a rectangle or ellipse is read, edited and saved: one shadow, no spread, an offset on one axis. A blur is kept and reported as a loss. A shadow on another kind of node, a second shadow, and the other Effects fields (corner radius, opacity, gradients and so on) are refused with UNSUPPORTED_OPERATION. artifact_validate states the same limits under Effects.",
+        "A shadow on a rectangle or ellipse is read, edited and saved: one shadow, no spread, an offset in any direction. A blur is kept and reported as a loss. A shadow on another kind of node, a second shadow, and the other Effects fields (corner radius, opacity, gradients and so on) are refused with UNSUPPORTED_OPERATION. artifact_validate states the same limits under Effects.",
         "The start and end markers of a line (set_style stroke_start and stroke_end) are read, drawn, edited and saved; a line end on another kind of node is refused with UNSUPPORTED_OPERATION. artifact_validate states this under Effects.",
         "A vector path is created with its geometry and saved as custom geometry (nonzero fill rule, view box at the origin). After creation its position and style can be edited, except its shadow and text formatting; its geometry cannot be edited, it has no text, and an even-odd fill rule is refused with UNSUPPORTED_OPERATION. artifact_validate states the same limits under VectorPaths.",
         "Change the theme with set_theme (design): patch.colors maps the slots dk1, lt1, dk2, lt2, accent1 to accent6, hlink and folHlink to #RRGGBB, and major_latin, minor_latin, major_ea and minor_ea set the heading and body faces (at most 64 characters, no control character, < or &). Shapes that use a theme colour or font follow; the saved PPTX holds the new theme. A deck with more than one slide master is refused with UNSUPPORTED_OPERATION.",
@@ -678,6 +682,27 @@ fn slides_example_text() -> String {
     )
 }
 
+const WORKBOOK_EDIT: Page = Page {
+    slug: "workbook-edit", title: "Edit a workbook", description: "Edit cells in an XLSX workbook and keep its formatting.", task: true,
+    tools: &["artifact_create", "artifact_open", "artifact_inspect", "changes_validate", "changes_apply", "artifact_save"],
+    steps: &[
+        "For an XLSM workbook, artifact_inspect with office_objects=true lists public no-argument Subs in standard VBA modules. Use edit_office_object with the module object_id and edit {action: run_macro, procedure, sheet} (zero-based worksheet; content intent). The in-process VBA interpreter supports workbook ranges, cell values, formulas and local VBA control flow. Save as XLSM to retain the native VBA project. Opening alone does not execute a macro.",
+        "Create kind xlsx or open a .xlsx file. Inspect the workbook for sheet names, cell inputs and displayed results.",
+        "Use set_text with node_id <one-based sheet number>!<A1 address>, such as 1!B3. A leading = enters a formula. A leading apostrophe forces literal text. Validate and apply against the inspected revision with content intent.",
+        "Use edit_office_object with design intent, object_id as the one-based sheet number, and edit {action: cell_format, range: A1:B2, number_format: 0.00, wrap_text: true}. Omit either format field to preserve it. Indent with {action: cell_indent, range, delta} (each delta adds levels; the result stays within 0 to 250) and underline with {action: cell_underline, range, kind: none, single or double}; both use design intent. Column widths and row heights use column_width and row_height with zero-based indices.",
+        "Format cells with set_style: node_ids accepts one-based sheet and cell or range addresses such as 1!B2 and 1!B2:D7 (up to 100000 cells per range). Set bold, italic, underline, strikethrough, font_family, font_size (EMU; 12700 per point), color, fill, align, vertical_align, stroke or stroke_width in patch; use clear to reset fields. Use design intent.",
+        "Set a column width or row height with edit_office_object and the one-based sheet object_id: {action: column_width, column, width} or {action: row_height, row, height}. Indices are zero-based; width is in Excel character units and height in points. Use design intent.",
+        "Freeze rows and columns with edit_office_object, design intent, the one-based sheet object_id, and {action: freeze_panes, row, column}. Indices are zero-based; use 0, 0 to unfreeze.",
+        "Filter rows with edit_office_object, data intent, the one-based sheet object_id, and {action: set_auto_filter, range, enabled}; range includes the header row. Add a criterion with {action: apply_filter, range, column, criteria}; column is zero-based and absolute (B is 1). criteria is {kind: custom, first: {operator, value}, second: null or {operator, value}, and: false} (operators such as equal, not_equal, greater_than, less_than, begins_with, contains, not_contains), {kind: values, values: [...], blanks: false}, {kind: top10, top: true, percent: false, value}, or {kind: average, above: true}. Remove one column's criterion with {action: clear_filter, range, column}, or all with {action: clear_filter, range}; {action: reapply_filter, range} evaluates the criteria again. Filtered rows are hidden, and SUBTOTAL skips them. Use data intent.",
+        "Format and view the workbook with edit_office_object and the one-based sheet object_id. Formats: {action: paint_formats, source, from, to} copies the formats of range from on the one-based sheet number source onto range to (design intent). {action: apply_cell_style, range, name}, {action: add_cell_style, name, patch}, {action: edit_cell_style, name, patch}, {action: delete_cell_style, name} and {action: rename_cell_style, name, new_name} use cell styles (design intent); patch takes font_name, font_size, bold, italic, font_color, fill, number_format, halign, wrap, border_color (a thin box in that colour, none for no border), locked and hidden (protection), and includes (booleans number, font, alignment, border, fill and protection, all on by default; a style applies only the groups it includes, and an edit reaches styled cells only for the groups it includes); omitted patch fields are not changed. Sheet view: {action: set_sheet_view, show_grid_lines, show_headers, zoom_scale} (design intent; zoom_scale in percent; omitted fields are not changed) and {action: set_window_split, row, column, x, y, view_row, view_column, active} (design intent; x and y are the split positions in twips, 0 means no split on that axis; row and column are the zero-based top-left cells of the bottom and right panes, which may be scrolled past the split and must be 0 on an axis whose x or y is 0; view_row and view_column are the window's top-left cell; 0, 0 removes the split; the active cell is in the bottom pane when its row is at or below row, and in the right pane when its column is at or right of column; optional selections {top_right, bottom_left, bottom_right} are A1 addresses of each pane's active cell, and a pane without one keeps its existing selection). Tables: {action: create_table, range, header, name, style} (data intent; content intent too when header is true; name is optional), {action: resize_table, name, range} (data intent and content intent) and {action: rename_table, name, new_name} (data intent and content intent), {action: set_table_calculated_column, name, column, formula} (data intent and content intent; column is the zero-based table column, and formula is the formula as the file stores it without the leading equals sign, for example Table1[[#This Row],[Sales]]*2; every data cell of the column takes it, and a resize fills the rows the table gains with it), {action: set_table_style, name, style, show_first_column, show_last_column, show_row_stripes, show_column_stripes} (design intent), {action: set_table_totals_row, name, visible} (design intent and content intent), {action: set_table_total, name, column, function} (data intent and content intent; function is none, average, count, count_numbers, max, min, std_dev, sum or var). {action: convert_table_to_range, name} (data intent and content intent) converts the table to a plain range: values and formats stay, structured references become absolute A1 references, and the table style is kept as direct formats. {action: set_table_header_row, name, visible} (design intent and content intent) shows or hides the header row; the column names stay. {action: set_table_filter_button, name, visible} (design intent; content intent too when visible is true) shows or hides the filter buttons; showing them with the header row off also shows the header row, and hiding them removes the filter criteria and shows the rows they hid. Find and replace: {action: replace_text, range, find, replace, options} (content intent; without range the whole sheet is searched; options takes match_case, entire_cell, look_in as formulas or values, and search as by_rows or by_columns).",
+        "Merge worksheet cells with edit_office_object, object_id set to the one-based sheet number, and edit {action: merge, row, column, row_span, column_span}; coordinates start at zero. Split with {action: split, row, column} at the merged range's top-left cell. Both use content intent.",
+        "Insert or delete rows, columns or cells with edit_office_object and content intent. Set object_id to the one-based sheet number and edit to {action: insert_rows, row, count}, {action: delete_rows, row, count}, {action: insert_columns, column, count}, or {action: delete_columns, column, count}. Cells in a range move with {action: insert_cells, range, shift: right or down} and {action: delete_cells, range, shift: left or up}: the cells in the shift direction open or fill the gap. Row and column indices are zero-based and count must be positive. References and merges move with the cells; unsupported worksheet features cause a refusal.",
+        "These structural changes can update formulas on other sheets, so they require whole-workbook job scope and cannot run while another user or job reserves part of the workbook. Tables, conditional formatting, validation, filters, hyperlinks, shared or array formulas, charts referencing the sheet, and frozen panes are not yet supported for these changes.",
+        "Append an empty sheet with insert_page at the sheet count; set the page name to a unique worksheet name. Save the native XLSX. Existing styles and unrelated parts are retained.",
+    ],
+    examples: &[],
+};
+
 const DOCUMENT_EDIT: Page = Page {
     slug: "document-edit",
     title: "Document edit (DOCX, HWPX, HWP)",
@@ -688,6 +713,7 @@ const DOCUMENT_EDIT: Page = Page {
         "flow_styles", "artifact_save_state",
     ],
     steps: &[
+        "To merge native HWP table cells, artifact_inspect with office_objects=true lists table IDs and zero-based cell coordinates. Use edit_office_object with object_id and edit {action: merge, row, column, row_span, column_span}, or {action: split, row, column} on a merged anchor. Both take content intent. Read the table after a topology change.",
         "For a new document, create the requested native kind with artifact_create if the workspace does not already provide a blank target. For an existing file, artifact_open copies it into the workspace and infers docx, hwpx or hwp from its extension.",
         DOCUMENT_LAYOUT,
         "artifact_inspect to read the paragraphs and tables with their node ids and the revision.",
@@ -697,7 +723,7 @@ const DOCUMENT_EDIT: Page = Page {
         "A native save is refused with UNSAFE_ROUNDTRIP when the result would lose content the format cannot keep. Nothing is written then.",
         "render_get shows each page for a visual check.",
         "artifact_save_state returns the workspace revision, the last natively saved revision, the target hash, and whether the file changed outside the workspace. Read it before a save that replaces a file.",
-        "artifact_save writes the native format to a new path. Replacing an existing file needs overwrite true and expected_target_hash. artifact_export writes pdf, svg, png, pptx or html instead, where the engine writes that format; any other format is refused with UNSUPPORTED_OPERATION. png and svg write one page, so pass page_indices when the document has several.",
+        "artifact_save writes the native format to a new path: .designllm for Canvas, Figure and WebCode, .pptx for Slides, and the document extension for documents. Replacing an existing file needs overwrite true and expected_target_hash. Use artifact_export for formats supported by the engine, including pdf, svg, png, pptx, html or zip; unsupported formats are refused with UNSUPPORTED_OPERATION. png and svg write one page, so pass page_indices when the document has several.",
     ],
     examples: &[
         (
@@ -937,17 +963,17 @@ const GUI: Page = Page {
 const WEB_CODE: Page = Page {
     slug: "web-code",
     title: "Web code",
-    description: "A web project kept as an artifact. Its files are written to a project folder for preview.",
+    description: "A web project kept as an artifact. Open it to see the page directly on the desktop board on Windows with WebView2.",
     task: true,
-    tools: &["artifact_create", "web_materialize", "artifact_inspect", "changes_validate", "changes_apply", "artifact_validate", "artifact_export"],
+    tools: &["artifact_create", "web_materialize", "artifact_inspect", "changes_validate", "changes_apply", "artifact_validate", "artifact_save", "artifact_export"],
     steps: &[
         "artifact_create with kind web_code and a title.",
         "web_materialize writes the source files to a project folder in the workspace and returns the entry path. That folder is a copy. The artifact is the source: do not edit the folder directly.",
         "Change files with replace_web_source (content: path with / separators and no .. segments, expected_hash of the current file) or mapped_web_edit (content: mapping_id and property from the artifact).",
         "changes_validate, then changes_apply. allowed_intents needs content.",
-        "After the changes, call web_materialize again with the new revision to refresh the folder.",
+        "The open web board reloads committed changes automatically. To update a separate source copy, call web_materialize with the new revision. Without WebView2, export HTML or ZIP.",
         "artifact_validate for the diagnostics of the current revision.",
-        "artifact_export with format zip writes every project file into one ZIP archive (native data). Format html writes the entry page with its local files inlined. Other formats are refused with UNSUPPORTED_OPERATION, and page_indices is refused because a web project has no pages.",
+        "artifact_save writes the editable native WebCode project as .designllm. artifact_export with format zip writes every web project file into one ZIP archive. Format html writes the entry page with its local files inlined. Other formats are refused with UNSUPPORTED_OPERATION, and page_indices is refused because a web project has no pages.",
     ],
     examples: &[
         ("artifact_create", r##"{"request_id":"<new UUID>","actor":"agent","kind":"web_code","title":"Landing"}"##),
@@ -1063,7 +1089,7 @@ const DESIGN_THEME: Page = Page {
 /// Every manual page, in listing order.
 pub const PAGES: &[Page] = &[
     INDEX, REFUSALS, INTENTS, DESIGN_SYSTEM, PRESETS, AI_JOBS, COLLABORATION, TEMPLATES, MOBILE_SCREEN, LANDING_PAGE, SOCIAL_POST, POSTER, SLIDES,
-    SLIDES_PLANNING, SLIDES_LAYOUTS, SLIDES_STYLES, DOCUMENT_EDIT,
+    SLIDES_PLANNING, SLIDES_LAYOUTS, SLIDES_STYLES, DOCUMENT_EDIT, WORKBOOK_EDIT,
     PAPER_DIAGRAM, PAPER_FIGURE, SHAPES_PAGE, WEB_CODE, CANVAS_COMPONENTS, DESIGN_WORKFLOW, DESIGN_QUALITY, DESIGN_THEME, GLOSSARY, GUI,
 ];
 
@@ -1129,6 +1155,7 @@ pub fn task_page_for(kind: ArtifactKind, hint: &str) -> Option<&'static Page> {
         ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp => Some(&DOCUMENT_EDIT),
         ArtifactKind::Figure => Some(&PAPER_FIGURE),
         ArtifactKind::WebCode => Some(&WEB_CODE),
+        ArtifactKind::Xlsx | ArtifactKind::Xlsm => Some(&WORKBOOK_EDIT),
     }
 }
 
@@ -1517,7 +1544,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), count);
-        assert_eq!(count, 10, "nine task prompts and the general workflow");
+        assert_eq!(count, 11, "ten task prompts and the general workflow");
     }
 
     #[test]
@@ -1799,5 +1826,54 @@ mod tests {
         assert!(text.contains("Canvas HTML playback supports the back interaction"));
         assert!(text.contains("does nothing when no previous in-export page exists"));
         assert!(text.contains("does not navigate browser history"));
+    }
+
+    #[test]
+    fn the_table_steps_name_exactly_the_intents_each_operation_needs() {
+        use designllm_contracts::{Intent, OfficeEdit, Operation, TableTotal};
+        use std::collections::BTreeSet;
+        let text = WORKBOOK_EDIT.steps.join("\n");
+        let table = |edit: OfficeEdit| Operation::EditOfficeObject { object_id: "1".into(), edit };
+        // Every table operation; the conditional ones are listed in each form, since their intents differ between the forms.
+        let cases: Vec<(&str, Vec<OfficeEdit>)> = vec![
+            ("create_table", vec![
+                OfficeEdit::CreateTable { range: "A1:B2".into(), name: None, header: false, style: None },
+                OfficeEdit::CreateTable { range: "A1:B2".into(), name: None, header: true, style: None },
+            ]),
+            ("resize_table", vec![OfficeEdit::ResizeTable { name: "Sales".into(), range: "A1:B3".into() }]),
+            ("rename_table", vec![OfficeEdit::RenameTable { name: "Sales".into(), new_name: "Orders".into() }]),
+            ("set_table_calculated_column", vec![OfficeEdit::SetTableCalculatedColumn { name: "Sales".into(), column: 2, formula: "Sales[[#This Row],[Price]]*2".into() }]),
+            ("set_table_style", vec![OfficeEdit::SetTableStyle {
+                name: "Sales".into(), style: "TableStyleMedium2".into(), show_first_column: false, show_last_column: false, show_row_stripes: true, show_column_stripes: false,
+            }]),
+            ("set_table_totals_row", vec![OfficeEdit::SetTableTotalsRow { name: "Sales".into(), visible: true }]),
+            ("set_table_total", vec![OfficeEdit::SetTableTotal { name: "Sales".into(), column: 1, function: TableTotal::Sum }]),
+            ("convert_table_to_range", vec![OfficeEdit::ConvertTableToRange { name: "Sales".into() }]),
+            ("set_table_header_row", vec![
+                OfficeEdit::SetTableHeaderRow { name: "Sales".into(), visible: false },
+                OfficeEdit::SetTableHeaderRow { name: "Sales".into(), visible: true },
+            ]),
+            ("set_table_filter_button", vec![
+                OfficeEdit::SetTableFilterButton { name: "Sales".into(), visible: false },
+                OfficeEdit::SetTableFilterButton { name: "Sales".into(), visible: true },
+            ]),
+        ];
+        for (action, edits) in cases {
+            let needed: BTreeSet<Intent> = edits.into_iter().flat_map(|edit| table(edit).intents()).collect();
+            let marker = format!("{{action: {action},");
+            assert_eq!(text.matches(&marker).count(), 1, "{action} is named once in the workbook steps");
+            let rest = &text[text.find(&marker).unwrap()..];
+            // The intents follow the operation's own closing brace, so the label read here belongs to that operation alone.
+            let close = rest.find('}').expect("the operation closes");
+            assert!(rest[close + 1..].starts_with(" ("), "{action}: its intents follow the operation");
+            let label = &rest[close + 3..];
+            let label = &label[..label.find(')').expect("the intents close")];
+            let listed: BTreeSet<Intent> = [(Intent::Design, "design"), (Intent::Content, "content"), (Intent::Data, "data")]
+                .into_iter()
+                .filter(|(_, word)| label.contains(&format!("{word} intent")))
+                .map(|(intent, _)| intent)
+                .collect();
+            assert_eq!(listed, needed, "{action}: the intents named in '{label}' must be the ones Operation::intents returns");
+        }
     }
 }

@@ -30,6 +30,184 @@ mod ui_channel_command_tests;
 
 /// Commands that are not run here, with the reason.
 const NOT_RUN: &[(&str, &str)] = &[
+    ("edit.find", "UI only: opens the find/replace popover on its find field; no core call"),
+    ("edit.replace", "UI only: opens the find/replace popover on its replace field; no core call"),
+    ("workbook.format_painter", "needs a worksheet selection and a click; covered by the x5g painter tests"),
+    ("workbook.cell_style_apply", "needs a worksheet and a named style; covered by the x5g style tests"),
+    ("workbook.cell_style_new", "needs a worksheet and a style name; covered by the x5g style tests"),
+    ("workbook.cell_style_modify", "needs a worksheet and a style name; covered by the x5g style tests"),
+    ("workbook.cell_style_delete", "needs a worksheet and a style name; covered by the x5g style tests"),
+    ("workbook.table_style", "needs a worksheet selection; covered by the x5g table tests"),
+    ("workbook.table_totals", "needs a table; covered by the x5g table tests"),
+    ("workbook.table_total_function", "needs a table; covered by the x5g table tests"),
+    ("workbook.table_banded_rows", "needs a table; covered by the x5g table tests"),
+    ("workbook.table_banded_columns", "needs a table; covered by the x5g table tests"),
+    ("workbook.table_first_column", "needs a table; covered by the x5g table tests"),
+    ("workbook.table_last_column", "needs a table; covered by the x5g table tests"),
+    ("workbook.cell_style_dialog", "needs a worksheet; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.cell_style_duplicate", "needs a worksheet and a style; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.table_header", "needs a table; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.table_filter", "needs a table; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.table_resize", "needs a table; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.table_to_range", "needs a table; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.table_rename", "needs a table; covered by workbook_table_and_cell_style_commands_send_their_declared_change"),
+    ("workbook.find", "UI only: opens the find and replace dialog; covered by the x5g find tests"),
+    ("workbook.replace", "UI only: opens the find and replace dialog; covered by the x5g find tests"),
+    ("workbook.goto", "UI only: moves the selection; covered by the x5g find tests"),
+    ("workbook.view_gridlines", "needs a worksheet; covered by the x5g view tests"),
+    ("workbook.view_headings", "needs a worksheet; covered by the x5g view tests"),
+    ("workbook.view_formula_bar", "UI only: shows or hides the formula bar; no core call"),
+    ("workbook.zoom_100", "needs a worksheet; covered by the x5g view tests"),
+    ("workbook.zoom_selection", "needs a worksheet; covered by the x5g view tests"),
+    ("workbook.split", "needs a worksheet; covered by the x5g split tests"),
+    ("workbook.copy", "covered by workbook_clipboard_commands_send_expected_changes"),
+    ("workbook.cut", "covered by workbook_clipboard_commands_send_expected_changes"),
+    ("workbook.paste", "covered by workbook_clipboard_commands_send_expected_changes"),
+    ("workbook.paste_values", "covered by workbook_clipboard_commands_send_expected_changes"),
+    ("workbook.paste_formats", "covered by workbook_clipboard_commands_send_expected_changes"),
+    ("workbook.sum", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.average", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.count", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.max", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.min", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.page_margins", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_orientation", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_size", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_print_area", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_print_area_clear", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_print_titles", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_print_titles_clear", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_break_insert", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_break_remove", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_break_reset", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_scale", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_fit", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_print_gridlines", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_print_headings", "covered by page_commands_send_one_design_change_each_with_their_declared_call"),
+    ("workbook.page_preview", "covered by print_preview_pages_match_the_engine_layout_of_the_same_sheet"),
+    ("workbook.page_break_preview", "covered by page_break_preview_switch_is_a_view_with_no_change"),
+    ("workbook.name_manage", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.name_new", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.name_from_selection", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.name_add", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.name_edit", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.name_delete", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.name_create", "covered by workbook_name_commands_open_and_send_their_edits"),
+    ("workbook.pivot_new", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_create", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_fields", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_refresh", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_refresh_all", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_set_spec", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_set_source", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.pivot_delete", "covered by workbook_pivot_commands_open_and_send_their_edits"),
+    ("workbook.calc_mode_automatic", "covered by workbook_calc_commands_send_calculation_edits"),
+    ("workbook.calc_mode_auto_except_tables", "covered by workbook_calc_commands_send_calculation_edits"),
+    ("workbook.calc_mode_manual", "covered by workbook_calc_commands_send_calculation_edits"),
+    ("workbook.calc_now", "covered by workbook_calc_commands_send_calculation_edits"),
+    ("workbook.calc_sheet", "covered by workbook_calc_commands_send_calculation_edits"),
+    ("workbook.audit_precedents", "covered by workbook_audit_commands_draw_and_remove_arrows"),
+    ("workbook.audit_dependents", "covered by workbook_audit_commands_draw_and_remove_arrows"),
+    ("workbook.audit_remove_precedents", "covered by workbook_audit_commands_draw_and_remove_arrows"),
+    ("workbook.audit_remove_dependents", "covered by workbook_audit_commands_draw_and_remove_arrows"),
+    ("workbook.audit_remove_all", "covered by workbook_audit_commands_draw_and_remove_arrows"),
+    ("workbook.error_check_options", "covered by workbook_error_check_dialog_sends_no_change"),
+    ("workbook.function_insert_dialog", "covered by workbook_function_dialog_inserts_the_chosen_function"),
+    ("workbook.evaluate_formula_dialog", "covered by workbook_evaluate_dialog_asks_the_engine_for_each_step"),
+    ("workbook.name_use", "covered by workbook_name_use_rejects_a_name_the_workbook_lacks"),
+    ("workbook.function_insert", "covered by workbook_function_dialog_inserts_the_chosen_function"),
+    ("workbook.cf_manage", "covered by the_dialogs_open_and_the_data_tab_is_for_workbooks_only"),
+    ("workbook.cf_new", "covered by the_dialogs_open_and_the_data_tab_is_for_workbooks_only"),
+    ("workbook.cf_add", "covered by cf_add_puts_the_new_rule_first_and_only_moves_it_when_rules_exist"),
+    ("workbook.cf_edit", "covered by cf_move_delete_edit_and_clear_send_their_exact_edits"),
+    ("workbook.cf_delete", "covered by cf_move_delete_edit_and_clear_send_their_exact_edits"),
+    ("workbook.cf_move", "covered by cf_move_delete_edit_and_clear_send_their_exact_edits"),
+    ("workbook.cf_clear", "covered by cf_move_delete_edit_and_clear_send_their_exact_edits"),
+    ("workbook.dv_open", "covered by the_dialogs_open_and_the_data_tab_is_for_workbooks_only"),
+    ("workbook.dv_set", "covered by dv_set_and_clear_send_their_exact_edits_and_the_circles_only_switch_the_view"),
+    ("workbook.dv_clear", "covered by dv_set_and_clear_send_their_exact_edits_and_the_circles_only_switch_the_view"),
+    ("workbook.dv_circles", "covered by dv_set_and_clear_send_their_exact_edits_and_the_circles_only_switch_the_view"),
+    ("workbook.data_dialog_open", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.dedupe_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.sort_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.subtotal_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.text_to_columns_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.outline_group", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.outline_levels", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.protect_sheet_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.unprotect_sheet_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.protect_workbook_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.unprotect_workbook_run", "covered by the_data_tool_commands_open_and_run_their_exact_edits"),
+    ("workbook.clear_contents", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.clear_all", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.clear_formats", "covered by workbook_edit_commands_send_cell_changes"),
+    ("workbook.sort_ascending", "covered by workbook_sort_commands_send_range"),
+    ("workbook.sort_descending", "covered by workbook_sort_commands_send_range"),
+    ("workbook.freeze_panes", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.freeze_top_row", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.freeze_first_column", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.unfreeze", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.filter_toggle", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.filter_apply", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.filter_clear", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.filter_reapply", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.filter_sort", "covered by workbook_freeze_and_filter_commands_send_edits"),
+    ("workbook.hide_rows", "covered by workbook_hide_commands_send_edits"),
+    ("workbook.unhide_rows", "covered by workbook_hide_commands_send_edits"),
+    ("workbook.hide_columns", "covered by workbook_hide_commands_send_edits"),
+    ("workbook.unhide_columns", "covered by workbook_hide_commands_send_edits"),
+    ("workbook.border_all", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_outside", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_none", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_bottom", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_top", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_left", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_right", "covered by workbook_border_commands_send_preset"),
+    ("workbook.border_thick_outside", "covered by workbook_border_commands_send_preset"),
+    ("workbook.number_format", "covered by workbook_number_commands_send_format"),
+    ("workbook.percent_style", "covered by workbook_number_commands_send_format"),
+    ("workbook.comma_style", "covered by workbook_number_commands_send_format"),
+    ("workbook.decimal_increase", "covered by workbook_number_commands_send_format"),
+    ("workbook.decimal_decrease", "covered by workbook_number_commands_send_format"),
+    ("workbook.align_top", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.align_middle", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.align_bottom", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.align_left", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.align_center", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.align_right", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.wrap_text", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.merge_center", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.merge_across", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.merge_cells", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.unmerge", "covered by workbook_alignment_commands_send_changes"),
+    ("workbook.font_family", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.font_size", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.font_grow", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.font_shrink", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.bold", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.italic", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.underline", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.strikethrough", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.fill_color", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.font_color", "covered by workbook_font_commands_send_set_style"),
+    ("workbook.insert_rows", "workbook_cell_commands_send_their_declared_change covers it"),
+    ("workbook.insert_cells_right", "covered by workbook_shift_cell_commands_send_insert_and_delete"),
+    ("workbook.insert_cells_down", "covered by workbook_shift_cell_commands_send_insert_and_delete"),
+    ("workbook.delete_cells_left", "covered by workbook_shift_cell_commands_send_insert_and_delete"),
+    ("workbook.delete_cells_up", "covered by workbook_shift_cell_commands_send_insert_and_delete"),
+    ("workbook.indent_increase", "covered by workbook_indent_and_double_underline_commands_send_cell_edits"),
+    ("workbook.indent_decrease", "covered by workbook_indent_and_double_underline_commands_send_cell_edits"),
+    ("workbook.underline_double", "covered by workbook_indent_and_double_underline_commands_send_cell_edits"),
+    ("workbook.insert_columns", "workbook_cell_commands_send_their_declared_change covers it"),
+    ("workbook.delete_rows", "workbook_cell_commands_send_their_declared_change covers it"),
+    ("workbook.delete_columns", "workbook_cell_commands_send_their_declared_change covers it"),
+    ("workbook.row_height", "workbook_cell_commands_send_their_declared_change covers it"),
+    ("workbook.column_width", "workbook_cell_commands_send_their_declared_change covers it"),
+    ("workbook.add_sheet", "requires a workbook; workbook_add_sheet_sends_its_declared_change covers it"),
+    ("workbook.rename_sheet", "covered by workbook_sheet_commands_send_declared_changes"),
+    ("workbook.delete_sheet", "covered by workbook_sheet_commands_send_declared_changes"),
+    ("workbook.hide_sheet", "covered by workbook_sheet_commands_send_declared_changes"),
+    ("workbook.unhide_sheet", "covered by workbook_sheet_commands_send_declared_changes"),
     ("design_theme.apply", "needs a recorded theme; design_themes tests compare the result"),
     ("props.path", "needs a selected Path node; covered by properties_path_tests"),
     ("add.image", "native dialog"),
@@ -39,7 +217,6 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("file.dismiss_loss", "needs a pending export confirmation"),
     ("add.paragraph", "needs a text document"),
     ("add.figure_link", "figure_link_calls_match_the_registry_for_page_and_flow_placement covers both operations"),
-    ("web.preview", "needs a document that can materialise a web preview"),
     ("ai.request", "starts a job"),
     ("ai.retry", "starts a job"),
     ("ai.cancel", "cancels a job"),
@@ -60,23 +237,650 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("canvas.image.crop", "needs a canvas picture with an asset; parity_tests sends it"), ("canvas.board_memos.set", "needs a canvas page; parity_tests sends it"), ("canvas.page_sections.set", "needs a canvas page; parity_tests sends it"),
     ("proposal.apply", "needs a listed proposal; proposals_tests sends it"), ("proposal.select", "needs a listed proposal; proposals_tests sends it"), ("proposal.discard", "needs a listed proposal; proposals_tests sends it"),
     ("web.mapped_edit", "needs an open WebCode file with a mapping; web_mapping_tests sends it"), ("web.open_file", "needs a WebCode project with files; web_mapping_tests sends it"),
+    ("web.edit_mode", "needs an open WebCode board; web_mapping_tests sends it"),
     ("repeat.create", "needs a top-level canvas node and a data table; repeat_groups_tests sends it"), ("repeat.bind", "needs a repeat group; repeat_groups_tests sends it"),
     ("repeat.clear", "needs a repeat group; repeat_groups_tests sends it"), ("repeat.condition_set", "needs a repeat component group; repeat_groups_tests sends it"),
     ("repeat.condition_clear", "needs a condition; repeat_groups_tests sends it"),
     ("slides.theme", "needs an open slides deck; slides_theme tests send it"),
+    ("slide.set_layout", "needs an open slides deck with layouts; the layout test in ribbon/tests.rs sends it"),
 ];
+
+#[test]
+fn workbook_clipboard_commands_send_expected_changes() {
+    for (source, command, action, mode) in [
+        ("workbook.copy", "workbook.paste", "copy_range", Some("all")),
+        ("workbook.copy", "workbook.paste_values", "copy_range", Some("values")),
+        ("workbook.copy", "workbook.paste_formats", "copy_range", Some("formats")),
+        ("workbook.cut", "workbook.paste", "move_range", None),
+        ("workbook.cut", "workbook.paste_values", "move_range", None),
+        ("workbook.cut", "workbook.paste_formats", "move_range", None),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Clipboard");
+        host.apply(&id, vec![designllm_contracts::Operation::SetText { node_id: "1!B2".into(), text: "42".into() }], [designllm_contracts::Intent::Content].into()).unwrap();
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        assert!(window.app.invoke(command, json!({})).is_err());
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 3));
+        let mark = window.calls.len();
+        window.step(&mut host, source, json!({})).unwrap();
+        assert!(!window.calls[mark..].iter().any(|(method, _, _)| method == "changes.apply"));
+        assert_eq!(commands::core_calls(source), Some(&[][..]));
+        window.app.workbook_grids.get_mut(&id).unwrap().destination_for_test((5, 5), (7, 7));
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let op = &window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap().1["operations"][0];
+        assert_eq!(op["object_id"], "1");
+        assert_eq!(op["edit"]["action"], action);
+        assert_eq!(op["edit"]["from"], "B2:C3");
+        assert_eq!(op["edit"]["to"], if source == "workbook.cut" { "E5:F6" } else { "E5:G7" });
+        if let Some(mode) = mode { assert_eq!(op["edit"]["mode"], mode); }
+        else { assert!(!window.app.workbook_has_clip()); }
+        assert_eq!(commands::core_calls(command), Some(&["changes.apply:edit_office_object"][..]));
+    }
+}
+
+#[test]
+fn workbook_edit_commands_send_cell_changes() {
+    for (command, formula) in [("workbook.sum", "SUM"), ("workbook.average", "AVERAGE"), ("workbook.count", "COUNT"), ("workbook.max", "MAX"), ("workbook.min", "MIN"), ("workbook.clear_contents", ""), ("workbook.clear_all", ""), ("workbook.clear_formats", "")] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        host.apply(&id, vec![designllm_contracts::Operation::SetText { node_id: "1!B2".into(), text: "2".into() }, designllm_contracts::Operation::SetText { node_id: "1!B3".into(), text: "3".into() }, designllm_contracts::Operation::SetText { node_id: "1!B4".into(), text: "keep".into() }], [designllm_contracts::Intent::Content].into()).unwrap();
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 2));
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        let ops = change.1["operations"].as_array().unwrap();
+        if formula.is_empty() {
+            assert_eq!(ops[0]["edit"]["action"], "clear_cells");
+            assert_eq!(ops[0]["edit"]["range"], "B2:B3");
+            assert_eq!(ops[0]["edit"]["what"], command.strip_prefix("workbook.clear_").unwrap());
+            assert_eq!(commands::core_calls(command), Some(&["changes.apply:edit_office_object"][..]));
+        } else {
+            assert_eq!(ops[0]["node_id"], "1!B4"); assert_eq!(ops[0]["text"], format!("={formula}(B2:B3)"));
+            assert_eq!(commands::core_calls(command), Some(&["changes.apply:set_text", "changes.apply:edit_office_object"][..]));
+        }
+    }
+}
+
+#[test]
+fn workbook_sort_commands_send_range() {
+    for command in ["workbook.sort_ascending", "workbook.sort_descending"] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        host.apply(&id, vec![designllm_contracts::Operation::SetText { node_id: "1!B2".into(), text: "2".into() }, designllm_contracts::Operation::SetText { node_id: "1!B3".into(), text: "1".into() }], [designllm_contracts::Intent::Content].into()).unwrap();
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 2));
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+        let edit = &change.1["operations"][0]["edit"];
+        assert_eq!(edit["action"], "sort_range");
+        assert_eq!(edit["range"], "B2:B3");
+        assert_eq!(edit["key_column"], 2);
+        assert_eq!(edit["descending"], command.ends_with("descending"));
+    }
+}
+
+#[test]
+fn workbook_calc_commands_send_calculation_edits() {
+    let cases = [
+        ("workbook.calc_mode_automatic", json!({ "action": "set_calc_mode", "mode": "automatic" })),
+        ("workbook.calc_mode_auto_except_tables", json!({ "action": "set_calc_mode", "mode": "automatic_except_tables" })),
+        ("workbook.calc_mode_manual", json!({ "action": "set_calc_mode", "mode": "manual" })),
+        ("workbook.calc_now", json!({ "action": "recalculate", "sheet": null })),
+        ("workbook.calc_sheet", json!({ "action": "recalculate", "sheet": 0 })),
+    ];
+    for (command, edit) in cases {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        assert_eq!(change.1["operations"][0]["object_id"], "1", "{command}");
+        assert_eq!(change.1["operations"][0]["edit"], edit, "{command}");
+        assert_eq!(commands::core_calls(command), Some(&["changes.apply:edit_office_object"][..]));
+    }
+}
+
+#[test]
+fn workbook_name_commands_open_and_send_their_edits() {
+    // The three windows open without a change; each edit sends one `EditOfficeObject` with the engine's JSON.
+    for command in ["workbook.name_manage", "workbook.name_new", "workbook.name_from_selection"] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "{command} opens a window only");
+    }
+    let cases = [
+        ("workbook.name_add", json!({"name": "Sales", "scope": null, "refers_to": "Sheet1!$A$1", "comment": "note"}), json!({"action": "add_defined_name", "name": "Sales", "scope": null, "refers_to": "Sheet1!$A$1", "hidden": false, "comment": "note"})),
+        ("workbook.name_edit", json!({"name": "Sales", "scope": null, "new_name": "Revenue", "new_scope": 0, "refers_to": "Sheet1!$A$2", "hidden": false, "comment": null}), json!({"action": "edit_defined_name", "name": "Sales", "scope": null, "new_name": "Revenue", "new_scope": 0, "refers_to": "Sheet1!$A$2", "hidden": false})),
+        ("workbook.name_delete", json!({"name": "Sales", "scope": 0}), json!({"action": "delete_defined_name", "name": "Sales", "scope": 0})),
+        ("workbook.name_create", json!({"range": "A1:B3", "top": true, "left": false, "bottom": false, "right": false}), json!({"action": "create_names_from_selection", "range": "A1:B3", "top": true, "left": false, "bottom": false, "right": false})),
+    ];
+    for (command, args, edit) in cases {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let mark = window.calls.len();
+        window.step(&mut host, command, args).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        assert_eq!(change.1["operations"][0]["object_id"], "1", "{command}");
+        assert_eq!(change.1["operations"][0]["edit"], edit, "{command}");
+        assert_eq!(commands::core_calls(command), Some(&["changes.apply:edit_office_object"][..]));
+    }
+}
+
+#[test]
+fn workbook_audit_commands_draw_and_remove_arrows() {
+    // The trace commands change only the grid's arrows (`trace.rs` tests the arrows themselves): no change is sent.
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    for command in [
+        "workbook.audit_precedents",
+        "workbook.audit_dependents",
+        "workbook.audit_remove_precedents",
+        "workbook.audit_remove_dependents",
+        "workbook.audit_remove_all",
+    ] {
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "{command} sends no change");
+    }
+}
+
+#[test]
+fn workbook_pivot_commands_open_and_send_their_edits() {
+    // 피벗 테이블 opens the create window on the selection with no change. 피벗 테이블 필드 refuses where no table is. Each other
+    // command sends one `EditOfficeObject` with the engine's JSON.
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let ops = [("A1", "지역"), ("B1", "매출"), ("A2", "서울"), ("B2", "10"), ("A3", "부산"), ("B3", "5")]
+        .into_iter()
+        .map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() })
+        .collect();
+    host.apply(&id, ops, [designllm_contracts::Intent::Content].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.pivot_new", json!({})).unwrap();
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "workbook.pivot_new opens a window only");
+    assert!(window.step(&mut host, "workbook.pivot_fields", json!({})).is_err(), "no table under the cursor");
+    let values = json!([{ "field": "매출", "function": "sum", "name": null, "number_format": null, "show_as": "none" }]);
+    let created = sent_edits(
+        &mut window,
+        &mut host,
+        "workbook.pivot_create",
+        json!({ "source": { "sheet": 0, "range": "A1:B3" }, "cell": "D2", "name": "Sales", "spec": { "rows": ["지역"], "values": values } }),
+    );
+    assert_eq!(created[0]["action"], "pivot_create");
+    assert_eq!(created[0]["name"], "Sales");
+    assert_eq!(created[0]["cell"], "D2");
+    let laid_out = sent_edits(
+        &mut window,
+        &mut host,
+        "workbook.pivot_set_spec",
+        json!({ "name": "Sales", "spec": { "rows": ["지역"], "values": values, "layout": "tabular" } }),
+    );
+    assert_eq!(laid_out[0]["action"], "pivot_set_spec");
+    let refreshed = sent_edits(&mut window, &mut host, "workbook.pivot_refresh_all", json!({}));
+    assert_eq!(refreshed[0]["action"], "pivot_refresh");
+    let sourced = sent_edits(&mut window, &mut host, "workbook.pivot_set_source", json!({ "name": "Sales", "source": { "sheet": 0, "range": "A1:B3" } }));
+    assert_eq!(sourced[0]["action"], "pivot_set_source");
+    let deleted = sent_edits(&mut window, &mut host, "workbook.pivot_delete", json!({ "name": "Sales" }));
+    assert_eq!(deleted[0]["action"], "pivot_delete");
+    assert_eq!(commands::core_calls("workbook.pivot_create"), Some(&["changes.apply:edit_office_object"][..]));
+}
+
+#[test]
+fn workbook_error_check_dialog_sends_no_change() {
+    // The 오류 검사 옵션 dialog changes the view only: the rules, the background switch and the ignored errors.
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.error_check_options", json!({})).unwrap();
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "the dialog sends no change");
+}
+
+#[test]
+fn workbook_function_dialog_inserts_the_chosen_function() {
+    // The 함수 삽입 dialog and the category buttons only fill the formula bar: the function is not committed, so no change is sent.
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.function_insert_dialog", json!({ "category": 5 })).unwrap();
+    window.step(&mut host, "workbook.function_insert", json!({ "name": "SUM" })).unwrap();
+    assert_eq!(window.app.workbook_grids.get(&id).unwrap().formula_bar_for_test(), "=SUM()");
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "a function goes on the formula bar only");
+    assert!(window.step(&mut host, "workbook.function_insert", json!({ "name": "NOT_A_FUNCTION" })).is_err());
+}
+
+#[test]
+fn workbook_evaluate_dialog_asks_the_engine_for_each_step() {
+    // 수식 계산 reads its steps from the engine (artifact.inspect with evaluate_step) and sends no change.
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let ops = [("A1", "2"), ("B1", "=A1+1")].into_iter().map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() }).collect();
+    host.apply(&id, ops, [designllm_contracts::Intent::Content].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().destination_for_test((1, 2), (1, 2));
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().set_formula_for_test("=A1+1");
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.evaluate_formula_dialog", json!({})).unwrap();
+    let query = window.calls[mark..].iter().find(|(method, _, _)| method == "artifact.inspect").expect("the dialog asks the engine");
+    assert_eq!(query.1["evaluate_step"], json!({"sheet": 1, "cell": "B1", "step": 0}));
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "stepping changes nothing in the workbook");
+}
+
+#[test]
+fn workbook_name_use_rejects_a_name_the_workbook_lacks() {
+    // 수식에서 사용 puts only the names the workbook defines on the formula bar, and sends no change for a name it lacks.
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    let mark = window.calls.len();
+    assert!(window.step(&mut host, "workbook.name_use", json!({"name": "Sales"})).is_err());
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"));
+}
+
+#[test]
+fn workbook_sort_single_cell_expands_current_region() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let ops = [("A1", "2"), ("B1", "b"), ("A2", "1"), ("B2", "a")].into_iter().map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() }).collect();
+    host.apply(&id, ops, [designllm_contracts::Intent::Content].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((1, 1), (1, 1));
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.sort_ascending", json!({})).unwrap();
+    let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+    assert_eq!(change.1["operations"][0]["edit"]["range"], "A1:B2");
+}
+
+#[test]
+fn workbook_sort_guesses_header_only_for_an_expanded_selection() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let ops = [("A1", "Name"), ("B1", "Amount"), ("A2", "One"), ("B2", "2"), ("A3", "Two"), ("B3", "1")].into_iter().map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() }).collect();
+    host.apply(&id, ops, [designllm_contracts::Intent::Content].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (2, 2));
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.sort_ascending", json!({})).unwrap();
+    let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+    assert_eq!(change.1["operations"][0]["edit"]["header"], true);
+}
+
+#[test]
+fn workbook_sort_uses_selection_anchor_column() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((1, 2), (2, 1));
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.sort_ascending", json!({})).unwrap();
+    let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+    assert_eq!(change.1["operations"][0]["edit"]["key_column"], 2);
+}
+
+#[test]
+fn workbook_border_commands_send_preset() {
+    for preset in ["all", "outside", "none", "bottom", "top", "left", "right", "thick_outside"] {
+        let command = format!("workbook.border_{preset}");
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 3));
+        let mark = window.calls.len();
+        window.step(&mut host, &command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+        let edit = &change.1["operations"][0]["edit"];
+        assert_eq!(edit["action"], "set_borders");
+        assert_eq!(edit["range"], "B2:C3");
+        assert_eq!(edit["preset"], preset);
+    }
+}
+
+#[test]
+fn workbook_indent_and_double_underline_commands_send_cell_edits() {
+    for (command, expected) in [
+        ("workbook.indent_increase", json!({"action": "cell_indent", "range": "B2:C3", "delta": 1})),
+        ("workbook.indent_decrease", json!({"action": "cell_indent", "range": "B2:C3", "delta": -1})),
+        ("workbook.underline_double", json!({"action": "cell_underline", "range": "B2:C3", "kind": "double"})),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 3));
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+        assert_eq!(change.1["operations"][0]["edit"], expected, "{command}");
+    }
+}
+
+#[test]
+fn workbook_shift_cell_commands_send_insert_and_delete() {
+    for (command, expected) in [
+        ("workbook.insert_cells_right", json!({"action": "insert_cells", "range": "B2:C3", "shift": "right"})),
+        ("workbook.insert_cells_down", json!({"action": "insert_cells", "range": "B2:C3", "shift": "down"})),
+        ("workbook.delete_cells_left", json!({"action": "delete_cells", "range": "B2:C3", "shift": "left"})),
+        ("workbook.delete_cells_up", json!({"action": "delete_cells", "range": "B2:C3", "shift": "up"})),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 3));
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+        assert_eq!(change.1["operations"][0]["edit"], expected, "{command}");
+    }
+}
+
+#[test]
+fn workbook_autosum_uses_numbers_above_then_left() {
+    for (target, inputs, expected) in [
+        ((4, 2), vec![("B2", "2"), ("B3", "3"), ("A4", "9")], "=SUM(B2:B3)"),
+        ((4, 4), vec![("B4", "2"), ("C4", "3")], "=SUM(B4:C4)"),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let ops = inputs.into_iter().map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() }).collect();
+        host.apply(&id, ops, [designllm_contracts::Intent::Content].into()).unwrap();
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test(target, target);
+        let mark = window.calls.len();
+        window.step(&mut host, "workbook.sum", json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+        assert_eq!(change.1["operations"][0]["text"], expected);
+    }
+}
+
+#[test]
+fn workbook_autosum_writes_directly_below_each_selected_column() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    host.apply(&id, vec![designllm_contracts::Operation::SetText { node_id: "1!B4".into(), text: "keep".into() }], [designllm_contracts::Intent::Content].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 3));
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.sum", json!({})).unwrap();
+    let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+    let ops = change.1["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2);
+    assert_eq!((&ops[0]["node_id"], &ops[0]["text"]), (&json!("1!B4"), &json!("=SUM(B2:B3)")));
+    assert_eq!((&ops[1]["node_id"], &ops[1]["text"]), (&json!("1!C4"), &json!("=SUM(C2:C3)")));
+}
+
+#[test]
+fn workbook_autosum_uses_empty_selected_cell_and_inherits_number_format() {
+    use designllm_contracts::{Intent, OfficeEdit, Operation};
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    host.apply(&id, vec![
+        Operation::SetText { node_id: "1!B1".into(), text: "2.5".into() },
+        Operation::SetText { node_id: "1!B2".into(), text: "3.5".into() },
+        Operation::EditOfficeObject { object_id: "1".into(), edit: OfficeEdit::CellFormat { range: "B1:B2".into(), number_format: Some("#,##0.00".into()), wrap_text: None } },
+    ], [Intent::Content, Intent::Design].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((1, 2), (3, 2));
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.sum", json!({})).unwrap();
+    let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+    let ops = change.1["operations"].as_array().unwrap();
+    assert_eq!(ops[0]["node_id"], "1!B3");
+    assert_eq!(ops[0]["text"], "=SUM(B1:B2)");
+    assert_eq!(ops[1]["edit"]["number_format"], "#,##0.00");
+}
+
+#[test]
+fn workbook_number_commands_send_format() {
+    let mut cases: Vec<(&str, serde_json::Value, &str)> = super::workbook::NUMBER_FORMATS.iter().map(|(id, _, code)| ("workbook.number_format", json!({"value":id}), *code)).collect();
+    cases.extend([("workbook.percent_style", json!({}), "0%"), ("workbook.comma_style", json!({}), "_-* #,##0_-;-* #,##0_-;_-* \"-\"_-;_-@_-"), ("workbook.decimal_increase", json!({}), "0.0"), ("workbook.decimal_decrease", json!({}), "0")]);
+    for (command, args, expected) in cases {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 4));
+        let mark = window.calls.len();
+        window.step(&mut host, command, args).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        let op = &change.1["operations"][0];
+        assert_eq!(op["object_id"], "1");
+        assert_eq!(op["edit"]["range"], "B2:D3");
+        assert_eq!(op["edit"]["number_format"], expected);
+        assert_eq!(commands::core_calls(command), Some(&["changes.apply:edit_office_object"][..]));
+    }
+}
+
+#[test]
+fn workbook_alignment_commands_send_changes() {
+    for (command, field, expected) in [
+        ("workbook.align_top", "vertical_align", json!("top")),
+        ("workbook.align_middle", "vertical_align", json!("middle")),
+        ("workbook.align_bottom", "vertical_align", json!("bottom")),
+        ("workbook.align_left", "align", json!("left")),
+        ("workbook.align_center", "align", json!("center")),
+        ("workbook.align_right", "align", json!("right")),
+        ("workbook.wrap_text", "action", json!("cell_format")),
+        ("workbook.merge_center", "action", json!("merge")),
+        ("workbook.merge_across", "action", json!("merge")),
+        ("workbook.merge_cells", "action", json!("merge")),
+        ("workbook.unmerge", "action", json!("split")),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 4));
+        if command == "workbook.unmerge" { window.step(&mut host, "workbook.merge_cells", json!({})).unwrap(); window.draw(&mut host, 1.0); }
+        let mark = window.calls.len();
+        window.step(&mut host, command, json!({})).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        let ops = change.1["operations"].as_array().unwrap();
+        let op = &ops[0];
+        assert_eq!(if field == "action" { &op["edit"][field] } else { &op["patch"][field] }, &expected, "{command}");
+        if command == "workbook.wrap_text" { assert_eq!(op["edit"]["wrap_text"], true); }
+        if command == "workbook.merge_across" { assert_eq!(ops.len(), 2); }
+        if command == "workbook.merge_center" { assert_eq!(ops[1]["patch"]["align"], "center"); }
+    }
+}
+
+#[test]
+fn workbook_merge_preserves_other_cells_with_content() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    host.apply(&id, vec![designllm_contracts::Operation::SetText { node_id: "1!C2".into(), text: "keep".into() }], [designllm_contracts::Intent::Content].into_iter().collect()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 4));
+    let mark = window.calls.len();
+    assert!(window.step(&mut host, "workbook.merge_center", json!({})).is_err());
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"));
+    let designllm_contracts::ArtifactBody::Workbook(sheets) = host.artifact(&id).body else { panic!("workbook") };
+    assert_eq!(sheets[0].cells["C2"].input, "keep");
+}
+
+#[test]
+fn workbook_font_commands_send_set_style() {
+    for (command, args, field, expected) in [
+        ("workbook.font_family", json!({"value":"Arial"}), "font_family", json!("Arial")),
+        ("workbook.font_size", json!({"value":15}), "font_size", json!(15 * designllm_contracts::EMU_PER_PT)),
+        ("workbook.font_grow", json!({}), "font_size", json!(12 * designllm_contracts::EMU_PER_PT)),
+        ("workbook.font_shrink", json!({}), "font_size", json!(10 * designllm_contracts::EMU_PER_PT)),
+        ("workbook.bold", json!({}), "bold", json!(true)),
+        ("workbook.italic", json!({}), "italic", json!(true)),
+        ("workbook.underline", json!({}), "underline", json!(true)),
+        ("workbook.strikethrough", json!({}), "strikethrough", json!(true)),
+        ("workbook.fill_color", json!({"color":"#112233"}), "fill", json!("#112233")),
+        ("workbook.font_color", json!({"color":"#112233"}), "color", json!("#112233")),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (3, 4));
+        let mark = window.calls.len();
+        window.step(&mut host, command, args).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        let op = &change.1["operations"][0];
+        assert_eq!(op["op"], "set_style", "{command}");
+        assert_eq!(op["node_ids"], json!(["1!B2:D3"]), "{command}");
+        assert_eq!(op["patch"][field], expected, "{command}");
+        assert_eq!(commands::core_calls(command), Some(&["changes.apply:set_style"][..]));
+    }
+}
+
+#[test]
+fn workbook_table_and_cell_style_commands_send_their_declared_change() {
+    // The worksheet-only commands that every_wired_command_sends_the_core_calls_it_declares skips (a canvas refuses them).
+    // Each one sends the calls its `core_calls` declares.
+    use designllm_contracts::{Intent, OfficeEdit, Operation};
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let table = OfficeEdit::CreateTable { range: "A1:C4".into(), name: Some("표1".into()), header: true, style: Some("TableStyleMedium2".into()) };
+    // The engine classifies creating the table as a Content change, so the setup allows Content too.
+    host.apply(&id, vec![Operation::EditOfficeObject { object_id: "1".into(), edit: table }], [Intent::Content, Intent::Data, Intent::Design].into_iter().collect()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 2), (2, 2));
+    let mut problems: Vec<String> = Vec::new();
+    for (command, args) in [
+        ("workbook.table_header", json!({"on": true})),
+        ("workbook.table_filter", json!({"on": false})),
+        ("workbook.table_resize", json!({"range": "A1:D5"})),
+        ("workbook.table_rename", json!({"name": "판매"})),
+        ("workbook.cell_style_duplicate", json!({"name": "Normal"})),
+        ("workbook.cell_style_dialog", json!({})),
+        ("workbook.table_to_range", json!({})),
+    ] {
+        // Each command runs after a frame, as in the app.
+        window.draw(&mut host, 1.0);
+        let mark = window.calls.len();
+        if let Err(error) = window.step(&mut host, command, args) {
+            problems.push(format!("{command}: {error}"));
+            continue;
+        }
+        let requested: Vec<String> = window.calls[mark..]
+            .iter()
+            .flat_map(|(method, params, _)| match method.as_str() {
+                "changes.apply" => params["operations"].as_array().into_iter().flatten().map(|op| format!("changes.apply:{}", op["op"].as_str().unwrap_or("?"))).collect::<Vec<String>>(),
+                _ => vec![method.clone()],
+            })
+            .collect();
+        let sent = distinct_in_order(&requested);
+        let sent: Vec<&str> = sent.iter().map(String::as_str).collect();
+        let declared = commands::core_calls(command).expect("the command declares its calls");
+        if sent != declared {
+            problems.push(format!("{command}: declared {declared:?}, sent {sent:?}"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn workbook_cell_commands_send_their_declared_change() {
+    for (command, action, args) in [
+        ("workbook.insert_rows", "insert_rows", json!({})),
+        ("workbook.insert_columns", "insert_columns", json!({})),
+        ("workbook.delete_rows", "delete_rows", json!({})),
+        ("workbook.delete_columns", "delete_columns", json!({})),
+        ("workbook.row_height", "row_height", json!({"value": 24})),
+        ("workbook.column_width", "column_width", json!({"value": 20})),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let mark = window.calls.len();
+        window.step(&mut host, command, args).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        assert_eq!(change.1["operations"][0]["edit"]["action"], action);
+        assert_eq!(change.1["operations"][0]["object_id"], "1");
+        assert_eq!(commands::core_calls(command), Some(&["changes.apply:edit_office_object"][..]));
+    }
+}
+
+#[test]
+fn workbook_add_sheet_sends_its_declared_change() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    let mark = window.calls.len();
+    window.step(&mut host, "workbook.add_sheet", json!({})).unwrap();
+    let changes: Vec<_> = window.calls[mark..].iter().filter(|(method, _, _)| method == "changes.apply").collect();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].1["operations"][0]["op"], "insert_page");
+    assert_eq!(commands::core_calls("workbook.add_sheet"), Some(&["changes.apply:insert_page"][..]));
+}
+
+#[test]
+fn workbook_sheet_commands_send_declared_changes() {
+    for (command, args, operation, call) in [
+        ("workbook.rename_sheet", json!({"name":"Renamed"}), "rename_page", "changes.apply:rename_page"),
+        ("workbook.delete_sheet", json!({}), "remove_page", "changes.apply:remove_page"),
+        ("workbook.hide_sheet", json!({}), "edit_office_object", "changes.apply:edit_office_object"),
+        ("workbook.unhide_sheet", json!({"sheet":2}), "edit_office_object", "changes.apply:edit_office_object"),
+    ] {
+        let mut host = super::test_support::Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let mut page = designllm_contracts::Page::new("sheet-2", designllm_contracts::Size::a4());
+        page.name = Some("Second".into());
+        host.apply(&id, vec![designllm_contracts::Operation::InsertPage { index: 1, page }], [designllm_contracts::Intent::Content].into()).unwrap();
+        if command == "workbook.unhide_sheet" {
+            host.apply(&id, vec![designllm_contracts::Operation::EditOfficeObject { object_id: "2".into(), edit: designllm_contracts::OfficeEdit::SetSheetVisibility { visible: false } }], [designllm_contracts::Intent::Content].into()).unwrap();
+        }
+        let mut window = super::test_support::Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let mark = window.calls.len();
+        window.step(&mut host, command, args).unwrap();
+        let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect(command);
+        assert_eq!(change.1["operations"][0]["op"], operation);
+        assert_eq!(commands::core_calls(command), Some(&[call][..]));
+    }
+}
 
 /// Commands that need another kind of document or a prepared selection: they run in
 /// `every_kind_command_sends_the_core_calls_it_declares` instead.
 const KIND_RUN: &[&str] = &[
+    "props.rotate_right", "props.rotate_left", "props.flip_horizontal", "props.flip_vertical",
     "add.figure_panel", "add.diagram_node", "add.connector", "figure.add_equation", "figure.arrange_panels", "figure.remove_panel",
     "figure.reorder_panels", "figure.caption", "figure.panel_label", "figure.plot", "figure.axis_label", "figure.axis_ticks",
     "figure.put_dataset", "figure.put_evidence", "figure.update_link", "figure.open_source", "page.remove", "page.reorder", "page.component",
     "component.instantiate", "component.detach",
     "props.image_fit", "props.image_alt",
     "page.notes", "props.variant_style", "layer.move_to", "props.grid", "props.grid_span", "props.padding_sides",
-    "props.align_self", "props.stroke_style", "props.gradient", "props.gradient_remove", "text.replace", "text.style_range",
-    "doc.paragraph_format", "doc.page_setup", "doc.named_style", "doc.table_columns", "web.replace_source", "data.edit_cell", "add.table", "figure.style", "figure.toggle_sheet",
+    "props.align_self", "props.stroke_style", "props.gradient", "props.gradient_remove", "text.replace", "text.replace_all", "text.style_range",
+    "doc.paragraph_format", "doc.page_setup", "doc.named_style", "doc.table_columns", "web.replace_source", "data.edit_cell", "add.table", "add.page_break", "figure.style", "figure.toggle_sheet",
     "data.add_column", "data.add_row", "data.remove_row", "data.remove_column", "add.figure_image",
     "fix.grow_to_min", "fix.darken_text", "fix.grow_box", "fix.shrink_text", "fix.grow_parent", "fix.move_into_page", "text.list",
     "layer.find.next", "layer.find.previous", "canvas.open_url", "canvas.interaction.set", "canvas.interaction.remove",
@@ -398,7 +1202,7 @@ fn document_with_paragraphs_and_table(host: &mut Host) -> String {
         ArtifactBody::Flow(flow) => flow.sections[0].id.clone(),
         _ => panic!("a flowing document"),
     };
-    let cell = || TableCell { id: designllm_contracts::new_id(), blocks: vec![super::link_flow_tests::paragraph("칸")], column_span: 1, row_span: 1 };
+    let cell = || TableCell { fill: None, vertical_align: None, padding: Default::default(),  id: designllm_contracts::new_id(), blocks: vec![super::link_flow_tests::paragraph("칸")], column_span: 1, row_span: 1 };
     let table = FlowBlock::Table(Table {
         id: designllm_contracts::new_id(),
         column_widths: vec![60 * designllm_contracts::EMU_PER_MM, 60 * designllm_contracts::EMU_PER_MM],
@@ -458,6 +1262,12 @@ fn paragraph_id(recorder: &Recorder, text: &str) -> String {
 
 /// Opens the document a kind command needs, prepares the selection and returns the arguments it runs with.
 fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
+    if matches!(id, "props.rotate_right" | "props.rotate_left" | "props.flip_horizontal" | "props.flip_vertical") {
+        let (slides, _) = slides_with_second_page_for_drag(host);
+        let mut recorder = Recorder::open(host, &slides);
+        recorder.step(host, "select.many", json!({ "node_ids": ["slide-node"] })).expect("the shape is selected");
+        return (recorder, json!({}));
+    }
     if matches!(id, "component.instantiate" | "component.detach") {
         use designllm_contracts::{ArtifactBody, Intent, Node, NodeKind, Operation, Page, PageRole, Size, Style};
         let canvas = host.create("canvas", "재사용 컴포넌트");
@@ -681,11 +1491,12 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
         };
         return (recorder, args);
     }
-    if id.starts_with("doc.") || id.starts_with("text.") || id == "add.table" {
+    if id.starts_with("doc.") || id.starts_with("text.") || id == "add.table" || id == "add.page_break" {
         let document = document_with_paragraphs_and_table(host);
         let mut recorder = Recorder::open(host, &document);
         let first = paragraph_id(&recorder, "첫째 문단");
         let args = match id {
+            "text.replace_all" => json!({ "find": "첫째", "text": "처음" }),
             "text.replace" => json!({ "paragraph_id": first, "start": 0, "end": 2, "text": "처음" }),
             "text.style_range" => json!({ "paragraph_id": first, "start": 0, "end": 2, "bold": true }),
             "doc.paragraph_format" => json!({ "paragraph_id": first, "align": "center", "space_after": 12 }),
@@ -4210,6 +5021,133 @@ fn every_kind_command_sends_the_core_calls_it_declares() {
     assert!(problems.is_empty(), "{} kind commands differ:\n{}", problems.len(), problems.join("\n"));
 }
 
+/// The Word Home tab's text and paragraph payloads (ribbon/docx.rs), run on the DOCX fixture: the engine accepts each and
+/// changes the paragraph. There is no list case: `text.list` does not run for DOCX yet, so the tab does not draw it.
+#[test]
+fn docx_home_payloads_are_accepted_and_change_the_paragraph() {
+    use designllm_contracts::{FlowBlock, EMU_PER_PT};
+    let mut host = Host::start();
+    let document = document_with_paragraphs_and_table(&mut host);
+    let mut recorder = Recorder::open(&mut host, &document);
+    let first = paragraph_id(&recorder, "첫째 문단");
+    recorder.app.select_paragraph(first.clone(), "첫째 문단");
+    recorder.settle(&mut host);
+    recorder.step(&mut host, "text.style_range", json!({ "bold": true })).expect("bold is applied to the selection");
+    recorder.step(&mut host, "text.style_range", json!({ "font_size": 14 })).expect("the font size is applied to the selection");
+    recorder.step(&mut host, "text.style_range", json!({ "color": "#0072B2" })).expect("the colour is applied to the selection");
+    recorder.step(&mut host, "doc.paragraph_format", json!({ "align": "center" })).expect("the alignment is applied");
+    recorder.step(&mut host, "doc.paragraph_format", json!({ "line_spacing_percent": 150 })).expect("the line spacing is applied");
+    let artifact = host.artifact(&document);
+    let ArtifactBody::Flow(flow) = &artifact.body else { panic!("a flowing document") };
+    let paragraph = flow.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            FlowBlock::Paragraph(paragraph) if paragraph.id == first => Some(paragraph),
+            _ => None,
+        })
+        .expect("the first paragraph");
+    assert!(
+        paragraph.runs.iter().all(|run| run.style.bold && run.style.font_size == 14 * EMU_PER_PT && run.style.color == "#0072B2"),
+        "every run of the selection takes the bold, size and colour"
+    );
+    assert_eq!(paragraph.format.align, "center");
+    assert_eq!(paragraph.format.line_spacing_percent, Some(150));
+}
+
+#[test]
+fn add_page_break_inserts_one_form_feed_paragraph_into_the_section() {
+    use designllm_contracts::{ArtifactBody, FlowBlock};
+    let mut host = Host::start();
+    let document = document_with_paragraphs_and_table(&mut host);
+    let mut recorder = Recorder::open(&mut host, &document);
+    let first = paragraph_id(&recorder, "첫째 문단");
+    recorder.app.select_paragraph(first, "첫째 문단");
+    recorder.settle(&mut host);
+    let blocks_before = match &host.artifact(&document).body {
+        ArtifactBody::Flow(flow) => flow.sections[0].blocks.len(),
+        _ => panic!("a flowing document"),
+    };
+    recorder.step(&mut host, "add.page_break", json!({})).expect("the page break is inserted at the selection");
+    let artifact = host.artifact(&document);
+    let ArtifactBody::Flow(flow) = &artifact.body else { panic!("a flowing document") };
+    let blocks = &flow.sections[0].blocks;
+    assert_eq!(blocks.len(), blocks_before + 1, "one block is added");
+    let breaks = blocks
+        .iter()
+        .filter(|block| matches!(block, FlowBlock::Paragraph(p) if p.runs.len() == 1 && p.runs[0].text == "\u{000C}"))
+        .count();
+    assert_eq!(breaks, 1, "the new block is a paragraph of one form feed");
+}
+
+#[test]
+fn docx_home_ranged_payloads_change_the_named_characters_and_paragraph() {
+    use designllm_contracts::FlowBlock;
+    let mut host = Host::start();
+    let document = document_with_paragraphs_and_table(&mut host);
+    let mut recorder = Recorder::open(&mut host, &document);
+    let first = paragraph_id(&recorder, "첫째 문단");
+    // The ribbon names the characters and the paragraph it acts on, as the commands accept them.
+    recorder
+        .step(&mut host, "text.style_range", json!({ "paragraph_id": first, "start": 0, "end": 2, "italic": true }))
+        .expect("italic is applied to the named characters");
+    recorder
+        .step(&mut host, "doc.paragraph_format", json!({ "paragraph_id": first, "align": "right" }))
+        .expect("the alignment is applied to the named paragraph");
+    let artifact = host.artifact(&document);
+    let ArtifactBody::Flow(flow) = &artifact.body else { panic!("a flowing document") };
+    let paragraph = flow.sections[0]
+        .blocks
+        .iter()
+        .find_map(|block| match block {
+            FlowBlock::Paragraph(paragraph) if paragraph.id == first => Some(paragraph),
+            _ => None,
+        })
+        .expect("the first paragraph");
+    let italic: String = paragraph.runs.iter().filter(|run| run.style.italic).map(|run| run.text.as_str()).collect();
+    assert_eq!(italic, "첫째", "the two named characters are italic and no others");
+    assert_eq!(paragraph.format.align, "right");
+}
+
+#[test]
+fn docx_paragraph_list_and_indent_payloads_set_the_named_paragraph() {
+    use designllm_contracts::{FlowBlock, TextListKind, EMU_PER_PT};
+    let mut host = Host::start();
+    let document = document_with_paragraphs_and_table(&mut host);
+    let mut recorder = Recorder::open(&mut host, &document);
+    let first = paragraph_id(&recorder, "첫째 문단");
+    let format_of = |host: &mut Host| {
+        let artifact = host.artifact(&document);
+        let ArtifactBody::Flow(flow) = &artifact.body else { panic!("a flowing document") };
+        flow.sections[0]
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                FlowBlock::Paragraph(paragraph) if paragraph.id == first => Some(paragraph.format.clone()),
+                _ => None,
+            })
+            .expect("the first paragraph")
+    };
+    // The bullet list takes the chosen glyph; the engine hangs the text of a new list by default.
+    recorder
+        .step(&mut host, "doc.paragraph_format", json!({ "paragraph_id": first, "list": "bullet", "marker": "◦" }))
+        .expect("the bullet list is applied");
+    let list = format_of(&mut host).list.expect("the paragraph is in a list");
+    assert_eq!((list.kind, list.marker.as_deref()), (TextListKind::Bullet, Some("◦")));
+    // A tab stop (36 pt) of left indent, as the indent buttons send it.
+    recorder
+        .step(&mut host, "doc.paragraph_format", json!({ "paragraph_id": first, "left_indent": 36 }))
+        .expect("the left indent is applied");
+    assert_eq!(format_of(&mut host).left_indent, 36 * EMU_PER_PT, "36 pt is one tab stop");
+    // `none` takes the paragraph out of its list and keeps the indent.
+    recorder
+        .step(&mut host, "doc.paragraph_format", json!({ "paragraph_id": first, "list": "none" }))
+        .expect("the list is removed");
+    let format = format_of(&mut host);
+    assert!(format.list.is_none(), "no list after `none`");
+    assert_eq!(format.left_indent, 36 * EMU_PER_PT);
+}
+
 #[test]
 fn image_fit_and_alt_updates_preserve_node_data_and_empty_alt_clears() {
     use designllm_contracts::ImageFit;
@@ -5930,9 +6868,9 @@ fn zoom_to_selection_centres_nodes_chosen_on_two_pages_and_on_slides() {
 fn zoom_to_selection_keeps_the_zoom_and_place_of_its_settle_rounds() {
     use designllm_contracts::{Intent, Node, Operation};
 
-    // Captured with the six rounds (unchanged code): zoom and pan of each fit, in shortest f32 form.
+    // The default board includes the ribbon. Its 155 pt height (tab row + 92 pt body + 20 pt group labels) moves the fitted selection's centre up by 77.5 pt.
     const EXPECTED: &str =
-        "one box: zoom 5.6388 pan -1728.0 -332.40002\ntwo pages: zoom 0.35322195 pan 48.0 321.4845\nslides: zoom 8.0 pan 50.036743 168.02625";
+        "one box: zoom 5.6388 pan -1728.0 -409.90002\ntwo pages: zoom 0.35322195 pan 48.0 243.9845\nslides: zoom 8.0 pan 50.036743 90.526245";
     let mut host = Host::start();
     let boxes = canvas_with_three_boxes(&mut host, [0, 1_000_000, 3_000_000]);
     let (two_pages, second_page) = canvas_with_second_page_for_drag(&mut host);
@@ -5980,4 +6918,214 @@ fn fit_view_keeps_its_zoom_and_place_on_fixed_boards() {
         lines.push(format!("{name}: zoom {:?} pan {:?} {:?}", view.zoom, view.pan.x, view.pan.y));
     }
     assert_eq!(lines.join("\n"), EXPECTED);
+}
+
+#[test]
+fn slide_stacking_and_turn_commands_change_the_node_order_and_transform() {
+    use designllm_contracts::{ArtifactBody, Intent, Node, Operation};
+
+    let mut host = Host::start();
+    let (slides, _) = slides_with_second_page_for_drag(&mut host);
+    let page_id = match &host.artifact(&slides).body {
+        ArtifactBody::Slides(document) => document.pages[0].id.clone(),
+        _ => panic!("Slides"),
+    };
+    let node: Node = serde_json::from_value(json!({
+        "id": "top-node", "kind": "rectangle",
+        "bounds": { "x": 100_000, "y": 100_000, "width": 500_000, "height": 300_000 },
+        "style": { "fill": "#FFFFFF" }
+    }))
+    .expect("a second node on the first slide");
+    host.apply(&slides, vec![Operation::AddNode { page_id, parent_id: None, node }], [Intent::Content].into_iter().collect())
+        .expect("the node is added");
+    let page_nodes = |host: &mut Host| match &host.artifact(&slides).body {
+        ArtifactBody::Slides(document) => document.pages[0].nodes.clone(),
+        _ => panic!("Slides"),
+    };
+    let ids = |nodes: &[Node]| nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&page_nodes(&mut host)), ["slide-node", "top-node"]);
+
+    let mut recorder = Recorder::open(&mut host, &slides);
+    recorder.step(&mut host, "select.many", json!({ "node_ids": ["slide-node"] })).expect("the bottom node is selected");
+    recorder.step(&mut host, "edit.order_front", json!({})).expect("the node goes to the front");
+    assert_eq!(ids(&page_nodes(&mut host)), ["top-node", "slide-node"]);
+    recorder.step(&mut host, "edit.order_back", json!({})).expect("the node goes to the back");
+    assert_eq!(ids(&page_nodes(&mut host)), ["slide-node", "top-node"]);
+
+    let turned = |host: &mut Host| page_nodes(host).into_iter().find(|node| node.id == "slide-node").expect("the node").ext;
+    recorder.step(&mut host, "props.rotate_right", json!({})).expect("the node turns right");
+    assert_eq!(turned(&mut host).rotation_millidegrees, Some(90_000));
+    recorder.step(&mut host, "props.rotate_left", json!({})).expect("the node turns back");
+    assert_eq!(turned(&mut host).rotation_millidegrees, None);
+    recorder.step(&mut host, "props.flip_horizontal", json!({})).expect("the node mirrors left to right");
+    recorder.step(&mut host, "props.flip_vertical", json!({})).expect("the node mirrors top to bottom");
+    let ext = turned(&mut host);
+    assert!(ext.flip_h && ext.flip_v);
+}
+
+#[test]
+fn slide_paragraph_line_and_step_back_commands_send_their_ops() {
+    use designllm_contracts::{ArtifactBody, Intent, Node, NodeKind, Operation};
+
+    let mut host = Host::start();
+    let (slides, _) = slides_with_second_page_for_drag(&mut host);
+    let page_id = match &host.artifact(&slides).body {
+        ArtifactBody::Slides(document) => document.pages[0].id.clone(),
+        _ => panic!("Slides"),
+    };
+    let page_nodes = |host: &mut Host| match &host.artifact(&slides).body {
+        ArtifactBody::Slides(document) => document.pages[0].nodes.clone(),
+        _ => panic!("Slides"),
+    };
+    let ids = |nodes: &[Node]| nodes.iter().map(|node| node.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&page_nodes(&mut host)), ["slide-node"]);
+    for id in ["a", "b"] {
+        let node: Node = serde_json::from_value(json!({
+            "id": id, "kind": "rectangle",
+            "bounds": { "x": 100_000, "y": 100_000, "width": 500_000, "height": 300_000 },
+            "style": { "fill": "#FFFFFF" }
+        }))
+        .expect("a node on the first slide");
+        host.apply(&slides, vec![Operation::AddNode { page_id: page_id.clone(), parent_id: None, node }], [Intent::Content].into_iter().collect())
+            .expect("the node is added");
+    }
+    assert_eq!(ids(&page_nodes(&mut host)), ["slide-node", "a", "b"]);
+
+    let mut recorder = Recorder::open(&mut host, &slides);
+    recorder.step(&mut host, "select.many", json!({ "node_ids": ["b"] })).expect("the top node is selected");
+    recorder.step(&mut host, "edit.order_backward", json!({})).expect("the node steps back one place");
+    assert_eq!(ids(&page_nodes(&mut host)), ["slide-node", "b", "a"]);
+
+    recorder.step(&mut host, "select.many", json!({ "node_ids": ["a"] })).expect("the node is selected");
+    recorder.step(&mut host, "props.text_align", json!({ "align": "center" })).expect("the paragraph is centred");
+    let aligned = page_nodes(&mut host).into_iter().find(|node| node.id == "a").expect("the node");
+    assert_eq!(aligned.style.align, "center");
+
+    recorder.step(&mut host, "add.line", json!({})).expect("a line is added");
+    assert!(page_nodes(&mut host).iter().any(|node| matches!(node.kind, NodeKind::Line)));
+}
+
+#[test]
+fn text_style_sets_bold_italic_and_font_family_on_a_slide_shape_with_text() {
+    use designllm_contracts::{ArtifactBody, Intent, Node, Operation, Style};
+
+    let mut host = Host::start();
+    let slides = host.create("slides", "Text style");
+    let page_id = match &host.artifact(&slides).body {
+        ArtifactBody::Slides(document) => document.pages[0].id.clone(),
+        _ => panic!("Slides"),
+    };
+    let node: Node = serde_json::from_value(json!({
+        "id": "text-node", "kind": "rectangle", "text": "Title",
+        "bounds": { "x": 100_000, "y": 100_000, "width": 500_000, "height": 300_000 },
+        "style": { "fill": "#FFFFFF" }
+    }))
+    .expect("a slide shape with text");
+    host.apply(&slides, vec![Operation::AddNode { page_id, parent_id: None, node }], [Intent::Content].into_iter().collect())
+        .expect("the shape is added");
+    let style_of = |host: &mut Host| -> Style {
+        match &host.artifact(&slides).body {
+            ArtifactBody::Slides(document) => {
+                document.pages[0].nodes.iter().find(|node| node.id == "text-node").expect("the node").style.clone()
+            }
+            _ => panic!("Slides"),
+        }
+    };
+
+    let mut recorder = Recorder::open(&mut host, &slides);
+    recorder.step(&mut host, "select.many", json!({ "node_ids": ["text-node"] })).expect("the shape is selected");
+    recorder
+        .step(&mut host, "props.text_style", json!({ "bold": true, "italic": true, "font_family": "Arial" }))
+        .expect("the text style is set");
+    let style = style_of(&mut host);
+    assert!(style.bold && style.italic);
+    assert_eq!(style.font_family, "Arial");
+    recorder.step(&mut host, "props.text_style", json!({ "bold": false })).expect("the bold is removed");
+    assert!(!style_of(&mut host).bold);
+}
+
+#[test]
+fn text_style_is_refused_on_a_slide_shape_without_text() {
+    use crate::notice::Severity;
+    use designllm_contracts::ArtifactBody;
+
+    let mut host = Host::start();
+    let (slides, _) = slides_with_second_page_for_drag(&mut host);
+    let mut recorder = Recorder::open(&mut host, &slides);
+    recorder.step(&mut host, "select.many", json!({ "node_ids": ["slide-node"] })).expect("the empty shape is selected");
+    recorder.app.notices.clear();
+    recorder.step(&mut host, "props.text_style", json!({ "bold": true })).expect("the command is sent");
+    recorder.settle(&mut host);
+    // The engine's refusal arrives as an error notice; the shape is left as it was.
+    let refused = recorder.app.notices.current(std::time::Instant::now()).is_some_and(|notice| notice.severity == Severity::Error);
+    assert!(refused, "a font change has no characters to carry, so the engine refuses it");
+    let bold = match &host.artifact(&slides).body {
+        ArtifactBody::Slides(document) => {
+            document.pages[0].nodes.iter().find(|node| node.id == "slide-node").expect("the node").style.bold
+        }
+        _ => panic!("Slides"),
+    };
+    assert!(!bold);
+}
+
+/// The `OfficeEdit`s one command sends, in order. The window is drawn again afterwards so the next command sees the change.
+fn sent_edits(window: &mut super::test_support::Window, host: &mut super::test_support::Host, command: &str, args: Value) -> Vec<Value> {
+    let mark = window.calls.len();
+    window.step(host, command, args).unwrap();
+    let change = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap();
+    let edits = change.1["operations"].as_array().unwrap().iter().map(|op| op["edit"].clone()).collect();
+    window.draw(host, 1.0);
+    edits
+}
+
+#[test]
+fn workbook_freeze_and_filter_commands_send_edits() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    let mut ops: Vec<designllm_contracts::Operation> = [("A1", "Name"), ("B1", "Score"), ("A2", "Ann"), ("B2", "2"), ("A3", "Bob"), ("B3", "1")]
+        .into_iter()
+        .map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() })
+        .collect();
+    ops.push(designllm_contracts::Operation::EditOfficeObject {
+        object_id: "1".into(),
+        edit: designllm_contracts::OfficeEdit::SetAutoFilter { range: "A1:B3".into(), enabled: true },
+    });
+    host.apply(&id, ops, [designllm_contracts::Intent::Content, designllm_contracts::Intent::Data].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    window.app.workbook_grids.get_mut(&id).unwrap().destination_for_test((3, 2), (3, 2));
+
+    // The active cell is B3 and the window starts at A1, so the split is at B3.
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.freeze_panes", json!({})), vec![json!({"action": "freeze_panes", "row": 2, "column": 1, "view_row": 0, "view_column": 0})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.freeze_top_row", json!({})), vec![json!({"action": "freeze_panes", "row": 1, "column": 0, "view_row": 0, "view_column": 0})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.freeze_first_column", json!({})), vec![json!({"action": "freeze_panes", "row": 0, "column": 1, "view_row": 0, "view_column": 0})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.unfreeze", json!({})), vec![json!({"action": "freeze_panes", "row": 0, "column": 0})]);
+    // Filter columns are zero-based and absolute: 1 is B.
+    assert_eq!(
+        sent_edits(&mut window, &mut host, "workbook.filter_apply", json!({"column": 1, "criteria": {"kind": "values", "values": ["1"], "blanks": false}})),
+        vec![json!({"action": "apply_filter", "range": "A1:B3", "column": 1, "criteria": {"kind": "values", "values": ["1"], "blanks": false}})]
+    );
+    // A filter sort sorts under the header, then re-applies the filter. The key column is one-based.
+    assert_eq!(
+        sent_edits(&mut window, &mut host, "workbook.filter_sort", json!({"column": 1, "descending": true})),
+        vec![json!({"action": "sort_range", "range": "A1:B3", "key_column": 2, "descending": true, "header": true}), json!({"action": "reapply_filter", "range": "A1:B3"})]
+    );
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.filter_clear", json!({"column": 1})), vec![json!({"action": "clear_filter", "range": "A1:B3", "column": 1})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.filter_reapply", json!({})), vec![json!({"action": "reapply_filter", "range": "A1:B3"})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.filter_toggle", json!({})), vec![json!({"action": "set_auto_filter", "range": "A1:B3", "enabled": false})]);
+}
+
+#[test]
+fn workbook_hide_commands_send_edits() {
+    let mut host = super::test_support::Host::start();
+    let id = host.create("xlsx", "Workbook");
+    host.apply(&id, vec![designllm_contracts::Operation::SetText { node_id: "1!A1".into(), text: "Name".into() }], [designllm_contracts::Intent::Content].into()).unwrap();
+    let mut window = super::test_support::Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    // Rows 2 and 3, columns A and B.
+    window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((2, 1), (3, 2));
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.hide_rows", json!({})), vec![json!({"action": "set_rows_hidden", "row": 1, "count": 2, "hidden": true})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.unhide_rows", json!({})), vec![json!({"action": "set_rows_hidden", "row": 1, "count": 2, "hidden": false})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.hide_columns", json!({})), vec![json!({"action": "set_columns_hidden", "column": 0, "count": 2, "hidden": true})]);
+    assert_eq!(sent_edits(&mut window, &mut host, "workbook.unhide_columns", json!({})), vec![json!({"action": "set_columns_hidden", "column": 0, "count": 2, "hidden": false})]);
 }

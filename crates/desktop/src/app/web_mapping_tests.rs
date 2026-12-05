@@ -190,7 +190,7 @@ fn an_edit_from_a_list_the_file_has_moved_past_is_refused_and_changes_nothing() 
 }
 
 #[test]
-fn a_stale_hash_or_an_engine_refusal_shows_the_reason_and_changes_nothing() {
+fn a_stale_hash_shows_the_reason_and_changes_nothing() {
     let mut host = Host::start();
     let web = web_page(&mut host, PAGE);
     let mut window = opened(&mut host, &web);
@@ -205,10 +205,19 @@ fn a_stale_hash_or_an_engine_refusal_shows_the_reason_and_changes_nothing() {
         )
         .expect("the edit is sent");
     assert_eq!(window.message().as_deref(), Some("원본 파일이 바뀌었습니다. 다시 열어 주세요"), "the stale hash is named");
+    assert_eq!(host.artifact(&web).revision, before.revision, "a stale edit moves no revision");
     assert_eq!(content_of(&host.artifact(&web)), content_of(&before), "a stale edit changes nothing");
+}
 
-    // An attribute the mapping does not have, typed in the window.
-    window.draw(&mut host, 1.0);
+/// An attribute the mapping does not have is added by the window's value edit: the engine inserts it, quoted and escaped, and
+/// the host accepts the edit as one revision.
+#[test]
+fn an_attribute_the_mapping_does_not_have_is_added_by_the_window() {
+    let mut host = Host::start();
+    let web = web_page(&mut host, PAGE);
+    let mut window = opened(&mut host, &web);
+    let before = host.artifact(&web);
+
     click(&mut window, &mut host, "<p> note");
     click(&mut window, &mut host, "속성");
     click(&mut window, &mut host, "속성 이름");
@@ -216,8 +225,61 @@ fn a_stale_hash_or_an_engine_refusal_shows_the_reason_and_changes_nothing() {
     click(&mut window, &mut host, "새 값");
     type_text(&mut window, &mut host, "대체 글");
     click(&mut window, &mut host, "적용");
-    assert_eq!(mapped_edits(&window).len(), 2, "the window sent the edit");
-    assert_eq!(window.message().as_deref(), Some("이 매핑에는 해당 속성이 없습니다"), "the engine's refusal is named");
+    let sent = mapped_edits(&window);
+    assert_eq!(sent.len(), 1, "one MappedWebEdit goes out");
+    assert!(!sent[0].2.is_null(), "the host accepts the insert");
+    assert_eq!(window.message(), None, "no refusal is shown");
+    let edited = file_text(&mut host, &web, "index.html");
+    assert!(edited.contains("<p alt=\"대체 글\" data-dlm-map=\"note\" title=\"설명\">본문</p>"), "the attribute is added: {edited}");
+    assert_eq!(host.artifact(&web).revision, before.revision + 1, "one revision");
+}
+
+/// An event handler is refused by name, typed in the window: the refusal is named and nothing changes.
+#[test]
+fn an_event_handler_name_typed_in_the_window_is_refused_and_changes_nothing() {
+    let mut host = Host::start();
+    let web = web_page(&mut host, PAGE);
+    let mut window = opened(&mut host, &web);
+    let before = host.artifact(&web);
+
+    click(&mut window, &mut host, "<p> note");
+    click(&mut window, &mut host, "속성");
+    click(&mut window, &mut host, "속성 이름");
+    type_text(&mut window, &mut host, "onclick");
+    click(&mut window, &mut host, "새 값");
+    type_text(&mut window, &mut host, "alert(1)");
+    click(&mut window, &mut host, "적용");
+    let sent = mapped_edits(&window);
+    assert_eq!(sent.len(), 1, "the edit is sent once");
+    assert_eq!(sent[0].2, Value::Null, "the host refuses it");
+    assert_eq!(window.message().as_deref(), Some("이 속성은 매핑을 통해 편집할 수 없습니다"), "the refusal is named");
+    assert_eq!(host.artifact(&web).revision, before.revision, "a refused edit moves no revision");
+    assert_eq!(content_of(&host.artifact(&web)), content_of(&before), "a refused edit changes nothing");
+}
+
+/// An attribute name with a space cannot be a tag's attribute name, typed in the window: the rule is named and nothing changes.
+#[test]
+fn an_attribute_name_with_a_space_typed_in_the_window_is_refused_and_changes_nothing() {
+    let mut host = Host::start();
+    let web = web_page(&mut host, PAGE);
+    let mut window = opened(&mut host, &web);
+    let before = host.artifact(&web);
+
+    click(&mut window, &mut host, "<p> note");
+    click(&mut window, &mut host, "속성");
+    click(&mut window, &mut host, "속성 이름");
+    type_text(&mut window, &mut host, "alt tag");
+    click(&mut window, &mut host, "새 값");
+    type_text(&mut window, &mut host, "x");
+    click(&mut window, &mut host, "적용");
+    let sent = mapped_edits(&window);
+    assert_eq!(sent.len(), 1, "the edit is sent once");
+    assert_eq!(sent[0].2, Value::Null, "the host refuses it");
+    assert_eq!(
+        window.message().as_deref(),
+        Some("지원하지 않는 속성입니다. 속성 이름은 소문자, 숫자, -, _만 쓸 수 있고 항목은 text 또는 attr:<이름>이어야 합니다"),
+        "the rule is named"
+    );
     assert_eq!(host.artifact(&web).revision, before.revision, "a refused edit moves no revision");
     assert_eq!(content_of(&host.artifact(&web)), content_of(&before), "a refused edit changes nothing");
 }
@@ -429,4 +491,23 @@ fn a_mapped_edit_without_a_path_goes_to_the_open_file() {
     // The host has no such file and refuses it; what matters here is the file the window names.
     let _ = window.step(&mut host, "web.mapped_edit", edit);
     assert_eq!(mapped_edits(&window).last().expect("sent").1["operations"][0]["path"], "about.html", "the open file");
+}
+
+/// `web.edit_mode` needs an open WebCode board, so the generic command test lists it in `NOT_RUN` and this test sends it on a
+/// board. On Windows it switches the edit mode on and off; elsewhere it refuses, names Windows, and changes nothing.
+#[test]
+fn the_edit_mode_command_switches_the_board_on_windows_and_refuses_elsewhere() {
+    let mut host = Host::start();
+    let web = web_page(&mut host, PAGE);
+    let mut window = opened(&mut host, &web);
+    let on = window.step(&mut host, "web.edit_mode", json!({ "on": true }));
+    if cfg!(windows) {
+        on.expect("the edit mode switches on");
+        assert!(window.app.web_edit_mode_is_on(), "the board is in edit mode");
+        window.step(&mut host, "web.edit_mode", json!({ "on": false })).expect("the edit mode switches off");
+        assert!(!window.app.web_edit_mode_is_on(), "the board is back in normal mode");
+    } else {
+        assert!(on.unwrap_err().contains("Windows"), "the refusal names Windows");
+        assert!(!window.app.web_edit_mode_is_on(), "nothing changed");
+    }
 }

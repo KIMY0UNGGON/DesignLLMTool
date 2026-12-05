@@ -62,7 +62,7 @@ fn ui_run_supported(id: &str) -> bool {
     ) {
         return false;
     }
-    if tracked_command(id) || matches!(id, "edit.undo" | "edit.redo" | "ai.undo_change" | "ai.cancel" | "file.save" | "file.export") {
+    if tracked_command(id) || matches!(id, "edit.undo" | "edit.redo" | "ai.undo_change" | "ai.cancel" | "file.save" | "file.export" | "view.live_view") {
         return true;
     }
     if matches!(id, "canvas.design_system.publish" | "canvas.design_system.set") {
@@ -76,7 +76,7 @@ fn ui_run_supported(id: &str) -> bool {
 }
 
 fn tracked_command(id: &str) -> bool {
-    matches!(id, "home.create" | "home.use_template" | "nav.open_file" | "file.export_selection" | "web.preview"
+    matches!(id, "home.create" | "home.use_template" | "nav.open_file" | "file.export_selection"
         | "add.figure_image" | "add.figure_link" | "figure.update_link" | "add.chart"
         | "data.edit_cell" | "data.add_row" | "data.add_column" | "data.remove_row" | "data.remove_column")
 }
@@ -189,7 +189,6 @@ impl UiChannel {
 #[derive(Clone)]
 pub(super) struct RunContext {
     pub run_id: String,
-    pub deadline: Instant,
     pub command_id: String,
     pub actor: String,
     pub allowed_intents: BTreeSet<Intent>,
@@ -212,13 +211,13 @@ impl RunContext {
 }
 
 #[derive(Clone, Copy)]
-enum CommandScope { Always, Home, Editor, Canvas, CanvasFigure, CanvasSlides, CanvasSlidesFigure, TextSetSupported, TextStyleSupported, Web, Slides, Flow, Figure }
+enum CommandScope { Always, Home, Editor, Canvas, CanvasFigure, CanvasSlides, CanvasSlidesFigure, TextSetSupported, TextStyleSupported, Web, Slides, Flow, OfficeText, Figure, Workbook }
 
 fn command_scope(id: &str) -> Option<CommandScope> {
     match id {
         "nav.home" | "nav.new" | "nav.open_project" | "nav.open_file" | "nav.focus_request" | "home.runner"
-            | "nav.toggle_left" | "nav.toggle_right" | "nav.toggle_panels" => Some(CommandScope::Always),
-        "nav.ai" | "nav.tab" | "nav.page"
+            | "nav.toggle_left" | "nav.toggle_right" | "nav.toggle_panels" | "view.live_view" => Some(CommandScope::Always),
+        "nav.toggle_ribbon" | "nav.ribbon_tab" | "nav.ai" | "nav.tab" | "view.left_tab" | "view.right_tab" | "nav.page"
             | "view.zoom_in" | "view.zoom_out" | "view.zoom_100" | "view.zoom_fit" | "view.zoom_selection"
             | "view.zoom_set" | "view.zoom_page" | "view.toggle_guides" | "view.toggle_snap"
             | "select.node" | "select.many" | "select.clear" | "select.next" | "select.previous" | "layer.find"
@@ -232,17 +231,19 @@ fn command_scope(id: &str) -> Option<CommandScope> {
             | "add.line" | "add.frame" | "add.page" | "add.slide" | "add.icon" | "props.position" | "props.size" | "props.align"
             | "props.distribute" | "fix.grow_to_min" | "fix.darken_text" | "fix.grow_box"
             | "fix.shrink_text" | "fix.grow_parent" | "fix.move_into_page" | "page.remove" | "page.reorder"
-            | "page.notes" | "props.shadow" | "props.shadow_remove" | "design_theme.apply" => Some(CommandScope::CanvasSlides),
+            | "page.notes" | "props.shadow" | "props.shadow_remove" | "design_theme.apply"
+            | "edit.order_forward" | "edit.order_backward" | "edit.order_front" | "edit.order_back" => Some(CommandScope::CanvasSlides),
         "edit.copy_properties" | "edit.paste_properties" | "props.fill" | "props.fill_remove" | "props.stroke"
             | "props.stroke_width" | "props.stroke_remove" | "props.text_align" => Some(CommandScope::CanvasSlidesFigure),
         "props.opacity" | "props.corner_radius" | "props.line_height" | "props.letter_spacing"
             | "props.vertical_align" | "props.stroke_style" => Some(CommandScope::CanvasFigure),
+        "text.replace_all" | "edit.find" | "edit.replace" => Some(CommandScope::OfficeText),
         "text.set" => Some(CommandScope::TextSetSupported),
         "props.text_style" => Some(CommandScope::TextStyleSupported),
-        // The slides engine refuses SetZOrder, MoveNode, SetPageSize, RenamePage and SetNodeInfo (slides guard.rs), and every
-        // other engine but the canvas refuses them too: stacking order, layer moves, page size and names are Canvas only.
-        "edit.order_forward" | "edit.order_backward" | "edit.order_front" | "edit.order_back" | "layer.move"
-            | "layer.move_to" | "props.page_size" | "props.rename_page" | "edit.rename"
+        // The slides engine refuses MoveNode, SetPageSize, RenamePage and SetNodeInfo (slides guard.rs), and every other
+        // engine but the canvas refuses them too: layer moves, page size and names are Canvas only. Stacking order (SetZOrder)
+        // is in the CanvasSlides arm above.
+        "layer.move" | "layer.move_to" | "props.page_size" | "props.rename_page" | "edit.rename"
             | "edit.group" | "edit.ungroup" | "edit.stack" | "edit.lock" | "edit.unlock" | "edit.hide" | "edit.show"
             | "canvas.table.add" | "canvas.table.add_row" | "canvas.table.remove_row" | "canvas.table.add_column"
             | "canvas.table.remove_column" | "canvas.table.set_header" | "canvas.table.set_column_widths"
@@ -258,7 +259,7 @@ fn command_scope(id: &str) -> Option<CommandScope> {
             | "canvas.page_sections.set" | "canvas.guides.set" | "canvas.guides.clear" | "page.component"
             | "component.instantiate" | "component.detach" | "repeat.create" | "repeat.bind" | "repeat.clear"
             | "repeat.condition_set" | "repeat.condition_clear" | "text.list" | "file.export_selection" | "view.play" => Some(CommandScope::Canvas),
-        "add.table" | "add.paragraph" | "doc.paragraph_format" | "doc.page_setup" | "doc.named_style"
+        "add.table" | "add.page_break" | "add.paragraph" | "doc.paragraph_format" | "doc.page_setup" | "doc.named_style"
             | "doc.table_columns" | "text.replace" | "text.style_range" => Some(CommandScope::Flow),
         "data.edit_cell" | "add.figure_image" | "data.add_column" | "data.add_row" | "data.remove_row"
             | "data.remove_column" | "add.figure_panel" | "add.diagram_node" | "figure.add_equation"
@@ -268,8 +269,38 @@ fn command_scope(id: &str) -> Option<CommandScope> {
             | "figure.axis_ticks" | "figure.put_dataset" | "figure.put_evidence" | "figure.diagram_provenance"
             | "figure.common_legend" | "figure.output_profile" | "figure.visual_review" | "figure.image_transform"
             | "figure.image_calibration" => Some(CommandScope::Figure),
-        "slides.theme" => Some(CommandScope::Slides),
-        "web.replace_source" | "web.mapped_edit" | "web.open_file" | "web.refresh" | "web.preview" => Some(CommandScope::Web),
+        "slides.theme" | "slide.set_layout" => Some(CommandScope::Slides),
+        "props.rotate_right" | "props.rotate_left" | "props.flip_horizontal" | "props.flip_vertical" => Some(CommandScope::Slides),
+        "workbook.copy" | "workbook.cut" | "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats"
+            | "workbook.add_sheet" | "workbook.rename_sheet" | "workbook.delete_sheet" | "workbook.hide_sheet" | "workbook.unhide_sheet" | "workbook.insert_rows" | "workbook.delete_rows" | "workbook.insert_columns"
+            | "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.clear_contents" | "workbook.clear_all" | "workbook.clear_formats" | "workbook.sort_ascending" | "workbook.sort_descending"
+            | "workbook.border_all" | "workbook.border_outside" | "workbook.border_none" | "workbook.border_bottom" | "workbook.border_top" | "workbook.border_left" | "workbook.border_right" | "workbook.border_thick_outside"
+            | "workbook.number_format" | "workbook.percent_style" | "workbook.comma_style" | "workbook.decimal_increase" | "workbook.decimal_decrease"
+            | "workbook.insert_cells_right" | "workbook.insert_cells_down" | "workbook.delete_cells_left" | "workbook.delete_cells_up"
+            | "workbook.delete_columns" | "workbook.row_height" | "workbook.column_width" | "workbook.hide_rows" | "workbook.unhide_rows" | "workbook.hide_columns" | "workbook.unhide_columns"
+            | "workbook.underline_double" | "workbook.indent_increase" | "workbook.indent_decrease"
+            | "workbook.font_family" | "workbook.font_size" | "workbook.font_grow" | "workbook.font_shrink"
+            | "workbook.bold" | "workbook.italic" | "workbook.underline" | "workbook.strikethrough"
+            | "workbook.fill_color" | "workbook.font_color" | "workbook.align_top" | "workbook.align_middle" | "workbook.align_bottom"
+            | "workbook.align_left" | "workbook.align_center" | "workbook.align_right" | "workbook.wrap_text"
+            | "workbook.merge_center" | "workbook.merge_across" | "workbook.merge_cells" | "workbook.unmerge"
+            | "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.filter_toggle" | "workbook.filter_apply" | "workbook.filter_clear" | "workbook.filter_reapply" | "workbook.filter_sort" | "workbook.calc_mode_automatic" | "workbook.calc_mode_auto_except_tables" | "workbook.calc_mode_manual" | "workbook.calc_now" | "workbook.calc_sheet" => Some(CommandScope::Workbook),
+        "workbook.page_margins" | "workbook.page_orientation" | "workbook.page_size" | "workbook.page_print_area" | "workbook.page_print_area_clear"
+            | "workbook.page_print_titles" | "workbook.page_print_titles_clear" | "workbook.page_break_insert" | "workbook.page_break_remove" | "workbook.page_break_reset"
+            | "workbook.page_scale" | "workbook.page_fit" | "workbook.page_print_gridlines" | "workbook.page_print_headings" | "workbook.page_preview"
+            | "workbook.page_break_preview" => Some(CommandScope::Workbook),
+            "workbook.cf_manage" | "workbook.cf_new" | "workbook.cf_add" | "workbook.cf_edit" | "workbook.cf_delete" | "workbook.cf_move" | "workbook.cf_clear"
+            | "workbook.dv_open" | "workbook.dv_set" | "workbook.dv_clear" | "workbook.dv_circles" => Some(CommandScope::Workbook),
+            "workbook.data_dialog_open" | "workbook.dedupe_run" | "workbook.sort_run" | "workbook.subtotal_run" | "workbook.text_to_columns_run"
+            | "workbook.outline_group" | "workbook.outline_levels" | "workbook.protect_sheet_run" | "workbook.unprotect_sheet_run"
+            | "workbook.protect_workbook_run" | "workbook.unprotect_workbook_run" => Some(CommandScope::Workbook),
+            "workbook.error_check_options" | "workbook.function_insert_dialog" | "workbook.function_insert" | "workbook.evaluate_formula_dialog" | "workbook.name_use" => Some(CommandScope::Workbook),
+            "workbook.audit_precedents" | "workbook.audit_dependents" | "workbook.audit_remove_precedents" | "workbook.audit_remove_dependents" | "workbook.audit_remove_all" => Some(CommandScope::Workbook),
+            "workbook.name_manage" | "workbook.name_new" | "workbook.name_from_selection" | "workbook.name_add" | "workbook.name_edit" | "workbook.name_delete" | "workbook.name_create" => Some(CommandScope::Workbook),
+        "workbook.pivot_new" | "workbook.pivot_create" | "workbook.pivot_fields" | "workbook.pivot_refresh" | "workbook.pivot_refresh_all"
+            | "workbook.pivot_set_spec" | "workbook.pivot_set_source" | "workbook.pivot_delete" => Some(CommandScope::Workbook),
+        "workbook.format_painter" | "workbook.cell_style_apply" | "workbook.cell_style_new" | "workbook.cell_style_modify" | "workbook.cell_style_delete" | "workbook.table_style" | "workbook.table_totals" | "workbook.table_total_function" | "workbook.table_banded_rows" | "workbook.table_banded_columns" | "workbook.table_first_column" | "workbook.table_last_column" | "workbook.find" | "workbook.replace" | "workbook.goto" | "workbook.view_gridlines" | "workbook.view_headings" | "workbook.view_formula_bar" | "workbook.zoom_100" | "workbook.zoom_selection" | "workbook.split" | "workbook.cell_style_dialog" | "workbook.cell_style_duplicate" | "workbook.table_header" | "workbook.table_filter" | "workbook.table_resize" | "workbook.table_to_range" | "workbook.table_rename" => Some(CommandScope::Workbook),
+        "web.replace_source" | "web.mapped_edit" | "web.open_file" | "web.refresh" | "web.edit_mode" => Some(CommandScope::Web),
         "home.create" | "home.attach" | "home.view" | "home.starred_only" | "home.star" | "home.mode"
             | "home.design_system" | "home.tile" | "home.tab" | "home.preset" | "home.search" | "home.use_template"
             | "home.workspace" => Some(CommandScope::Home),
@@ -279,6 +310,7 @@ fn command_scope(id: &str) -> Option<CommandScope> {
 
 impl DesktopApp {
     pub(super) fn command_enabled_for_current_kind(&self, id: &str) -> bool {
+        if id == "view.live_view" && !self.live.can_toggle() { return false; }
         let editor = self.screen_is_editor();
         let kind = self.active.as_ref().map(|active| active.kind);
         let in_scope = match command_scope(id) {
@@ -290,16 +322,18 @@ impl DesktopApp {
             Some(CommandScope::CanvasFigure) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::Figure)),
             Some(CommandScope::CanvasSlides) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::Slides)),
             Some(CommandScope::CanvasSlidesFigure) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::Slides | ArtifactKind::Figure)),
-            Some(CommandScope::TextSetSupported) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::Slides | ArtifactKind::Figure | ArtifactKind::Docx | ArtifactKind::Hwpx)),
+            Some(CommandScope::TextSetSupported) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::Slides | ArtifactKind::Figure | ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Xlsx | ArtifactKind::Xlsm)),
             Some(CommandScope::TextStyleSupported) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::Slides | ArtifactKind::Figure | ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)),
+            Some(CommandScope::OfficeText) => editor && matches!(kind, Some(ArtifactKind::Docx | ArtifactKind::Hwp | ArtifactKind::Hwpx | ArtifactKind::Slides)),
             Some(CommandScope::Web) => editor && kind == Some(ArtifactKind::WebCode),
             Some(CommandScope::Slides) => editor && kind == Some(ArtifactKind::Slides),
             Some(CommandScope::Flow) => editor && matches!(kind, Some(ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)),
             Some(CommandScope::Figure) => editor && kind == Some(ArtifactKind::Figure),
+            Some(CommandScope::Workbook) => editor && kind.is_some_and(ArtifactKind::is_workbook),
             None => false,
         };
         let direct_gui_figure_openers = matches!(id, "add.figure_image" | "add.evidence" | "add.csv" | "add.chart");
-        if !in_scope && id != "canvas.design_system.set" && id != "web.preview" && !direct_gui_figure_openers { return false; }
+        if !in_scope && id != "canvas.design_system.set" && !direct_gui_figure_openers { return false; }
         let canvas_editor = self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Canvas);
         let web_editor = self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::WebCode);
         let flow_editor = self.screen_is_editor()
@@ -309,6 +343,7 @@ impl DesktopApp {
         let table_editable = table_context_current && self.feature_edit_supported(Feature::Tables);
         let selected_table = table_editable && self.selected_canvas_table_node().is_some();
         match id {
+            "workbook.add_sheet" => self.can_add_workbook_sheet(),
             "edit.lock" | "edit.unlock" | "edit.hide" | "edit.show" | "canvas.open_url" | "canvas.interaction.set" | "canvas.interaction.remove" => canvas_editor,
             "canvas.guides.set" | "canvas.guides.clear" => canvas_editor,
             "slides.theme" => self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Slides),
@@ -321,6 +356,11 @@ impl DesktopApp {
             // engine's answer. The selection does not enable these commands, so the published registry does not follow it.
             "repeat.create" | "repeat.bind" | "repeat.clear" | "repeat.condition_set" | "repeat.condition_clear" => canvas_editor,
             "add.table" => flow_editor,
+            "add.page_break" => flow_editor && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Docx),
+            // The popover is drawn for these kinds only (`replace_popover`), so a request elsewhere would wait unseen.
+            "edit.find" | "edit.replace" => {
+                self.active.as_ref().is_some_and(|active| matches!(active.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Slides))
+            }
             "canvas.table.add" => canvas_editor && table_writeable,
             "canvas.table.add_row" | "canvas.table.remove_row" | "canvas.table.add_column" | "canvas.table.remove_column" | "canvas.table.set_header" | "canvas.table.set_column_widths" => {
                 canvas_editor && table_editable && selected_table
@@ -365,10 +405,6 @@ impl DesktopApp {
     }
 
     fn ui_command_enabled_for_current_kind(&self, id: &str) -> bool {
-        // Let the desktop return the runtime's reason. The core rejects disabled entries before delivery.
-        if id == "web.preview" {
-            return self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::WebCode);
-        }
         self.command_enabled_for_current_kind(id)
             && match id {
                 id if matches!(command_scope(id), Some(CommandScope::Home)) => !self.screen_is_editor(),
@@ -464,7 +500,7 @@ impl DesktopApp {
                 UiPanel {
                     id: "properties".into(),
                     open: view.right_open,
-                    tab: None,
+                    tab: self.shown_right_tab(true).map(|tab| tab.name().into()),
                     width_px: Some(view.right_width.round() as u32),
                 },
             ],
@@ -482,8 +518,12 @@ impl DesktopApp {
                 "job_id": self.job.as_ref().map(|job| job.id.as_str()),
                 "job_attempt_id": self.job.as_ref().map(|job| job.attempt_id.as_str()),
                 "visible_pages": self.visible_pages(),
+                "live_overlays": self.live.overlay_state(std::time::Instant::now(), self.active.as_ref().map(|a| a.id.as_str())),
             }),
         };
+        if self.screen_is_editor() {
+            state.panels.push(UiPanel { id: "ribbon".into(), open: view.ribbon_open, tab: Some(view.ribbon_tab.id().into()), width_px: None });
+        }
         if self.ui_test.is_some() {
             // The state tells an agent that this window takes synthetic input (task 69).
             state.detail["ui_test_input"] = json!(true);
@@ -632,11 +672,6 @@ impl DesktopApp {
                     ErrorCode::RevisionConflict,
                     "선택 상태가 최신 내용과 동기화되지 않아 실행하지 않았습니다. 선택 상태가 갱신된 뒤 다시 요청해 주세요",
                 ));
-            }
-        }
-        if spec.id == "web.preview" {
-            if let Some(reason) = self.web_runtime_refusal(spec.id) {
-                return Some(DltError::new(ErrorCode::Unavailable, reason));
             }
         }
         if !self.ui_command_enabled_for_current_kind(spec.id) {
@@ -836,7 +871,7 @@ impl DesktopApp {
                     })
                 })
             }
-            "add.table" | "add.figure_link" | "add.image" => true,
+            "add.table" | "add.page_break" | "add.figure_link" | "add.image" => true,
             _ => false,
         }
     }
@@ -880,7 +915,7 @@ impl DesktopApp {
             self.ui.pending_home_create = Some((run, deadline));
             return;
         }
-        self.invoke_ui_run(run, deadline);
+        self.invoke_ui_run(run);
     }
 
     pub(super) fn has_home_confirmation(&self) -> bool {
@@ -924,17 +959,16 @@ impl DesktopApp {
         if let Some(accepted) = answer {
             let (run, deadline) = self.ui.pending_home_create.take().unwrap();
             if accepted && Instant::now() < deadline {
-                self.invoke_ui_run(run, deadline);
+                self.invoke_ui_run(run);
             } else {
                 self.complete_ui_run(&run.run_id, None, Some(DltError::new(ErrorCode::Canceled, "모델 실행을 승인하지 않아 요청을 취소했습니다")));
             }
         }
     }
 
-    fn invoke_ui_run(&mut self, run: UiRun, deadline: Instant) {
+    fn invoke_ui_run(&mut self, run: UiRun) {
         self.run_context = Some(RunContext {
             run_id: run.run_id.clone(),
-            deadline,
             command_id: run.command_id.clone(),
             actor: run.actor.clone(),
             allowed_intents: run.allowed_intents.clone(),
@@ -1412,23 +1446,6 @@ mod tests {
         // A canvas command that needs no selection (`props.fill` now follows the selection, backlog desktop 29).
         let add = listed.iter().find(|command| command.id == "add.rect").expect("a canvas command is listed");
         assert!(add.enabled, "the other canvas commands stay enabled");
-    }
-
-    #[test]
-    fn web_preview_reports_the_runtime_reason_through_the_channel() {
-        let mut host = Host::start();
-        let web = host.create("web_code", "웹");
-        let mut window = Window::open(&mut host, &web);
-        let reason = "이 기기에서 WebView2 런타임을 찾지 못했습니다";
-        window.app.web_runtime_unavailable = Some(reason.into());
-        assert!(listed(&window, "web.preview"));
-        let mark = window.calls.len();
-        let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-        assert_eq!(run["status"], "failed", "{run}");
-        assert_eq!(run["error"]["message"], reason);
-        assert!(!window.calls[mark..].iter().any(|(method, _, _)| method == "web.materialize"));
-        window.step(&mut host, "nav.home", json!({})).unwrap();
-        assert!(!listed(&window, "web.preview"));
     }
 
     /// A canvas with the text boxes `a`, `b` and `c`, and a picture, `picture`, that shows an imported PNG.

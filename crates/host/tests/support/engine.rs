@@ -189,7 +189,7 @@ impl EngineAdapter for TestCanvasEngine {
             .pages
             .iter()
             .enumerate()
-            .map(|(index, page)| RenderPage { id: page.id.clone(), page_index: index as u32, size: page.size, primitives: vec![], source_map: vec![] })
+            .map(|(index, page)| RenderPage { id: page.id.clone(), page_index: index as u32, size: page.size, primitives: vec![], source_map: vec![], node_transforms: Vec::new() })
             .collect();
         Ok(RenderScene { pages, font_fingerprint: "host-test-fonts".into(), diagnostics: vec![], metadata: BTreeMap::new(), links: vec![] })
     }

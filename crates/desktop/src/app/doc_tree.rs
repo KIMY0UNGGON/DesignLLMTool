@@ -16,7 +16,7 @@ pub(super) fn find_node<'a>(artifact: &'a Artifact, id: &str) -> Option<&'a Node
                 None
             }
         }),
-        ArtifactBody::WebCode(_) => None,
+        ArtifactBody::WebCode(_) | ArtifactBody::Workbook(_) => None,
     }
 }
 

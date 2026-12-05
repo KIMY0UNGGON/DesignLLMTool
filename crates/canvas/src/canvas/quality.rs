@@ -90,7 +90,7 @@ mod tests {
         let mut cards: Vec<Node> = (0..3).map(|i| {
             let mut card = make(&format!("card{i}"), NodeKind::Rectangle, "", i * 100);
             card.style.corner_radius = Some(16 * px);
-            card.style.shadows = vec![Shadow { x: 0, y: 0, blur: 16 * px, spread: 0, color: "#00000000".into() }];
+            card.style.shadows = vec![Shadow { x: 0, y: 0, blur: 16 * px, spread: 0, color: "#00000000".into(), direction_60000ths: None, distance_emu: None }];
             card
         }).collect();
         assert!(!validate(cards.clone()).iter().any(|d| d.code == "LAYOUT_REPEATED_CARDS"));

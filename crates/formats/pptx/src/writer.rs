@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use designllm_contracts::{
-    sha256, AssetRef, AssetStore, Diagnostic, DltError, DltResult, ErrorCode, LineEnd, Node, NodeKind, Page, Rect, Shadow, Style,
+    sha256, AssetRef, AssetStore, Diagnostic, DltError, DltResult, ErrorCode, LineEnd, Node, NodeKind, Page, Rect, Shadow,
+    StrokeDash, Style, TextListKind, VerticalAlign,
 };
 use designllm_package::opc::{self, ContentTypes, Relationship};
 use designllm_package::xml::{self as pxml, Splice};
@@ -18,12 +19,12 @@ use designllm_package::Package;
 use roxmltree::{Document, Node as XNode};
 
 use crate::editable;
-use crate::model::{self, BodyMap, Mappings, PageMap, ShapeMap, ORIGIN_ADDED, ORIGIN_SOURCE};
-use crate::ns::{self, NS_A, NS_P, NS_R};
+use crate::model::{self, BodyMap, Mappings, PageMap, ShapeMap, ORIGIN_ADDED, ORIGIN_COPY, ORIGIN_SOURCE};
+use crate::ns::{self, NS_A, NS_P, NS_P14, NS_R};
 use crate::reader::{align_attr, read_presentation, ParaSpans, ReadNotes, ReadPage, ReadShape, ShapeSpans, UnitKind, UnitSpans};
-use crate::text::{ParaProps, Para, RichText, Unit, BREAK_CHAR};
+use crate::text::{ParaProps, Para, RichText, Unit, BREAK_CHAR, NUMBERING_SCHEMES};
 use crate::theme::{normalize_hex, run_style, FALLBACK_FONT};
-use crate::xmlx::{self, child, elements, malformed, span};
+use crate::xmlx::{self, child, children, elements, malformed, span};
 
 /// Everything the writer needs for one save.
 pub struct WriteInput<'a> {
@@ -33,6 +34,8 @@ pub struct WriteInput<'a> {
     pub pages: &'a [Page],
     /// Mapping records keyed by page id and node id.
     pub mappings: &'a Mappings,
+    /// The layout part each page uses, keyed by page id. A page without an entry keeps the layout its slide has.
+    pub layouts: &'a BTreeMap<String, String>,
     /// Canonical store, used to read the bytes of pictures added in this session.
     pub assets: &'a dyn AssetStore,
 }
@@ -43,6 +46,8 @@ const SPPR_FILL_SUCCESSORS: [&str; 6] = ["ln", "effectLst", "effectDag", "scene3
 const SPPR_LN_SUCCESSORS: [&str; 5] = ["effectLst", "effectDag", "scene3d", "sp3d", "extLst"];
 /// Schema successors of `a:effectLst` in `CT_ShapeProperties` (`effectDag` is refused where a shadow is written).
 const SPPR_EFFECT_SUCCESSORS: [&str; 3] = ["scene3d", "sp3d", "extLst"];
+/// Children of `a:ln` that follow `a:prstDash` in the schema order (the fill comes before it).
+const LN_DASH_SUCCESSORS: [&str; 7] = ["custDash", "round", "bevel", "miter", "headEnd", "tailEnd", "extLst"];
 /// Schema successors of the fill slot in `CT_TextCharacterProperties`.
 const RPR_FILL_SUCCESSORS: [&str; 15] = [
     "effectLst", "effectDag", "highlight", "uLnTx", "uLn", "uFillTx", "uFill", "latin", "ea", "cs", "sym", "hlinkClick",
@@ -63,6 +68,10 @@ const PPR_SPCAFT_SUCCESSORS: [&str; 13] = [
     "buClrTx", "buClr", "buSzTx", "buSzPct", "buSzPts", "buFontTx", "buFont", "buNone", "buAutoNum", "buChar", "buBlip",
     "tabLst", "defRPr",
 ];
+/// The bullet elements of `CT_TextParagraphProperties`, which form one run of siblings in schema order.
+const PPR_BULLET_NAMES: [&str; 11] =
+    ["buClrTx", "buClr", "buSzTx", "buSzPct", "buSzPts", "buFontTx", "buFont", "buNone", "buAutoNum", "buChar", "buBlip"];
+const PPR_BULLET_SUCCESSORS: [&str; 3] = ["tabLst", "defRPr", "extLst"];
 /// Presentation children that follow `p:sldIdLst` in schema order.
 const PRES_AFTER_SLDIDLST: [&str; 11] = [
     "sldSz", "notesSz", "smartTags", "embeddedFontLst", "custShowLst", "photoAlbum", "custDataLst", "kinsoku",
@@ -132,16 +141,25 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
         if !seen_parts.insert(map.part.to_ascii_lowercase()) {
             return Err(malformed(format!("slide part {} is used by two pages", map.part)));
         }
-        let source = if map.origin == ORIGIN_SOURCE {
-            let found = sources
-                .iter()
-                .find(|s| s.map.sld_id == map.sld_id)
-                .ok_or_else(|| malformed(format!("source page {} is missing from the original package", page.id)))?;
-            Some(found)
-        } else if map.origin == ORIGIN_ADDED {
-            None
-        } else {
-            return Err(malformed(format!("unknown origin for page {}", page.id)));
+        let source = match map.origin.as_str() {
+            ORIGIN_SOURCE => {
+                let found = sources
+                    .iter()
+                    .find(|s| s.map.sld_id == map.sld_id)
+                    .ok_or_else(|| malformed(format!("source page {} is missing from the original package", page.id)))?;
+                Some(found)
+            }
+            // A copy is written from the slide part of the original package, which is still there when the copy is made.
+            ORIGIN_COPY => {
+                let original = map.copy_of.as_deref().ok_or_else(|| malformed(format!("copy {} names no original slide", page.id)))?;
+                let found = sources
+                    .iter()
+                    .find(|s| s.map.part == original)
+                    .ok_or_else(|| malformed(format!("original slide {original} of copy {} is missing from the original package", page.id)))?;
+                Some(found)
+            }
+            ORIGIN_ADDED => None,
+            _ => return Err(malformed(format!("unknown origin for page {}", page.id))),
         };
         planned.push((page, map, source));
     }
@@ -153,9 +171,10 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
     }
 
     // The notes master is shared. Create one only when a page needs a notes slide and none exists.
+    // A copy always gets its own notes slide, so it needs the master whenever it has notes.
     let needs_notes = planned
         .iter()
-        .any(|(_, map, source)| map.notes_part.is_some() && source.map_or(true, |s| s.notes.is_none()));
+        .any(|(_, map, source)| map.notes_part.is_some() && (map.origin != ORIGIN_SOURCE || source.map_or(true, |s| s.notes.is_none())));
     let mut notes_master_part: Option<String> = presentation.notes_master.clone();
     let mut created_notes_master_rid: Option<String> = None;
     if needs_notes && notes_master_part.is_none() {
@@ -166,15 +185,19 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
 
     let layout = first_layout(input.base)?;
     let mut entries: Vec<(u32, String)> = Vec::with_capacity(planned.len());
+    // The sld id of each copy, and the sld id of the original it was copied from. The copy joins that section.
+    let mut joins: BTreeMap<u32, u32> = BTreeMap::new();
     for (page, map, source) in &planned {
+        // Only an original slide keeps its relationship. A copy and an added page are new parts.
+        let fresh = map.origin != ORIGIN_SOURCE;
         let rid = match source {
-            Some(source) => {
+            Some(source) if !fresh => {
                 if map.sld_id != source.map.sld_id || map.part != source.map.part {
                     return Err(malformed(format!("page {} changed its slide identity", page.id)));
                 }
                 source.map.rel_id.clone()
             }
-            None => {
+            _ => {
                 let rid = next_rel_id(&pres_rels);
                 pres_rels.push(Relationship {
                     id: rid.clone(),
@@ -185,11 +208,20 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
                 rid
             }
         };
+        if map.origin == ORIGIN_COPY {
+            if let Some(original) = source {
+                joins.insert(map.sld_id, original.map.sld_id);
+            }
+        }
         entries.push((map.sld_id, rid));
-        write_page(&mut out, &mut ct, input, layout.as_deref(), notes_master_part.as_deref(), page, map, *source, &mut losses)?;
+        // A new slide takes the layout the model names, else the deck's first layout. An existing slide moves only when the
+        // model names a layout for it.
+        let wanted = input.layouts.get(&page.id).map(String::as_str);
+        let layout_part = if source.is_none() { wanted.or(layout.as_deref()) } else { wanted };
+        write_page(&mut out, &mut ct, input, layout_part, notes_master_part.as_deref(), page, map, *source, fresh, &mut losses)?;
     }
 
-    let pres_bytes = presentation_xml(&base_pres, &entries, created_notes_master_rid.as_deref())?;
+    let pres_bytes = presentation_xml(&base_pres, &entries, created_notes_master_rid.as_deref(), &joins)?;
     out.set_part(ns::PRESENTATION_PART, pres_bytes)?;
     if pres_rels != base_pres_rels {
         out.set_part(ns::PRESENTATION_RELS_PART, opc::rels_to_xml(&pres_rels))?;
@@ -321,6 +353,7 @@ fn write_page(
     page: &Page,
     map: &PageMap,
     source: Option<&ReadPage>,
+    fresh: bool,
     losses: &mut Vec<Diagnostic>,
 ) -> DltResult<()> {
     let base_slide: Vec<u8> = match source {
@@ -328,21 +361,30 @@ fn write_page(
         None => new_slide_skeleton(),
     };
     let mut rels: Vec<Relationship> = match source {
+        // A copy has a part of its own: the original's notes relationship is left out, and the notes below add the copy's.
+        Some(s) if fresh => s.relationships.iter().filter(|r| r.rel_type != ns::REL_NOTES_SLIDE).cloned().collect(),
         Some(s) => s.relationships.clone(),
         None => Vec::new(),
     };
-    if source.is_none() {
-        if let Some(layout) = layout {
-            rels.push(Relationship {
-                id: "rId1".into(),
-                rel_type: ns::REL_SLIDE_LAYOUT.into(),
-                target: relative(&map.part, layout),
-                external: false,
-            });
+    match (source, layout) {
+        (None, Some(layout)) => rels.push(Relationship {
+            id: "rId1".into(),
+            rel_type: ns::REL_SLIDE_LAYOUT.into(),
+            target: relative(&map.part, layout),
+            external: false,
+        }),
+        // An existing slide moves to the layout the model names; its other relationships stay as they are.
+        (Some(_), Some(layout)) => {
+            if let Some(rel) = rels.iter_mut().find(|r| r.rel_type == ns::REL_SLIDE_LAYOUT) {
+                if opc::resolve_target(&map.part, &rel.target)? != layout {
+                    rel.target = relative(&map.part, layout);
+                }
+            }
         }
+        _ => {}
     }
 
-    // Node identity and z-order. Source nodes must keep their order, and new nodes must come after them.
+    // Node identity. The stacking order is the node order; `reorder_shapes` puts the shapes in it after the splices.
     let mut node_maps: Vec<(&Node, ShapeMap)> = Vec::with_capacity(page.nodes.len());
     for node in &page.nodes {
         node_maps.push((node, mapping(input.mappings, &node.id)?));
@@ -350,8 +392,6 @@ fn write_page(
     let source_position: BTreeMap<u32, usize> = source
         .map(|s| s.shapes.iter().enumerate().map(|(i, sh)| (sh.map.cnvpr_id, i)).collect())
         .unwrap_or_default();
-    let mut previous: Option<usize> = None;
-    let mut seen_source = false;
     let mut seen_cnvpr = BTreeSet::new();
     for (node, node_map) in &node_maps {
         if !seen_cnvpr.insert(node_map.cnvpr_id) {
@@ -359,29 +399,16 @@ fn write_page(
         }
         match node_map.origin.as_str() {
             ORIGIN_SOURCE => {
-                if seen_source && previous.is_none() {
-                    return Err(malformed("source shapes out of order"));
+                // The shape's place in the source may differ from its node position; `reorder_shapes` restores the order.
+                if !source_position.contains_key(&node_map.cnvpr_id) {
+                    return Err(malformed(format!("node {} has no source shape", node.id)));
                 }
-                let position = *source_position
-                    .get(&node_map.cnvpr_id)
-                    .ok_or_else(|| malformed(format!("node {} has no source shape", node.id)))?;
-                if previous.is_some_and(|p| position <= p) {
-                    return Err(DltError::unsupported("reordering shapes within a slide is not supported"));
-                }
-                previous = Some(position);
-                seen_source = true;
             }
             ORIGIN_ADDED => {}
             other => return Err(malformed(format!("unknown origin {other} for node {}", node.id))),
         }
     }
     let kept_source: BTreeSet<u32> = node_maps.iter().filter(|(_, m)| m.origin == ORIGIN_SOURCE).map(|(_, m)| m.cnvpr_id).collect();
-    let first_added = node_maps.iter().position(|(_, m)| m.origin == ORIGIN_ADDED);
-    if let Some(index) = first_added {
-        if node_maps[index..].iter().any(|(_, m)| m.origin == ORIGIN_SOURCE) {
-            return Err(DltError::unsupported("new shapes must come after existing shapes in z-order"));
-        }
-    }
 
     let parsed = Parsed::new(&base_slide)?;
     let decls = xmlx::in_scope_declarations(parsed.root());
@@ -449,6 +476,8 @@ fn write_page(
         splices.push(pxml::insert_at(content.end, &new_xml));
     }
     let slide_xml = pxml::apply_checked(&base_slide, splices)?;
+    let order: Vec<u32> = node_maps.iter().map(|(_, m)| m.cnvpr_id).collect();
+    let slide_xml = reorder_shapes(&slide_xml, &order)?;
 
     // Pictures that the slide no longer references lose their relationship.
     let referenced = referenced_ids(&slide_xml);
@@ -456,7 +485,8 @@ fn write_page(
 
     // Notes.
     if let Some(notes_part) = map.notes_part.as_deref() {
-        match source.and_then(|s| s.notes.as_ref()) {
+        // A copy never reuses the notes slide of its original.
+        match if fresh { None } else { source.and_then(|s| s.notes.as_ref()) } {
             Some(existing) => {
                 if existing.part != notes_part {
                     return Err(malformed("notes part changed identity"));
@@ -487,15 +517,15 @@ fn write_page(
 
     out.set_part(&map.part, slide_xml)?;
     let rels_part = opc::rels_part_for(&map.part);
-    let original_rels: Vec<Relationship> = source.map(|s| s.relationships.clone()).unwrap_or_default();
+    let original_rels: Vec<Relationship> = if fresh { Vec::new() } else { source.map(|s| s.relationships.clone()).unwrap_or_default() };
     if rels.is_empty() {
         if out.has_part(&rels_part) {
             out.remove_part(&rels_part)?;
         }
-    } else if source.is_none() || rels != original_rels {
+    } else if fresh || rels != original_rels {
         out.set_part(&rels_part, opc::rels_to_xml(&rels))?;
     }
-    if source.is_none() {
+    if fresh {
         ct.set_override(&map.part, ns::CT_SLIDE);
     }
     Ok(())
@@ -567,15 +597,20 @@ fn diff_shape(
     if node.kind != source.node.kind {
         return Err(DltError::unsupported("changing the kind of an existing shape is not supported"));
     }
+    // A gradient is read from the source and written back unchanged. Writing a changed one, or a solid fill over a gradient,
+    // is not supported, so it is refused rather than dropped.
+    if node.style.gradient != source.node.style.gradient {
+        return Err(DltError::unsupported("changing the gradient fill of an existing shape is not supported"));
+    }
+    if source.node.style.gradient.is_some() && node.style.fill != source.node.style.fill {
+        return Err(DltError::unsupported("changing the fill of a gradient shape is not supported"));
+    }
     if node_map.geometry != source.map.geometry {
         return Err(DltError::unsupported("changing the geometry preset of an existing shape is not supported"));
     }
     // A picture's asset is replaced by `replace_picture` before this function runs.
     if node.kind != NodeKind::Image && node.asset != source.node.asset {
         return Err(DltError::unsupported("an image asset can only belong to a picture"));
-    }
-    if node_map.rotation != source.map.rotation || node_map.flip_h != source.map.flip_h || node_map.flip_v != source.map.flip_v {
-        return Err(DltError::unsupported("rotation and flip cannot be edited in this release"));
     }
     if node.kind == NodeKind::Path && node.ext.path != source.node.ext.path {
         return Err(DltError::unsupported(format!("changing the path of the vector shape {} is not supported", node.id)));
@@ -589,6 +624,10 @@ fn diff_shape(
         splices.push(pxml::set_attribute(xml, &off, "y", &node.bounds.y.to_string())?);
         splices.push(pxml::set_attribute(xml, &ext, "cx", &node.bounds.width.to_string())?);
         splices.push(pxml::set_attribute(xml, &ext, "cy", &node.bounds.height.to_string())?);
+    }
+    if node_map.rotation != source.map.rotation || node_map.flip_h != source.map.flip_h || node_map.flip_v != source.map.flip_v {
+        let xfrm = source.spans.xfrm.clone().ok_or_else(|| malformed("shape has no xfrm element"))?;
+        splices.extend(turn_splices(xml, &xfrm, node_map.rotation, node_map.flip_h, node_map.flip_v)?);
     }
     if node.style.fill != source.node.style.fill {
         let fragment = fill_fragment(&node.style.fill)?;
@@ -615,13 +654,17 @@ fn diff_shape(
     let end_changed = !legacy_marker_mapping
         && (node.style.stroke_end != source.node.style.stroke_end
             || node_map.unmapped_tail_end != source.map.unmapped_tail_end);
-    if outline_changed || start_changed || end_changed {
+    let dash_changed = node.style.stroke_dash != source.node.style.stroke_dash;
+    if outline_changed || start_changed || end_changed || dash_changed {
         match &source.spans.ln {
             None => splices.extend(line_splices(&parsed, source, &node.style)?),
             Some(ln) => {
                 let mut ln_splices = Vec::new();
                 if outline_changed {
                     ln_splices.extend(line_splices(&parsed, source, &node.style)?);
+                }
+                if dash_changed {
+                    ln_splices.extend(dash_splices(&parsed, ln, node.style.stroke_dash)?);
                 }
                 if start_changed {
                     ln_splices.extend(line_end_splices(&parsed, source, "headEnd", source.node.style.stroke_start, source.map.unmapped_head_end, node.style.stroke_start, node_map.unmapped_head_end)?);
@@ -632,6 +675,9 @@ fn diff_shape(
                 splices.extend(open_empty_line(parsed.xml(), ln, ln_splices)?);
             }
         }
+    }
+    if node.style.vertical_align != source.node.style.vertical_align {
+        splices.extend(anchor_splices(&parsed, source, &node.style)?);
     }
     if node.style.shadows != source.node.style.shadows {
         splices.extend(effect_splices(&parsed, source, &node.style.shadows, &node.id, losses)?);
@@ -669,7 +715,8 @@ fn line_splices(parsed: &Parsed<'_>, source: &ReadShape, style: &Style) -> DltRe
             let width = crate::v12::checked_line_width(style.stroke_width, &source.node.id)?;
             let fill = line_fill(stroke)?;
             let markers = crate::v12::line_end_xml(style);
-            let fragment = format!("<a:ln w=\"{width}\">{fill}{markers}</a:ln>");
+            let dash = style.stroke_dash.map(prst_dash_xml).unwrap_or_default();
+            let fragment = format!("<a:ln w=\"{width}\">{fill}{dash}{markers}</a:ln>");
             Ok(vec![insert_before_successor(parsed, &sp_pr, &SPPR_LN_SUCCESSORS, &fragment)?])
         }
     }
@@ -712,6 +759,56 @@ fn open_empty_line(xml: &[u8], ln: &Range<usize>, splices: Vec<Splice>) -> DltRe
     out.extend(splices);
     out.push(pxml::insert_at(ln.end, &format!("</{name}>")));
     Ok(out)
+}
+
+/// The `a:prstDash` of a stroke dash. The solid stroke is written as an explicit solid dash.
+fn prst_dash_xml(dash: StrokeDash) -> String {
+    let value = match dash {
+        StrokeDash::Solid => "solid",
+        StrokeDash::Dashed => "dash",
+        StrokeDash::Dotted => "sysDot",
+    };
+    format!("<a:prstDash val=\"{value}\"/>")
+}
+
+/// The dash of an existing `a:ln` after a dash change. A dash element is replaced. Without one, the element goes before
+/// the first successor, so after the fill. An empty `a:ln` is opened by `open_empty_line`, which needs the insertion at
+/// the end of its `/>`.
+fn dash_splices(parsed: &Parsed<'_>, ln: &Range<usize>, dash: Option<StrokeDash>) -> DltResult<Vec<Splice>> {
+    let xml = parsed.xml();
+    let ln_node = parsed.at(ln.start)?;
+    let existing = child(ln_node, NS_A, "prstDash");
+    let Some(dash) = dash else {
+        // An unset dash is no `a:prstDash`, which reads back as `None`. An explicit solid dash would read back as `Some(Solid)`.
+        return Ok(existing.map(|element| vec![pxml::remove_element(&parsed.span(element))]).unwrap_or_default());
+    };
+    let fragment = prst_dash_xml(dash);
+    if let Some(existing) = existing {
+        return Ok(vec![pxml::replace_element(&parsed.span(existing), &fragment)]);
+    }
+    if pxml::is_self_closing(xml, ln)? {
+        return Ok(vec![pxml::insert_at(ln.end, &fragment)]);
+    }
+    let before = successor_start(parsed, &ln_node, &LN_DASH_SUCCESSORS);
+    Ok(vec![pxml::insert_child(xml, ln, before, &fragment)?])
+}
+
+/// The `anchor` of the `a:bodyPr` after a vertical alignment change. `None` writes the default, top.
+fn anchor_splices(parsed: &Parsed<'_>, source: &ReadShape, style: &Style) -> DltResult<Vec<Splice>> {
+    let tx = source
+        .spans
+        .tx_body
+        .clone()
+        .ok_or_else(|| DltError::unsupported("this shape has no text body to hold a vertical alignment"))?;
+    let tx_node = parsed.at(tx.start)?;
+    let body = child(tx_node, NS_A, "bodyPr")
+        .ok_or_else(|| DltError::unsupported("this text body has no bodyPr to hold a vertical alignment"))?;
+    let value = match style.vertical_align {
+        Some(VerticalAlign::Middle) => "ctr",
+        Some(VerticalAlign::Bottom) => "b",
+        Some(VerticalAlign::Top) | None => "t",
+    };
+    Ok(vec![pxml::set_attribute(parsed.xml(), &parsed.span(body), "anchor", value)?])
 }
 
 /// The fill element of an outline: `noFill` for no stroke, otherwise a solid fill of the colour.
@@ -840,13 +937,17 @@ fn paragraph_xml(xml: &[u8], decls: &str, src: Option<(&Para, &ParaSpans)>, targ
                 patch_ppr(&slice_str(xml, &range)?, decls, &src_para.props, &target.props)?
             }
         }
-        None => generated_ppr(&target.props),
+        None => generated_ppr(&target.props)?,
     };
     out.push_str(&ppr);
 
     let src_units: &[Unit] = src.map(|(p, _)| p.units.as_slice()).unwrap_or(&[]);
     let src_spans: &[UnitSpans] = src.map(|(_, s)| s.units.as_slice()).unwrap_or(&[]);
     let mapping = match_units(src_units, &target.units);
+    // Units share a run only when they have the same style and the same source run properties, so a
+    // hyperlink, underline or baseline of one source run is not carried onto a neighbour.
+    let template_keys: Vec<Option<Range<usize>>> =
+        (0..target.units.len()).map(|i| template_rpr(src_units, src_spans, &mapping, i)).collect();
 
     let mut index = 0usize;
     while index < target.units.len() {
@@ -856,7 +957,7 @@ fn paragraph_xml(xml: &[u8], decls: &str, src: Option<(&Para, &ParaSpans)>, targ
                 let mut end = index;
                 while end < target.units.len() {
                     match &target.units[end] {
-                        Unit::Char { ch, style: s } if s == style => {
+                        Unit::Char { ch, style: s } if s == style && template_keys[end] == template_keys[index] => {
                             text.push(*ch);
                             end += 1;
                         }
@@ -913,7 +1014,7 @@ fn slice_str(xml: &[u8], range: &Range<usize>) -> DltResult<String> {
 }
 
 /// Source unit index for each target unit. Equal prefixes and suffixes match. The middle is new.
-fn match_units(source: &[Unit], target: &[Unit]) -> Vec<Option<usize>> {
+pub(crate) fn match_units(source: &[Unit], target: &[Unit]) -> Vec<Option<usize>> {
     let mut result = vec![None; target.len()];
     let limit = source.len().min(target.len());
     let mut prefix = 0;
@@ -938,8 +1039,8 @@ fn same_unit(a: &Unit, b: &Unit) -> bool {
     }
 }
 
-/// `a:rPr` bytes for a run that starts at target unit `index`. The template is the matched source unit, or the
-/// nearest matched source unit before the run for inserted characters.
+/// `a:rPr` bytes for a run that starts at target unit `index`. The template is the run of the template unit
+/// (see `template_unit`), patched to the target style. A generated `a:rPr` is used only without any source run.
 fn run_rpr(
     xml: &[u8],
     decls: &str,
@@ -949,8 +1050,7 @@ fn run_rpr(
     index: usize,
     style: &Style,
 ) -> DltResult<String> {
-    let template = mapping[index].or_else(|| mapping[..index].iter().rev().find_map(|m| *m));
-    if let Some(si) = template {
+    if let Some(si) = template_unit(src_units, src_spans, mapping, index) {
         if let Some(rpr) = &src_spans[si].rpr {
             let source_style = src_units[si].style().cloned().unwrap_or_default();
             if &source_style == style {
@@ -960,6 +1060,24 @@ fn run_rpr(
         }
     }
     generated_rpr(style)
+}
+
+/// Source character whose run properties format target unit `index`. A matched unit gives its own run. An
+/// inserted or replaced unit takes the run of the nearest matched unit before it (the run it is inserted into),
+/// else of the nearest matched unit after it, else the first source character that has run properties.
+fn template_unit(src_units: &[Unit], src_spans: &[UnitSpans], mapping: &[Option<usize>], index: usize) -> Option<usize> {
+    let is_run = |si: &usize| matches!(src_units.get(*si), Some(Unit::Char { .. })) && src_spans[*si].rpr.is_some();
+    mapping[index]
+        .into_iter()
+        .chain(mapping[..index].iter().rev().flatten().copied())
+        .chain(mapping[index..].iter().flatten().copied())
+        .chain(0..src_units.len())
+        .find(is_run)
+}
+
+/// Source run-properties span that formats target unit `index`. Units with the same span may share one `a:r`.
+fn template_rpr(src_units: &[Unit], src_spans: &[UnitSpans], mapping: &[Option<usize>], index: usize) -> Option<Range<usize>> {
+    template_unit(src_units, src_spans, mapping, index).and_then(|si| src_spans[si].rpr.clone())
 }
 
 /// Hex digits of a `#RRGGBB` colour, for DrawingML `val` attributes.
@@ -984,11 +1102,40 @@ fn centi_from_emu(value: i64) -> DltResult<String> {
     Ok((value / 127).to_string())
 }
 
+/// `a:lnSpc` for `props`: points when a point spacing is set, otherwise the percentage.
+fn line_spacing_xml(props: &ParaProps) -> DltResult<String> {
+    if props.line_spacing_pts > 0 {
+        return Ok(format!("<a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc>", centi_from_emu(props.line_spacing_pts)?));
+    }
+    Ok(format!("<a:lnSpc><a:spcPct val=\"{}\"/></a:lnSpc>", props.line_spacing_pct * 1000))
+}
+
+/// `a:spcBef` or `a:spcAft`: a percentage of the line when `pct` is set, otherwise points from `emu`.
+fn spacing_xml(name: &str, emu: i64, pct: u32) -> DltResult<String> {
+    if pct > 0 {
+        return Ok(format!("<a:{name}><a:spcPct val=\"{}\"/></a:{name}>", pct * 1000));
+    }
+    Ok(format!("<a:{name}><a:spcPts val=\"{}\"/></a:{name}>", centi_from_emu(emu)?))
+}
+
 /// New `a:rPr` from a style.
 pub(crate) fn generated_rpr(style: &Style) -> DltResult<String> {
     let font = pxml::escape_attr(&style.font_family)?;
+    let decoration = format!(
+        "{}{}",
+        match style.underline {
+            Some(true) => " u=\"sng\"",
+            Some(false) => " u=\"none\"",
+            None => "",
+        },
+        match style.strikethrough {
+            Some(true) => " strike=\"sngStrike\"",
+            Some(false) => " strike=\"noStrike\"",
+            None => "",
+        }
+    );
     Ok(format!(
-        "<a:rPr lang=\"en-US\" sz=\"{}\" b=\"{}\" i=\"{}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:latin typeface=\"{font}\"/><a:ea typeface=\"{font}\"/></a:rPr>",
+        "<a:rPr lang=\"en-US\" sz=\"{}\" b=\"{}\" i=\"{}\"{decoration} dirty=\"0\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:latin typeface=\"{font}\"/><a:ea typeface=\"{font}\"/></a:rPr>",
         centipoints(style.font_size)?,
         u8::from(style.bold),
         u8::from(style.italic),
@@ -997,73 +1144,291 @@ pub(crate) fn generated_rpr(style: &Style) -> DltResult<String> {
 }
 
 /// Patches `a:rPr` bytes so that the font properties equal `to`. Unrelated children stay as they are.
+/// Each group of changes is its own pass over the fragment. An insertion into a self-closing element replaces
+/// the whole element (`xml::insert_child`), so it cannot share a pass with an attribute splice on that element.
 fn patch_rpr(rpr: &str, decls: &str, from: &Style, to: &Style) -> DltResult<String> {
-    let bytes = xmlx::patch_fragment(rpr.as_bytes(), decls, |wrapper, fragment| {
-        let parsed = Parsed::new(wrapper)?;
-        let element = parsed.at(fragment.start)?;
-        let mut splices = Vec::new();
-        if from.font_size != to.font_size {
-            splices.push(pxml::set_attribute(wrapper, &fragment, "sz", &centipoints(to.font_size)?)?);
-        }
-        if from.bold != to.bold {
-            splices.push(pxml::set_attribute(wrapper, &fragment, "b", if to.bold { "1" } else { "0" })?);
-        }
-        if from.italic != to.italic {
-            splices.push(pxml::set_attribute(wrapper, &fragment, "i", if to.italic { "1" } else { "0" })?);
-        }
-        if from.color != to.color {
+    let mut bytes = rpr.as_bytes().to_vec();
+    if from.font_size != to.font_size || from.bold != to.bold || from.italic != to.italic {
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let mut splices = Vec::new();
+            if from.font_size != to.font_size {
+                splices.push(pxml::set_attribute(wrapper, &fragment, "sz", &centipoints(to.font_size)?)?);
+            }
+            if from.bold != to.bold {
+                splices.push(pxml::set_attribute(wrapper, &fragment, "b", if to.bold { "1" } else { "0" })?);
+            }
+            if from.italic != to.italic {
+                splices.push(pxml::set_attribute(wrapper, &fragment, "i", if to.italic { "1" } else { "0" })?);
+            }
+            Ok(splices)
+        })?;
+    }
+    if from.color != to.color {
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
             let fill = solid_fill(&to.color)?;
-            splices.push(fill_splice(&parsed, &element, &fill, &RPR_FILL_SUCCESSORS)?);
-        }
-        if from.font_family != to.font_family {
-            splices.push(typeface_splice(wrapper, &element, "latin", &to.font_family, &RPR_LATIN_SUCCESSORS)?);
-            splices.push(typeface_splice(wrapper, &element, "ea", &to.font_family, &RPR_EA_SUCCESSORS)?);
-        }
-        Ok(splices)
-    })?;
+            Ok(vec![fill_splice(&parsed, &element, &fill, &RPR_FILL_SUCCESSORS)?])
+        })?;
+    }
+    if from.font_family != to.font_family {
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
+            Ok(vec![typeface_splice(wrapper, &element, "latin", &to.font_family, &RPR_LATIN_SUCCESSORS)?])
+        })?;
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
+            Ok(vec![typeface_splice(wrapper, &element, "ea", &to.font_family, &RPR_EA_SUCCESSORS)?])
+        })?;
+    }
+    // Exact `Option` comparison: an unset flag is an absent attribute, which reads back as `None`.
+    if from.underline != to.underline {
+        let value = to.underline.map(|on| if on { "sng" } else { "none" });
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| flag_attribute_splices(wrapper, &fragment, "u", value))?;
+    }
+    if from.strikethrough != to.strikethrough {
+        let value = to.strikethrough.map(|on| if on { "sngStrike" } else { "noStrike" });
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| flag_attribute_splices(wrapper, &fragment, "strike", value))?;
+    }
     String::from_utf8(bytes).map_err(|e| malformed(format!("patched run properties are not UTF-8: {e}")))
 }
 
-/// Patches `a:pPr` bytes so that alignment and spacing equal `to`.
+/// Writes an optional flag attribute: its value when set, and no attribute when unset.
+/// The `a:xfrm` attributes of a shape's rotation and mirroring, from its node map (`rot` in 60000ths of a degree). A zero
+/// rotation and an unmirrored axis are left out, as PowerPoint writes them.
+fn turn_splices(xml: &[u8], xfrm: &Range<usize>, rotation: i64, flip_h: bool, flip_v: bool) -> DltResult<Vec<Splice>> {
+    let rotation = (rotation != 0).then(|| rotation.to_string());
+    let mut splices = flag_attribute_splices(xml, xfrm, "rot", rotation.as_deref())?;
+    splices.extend(flag_attribute_splices(xml, xfrm, "flipH", flip_h.then_some("1"))?);
+    splices.extend(flag_attribute_splices(xml, xfrm, "flipV", flip_v.then_some("1"))?);
+    Ok(splices)
+}
+
+/// The `p:cNvPr/@id` of a shape element of `spTree`. The other children (the tree's own properties) have none.
+fn shape_id(element: XNode<'_, '_>) -> Option<u32> {
+    if element.tag_name().namespace() != Some(NS_P) || !matches!(element.tag_name().name(), "sp" | "pic" | "cxnSp" | "graphicFrame" | "grpSp") {
+        return None;
+    }
+    let nv = element.children().find(|c| c.is_element() && c.tag_name().name().starts_with("nv"))?;
+    let props = nv.children().find(|c| c.is_element() && c.tag_name().name() == "cNvPr")?;
+    props.attribute("id")?.parse().ok()
+}
+
+/// Puts the page's modelled shapes in the stacking order `order` (their `p:cNvPr/@id`, back-most first). Each shape takes the
+/// slot of a modelled shape in `spTree`, so the elements that the page does not model keep their positions.
+fn reorder_shapes(xml: &[u8], order: &[u32]) -> DltResult<Vec<u8>> {
+    let parsed = Parsed::new(xml)?;
+    let c_sld = child(parsed.root(), NS_P, "cSld").ok_or_else(|| malformed("slide has no cSld"))?;
+    let sp_tree = child(c_sld, NS_P, "spTree").ok_or_else(|| malformed("slide has no spTree"))?;
+    let shapes: Vec<(u32, Range<usize>)> =
+        sp_tree.children().filter(|c| c.is_element()).filter_map(|c| shape_id(c).map(|id| (id, parsed.span(c)))).collect();
+    let wanted: BTreeSet<u32> = order.iter().copied().collect();
+    let slots: Vec<Range<usize>> = shapes.iter().filter(|(id, _)| wanted.contains(id)).map(|(_, range)| range.clone()).collect();
+    let current: Vec<u32> = shapes.iter().map(|(id, _)| *id).filter(|id| wanted.contains(id)).collect();
+    if current.as_slice() == order {
+        return Ok(xml.to_vec());
+    }
+    if slots.len() != order.len() {
+        return Err(malformed("the shapes of a slide do not match its nodes"));
+    }
+    let mut splices = Vec::with_capacity(order.len());
+    for (slot, id) in slots.into_iter().zip(order) {
+        let (_, source) = shapes.iter().find(|(shape, _)| shape == id).ok_or_else(|| malformed(format!("shape {id} is not in the slide")))?;
+        splices.push(Splice { range: slot, replacement: xml[source.clone()].to_vec() });
+    }
+    splices.sort_by_key(|splice| splice.range.start);
+    pxml::apply_checked(xml, splices)
+}
+
+fn flag_attribute_splices(xml: &[u8], element: &Range<usize>, name: &str, value: Option<&str>) -> DltResult<Vec<Splice>> {
+    match value {
+        Some(value) => Ok(vec![pxml::set_attribute(xml, element, name, value)?]),
+        None => remove_attribute_splices(xml, element, name),
+    }
+}
+
+/// Removes ` name="value"` from the start tag at `element`. A form other than the one PowerPoint writes is refused.
+fn remove_attribute_splices(xml: &[u8], element: &Range<usize>, name: &str) -> DltResult<Vec<Splice>> {
+    let Some(value) = pxml::attr_value_range(xml, element.start, name)? else {
+        return Ok(Vec::new());
+    };
+    let name_bytes = name.as_bytes();
+    let shaped = value.start >= name_bytes.len() + 3
+        && xml.get(value.end) == Some(&b'"')
+        && xml[value.start - 1] == b'"'
+        && xml[value.start - 2] == b'='
+        && &xml[value.start - 2 - name_bytes.len()..value.start - 2] == name_bytes
+        && xml[value.start - 3 - name_bytes.len()].is_ascii_whitespace();
+    if !shaped {
+        return Err(DltError::unsupported(format!("run attribute {name} is not written in the form PowerPoint uses; it cannot be removed")));
+    }
+    Ok(vec![pxml::remove_element(&(value.start - 3 - name_bytes.len()..value.end + 1))])
+}
+
+/// Patches `a:pPr` bytes so that alignment, spacing, indents, and bullets equal `to`.
 fn patch_ppr(ppr: &str, decls: &str, from: &ParaProps, to: &ParaProps) -> DltResult<String> {
-    let bytes = xmlx::patch_fragment(ppr.as_bytes(), decls, |wrapper, fragment| {
-        let parsed = Parsed::new(wrapper)?;
-        let element = parsed.at(fragment.start)?;
-        let mut splices = Vec::new();
-        if from.align != to.align {
-            splices.push(pxml::set_attribute(wrapper, &fragment, "algn", align_attr(&to.align))?);
+    // One pass per change, for the same reason as in `patch_rpr`.
+    let mut bytes = ppr.as_bytes().to_vec();
+    if from.align != to.align {
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            Ok(vec![pxml::set_attribute(wrapper, &fragment, "algn", align_attr(&to.align))?])
+        })?;
+    }
+    // Each changed indent is written as an explicit attribute, zero included, so an inherited indent cannot show
+    // through a removed one.
+    for (name, before, after) in [
+        ("marL", from.left_indent, to.left_indent),
+        ("indent", from.indent, to.indent),
+        ("marR", from.right_indent, to.right_indent),
+    ] {
+        if before != after {
+            check_indent(name, after)?;
+            let value = after.to_string();
+            bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+                Ok(vec![pxml::set_attribute(wrapper, &fragment, name, &value)?])
+            })?;
         }
-        if from.line_spacing_pct != to.line_spacing_pct {
-            let fragment_xml = format!("<a:lnSpc><a:spcPct val=\"{}\"/></a:lnSpc>", to.line_spacing_pct * 1000);
-            splices.push(child_splice(&parsed, &element, "lnSpc", &fragment_xml, &PPR_LNSPC_SUCCESSORS)?);
-        }
-        if from.space_before != to.space_before {
-            let fragment_xml = format!("<a:spcBef><a:spcPts val=\"{}\"/></a:spcBef>", centi_from_emu(to.space_before)?);
-            splices.push(child_splice(&parsed, &element, "spcBef", &fragment_xml, &PPR_SPCBEF_SUCCESSORS)?);
-        }
-        if from.space_after != to.space_after {
-            let fragment_xml = format!("<a:spcAft><a:spcPts val=\"{}\"/></a:spcAft>", centi_from_emu(to.space_after)?);
-            splices.push(child_splice(&parsed, &element, "spcAft", &fragment_xml, &PPR_SPCAFT_SUCCESSORS)?);
-        }
-        Ok(splices)
-    })?;
+    }
+    if from.line_spacing_pct != to.line_spacing_pct || from.line_spacing_pts != to.line_spacing_pts {
+        let fragment_xml = line_spacing_xml(to)?;
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
+            Ok(vec![child_splice(&parsed, &element, "lnSpc", &fragment_xml, &PPR_LNSPC_SUCCESSORS)?])
+        })?;
+    }
+    if from.space_before != to.space_before || from.space_before_pct != to.space_before_pct {
+        let fragment_xml = spacing_xml("spcBef", to.space_before, to.space_before_pct)?;
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
+            Ok(vec![child_splice(&parsed, &element, "spcBef", &fragment_xml, &PPR_SPCBEF_SUCCESSORS)?])
+        })?;
+    }
+    if from.space_after != to.space_after || from.space_after_pct != to.space_after_pct {
+        let fragment_xml = spacing_xml("spcAft", to.space_after, to.space_after_pct)?;
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
+            Ok(vec![child_splice(&parsed, &element, "spcAft", &fragment_xml, &PPR_SPCAFT_SUCCESSORS)?])
+        })?;
+    }
+    if from.list != to.list
+        || from.bullet_color != to.bullet_color
+        || from.bullet_font != to.bullet_font
+        || from.bullet_size_pct != to.bullet_size_pct
+        || from.start_at != to.start_at
+    {
+        let fragment_xml = bullet_block_xml(to)?;
+        bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
+            let parsed = Parsed::new(wrapper)?;
+            let element = parsed.at(fragment.start)?;
+            Ok(vec![bullet_splice(&parsed, &element, &fragment_xml)?])
+        })?;
+    }
     String::from_utf8(bytes).map_err(|e| malformed(format!("patched paragraph properties are not UTF-8: {e}")))
+}
+
+/// Refuses an indent outside the range PresentationML allows: margins 0 to 51206400 EMU, first-line indent
+/// -51206400 to 51206400 EMU.
+fn check_indent(name: &str, value: i64) -> DltResult<()> {
+    const LIMIT: i64 = 51_206_400;
+    let low = if name == "indent" { -LIMIT } else { 0 };
+    if (low..=LIMIT).contains(&value) {
+        return Ok(());
+    }
+    Err(DltError::new(ErrorCode::InvalidArgument, format!("{name} of {value} EMU is outside the range PowerPoint allows")))
 }
 
 /// Generated `a:pPr` for a paragraph without a source property element. The alignment is always explicit,
 /// because an inherited alignment would otherwise apply.
-fn generated_ppr(props: &ParaProps) -> String {
+fn generated_ppr(props: &ParaProps) -> DltResult<String> {
     let mut inner = String::new();
-    if props.line_spacing_pct != 100 {
+    if props.line_spacing_pts > 0 {
+        inner.push_str(&format!("<a:lnSpc><a:spcPts val=\"{}\"/></a:lnSpc>", props.line_spacing_pts / 127));
+    } else if props.line_spacing_pct != 100 {
         inner.push_str(&format!("<a:lnSpc><a:spcPct val=\"{}\"/></a:lnSpc>", props.line_spacing_pct * 1000));
     }
-    if props.space_before != 0 {
+    if props.space_before_pct > 0 {
+        inner.push_str(&format!("<a:spcBef><a:spcPct val=\"{}\"/></a:spcBef>", props.space_before_pct * 1000));
+    } else if props.space_before != 0 {
         inner.push_str(&format!("<a:spcBef><a:spcPts val=\"{}\"/></a:spcBef>", props.space_before / 127));
     }
-    if props.space_after != 0 {
+    if props.space_after_pct > 0 {
+        inner.push_str(&format!("<a:spcAft><a:spcPct val=\"{}\"/></a:spcAft>", props.space_after_pct * 1000));
+    } else if props.space_after != 0 {
         inner.push_str(&format!("<a:spcAft><a:spcPts val=\"{}\"/></a:spcAft>", props.space_after / 127));
     }
-    format!("<a:pPr algn=\"{}\">{inner}</a:pPr>", align_attr(&props.align))
+    inner.push_str(&bullet_block_xml(props)?);
+    let mut attrs = format!(" algn=\"{}\"", align_attr(&props.align));
+    if props.left_indent != 0 {
+        attrs.push_str(&format!(" marL=\"{}\"", props.left_indent));
+    }
+    if props.indent != 0 {
+        attrs.push_str(&format!(" indent=\"{}\"", props.indent));
+    }
+    if props.right_indent != 0 {
+        attrs.push_str(&format!(" marR=\"{}\"", props.right_indent));
+    }
+    Ok(format!("<a:pPr{attrs}>{inner}</a:pPr>"))
+}
+
+/// The bullet elements of `props` in schema order: colour, size, font, then the bullet, the number, or `a:buNone`.
+/// An unset colour, size, or font is written as its `Tx` element, which reads back unset even where a list style
+/// sets one. The bullet kind uses the defaults of `ParagraphList` when the marker is unset.
+fn bullet_block_xml(props: &ParaProps) -> DltResult<String> {
+    let mut out = match &props.bullet_color {
+        Some(color) => format!("<a:buClr><a:srgbClr val=\"{}\"/></a:buClr>", hex6(color)?),
+        None => "<a:buClrTx/>".to_string(),
+    };
+    out.push_str(&match props.bullet_size_pct {
+        Some(pct) if (25..=400).contains(&pct) => format!("<a:buSzPct val=\"{}\"/>", pct * 1000),
+        Some(pct) => return Err(DltError::new(ErrorCode::InvalidArgument, format!("bullet size of {pct} percent is outside 25 to 400"))),
+        None => "<a:buSzTx/>".to_string(),
+    });
+    out.push_str(&match &props.bullet_font {
+        Some(face) => format!("<a:buFont typeface=\"{}\"/>", pxml::escape_attr(face)?),
+        None => "<a:buFontTx/>".to_string(),
+    });
+    match &props.list {
+        None => out.push_str("<a:buNone/>"),
+        Some(list) => match list.kind {
+            TextListKind::Bullet => {
+                let glyph = list.marker.as_deref().unwrap_or("\u{2022}");
+                out.push_str(&format!("<a:buChar char=\"{}\"/>", pxml::escape_attr(glyph)?));
+            }
+            TextListKind::Numbered => {
+                let scheme = list.marker.as_deref().unwrap_or("arabicPeriod");
+                if !NUMBERING_SCHEMES.contains(&scheme) {
+                    return Err(DltError::new(ErrorCode::UnsupportedOperation, format!("numbering scheme {scheme:?} is not one PPTX has")));
+                }
+                let start = props.start_at.map(|number| format!(" startAt=\"{number}\"")).unwrap_or_default();
+                out.push_str(&format!("<a:buAutoNum type=\"{scheme}\"{start}/>"));
+            }
+        },
+    }
+    Ok(out)
+}
+
+/// Replaces the bullet elements of `element` with `fragment`, or inserts it before `tabLst`, `defRPr`, or `extLst`.
+/// The bullet elements are one run of siblings, so one splice covers all of them.
+fn bullet_splice(parsed: &Parsed<'_>, element: &XNode<'_, '_>, fragment: &str) -> DltResult<Splice> {
+    let bullets: Vec<XNode<'_, '_>> = elements(*element)
+        .into_iter()
+        .filter(|c| c.tag_name().namespace() == Some(NS_A) && PPR_BULLET_NAMES.contains(&c.tag_name().name()))
+        .collect();
+    match (bullets.first(), bullets.last()) {
+        (Some(first), Some(last)) => {
+            Ok(pxml::replace_element(&(parsed.span(*first).start..parsed.span(*last).end), fragment))
+        }
+        _ => {
+            let parent = parsed.span(*element);
+            let before = successor_start(parsed, element, &PPR_BULLET_SUCCESSORS);
+            pxml::insert_child(parsed.xml(), &parent, before, fragment)
+        }
+    }
 }
 
 /// Replaces an existing child `local` of `element`, or inserts `fragment` before its schema successors.
@@ -1256,6 +1621,14 @@ fn notes_master_xml() -> Vec<u8> {
     .into_bytes()
 }
 
+/// The fill of a new shape: its gradient when it has one, otherwise its solid fill.
+fn new_shape_fill(node: &Node, losses: &mut Vec<Diagnostic>) -> DltResult<String> {
+    if node.style.gradient.is_some() {
+        return crate::v12::fill_xml(&node.style, &node.id, losses);
+    }
+    fill_fragment(&node.style.fill)
+}
+
 /// Shape XML for a new text box, rectangle, or ellipse.
 fn shape_xml(node: &Node, node_map: &ShapeMap, losses: &mut Vec<Diagnostic>) -> DltResult<String> {
     let cnvpr = node_map.cnvpr_id;
@@ -1263,14 +1636,14 @@ fn shape_xml(node: &Node, node_map: &ShapeMap, losses: &mut Vec<Diagnostic>) -> 
     let label = if node_map.text_box { "TextBox" } else { "Shape" };
     let name = pxml::escape_attr(&format!("{label} {cnvpr}"))?;
     let cnv_sp = if node_map.text_box { "<p:cNvSpPr txBox=\"1\"/>" } else { "<p:cNvSpPr/>" };
-    let fill = fill_fragment(&node.style.fill)?;
+    let fill = new_shape_fill(node, losses)?;
     let width = crate::v12::checked_line_width(node.style.stroke_width, &node.id)?;
-    let ln = line_fragment(&node.style.stroke, width)?;
-    let effects = editable::effect_list_xml(&node.style.shadows, &node.id, losses)?;
+    let ln = line_fragment(&node.style.stroke, width, node.style.stroke_dash)?;
+    let effects =editable::effect_list_xml(&node.style.shadows, &node.id, losses)?;
     let body = if node_map.has_text_body || !rich.paragraphs.is_empty() { tx_body_xml(&rich, &node_map.body)? } else { String::new() };
     Ok(format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{cnvpr}\" name=\"{name}\"/>{cnv_sp}<p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{fill}{ln}{effects}</p:spPr>{body}</p:sp>",
-        xfrm_xml(&node.bounds, false, false),
+        xfrm_xml(&node.bounds, node.ext.flip_h, node.ext.flip_v, node.ext.rotation_millidegrees),
         pxml::escape_attr(&node_map.geometry)?
     ))
 }
@@ -1281,13 +1654,13 @@ fn path_shape_xml(node: &Node, node_map: &ShapeMap, losses: &mut Vec<Diagnostic>
     let cnvpr = node_map.cnvpr_id;
     let path = node.ext.path.as_ref().ok_or_else(|| malformed(format!("path {} has no geometry", node.id)))?;
     let geometry = crate::v12::cust_geom_xml(path, &node.id, losses)?;
-    let fill = fill_fragment(&node.style.fill)?;
+    let fill = new_shape_fill(node, losses)?;
     let width = crate::v12::checked_line_width(node.style.stroke_width, &node.id)?;
-    let ln = line_fragment(&node.style.stroke, width)?;
+    let ln = line_fragment(&node.style.stroke, width, node.style.stroke_dash)?;
     let name = pxml::escape_attr(&format!("Freeform {cnvpr}"))?;
     Ok(format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{cnvpr}\" name=\"{name}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}{geometry}{fill}{ln}</p:spPr></p:sp>",
-        xfrm_xml(&node.bounds, false, false)
+        xfrm_xml(&node.bounds, node.ext.flip_h, node.ext.flip_v, node.ext.rotation_millidegrees)
     ))
 }
 
@@ -1329,15 +1702,21 @@ fn has_unmodelled_effects(parsed: &Parsed<'_>, sp_pr: &Range<usize>) -> DltResul
 }
 
 /// `a:ln` for a new shape. `width` must already be checked by `v12::checked_line_width`.
-pub(crate) fn line_fragment(stroke: &str, width: i64) -> DltResult<String> {
+pub(crate) fn line_fragment(stroke: &str, width: i64, dash: Option<StrokeDash>) -> DltResult<String> {
+    let dash = dash.map(prst_dash_xml).unwrap_or_default();
     if stroke == "none" {
-        return Ok(format!("<a:ln w=\"{width}\"><a:noFill/></a:ln>"));
+        return Ok(format!("<a:ln w=\"{width}\"><a:noFill/>{dash}</a:ln>"));
     }
-    Ok(format!("<a:ln w=\"{width}\">{}</a:ln>", solid_fill(stroke)?))
+    Ok(format!("<a:ln w=\"{width}\">{}{dash}</a:ln>", solid_fill(stroke)?))
 }
 
-pub(crate) fn xfrm_xml(bounds: &Rect, flip_h: bool, flip_v: bool) -> String {
+/// The `a:xfrm` of a shape: its box, the mirror, and the clockwise rotation (`NodeExt.rotation_millidegrees`, written in
+/// 60000ths of a degree). A zero rotation is left out, as the source of a shape without one.
+pub(crate) fn xfrm_xml(bounds: &Rect, flip_h: bool, flip_v: bool, rotation_millidegrees: Option<i32>) -> String {
     let mut attrs = String::new();
+    if let Some(degrees) = rotation_millidegrees.filter(|degrees| *degrees != 0) {
+        attrs.push_str(&format!(" rot=\"{}\"", i64::from(degrees) * 60));
+    }
     if flip_h {
         attrs.push_str(" flipH=\"1\"");
     }
@@ -1354,7 +1733,7 @@ fn picture_xml(node: &Node, node_map: &ShapeMap, rid: &str) -> DltResult<String>
     let cnvpr = node_map.cnvpr_id;
     Ok(format!(
         "<p:pic><p:nvPicPr><p:cNvPr id=\"{cnvpr}\" name=\"Picture {cnvpr}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"{rid}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>",
-        xfrm_xml(&node.bounds, false, false)
+        xfrm_xml(&node.bounds, node.ext.flip_h, node.ext.flip_v, node.ext.rotation_millidegrees)
     ))
 }
 
@@ -1370,7 +1749,7 @@ fn connector_xml(node: &Node, node_map: &ShapeMap) -> DltResult<String> {
     };
     Ok(format!(
         "<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"{cnvpr}\" name=\"Line {cnvpr}\"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>{}<a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{ln}</p:spPr></p:cxnSp>",
-        xfrm_xml(&node.bounds, node_map.flip_h, node_map.flip_v),
+        xfrm_xml(&node.bounds, node.ext.flip_h, node.ext.flip_v, node.ext.rotation_millidegrees),
         pxml::escape_attr(&node_map.geometry)?
     ))
 }
@@ -1391,7 +1770,7 @@ fn tx_body_xml(rich: &RichText, body: &BodyMap) -> DltResult<String> {
 }
 
 /// Presentation part with the new slide list. Adds the notes master id list when the notes master is new.
-fn presentation_xml(base: &[u8], entries: &[(u32, String)], created_notes_master_rid: Option<&str>) -> DltResult<Vec<u8>> {
+fn presentation_xml(base: &[u8], entries: &[(u32, String)], created_notes_master_rid: Option<&str>, joins: &BTreeMap<u32, u32>) -> DltResult<Vec<u8>> {
     let parsed = Parsed::new(base)?;
     let root = parsed.root();
     let mut list = String::from("<p:sldIdLst>");
@@ -1410,6 +1789,7 @@ fn presentation_xml(base: &[u8], entries: &[(u32, String)], created_notes_master
             splices.push(pxml::insert_at(at, &list));
         }
     }
+    splices.extend(section_splices(&parsed, entries, joins));
     if let Some(rid) = created_notes_master_rid {
         if child(root, NS_P, "notesMasterIdLst").is_none() {
             let fragment = format!("<p:notesMasterIdLst><p:notesMasterId r:id=\"{}\"/></p:notesMasterIdLst>", pxml::escape_attr(rid)?);
@@ -1423,6 +1803,77 @@ fn presentation_xml(base: &[u8], entries: &[(u32, String)], created_notes_master
         }
     }
     pxml::apply_checked(base, splices)
+}
+
+/// Rebuilds each section's slide list (`p14:sldIdLst`) from the new slide order. A slide keeps its section. A copy joins
+/// the section of its original, and any other new slide joins the section of the slide before it. A removed slide is
+/// dropped from its section, so no section names a slide that is gone.
+fn section_splices(parsed: &Parsed<'_>, entries: &[(u32, String)], joins: &BTreeMap<u32, u32>) -> Vec<Splice> {
+    let Some(ext_list) = child(parsed.root(), NS_P, "extLst") else {
+        return Vec::new();
+    };
+    // (span of the section's slide list, its prefix, the slide ids it holds now)
+    let mut sections: Vec<(Range<usize>, String, Vec<u32>)> = Vec::new();
+    for ext in elements(ext_list) {
+        let Some(section_list) = child(ext, NS_P14, "sectionLst") else {
+            continue;
+        };
+        for section in children(section_list, NS_P14, "section") {
+            let Some(ids_list) = child(section, NS_P14, "sldIdLst") else {
+                continue;
+            };
+            let ids: Vec<u32> = children(ids_list, NS_P14, "sldId")
+                .iter()
+                .filter_map(|id| id.attribute("id").and_then(|value| value.parse().ok()))
+                .collect();
+            sections.push((parsed.span(ids_list), prefix_of(parsed, ids_list), ids));
+        }
+    }
+    if sections.is_empty() {
+        return Vec::new();
+    }
+    let mut owner: BTreeMap<u32, usize> = BTreeMap::new();
+    for (index, (_, _, ids)) in sections.iter().enumerate() {
+        for id in ids {
+            owner.entry(*id).or_insert(index);
+        }
+    }
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); sections.len()];
+    let mut current = 0usize;
+    for (sld_id, _) in entries {
+        let section = owner
+            .get(sld_id)
+            .copied()
+            .or_else(|| joins.get(sld_id).and_then(|original| owner.get(original).copied()))
+            .unwrap_or(current);
+        current = section;
+        lists[section].push(*sld_id);
+    }
+    sections
+        .iter()
+        .zip(&lists)
+        .map(|((span, prefix, _), ids)| {
+            let qualify = |local: &str| if prefix.is_empty() { local.to_string() } else { format!("{prefix}:{local}") };
+            let items: String = ids.iter().map(|id| format!("<{} id=\"{id}\"/>", qualify("sldId"))).collect();
+            let replacement = if items.is_empty() {
+                format!("<{}/>", qualify("sldIdLst"))
+            } else {
+                format!("<{0}>{items}</{0}>", qualify("sldIdLst"))
+            };
+            pxml::replace_element(span, &replacement)
+        })
+        .collect()
+}
+
+/// The namespace prefix the start tag of `node` is written with (`p14`), or empty when it has none.
+fn prefix_of(parsed: &Parsed<'_>, node: XNode<'_, '_>) -> String {
+    let start = parsed.span(node).start;
+    let name: String = parsed.xml()[start + 1..]
+        .iter()
+        .take_while(|&&b| !b.is_ascii_whitespace() && b != b'>' && b != b'/')
+        .map(|&b| b as char)
+        .collect();
+    name.split_once(':').map_or_else(String::new, |(prefix, _)| prefix.to_string())
 }
 
 /// Start offset of the first presentation child whose name is in `names`.
@@ -1450,4 +1901,251 @@ pub fn part_relative(from_part: &str, to_part: &str) -> String {
 /// Next free relationship id helper for callers outside this module.
 pub fn free_rel_id(rels: &[Relationship]) -> String {
     next_rel_id(rels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::UnitKind;
+
+    const DECLS: &str = " xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
+    const PLAIN_RPR: &str = "<a:rPr lang=\"en-US\" sz=\"1800\"/>";
+    const LINK_RPR: &str = "<a:rPr lang=\"en-US\" sz=\"1800\" u=\"sng\"><a:hlinkClick r:id=\"rId7\"/></a:rPr>";
+
+    fn style(font: &str) -> Style {
+        Style { font_family: font.into(), font_size: 18 * 12700, color: "#000000".into(), ..Default::default() }
+    }
+
+    /// Source paragraph with one run per `(text, rPr)` pair, and the spans that `read_paragraph` would record.
+    fn source(runs: &[(&str, &str)], style: &Style) -> (String, Para, ParaSpans) {
+        let mut xml = String::from("<a:p>");
+        let mut units = Vec::new();
+        let mut spans = Vec::new();
+        for (text, rpr) in runs {
+            let run_start = xml.len();
+            xml.push_str("<a:r>");
+            let rpr_start = xml.len();
+            xml.push_str(rpr);
+            let rpr_end = xml.len();
+            xml.push_str(&format!("<a:t>{text}</a:t></a:r>"));
+            let run_end = xml.len();
+            for ch in text.chars() {
+                units.push(Unit::Char { ch, style: style.clone() });
+                spans.push(UnitSpans { kind: UnitKind::Char, element: run_start..run_end, rpr: Some(rpr_start..rpr_end) });
+            }
+        }
+        xml.push_str("</a:p>");
+        let para = Para { props: ParaProps::default(), units };
+        let para_spans = ParaSpans { element: 0..xml.len(), ppr: None, end_rpr: None, units: spans };
+        (xml, para, para_spans)
+    }
+
+    fn target(text: &str, style: &Style) -> Para {
+        Para { props: ParaProps::default(), units: text.chars().map(|ch| Unit::Char { ch, style: style.clone() }).collect() }
+    }
+
+    #[test]
+    fn patch_rpr_applies_colour_size_bold_and_font_in_one_change() {
+        let from = style("Arial");
+        let to = Style { font_size: 24 * 12700, bold: true, color: "#FF0000".into(), font_family: "Malgun Gothic".into(), ..from.clone() };
+        let patched = patch_rpr(PLAIN_RPR, DECLS, &from, &to).unwrap();
+        assert!(patched.contains("sz=\"2400\"") && patched.contains("b=\"1\""), "{patched}");
+        assert!(patched.to_ascii_uppercase().contains("FF0000"), "{patched}");
+        assert!(patched.contains("<a:latin typeface=\"Malgun Gothic\"/>") && patched.contains("<a:ea typeface=\"Malgun Gothic\"/>"), "{patched}");
+        let wrapped = format!("<root{DECLS}>{patched}</root>");
+        roxmltree::Document::parse(&wrapped).expect("patched run properties stay well formed");
+    }
+
+    #[test]
+    fn patch_ppr_applies_line_spacing_and_space_before_to_an_empty_paragraph_properties() {
+        let from = ParaProps::default();
+        let to = ParaProps { line_spacing_pct: 150, space_before: 12700, ..ParaProps::default() };
+        let patched = patch_ppr("<a:pPr/>", DECLS, &from, &to).unwrap();
+        assert!(patched.contains("<a:spcPct val=\"150000\"/>"), "{patched}");
+        assert!(patched.contains("<a:spcPts val=\"100\"/>"), "{patched}");
+    }
+
+    #[test]
+    fn patch_ppr_writes_each_spacing_in_the_mode_of_the_target() {
+        let from = ParaProps::default();
+        let to = ParaProps { line_spacing_pts: 304_800, space_before_pct: 20, space_after_pct: 10, ..ParaProps::default() };
+        let patched = patch_ppr("<a:pPr/>", DECLS, &from, &to).unwrap();
+        assert!(patched.contains("<a:lnSpc><a:spcPts val=\"2400\"/></a:lnSpc>"), "{patched}");
+        assert!(patched.contains("<a:spcBef><a:spcPct val=\"20000\"/></a:spcBef>"), "{patched}");
+        assert!(patched.contains("<a:spcAft><a:spcPct val=\"10000\"/></a:spcAft>"), "{patched}");
+    }
+
+    #[test]
+    fn patch_ppr_replaces_a_percentage_with_points_when_the_spacing_mode_changes() {
+        let from = ParaProps { space_before_pct: 20, ..ParaProps::default() };
+        let to = ParaProps { space_before: 12_700, ..ParaProps::default() };
+        let patched = patch_ppr("<a:pPr><a:spcBef><a:spcPct val=\"20000\"/></a:spcBef></a:pPr>", DECLS, &from, &to).unwrap();
+        assert!(patched.contains("<a:spcBef><a:spcPts val=\"100\"/></a:spcBef>"), "{patched}");
+        assert!(!patched.contains("spcPct"), "{patched}");
+    }
+
+    #[test]
+    fn generated_ppr_writes_line_and_paragraph_spacing_in_schema_order() {
+        let props = ParaProps { line_spacing_pts: 304_800, space_before_pct: 20, space_after: 12_700, ..ParaProps::default() };
+        let xml = generated_ppr(&props).unwrap();
+        assert!(
+            xml.contains("<a:lnSpc><a:spcPts val=\"2400\"/></a:lnSpc><a:spcBef><a:spcPct val=\"20000\"/></a:spcBef><a:spcAft><a:spcPts val=\"100\"/></a:spcAft>"),
+            "{xml}"
+        );
+    }
+
+    #[test]
+    fn patch_ppr_writes_indents_as_explicit_attributes_and_zero_when_one_is_removed() {
+        let from = ParaProps { left_indent: 457_200, ..ParaProps::default() };
+        let to = ParaProps { left_indent: 0, indent: -342_900, right_indent: 91_440, ..ParaProps::default() };
+        let patched = patch_ppr("<a:pPr marL=\"457200\"/>", DECLS, &from, &to).unwrap();
+        assert!(patched.contains("marL=\"0\"") && !patched.contains("457200"), "{patched}");
+        assert!(patched.contains("indent=\"-342900\"") && patched.contains("marR=\"91440\""), "{patched}");
+        let wrapped = format!("<root{DECLS}>{patched}</root>");
+        roxmltree::Document::parse(&wrapped).expect("patched paragraph properties stay well formed");
+    }
+
+    #[test]
+    fn patch_ppr_refuses_an_indent_outside_the_range_presentationml_allows() {
+        let to = ParaProps { left_indent: -1, ..ParaProps::default() };
+        let error = patch_ppr("<a:pPr/>", DECLS, &ParaProps::default(), &to).unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn patch_ppr_replaces_the_bullet_elements_in_schema_order() {
+        let to = ParaProps {
+            list: Some(designllm_contracts::ParagraphList { kind: TextListKind::Bullet, level: 0, marker: Some("\u{F06C}".into()) }),
+            bullet_color: Some("#FF0000".into()),
+            bullet_font: Some("Wingdings".into()),
+            bullet_size_pct: Some(80),
+            ..ParaProps::default()
+        };
+        let before = "<a:pPr><a:spcBef><a:spcPts val=\"600\"/></a:spcBef><a:buNone/><a:defRPr/></a:pPr>";
+        let patched = patch_ppr(before, DECLS, &ParaProps::default(), &to).unwrap();
+        assert!(
+            patched.contains(
+                "<a:spcBef><a:spcPts val=\"600\"/></a:spcBef><a:buClr><a:srgbClr val=\"FF0000\"/></a:buClr><a:buSzPct val=\"80000\"/><a:buFont typeface=\"Wingdings\"/><a:buChar char=\"\u{F06C}\"/><a:defRPr/>"
+            ),
+            "{patched}"
+        );
+        assert!(!patched.contains("buNone"), "{patched}");
+    }
+
+    #[test]
+    fn bullet_block_writes_the_start_number_and_the_text_values_for_unset_colour_size_and_font() {
+        let props = ParaProps {
+            list: Some(designllm_contracts::ParagraphList { kind: TextListKind::Numbered, level: 0, marker: Some("arabicPeriod".into()) }),
+            start_at: Some(3),
+            ..ParaProps::default()
+        };
+        assert_eq!(bullet_block_xml(&props).unwrap(), "<a:buClrTx/><a:buSzTx/><a:buFontTx/><a:buAutoNum type=\"arabicPeriod\" startAt=\"3\"/>");
+        let none = generated_ppr(&ParaProps::default()).unwrap();
+        assert!(none.contains("<a:buClrTx/><a:buSzTx/><a:buFontTx/><a:buNone/>"), "{none}");
+    }
+
+    #[test]
+    fn replaced_text_keeps_the_hyperlink_and_underline_of_the_run_it_replaces() {
+        let style = style("Arial");
+        let (xml, src, spans) = source(&[("Hello", LINK_RPR)], &style);
+        // Partial edit: the matched prefix keeps its run, and the inserted character takes the same run.
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Hi", &style)).unwrap();
+        assert!(out.contains("<a:t>Hi</a:t>") && out.contains("u=\"sng\"") && out.contains("r:id=\"rId7\""), "{out}");
+        // Full replacement: no character matches, so the new text takes the run of the first replaced character.
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Xy", &style)).unwrap();
+        assert!(out.contains("<a:t>Xy</a:t>") && out.contains("u=\"sng\"") && out.contains("r:id=\"rId7\""), "{out}");
+        assert_eq!(out.matches("<a:r>").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn neighbouring_runs_with_different_hyperlinks_stay_in_separate_runs() {
+        let style = style("Arial");
+        let (xml, src, spans) = source(&[("A", LINK_RPR), ("B", PLAIN_RPR)], &style);
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("AB", &style)).unwrap();
+        assert_eq!(out.matches("<a:r>").count(), 2, "{out}");
+        assert_eq!(out.matches("hlinkClick").count(), 1, "hyperlink must stay on A only: {out}");
+        // The run properties of A come before its text, so the hyperlink must precede `<a:t>A</a:t>`.
+        assert!(out.find("hlinkClick").unwrap() < out.find("<a:t>A</a:t>").unwrap(), "{out}");
+    }
+
+    #[test]
+    fn underline_and_strikethrough_are_written_on_a_run_and_on_a_new_run() {
+        let plain = style("Arial");
+        let decorated = Style { underline: Some(true), strikethrough: Some(true), ..plain.clone() };
+        let on = patch_rpr(PLAIN_RPR, DECLS, &plain, &decorated).unwrap();
+        assert!(on.contains("u=\"sng\"") && on.contains("strike=\"sngStrike\""), "{on}");
+        // An unset flag is no attribute: `none` would read back as an explicit `Some(false)`.
+        let off = patch_rpr(&on, DECLS, &decorated, &plain).unwrap();
+        assert!(!off.contains(" u=") && !off.contains("strike="), "{off}");
+        let explicit_off = Style { underline: Some(false), strikethrough: Some(false), ..plain.clone() };
+        let explicit = patch_rpr(&on, DECLS, &decorated, &explicit_off).unwrap();
+        assert!(explicit.contains("u=\"none\"") && explicit.contains("strike=\"noStrike\""), "{explicit}");
+        let generated = generated_rpr(&decorated).unwrap();
+        assert!(generated.contains("u=\"sng\"") && generated.contains("strike=\"sngStrike\""), "{generated}");
+        let generated_off = generated_rpr(&explicit_off).unwrap();
+        assert!(generated_off.contains("u=\"none\"") && generated_off.contains("strike=\"noStrike\""), "{generated_off}");
+    }
+
+    #[test]
+    fn a_dash_is_inserted_into_an_empty_outline_as_an_explicit_element() {
+        let xml = format!("<root{DECLS}><a:ln w=\"9525\"/></root>");
+        let ln = xml.find("<a:ln").unwrap()..xml.find("/>").unwrap() + 2;
+        let parsed = Parsed::new(xml.as_bytes()).unwrap();
+        let splices = dash_splices(&parsed, &ln, Some(StrokeDash::Dashed)).unwrap();
+        let splices = open_empty_line(xml.as_bytes(), &ln, splices).unwrap();
+        let out = String::from_utf8(pxml::apply(xml.as_bytes(), splices).unwrap()).unwrap();
+        assert!(out.contains("<a:ln w=\"9525\"><a:prstDash val=\"dash\"/></a:ln>"), "{out}");
+    }
+
+    #[test]
+    fn an_unset_dash_removes_the_dash_element_so_the_outline_reads_back_without_one() {
+        let xml = format!("<root{DECLS}><a:ln w=\"9525\"><a:prstDash val=\"dash\"/></a:ln></root>");
+        let ln = xml.find("<a:ln").unwrap()..xml.find("</a:ln>").unwrap() + "</a:ln>".len();
+        let parsed = Parsed::new(xml.as_bytes()).unwrap();
+        let splices = dash_splices(&parsed, &ln, None).unwrap();
+        let out = String::from_utf8(pxml::apply(xml.as_bytes(), splices).unwrap()).unwrap();
+        assert!(out.contains("<a:ln w=\"9525\"></a:ln>") && !out.contains("prstDash"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod stacking_tests {
+    use super::*;
+
+    fn slide(shapes: &str) -> String {
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:sld xmlns:a=\"{NS_A}\" xmlns:r=\"{NS_R}\" xmlns:p=\"{NS_P}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>{shapes}</p:spTree></p:cSld></p:sld>"
+        )
+    }
+
+    fn box_xml(id: u32) -> String {
+        format!("<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"s{id}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr/></p:sp>")
+    }
+
+    /// The shape ids of `spTree`, in document order.
+    fn ids(xml: &[u8]) -> Vec<u32> {
+        let doc = Document::parse(std::str::from_utf8(xml).unwrap()).unwrap();
+        let tree = doc.descendants().find(|n| n.has_tag_name((NS_P, "spTree"))).unwrap();
+        tree.children().filter_map(shape_id).collect()
+    }
+
+    #[test]
+    fn shapes_take_the_node_order_and_unmodelled_elements_keep_their_slots() {
+        let graphic = "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"9\" name=\"g\"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm/></p:graphicFrame>";
+        let xml = slide(&[box_xml(2), graphic.to_owned(), box_xml(3), box_xml(4)].concat());
+        assert_eq!(ids(&reorder_shapes(xml.as_bytes(), &[2, 3, 4]).unwrap()), [2, 9, 3, 4]);
+        assert_eq!(ids(&reorder_shapes(xml.as_bytes(), &[4, 2, 3]).unwrap()), [4, 9, 2, 3]);
+        assert_eq!(ids(&reorder_shapes(xml.as_bytes(), &[3, 4, 2]).unwrap()), [3, 9, 4, 2]);
+    }
+
+    #[test]
+    fn turn_attributes_are_written_on_the_xfrm_and_removed_at_zero() {
+        let xml = "<a:xfrm xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><a:off x=\"1\" y=\"2\"/></a:xfrm>";
+        let written = pxml::apply_checked(xml.as_bytes(), turn_splices(xml.as_bytes(), &(0..xml.len()), 5_400_000, true, false).unwrap()).unwrap();
+        let text = String::from_utf8(written).unwrap();
+        assert!(text.contains(" rot=\"5400000\"") && text.contains(" flipH=\"1\""), "{text}");
+        assert!(!text.contains("flipV"), "{text}");
+        let back = pxml::apply_checked(text.as_bytes(), turn_splices(text.as_bytes(), &(0..text.len()), 0, false, false).unwrap()).unwrap();
+        assert_eq!(String::from_utf8(back).unwrap(), xml);
+    }
 }

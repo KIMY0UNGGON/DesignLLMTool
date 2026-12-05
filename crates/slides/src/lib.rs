@@ -11,13 +11,14 @@
 //! (`SetTheme`, written into the theme parts on save). A picture can be linked to a
 //! PNG figure render (`UpdateFigureLink`). The link lives in the artifact, and the saved file holds the render as a
 //! normal picture. An outer shadow of a rectangle or ellipse and a vector path are read, edited, and saved in their
-//! canonical PPTX forms. Anything else is refused with UNSUPPORTED_OPERATION. Unmodelled objects (tables, charts,
-//! groups, SmartArt, media, and so on) are preserved and are not editable or rendered.
+//! canonical PPTX forms. Native table and chart edits patch the source DrawingML and its embedded workbook;
+//! the board renders previews from those parts. Unmodelled objects such as SmartArt and media are preserved.
 
 #![forbid(unsafe_code)]
 
 mod guard;
 mod layout;
+mod native;
 mod ops;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +41,8 @@ pub const ENGINE_ID: &str = "slides.pptx.v1";
 pub const PRESERVED_PRESENTATION: &str = "presentation";
 /// Persisted feature key of a deck with theme edits (`SlideDocument.theme`). A build without it refuses the deck.
 pub const FEATURE_THEME: &str = "slides.theme.v1";
+/// Persisted feature key of a deck whose pages name a layout (`SlideDocument.page_layouts`). A build without it refuses the deck.
+pub const FEATURE_LAYOUT: &str = "slides.layout.v1";
 /// Diagnostic code of a theme edit that kept a source shape's values (defined in contracts `diag_codes`).
 pub use designllm_contracts::diag_codes::SLIDES_THEME_KEPT_AS_SET;
 
@@ -60,6 +63,10 @@ pub(crate) struct SlideState {
     pub figure_links: Vec<FigureLink>,
     /// Theme edits over the theme of the original package (`SlideDocument.theme`).
     pub theme: Option<ThemePatch>,
+    /// The slide layouts of the deck's masters (`SlideDocument.base_layouts`).
+    pub base_layouts: Vec<designllm_contracts::SlideLayoutInfo>,
+    /// The layout part each page uses (`SlideDocument.page_layouts`).
+    pub page_layouts: BTreeMap<String, String>,
 }
 
 pub(crate) fn state_of(artifact: &Artifact) -> DltResult<SlideState> {
@@ -91,6 +98,8 @@ pub(crate) fn state_of(artifact: &Artifact) -> DltResult<SlideState> {
         slide_size,
         figure_links: artifact.figure_links.clone(),
         theme: document.theme.clone(),
+        base_layouts: document.base_layouts.clone(),
+        page_layouts: document.page_layouts.clone(),
     })
 }
 
@@ -110,7 +119,11 @@ fn presentation_size(native: &NativeSource) -> DltResult<Size> {
 /// Replaces the body and the mapping state of an artifact. Identity, kind, revision, and engine stay as they were.
 pub(crate) fn with_state(artifact: &Artifact, state: &SlideState) -> Artifact {
     let mut next = artifact.clone();
-    next.body = ArtifactBody::Slides(SlideDocument { pages: state.pages.clone(), styles: state.styles.clone(), theme: state.theme.clone() });
+    let base_fonts = match &artifact.body {
+        ArtifactBody::Slides(document) => document.base_fonts.clone(),
+        _ => None,
+    };
+    next.body = ArtifactBody::Slides(SlideDocument { pages: state.pages.clone(), styles: state.styles.clone(), theme: state.theme.clone(), base_fonts, base_layouts: state.base_layouts.clone(), page_layouts: state.page_layouts.clone() });
     next.figure_links = state.figure_links.clone();
     if let Some(native) = next.native.as_mut() {
         native.mappings = state.mappings.clone();
@@ -142,11 +155,33 @@ fn artifact_from_package(
         preserved,
         preservation: PreservationManifest { parts: opened.manifest.parts, opaque_regions: opened.opaque },
     };
+    // The body font of the deck's theme part, which the editor shows until a `SetTheme` edit sets one.
+    let base_fonts = designllm_pptx::theme::theme_parts(&package).ok().and_then(|parts| parts.into_iter().next()).and_then(|part| {
+        let theme = designllm_pptx::theme::Theme::parse(package.part(&part).ok()?).ok()?;
+        Some(designllm_contracts::ThemeFonts {
+            major_latin: theme.major_latin,
+            minor_latin: theme.minor_latin,
+            major_ea: theme.major_ea,
+            minor_ea: theme.minor_ea,
+        })
+    });
+    let base_layouts = opened
+        .layouts
+        .into_iter()
+        .map(|layout| designllm_contracts::SlideLayoutInfo { part: layout.part, name: layout.name })
+        .collect();
     let mut artifact = Artifact::new(
         ArtifactKind::Slides,
         title,
         ENGINE_ID,
-        ArtifactBody::Slides(SlideDocument { pages: opened.pages, styles: BTreeMap::new(), theme: None }),
+        ArtifactBody::Slides(SlideDocument {
+            pages: opened.pages,
+            styles: BTreeMap::new(),
+            theme: None,
+            base_fonts,
+            base_layouts,
+            page_layouts: opened.page_layouts,
+        }),
     );
     artifact.origin = origin.to_string();
     artifact.native = Some(native);
@@ -169,12 +204,12 @@ pub fn capability_report() -> designllm_contracts::CapabilityReport {
     put(Geometry, Supported, Supported, Supported, Supported, Supported, "position and size of text, shapes, pictures, and lines; rotation is kept but not rendered");
     put(PageSetup, Supported, Supported, Unsupported, Supported, Supported, "slide size is read and kept; changing it is not supported");
     put(ParagraphFormat, Supported, Supported, Supported, Supported, Supported, "alignment and space before and after; line spacing and indent are not supported");
-    put(Tables, Unsupported, Unsupported, Unsupported, Supported, Supported, "tables are preserved byte for byte and not rendered or editable");
-    put(Images, Supported, Supported, Supported, Supported, Supported, "PNG, JPEG, GIF, and BMP pictures; crop is kept but not rendered");
+    put(Tables, Supported, Approximate, Supported, Supported, Supported, "Native DrawingML table cells support text edits and rectangular merge/split in the Office object editor");
+    put(Images, Supported, Supported, Supported, Supported, Supported, "PNG, JPEG, GIF, and BMP pictures; crop is drawn from the source rectangle");
     put(Pages, Supported, Supported, Supported, Supported, Supported, "slide insertion, removal, and reordering");
     put(Notes, Supported, Unsupported, Supported, Supported, Supported, "speaker notes text; notes are not rendered on slides");
     put(Diagram, Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "diagram figures are not part of slides");
-    put(Plot, Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "data plots are figures; PPTX charts are preserved, not edited");
+    put(Plot, Supported, Approximate, Approximate, Supported, Supported, "Edit native chart series names, categories and values; embedded workbook cells are updated with their chart caches");
     put(Dataset, Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "datasets belong to figures");
     put(Evidence, Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "evidence belongs to figures");
     put(FigurePanels, Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "figure panels belong to figures");
@@ -188,7 +223,7 @@ pub fn capability_report() -> designllm_contracts::CapabilityReport {
     put(RenderPng, Supported, Supported, Unsupported, Unsupported, Unsupported, "PNG export through the shared renderer, one page per file");
     put(HitTest, Supported, Supported, Unsupported, Unsupported, Unsupported, "hit testing on rendered text and shapes");
     put(TextSelection, Supported, Supported, Unsupported, Unsupported, Unsupported, "grapheme ranges and selection rectangles per paragraph");
-    put(Effects, Approximate, Approximate, Approximate, Supported, Approximate, "an outer shadow of a rectangle or ellipse is read, drawn, edited, and saved: one shadow, no spread, an offset on one axis, a colour as #RRGGBB or #RRGGBBAA, and a blur saved with a loss entry; a shadow on another kind of node is refused, and clearing the shadow is allowed on any node; start and end markers of a line are read, drawn, edited, and saved, and a line end on another node is refused; other effects (corner radius, opacity, gradients, line height, letter spacing, vertical alignment, font weight, underline, strikethrough, stroke dash, cap, and join) are refused for slides in this release");
+    put(Effects, Approximate, Approximate, Approximate, Supported, Approximate, "an outer shadow of a rectangle or ellipse is read, drawn, edited, and saved: one shadow, no spread, an offset in any direction, a colour as #RRGGBB or #RRGGBBAA, and a blur saved with a loss entry; the shadow of another preset outline (such as a rounded rectangle or a star) is read and drawn, and kept as read; a new shadow on another preset or kind of node is refused, and clearing the shadow is allowed on any node; start and end markers of a line are read, drawn, edited, and saved, and a line end on another node is refused; other effects (corner radius, opacity, gradients, line height, letter spacing, vertical alignment, font weight, underline, strikethrough, stroke dash, cap, and join) are refused for slides in this release");
     put(VectorPaths, Approximate, Supported, Approximate, Supported, Approximate, "a vector path is read, drawn, created, and saved as custom geometry with the nonzero fill rule, a view box at the origin, a positive size, and a first moveTo command; after creation its position and style can be edited, except its shadow and text formatting, but its geometry cannot be edited; a path has no text, and an empty path, an even-odd fill rule, or a view box away from the origin is refused");
     put(GridLayout, Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "grid layout (mode grid, justify, align self, grid span, row gap, padding sides) is refused for slides in this release");
     report
@@ -221,7 +256,8 @@ pub(crate) fn content_digest_of(state: &SlideState) -> DltResult<ContentDigest> 
     regions.sort();
     let value = json!({ "pages": pages, "preserved": regions });
     let content = sha256(canonical_json(&value)?.as_bytes());
-    let data = sha256(canonical_json(&json!([]))?.as_bytes());
+    let chart_data: Vec<_> = state.manifest.parts.iter().filter(|(p,_)| p.starts_with("ppt/charts/") || p.starts_with("ppt/embeddings/")).map(|(p,part)| (p,&part.sha256)).collect();
+    let data = sha256(canonical_json(&json!(chart_data))?.as_bytes());
     Ok(ContentDigest { content, data })
 }
 
@@ -266,8 +302,10 @@ impl EngineAdapter for SlidesEngine {
         BTreeSet::from([
             "slides.line_ends.v1".to_owned(),
             "slides.shadows.v1".to_owned(),
+            "slides.shadow_direction.v1".to_owned(),
             "slides.vector_paths.v1".to_owned(),
             FEATURE_THEME.to_owned(),
+            FEATURE_LAYOUT.to_owned(),
         ])
     }
 
@@ -294,11 +332,17 @@ impl EngineAdapter for SlidesEngine {
         if in_pages(&|node: &Node| !node.style.shadows.is_empty()) {
             used.insert("slides.shadows.v1".to_owned());
         }
+        if in_pages(&|node: &Node| node.style.shadows.iter().any(|shadow| shadow.direction_60000ths.is_some())) {
+            used.insert("slides.shadow_direction.v1".to_owned());
+        }
         if in_pages(&|node: &Node| node.kind == NodeKind::Path) {
             used.insert("slides.vector_paths.v1".to_owned());
         }
         if document.theme.is_some() {
             used.insert(FEATURE_THEME.to_owned());
+        }
+        if !document.page_layouts.is_empty() {
+            used.insert(FEATURE_LAYOUT.to_owned());
         }
         Ok(used)
     }
@@ -325,11 +369,18 @@ impl EngineAdapter for SlidesEngine {
         Ok(Value::Array(out))
     }
 
+    fn office_objects(&self, artifact:&Artifact,ctx:&EngineContext<'_>)->DltResult<Vec<designllm_contracts::OfficeObject>> {
+        native::list(&state_of(artifact)?,&base_package(artifact,ctx)?)
+    }
+
     fn prepare_change(&self, artifact: &Artifact, operations: &[Operation], ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
         let state = state_of(artifact)?;
         // Refused before any operation is applied. The current page nodes identify the only kind that carries line ends.
         guard::check_operations(operations, &state.pages)?;
         let package = base_package(artifact, ctx)?;
+        if operations.iter().any(|op| matches!(op,Operation::EditOfficeObject{..})) {
+            return native::prepare(artifact,state,package,operations,ctx);
+        }
         let (next, changed, diagnostics) = ops::apply_all(state, operations, &package, ctx)?;
         guard::check_pages(&next.pages)?;
         let candidate = with_state(artifact, &next);
@@ -374,7 +425,7 @@ impl EngineAdapter for SlidesEngine {
         let state = state_of(artifact)?;
         // A model value that the layout would not draw is refused, not left out of the preview.
         guard::check_pages(&state.pages)?;
-        layout::layout_slides(&state.pages, &state.mappings, ctx, None)
+        native::layout(artifact,&state,ctx,None)
     }
 
     fn encode_native(&self, artifact: &Artifact, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
@@ -383,7 +434,7 @@ impl EngineAdapter for SlidesEngine {
         // comes from the theme compares equal to its model value and keeps its theme reference.
         let base = themed_package(base_package(artifact, ctx)?, state.theme.as_ref())?;
         // The losses of the written objects (a blur, an overlapping subpath) are returned with the bytes.
-        let (package, diagnostics) = designllm_pptx::write_deck_reporting(&base, &state.pages, &state.mappings, ctx.assets)?;
+        let (package, diagnostics) = designllm_pptx::write_deck_reporting(&base, &state.pages, &state.mappings, &state.page_layouts, ctx.assets)?;
         let bytes = package.encode()?;
         Ok(EncodedOutput {
             bytes,
@@ -436,7 +487,7 @@ impl EngineAdapter for SlidesEngine {
                 Ok(EncodedOutput { bytes: encoded.bytes, mime: encoded.mime, editability: encoded.editability, diagnostics })
             }
             "png" | "svg" | "svg-outline" | "pdf" => {
-                let selected = layout::select_pages(&state.pages, request.page_indices.as_deref())?;
+                let mut selected = layout::select_pages(&state.pages, request.page_indices.as_deref())?;
                 let single_file = request.format != "pdf";
                 if single_file && selected.len() != 1 {
                     return Err(DltError::invalid(format!(
@@ -445,7 +496,22 @@ impl EngineAdapter for SlidesEngine {
                         selected.len()
                     )));
                 }
-                let scene = layout::layout_slides(&state.pages, &state.mappings, ctx, Some(&selected))?;
+                // PowerPoint leaves hidden slides out of a PDF. They are exported when they are asked for by index.
+                if request.format == "pdf" && request.page_indices.is_none() {
+                    let mut visible = Vec::with_capacity(selected.len());
+                    for index in selected {
+                        if !page_map(&state.mappings, &state.pages[index].id)?.hidden {
+                            visible.push(index);
+                        }
+                    }
+                    if visible.is_empty() {
+                        return Err(DltError::invalid(
+                            "every slide is hidden, so the PDF would be empty; select the hidden slides by page_indices to export them",
+                        ));
+                    }
+                    selected = visible;
+                }
+                let scene = native::layout(artifact,&state,ctx,Some(&selected))?;
                 ctx.renderer.encode(&scene, &request.format, &request.profile, ctx.assets)
             }
             other => Err(DltError::unsupported(format!(

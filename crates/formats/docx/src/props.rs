@@ -7,6 +7,7 @@ use designllm_contracts::{DltResult, ParagraphFormat, Style};
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 
+use crate::theme::Theme;
 use crate::tree::{self, is_w, w_attr, Part};
 use crate::units;
 
@@ -14,16 +15,51 @@ use crate::units;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunProps {
     pub font_family: Option<String>,
+    /// The `w:eastAsia` slot (theme reference resolved): the face of Hangul and CJK glyphs (`Style.east_asia_family`).
+    #[serde(default)]
+    pub east_asia_font: Option<String>,
     pub font_size: Option<i64>,
     pub color: Option<String>,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    /// `w:vertAlign`: a superscript or subscript run (`Style.baseline`). `None` is on the baseline.
+    pub baseline: Option<designllm_contracts::TextBaseline>,
+    /// `w:u`: underline. `Some(false)` is an explicit `w:val="none"`. Another style of underline (double, dotted) reads as
+    /// `Some(true)`; its element is kept while the value stays on.
+    pub underline: Option<bool>,
+    /// `w:strike`: strikethrough. `w:dstrike` (double) is not modelled, so its element is kept as written.
+    pub strikethrough: Option<bool>,
 }
 
 /// Direct-formatting names used in the native mapping of a run.
-pub const RUN_NAMES: [&str; 5] = ["font_family", "font_size", "color", "bold", "italic"];
+pub const RUN_NAMES: [&str; 8] = ["font_family", "font_size", "color", "bold", "italic", "baseline", "underline", "strikethrough"];
+/// Font slots of `w:rFonts` in Word's order: (literal attribute, theme reference attribute).
+const FONT_SLOTS: [(&str, &str); 4] = [("ascii", "asciiTheme"), ("hAnsi", "hAnsiTheme"), ("eastAsia", "eastAsiaTheme"), ("cs", "cstheme")];
+/// Theme reference attributes of `w:rFonts`. Word reads them before the literal names, so a written literal name needs
+/// them gone.
+const THEME_FONT_ATTRS: [&str; 4] = ["w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"];
 /// Direct-formatting names used in the native mapping of a paragraph.
-pub const PARA_NAMES: [&str; 5] = ["align", "space_before", "space_after", "line_spacing", "indent"];
+pub const PARA_NAMES: [&str; 8] = ["align", "space_before", "space_after", "line_spacing", "indent", "left_indent", "right_indent", "list"];
+
+/// The DOCX spacing value of a paragraph format, in the form of `ParaProps::line_spacing`: 0 is single, a positive value
+/// an exact pitch in EMU, and a negative value an automatic multiple in 240ths of a line (`w:line` with
+/// `w:lineRule="auto"`). A percentage (`ParagraphFormat::line_spacing_percent`) is an automatic multiple.
+pub fn internal_line(format: &ParagraphFormat) -> i64 {
+    match format.line_spacing_percent {
+        Some(percent) => -auto_units(percent),
+        None => format.line_spacing,
+    }
+}
+
+/// `w:line` in 240ths of a line for an automatic multiple of `percent` percent, rounded half up.
+pub fn auto_units(percent: u32) -> i64 {
+    (i64::from(percent) * 240 + 50) / 100
+}
+
+/// The percentage of the automatic multiple `units` (`w:line` in 240ths of a line), rounded half up.
+pub fn percent_of_auto(units: i64) -> u32 {
+    u32::try_from((units * 100 + 120) / 240).unwrap_or(u32::MAX)
+}
 
 /// ST_OnOff: an element with no `w:val` is on; `0`, `false` or `off` is off.
 pub fn on_off(val: Option<&str>) -> bool {
@@ -31,16 +67,23 @@ pub fn on_off(val: Option<&str>) -> bool {
 }
 
 impl RunProps {
-    /// Parses the modelled properties of a `w:rPr` (or none).
-    pub fn parse(rpr: Option<Node<'_, '_>>) -> Self {
+    /// Parses the modelled properties of a `w:rPr` (or none). A font slot takes its theme reference (resolved through
+    /// `theme`) before its literal name, as Word does; the first slot with a name gives the family.
+    pub fn parse(rpr: Option<Node<'_, '_>>, theme: &Theme) -> Self {
         let mut out = Self::default();
         let Some(rpr) = rpr else { return out };
         for child in tree::elements(rpr) {
             if is_w(child, "rFonts") {
-                let family = ["ascii", "hAnsi", "eastAsia", "cs"]
-                    .iter()
-                    .find_map(|a| w_attr(child, a).filter(|v| !v.is_empty()));
+                let family = FONT_SLOTS.iter().find_map(|(literal, reference)| {
+                    w_attr(child, reference)
+                        .and_then(|r| theme.resolve(r))
+                        .or_else(|| w_attr(child, literal).filter(|v| !v.is_empty()))
+                });
                 out.font_family = family.map(str::to_string);
+                out.east_asia_font = w_attr(child, "eastAsiaTheme")
+                    .and_then(|r| theme.resolve(r))
+                    .or_else(|| w_attr(child, "eastAsia").filter(|v| !v.is_empty()))
+                    .map(str::to_string);
             } else if is_w(child, "b") {
                 out.bold = Some(on_off(w_attr(child, "val")));
             } else if is_w(child, "i") {
@@ -51,6 +94,16 @@ impl RunProps {
                     .and_then(|hp| units::half_points_to_emu(hp).ok());
             } else if is_w(child, "color") {
                 out.color = w_attr(child, "val").and_then(units::color_model);
+            } else if is_w(child, "vertAlign") {
+                out.baseline = match w_attr(child, "val") {
+                    Some("superscript") => Some(designllm_contracts::TextBaseline::Superscript),
+                    Some("subscript") => Some(designllm_contracts::TextBaseline::Subscript),
+                    _ => None,
+                };
+            } else if is_w(child, "u") {
+                out.underline = Some(w_attr(child, "val") != Some("none"));
+            } else if is_w(child, "strike") {
+                out.strikethrough = Some(on_off(w_attr(child, "val")));
             }
         }
         out
@@ -65,6 +118,9 @@ impl RunProps {
         if self.font_size.is_some() {
             names.insert("font_size".to_string());
         }
+        if self.baseline.is_some() {
+            names.insert("baseline".to_string());
+        }
         if self.color.is_some() {
             names.insert("color".to_string());
         }
@@ -73,6 +129,12 @@ impl RunProps {
         }
         if self.italic.is_some() {
             names.insert("italic".to_string());
+        }
+        if self.underline.is_some() {
+            names.insert("underline".to_string());
+        }
+        if self.strikethrough.is_some() {
+            names.insert("strikethrough".to_string());
         }
         names
     }
@@ -87,9 +149,19 @@ pub struct ParaProps {
     /// 0 = single (240 auto); >0 = exact pitch in EMU; <0 = auto line of |value|/240 lines.
     pub line_spacing: Option<i64>,
     pub indent: Option<i64>,
+    /// `w:ind w:left` (or `w:start`) in EMU. Not in the contract and not written back: the layout reads it so that a
+    /// hanging first line starts at `left - hanging` and the following lines at `left`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left: Option<i64>,
     /// `w:pageBreakBefore`: `Some(true)` when on, `Some(false)` when set off (`w:val="0"`), `None` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_break_before: Option<bool>,
+    /// `w:ind w:right` (or `w:end`) in EMU, read for the model's `right_indent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right: Option<i64>,
+    /// `w:numPr`: the list (`w:numId`; 0 is no list) and the level (`w:ilvl`, 0 when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num: Option<(u32, u8)>,
 }
 
 fn align_model(val: &str) -> Option<&'static str> {
@@ -141,6 +213,24 @@ impl ParaProps {
                     (None, Some(h)) => units::twips_to_emu(-h).ok(),
                     (None, None) => None,
                 };
+                // The block indent is not in the model's contract; the layout reads it from here (`left`).
+                out.left = w_attr(child, "left")
+                    .or_else(|| w_attr(child, "start"))
+                    .and_then(units::parse_int)
+                    .and_then(|l| units::twips_to_emu(l).ok());
+                out.right = w_attr(child, "right")
+                    .or_else(|| w_attr(child, "end"))
+                    .and_then(units::parse_int)
+                    .and_then(|r| units::twips_to_emu(r).ok());
+            } else if is_w(child, "numPr") {
+                // `w:numId` 0 is no list; `w:ilvl` is 0 when absent.
+                let value = |name: &str| {
+                    tree::elements(child).into_iter().find(|n| is_w(*n, name)).and_then(|n| w_attr(n, "val")).and_then(units::parse_int)
+                };
+                out.num = match value("numId") {
+                    Some(id) if id > 0 => Some((id as u32, value("ilvl").unwrap_or(0).clamp(0, 8) as u8)),
+                    _ => None,
+                };
             } else if is_w(child, "pageBreakBefore") {
                 out.page_break_before = Some(on_off(w_attr(child, "val")));
             }
@@ -167,6 +257,15 @@ impl ParaProps {
         }
         if self.page_break_before.is_some() {
             names.insert("page_break_before".to_string());
+        }
+        if self.left.is_some() {
+            names.insert("left_indent".to_string());
+        }
+        if self.right.is_some() {
+            names.insert("right_indent".to_string());
+        }
+        if self.num.is_some() {
+            names.insert("list".to_string());
         }
         names
     }
@@ -250,6 +349,10 @@ pub fn apply_run_props(
                     ("w:hAnsi", Some(family.to_string())),
                     ("w:eastAsia", Some(family.to_string())),
                     ("w:cs", Some(family.to_string())),
+                    ("w:asciiTheme", None),
+                    ("w:hAnsiTheme", None),
+                    ("w:eastAsiaTheme", None),
+                    ("w:cstheme", None),
                 ],
             )?;
             tree::set_part(parts, "w:rFonts", 2, part.bytes);
@@ -275,6 +378,17 @@ pub fn apply_run_props(
         tree::remove_part(parts, "w:szCs");
     }
 
+    if direct.contains("baseline") && style.baseline.is_some() {
+        let value = match style.baseline {
+            Some(designllm_contracts::TextBaseline::Subscript) => "subscript",
+            _ => "superscript",
+        };
+        let rank = rpr_rank("w:vertAlign").unwrap_or(0);
+        tree::set_part(parts, "w:vertAlign", rank, format!("<w:vertAlign w:val=\"{value}\"/>").into_bytes());
+    } else if original.baseline.is_some() {
+        tree::remove_part(parts, "w:vertAlign");
+    }
+
     if direct.contains("color") {
         let color = units::color_file(&style.color)?;
         tree::set_part(parts, "w:color", 19, format!("<w:color w:val=\"{color}\"/>").into_bytes());
@@ -295,6 +409,27 @@ pub fn apply_run_props(
     } else if original.italic.is_some() {
         tree::remove_part(parts, "w:i");
     }
+
+    // A value that is unchanged keeps its element as written, so a double underline stays double on save.
+    if direct.contains("underline") {
+        if style.underline != original.underline {
+            let value = if style.underline == Some(true) { "single" } else { "none" };
+            let rank = rpr_rank("w:u").unwrap_or(0);
+            tree::set_part(parts, "w:u", rank, format!("<w:u w:val=\"{value}\"/>").into_bytes());
+        }
+    } else if original.underline.is_some() {
+        tree::remove_part(parts, "w:u");
+    }
+
+    if direct.contains("strikethrough") {
+        if style.strikethrough != original.strikethrough {
+            let markup = if style.strikethrough == Some(true) { "<w:strike/>" } else { "<w:strike w:val=\"0\"/>" };
+            let rank = rpr_rank("w:strike").unwrap_or(0);
+            tree::set_part(parts, "w:strike", rank, markup.as_bytes().to_vec());
+        }
+    } else if original.strikethrough.is_some() {
+        tree::remove_part(parts, "w:strike");
+    }
     Ok(())
 }
 
@@ -305,7 +440,10 @@ fn remove_font_attrs(parts: &mut Vec<Part>) -> DltResult<()> {
     let mut part = parts[index].clone();
     tree::patch_part_attrs(
         &mut part,
-        &[("w:ascii", None), ("w:hAnsi", None), ("w:eastAsia", None), ("w:cs", None)],
+        &[("w:ascii", None), ("w:hAnsi", None), ("w:eastAsia", None), ("w:cs", None)]
+            .into_iter()
+            .chain(THEME_FONT_ATTRS.map(|name| (name, None)))
+            .collect::<Vec<(&str, Option<String>)>>(),
     )?;
     let tag = tree::StartTag::parse(&part.bytes[..tree::start_tag_len(&part.bytes)?])?;
     if tag.attrs.is_empty() {
@@ -321,11 +459,48 @@ fn remove_font_attrs(parts: &mut Vec<Part>) -> DltResult<()> {
 /// `format` holds the effective values (direct or inherited). A property is written only when the model
 /// marks it direct; a property that the original element set directly and that is no longer direct is
 /// removed.
+/// The list reference a paragraph writes: the `w:numId` of its list (`None` when it has none), and whether its style
+/// has a list (a paragraph without one then writes `w:numId` 0 to switch the style's list off).
+#[derive(Clone, Debug, Default)]
+pub struct ListWrite {
+    pub num_id: Option<u32>,
+    pub style_has_list: bool,
+}
+
+/// The `w:left` and `w:right` edits of `w:ind`. A side the paragraph sets directly is written, and the `w:start` and
+/// `w:end` forms are removed so that one name rules; a side it no longer sets is removed.
+fn indent_side_edits(
+    direct: &BTreeSet<String>,
+    format: &ParagraphFormat,
+    original: &ParaProps,
+    rounding: &mut Vec<(String, i64, i64, &'static str)>,
+) -> DltResult<Vec<(&'static str, Option<String>)>> {
+    let mut edits: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (name, value, attr, alias, was_set) in [
+        ("left_indent", format.left_indent, "w:left", "w:start", original.left.is_some()),
+        ("right_indent", format.right_indent, "w:right", "w:end", original.right.is_some()),
+    ] {
+        if direct.contains(name) {
+            let (twips, applied) = units::to_twips(value)?;
+            if applied != value {
+                rounding.push((name.to_string(), value, applied, "twip"));
+            }
+            edits.push((attr, Some(twips.to_string())));
+            edits.push((alias, None));
+        } else if was_set {
+            edits.push((attr, None));
+            edits.push((alias, None));
+        }
+    }
+    Ok(edits)
+}
+
 pub fn apply_para_props(
     parts: &mut Vec<Part>,
     direct: &BTreeSet<String>,
     format: &ParagraphFormat,
     original: &ParaProps,
+    list: &ListWrite,
     rounding: &mut Vec<(String, i64, i64, &'static str)>,
 ) -> DltResult<()> {
     if direct.contains("align") {
@@ -342,6 +517,26 @@ pub fn apply_para_props(
         tree::set_part(parts, "w:pageBreakBefore", 4, markup.as_bytes().to_vec());
     } else if original.page_break_before.is_some() {
         tree::remove_part(parts, "w:pageBreakBefore");
+    }
+
+    // `w:numPr`: the paragraph's list. A list the paragraph sets directly is written; a paragraph without one writes
+    // `w:numId` 0 when its style has a list, and otherwise drops its own reference.
+    if direct.contains("list") {
+        let markup = match (&format.list, list.num_id) {
+            (Some(item), Some(num_id)) => Some(format!(
+                "<w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"{num_id}\"/></w:numPr>",
+                item.level
+            )),
+            (Some(_), None) => return Err(designllm_contracts::DltError::invalid("a list paragraph has no list definition")),
+            (None, _) if list.style_has_list => Some("<w:numPr><w:numId w:val=\"0\"/></w:numPr>".to_string()),
+            (None, _) => None,
+        };
+        match markup {
+            Some(markup) => tree::set_part(parts, "w:numPr", ppr_rank("w:numPr").unwrap_or(7), markup.into_bytes()),
+            None => tree::remove_part(parts, "w:numPr"),
+        }
+    } else if original.num.is_some() {
+        tree::remove_part(parts, "w:numPr");
     }
 
     let spacing_directed = direct.contains("space_before") || direct.contains("space_after") || direct.contains("line_spacing");
@@ -367,7 +562,7 @@ pub fn apply_para_props(
             attrs.push(("w:after", None));
         }
         if direct.contains("line_spacing") {
-            let line = format.line_spacing;
+            let line = internal_line(format);
             if line == 0 {
                 attrs.push(("w:line", Some("240".into())));
                 attrs.push(("w:lineRule", Some("auto".into())));
@@ -406,7 +601,8 @@ pub fn apply_para_props(
 
     // First-line indent: positive -> w:firstLine, negative -> w:hanging. The block (left) indent is not
     // modelled and is left as it is.
-    if direct.contains("indent") || original.indent.is_some() {
+    let side_edits = indent_side_edits(direct, format, original, rounding)?;
+    if direct.contains("indent") || original.indent.is_some() || !side_edits.is_empty() {
         let (twips, applied) = if direct.contains("indent") {
             units::to_twips(format.indent)?
         } else {
@@ -424,7 +620,8 @@ pub fn apply_para_props(
         } else {
             (None, None)
         };
-        let edits: Vec<(&str, Option<String>)> = vec![("w:firstLine", first), ("w:hanging", hanging)];
+        let mut edits: Vec<(&str, Option<String>)> = vec![("w:firstLine", first), ("w:hanging", hanging)];
+        edits.extend(side_edits);
         let existing = parts.iter().position(|p| p.key == "w:ind");
         match existing {
             Some(i) => {
@@ -460,11 +657,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn run_fonts_take_the_theme_face_before_the_literal_name() {
+        let theme = Theme { minor: crate::theme::ThemeFonts { latin: "Calibri".into(), ..Default::default() }, ..Theme::default() };
+        let family = |rfonts: &str| {
+            let xml = format!("<w:r xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:rPr>{rfonts}</w:rPr></w:r>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            RunProps::parse(doc.root_element().first_element_child(), &theme).font_family
+        };
+        // The theme reference wins over the literal name in the same slot.
+        assert_eq!(family(r#"<w:rFonts w:asciiTheme="minorHAnsi" w:ascii="Arial"/>"#).as_deref(), Some("Calibri"));
+        assert_eq!(family(r#"<w:rFonts w:ascii="Arial"/>"#).as_deref(), Some("Arial"));
+        // A reference with no face in the theme falls back to the literal name, and alone it names no family.
+        assert_eq!(family(r#"<w:rFonts w:asciiTheme="majorHAnsi" w:ascii="Arial"/>"#).as_deref(), Some("Arial"));
+        assert_eq!(family(r#"<w:rFonts w:asciiTheme="majorHAnsi"/>"#), None);
+    }
+
+    #[test]
+    fn a_written_font_drops_the_theme_reference_it_replaces() {
+        let mut parts = vec![Part {
+            key: "w:rFonts".into(),
+            rank: 2,
+            bytes: br#"<w:rFonts w:asciiTheme="minorHAnsi" w:cstheme="minorBidi" w:ascii="Calibri"/>"#.to_vec(),
+        }];
+        let direct = BTreeSet::from(["font_family".to_string()]);
+        let style = Style { font_family: "Arial".into(), ..Style::default() };
+        apply_run_props(&mut parts, &direct, &style, &RunProps::default()).unwrap();
+        let written = String::from_utf8(parts[0].bytes.clone()).unwrap();
+        assert!(!written.contains("Theme") && !written.contains("cstheme"), "theme reference left behind: {written}");
+        assert!(written.contains(r#"w:ascii="Arial""#), "{written}");
+    }
+
+    #[test]
     fn run_props_parse_modelled_children_and_ignore_the_rest() {
-        let xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:rPr><w:rFonts w:ascii=\"Arial\" w:eastAsia=\"Malgun Gothic\"/><w:b/><w:i w:val=\"0\"/><w:sz w:val=\"32\"/><w:color w:val=\"17365D\"/><w:u w:val=\"single\"/></w:rPr></w:document>";
+        let xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:rPr><w:rFonts w:ascii=\"Arial\" w:eastAsia=\"Malgun Gothic\"/><w:b/><w:i w:val=\"0\"/><w:sz w:val=\"32\"/><w:color w:val=\"17365D\"/><w:dstrike/></w:rPr></w:document>";
         let doc = roxmltree::Document::parse(xml).unwrap();
         let rpr = doc.root_element().first_element_child();
-        let props = RunProps::parse(rpr);
+        let props = RunProps::parse(rpr, &Theme::default());
         assert_eq!(props.font_family.as_deref(), Some("Arial"));
         assert_eq!(props.bold, Some(true));
         assert_eq!(props.italic, Some(false));
@@ -518,19 +746,19 @@ mod tests {
         let mut format = ParagraphFormat { page_break_before: true, ..ParagraphFormat::default() };
         let direct: BTreeSet<String> = ["page_break_before".to_string()].into_iter().collect();
         let mut rounding = Vec::new();
-        apply_para_props(&mut parts, &direct, &format, &original, &mut rounding).unwrap();
+        apply_para_props(&mut parts, &direct, &format, &original, &ListWrite::default(), &mut rounding).unwrap();
         let keys: Vec<&str> = parts.iter().map(|p| p.key.as_str()).collect();
         assert_eq!(keys, vec!["w:keepNext", "w:pageBreakBefore", "w:jc"]);
         assert_eq!(parts[1].bytes, b"<w:pageBreakBefore/>".to_vec());
 
         format.page_break_before = false;
-        apply_para_props(&mut parts, &direct, &format, &original, &mut rounding).unwrap();
+        apply_para_props(&mut parts, &direct, &format, &original, &ListWrite::default(), &mut rounding).unwrap();
         assert_eq!(parts[1].bytes, b"<w:pageBreakBefore w:val=\"0\"/>".to_vec());
 
         // A direct element that the model no longer marks direct is removed.
         let none = BTreeSet::new();
         let original_on = ParaProps { page_break_before: Some(true), ..ParaProps::default() };
-        apply_para_props(&mut parts, &none, &format, &original_on, &mut rounding).unwrap();
+        apply_para_props(&mut parts, &none, &format, &original_on, &ListWrite::default(), &mut rounding).unwrap();
         assert!(!parts.iter().any(|p| p.key == "w:pageBreakBefore"));
     }
 
@@ -539,5 +767,65 @@ mod tests {
         assert_eq!(align_value("justify"), "both");
         assert_eq!(align_value("center"), "center");
         assert_eq!(align_value("unknown"), "left");
+    }
+}
+
+#[cfg(test)]
+mod left_indent_tests {
+    use super::*;
+    use crate::styles::StyleTable;
+
+    const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+    /// The `w:pPr` of a one-paragraph body with the given inner XML, parsed.
+    fn ppr_of(inner: &str) -> ParaProps {
+        let xml = format!(r#"<w:document xmlns:w="{W}"><w:body><w:p><w:pPr>{inner}</w:pPr></w:p></w:body></w:document>"#);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        ParaProps::parse(doc.descendants().find(|n| n.tag_name().name() == "pPr"))
+    }
+
+    #[test]
+    fn the_left_indent_is_kept_beside_the_model_indent() {
+        let hanging = ppr_of(r#"<w:ind w:left="1440" w:hanging="720"/>"#);
+        assert_eq!(hanging.left, Some(1440 * 635), "one twip is 635 EMU");
+        assert_eq!(hanging.indent, Some(-720 * 635));
+        let start = ppr_of(r#"<w:ind w:start="720" w:firstLine="360"/>"#);
+        assert_eq!(start.left, Some(720 * 635));
+        assert_eq!(start.indent, Some(360 * 635));
+        assert_eq!(ppr_of(r#"<w:ind w:firstLine="360"/>"#).left, None);
+    }
+
+    #[test]
+    fn a_style_supplies_the_left_indent_unless_the_paragraph_sets_its_own() {
+        let xml = format!(
+            r#"<w:styles xmlns:w="{W}">
+                 <w:style w:type="paragraph" w:styleId="Indented"><w:name w:val="Indented"/>
+                   <w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:style>
+                 <w:style w:type="paragraph" w:styleId="Child"><w:name w:val="Child"/><w:basedOn w:val="Indented"/></w:style>
+               </w:styles>"#
+        );
+        let styles = StyleTable::parse(Some(xml.as_bytes())).unwrap();
+        assert_eq!(styles.para_left(Some("Child"), &ParaProps::default()), Some(720 * 635));
+        let own = ParaProps { left: Some(1440 * 635), ..ParaProps::default() };
+        assert_eq!(styles.para_left(Some("Child"), &own), Some(1440 * 635));
+        assert_eq!(styles.para_left(None, &ParaProps::default()), None);
+    }
+
+    /// `w:vertAlign` reads as a subscript run; a superscript written from the model is `w:vertAlign` again, and removed when
+    /// the run is no longer set directly.
+    #[test]
+    fn vertical_alignment_reads_as_a_baseline_and_is_written_back() {
+        let xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:rPr><w:vertAlign w:val=\"subscript\"/></w:rPr></w:document>";
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let original = RunProps::parse(doc.root_element().first_element_child(), &Theme::default());
+        assert_eq!(original.baseline, Some(designllm_contracts::TextBaseline::Subscript));
+        assert_eq!(original.direct(), BTreeSet::from(["baseline".to_string()]));
+        let style = Style { baseline: Some(designllm_contracts::TextBaseline::Superscript), ..Style::default() };
+        let mut parts = Vec::new();
+        apply_run_props(&mut parts, &BTreeSet::from(["baseline".to_string()]), &style, &original).unwrap();
+        let written = parts.iter().find(|p| p.key == "w:vertAlign").expect("written");
+        assert!(String::from_utf8_lossy(&written.bytes).contains("superscript"));
+        apply_run_props(&mut parts, &BTreeSet::new(), &Style::default(), &original).unwrap();
+        assert!(parts.iter().all(|p| p.key != "w:vertAlign"), "removed when not set directly");
     }
 }

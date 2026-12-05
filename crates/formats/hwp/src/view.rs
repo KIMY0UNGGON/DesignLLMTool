@@ -106,6 +106,16 @@ pub fn line_spacing_code(t: &LineSpacingType) -> u32 {
 }
 
 /// Four-character id rhwp's control corresponds to (None when the variant carries a variable id).
+/// The 4-character id a control is read by on the rhwp side. A field (`Control::Field`, for example `%clk` for a
+/// click-here field) reads as its own ctrl id, as the independent side reads it (`inspect::ctrl_id_string`); other
+/// controls read as their kind (`control_id`), and `????` when the kind is not listed.
+fn ctrl_id_of(c: &Control) -> String {
+    match c {
+        Control::Field(f) => inspect::ctrl_id_string(f.ctrl_id),
+        _ => control_id(c).unwrap_or("????").to_string(),
+    }
+}
+
 pub fn control_id(c: &Control) -> Option<&'static str> {
     Some(match c {
         Control::SectionDef(_) => "secd", Control::ColumnDef(_) => "cold", Control::Table(_) => "tbl ",
@@ -234,7 +244,7 @@ pub fn rhwp_para(doc: &Document, p: &RParagraph, open: &[bool]) -> ParaView {
     let mut pictures = Vec::new();
     for (k, c) in p.controls.iter().enumerate() {
         let field = hyperlink_field(c);
-        let id = if field.is_some() { HYPERLINK_ID } else { control_id(c).unwrap_or("????") };
+        let id = if field.is_some() { HYPERLINK_ID.to_string() } else { ctrl_id_of(c) };
         let field = field.map(|f| FieldV { properties: f.properties, extra: f.extra_properties, command: f.command.clone(), field_id: f.field_id, memo_index: Some(f.memo_index) });
         ctrls.push(CtrlView { id: id.into(), pos: positions.get(k).copied().unwrap_or(0).min(n), field });
         match c {

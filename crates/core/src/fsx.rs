@@ -2,6 +2,13 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use sha2::{Digest, Sha256};
+
+pub(crate) fn hash_file(file: File) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut io::BufReader::with_capacity(64 * 1024, file), &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
 
 /// Flush data and metadata of a file (FlushFileBuffers on Windows; needs a writable handle).
 pub fn sync_file(path: &Path) -> io::Result<()> { OpenOptions::new().write(true).open(path)?.sync_all() }
@@ -78,10 +85,28 @@ pub fn rename_durable(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     } else { Ok(()) }
 }
 
-/// Non-Windows fallback (not exercised by the Windows test suite).
+/// Same-volume rename with atomic no-replace on Linux and macOS.
 #[cfg(not(windows))]
 pub fn rename_durable(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
-    if replace { std::fs::rename(from, to)?; } else { std::fs::hard_link(from, to)?; std::fs::remove_file(from)?; }
+    if replace {
+        std::fs::rename(from, to)?;
+    } else {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+            let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))?;
+            // SAFETY: both paths are valid NUL-terminated strings for the duration of the call.
+            #[cfg(target_os = "linux")]
+            let result = unsafe { libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE) };
+            #[cfg(target_os = "macos")]
+            let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
+            if result != 0 { return Err(io::Error::last_os_error()); }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        { std::fs::hard_link(from, to)?; std::fs::remove_file(from)?; }
+    }
     if let Some(dir) = to.parent() { File::open(dir)?.sync_all()?; }
     Ok(())
 }

@@ -355,6 +355,10 @@ impl Workspace {
         let ProposalCreateParams { change_set: raw } = parse(params)?;
         reject_duplicate_set(&raw, "allowed_intents")?;
         let mut cs: ChangeSet = crate::strict::parse_at(&raw, "/change_set")?;
+        // A pending proposal is stored until someone applies it, so it cannot hold a password that would be kept meanwhile.
+        if designllm_contracts::office_password::carries_password(&serde_json::to_value(&cs).map_err(|e| invalid(e.to_string()))?) {
+            return Err(invalid("a proposal cannot carry a sheet or workbook password; apply the change with changes.apply"));
+        }
         self.check_change_shape(&cs, "/change_set")?;
         let job = effective_job(bound, cs.job_ref.as_ref(), self.caller.as_deref())?;
         let key = change_key("changes.apply", &cs, job.as_ref())?;

@@ -23,14 +23,7 @@ pub fn cli_client(workspace: &Path) -> designllm_bridge::Client {
 pub use designllm_bridge::home::{create_from_home, HomeOutcome, HomeRequest, Rpc};
 
 pub fn font_directory() -> DltResult<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(value) = std::env::var_os("DESIGNLLM_FONT_DIR") { candidates.push(PathBuf::from(value)); }
-    if let Ok(exe) = std::env::current_exe() { if let Some(parent) = exe.parent() { candidates.push(parent.join("assets/fonts")); } }
-    // Source-tree fallback only for dev builds: a release package must carry its own fonts, and a
-    // fallback would let an incomplete package pass on a machine that has the source tree.
-    if cfg!(debug_assertions) { candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")); }
-    candidates.into_iter().find(|path| path.join("Pretendard-Regular.ttf").is_file() && path.join("Pretendard-Bold.ttf").is_file())
-        .ok_or_else(|| DltError::new(ErrorCode::NotFound, "Bundled fonts are missing: assets/fonts/Pretendard-Regular.ttf and Pretendard-Bold.ttf"))
+    designllm_render::bundled_font_directory()
 }
 
 fn render_provider() -> DltResult<Arc<dyn RenderProvider>> {
@@ -41,6 +34,7 @@ fn engine_adapters() -> Vec<Arc<dyn EngineAdapter>> {
     vec![
         Arc::new(designllm_canvas::CanvasEngine::default()),
         Arc::new(designllm_canvas::WebEngine::default()),
+        Arc::new(designllm_xlsx::WorkbookEngine),
         Arc::new(designllm_slides::SlidesEngine::default()),
         Arc::new(designllm_docx::DocxEngine::default()),
         Arc::new(designllm_hwpx::HwpxEngine::default()),
@@ -487,6 +481,14 @@ pub fn ui_test_mock_agent_path(raw: &std::ffi::OsStr) -> DltResult<PathBuf> {
 }
 
 pub fn ensure_host(workspace: &Path) -> DltResult<()> {
+    ensure_host_inner(workspace, false)
+}
+
+pub fn ensure_mcp_host(workspace: &Path) -> DltResult<()> {
+    ensure_host_inner(workspace, true)
+}
+
+fn ensure_host_inner(workspace: &Path, mcp: bool) -> DltResult<()> {
     std::fs::create_dir_all(workspace)?;
     let client = cli_client(workspace);
     match client.call("system.hello", serde_json::json!({})) {
@@ -503,6 +505,7 @@ pub fn ensure_host(workspace: &Path) -> DltResult<()> {
         .args(UI_TEST_MOCK_AGENT.get().map(|path| [std::ffi::OsStr::new("--ui-test-mock-agent"), path.as_os_str()]).into_iter().flatten())
         .env("DESIGNLLM_HOST_STARTUP_ERROR_PATH", &capture.error_path)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
+    if mcp { command.arg("--mcp-host"); }
     #[cfg(windows)] {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
@@ -543,13 +546,21 @@ pub fn ensure_host(workspace: &Path) -> DltResult<()> {
 }
 
 pub fn ensure_visible_app(workspace: &Path) -> DltResult<()> {
+    ensure_visible_app_inner(workspace, false)
+}
+
+pub fn ensure_mcp_visible_app(workspace: &Path) -> DltResult<()> {
+    ensure_visible_app_inner(workspace, true)
+}
+
+fn ensure_visible_app_inner(workspace: &Path, mcp: bool) -> DltResult<()> {
     use std::{process::{Command, Stdio}, time::{Duration, Instant}};
 
     let logs = workspace.join("logs");
     std::fs::create_dir_all(&logs)?;
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(logs.join("mcp-window.lock"))?;
     lock.lock()?;
-    ensure_host(workspace)?;
+    ensure_host_inner(workspace, mcp)?;
     let client = cli_client(workspace);
     let last_view = || match client.call("ui.state.read", serde_json::json!({})) {
         Ok(view) => Ok(view.get("view_id").and_then(serde_json::Value::as_str).map(str::to_owned)),

@@ -1,96 +1,104 @@
-mod lifecycle;
 #[cfg(windows)]
-mod placement;
-pub(super) use lifecycle::PreviewState;
+mod surface;
+#[cfg(test)]
+#[path = "web_preview/lifecycle_tests.rs"]
+mod tests;
 
 use super::*;
-use std::io::{Read, Seek, SeekFrom};
+use designllm_web_preview::{BoardRevision, BOARD_LOAD_ENV};
+use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::collections::BTreeMap;
+use std::process::Stdio;
+
+mod edit;
 
 #[derive(Deserialize)]
-struct MaterializedPreview {
+struct Materialized {
     artifact_id: String,
     revision: u64,
+    root_path: PathBuf,
     entry_path: PathBuf,
     source_hash: String,
 }
 
-pub(super) struct PreviewRun {
-    id: String,
-    generation: u64,
-    deadline: Instant,
-    preview: MaterializedPreview,
-    ready_frame: Vec<u8>,
-    matched: usize,
-}
-
-#[cfg(windows)]
-pub(super) struct FocusGuard {
-    anchor: isize,
-    matched: usize,
-    ready: bool,
-    deadline: Instant,
-}
-
-#[cfg(windows)]
-const WINDOW_READY_FRAME: &[u8] = b"\ndesignllm.preview.window.ready\n";
-
-fn preview_timeout() -> DltError {
-    DltError::new(ErrorCode::Unavailable, "제한 시간 안에 웹 미리보기의 READY 응답을 받지 못했습니다")
-}
-
-fn closed_before_ready(stderr: &str, exit: std::process::ExitStatus) -> DltError {
-    if exit.success() {
-        return DltError::new(ErrorCode::Canceled, "READY 응답 전에 웹 미리보기 창이 닫혔습니다");
-    }
-    let last = stderr.lines().rev().map(str::trim).find(|line| !line.is_empty());
-    if let Some(line) = last {
-        return serde_json::from_str(line).unwrap_or_else(|_| DltError::new(ErrorCode::Unavailable, line));
-    }
-    DltError::new(ErrorCode::Unavailable, format!("READY 응답 전에 웹 미리보기 창이 닫혔습니다 ({exit})"))
-}
-
-fn child_reported_ready(child: &mut Child, run: &mut PreviewRun) -> DltResult<bool> {
-    child_reported_frame(child, &run.ready_frame, &mut run.matched)
-}
-
-fn child_reported_frame(child: &mut Child, frame: &[u8], matched: &mut usize) -> DltResult<bool> {
+#[derive(Default)]
+pub(super) struct PreviewState {
+    artifact: Option<String>,
+    revision: u64,
+    due: Option<Instant>,
+    ticket: Option<u64>,
+    loading: Option<String>,
+    /// The revision of the frame being loaded, and the revision of the frame the host acknowledged last.
+    loading_revision: u64,
+    loaded_revision: u64,
+    has_loaded: bool,
+    /// The source hash of the frame the board last showed (its `loaded` line), the edit mode, the element picked on that
+    /// frame, the panel's typed values not yet sent, and the notice of the last refused edit.
+    shown: Option<String>,
+    edit_mode: bool,
+    selection: Option<edit::WebSelection>,
+    drafts: BTreeMap<String, String>,
+    edit_notice: Option<String>,
+    /// The toolbar pill's width as the last frame drew it: it decides whether the toolbar and the view pill share a row.
+    toolbar_width: Option<f32>,
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::{Foundation::{ERROR_BROKEN_PIPE, HANDLE}, System::Pipes::PeekNamedPipe};
-        let stdout = child.stdout.as_mut().ok_or_else(|| DltError::new(ErrorCode::Unavailable, "미리보기 READY 응답 채널이 없습니다"))?;
-        let mut available = 0;
-        // SAFETY: stdout owns the pipe and available is a valid out parameter.
-        let peek = unsafe {
-            PeekNamedPipe(HANDLE(stdout.as_raw_handle()), None, 0, None, Some(&mut available), None)
-        };
-        match peek {
-            Ok(()) if available == 0 => Ok(false),
-            Ok(()) => {
-                let mut bytes = [0; 8192];
-                let limit = bytes.len().min(available as usize);
-                let count = stdout.read(&mut bytes[..limit])?;
-                // The frame starts and ends with LF and has no internal LF.
-                for &byte in &bytes[..count] {
-                    if byte == frame[*matched] {
-                        *matched += 1;
-                        if *matched == frame.len() { return Ok(true); }
-                    } else {
-                        *matched = usize::from(byte == b'\n');
-                    }
-                }
-                Ok(false)
+    board: Option<Rect>,
+    /// The page's rect as the last frame drew it. `board` is taken by the surface sync every frame, so the focus hand-back
+    /// (`return_focus_from_board`) reads this one.
+    #[cfg(windows)]
+    page_area: Option<Rect>,
+    responses: Option<Receiver<String>>,
+    failure: Option<&'static str>,
+    #[cfg(windows)]
+    surface: Option<surface::Surface>,
+    /// The host of the web board that was left for another document or the home screen (D2). It stays alive, hidden,
+    /// so that returning to the same artifact shows the same page and scroll. At most one is kept.
+    #[cfg(windows)]
+    parked: Option<Parked>,
+}
+
+impl PreviewState {
+    pub(super) fn active(&self) -> bool { self.artifact.is_some() }
+}
+
+/// A hidden web host. Dropping it stops the host process; its window is destroyed with `surface`.
+#[cfg(windows)]
+struct Parked {
+    artifact: String,
+    revision: u64,
+    child: Option<Child>,
+    responses: Option<Receiver<String>>,
+    surface: Option<surface::Surface>,
+}
+
+#[cfg(windows)]
+impl Drop for Parked {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+                let _ = child.wait();
             }
-            // The child may have exited since try_wait. The next poll collects its exit status and stderr.
-            Err(error) if error.code() == ERROR_BROKEN_PIPE.to_hresult() => Ok(false),
-            Err(error) => Err(DltError::new(ErrorCode::Io, format!("웹 미리보기 READY 응답을 읽지 못했습니다: {error}"))),
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (child, frame, matched);
-        Err(DltError::unsupported("웹 미리보기는 Windows에서만 열 수 있습니다"))
-    }
+}
+
+/// Brings the parked host back when its artifact is shown again, so the page and its scroll are kept. A host whose
+/// process has stopped is dropped instead, and the artifact starts a new host.
+#[cfg(windows)]
+fn restore_parked_web_host(state: &mut PreviewState, child: &mut Option<Child>, artifact: &str) {
+    if state.artifact.is_some() || child.is_some() { return; }
+    if !state.parked.as_ref().is_some_and(|parked| parked.artifact == artifact) { return; }
+    let Some(mut parked) = state.parked.take() else { return; };
+    if !parked.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) { return; }
+    *child = parked.child.take();
+    state.responses = parked.responses.take();
+    state.surface = parked.surface.take();
+    state.artifact = Some(artifact.to_owned());
+    state.revision = parked.revision;
+    state.loaded_revision = parked.revision;
+    state.has_loaded = true;
+    state.due = None;
 }
 
 impl DesktopApp {
@@ -99,13 +107,6 @@ impl DesktopApp {
         if let Err(error) = self.send_asset_read(asset, artifact_id, PendingAction::PreviewAsset { snapshot, page_index }) {
             self.set_error(user_error(&error));
         }
-    }
-
-    pub(super) fn start_materialized_web_preview(&mut self) {
-        self.collect_exited_preview_before_request();
-        self.cancel_materializing_previews();
-        let ticket = self.send_web_materialization();
-        self.track_explicit_materialization(ticket);
     }
 
     /// `view.play` (canvas, D09): the canvas exported as HTML to a scratch file, shown in the WebView2 preview window.
@@ -129,256 +130,419 @@ impl DesktopApp {
         Ok(())
     }
 
-    pub(super) fn open_materialized_web_preview(&mut self, payload: RpcPayload, run: Option<&ui_channel::RunContext>) -> DltResult<()> {
-        let RpcPayload::Json(value) = payload else {
-            return Err(DltError::new(ErrorCode::IntegrityError, "웹 미리보기 파일 정보를 받지 못했습니다"));
-        };
-        let preview: MaterializedPreview = serde_json::from_value(value)
-            .map_err(|_| DltError::new(ErrorCode::IntegrityError, "웹 미리보기 경로나 작업물 정보를 받지 못했습니다"))?;
-        if let Some(run) = run {
-            if Instant::now() >= run.deadline {
-                return Err(preview_timeout());
-            }
-        }
-        if !self.preview_target_is_current(&preview) {
-            return if run.is_some() { Err(DltError::new(ErrorCode::RevisionConflict, "미리보기를 준비하는 동안 작업물이나 판 번호가 바뀌었습니다")) } else { Ok(()) };
-        }
-        if self.refresh_child_has_closed(preview.revision) { return Ok(()); }
-        self.begin_preview_launch();
-        let mut launched = self.launch_web_preview(&preview.entry_path, run.map(|r| r.run_id.as_str()));
-        self.end_preview_launch(launched.is_ok());
-        if let Err(error) = &mut launched {
-            error.message.push_str(" 미리보기를 다시 열어 주세요");
-        }
-        launched?;
-        if let Some(run) = run {
-            let ready_frame = format!("\n{} {}\n", designllm_web_preview::READY_MESSAGE, run.run_id).into_bytes();
-            self.web_preview_run = Some(PreviewRun { id: run.run_id.clone(), generation: self.web_preview_state.child_generation, deadline: run.deadline, preview, ready_frame, matched: 0 });
-        }
-        Ok(())
-    }
-
-    fn preview_target_is_current(&self, preview: &MaterializedPreview) -> bool {
-        self.screen_is_editor() && self.active.as_ref().is_some_and(|a| a.id == preview.artifact_id && a.revision == preview.revision)
-    }
-
-    fn preview_command(&mut self, entry_path: &Path) -> DltResult<Option<Command>> {
-        #[cfg(test)]
-        if let Some(command) = self.fake_preview_command.take() {
-            return Ok(Some(command));
-        }
-        if self.smoke_output.is_some() || crate::dialogs::preview_refused() {
-            return Ok(None);
-        }
-        // The isolated preview is a WebView2 window; macOS and Linux have no WebView2.
-        if cfg!(not(windows)) {
-            return Err(DltError::unsupported("웹 미리보기는 Windows에서만 열 수 있습니다"));
-        }
-        let parent_hwnd = self.parent_hwnd.ok_or_else(|| DltError::new(ErrorCode::Unavailable, "웹 미리보기 창을 현재 작업공간에 연결할 수 없습니다"))?;
+    fn spawn_web_host(&mut self, path: &Path, parent: isize, load: Option<&str>) -> DltResult<Child> {
         let mut command = Command::new(std::env::current_exe()?);
-        command
-            .arg("--preview-web")
-            .arg(entry_path)
-            .arg("--parent-hwnd")
-            .arg(parent_hwnd.to_string());
-        Ok(Some(command))
-    }
-
-    pub(super) fn launch_web_preview(&mut self, entry_path: &Path, ready_id: Option<&str>) -> DltResult<()> {
-        let Some(mut command) = self.preview_command(entry_path)? else {
-            return if ready_id.is_some() {
-                Err(DltError::new(ErrorCode::Unavailable, "화면이 없는 실행에서는 웹 미리보기 창을 열 수 없습니다"))
-            } else {
-                Ok(())
-            };
-        };
+        command.arg("--preview-web").arg(path).arg("--parent-hwnd").arg(parent.to_string());
+        #[cfg(test)]
+        if let Some(fake) = self.fake_preview_command.take() { command = fake; }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000);
         }
-        #[cfg(windows)]
-        let refresh = self.preview_is_refresh();
-        #[cfg(windows)]
-        let focus_anchor = if refresh && self.parent_hwnd.is_some() {
-            placement::foreground_to_preserve(self.web_preview_child.as_ref().map(Child::id))
-        } else { None };
-        self.poll_web_preview_child();
-        #[cfg(windows)]
-        placement::hand_over(&mut command, self.web_preview_child.as_ref().and_then(|child| placement::window_placement(child.id(), self.parent_hwnd)), refresh);
-        self.stop_web_preview_child()?;
-        if let Some(old) = self.web_preview_run.take() {
-            self.complete_ui_run(&old.id, None, Some(DltError::new(ErrorCode::Canceled, "다른 미리보기를 요청해 이전 창의 READY 대기를 취소했습니다")));
-        }
-        if let Some(active) = &self.active {
-            command.env("DESIGNLLM_PREVIEW_TITLE", format!("{} - 웹 미리보기", active.title));
-        }
-        command.env_remove(designllm_web_preview::REPORT_READY_ENV);
-        command.env_remove("DESIGNLLM_PREVIEW_REPORT_WINDOW");
-        #[cfg(windows)]
-        if focus_anchor.is_some() && ready_id.is_none() {
-            command.env("DESIGNLLM_PREVIEW_REPORT_WINDOW", "1").stdout(std::process::Stdio::piped());
-        }
-        if let Some(id) = ready_id {
-            command.env(designllm_web_preview::REPORT_READY_ENV, id).stdout(std::process::Stdio::piped());
+        command.env_remove(BOARD_LOAD_ENV);
+        if let Some(load) = load {
+            command.env(BOARD_LOAD_ENV, load).stdin(Stdio::piped()).stdout(Stdio::piped());
         }
         let path = preview_stderr_path();
-        match std::fs::File::create(&path) {
-            Ok(file) => command.stderr(file),
-            Err(error) if ready_id.is_some() => return Err(error.into()),
-            Err(_) => command.stderr(std::process::Stdio::null()),
-        };
-        self.web_preview_child = Some(command.spawn().map_err(|error| {
+        command.stderr(std::fs::File::create(&path)?);
+        command.spawn().map_err(|error| {
             let _ = std::fs::remove_file(path);
-            DltError::new(ErrorCode::Unavailable, format!("웹 미리보기를 열지 못했습니다: {error}"))
-        })?);
-        let deferred_notice = self.web_preview_state.deferred_exit_notice.take();
-        self.track_web_preview();
-        #[cfg(windows)]
-        if ready_id.is_none() {
-            self.web_preview_state.focus_guard = focus_anchor.map(|anchor| FocusGuard { anchor, matched: 0, ready: false, deadline: Instant::now() + Duration::from_secs(2) });
-        }
-        if let Some(message) = deferred_notice { self.set_error(message); }
+            error.into()
+        })
+    }
+
+    pub(super) fn launch_canvas_playback(&mut self, path: &Path) -> DltResult<()> {
+        if self.smoke_output.is_some() || crate::dialogs::preview_refused() { return Ok(()); }
+        let parent = self.parent_hwnd.ok_or_else(|| DltError::new(ErrorCode::Unavailable, "no desktop window"))?;
+        self.stop_web_preview_child()?;
+        self.web_preview_child = Some(self.spawn_web_host(path, parent, None)?);
         Ok(())
     }
 
+    /// Stops every web host, the parked one included (app exit, playback).
     pub(super) fn stop_web_preview_child(&mut self) -> std::io::Result<()> {
+        #[cfg(windows)]
+        { self.web_preview_state.parked = None; }
+        self.stop_current_web_child()
+    }
+
+    fn stop_current_web_child(&mut self) -> std::io::Result<()> {
         if let Some(child) = self.web_preview_child.as_mut() {
-            let exited = match child.try_wait()? {
-                Some(exit) => Some(exit),
-                None => match child.kill() {
-                    Ok(()) => { child.wait()?; None }
-                    Err(error) => match child.try_wait()? {
-                        Some(exit) => Some(exit),
-                        None => return Err(error),
-                    },
-                },
-            };
-            self.web_preview_child = None;
-            #[cfg(windows)]
-            { self.web_preview_state.focus_guard = None; }
-            let path = preview_stderr_path();
-            if exited.is_some_and(|exit| !exit.success()) {
-                self.report_preview_failure(&read_preview_stderr(&path));
+            if child.try_wait()?.is_none() {
+                if let Err(error) = child.kill() {
+                    if child.try_wait()?.is_none() { return Err(error); }
+                }
+                child.wait()?;
             }
-            let _ = std::fs::remove_file(path);
+            self.web_preview_child = None;
+            let _ = std::fs::remove_file(preview_stderr_path());
         }
         Ok(())
     }
 
-    fn report_preview_failure(&mut self, stderr: &str) {
-        if let Some(message) = super::messages::preview_exit_message(stderr, false) {
-            if self.web_preview_state.generation != self.web_preview_state.child_generation {
-                self.web_preview_state.deferred_exit_notice = Some(message.to_owned());
+    /// Leaves the open web board (another document, the home screen). A loaded host is parked: hidden and kept for
+    /// its artifact (D2). Any other host is stopped.
+    pub(super) fn close_document_preview(&mut self) {
+        if let Some(ticket) = self.web_preview_state.ticket.take() { self.pending.remove(&ticket); }
+        let canceled: Vec<_> = self.pending.extract_if(|_, p| matches!(p.action,
+            PendingAction::PlayDryRun { .. } | PendingAction::PlayExport { .. }))
+            .filter_map(|(_, p)| p.ui_run).collect();
+        for run in canceled {
+            self.complete_ui_run(&run.run_id, None, Some(DltError::new(ErrorCode::Canceled, "문서를 떠나 재생 요청이 취소되었습니다")));
+        }
+        #[cfg(windows)]
+        if self.web_host_can_park() {
+            self.park_web_host();
+            return;
+        }
+        if let Err(error) = self.stop_current_web_child() { self.set_error(error.to_string()); }
+        self.reset_web_state();
+    }
+
+    /// Clears the state of the open document. The parked host is kept.
+    fn reset_web_state(&mut self) {
+        #[cfg(windows)]
+        let parked = self.web_preview_state.parked.take();
+        self.web_preview_state = PreviewState::default();
+        #[cfg(windows)]
+        { self.web_preview_state.parked = parked; }
+    }
+
+    /// A host can be parked when it shows a loaded revision with no frame or request in flight.
+    #[cfg(windows)]
+    fn web_host_can_park(&self) -> bool {
+        let state = &self.web_preview_state;
+        state.artifact.is_some() && state.has_loaded && state.loading.is_none() && state.failure.is_none()
+            && self.web_preview_child.is_some()
+    }
+
+    /// Hides the host's window and moves the host to `parked`. The host parked before is stopped.
+    #[cfg(windows)]
+    fn park_web_host(&mut self) {
+        // The parked page keeps no edit mode: the next show starts with edit mode off, as the desktop state does.
+        self.set_web_edit_mode(false);
+        let state = &mut self.web_preview_state;
+        let mut surface = state.surface.take();
+        if let Some(surface) = surface.as_mut() { surface.hide(); }
+        let parked = Parked {
+            artifact: state.artifact.take().unwrap_or_default(),
+            revision: state.loaded_revision,
+            child: self.web_preview_child.take(),
+            responses: state.responses.take(),
+            surface,
+        };
+        self.reset_web_state();
+        self.web_preview_state.parked = Some(parked);
+    }
+
+    fn retry_web_board(&mut self) {
+        self.web_preview_state.failure = None;
+        self.web_preview_state.due = Some(Instant::now());
+    }
+
+    pub(super) fn web_load_failed(&mut self, ticket: u64, error: &DltError) {
+        if self.web_preview_state.ticket == Some(ticket) {
+            self.web_preview_state.ticket = None;
+            if self.active.as_ref().is_some_and(|a| a.revision == self.web_preview_state.revision) {
+                self.web_preview_state.failure = Some("웹 화면을 불러오지 못했습니다.");
+                self.set_error(user_error(error));
             }
-            self.set_error(message.to_owned());
         }
     }
 
-    /// The materialization reply can arrive after the caller's deadline. Forget its ticket so it cannot launch a window.
-    fn expire_materializing_previews(&mut self) {
-        let now = Instant::now();
-        let expired: Vec<_> = self.pending.extract_if(|_, request| {
-            matches!(request.action, PendingAction::MaterializeWeb) && request.ui_run.as_ref().is_some_and(|run| now >= run.deadline)
-        }).filter_map(|(_, request)| request.ui_run).collect();
-        for run in expired {
-            self.complete_ui_run(&run.run_id, None, Some(preview_timeout()));
+    pub(super) fn open_materialized_web_preview(&mut self, ticket: u64, payload: RpcPayload) -> DltResult<()> {
+        if self.web_preview_state.ticket != Some(ticket) { return Ok(()); }
+        let RpcPayload::Json(value) = payload else { return Err(DltError::invalid("missing web revision")); };
+        let data: Materialized = serde_json::from_value(value).map_err(|e| DltError::invalid(e.to_string()))?;
+        if !self.screen_is_editor() || !self.active.as_ref().is_some_and(|a| a.id == data.artifact_id && a.revision == data.revision) {
+            self.web_preview_state.ticket = None;
+            return Ok(());
         }
+        let load = BoardRevision { root: data.root_path, entry_path: data.entry_path, source_hash: data.source_hash };
+        let frame = load.frame()?;
+        if let Some(child) = &mut self.web_preview_child {
+            let pipe = child.stdin.as_mut().ok_or_else(|| DltError::invalid("missing web board control pipe"))?;
+            writeln!(pipe, "{frame}")?;
+        } else {
+            // A new host is for another document or a fresh start: the one parked before is stopped (one hidden host at most).
+            #[cfg(windows)]
+            { self.web_preview_state.parked = None; }
+            let mut parent = self.parent_hwnd.ok_or_else(|| DltError::invalid("missing web board window"))?;
+            #[cfg(windows)]
+            {
+                #[cfg(test)] let fake = self.fake_preview_command.is_some();
+                #[cfg(not(test))] let fake = false;
+                if !fake {
+                    let board = self.board_rect.unwrap_or(Rect::ZERO);
+                    let scale = self.exit_ctx.as_ref().map_or(1.0, Context::pixels_per_point);
+                    let surface = surface::Surface::new(parent, board, scale).map_err(|e| DltError::new(ErrorCode::Unavailable, e.to_string()))?;
+                    parent = surface.handle();
+                    self.web_preview_state.surface = Some(surface);
+                }
+            }
+            let mut child = self.spawn_web_host(&load.entry_path, parent, Some(&frame))?;
+            let stdout = child.stdout.take().expect("stdout was piped");
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() { break; }
+                }
+            });
+            self.web_preview_state.responses = Some(rx);
+            self.web_preview_child = Some(child);
+        }
+        self.send_web_board_frames();
+        self.web_preview_state.loading = Some(load.source_hash);
+        self.web_preview_state.loading_revision = data.revision;
+        self.web_preview_state.ticket = None;
+        Ok(())
     }
 
     pub(super) fn poll_web_preview_child(&mut self) {
-        self.expire_materializing_previews();
-        self.update_web_preview();
         if self.host_lost() {
-            self.cancel_materializing_previews();
-            self.web_preview_state = Default::default();
-            self.web_preview_run = None;
-            if let Err(error) = self.stop_web_preview_child() {
-                self.set_error(format!("웹 미리보기 창을 닫지 못했습니다 ({error})"));
-            }
+            // The connection is gone, so nothing is kept: neither the open host nor the parked one.
+            if let Err(error) = self.stop_web_preview_child() { self.set_error(error.to_string()); }
+            self.close_document_preview();
             return;
         }
-        #[cfg(windows)]
-        if let (Some(guard), Some(child)) = (&mut self.web_preview_state.focus_guard, &mut self.web_preview_child) {
-            let mut failed = false;
-            if !guard.ready && Instant::now() < guard.deadline {
-                match child_reported_frame(child, WINDOW_READY_FRAME, &mut guard.matched) {
-                    Ok(ready) => guard.ready = ready,
-                    Err(_) => failed = true,
-                }
+        let exit = match self.web_preview_child.as_mut().map(Child::try_wait).transpose() {
+            Ok(exit) => exit.flatten(),
+            Err(error) => {
+                self.web_preview_state.failure = Some("웹 화면을 불러오지 못했습니다.");
+                self.set_error(error.to_string());
+                return;
             }
-            if failed || placement::preserve_foreground(guard.anchor, child.id(), guard.ready, Instant::now() >= guard.deadline) {
-                self.web_preview_state.focus_guard = None;
-            }
-        }
-        self.poll_preview_generation(self.web_preview_state.child_generation);
-    }
-
-    pub(super) fn preview_focus_pending(&self) -> bool {
-        #[cfg(windows)] { self.web_preview_state.focus_guard.is_some() }
-        #[cfg(not(windows))] { false }
-    }
-
-    fn poll_preview_generation(&mut self, generation: u64) {
-        if generation != self.web_preview_state.child_generation { return; }
-        let current = self.web_preview_run.as_ref().is_none_or(|run| run.generation == generation && self.preview_target_is_current(&run.preview));
-        let Some(child) = self.web_preview_child.as_mut() else { return };
-        let pid = child.id();
-        let outcome = match child.try_wait() {
-            Ok(Some(exit)) => {
-                self.web_preview_child = None;
-                #[cfg(windows)]
-                { self.web_preview_state.focus_guard = None; }
-                let owns_request = generation == self.web_preview_state.generation;
-                if owns_request {
-                    self.cancel_materializing_previews();
-                    self.web_preview_state = Default::default();
-                } else {
-                    self.cancel_preview_refresh();
-                }
-                let path = preview_stderr_path();
-                let stderr = read_preview_stderr(&path);
-                let _ = std::fs::remove_file(path);
-                if !exit.success() {
-                    self.report_preview_failure(&stderr);
-                }
-                Err(closed_before_ready(&stderr, exit))
-            }
-            Ok(None) => {
-                let Some(run) = &mut self.web_preview_run else { return };
-                if run.generation != generation { return; }
-                if Instant::now() >= run.deadline {
-                    Err(preview_timeout())
-                } else if !current {
-                    Err(DltError::new(ErrorCode::RevisionConflict, "READY 응답을 기다리는 동안 작업물이나 판 번호가 바뀌었습니다"))
-                } else {
-                    match child_reported_ready(child, run) {
-                        Ok(false) => return,
-                        Ok(true) => Ok(()),
-                        Err(error) => Err(error),
-                    }
-                }
-            }
-            Err(error) => Err(DltError::from(error)),
         };
-        if self.web_preview_run.as_ref().is_none_or(|run| run.generation != generation) { return; }
-        let run = self.web_preview_run.take().unwrap();
-        if let Err(mut error) = outcome {
-            let keep = error.code == ErrorCode::RevisionConflict && self.screen_is_editor()
-                && self.active.as_ref().is_some_and(|active| active.id == run.preview.artifact_id);
-            if !keep {
-                if let Err(stop) = self.stop_web_preview_child() {
-                    error.message.push_str(&format!(" (미리보기 종료 실패: {stop})"));
+        if let Some(exit) = exit {
+            self.web_preview_child = None;
+            let path = preview_stderr_path();
+            let stderr = read_preview_stderr(&path);
+            let _ = std::fs::remove_file(path);
+            if self.web_preview_state.active() {
+                if let Some(ticket) = self.web_preview_state.ticket.take() { self.pending.remove(&ticket); }
+                self.web_preview_state.failure = Some("웹 화면이 닫혔습니다.");
+                self.web_preview_state.loading = None;
+                self.web_preview_state.responses = None;
+                self.web_preview_state.has_loaded = false;
+                #[cfg(windows)]
+                { self.web_preview_state.surface = None; }
+                if stderr.lines().last().and_then(|l| serde_json::from_str::<DltError>(l).ok())
+                    .is_some_and(|e| e.code == ErrorCode::UnsupportedOperation) {
+                    self.web_runtime_unavailable = Some(web_runtime::NO_RUNTIME.to_owned());
+                }
+            } else if let Some(reason) = messages::preview_exit_message(&stderr, exit.success()) {
+                self.set_error(reason.into());
+            }
+        }
+        // A parked host whose process has stopped is dropped; the next show of its artifact starts a new host.
+        #[cfg(windows)]
+        if self.web_preview_state.parked.as_mut().and_then(|parked| parked.child.as_mut())
+            .is_some_and(|child| child.try_wait().ok().flatten().is_some()) {
+            self.web_preview_state.parked = None;
+        }
+        let active = self.active.as_ref().filter(|a| a.kind == ArtifactKind::WebCode && self.screen_is_editor());
+        let Some(active) = active else {
+            if self.web_preview_state.active() { self.close_document_preview(); }
+            return;
+        };
+        if self.web_runtime_unavailable.is_some() || self.parent_hwnd.is_none() || self.smoke_output.is_some()
+            || (!cfg!(test) && crate::dialogs::headless()) { return; }
+        #[cfg(windows)]
+        restore_parked_web_host(&mut self.web_preview_state, &mut self.web_preview_child, &active.id);
+        let state = &mut self.web_preview_state;
+        if state.artifact.as_deref() != Some(&active.id) {
+            state.artifact = Some(active.id.clone());
+            state.revision = active.revision;
+            state.due = Some(Instant::now());
+        } else if active.revision != state.revision {
+            if let Some(ticket) = state.ticket.take() { self.pending.remove(&ticket); }
+            state.revision = active.revision;
+            state.due = Some(Instant::now() + Duration::from_millis(300));
+        }
+        // The materialize request names the artifact as it is now: the page reports below borrow `self` whole.
+        let params = json!({ "artifact_id": active.id, "expected_revision": active.revision });
+        let state = &mut self.web_preview_state;
+        // Every line the host wrote since the last poll. `loaded` marks the frame shown; an `edit` report is handled after all
+        // of them, so a report about the frame that just loaded finds that frame current.
+        let mut reports = Vec::new();
+        if let Some(pipe) = &state.responses {
+            for line in pipe.try_iter() {
+                if let Some(hash) = line.strip_prefix("loaded ") {
+                    if state.loading.as_deref() == Some(hash) {
+                        state.loading = None;
+                        state.loaded_revision = state.loading_revision;
+                        state.has_loaded = true;
+                        state.shown = Some(hash.to_owned());
+                    }
+                } else if let Some(body) = line.strip_prefix("edit\t") {
+                    reports.push(body.to_owned());
                 }
             }
-            self.complete_ui_run(&run.id, None, Some(error));
-        } else {
-            let preview = run.preview;
-            self.complete_ui_run(&run.id, Some(json!({
-                "preview_pid": pid, "artifact_id": preview.artifact_id, "revision": preview.revision,
-                "entry_path": preview.entry_path, "source_hash": preview.source_hash,
-            })), None);
         }
+        for report in reports {
+            self.web_page_message(&report);
+        }
+        let state = &mut self.web_preview_state;
+        if state.failure.is_some() || state.loading.is_some() || state.ticket.is_some()
+            || !state.due.is_some_and(|at| Instant::now() >= at) { return; }
+        state.due = None;
+        let ticket = self.call("web.materialize", params, PendingAction::MaterializeWeb);
+        self.web_preview_state.ticket = ticket;
+        if ticket.is_none() { self.web_preview_state.failure = Some("웹 화면을 불러오지 못했습니다."); }
+    }
+
+    /// A press outside the page hands the keyboard focus back to the window. After a click on the page the focus stays in the
+    /// input queue of the page's windows (the host process and WebView2), which is not this thread's queue, so `SetFocus` alone
+    /// does not move the keys. The queue that holds the focus inside the surface is joined to this thread's for the calls
+    /// (`AttachThreadInput`) and split again after them.
+    #[cfg(windows)]
+    pub(super) fn return_focus_from_board(&self, ctx: &Context) {
+        use windows::Win32::{
+            Foundation::HWND,
+            System::Threading::{AttachThreadInput, GetCurrentThreadId},
+            UI::{
+                Input::KeyboardAndMouse::SetFocus,
+                WindowsAndMessaging::{GetGUIThreadInfo, GetWindow, GetWindowThreadProcessId, IsChild, SetForegroundWindow, GUITHREADINFO, GW_CHILD, GW_HWNDNEXT},
+            },
+        };
+        let Some(window) = self.parent_hwnd else { return };
+        let Some(page) = self.web_preview_state.page_area else { return };
+        // A press event, not the held button: a quick click is over before the frame that would see it held.
+        let pressed_outside = ctx.input(|input| {
+            input.events.iter().any(|event| matches!(event, eframe::egui::Event::PointerButton { pos, pressed: true, .. } if !page.contains(*pos)))
+        });
+        if !pressed_outside {
+            return;
+        }
+        let window = HWND(window as *mut _);
+        let Some(surface) = self.web_preview_state.surface.as_ref().map(|surface| HWND(surface.handle() as *mut _)) else { return };
+        // Every window below the surface, at any depth: the host's window and the windows WebView2 creates inside it.
+        fn below(parent: HWND, out: &mut Vec<HWND>) {
+            let mut next = unsafe { GetWindow(parent, GW_CHILD) }.ok().filter(|hwnd| !hwnd.0.is_null());
+            while let Some(hwnd) = next {
+                out.push(hwnd);
+                below(hwnd, out);
+                next = unsafe { GetWindow(hwnd, GW_HWNDNEXT) }.ok().filter(|hwnd| !hwnd.0.is_null());
+            }
+        }
+        let mut inside = Vec::new();
+        below(surface, &mut inside);
+        // The thread whose input queue holds the keyboard focus inside the surface.
+        let mut owner = None;
+        let mut seen = Vec::new();
+        for &hwnd in &inside {
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+            if thread == 0 || seen.contains(&thread) {
+                continue;
+            }
+            seen.push(thread);
+            let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+            info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+            let focused = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+                && !info.hwndFocus.0.is_null()
+                && unsafe { IsChild(surface, info.hwndFocus) }.as_bool();
+            if focused {
+                owner = Some(thread);
+                break;
+            }
+        }
+        let this_thread = unsafe { GetCurrentThreadId() };
+        let joined = owner.filter(|&thread| thread != this_thread && unsafe { AttachThreadInput(this_thread, thread, true) }.as_bool());
+        // SAFETY: `window` is this application's own window. SetFocus and SetForegroundWindow run on the thread that owns it,
+        // and the queues stay joined only while they run.
+        unsafe {
+            let _ = SetFocus(Some(window));
+            let _ = SetForegroundWindow(window);
+        }
+        if let Some(thread) = joined {
+            unsafe {
+                let _ = AttachThreadInput(this_thread, thread, false);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn return_focus_from_board(&self, _ctx: &Context) {}
+
+    pub(super) fn draw_web_board(&mut self, ui: &mut Ui, board: Rect) {
+        let palette = crate::theme::palette(ui.ctx());
+        // The floating side dock cuts the board (`surface::visible_board`); the toolbar and the page both use what it leaves.
+        let docks = self.floating_docks(ui.ctx());
+        let visible = surface::visible_board(board, &docks);
+        let view_width = self.view_group_rect.map_or(0.0, |rect| rect.width());
+        let toolbar_width = self.web_preview_state.toolbar_width.unwrap_or(WEB_TOOLBAR_WIDTH_GUESS);
+        let layout = web_toolbar_layout(visible, toolbar_width, view_width);
+        #[cfg(windows)]
+        { self.web_preview_state.board = Some(layout.page); self.web_preview_state.page_area = Some(layout.page); }
+        let reason = self.web_runtime_unavailable.clone();
+        let runtime = reason.as_deref();
+        if let Some(message) = runtime.or(self.web_preview_state.failure) {
+            let rect = Rect::from_center_size(board.center(), Vec2::new(board.width(), 72.0));
+            let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            row.vertical_centered(|ui| {
+                ui.label(crate::i18n::tr(message));
+                if runtime.is_some() {
+                    for (format, label) in [("html", "HTML 내보내기"), ("zip", "ZIP 내보내기")] {
+                        if crate::widgets::labeled_button(ui, &palette, None, label, false).clicked() {
+                            self.invoke_ui("file.export", json!({"format": format, "scope":"all"}));
+                        }
+                    }
+                } else if crate::widgets::labeled_button(ui, &palette, None, "다시 시도", false).clicked() {
+                    self.retry_web_board();
+                }
+            });
+        }
+        if let Some(doc) = self.web_document() {
+            let path = self.open_web_path(doc).to_owned();
+            let editing = self.web_preview_state.edit_mode;
+            let toolbar = super::chrome::float_bar(ui.ctx(), &palette, "web-toolbar", layout.toolbar,
+                super::chrome::FloatPlace::TopLeft, super::chrome::Bar::View, |ui| {
+                    // As high as the view pill, so the two pills match.
+                    ui.set_min_height(crate::theme::VIEW_GROUP_HEIGHT - 2.0 * crate::theme::VIEW_GROUP_PADDING);
+                    // Windows only: the page host is, and elsewhere the board only exports.
+                    let label = if editing { "편집 끄기" } else { "편집 모드" };
+                    if cfg!(windows) && crate::widgets::labeled_button(ui, &palette, None, label, editing).clicked() {
+                        self.invoke_ui("web.edit_mode", json!({ "on": !editing }));
+                    }
+                    if crate::widgets::labeled_button(ui, &palette, None, "원본 요소 편집", false).clicked() {
+                        self.left_tab_to(board::LeftTab::Layers);
+                        self.invoke_ui("web.open_file", json!({ "path": path }));
+                    }
+                });
+            self.web_preview_state.toolbar_width = Some(toolbar.width());
+            self.draw_web_edit_notice(ui.ctx(), &palette, layout.page);
+        }
+    }
+}
+
+/// The clear gap between a toolbar row and the page below it, and between two toolbar rows (at least 8 points).
+const WEB_TOOLBAR_GAP: f32 = 8.0;
+/// The toolbar pill's width before a frame has measured it.
+const WEB_TOOLBAR_WIDTH_GUESS: f32 = 240.0;
+
+/// Where the web board's toolbar and page go on `visible` (the board without the floating side docks). The toolbar pill sits
+/// at the top left and the view pill at the top right, on one row when both fit side by side, otherwise the toolbar takes a
+/// second row. The page starts `WEB_TOOLBAR_GAP` below the last row, so no control floats over it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WebToolbarLayout {
+    /// The board the toolbar pill is placed on (`float_bar`, `FloatPlace::TopLeft`).
+    toolbar: Rect,
+    /// The page: the visible board below the rows.
+    page: Rect,
+}
+
+fn web_toolbar_layout(visible: Rect, toolbar_width: f32, view_width: f32) -> WebToolbarLayout {
+    let inset = crate::theme::FLOAT_INSET;
+    let pill = crate::theme::VIEW_GROUP_HEIGHT;
+    let one_row = 2.0 * inset + toolbar_width + WEB_TOOLBAR_GAP + view_width <= visible.width();
+    // The pill's row top: a `TopLeft` float sits `inset` below the board it is placed on.
+    let toolbar_top = if one_row { visible.top() } else { visible.top() + pill + WEB_TOOLBAR_GAP };
+    let rows_bottom = toolbar_top + inset + pill;
+    let page_top = (rows_bottom + WEB_TOOLBAR_GAP).min(visible.bottom());
+    WebToolbarLayout {
+        toolbar: Rect::from_min_max(egui::Pos2::new(visible.left(), toolbar_top), visible.max),
+        page: Rect::from_min_max(egui::Pos2::new(visible.left(), page_top), visible.max),
     }
 }
 
@@ -413,272 +577,5 @@ fn read_preview_stderr(path: &Path) -> String {
     match read {
         Ok(_) => String::from_utf8_lossy(&tail).into_owned(),
         Err(_) => String::new(),
-    }
-}
-
-#[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use crate::app::test_support::{Harness, Host, Window};
-    use std::time::{Duration, Instant};
-
-    /// The stderr file that `preview_stderr_path` names is one per process, and the tests share that process: the tests that use it
-    /// take this lock, so that one test does not read or remove the file of another.
-    static SHARED_STDERR_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    pub(super) fn shared_stderr_file() -> std::sync::MutexGuard<'static, ()> {
-        SHARED_STDERR_FILE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    pub(super) fn fake_child() -> Command {
-        let script = r#"
-            while ($null -ne ($line = [Console]::ReadLine())) {
-                if ($line -eq 'exit') { exit 1 }
-                if ($line -eq 'close') { exit 0 }
-                if ($line -eq 'end-frame') {
-                    [Console]::Out.Write(" $env:DESIGNLLM_PREVIEW_REPORT_READY" + [char]10)
-                    [Console]::Out.Flush()
-                } elseif ($line.StartsWith('out ') -and $env:DESIGNLLM_PREVIEW_REPORT_READY) {
-                    [Console]::Out.Write($line.Substring(4))
-                    [Console]::Out.Flush()
-                } else { [Console]::Error.WriteLine($line) }
-            }"#;
-        let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-NonInteractive", "-Command", script]).stdin(std::process::Stdio::piped());
-        command
-    }
-
-    #[test]
-    fn focus_window_ready_frame_is_detected_across_pipe_reads() {
-        use std::io::Write;
-        use std::os::windows::process::CommandExt;
-        let mut command = Command::new("powershell.exe");
-        command.args(["-NoProfile", "-NonInteractive", "-Command", r#"
-            $null = [Console]::ReadLine(); [Console]::Out.Write("`ndesignllm.preview."); [Console]::Out.Flush();
-            $null = [Console]::ReadLine(); [Console]::Out.Write("window.ready`n"); [Console]::Out.Flush();
-            $null = [Console]::ReadLine()
-        "#]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).creation_flags(0x08000000);
-        let mut child = command.spawn().unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "first").unwrap();
-        let mut matched = 0;
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while matched < b"\ndesignllm.preview.".len() {
-            assert!(Instant::now() < deadline);
-            assert!(!child_reported_frame(&mut child, WINDOW_READY_FRAME, &mut matched).unwrap());
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        writeln!(child.stdin.as_mut().unwrap(), "second").unwrap();
-        while !child_reported_frame(&mut child, WINDOW_READY_FRAME, &mut matched).unwrap() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-
-    fn tell_child(window: &mut Window, script: &str) {
-        use std::io::Write;
-        let child = window.app.web_preview_child.as_mut().unwrap();
-        writeln!(child.stdin.as_mut().unwrap(), "{script}\r").unwrap();
-    }
-
-    fn preview_outcome(window: &mut Window, host: &mut Host, run: &Value) -> Value {
-        let until = Instant::now() + Duration::from_secs(5);
-        while window.app.web_preview_run.is_some() && Instant::now() < until {
-            window.app.poll_web_preview_child();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        window.settle(host);
-        host.call("ui.command.get", json!({ "run_id": run["run_id"] })).unwrap()
-    }
-
-    #[test]
-    fn web_preview_run_waits_for_its_childs_ready_and_returns_the_displayed_revision() {
-        use designllm_web_preview::READY_MESSAGE;
-        let _shared = shared_stderr_file();
-        let mut host = Host::start();
-        let web = host.create("web_code", "웹");
-        let mut window = Window::open(&mut host, &web);
-        window.app.web_runtime_unavailable = None;
-        window.app.fake_preview_command = Some(fake_child());
-        window.step(&mut host, "web.preview", json!({})).unwrap();
-        let clicked = window.calls.iter().find(|(m, _, _)| m == "web.materialize").unwrap().2.clone();
-        assert!(window.app.web_preview_child.is_some(), "the GUI starts the preview");
-
-        window.app.fake_preview_command = Some(fake_child());
-        let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-        assert_eq!(run["status"], "delivered", "{run}");
-        tell_child(&mut window, &format!("out startup log {READY_MESSAGE}"));
-        tell_child(&mut window, "end-frame");
-        tell_child(&mut window, "out designllm.");
-        tell_child(&mut window, &format!("{READY_MESSAGE} old-run"));
-        let until = Instant::now() + Duration::from_secs(5);
-        while !read_preview_stderr(&preview_stderr_path()).contains("old-run") {
-            assert!(Instant::now() < until, "the fake child did not send the unrelated READY");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        window.app.poll_web_preview_child();
-        window.settle(&mut host);
-        assert_eq!(host.call("ui.command.get", json!({ "run_id": run["run_id"] })).unwrap()["status"], "delivered");
-        let pid = window.app.web_preview_child.as_ref().unwrap().id();
-        tell_child(&mut window, "out preview.ready");
-        tell_child(&mut window, "end-frame");
-        let outcome = preview_outcome(&mut window, &mut host, &run);
-        assert_eq!(outcome["status"], "completed", "{outcome}");
-        assert_eq!(outcome["result"]["preview_pid"], pid);
-        for field in ["artifact_id", "revision", "entry_path", "source_hash"] {
-            assert_eq!(outcome["result"][field], clicked[field], "{field}");
-        }
-        assert!(window.app.web_preview_child.as_mut().unwrap().try_wait().unwrap().is_none(), "the ready preview stays open");
-        let lost = DltError::new(ErrorCode::HostNotRunning, "the pipe closed");
-        window.app.note_host_reply(u64::MAX, Some(&lost));
-        window.app.poll_web_preview_child();
-        assert_eq!(window.app.web_preview_child.as_ref().unwrap().id(), pid, "one lost reply keeps the preview");
-        let (&ticket, _) = window.app.pending.iter().find(|(_, p)| matches!(p.action, PendingAction::HostProbe))
-            .expect("the window checks the first lost reply");
-        window.app.note_host_reply(ticket, Some(&lost));
-        window.app.poll_web_preview_child();
-        assert!(window.app.web_preview_child.is_none(), "the ready preview must uncover the reconnect buttons");
-    }
-
-    #[test]
-    fn web_preview_runs_fail_on_child_error_replacement_or_timeout() {
-        let _shared = shared_stderr_file();
-        let mut host = Host::start();
-        let web = host.create("web_code", "웹");
-        let mut window = Window::open(&mut host, &web);
-        window.app.web_runtime_unavailable = None;
-        window.app.fake_preview_command = Some(fake_child());
-        let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-        tell_child(&mut window, r#"{"code":"UNAVAILABLE","message":"preview navigation failed"}"#);
-        tell_child(&mut window, "exit");
-        let outcome = preview_outcome(&mut window, &mut host, &run);
-        assert_eq!(outcome["status"], "failed", "{outcome}");
-        assert_eq!(outcome["error"]["message"], "preview navigation failed");
-
-        window.app.fake_preview_command = Some(fake_child());
-        let old = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-        assert_eq!(old["status"], "delivered");
-        window.app.fake_preview_command = Some(fake_child());
-        let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-        assert_eq!(run["status"], "delivered");
-        let replaced = host.call("ui.command.get", json!({ "run_id": old["run_id"] })).unwrap();
-        assert_eq!(replaced["status"], "failed");
-        assert_eq!(replaced["error"]["code"], "CANCELED");
-        window.app.web_preview_run.as_mut().unwrap().deadline = Instant::now();
-        let outcome = preview_outcome(&mut window, &mut host, &run);
-        assert_eq!(outcome["status"], "failed", "{outcome}");
-        assert_eq!(outcome["error"]["message"], preview_timeout().message);
-        assert!(window.app.web_preview_child.is_none());
-    }
-
-    #[test]
-    fn user_close_before_ready_is_canceled_without_notice_and_can_reopen() {
-        let _shared = shared_stderr_file();
-        let mut host = Host::start();
-        let web = host.create("web_code", "웹");
-        let mut window = Window::open(&mut host, &web);
-        window.app.web_runtime_unavailable = None;
-        window.app.fake_preview_command = Some(fake_child());
-        let run = window.agent_run_granted(&mut host, "web.preview", json!({}), "read", &[]);
-        tell_child(&mut window, "close");
-        let outcome = preview_outcome(&mut window, &mut host, &run);
-        assert_eq!(outcome["status"], "failed");
-        assert_eq!(outcome["error"]["code"], "CANCELED");
-        assert!(window.message().is_none(), "closing the preview is not an error notice");
-        window.app.fake_preview_command = Some(fake_child());
-        window.step(&mut host, "web.preview", json!({})).unwrap();
-        assert!(window.app.web_preview_child.is_some());
-    }
-
-    /// Starts a child that writes `stderr` (one line, when given) to the preview's stderr file and exits with `code`, hands it to a
-    /// window, and returns the sentence the window shows once it has taken the ended child down.
-    fn end_preview(stderr: Option<&str>, code: u32) -> Option<String> {
-        use std::os::windows::process::CommandExt;
-        let mut harness = Harness::new();
-        let script = match stderr {
-            Some(line) => format!("/C echo {line} 1>&2 & exit {code}"),
-            None => format!("/C exit {code}"),
-        };
-        let file = std::fs::File::create(preview_stderr_path()).expect("the preview's stderr file");
-        let child = Command::new("cmd")
-            .raw_arg(script)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::from(file))
-            .spawn()
-            .expect("the fake preview child starts");
-        harness.app.web_preview_child = Some(child);
-        let started = Instant::now();
-        while harness.app.web_preview_child.is_some() && started.elapsed() < Duration::from_secs(10) {
-            harness.app.poll_web_preview_child();
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(harness.app.web_preview_child.is_none(), "the window took the ended child down");
-        harness.message().map(|(_, text)| text)
-    }
-
-    /// The preview process writes its reason as one JSON error line. A window whose process ends on its own shows that reason's
-    /// sentence, or the generic one when there is no reason; a normal close shows nothing.
-    #[test]
-    fn a_preview_window_whose_process_ends_on_its_own_says_why() {
-        let _shared = shared_stderr_file();
-        let cases = [
-            (designllm_web_preview::PREVIEW_UNRESPONSIVE, "미리보기 화면이 응답하지 않아 창을 닫았습니다. 다시 열어 주세요"),
-            (designllm_web_preview::PREVIEW_MEMORY_LIMIT, "미리보기가 메모리 상한을 넘어 창을 닫았습니다. 다시 열어 주세요"),
-            (designllm_web_preview::PREVIEW_PROCESS_EXITED, "미리보기 프로세스가 예기치 않게 끝나 창을 닫았습니다. 다시 열어 주세요"),
-        ];
-        for (prefix, sentence) in cases {
-            let line = format!("{{\"message\":\"{prefix}; the preview was closed\"}}");
-            assert_eq!(end_preview(Some(&line), 1).as_deref(), Some(sentence), "{prefix}");
-        }
-        assert_eq!(end_preview(None, 1).as_deref(), Some("미리보기 창이 예기치 않게 닫혔습니다. 다시 열어 주세요"), "a failure with no reason");
-        assert_eq!(end_preview(None, 0), None, "a normal close shows nothing");
-        let stale = format!("{{\"message\":\"{}; the preview was closed\"}}", designllm_web_preview::PREVIEW_UNRESPONSIVE);
-        assert_eq!(end_preview(Some(&stale), 0), None, "a successful close ignores old diagnostic text");
-    }
-
-    /// The stderr file is read from its end, and not at all past `PREVIEW_STDERR_MAX_BYTES`.
-    #[test]
-    fn the_preview_reason_is_read_from_the_end_of_a_bounded_stderr_file() {
-        let folder = std::env::temp_dir().join(format!("designllm-preview-stderr-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).expect("a test folder");
-        let path = folder.join("stderr.err");
-        let line = "x".repeat(1023) + "\n";
-        let reason = format!("{{\"message\":\"{}; the preview was closed\"}}\n", designllm_web_preview::PREVIEW_UNRESPONSIVE);
-        let known = "미리보기 화면이 응답하지 않아 창을 닫았습니다. 다시 열어 주세요";
-        let generic = "미리보기 창이 예기치 않게 닫혔습니다. 다시 열어 주세요";
-
-        // Past the cap the file is not read, so the reason at its end does not count: the generic sentence.
-        let oversized = line.repeat(PREVIEW_STDERR_MAX_BYTES as usize / line.len() + 1) + &reason;
-        std::fs::write(&path, oversized).expect("the oversized stderr");
-        let read = read_preview_stderr(&path);
-        assert!(read.is_empty(), "a file past the cap is not read");
-        assert_eq!(crate::app::messages::preview_exit_message(&read, false).as_deref(), Some(generic), "past the cap");
-
-        // Under the cap and far larger than the tail: only the tail is read, and the reason at its end is found.
-        std::fs::write(&path, line.repeat(256) + &reason).expect("the large stderr");
-        let read = read_preview_stderr(&path);
-        assert!(read.len() <= PREVIEW_STDERR_TAIL_BYTES as usize, "{} bytes were read", read.len());
-        assert_eq!(crate::app::messages::preview_exit_message(&read, false).as_deref(), Some(known), "under the cap");
-
-        let _ = std::fs::remove_dir_all(&folder);
-    }
-
-    /// The app's end removes the stderr file of a preview child that the poll has not read yet.
-    #[test]
-    fn ending_the_app_removes_the_stderr_file_of_a_preview_child_not_yet_read() {
-        use std::os::windows::process::CommandExt;
-        let _shared = shared_stderr_file();
-        let mut harness = Harness::new();
-        let file = std::fs::File::create(preview_stderr_path()).expect("the preview's stderr file");
-        let child = Command::new("cmd")
-            .raw_arg("/C exit 0")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::from(file))
-            .spawn()
-            .expect("the fake preview child starts");
-        harness.app.web_preview_child = Some(child);
-        drop(harness);
-        assert!(!preview_stderr_path().exists(), "the app's end removed the file");
     }
 }

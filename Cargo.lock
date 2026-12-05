@@ -70,6 +70,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aho-corasick"
+version = "1.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -122,6 +131,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "approx"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
+dependencies = [
+ "num-traits",
 ]
 
 [[package]]
@@ -227,6 +245,30 @@ name = "bit-vec"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
+
+[[package]]
+name = "bitcode"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a6ed1b54d8dc333e7be604d00fa9262f4635485ffea923647b6521a5fff045d"
+dependencies = [
+ "arrayvec",
+ "bitcode_derive",
+ "bytemuck",
+ "glam",
+ "serde",
+]
+
+[[package]]
+name = "bitcode_derive"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "238b90427dfad9da4a9abd60f3ec1cdee6b80454bde49ed37f1781dd8e9dc7f9"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "bitflags"
@@ -458,6 +500,17 @@ dependencies = [
 
 [[package]]
 name = "cfb"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8a4f8e55be323b378facfcf1f06aa97f6ec17cf4ac84fb17325093aaf62da41"
+dependencies = [
+ "byteorder",
+ "fnv",
+ "uuid",
+]
+
+[[package]]
+name = "cfb"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0f13298d9178622b7916ec5d01d470425c04273c8ed07e87b1c38b34c4f4612b"
@@ -523,6 +576,16 @@ dependencies = [
  "num-traits",
  "wasm-bindgen",
  "windows-link",
+]
+
+[[package]]
+name = "chrono-tz"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
+dependencies = [
+ "chrono",
+ "phf",
 ]
 
 [[package]]
@@ -767,6 +830,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "csv"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52cd9d68cf7efc6ddfaaee42e7288d3a99d613d4b50f76ce9827ae0c6e14f938"
+dependencies = [
+ "csv-core",
+ "itoa",
+ "ryu",
+ "serde_core",
+]
+
+[[package]]
+name = "csv-core"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704a3c26996a80471189265814dbc2c257598b96b8a7feae2d31ace646bb9782"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "ctutils"
 version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -853,6 +937,7 @@ dependencies = [
  "designllm-slides",
  "designllm-sources",
  "designllm-web-preview",
+ "designllm-xlsx",
  "libc",
  "rusqlite",
  "semver",
@@ -907,7 +992,9 @@ version = "0.1.3"
 dependencies = [
  "designllm-contracts",
  "designllm-figures",
+ "designllm-package",
  "designllm-slides",
+ "designllm-workbook-render",
  "libc",
  "rusqlite",
  "schemars",
@@ -916,6 +1003,7 @@ dependencies = [
  "sha2 0.10.9",
  "unicode-segmentation",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -938,8 +1026,12 @@ dependencies = [
  "designllm-slides",
  "designllm-sources",
  "designllm-web-preview",
+ "designllm-workbook-render",
+ "designllm-xlsx",
  "eframe",
+ "fontdb",
  "image",
+ "ironcalc",
  "libc",
  "raw-window-handle",
  "serde",
@@ -956,6 +1048,7 @@ version = "0.1.3"
 dependencies = [
  "designllm-contracts",
  "designllm-core",
+ "designllm-drawingml-chart",
  "designllm-flow",
  "designllm-package",
  "designllm-render",
@@ -964,6 +1057,14 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "zip",
+]
+
+[[package]]
+name = "designllm-drawingml-chart"
+version = "0.1.3"
+dependencies = [
+ "designllm-contracts",
+ "roxmltree 0.21.2",
 ]
 
 [[package]]
@@ -1007,7 +1108,7 @@ dependencies = [
 name = "designllm-hwp"
 version = "0.1.3"
 dependencies = [
- "cfb",
+ "cfb 0.15.0",
  "designllm-contracts",
  "designllm-flow",
  "designllm-render",
@@ -1024,6 +1125,7 @@ version = "0.1.3"
 dependencies = [
  "designllm-contracts",
  "designllm-flow",
+ "designllm-hwp",
  "designllm-package",
  "designllm-render",
  "roxmltree 0.21.2",
@@ -1037,7 +1139,7 @@ dependencies = [
 name = "designllm-integration-tests"
 version = "0.1.3"
 dependencies = [
- "cfb",
+ "cfb 0.15.0",
  "designllm-application",
  "designllm-bridge",
  "designllm-canvas",
@@ -1097,6 +1199,7 @@ dependencies = [
  "pdf-writer",
  "png 0.18.1",
  "resvg 0.47.0",
+ "roxmltree 0.21.2",
  "rustybuzz",
  "serde",
  "serde_json",
@@ -1125,11 +1228,17 @@ name = "designllm-slides"
 version = "0.1.3"
 dependencies = [
  "designllm-contracts",
+ "designllm-drawingml-chart",
  "designllm-package",
  "designllm-pptx",
  "designllm-render",
+ "designllm-xlsx",
+ "resvg 0.45.1",
+ "rhwp-ooxml-chart",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
+ "tiny-skia 0.11.4",
  "unicode-segmentation",
 ]
 
@@ -1149,11 +1258,52 @@ name = "designllm-web-preview"
 version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
+ "designllm-canvas",
  "designllm-contracts",
  "libc",
+ "serde_json",
  "sha2 0.10.9",
  "webview2-com",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "designllm-workbook-parity"
+version = "0.1.3"
+dependencies = [
+ "designllm-contracts",
+ "designllm-render",
+ "designllm-workbook-render",
+ "designllm-xlsx",
+ "serde_json",
+]
+
+[[package]]
+name = "designllm-workbook-render"
+version = "0.1.3"
+dependencies = [
+ "designllm-contracts",
+ "designllm-drawingml-chart",
+ "designllm-render",
+ "serde_json",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "designllm-xlsx"
+version = "0.1.3"
+dependencies = [
+ "base64 0.22.1",
+ "designllm-contracts",
+ "designllm-drawingml-chart",
+ "designllm-package",
+ "getrandom 0.2.17",
+ "ironcalc",
+ "ovba",
+ "oxivba-core",
+ "roxmltree 0.21.2",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -1402,6 +1552,12 @@ dependencies = [
  "web-sys",
  "winit",
 ]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "emath"
@@ -1749,6 +1905,12 @@ dependencies = [
  "log",
  "xml-rs",
 ]
+
+[[package]]
+name = "glam"
+version = "0.34.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "627003914c6057c9c8f0832ee4f870b5a4f599d0cfa83f4072675114860cd0ff"
 
 [[package]]
 name = "glow"
@@ -2168,6 +2330,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "ironcalc"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aabf0987c9f8e941476a7bfd2564496ca9f97bbf25a7165f7d499895b35fff0c"
+dependencies = [
+ "bitcode",
+ "chrono",
+ "ironcalc_base",
+ "itertools",
+ "quick-xml 0.42.0",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zip",
+]
+
+[[package]]
+name = "ironcalc_base"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ecf55ea346dcda5e0f0034d8300dc2d40ffbcb64e7c4db23bfa1d8a0cf11c738"
+dependencies = [
+ "bitcode",
+ "chrono",
+ "chrono-tz",
+ "csv",
+ "js-sys",
+ "rand",
+ "regex",
+ "regex-lite",
+ "ryu",
+ "serde",
+ "statrs",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "itertools"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2402,7 +2610,7 @@ dependencies = [
  "itoa",
  "log",
  "md-5 0.10.6",
- "nom",
+ "nom 8.0.0",
  "rand",
  "rangemap",
  "sha2 0.10.9",
@@ -2430,7 +2638,7 @@ dependencies = [
  "itoa",
  "log",
  "md-5 0.11.0",
- "nom",
+ "nom 8.0.0",
  "rand",
  "rangemap",
  "sha2 0.11.1",
@@ -2506,6 +2714,12 @@ dependencies = [
  "objc",
  "paste",
 ]
+
+[[package]]
+name = "minimal-lexical"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "miniz_oxide"
@@ -2657,6 +2871,16 @@ name = "nohash-hasher"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
+
+[[package]]
+name = "nom"
+version = "7.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d273983c5a657a70a3e8f2a01329822f3b8c8172b73826411a55751e404a0a4a"
+dependencies = [
+ "memchr",
+ "minimal-lexical",
+]
 
 [[package]]
 name = "nom"
@@ -3005,6 +3229,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovba"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c44e6f22d4d563c2ef2225c55f49f79a48c6606303659b39fbc1892a3e5bfc42"
+dependencies = [
+ "cfb 0.10.0",
+ "codepage",
+ "encoding_rs",
+ "nom 7.1.3",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3012,6 +3248,12 @@ checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
 ]
+
+[[package]]
+name = "oxivba-core"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3f0d3502876e2586d72951cdbc6bd3d4d6f3e510f2c9a00a81b6f59b4f0f96d"
 
 [[package]]
 name = "parking_lot"
@@ -3096,6 +3338,24 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
+]
+
+[[package]]
+name = "phf"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "913273894cec178f401a31ec4b656318d95473527be05c0752cc41cdc32be8b7"
+dependencies = [
+ "phf_shared",
+]
+
+[[package]]
+name = "phf_shared"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06005508882fb681fd97892ecff4b7fd0fee13ef1aa569f8695dae7ab9099981"
+dependencies = [
+ "siphasher",
 ]
 
 [[package]]
@@ -3409,6 +3669,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
 name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3469,7 +3764,7 @@ dependencies = [
  "blake3",
  "byteorder",
  "cbc 0.2.1",
- "cfb",
+ "cfb 0.15.0",
  "chacha20poly1305",
  "chrono",
  "cipher 0.5.2",
@@ -4154,6 +4449,17 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "statrs"
+version = "0.19.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1837f9a1bd13dabbdbb04489c39451482d3cdd35a6e1a0d0f3570dea2b8c8be"
+dependencies = [
+ "approx",
+ "num-traits",
+ "thiserror 2.0.21",
+]
 
 [[package]]
 name = "strict-num"

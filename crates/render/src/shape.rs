@@ -20,6 +20,19 @@ pub fn is_control_grapheme(g: &str) -> bool {
     g.chars().all(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
+/// Hangul, kana, CJK ideographs and CJK or fullwidth punctuation: the glyphs Word draws from the East Asian font.
+fn is_east_asian(g: &str) -> bool {
+    g.chars().next().is_some_and(|c| {
+        matches!(c as u32, 0x1100..=0x11FF | 0x3000..=0x30FF | 0x3130..=0x318F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+    })
+}
+
+/// The face of chain entry `k`, loaded once (`loaded[k]` keeps it).
+fn face_of(book: &FontBook, chain: &[Candidate], loaded: &mut [Option<Option<usize>>], k: usize) -> Option<usize> {
+    if loaded[k].is_none() { loaded[k] = Some(book.load(chain[k])); }
+    loaded[k].unwrap()
+}
+
 struct Seg { start: usize, end: usize, face: Option<usize>, graphemes: std::ops::Range<usize> }
 
 pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<ShapedText> {
@@ -32,21 +45,23 @@ pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<Sha
     let mut chain: Vec<Candidate> = Vec::new();
     if let Some(c) = requested { chain.push(c); }
     for c in book.fallbacks(weight, style.italic) { if !chain.contains(&c) { chain.push(c); } }
+    // Hangul and CJK glyphs of a run that names an East Asian face (DOCX `w:eastAsia`) try that face first.
+    let mut east_chain: Vec<Candidate> = Vec::new();
+    if let Some(c) = style.east_asia_family.as_deref().and_then(|f| book.resolve(f, weight, style.italic)) { east_chain.push(c); }
+    if !east_chain.is_empty() { for c in &chain { if !east_chain.contains(c) { east_chain.push(*c); } } }
     let mut loaded: Vec<Option<Option<usize>>> = vec![None; chain.len()];
-    let mut face_at = |k: usize, book: &FontBook| -> Option<usize> {
-        if loaded[k].is_none() { loaded[k] = Some(book.load(chain[k])); }
-        loaded[k].unwrap()
-    };
-    let primary = (0..chain.len()).find_map(|k| face_at(k, book)).unwrap_or(book.regular);
+    let mut loaded_east: Vec<Option<Option<usize>>> = vec![None; east_chain.len()];
+    let primary = (0..chain.len()).find_map(|k| face_of(book, &chain, &mut loaded, k)).unwrap_or(book.regular);
 
     let graphemes: Vec<(usize, &str)> = text.grapheme_indices(true).collect();
     let mut missing: Vec<String> = Vec::new();
     let mut assigned: Vec<Option<usize>> = Vec::with_capacity(graphemes.len());
     for (_, g) in &graphemes {
         if is_control_grapheme(g) { assigned.push(None); continue; }
+        let (cands, cache) = if !east_chain.is_empty() && is_east_asian(g) { (&east_chain, &mut loaded_east) } else { (&chain, &mut loaded) };
         let mut found = None;
-        for k in 0..chain.len() {
-            if let Some(id) = face_at(k, book) {
+        for k in 0..cands.len() {
+            if let Some(id) = face_of(book, cands, cache, k) {
                 if book.face(id).covers(g) { found = Some(id); break; }
             }
         }
@@ -55,7 +70,7 @@ pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<Sha
             None => {
                 missing.push(g.to_string());
                 let base = g.chars().next().unwrap_or(' ');
-                (0..chain.len()).filter_map(|k| face_at(k, book)).find(|id| book.face(*id).has_char(base)).unwrap_or(primary)
+                (0..cands.len()).filter_map(|k| face_of(book, cands, cache, k)).find(|id| book.face(*id).has_char(base)).unwrap_or(primary)
             }
         };
         assigned.push(Some(face));

@@ -299,11 +299,19 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
     for (pi, page) in scene.pages.iter().enumerate() {
         let h = pt(page.size.height);
         let mut c = Content::new();
+        let turns = crate::transform::Turns::new(page);
         for (qi, primitive) in page.primitives.iter().enumerate() {
+            // The rotation or mirror of a turned node covers all of its primitives: each sits inside one q/Q pair.
+            let turn = turns.of(primitive).map(|turn| turn.pdf(page.size.height));
+            if let Some(matrix) = turn {
+                c.save_state();
+                c.transform(matrix);
+            }
+            'draw: {
             match primitive {
                 Primitive::Path { node_id, bounds, path, style } => {
                     let mut fx = Fx { pdf: &mut pdf, alloc: &mut alloc, gstates: &mut gstates, page_gstates: &mut page_gstates[pi], shadings: &mut page_shadings[pi], xobjects: &mut page_xobjects[pi], counter: &mut fx_counter, page };
-                    fx.path(&mut c, diags, node_id, *bounds, path, style);
+                    fx.path(&mut c, diags, node_id, *bounds, path, style)?;
                 }
                 Primitive::Shape { node_id, bounds, shape, style } if crate::v12::has_effects(style) => {
                     let kind = ShapeKind::parse(shape);
@@ -320,7 +328,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                     if kind == ShapeKind::Unknown { diags.add("shape_approximated", format!("Shape '{shape}' is drawn as its bounding rectangle"), Some(node_id), false); }
                     let fill = diags.color(&style.fill, node_id);
                     let stroke = if style.stroke_width > 0 { diags.color(&style.stroke, node_id) } else { None };
-                    if fill.is_none() && stroke.is_none() { continue; }
+                    if fill.is_none() && stroke.is_none() { break 'draw; }
                     c.save_state();
                     if let Some(f) = fill {
                         c.set_fill_rgb(f32::from(f.r) / 255.0, f32::from(f.g) / 255.0, f32::from(f.b) / 255.0);
@@ -340,7 +348,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                     c.restore_state();
                 }
                 Primitive::Line { node_id, from, to, style, arrow } => {
-                    let Some(s) = diags.color(&style.stroke, node_id) else { continue };
+                    let Some(s) = diags.color(&style.stroke, node_id) else { break 'draw };
                     c.save_state();
                     c.set_stroke_rgb(f32::from(s.r) / 255.0, f32::from(s.g) / 255.0, f32::from(s.b) / 255.0);
                     c.set_line_width(pt(style.stroke_width.max(1)));
@@ -386,7 +394,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                     c.restore_state();
                 }
                 Primitive::Text { node_id, origin, text, style, shaped, .. } => {
-                    let Some(color) = diags.color(&style.color, node_id) else { continue };
+                    let Some(color) = diags.color(&style.color, node_id) else { break 'draw };
                     // v1.2 opacity: a graphics state around the whole text (v1.1 text keeps its exact output).
                     let fade = style.opacity_milli.is_some();
                     if fade {
@@ -469,6 +477,8 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                     if fade { c.restore_state(); }
                 }
             }
+            }
+            if turn.is_some() { c.restore_state(); }
         }
         contents.push(c.finish());
     }
@@ -690,15 +700,29 @@ impl Fx<'_> {
         }
     }
 
-    /// CSS outer shadows as images (solid colour + SMask) rasterized at PDF_SHADOW_DPI.
+    /// CSS outer shadows of a box, as images (solid colour + SMask) rasterized at PDF_SHADOW_DPI.
     fn shadows(&mut self, c: &mut Content, diags: &mut Diags, node: &str, style: &Style, kind: ShapeKind, bounds: Rect, radius: i64) -> DltResult<()> {
+        let k = PDF_SHADOW_DPI as f32 / EMU_PER_INCH as f32;
+        let shape = |dx: f32, dy: f32, out: f32| crate::raster::box_path(kind, bounds, radius, k, dx, dy, out);
+        self.shadow_images(c, diags, node, style, &shape)
+    }
+
+    /// CSS outer shadows of a path, as images like those of a box: the path moved by the shadow's offset. A path has no
+    /// spread, so the spread is not applied.
+    fn path_shadows(&mut self, c: &mut Content, diags: &mut Diags, node: &str, style: &Style, path: &PathSpec, bounds: Rect) -> DltResult<()> {
+        let k = PDF_SHADOW_DPI as f32 / EMU_PER_INCH as f32;
+        let shape = |dx: f32, dy: f32, _out: f32| shadow_path(path, bounds, k, dx, dy);
+        self.shadow_images(c, diags, node, style, &shape)
+    }
+
+    /// The shadow images of a style: each shadow's alpha is rasterized from `shape` (page pixels, moved by the offset).
+    fn shadow_images(&mut self, c: &mut Content, diags: &mut Diags, node: &str, style: &Style, shape: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>) -> DltResult<()> {
         let k = PDF_SHADOW_DPI as f32 / EMU_PER_INCH as f32;
         let visible = (0.0, 0.0, pixels(self.page.size.width, PDF_SHADOW_DPI)? as f32, pixels(self.page.size.height, PDF_SHADOW_DPI)? as f32);
         for s in &style.shadows {
             let Some(col) = diags.color(&s.color, node) else { continue };
             let col = faded(col, effects::opacity(style));
-            let shape = |dx: f32, dy: f32, out: f32| crate::raster::box_path(kind, bounds, radius, k, dx, dy, out);
-            let Some((x0, y0, w, hh, alpha)) = effects::shadow_alpha(s, k, visible, &shape, col.a) else { continue };
+            let Some((x0, y0, w, hh, alpha)) = effects::shadow_alpha(s, k, visible, shape, col.a) else { continue };
             let color: Vec<u8> = std::iter::repeat([col.r, col.g, col.b]).take((w * hh) as usize).flatten().collect();
             let (img, mask) = ((self.alloc)(), (self.alloc)());
             let adata = deflate(&alpha)?;
@@ -840,7 +864,8 @@ impl Fx<'_> {
         c.restore_state();
     }
 
-    pub fn path(&mut self, c: &mut Content, diags: &mut Diags, node: &str, bounds: Rect, path: &PathSpec, style: &Style) {
+    pub fn path(&mut self, c: &mut Content, diags: &mut Diags, node: &str, bounds: Rect, path: &PathSpec, style: &Style) -> DltResult<()> {
+        self.path_shadows(c, diags, node, style, path, bounds)?;
         let (sx, sy, ox, oy) = effects::path_transform(path, bounds);
         let h = self.h();
         let e = EMU_PER_PT as f64;
@@ -857,7 +882,27 @@ impl Fx<'_> {
             }
         };
         self.paint(c, diags, node, style, bounds, &build, path.fill_rule == FillRule::Evenodd, style.stroke_width);
+        Ok(())
     }
+}
+
+/// A path's outline in page pixels at scale `k`, moved by (`dx`, `dy`): the shape of a path's shadow.
+fn shadow_path(path: &PathSpec, bounds: Rect, k: f32, dx: f32, dy: f32) -> Option<tiny_skia::Path> {
+    let (sx, sy, ox, oy) = effects::path_transform(path, bounds);
+    let p = |x: i64, y: i64| (((ox + x as f64 * sx) as f32) * k + dx, ((oy + y as f64 * sy) as f32) * k + dy);
+    let mut builder = tiny_skia::PathBuilder::new();
+    for cmd in &path.commands {
+        match *cmd {
+            PathCommand::MoveTo { x, y } => { let (a, b) = p(x, y); builder.move_to(a, b); }
+            PathCommand::LineTo { x, y } => { let (a, b) = p(x, y); builder.line_to(a, b); }
+            PathCommand::CubicTo { x1, y1, x2, y2, x, y } => {
+                let ((a, b), (c2, d), (f, g)) = (p(x1, y1), p(x2, y2), p(x, y));
+                builder.cubic_to(a, b, c2, d, f, g);
+            }
+            PathCommand::Close => builder.close(),
+        }
+    }
+    builder.finish()
 }
 
 fn pt_f64(emu: f64) -> f32 { (emu / EMU_PER_PT as f64) as f32 }

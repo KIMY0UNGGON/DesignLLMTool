@@ -1,0 +1,158 @@
+//! Built-in number formats and the default paper of the user's locale (X5-E). A cell whose `numFmtId` is below 164 names a
+//! built-in format, and the file does not carry its code: Excel picks the code by locale. The Korean table is Excel 16's
+//! (ko-KR, the `NumberFormat` of each id in the probe). Ids a table does not list keep the code the model gives them.
+
+use std::sync::OnceLock;
+
+/// ko-KR, Excel 16: `NumberFormat` of the built-in ids. Shown in the probe as 2026-01-04 12:00 for 14 and 22.
+const KOREAN: &[(u32, &str)] = &[
+    (14, "yyyy-mm-dd"),
+    (15, "dd-mmm-yy"),
+    (16, "dd-mmm"),
+    (17, "mmm-yy"),
+    (18, "h:mm AM/PM"),
+    (19, "h:mm:ss AM/PM"),
+    (20, "h:mm"),
+    (21, "h:mm:ss"),
+    (22, "yyyy-mm-dd h:mm"),
+    (27, "yyyy\"年\" mm\"月\" dd\"日\""),
+    (28, "mm-dd"),
+    (29, "mm-dd"),
+    (30, "mm-dd-yy"),
+    (31, "yyyy\"년\" mm\"월\" dd\"일\""),
+    (32, "h\"시\" mm\"분\""),
+    (33, "h\"시\" mm\"분\" ss\"초\""),
+    (34, "yyyy/mm/dd"),
+    (35, "yyyy-mm-dd"),
+    (36, "yyyy\"年\" mm\"月\" dd\"日\""),
+    (45, "mm:ss"),
+    (46, "[h]:mm:ss"),
+    (47, "mm:ss.0"),
+    (50, "yyyy\"年\" mm\"月\" dd\"日\""),
+    (51, "mm-dd"),
+    (52, "yyyy/mm/dd"),
+    (53, "yyyy-mm-dd"),
+    (54, "mm-dd"),
+    (55, "yyyy/mm/dd"),
+    (56, "yyyy-mm-dd"),
+    (57, "yyyy\"年\" mm\"月\" dd\"日\""),
+    (58, "mm-dd"),
+];
+
+/// en-US: the date and time ids that differ from the ECMA-376 defaults (14 is `m/d/yyyy` in en-US Excel).
+const ENGLISH: &[(u32, &str)] = &[
+    (14, "m/d/yyyy"),
+    (15, "d-mmm-yy"),
+    (16, "d-mmm"),
+    (17, "mmm-yy"),
+    (18, "h:mm AM/PM"),
+    (19, "h:mm:ss AM/PM"),
+    (20, "h:mm"),
+    (21, "h:mm:ss"),
+    (22, "m/d/yyyy h:mm"),
+];
+
+/// The code of built-in format `id` in the user's locale, when the table lists it. Ids from 164 up are custom formats.
+pub(crate) fn builtin_code(id: u32) -> Option<&'static str> {
+    builtin_code_in(locale_name(), id)
+}
+
+/// `builtin_code` for a locale name such as `ko-KR`: the Korean table for Korean, the English table otherwise.
+fn builtin_code_in(locale: &str, id: u32) -> Option<&'static str> {
+    if id >= 164 {
+        return None;
+    }
+    let table = if language(locale).eq_ignore_ascii_case("ko") { KOREAN } else { ENGLISH };
+    table.iter().find(|(known, _)| *known == id).map(|(_, code)| *code)
+}
+
+/// Regions whose default paper is Letter (OOXML code 1): the `US-Letter` territories of CLDR `common/supplemental/
+/// supplementalData.xml` (`<measurementData>`, `<paperSize type="US-Letter">`). CLDR gives every other territory A4
+/// (`<paperSize type="A4" territories="001"/>`), so the other regions default to A4 (code 9).
+const LETTER_REGIONS: &[&str] = &["BZ", "CA", "CL", "CO", "CR", "GT", "MX", "NI", "PA", "PH", "PR", "SV", "US", "VE"];
+
+/// The default paper size of the user's locale as an OOXML `paperSize` code, for a `pageSetup` without the attribute.
+pub(crate) fn default_paper_size() -> u32 {
+    paper_for_locale(locale_name())
+}
+
+/// `default_paper_size` for a locale name. A name with no region, or no name at all, gives Letter.
+fn paper_for_locale(locale: &str) -> u32 {
+    match region(locale) {
+        Some(code) if LETTER_REGIONS.iter().any(|letter| letter.eq_ignore_ascii_case(code)) => 1,
+        Some(_) => 9,
+        None => 1,
+    }
+}
+
+/// The language subtag of a locale name (`ko` in `ko-KR`).
+fn language(locale: &str) -> &str {
+    locale.split(['-', '_']).next().unwrap_or("")
+}
+
+/// The region subtag of a locale name (`KR` in `ko-KR`): a two-letter or three-digit part after the language.
+fn region(locale: &str) -> Option<&str> {
+    locale.split(['-', '_']).skip(1).find(|part| {
+        (part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic())) || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// The user's locale name, read once: `ko-KR` and so on, or empty when it cannot be read.
+fn locale_name() -> &'static str {
+    static NAME: OnceLock<String> = OnceLock::new();
+    NAME.get_or_init(|| user_locale().unwrap_or_default())
+}
+
+/// The user's default locale name, such as `ko-KR`; `None` when it cannot be read. Windows asks the system; elsewhere the
+/// `LC_ALL` or `LANG` variable is read, and the POSIX names `C` and `POSIX` select nothing.
+fn user_locale() -> Option<String> {
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetUserDefaultLocaleName(name: *mut u16, count: i32) -> i32;
+        }
+        // LOCALE_NAME_MAX_LENGTH is 85 UTF-16 units including the terminating zero.
+        let mut buffer = [0u16; 85];
+        // SAFETY: the buffer holds the 85 units the API may write.
+        let written = unsafe { GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32) };
+        (written > 1).then(|| String::from_utf16_lossy(&buffer[..written as usize - 1]))
+    }
+    #[cfg(not(windows))]
+    {
+        let raw = std::env::var("LC_ALL").or_else(|_| std::env::var("LANG")).ok()?;
+        let name = raw.split('.').next()?.replace('_', "-");
+        (!name.is_empty() && name != "C" && name != "POSIX").then_some(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_ids_follow_the_locale_table() {
+        assert_eq!(builtin_code_in("ko-KR", 22), Some("yyyy-mm-dd h:mm"));
+        assert_eq!(builtin_code_in("en-US", 14), Some("m/d/yyyy"));
+        assert_eq!(builtin_code_in("ko-KR", 0), None);
+        assert_eq!(builtin_code_in("ko-KR", 164), None);
+    }
+
+    #[test]
+    fn default_paper_follows_the_region() {
+        assert_eq!(paper_for_locale("ko-KR"), 9);
+        assert_eq!(paper_for_locale("en-US"), 1);
+        assert_eq!(paper_for_locale("en_GB"), 9);
+        assert_eq!(paper_for_locale("es-PR"), 1);
+        assert_eq!(paper_for_locale("es-VE"), 1);
+        assert_eq!(paper_for_locale("es-DO"), 9);
+        assert_eq!(paper_for_locale("pt-BR"), 9);
+        assert_eq!(paper_for_locale(""), 1);
+    }
+
+    #[test]
+    fn language_and_region_are_read_from_locale_names() {
+        assert_eq!(region("zh-Hant-TW"), Some("TW"));
+        assert_eq!(region("sr-Latn"), None);
+        assert_eq!(language("ko_KR"), "ko");
+    }
+}

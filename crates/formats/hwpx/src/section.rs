@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use designllm_contracts::{
     AssetRef, FlowBlock, Node, NodeKind, Paragraph, PageSetup, ParagraphFormat, Rect, Section, Size, Style,
-    Table, TableCell, TextRun, EMU_PER_HWPUNIT,
+    CellPadding, Table, TableCell, TextRun, EMU_PER_HWPUNIT,
 };
 use roxmltree::Node as XNode;
 
@@ -65,6 +65,8 @@ pub struct PPara {
     pub base_char_pr: u32,
     /// Distinct character shapes used by the original runs, in document order.
     pub orig_cps: Vec<u32>,
+    /// The character shape of each run of `runs` as the file has it: `run_cps[i]` is the shape of `runs[i]`.
+    pub run_cps: Vec<u32>,
     pub runs: Vec<TextRun>,
     pub atoms: Vec<PAtom>,
     pub hidden_start: Vec<PHidden>,
@@ -92,8 +94,28 @@ pub struct PCell {
     pub col_span: u32,
     pub row_span: u32,
     pub width_hu: i64,
+    pub height_hu: i64,
     pub width_key: String,
+    /// Anchor of the `hp:tc` element. A cell that a merge covers is dropped with it.
+    pub key: String,
+    /// Anchor of the `hp:cellSpan` element that carries the spans. None when the element is absent.
+    pub span_key: Option<String>,
     pub blocks: Vec<PBlock>,
+    /// Anchor of the `hp:cellAddr` element. None when the element is absent.
+    pub addr_key: Option<String>,
+    /// Source bytes of the `hp:tc` element, for a cell that a structure edit moves to another row.
+    pub raw: String,
+    /// Byte ranges of the `hp:cellAddr`, `hp:cellSpan` and `hp:cellSz` elements inside `raw`.
+    pub addr_at: Option<(usize, usize)>,
+    pub span_at: Option<(usize, usize)>,
+    pub size_at: (usize, usize),
+    /// `borderFillIDRef` of the cell. None when the attribute is absent.
+    pub border_fill: Option<u32>,
+    /// The background colour (`#RRGGBB`) of `border_fill`, the vertical alignment (`center` or `bottom`; None for top) and
+    /// the cell's own margins, all for the flow.
+    pub fill: Option<String>,
+    pub vertical_align: Option<String>,
+    pub padding: CellPadding,
 }
 
 /// What a page break set on the host `hp:p` of a picture or table reads back as: the carrier paragraph's format,
@@ -118,6 +140,12 @@ pub struct PTable {
     pub sz_key: Option<String>,
     pub widths_hu: Vec<i64>,
     pub rows: Vec<Vec<PCell>>,
+    /// Anchor of the `hp:tbl` element (its `rowCnt` and `colCnt`).
+    pub tbl_key: String,
+    /// Anchor of each `hp:tr` element, in row order.
+    pub row_keys: Vec<String>,
+    /// `height` of the table's `hp:sz`, 0 when absent.
+    pub height_hu: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -399,6 +427,7 @@ impl<'x, 'h> Parser<'x, 'h> {
             para_pr,
             base_char_pr: base_char_pr.unwrap_or(0),
             orig_cps,
+            run_cps,
             runs,
             atoms,
             hidden_start,
@@ -426,6 +455,7 @@ impl<'x, 'h> Parser<'x, 'h> {
             para_pr: host.para_pr,
             base_char_pr: host.base_char_pr,
             orig_cps: host.orig_cps.clone(),
+            run_cps: Vec::new(),
             runs: Vec::new(),
             atoms: Vec::new(),
             hidden_start: Vec::new(),
@@ -596,7 +626,9 @@ impl<'x, 'h> Parser<'x, 'h> {
         let key = xml.key(tbl).ok_or("table without anchor")?.to_string();
         let declared_cols = xml.attr_u32(tbl, "colCnt");
         let sz_key = child_el(tbl, NS_HP, "sz").and_then(|s| xml.key(s).map(str::to_string));
+        let height_hu = child_el(tbl, NS_HP, "sz").and_then(|s| xml.attr_i64(s, "height")).unwrap_or(0);
         let mut rows: Vec<Vec<PCell>> = Vec::new();
+        let mut row_keys: Vec<String> = Vec::new();
         let mut max_cols = 0u32;
         for tr in child_els(tbl, NS_HP, "tr") {
             let mut row = Vec::new();
@@ -605,6 +637,7 @@ impl<'x, 'h> Parser<'x, 'h> {
                 max_cols = max_cols.max(cell.col + cell.col_span);
                 row.push(cell);
             }
+            row_keys.push(xml.key(tr).ok_or("row without anchor")?.to_string());
             rows.push(row);
         }
         let col_count = declared_cols.unwrap_or(max_cols);
@@ -630,6 +663,9 @@ impl<'x, 'h> Parser<'x, 'h> {
             host_cache: None,
             host_shape: None,
             sz_key,
+            tbl_key: key.clone(),
+            row_keys,
+            height_hu,
             widths_hu: widths.into_iter().map(|w| w.unwrap_or(0)).collect(),
             rows,
         }))
@@ -645,7 +681,9 @@ impl<'x, 'h> Parser<'x, 'h> {
         let row_span = span.and_then(|s| xml.attr_u32(s, "rowSpan")).unwrap_or(1).max(1);
         let size = child_el(tc, NS_HP, "cellSz").ok_or_else(|| format!("cell {key} has no hp:cellSz"))?;
         let width_hu = xml.attr_i64(size, "width").unwrap_or(0);
+        let height_hu = xml.attr_i64(size, "height").unwrap_or(0);
         let width_key = xml.key(size).ok_or("cellSz without anchor")?.to_string();
+        let span_key = span.and_then(|s| xml.key(s)).map(str::to_string);
         for child in tc.children() {
             if child.is_element()
                 && !is_el(child, NS_HP, "subList")
@@ -673,7 +711,31 @@ impl<'x, 'h> Parser<'x, 'h> {
                 }
             }
         }
-        Ok(PCell { id: node_id(&self.part, &key), col, col_span, row_span, width_hu, width_key, blocks })
+        let start = xml.span(tc).0;
+        let within = |node: XNode<'x, 'x>| -> (usize, usize) {
+            let (s, e) = xml.span(node);
+            (s - start, e - start)
+        };
+        let addr_at = addr.map(&within);
+        let span_at = span.map(&within);
+        let size_at = within(size);
+        let addr_key = addr.and_then(|a| xml.key(a)).map(str::to_string);
+        let raw = xml.raw(tc).to_string();
+        let border_fill = xml.attr_u32(tc, "borderFillIDRef");
+        let fill = border_fill.and_then(|id| self.header.border_fill_faces.get(&id).cloned());
+        let vertical_align = child_el(tc, NS_HP, "subList").and_then(|list| list.attribute("vertAlign")).and_then(|v| match v {
+            "CENTER" => Some("center".to_string()),
+            "BOTTOM" => Some("bottom".to_string()),
+            _ => None,
+        });
+        // `hasMargin="0"`: the cell uses the table's margins, and its `cellMargin` element only repeats them.
+        let margin = |side: &str| child_el(tc, NS_HP, "cellMargin").and_then(|m| m.attribute(side)).and_then(|v| v.parse::<i64>().ok()).map(|hu| hu * EMU_PER_HWPUNIT);
+        let padding = if xml.attr_u32(tc, "hasMargin") == Some(1) {
+            CellPadding { top: margin("top"), right: margin("right"), bottom: margin("bottom"), left: margin("left") }
+        } else {
+            CellPadding::default()
+        };
+        Ok(PCell { id: node_id(&self.part, &key), col, col_span, row_span, width_hu, height_hu, width_key, key, span_key, blocks, addr_key, raw, addr_at, span_at, size_at, border_fill, fill, vertical_align, padding })
     }
 }
 
@@ -830,12 +892,13 @@ pub fn parse_section<'x>(xml: &'x Xml<'x>, part: &str, header: &PHeader, bins: &
         .ok_or_else(|| format!("{part}: section has no hp:pagePr"))?;
     let margin = child_el(pagepr, NS_HP, "margin");
     let g = |n: Option<XNode<'x, 'x>>, a: &str| n.and_then(|n| xml.attr_i64(n, a)).unwrap_or(0);
-    let setup = PageSetup {
+    let setup = PageSetup { section_break: Default::default(), columns: Default::default(), 
         size: Size { width: g(Some(pagepr), "width") * EMU_PER_HWPUNIT, height: g(Some(pagepr), "height") * EMU_PER_HWPUNIT },
-        margin_left: g(margin, "left") * EMU_PER_HWPUNIT,
-        margin_top: g(margin, "top") * EMU_PER_HWPUNIT,
+        margin_left: (g(margin, "left") + g(margin, "gutter")) * EMU_PER_HWPUNIT,
+        // The body starts below the header distance, as the HWP projection does (hwp/src/project.rs, page_setup).
+        margin_top: (g(margin, "top") + g(margin, "header")) * EMU_PER_HWPUNIT,
         margin_right: g(margin, "right") * EMU_PER_HWPUNIT,
-        margin_bottom: g(margin, "bottom") * EMU_PER_HWPUNIT,
+        margin_bottom: (g(margin, "bottom") + g(margin, "footer")) * EMU_PER_HWPUNIT,
     };
     let page_key = xml.key(pagepr).ok_or("pagePr without anchor")?.to_string();
     let margin_key = margin.and_then(|m| xml.key(m).map(str::to_string));
@@ -893,12 +956,17 @@ pub fn flow_block(block: &PBlock) -> FlowBlock {
     }
 }
 
+/// Id of the run at `index` of the paragraph `para_id` in the flow model (`flow_paragraph`).
+pub fn flow_run_id(para_id: &str, index: usize) -> String {
+    format!("{para_id}#r{index}")
+}
+
 pub fn flow_paragraph(p: &PPara) -> Paragraph {
     let runs = p
         .runs
         .iter()
         .enumerate()
-        .map(|(i, r)| TextRun { id: format!("{}#r{i}", p.id), ..r.clone() })
+        .map(|(i, r)| TextRun { id: flow_run_id(&p.id, i), ..r.clone() })
         .collect();
     Paragraph { id: p.id.clone(), runs, style_ref: p.style_ref.clone(), format: p.format.clone() }
 }
@@ -909,7 +977,7 @@ pub fn flow_table(t: &PTable) -> Table {
         .iter()
         .map(|row| {
             row.iter()
-                .map(|c| TableCell {
+                .map(|c| TableCell { fill: c.fill.clone(), vertical_align: c.vertical_align.clone(), padding: c.padding.clone(), 
                     id: c.id.clone(),
                     blocks: c.blocks.iter().map(flow_block).collect(),
                     column_span: c.col_span,

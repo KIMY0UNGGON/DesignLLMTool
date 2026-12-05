@@ -252,22 +252,45 @@ pub(super) fn show_message_box(text: &str) {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::process::ExitStatusExt;
+
+    /// The status of a child that ended with exit code `code`.
+    fn exited(code: u32) -> ExitStatus {
+        #[cfg(windows)]
+        {
+            std::os::windows::process::ExitStatusExt::from_raw(code)
+        }
+        // Unix: a wait status, whose exit code is the second byte.
+        #[cfg(unix)]
+        {
+            std::os::unix::process::ExitStatusExt::from_raw((code as i32) << 8)
+        }
+    }
 
     #[test]
+    #[cfg(windows)]
     fn an_ntstatus_exit_is_shown_in_hex_and_a_small_exit_in_decimal() {
-        assert_eq!(reason(ExitStatus::from_raw(0xC000_0005), ""), "0xC0000005");
-        assert_eq!(reason(ExitStatus::from_raw(1), "  \n"), "1");
+        assert_eq!(reason(exited(0xC000_0005), ""), "0xC0000005");
+        assert_eq!(reason(exited(1), "  \n"), "1");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_signal_is_shown_by_its_number_and_a_small_exit_in_decimal() {
+        use std::os::unix::process::ExitStatusExt;
+        // Wait status 11: ended by signal 11 (SIGSEGV), so there is no exit code.
+        let text = reason(ExitStatus::from_raw(11), "");
+        assert!(text.starts_with("signal: 11"), "{text}");
+        assert_eq!(reason(exited(1), "  \n"), "1");
     }
 
     #[test]
     fn the_message_of_a_structured_child_error_follows_the_code() {
         let stderr = serde_json::to_string(&DltError::new(ErrorCode::Unavailable, "Painter error")).unwrap();
-        assert_eq!(reason(ExitStatus::from_raw(1), &stderr), "1\nPainter error");
-        assert_eq!(reason(ExitStatus::from_raw(1), "plain text\n"), "1\nplain text");
+        assert_eq!(reason(exited(1), &stderr), "1\nPainter error");
+        assert_eq!(reason(exited(1), "plain text\n"), "1\nplain text");
     }
 
     #[test]
@@ -276,7 +299,8 @@ mod tests {
         assert!(text.starts_with("그래픽 드라이버(OpenGL)를 열 수 없어"), "{text}");
         assert!(text.contains("드라이버를 최신으로 갱신") && text.ends_with("오류 코드: 0xC0000005"), "{text}");
         let text = message(&[(Renderer::WgpuWarp, "1".into())]);
-        assert!(text.starts_with("그래픽 드라이버(DirectX 12)를 열 수 없어") && text.ends_with("오류 코드: 1"), "{text}");
+        let native = format!("그래픽 드라이버({})를 열 수 없어", renderer::NATIVE_API);
+        assert!(text.starts_with(&native) && text.ends_with("오류 코드: 1"), "{text}");
     }
 
     #[test]
@@ -287,11 +311,13 @@ mod tests {
             (Renderer::WgpuWarp, "1\nNo adapter".to_owned()),
         ];
         let text = message(&failures);
-        assert!(text.starts_with("그래픽 드라이버(OpenGL·DirectX 12)를 열 수 없어"), "{text}");
-        assert!(
-            text.ends_with("오류 코드:\nOpenGL: 0xC0000005\nDirectX 12: 시간 초과(10초)\nDirectX 12 WARP: 1\nNo adapter"),
-            "{text}"
+        assert!(text.starts_with(&format!("그래픽 드라이버(OpenGL·{})를 열 수 없어", renderer::NATIVE_API)), "{text}");
+        let codes = format!(
+            "오류 코드:\nOpenGL: 0xC0000005\n{}: 시간 초과(10초)\n{}: 1\nNo adapter",
+            Renderer::Wgpu.api_name(),
+            Renderer::WgpuWarp.api_name()
         );
+        assert!(text.ends_with(&codes), "{text}");
     }
 
     #[test]

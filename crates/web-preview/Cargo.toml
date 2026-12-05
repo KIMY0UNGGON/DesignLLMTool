@@ -11,9 +11,14 @@ publish = false
 [dependencies]
 # base64 0.22.1 (MIT OR Apache-2.0, MSRV 1.48; already in Cargo.lock) decodes the bounded WebView2 PNG message.
 base64 = "=0.22.1"
+# X6: the served copy of an HTML file (source ids on its elements). canvas dev-depends on this crate on Windows (its WebView2
+# test), which is a test-only cycle that Cargo allows.
+designllm-canvas.workspace = true
 designllm-contracts.workspace = true
 # Existing workspace SHA-256 dependency (already locked); hashes bounded video input incrementally with cancel checks.
 sha2.workspace = true
+# X6: the control frames and the page messages of the edit mode are JSON objects.
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Features added by task 33 (A19) on the same windows 0.62.2 crate: no new crate, MSRV and license unchanged, nothing
@@ -31,6 +36,7 @@ windows = { version = "0.62", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
 ] }
 webview2-com = "0.39"
 

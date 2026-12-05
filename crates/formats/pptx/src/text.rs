@@ -42,15 +42,133 @@ impl Unit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParaProps {
     pub align: String,
+    /// `spcBef` in EMU. Zero when the spacing is a percentage (`space_before_pct`).
     pub space_before: i64,
     pub space_after: i64,
+    /// `spcBef` / `spcAft` as whole percent of the line (`spcPct`). Zero when the spacing is in points.
+    pub space_before_pct: u32,
+    pub space_after_pct: u32,
+    /// `lnSpc/spcPct` in whole percent (100 = single).
     pub line_spacing_pct: u32,
+    /// `lnSpc/spcPts` in EMU. Zero when the line spacing is a percentage (`line_spacing_pct`).
+    pub line_spacing_pts: i64,
+    /// `marL`, `indent`, and `marR` in EMU, resolved through the list styles.
+    pub left_indent: i64,
+    pub indent: i64,
+    pub right_indent: i64,
+    /// The bullet or number, resolved through the list styles. `None` = no bullet.
+    pub list: Option<designllm_contracts::ParagraphList>,
+    /// `buClr` as `#RRGGBB`, resolved with the theme. `None` = the text colour.
+    pub bullet_color: Option<String>,
+    /// `buFont/@typeface`. `None` = the font of the first run.
+    pub bullet_font: Option<String>,
+    /// `buSzPct` in whole percent of the text size. `None` = 100%.
+    pub bullet_size_pct: Option<u32>,
+    /// `buAutoNum/@startAt`. `None` = 1.
+    pub start_at: Option<u32>,
 }
 
 impl Default for ParaProps {
     fn default() -> Self {
-        Self { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100 }
+        Self {
+            align: "left".into(),
+            space_before: 0,
+            space_after: 0,
+            space_before_pct: 0,
+            space_after_pct: 0,
+            line_spacing_pct: 100,
+            line_spacing_pts: 0,
+            left_indent: 0,
+            indent: 0,
+            right_indent: 0,
+            list: None,
+            bullet_color: None,
+            bullet_font: None,
+            bullet_size_pct: None,
+            start_at: None,
+        }
     }
+}
+
+/// The numbering schemes of `a:buAutoNum/@type` that a numbered list uses.
+pub const NUMBERING_SCHEMES: [&str; 16] = [
+    "arabicPeriod", "arabicParenR", "arabicParenBoth", "arabicPlain", "alphaLcPeriod", "alphaUcPeriod", "alphaLcParenR",
+    "alphaUcParenR", "alphaLcParenBoth", "alphaUcParenBoth", "romanLcPeriod", "romanUcPeriod", "romanLcParenR",
+    "romanUcParenR", "romanLcParenBoth", "romanUcParenBoth",
+];
+
+/// Wingdings codes that PowerPoint's bullet gallery uses, and the Unicode characters they show.
+const WINGDINGS_GLYPHS: [(u32, char); 7] = [
+    (0x6C, '\u{25CF}'), (0x6E, '\u{25A0}'), (0x71, '\u{2751}'), (0x76, '\u{2756}'), (0xA7, '\u{25AA}'), (0xD8, '\u{27A2}'), (0xFC, '\u{2713}'),
+];
+
+/// The Symbol code of the round bullet and the character it shows.
+const SYMBOL_GLYPHS: [(u32, char); 1] = [(0xB7, '\u{2022}')];
+
+/// The character a bullet draws. A bullet in the Symbol or Wingdings font stores a code of that font, either as the
+/// character itself or in the private use area (U+F020 to U+F0FF). Codes in [`WINGDINGS_GLYPHS`] and [`SYMBOL_GLYPHS`]
+/// map to the character PowerPoint shows; any other marker is drawn as written.
+pub fn bullet_glyph(font: Option<&str>, marker: &str) -> String {
+    let Some(font) = font.filter(|face| is_symbol_font(face)) else { return marker.to_string() };
+    let mut chars = marker.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else { return marker.to_string() };
+    let code = match ch as u32 {
+        0xF020..=0xF0FF => ch as u32 - 0xF000,
+        0x20..=0xFF => ch as u32,
+        _ => return marker.to_string(),
+    };
+    let table: &[(u32, char)] = if font.to_ascii_lowercase().starts_with("wingdings") { &WINGDINGS_GLYPHS } else { &SYMBOL_GLYPHS };
+    table.iter().find(|(from, _)| *from == code).map(|(_, glyph)| glyph.to_string()).unwrap_or_else(|| marker.to_string())
+}
+
+/// Whether a bullet font is a symbol font whose codes [`bullet_glyph`] maps: Wingdings and its variants, or Symbol.
+pub fn is_symbol_font(font: &str) -> bool {
+    let lower = font.to_ascii_lowercase();
+    lower.starts_with("wingdings") || lower == "symbol"
+}
+
+/// The marker a numbering scheme shows for number `n` (from 1), such as `2.`, `b)`, or `(iv)`. A scheme outside
+/// [`NUMBERING_SCHEMES`] numbers as `arabicPeriod`.
+pub fn number_marker(scheme: &str, n: u32) -> String {
+    let n = n.max(1);
+    let alpha = |upper: bool| {
+        let base = if upper { b'A' } else { b'a' };
+        let letter = char::from(base + ((n - 1) % 26) as u8);
+        letter.to_string().repeat(((n - 1) / 26 + 1) as usize)
+    };
+    let roman = |upper: bool| {
+        const TABLE: [(u32, &str); 13] = [
+            (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"), (50, "l"), (40, "xl"), (10, "x"),
+            (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+        ];
+        let (mut rest, mut out) = (n, String::new());
+        for (value, digits) in TABLE {
+            while rest >= value {
+                out.push_str(digits);
+                rest -= value;
+            }
+        }
+        if upper { out.to_uppercase() } else { out }
+    };
+    let (body, wrap) = match scheme {
+        "arabicParenR" => (n.to_string(), (String::new(), ")")),
+        "arabicParenBoth" => (n.to_string(), ("(".into(), ")")),
+        "arabicPlain" => (n.to_string(), (String::new(), "")),
+        "alphaLcPeriod" => (alpha(false), (String::new(), ".")),
+        "alphaUcPeriod" => (alpha(true), (String::new(), ".")),
+        "alphaLcParenR" => (alpha(false), (String::new(), ")")),
+        "alphaUcParenR" => (alpha(true), (String::new(), ")")),
+        "alphaLcParenBoth" => (alpha(false), ("(".into(), ")")),
+        "alphaUcParenBoth" => (alpha(true), ("(".into(), ")")),
+        "romanLcPeriod" => (roman(false), (String::new(), ".")),
+        "romanUcPeriod" => (roman(true), (String::new(), ".")),
+        "romanLcParenR" => (roman(false), (String::new(), ")")),
+        "romanUcParenR" => (roman(true), (String::new(), ")")),
+        "romanLcParenBoth" => (roman(false), ("(".into(), ")")),
+        "romanUcParenBoth" => (roman(true), ("(".into(), ")")),
+        _ => (n.to_string(), (String::new(), ".")),
+    };
+    format!("{}{body}{}", wrap.0, wrap.1)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -243,6 +361,66 @@ impl RichText {
 
     /// Applies a font patch to characters in flat positions `start..end`. Protected units in the range
     /// are refused, so a reported style never differs from the saved one.
+    /// Replaces the whole text, as `set_text` does. Paragraphs pair by position, as the writer pairs them: paragraph `i`
+    /// takes the props of old paragraph `i`, and an extra paragraph takes those of the last old paragraph. A new character
+    /// that matches an old character of the same paragraph takes that character's full style. An unmatched one takes the
+    /// nearest matched one before it, or after it. A paragraph with no match takes the style of the first character of its
+    /// source paragraph, so the saved run and paragraph properties match this model.
+    pub fn set_text(&mut self, text: &str) -> DltResult<()> {
+        self.set_text_with_fallback(text, &Style::default())
+    }
+
+    /// `set_text`, where text with no character to take a style from (an empty placeholder, for one) takes `fallback`,
+    /// the style the node already shows. The default style of the model would write a different size, colour and face.
+    pub fn set_text_with_fallback(&mut self, text: &str, fallback: &Style) -> DltResult<()> {
+        let source: Vec<Para> = self.paragraphs.clone();
+        let end = self.flat_len();
+        self.replace(0, end, text, Some(fallback.clone()))?;
+        let Some(last) = source.len().checked_sub(1) else {
+            return Ok(());
+        };
+        for (index, para) in self.paragraphs.iter_mut().enumerate() {
+            let src = &source[index.min(last)];
+            para.props = src.props.clone();
+            let old = &src.units;
+            let mapping = crate::writer::match_units(old, &para.units);
+            let mut styles: Vec<Option<Style>> = mapping
+                .iter()
+                .copied()
+                .map(|matched| match matched.and_then(|j| old.get(j)) {
+                    Some(Unit::Char { style, .. }) => Some(style.clone()),
+                    _ => None,
+                })
+                .collect();
+            let mut nearest: Option<Style> = None;
+            for slot in styles.iter_mut() {
+                match slot {
+                    Some(style) => nearest = Some(style.clone()),
+                    None => *slot = nearest.clone(),
+                }
+            }
+            let mut nearest: Option<Style> = None;
+            for slot in styles.iter_mut().rev() {
+                match slot {
+                    Some(style) => nearest = Some(style.clone()),
+                    None => *slot = nearest.clone(),
+                }
+            }
+            let first = old.iter().find_map(|unit| match unit {
+                Unit::Char { style, .. } => Some(style.clone()),
+                _ => None,
+            });
+            for (unit, chosen) in para.units.iter_mut().zip(styles) {
+                if let Unit::Char { style: target, .. } = unit {
+                    if let Some(chosen) = chosen.or_else(|| first.clone()) {
+                        *target = chosen;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn restyle(&mut self, start: usize, end: usize, patch: &StylePatch) -> DltResult<()> {
         // Refused before the runs change: `apply` would store a v1.2 value that the saved runs cannot hold.
         crate::guard::check_patch(patch, "in text formatting", None)?;
@@ -313,7 +491,18 @@ fn props_of(map: &ParagraphMap) -> ParaProps {
         align: map.align.clone(),
         space_before: map.space_before,
         space_after: map.space_after,
+        space_before_pct: map.space_before_pct,
+        space_after_pct: map.space_after_pct,
         line_spacing_pct: map.line_spacing_pct,
+        line_spacing_pts: map.line_spacing_pts,
+        left_indent: map.left_indent,
+        indent: map.indent,
+        right_indent: map.right_indent,
+        list: map.list.clone(),
+        bullet_color: map.bullet_color.clone(),
+        bullet_font: map.bullet_font.clone(),
+        bullet_size_pct: map.bullet_size_pct,
+        start_at: map.start_at,
     }
 }
 
@@ -342,7 +531,18 @@ fn map_of(para: &Para) -> ParagraphMap {
         align: para.props.align.clone(),
         space_before: para.props.space_before,
         space_after: para.props.space_after,
+        space_before_pct: para.props.space_before_pct,
+        space_after_pct: para.props.space_after_pct,
         line_spacing_pct: para.props.line_spacing_pct,
+        line_spacing_pts: para.props.line_spacing_pts,
+        left_indent: para.props.left_indent,
+        indent: para.props.indent,
+        right_indent: para.props.right_indent,
+        list: para.props.list.clone(),
+        bullet_color: para.props.bullet_color.clone(),
+        bullet_font: para.props.bullet_font.clone(),
+        bullet_size_pct: para.props.bullet_size_pct,
+        start_at: para.props.start_at,
         segments,
     }
 }
@@ -371,6 +571,19 @@ mod tests {
     use super::*;
     use crate::theme::run_style;
 
+    #[test]
+    fn bullet_glyph_maps_symbol_and_wingdings_codes_to_the_characters_powerpoint_shows() {
+        assert_eq!(bullet_glyph(Some("Wingdings"), "\u{F06C}"), "\u{25CF}");
+        assert_eq!(bullet_glyph(Some("Wingdings"), "l"), "\u{25CF}");
+        assert_eq!(bullet_glyph(Some("Wingdings"), "\u{F0FC}"), "\u{2713}");
+        assert_eq!(bullet_glyph(Some("Symbol"), "\u{F0B7}"), "\u{2022}");
+        assert_eq!(bullet_glyph(Some("Symbol"), "\u{B7}"), "\u{2022}");
+        // A font without a mapping, a code without a mapping, and no font all draw the marker as written.
+        assert_eq!(bullet_glyph(Some("Arial"), "\u{F0B7}"), "\u{F0B7}");
+        assert_eq!(bullet_glyph(Some("Wingdings"), "\u{F0AB}"), "\u{F0AB}");
+        assert_eq!(bullet_glyph(None, "\u{F0B7}"), "\u{F0B7}");
+    }
+
     fn plain_style() -> Style {
         run_style("Arial".into(), 1800 * 127, "#000000".into(), false, false, "left")
     }
@@ -385,7 +598,7 @@ mod tests {
             align: "center".into(),
             space_before: 0,
             space_after: 0,
-            line_spacing_pct: 100,
+            line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
             segments: vec![
                 SegmentMap::Run { chars: 2, style: plain_style() },
                 SegmentMap::Break,
@@ -407,7 +620,7 @@ mod tests {
             align: "left".into(),
             space_before: 0,
             space_after: 0,
-            line_spacing_pct: 100,
+            line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
             segments: vec![SegmentMap::Run { chars: 5, style: plain_style() }],
         }];
         assert_eq!(RichText::from_parts("abc", &maps).unwrap_err().code, ErrorCode::IntegrityError);
@@ -422,7 +635,7 @@ mod tests {
                 align: "left".into(),
                 space_before: 0,
                 space_after: 0,
-                line_spacing_pct: 100,
+                line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
                 segments: vec![SegmentMap::Run { chars: 1, style: plain_style() }, SegmentMap::Run { chars: 1, style: bold_style() }],
             }],
         )
@@ -441,7 +654,7 @@ mod tests {
                 align: "left".into(),
                 space_before: 0,
                 space_after: 0,
-                line_spacing_pct: 100,
+                line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
                 segments: vec![
                     SegmentMap::Run { chars: 1, style: plain_style() },
                     SegmentMap::Atom { element: "fld".into(), display: "1".into(), style: plain_style() },
@@ -464,7 +677,7 @@ mod tests {
                 align: "right".into(),
                 space_before: 0,
                 space_after: 0,
-                line_spacing_pct: 100,
+                line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
                 segments: vec![SegmentMap::Run { chars: 2, style: plain_style() }],
             }],
         )
@@ -486,7 +699,7 @@ mod tests {
                 align: "left".into(),
                 space_before: 0,
                 space_after: 0,
-                line_spacing_pct: 100,
+                line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
                 segments: vec![SegmentMap::Run { chars: 4, style: plain_style() }],
             }],
         )
@@ -503,8 +716,8 @@ mod tests {
         let rich = RichText::from_parts(
             "x\ne\u{0301}yz",
             &[
-                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, segments: vec![SegmentMap::Run { chars: 1, style: plain_style() }] },
-                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, segments: vec![SegmentMap::Run { chars: 4, style: plain_style() }] },
+                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None, segments: vec![SegmentMap::Run { chars: 1, style: plain_style() }] },
+                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None, segments: vec![SegmentMap::Run { chars: 4, style: plain_style() }] },
             ],
         )
         .unwrap();
@@ -512,5 +725,97 @@ mod tests {
         let (start, end) = rich.flat_range(1, 1, 2).unwrap();
         assert_eq!((start, end), (4, 5), "units: x=0, separator=1, e=2, combining=3, y=4");
         assert!(rich.flat_range(1, 2, 1).is_err());
+    }
+
+    #[test]
+    fn set_text_keeps_the_underline_of_the_paragraph_whose_text_it_replaces() {
+        let plain = Style::default();
+        let underlined = Style { underline: Some(true), ..Style::default() };
+        let run = |text: &str, style: &Style| text.chars().map(|ch| Unit::Char { ch, style: style.clone() }).collect::<Vec<Unit>>();
+        let mut rich = RichText {
+            paragraphs: vec![
+                Para { props: ParaProps::default(), units: run("Area", &plain) },
+                Para { props: ParaProps::default(), units: run("Underlined and struck", &underlined) },
+            ],
+        };
+        rich.set_text("Area changed\nUnderlined changed").unwrap();
+        assert_eq!(rich.paragraphs.len(), 2);
+        let underline_of = |para: &Para| {
+            para.units
+                .iter()
+                .filter_map(|unit| match unit {
+                    Unit::Char { style, .. } => Some(style.underline),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(underline_of(&rich.paragraphs[0]).iter().all(|u| *u == None), "{:?}", rich.paragraphs[0]);
+        assert!(underline_of(&rich.paragraphs[1]).iter().all(|u| *u == Some(true)), "{:?}", rich.paragraphs[1]);
+    }
+
+    #[test]
+    fn set_text_gives_each_paragraph_the_props_and_style_of_the_paragraph_it_aligns_with() {
+        let black = Style { color: "#000000".into(), ..Style::default() };
+        let red = Style { color: "#C00000".into(), ..Style::default() };
+        let run = |text: &str, style: &Style| text.chars().map(|ch| Unit::Char { ch, style: style.clone() }).collect::<Vec<Unit>>();
+        let centred = ParaProps { align: "center".into(), ..ParaProps::default() };
+        let mut rich = RichText {
+            paragraphs: vec![
+                Para { props: centred.clone(), units: run("Title", &red) },
+                Para { props: ParaProps::default(), units: run("Body", &black) },
+            ],
+        };
+        rich.set_text("New title\nNew body text\nThird line").unwrap();
+        assert_eq!(rich.paragraphs.len(), 3);
+        let colours = |para: &Para| {
+            para.units
+                .iter()
+                .filter_map(|unit| match unit {
+                    Unit::Char { style, .. } => Some(style.color.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<String>>()
+                .into_iter()
+                .collect::<Vec<String>>()
+        };
+        assert_eq!(rich.paragraphs[0].props, centred);
+        assert_eq!(colours(&rich.paragraphs[0]), vec!["#C00000".to_string()]);
+        assert_eq!(rich.paragraphs[1].props, ParaProps::default());
+        assert_eq!(colours(&rich.paragraphs[1]), vec!["#000000".to_string()]);
+        assert_eq!(rich.paragraphs[2].props, ParaProps::default());
+        assert_eq!(colours(&rich.paragraphs[2]), vec!["#000000".to_string()]);
+    }
+
+    #[test]
+    fn set_text_on_an_empty_paragraph_takes_the_fallback_style() {
+        let fallback = Style { font_size: 28, color: "#000000".into(), ..Style::default() };
+        let mut rich = RichText { paragraphs: vec![Para { props: ParaProps::default(), units: vec![] }] };
+        rich.set_text_with_fallback("Typed", &fallback).unwrap();
+        let styles: Vec<Style> = rich.paragraphs[0]
+            .units
+            .iter()
+            .filter_map(|unit| match unit {
+                Unit::Char { style, .. } => Some(style.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(styles.len(), 5);
+        assert!(styles.iter().all(|style| style.font_size == 28 && style.color == "#000000"));
+    }
+}
+
+#[cfg(test)]
+mod number_marker_tests {
+    use super::number_marker;
+
+    #[test]
+    fn schemes_format_their_numbers() {
+        assert_eq!(number_marker("arabicPeriod", 12), "12.");
+        assert_eq!(number_marker("arabicParenBoth", 3), "(3)");
+        assert_eq!(number_marker("alphaLcPeriod", 1), "a.");
+        assert_eq!(number_marker("alphaUcParenR", 27), "AA)");
+        assert_eq!(number_marker("romanLcPeriod", 4), "iv.");
+        assert_eq!(number_marker("romanUcParenR", 1994), "MCMXCIV)");
+        assert_eq!(number_marker("notAScheme", 2), "2.");
     }
 }

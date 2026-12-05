@@ -52,9 +52,17 @@ mod canvas_find;
 #[cfg(test)] mod undo_selection_tests;
 mod page_sections;
 mod print_range;
+mod print_preview;
+#[cfg(test)] mod workbook_page_tests;
+#[cfg(test)] mod workbook_cf_tests;
 mod page_guides;
 mod chrome;
+mod ribbon;
 mod data_sheet;
+mod workbook;
+mod office_objects;
+mod replace_all;
+#[cfg(test)] mod office_edit_tests;
 mod dispatch;
 mod design_themes;
 mod figure_tools;
@@ -99,6 +107,7 @@ mod drag;
 mod edit_fields;
 mod events;
 mod agent_follow;
+mod live_view;
 #[cfg(test)] mod agent_follow_tests;
 mod held_edit;
 mod host_link;
@@ -275,6 +284,7 @@ pub struct DesktopApp {
     view_id: String,
     open_path: String,
     save_path: String,
+    saved_files: std::collections::HashMap<String, (String, String)>,
     export_path: String,
     export_format: String,
     /// The GUI exports waiting for a reply, by the ticket of their dry run or write: each reply settles its own request, so
@@ -369,9 +379,14 @@ pub struct DesktopApp {
     language: crate::i18n::Language,
     /// The output profile and DPI chosen per Figure, as kept in the GUI settings (`settings::FigureOutput`).
     figure_outputs: std::collections::BTreeMap<String, settings::FigureOutput>,
+    /// The dock tab last picked per side and artifact kind (`left.canvas` → `ai`, `right.slides` → `properties`), as kept in
+    /// the GUI settings (`settings::GuiSettings::dock_tabs`). A document of that kind opens on the remembered tab.
+    dock_tabs: std::collections::BTreeMap<String, String>,
     /// The DPI picked in the open export popover: it stays the popover's until its export is sent (`file.export` then sets
     /// the view's), and closing the popover drops it.
     export_dpi_draft: Option<u32>,
+    /// The field the next find/replace popover opens on (`edit.find`, `edit.replace`). The popover takes it when drawn.
+    find_replace_focus: Option<replace_all::FindField>,
     /// This window's settings changes not written yet (`settings::SettingsChanges`).
     settings_changes: settings::SettingsChanges,
     /// A notice for a document, from a reply handled while another document was shown: shown when it is shown again.
@@ -401,6 +416,7 @@ pub struct DesktopApp {
     last_job_poll: Instant,
     last_event_seq: u64,
     agent_follow: agent_follow::AgentFollow,
+    live: live_view::LiveView,
     last_event_poll: Instant,
     smoke_started: Instant,
     smoke_frames: u32,
@@ -425,6 +441,8 @@ pub struct DesktopApp {
     select_after_commit_guard: Option<SelectionRestoreGuard>,
     drag: Option<DragState>,
     next_drag_token: u64,
+    office_editor: Option<office_objects::Editor>,
+    workbook_grids: std::collections::HashMap<String, workbook::GridState>,
     dataset_edit: Option<DatasetCellEdit>,
     csv_path: String,
     pdf_path: String,
@@ -443,7 +461,6 @@ pub struct DesktopApp {
     active_web_path: Option<String>,
     parent_hwnd: Option<isize>,
     web_preview_child: Option<Child>,
-    web_preview_run: Option<web_preview::PreviewRun>,
     web_preview_state: web_preview::PreviewState,
     #[cfg(test)]
     fake_preview_command: Option<Command>,
@@ -545,6 +562,7 @@ impl DesktopApp {
             view_id: new_id(),
             open_path: String::new(),
             save_path: String::new(),
+            saved_files: Default::default(),
             export_path: String::new(),
             export_format: "pdf".into(),
             pending_exports: HashMap::new(),
@@ -616,8 +634,10 @@ impl DesktopApp {
             ai_effort: "high".into(),
             language: crate::i18n::Language::Korean,
             figure_outputs: Default::default(),
+            dock_tabs: Default::default(),
             settings_changes: Default::default(),
             export_dpi_draft: None,
+            find_replace_focus: None,
             figure_notices: HashMap::new(),
             runner_models: Default::default(),
             job: None,
@@ -631,6 +651,7 @@ impl DesktopApp {
             last_job_poll: Instant::now(),
             last_event_seq: 0,
             agent_follow: agent_follow::AgentFollow::default(),
+            live: live_view::LiveView::default(),
             last_event_poll: Instant::now(),
             smoke_started: Instant::now(),
             smoke_frames: 0,
@@ -649,6 +670,8 @@ impl DesktopApp {
             select_after_commit_guard: None,
             drag: None,
             next_drag_token: 1,
+            office_editor: None,
+            workbook_grids: Default::default(),
             dataset_edit: None,
             csv_path: String::new(),
             pdf_path: String::new(),
@@ -665,7 +688,6 @@ impl DesktopApp {
             active_web_path: None,
             parent_hwnd: None,
             web_preview_child: None,
-            web_preview_run: None,
             web_preview_state: Default::default(),
             #[cfg(test)]
             fake_preview_command: None,
@@ -801,7 +823,6 @@ impl DesktopApp {
                     || (method == "artifact.save" && run.command_id == "file.save")
                     || (method == "artifact.export" && matches!(run.command_id.as_str(), "file.export" | "file.export_selection"))
                     || (method == "artifact.open" && run.command_id == "nav.open_file")
-                    || (method == "web.materialize" && run.command_id == "web.preview")
                     || (method == "artifact.create" && matches!(run.command_id.as_str(), "home.create" | "home.use_template"))
                     || method == "figure.dataset.edit" || action.prepares_figure_change()
                     || (method == "job.cancel" && run.command_id == "ai.cancel")
@@ -826,10 +847,13 @@ impl DesktopApp {
         }
         // The record of a job start is kept until its answer, so that an answer that leaves the outcome unknown can be repeated.
         let sent_start = (method == "job.start").then(|| figure_close::SentStart::of(&params)).flatten();
+        let live_call = self.run_context.as_ref().filter(|_| self.live.enabled && matches!(method, "changes.apply" | "selection.set"))
+            .map(|run| designllm_bridge::live_view::Activity::from_call(method, &run.actor, &params, &Value::Null));
         // The flow search reads only the page's scene, not its picture: its render.get gets no raw pixels (pixels.rs).
-        match self.rpc.call_with(ticket, method, params, !matches!(action, PendingAction::FlowFindPage { .. })) {
+        match self.rpc.call_with(ticket, method, params, !matches!(action, PendingAction::FlowFindPage { .. } | PendingAction::LivePage)) {
             Ok(()) => {
                 if let Some(request_id) = window_commit { self.remember_window_commit(request_id, ticket); }
+                if let Some(call) = live_call { self.live.commands.insert(ticket, call); }
                 let in_flight = self.pending.len();
                 if let Some(test) = self.ui_test.as_mut() {
                     test.perf.sent(ticket, method, in_flight);
@@ -1090,11 +1114,13 @@ impl eframe::App for DesktopApp {
             self.rpc.set_waker(ctx);
         }
         self.parent_hwnd = window_hwnd(frame);
+        self.return_focus_from_board(ctx);
         // Every text of the frame is drawn in the window's language (i18n.rs).
         crate::i18n::set_language(self.language);
         // A UI-test window times its frames (68f, perf.rs).
         let frame_started = self.ui_test.is_some().then(Instant::now);
         self.process_replies(ctx);
+        self.tick_live_view(ctx);
         self.resume_deferred_agent_revision();
         let replies_took = frame_started.map(|at| at.elapsed());
         self.expire_awaited_starts();
@@ -1159,6 +1185,8 @@ impl eframe::App for DesktopApp {
         if !self.host_lost() {
             self.publish_ui_if_due();
         }
+        #[cfg(windows)]
+        self.sync_web_surface(ctx);
         self.ui_screenshot_events(ctx);
         if let (Some(test), Some(started), Some(replies)) = (self.ui_test.as_mut(), frame_started, replies_took) {
             test.perf.frame(started, replies, started.elapsed());
@@ -1167,7 +1195,7 @@ impl eframe::App for DesktopApp {
         ctx.request_repaint_after(self.agent_repaint_interval());
         self.smoke_step(ctx);
 
-        if !self.pending.is_empty() || self.web_preview_run.is_some() || self.preview_focus_pending() || self.smoke_output.is_some() {
+        if !self.pending.is_empty() || self.web_preview_state.active() || self.smoke_output.is_some() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if self.has_video_poster_worker() {

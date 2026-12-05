@@ -8,13 +8,13 @@
 # target/package/DesignLLMTool-<version>-mcp-<os>-<arch>/. DESIGNLLM_RELEASE_URL replaces the download folder
 # (https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>). It checks that the executable starts and registers it as the
 # MCP server "designllm" with Claude Code, Codex CLI and AGY when they are installed. An existing "designllm" server that
-# runs another package of this clone (release/DesignLLMTool-*-mcp-*/DesignLLMTool or
-# target/package/DesignLLMTool-*-mcp-*/DesignLLMTool, such as the previous version after "git pull") with the same arguments
-# is replaced by this copy (for Claude Code only in its user settings): that is how an update reaches the clients. Any other
-# existing registration is never removed or changed: to register this copy, change or remove that entry where it is
-# defined (user or project settings), then run the script again. After each registration it reads the entry back and
-# counts it only when its command is this copy's executable. For Gemini CLI and other clients (Claude Desktop, Cursor,
-# VS Code) it prints the configuration to paste.
+# runs another package of this clone (release/DesignLLMTool-*-mcp-*/DesignLLMTool or target/package/DesignLLMTool-*-mcp-*/
+# DesignLLMTool, such as the previous version after "git pull") with the same arguments and no other settings is replaced
+# by this copy (for Claude Code only in its user settings), and put back if this copy is not registered: that is how an
+# update reaches the clients. Any other existing registration is never removed or changed: to register this copy, change
+# or remove that entry where it is defined (user or project settings), then run the script again. After each registration
+# it reads the entry back and counts it only when its command is this copy's executable. For Gemini CLI and other clients
+# (Claude Desktop, Cursor, VS Code) it prints the configuration to paste.
 #
 # Options:
 #   --project DIR   Existing folder. The workspace is kept in DIR/.designllm and saved files go to DIR/artifacts. Without
@@ -99,11 +99,11 @@ sha256_of() {
     fi
 }
 
-# Downloads the release package for this platform, checks its SHA-256 and unpacks it into release/. Returns 1 (and leaves
-# release/ unchanged) when any step fails.
+# Download and archive errors allow a source build. A local publication error must stop the install.
 download_package() {
     local tmp archive expected actual
-    tmp="$(mktemp -d)"
+    mkdir -p "$ROOT/release" || die "cannot create $ROOT/release"
+    tmp="$(mktemp -d "$ROOT/release/.install.XXXXXXXX")" || die "cannot stage the download under $ROOT/release"
     archive="$tmp/$PACKAGE_NAME.tar.gz"
     echo "Downloading $ARCHIVE_URL..."
     if ! fetch "$ARCHIVE_URL" "$archive" || ! fetch "$ARCHIVE_URL.sha256" "$archive.sha256"; then
@@ -122,13 +122,15 @@ download_package() {
         warn "the downloaded package holds files outside $PACKAGE_NAME/."
         rm -rf "$tmp"; return 1
     fi
-    if ! tar -xzf "$archive" -C "$tmp" || [ ! -x "$tmp/$PACKAGE_NAME/DesignLLMTool" ]; then
+    if ! tar -xzf "$archive" -C "$tmp" || [ ! -f "$tmp/$PACKAGE_NAME/DesignLLMTool" ] || [ ! -x "$tmp/$PACKAGE_NAME/DesignLLMTool" ]; then
         warn "the downloaded package could not be unpacked."
         rm -rf "$tmp"; return 1
     fi
-    mkdir -p "$ROOT/release"
-    rm -rf "${ROOT:?}/release/$PACKAGE_NAME"
-    mv "$tmp/$PACKAGE_NAME" "$ROOT/release/$PACKAGE_NAME"
+    # Move into the parent on the same filesystem. An existing nonempty package is preserved.
+    if ! mv "$tmp/$PACKAGE_NAME" "$ROOT/release/" || [ ! -f "$PACKAGED" ] || [ ! -x "$PACKAGED" ]; then
+        rm -rf "$tmp"
+        die "cannot publish $PACKAGE_NAME under $ROOT/release; check the existing destination and its permissions"
+    fi
     rm -rf "$tmp"
     echo "Unpacked $PACKAGE_NAME into release/."
 }
@@ -156,7 +158,7 @@ build_package() {
     done
 }
 
-if [ "$FORCE_BUILD" = 0 ] && [ -x "$PACKAGED" ]; then
+if [ "$FORCE_BUILD" = 0 ] && [ -f "$PACKAGED" ] && [ -x "$PACKAGED" ]; then
     EXE="$PACKAGED"
 elif [ "$FORCE_BUILD" = 0 ] && [ -x "$LOCAL_PACKAGE/DesignLLMTool" ]; then
     EXE="$LOCAL_PACKAGE/DesignLLMTool"
@@ -224,11 +226,12 @@ registration_state() {
     fi
     # AGY prints a table: a "NAME  TYPE  STATUS ..." header, then one row per server.
     output="$("$cli" mcp list 2>&1 | strip_ansi)" || code=$?
-    [ "$code" = 0 ] || { return; }
+    # Always status 0: the answer is STATE, and a failed status would stop the script (set -e).
+    [ "$code" = 0 ] || return 0
     local lines
     lines="$(printf '%s\n' "$output" | sed '/^[[:space:]]*$/d')"
     if [ "$(printf '%s\n' "$lines" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')" = "No MCP servers configured." ]; then STATE=absent; return; fi
-    printf '%s\n' "$lines" | head -n 1 | grep -Eq '^NAME[[:space:]]+TYPE[[:space:]]+STATUS([[:space:]]|$)' || { return; }
+    printf '%s\n' "$lines" | head -n 1 | grep -Eq '^NAME[[:space:]]+TYPE[[:space:]]+STATUS([[:space:]]|$)' || return 0
     if printf '%s\n' "$lines" | tail -n +2 | grep -Evq '^[^[:space:]]+[[:space:]]+(stdio|sse|http)[[:space:]]+(enabled|disabled)([[:space:]]|$)'; then
         return
     fi
@@ -237,21 +240,24 @@ registration_state() {
     if [ -n "$row" ]; then REGISTRATION_TEXT="$row"; STATE=present; else STATE=absent; fi
 }
 
-# Whether REGISTRATION_TEXT runs this copy with these arguments.
-runs_this_copy() {
-    local text="$REGISTRATION_TEXT" command args
+# Whether REGISTRATION_TEXT (with STATE present) runs command $1 with these arguments.
+runs_command() {
+    local exe="$1" text="$REGISTRATION_TEXT" command args
+    [ "$STATE" = "present" ] || return 1
     command="$(printf '%s\n' "$text" | sed -n 's/^[[:space:]]*[Cc]ommand:[[:space:]]*//p' | head -n 1 | sed 's/[[:space:]]*$//')"
     if [ -n "$command" ]; then
         args="$(printf '%s\n' "$text" | sed -n 's/^[[:space:]]*[Aa]rgs:[ ]\{0,1\}//p' | head -n 1)"
         command="${command#\"}"; command="${command%\"}"
-        [ "$command" = "$EXE" ] || return 1
+        [ "$command" = "$exe" ] || return 1
         [ "$args" = "$ARGS_TEXT" ]
         return
     fi
     local rest
     rest="$(printf '%s\n' "$text" | sed -En 's/^[^[:space:]]+[[:space:]]+(stdio|sse|http)[[:space:]]+(enabled|disabled)[[:space:]]+//p' | sed 's/[[:space:]]*$//')"
-    [ "$rest" = "$EXE $ARGS_TEXT" ]
+    [ "$rest" = "$exe $ARGS_TEXT" ]
 }
+
+runs_this_copy() { runs_command "$EXE"; }
 
 # Whether $1 starts with the executable of a package of this clone, $ROOT/release/DesignLLMTool-*-mcp-*/DesignLLMTool or
 # $ROOT/target/package/DesignLLMTool-*-mcp-*/DesignLLMTool (the package folder one path component), followed by nothing or
@@ -302,6 +308,71 @@ in_user_scope() {
     printf '%s\n' "$REGISTRATION_TEXT" | grep -Eiq '^[[:space:]]*Scope:[[:space:]]*User([[:space:]]|$)'
 }
 
+# Whether the entry of this clone in REGISTRATION_TEXT (OWN_EXE, from runs_own_package) holds nothing but its command and
+# these arguments, so that this script can write it again exactly: to update it, and to put it back when the update fails.
+# `mcp add` on these clients writes only a command and arguments, so anything else (environment variables, a timeout, a
+# disabled state, tool lists, or a line or key this script does not know) would be lost: such an entry is not replaced.
+# Values are only compared, never printed.
+entry_is_plain() {
+    local name="$1" first known line count=0
+    case "$name" in
+        # `claude mcp get`: two-space fields, with environment variables as four-space KEY=value lines under "Environment:".
+        claude) first="$SERVER_NAME:"; known='^(  (Scope|Status|Issue|Command|Args): .*|  Type: stdio|  Environment:|To remove this server, run: .*)$' ;;
+        # `codex mcp get`: "env: KEY=*****", "cwd: <folder>", "startup_timeout_sec: ..." and the like when they are set.
+        codex) first="$SERVER_NAME"; known='^(  (command|args|remove): .*|  enabled: true|  transport: stdio|  cwd: -|  env: -)$' ;;
+        *) agy_entry_is_plain; return ;;
+    esac
+    while IFS= read -r line; do
+        line="${line%$'\r'}"
+        [ -n "${line//[[:space:]]/}" ] || continue
+        if [ "$count" = 0 ]; then [ "$line" = "$first" ] || return 1; else [[ "$line" =~ $known ]] || return 1; fi
+        count=$((count + 1))
+    done <<< "$REGISTRATION_TEXT"
+    [ "$count" -ge 2 ]
+}
+
+# AGY lists no environment variables or other settings, so the entry is read from the file where AGY keeps its servers,
+# $HOME/.gemini/config/mcp_config.json, in the form AGY writes it (two-space indentation, one key or array item per line):
+# an enabled entry with only "command", "args" and "disabled": false, the same command and arguments as its row. Any other
+# form counts as other settings.
+agy_entry_is_plain() {
+    local file="$HOME/.gemini/config/mcp_config.json"
+    printf '%s\n' "$REGISTRATION_TEXT" | grep -Eq '^[^[:space:]]+[[:space:]]+stdio[[:space:]]+enabled[[:space:]]' || return 1
+    [ -f "$file" ] || return 1
+    NAME="$SERVER_NAME" COMMAND="$OWN_EXE" ARGS="$(printf '%s\n' "${SERVER_ARGS[@]}")" awk '
+        function fail() { bad = 1; exit }
+        { sub(/\r$/, "") }
+        state == 0 && $0 == "  \"mcpServers\": {" { state = 1; next }
+        state == 1 && /^  }/ { state = 0; next }
+        state == 1 && $0 == "    \"" ENVIRON["NAME"] "\": {" { if (found) fail(); found = 1; state = 2; next }
+        state == 2 && ($0 == "    }" || $0 == "    },") { state = 1; next }
+        state == 2 && $0 == "      \"args\": [" { if (seenargs) fail(); seenargs = 1; state = 3; next }
+        state == 3 && ($0 == "      ]" || $0 == "      ],") { state = 2; next }
+        state == 3 && /^        "[^"\\]*",?$/ { v = $0; sub(/^        "/, "", v); sub(/",?$/, "", v); args = (n++ ? args "\n" : "") v; next }
+        state == 2 && /^      "command": "[^"\\]*",?$/ { if (seencommand) fail(); seencommand = 1; v = $0; sub(/^      "command": "/, "", v); sub(/",?$/, "", v); command = v; next }
+        state == 2 && /^      "disabled": false,?$/ { next }
+        state >= 2 { fail() }
+        END { exit !(!bad && found && seencommand && seenargs && command == ENVIRON["COMMAND"] && args == ENVIRON["ARGS"]) }
+    ' "$file"
+}
+
+# After an update that did not register this copy (STATE and REGISTRATION_TEXT are what the client reports now): puts back
+# the entry it replaced, command $3 with these arguments (RESTORE), unless the client now has a server of that name this
+# script did not write. Sets RESULT to unchanged (the previous entry is still there), restored, foreign (another entry has
+# the name and is left alone), unknown (the client gave no clear answer, so nothing is changed) or lost.
+RESULT=""
+restore_previous() {
+    local name="$1" cli="$2" previous="$3"
+    if runs_command "$previous"; then RESULT=unchanged; return; fi
+    if [ "$STATE" = "failed" ]; then RESULT=unknown; return; fi
+    # Even another same-clone entry can belong to a different project. Only restore into an empty slot.
+    if [ "$STATE" = "present" ]; then RESULT=foreign; return; fi
+    echo "> $(show_command "$cli" "${RESTORE[@]}")"
+    "$cli" "${RESTORE[@]}" || true
+    registration_state "$name" "$cli"
+    if runs_command "$previous"; then RESULT=restored; else RESULT=lost; fi
+}
+
 DONE=(); UPDATED=(); KEPT=(); FAILED=(); MANUAL=()
 if [ "$CLIENT" != "print" ]; then
     if [ "$CLIENT" = "auto" ]; then TARGETS=(claude codex gemini agy); else TARGETS=("$CLIENT"); fi
@@ -318,10 +389,13 @@ if [ "$CLIENT" != "print" ]; then
             MANUAL+=("$name")
             continue
         fi
+        # PREFIX + executable + arguments adds the server. IN_PLACE: `mcp add` replaces an entry of the same name (Codex CLI,
+        # and AGY "add or update"), so an update needs no removal first; Claude Code refuses a name it already has.
         case "$name" in
-            claude) ADD=(mcp add --scope user "$SERVER_NAME" -- "$EXE" "${SERVER_ARGS[@]}"); REMOVE=(mcp remove --scope user "$SERVER_NAME") ;;
-            *) ADD=(mcp add "$SERVER_NAME" -- "$EXE" "${SERVER_ARGS[@]}"); REMOVE=(mcp remove "$SERVER_NAME") ;;
+            claude) PREFIX=(mcp add --scope user "$SERVER_NAME" --); REMOVE=(mcp remove --scope user "$SERVER_NAME"); IN_PLACE=0 ;;
+            *) PREFIX=(mcp add "$SERVER_NAME" --); REMOVE=(mcp remove "$SERVER_NAME"); IN_PLACE=1 ;;
         esac
+        ADD=("${PREFIX[@]}" "$EXE" "${SERVER_ARGS[@]}")
         replace=0
         if [ "$DRY_RUN" = 0 ]; then
             registration_state "$name" "$cli"
@@ -348,29 +422,55 @@ if [ "$CLIENT" != "print" ]; then
                     echo "$name has a '$SERVER_NAME' server that runs $OWN_EXE outside its user settings; kept as it is. To point it at this copy, change or remove that entry where it is defined, then run install.sh again."
                     KEPT+=("$name"); continue
                 fi
+                if ! entry_is_plain "$name"; then
+                    echo "$name has a '$SERVER_NAME' server that runs $OWN_EXE with settings besides its command and arguments (such as environment variables, a timeout or a disabled state), which this script cannot carry over; kept as it is. To update it, change its command to $EXE where it is defined in the $name settings."
+                    KEPT+=("$name"); continue
+                fi
                 replace=1
-                echo "$name has a '$SERVER_NAME' server that runs $OWN_EXE; replacing it with this copy."
-                echo "> $(show_command "$cli" "${REMOVE[@]}")"
-                if ! "$cli" "${REMOVE[@]}"; then
-                    warn "$name did not remove its '$SERVER_NAME' server, so it still runs $OWN_EXE. Remove it by hand, then run install.sh again: $(show_command "$cli" "${REMOVE[@]}")"
-                    FAILED+=("$name"); continue
+                previous="$OWN_EXE"
+                RESTORE=("${PREFIX[@]}" "$previous" "${SERVER_ARGS[@]}")
+                echo "$name has a '$SERVER_NAME' server that runs $previous; replacing it with this copy."
+                # Claude Code's entry is removed first, and put back below when this copy is not registered.
+                if [ "$IN_PLACE" = 0 ]; then
+                    echo "> $(show_command "$cli" "${REMOVE[@]}")"
+                    if ! "$cli" "${REMOVE[@]}"; then
+                        registration_state "$name" "$cli"
+                        # An entry that is gone despite the error is handled like a removed one.
+                        if [ "$STATE" != "absent" ]; then
+                            if runs_command "$previous"; then
+                                warn "$name did not remove its '$SERVER_NAME' server, so it still runs $previous. Remove it by hand, then run install.sh again: $(show_command "$cli" "${REMOVE[@]}")"
+                            else
+                                warn "$name reported an error removing its '$SERVER_NAME' server and no longer shows that server, so nothing more was changed. Check with: $(show_command "$cli" mcp list)"
+                            fi
+                            FAILED+=("$name"); continue
+                        fi
+                    fi
                 fi
             fi
         fi
         echo "> $(show_command "$cli" "${ADD[@]}")"
         if [ "$DRY_RUN" = 1 ]; then DONE+=("$name"); continue; fi
         added=0
-        if "$cli" "${ADD[@]}"; then
+        if "$cli" "${ADD[@]}"; then added=1; fi
+        if [ "$added" = 1 ] || [ "$replace" = 1 ]; then
             # Read the entry back: a client can report success without having saved it.
             registration_state "$name" "$cli"
-            if [ "$STATE" = "present" ] && runs_this_copy; then added=1; fi
+            if runs_this_copy; then added=1; else added=0; fi
         fi
         if [ "$added" = 1 ] && [ "$replace" = 1 ]; then
             UPDATED+=("$name")
         elif [ "$added" = 1 ]; then
             DONE+=("$name")
         elif [ "$replace" = 1 ]; then
-            warn "$name removed its old '$SERVER_NAME' server but did not register this copy. Check its settings, or register it by hand: $(show_command "$cli" "${ADD[@]}")"
+            by_hand="Register this copy by hand: $(show_command "$cli" "${ADD[@]}")"
+            restore_previous "$name" "$cli" "$previous"
+            case "$RESULT" in
+                unchanged) warn "$name did not register this copy; its '$SERVER_NAME' server still runs $previous. $by_hand" ;;
+                restored) warn "$name did not register this copy, so its previous '$SERVER_NAME' server, which runs $previous, was registered again. $by_hand" ;;
+                foreign) warn "$name did not register this copy and now has a '$SERVER_NAME' server that this script did not write; kept as it is. The previous one ran $previous. Check its settings, then run install.sh again." ;;
+                unknown) warn "$name did not register this copy and did not report clearly which '$SERVER_NAME' server it has now, so nothing more was changed. Check with: $(show_command "$cli" mcp list). $by_hand, or put back the previous one: $(show_command "$cli" "${RESTORE[@]}")" ;;
+                *) warn "$name did not register this copy, and its previous '$SERVER_NAME' server, which ran $previous, could not be registered again. $by_hand, or put back the previous one: $(show_command "$cli" "${RESTORE[@]}")" ;;
+            esac
             FAILED+=("$name")
         else
             warn "$name did not register '$SERVER_NAME' for this copy. Check its settings, or register it by hand: $(show_command "$cli" "${ADD[@]}")"
@@ -416,7 +516,7 @@ echo ""
 
 join() { local IFS=","; echo "$*" | sed 's/,/, /g'; }
 if [ "$DRY_RUN" = 1 ]; then
-    if [ ${#DONE[@]} -gt 0 ]; then echo "Dry run: would register '$SERVER_NAME' with: $(join "${DONE[@]}") (each one only if it has no '$SERVER_NAME' server yet, or one that runs another package of this clone with the same arguments, which is removed first)."; fi
+    if [ ${#DONE[@]} -gt 0 ]; then echo "Dry run: would register '$SERVER_NAME' with: $(join "${DONE[@]}") (each one only if it has no '$SERVER_NAME' server yet, or one that runs another package of this clone with the same arguments and no other settings, which is replaced and put back if this copy is not registered)."; fi
 else
     if [ ${#DONE[@]} -gt 0 ]; then echo "Registered '$SERVER_NAME' with: $(join "${DONE[@]}"). Restart the client, then ask it to call the design_guide tool to check the connection."; fi
     if [ ${#UPDATED[@]} -gt 0 ]; then echo "Updated '$SERVER_NAME' to this copy in: $(join "${UPDATED[@]}"). Restart the client to use it."; fi

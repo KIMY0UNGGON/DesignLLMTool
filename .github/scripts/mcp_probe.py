@@ -10,7 +10,9 @@ import subprocess
 import sys
 import uuid
 
-exe, workspace = sys.argv[1], sys.argv[2]
+# Absolute and in the platform's separators: Windows CreateProcess does not find a relative path written with `/`. The
+# workspace is passed on as given, so the caller's `host.stop` names the same folder.
+exe, workspace = os.path.abspath(sys.argv[1]), sys.argv[2]
 render_path = sys.argv[3] if len(sys.argv) > 3 else None
 proc = subprocess.Popen(
     [exe, "--mcp", "--background", "--workspace", workspace],
@@ -55,7 +57,11 @@ proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
 proc.stdin.flush()
 
 guide = tool("design_guide", {"background": True})
-print("design_guide:", len(guide["content"][0]["text"]), "characters")
+# The first text item is the topic summary (`{"topic":"index"}`); the guide page itself is a Markdown text item.
+pages = [item["text"] for item in guide["content"] if item.get("type") == "text" and item["text"].startswith("# ")]
+if not pages:
+    raise SystemExit("design_guide returned no guide page")
+print("design_guide:", len(pages[0]), "characters")
 
 listing = tool("workspace_list", {"background": True})["structuredContent"]
 workspace_id = listing["workspace_id"]
@@ -87,3 +93,5 @@ if render_path:
 proc.stdin.close()
 proc.wait(timeout=30)
 print("exit:", proc.returncode)
+if proc.returncode:
+    raise SystemExit("MCP process failed during shutdown")

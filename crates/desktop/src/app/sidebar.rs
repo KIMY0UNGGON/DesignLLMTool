@@ -185,7 +185,7 @@ fn filter_rows(rows: Vec<LayerRow>, query: &str, page_scope: Option<u32>) -> Vec
     rows.into_iter().zip(visible).filter_map(|(row, keep)| keep.then_some(row)).collect()
 }
 
-fn collect_flow_paragraphs<'a>(blocks: &'a [FlowBlock], out: &mut Vec<&'a Paragraph>) {
+pub(super) fn collect_flow_paragraphs<'a>(blocks: &'a [FlowBlock], out: &mut Vec<&'a Paragraph>) {
     for block in blocks {
         match block {
             FlowBlock::Paragraph(paragraph) => out.push(paragraph),
@@ -1244,6 +1244,7 @@ impl DesktopApp {
                 }
             }
             // The files of a WebCode project, in path order. A file row opens the file (web_mapping.rs).
+            ArtifactBody::Workbook(_) => {},
             ArtifactBody::WebCode(document) => rows.extend(document.files.keys().map(|path| LayerRow {
                 label: path.clone(),
                 icon: "code",
@@ -1608,7 +1609,7 @@ mod layer_find_tests {
                     FlowBlock::Table(Table {
                         id: "table".into(),
                         column_widths: vec![9525],
-                        rows: vec![vec![TableCell {
+                        rows: vec![vec![TableCell { fill: None, vertical_align: None, padding: Default::default(), 
                             id: "cell".into(),
                             blocks: vec![FlowBlock::Paragraph(paragraph("cell-paragraph", vec![run("r6", "표 안의 문장", false)]))],
                             column_span: 1,
@@ -1673,6 +1674,7 @@ mod layer_find_tests {
             page_index: index,
             size: designllm_contracts::Size::a4(),
             primitives: Vec::new(),
+            node_transforms: Vec::new(),
             source_map: range.into_iter().map(|logical_range| designllm_contracts::SourceRegion {
                 node_id: "run-1".into(),
                 bounds: designllm_contracts::Rect { x: 0, y: 0, width: 10, height: 10 },

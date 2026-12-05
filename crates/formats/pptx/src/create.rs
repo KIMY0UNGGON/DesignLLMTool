@@ -371,7 +371,7 @@ fn preset_xml(id: u32, node_id: &str, bounds: &designllm_contracts::Rect, shape:
     let effects = v12::effect_xml(style, node_id, losses)?;
     Ok(format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}{geometry}{fill}{line}{effects}</p:spPr></p:sp>",
-        xfrm_xml(bounds, false, false)
+        xfrm_xml(bounds, false, false, None)
     ))
 }
 
@@ -386,7 +386,7 @@ fn path_xml(id: u32, node_id: &str, bounds: &designllm_contracts::Rect, path: &d
     let effects = v12::effect_xml(style, node_id, losses)?;
     Ok(format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr>{}{geometry}{fill}{line}{effects}</p:spPr></p:sp>",
-        xfrm_xml(bounds, false, false)
+        xfrm_xml(bounds, false, false, None)
     ))
 }
 
@@ -421,7 +421,7 @@ fn line_xml(id: u32, node_id: &str, from: designllm_contracts::Point, to: design
     let effects = v12::effect_xml(style, node_id, losses)?;
     Ok(format!(
         "<p:cxnSp><p:nvCxnSpPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvCxnSpPr/><p:nvPr/></p:nvCxnSpPr><p:spPr>{}<a:prstGeom prst=\"line\"><a:avLst/></a:prstGeom>{ln}{effects}</p:spPr></p:cxnSp>",
-        xfrm_xml(&bounds, flip_h, flip_v)
+        xfrm_xml(&bounds, flip_h, flip_v, None)
     ))
 }
 
@@ -431,7 +431,7 @@ fn picture_xml(id: u32, node_id: &str, bounds: &designllm_contracts::Rect, rid: 
     let src_rect = src_rect.unwrap_or("");
     Ok(format!(
         "<p:pic><p:nvPicPr><p:cNvPr id=\"{id}\" name=\"{name}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed=\"{rid}\"/>{src_rect}<a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>",
-        xfrm_xml(bounds, false, false)
+        xfrm_xml(bounds, false, false, None)
     ))
 }
 

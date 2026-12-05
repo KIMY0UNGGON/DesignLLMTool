@@ -79,7 +79,7 @@ mod tests {
 
     /// A one-cell flow table holding `blocks`.
     fn table(blocks: Vec<FlowBlock>) -> FlowBlock {
-        FlowBlock::Table(Table { id: "t".into(), column_widths: vec![1], rows: vec![vec![TableCell { id: "c".into(), blocks, column_span: 1, row_span: 1 }]], style: Style::default() })
+        FlowBlock::Table(Table { id: "t".into(), column_widths: vec![1], rows: vec![vec![TableCell { fill: None, vertical_align: None, padding: Default::default(),  id: "c".into(), blocks, column_span: 1, row_span: 1 }]], style: Style::default() })
     }
 
     const FORMAT_URLS: [&str; 3] = ["https://example.com/\u{200B}a", "https://example.com/\u{202E}gpj.exe", "https://\u{FEFF}example.com/"];

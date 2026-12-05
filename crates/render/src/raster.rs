@@ -44,16 +44,23 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
     let px = |v: i64| v as f32 * k;
     let origin = |v: i64| { let n = i128::from(v) * i128::from(profile.dpi); if n % i128::from(EMU_PER_INCH) == 0 { (n / i128::from(EMU_PER_INCH)) as f32 } else { px(v) } };
     let base = if region.is_some() { Transform::from_translate(-origin(area.x), -origin(area.y)) } else { Transform::identity() };
-    let moved = |t: Transform| if region.is_some() { t.post_concat(base) } else { t };
+    let turns = crate::transform::Turns::new(page);
     for primitive in &page.primitives {
-        if region.is_some() && !crate::region::reaches(primitive, area) { continue; }
+        let node_map = turns.of(primitive);
+        if region.is_some() && !crate::region::reaches(primitive, node_map, area) { continue; }
+        // The node's rotation and mirror (if any) sit between the primitive and the region: region · node · primitive.
+        let region_base = base;
+        let base = node_map.map_or(region_base, |turn| region_base.pre_concat(turn.raster(k)));
+        // The node's turn alone, for shadows: a shadow is cast in the node's frame and turned with it.
+        let turn = node_map.map(|turn| turn.raster(k));
+        let moved = |t: Transform| t.post_concat(base);
         match primitive {
-            Primitive::Path { node_id, bounds, path, style } => draw_path(&mut pm, node_id, *bounds, path, style, k, base, diags),
+            Primitive::Path { node_id, bounds, path, style } => draw_path(&mut pm, node_id, *bounds, path, style, k, base, region_base, turn, diags),
             // v1.2 effects take their own branch; v1.1 styles keep the exact v1.1 drawing below.
             Primitive::Shape { node_id, bounds, shape, style } if crate::v12::has_effects(style) => {
                 let kind = ShapeKind::parse(shape);
                 if kind == ShapeKind::Unknown { diags.add("shape_approximated", format!("Shape '{shape}' is drawn as its bounding rectangle"), Some(node_id), false); }
-                draw_shape_v12(&mut pm, node_id, *bounds, kind, style, k, base, diags);
+                draw_shape_v12(&mut pm, node_id, *bounds, kind, style, k, base, region_base, turn, diags);
             }
             Primitive::Line { node_id, from, to, style, arrow } if crate::v12::has_effects(style) => draw_line_v12(&mut pm, node_id, *from, *to, style, *arrow, k, base, diags),
             Primitive::Shape { node_id, bounds, shape, style } => {
@@ -94,7 +101,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                 let look = fit.is_some() || image_crop_pixel_rect.is_some() || style.is_some();
                 let op = style.as_ref().map(effects::opacity).unwrap_or(1.0);
                 let radius = style.as_ref().map(|s| effects::corner_radius(s, *bounds, false)).unwrap_or(0);
-                if let Some(s) = style { shadows_v12(&mut pm, s, k, op, base, &|dx, dy, out| box_path(ShapeKind::Rect, *bounds, radius, k, dx, dy, out), node_id, diags); }
+                if let Some(s) = style { shadows_v12(&mut pm, s, k, op, region_base, &|dx, dy, out| turned(box_path(ShapeKind::Rect, *bounds, radius, k, dx, dy, out), turn), node_id, diags); }
                 let clip = if radius > 0 || *fit == Some(ImageFit::Cover) {
                     box_path(ShapeKind::Rect, *bounds, radius, k, 0.0, 0.0, 0.0).and_then(|p| { let mut m = Mask::new(pm.width(), pm.height())?; m.fill_path(&p, FillRule::Winding, true, base); Some(m) })
                 } else { None };
@@ -247,8 +254,9 @@ fn stroke_v12(pm: &mut Pixmap, path: &tiny_skia::Path, style: &Style, width: i64
 
 /// CSS outer shadows of a box (`shape_at(dx, dy, outset)` builds the box path in page pixels).
 #[allow(clippy::too_many_arguments)]
-fn shadows_v12(pm: &mut Pixmap, style: &Style, k: f32, opacity: f32, base: Transform, shape_at: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>, node: &str, diags: &mut Diags) {
-    let (ox, oy) = (-base.tx, -base.ty);
+/// `window` is the region's transform (identity for a whole page): shadows are placed by it, not by a node's turn.
+fn shadows_v12(pm: &mut Pixmap, style: &Style, k: f32, opacity: f32, window: Transform, shape_at: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>, node: &str, diags: &mut Diags) {
+    let (ox, oy) = (-window.tx, -window.ty);
     let visible = (ox, oy, ox + pm.width() as f32, oy + pm.height() as f32);
     for s in &style.shadows {
         let Some(c) = diags.color(&s.color, node) else { continue };
@@ -256,6 +264,14 @@ fn shadows_v12(pm: &mut Pixmap, style: &Style, k: f32, opacity: f32, base: Trans
         if let Some((x0, y0, w, h, a)) = effects::shadow_alpha(s, k, visible, shape_at, c.a) {
             effects::composite(pm, (x0 as f32 - ox).round() as i32, (y0 as f32 - oy).round() as i32, w, h, &a, c);
         }
+    }
+}
+
+/// A shadow path turned with its node (`turn`, page pixels); a path of an unturned node is unchanged.
+fn turned(path: Option<tiny_skia::Path>, turn: Option<Transform>) -> Option<tiny_skia::Path> {
+    match turn {
+        Some(t) => path?.transform(t),
+        None => path,
     }
 }
 
@@ -271,10 +287,10 @@ pub(crate) fn box_path(kind: ShapeKind, bounds: Rect, radius: i64, k: f32, dx: f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shape_v12(pm: &mut Pixmap, node: &str, bounds: Rect, kind: ShapeKind, style: &Style, k: f32, base: Transform, diags: &mut Diags) {
+fn draw_shape_v12(pm: &mut Pixmap, node: &str, bounds: Rect, kind: ShapeKind, style: &Style, k: f32, base: Transform, window: Transform, turn: Option<Transform>, diags: &mut Diags) {
     let op = effects::opacity(style);
     let radius = if kind == ShapeKind::Ellipse { 0 } else { effects::corner_radius(style, bounds, kind == ShapeKind::RoundRect) };
-    shadows_v12(pm, style, k, op, base, &|dx, dy, out| box_path(kind, bounds, radius, k, dx, dy, out), node, diags);
+    shadows_v12(pm, style, k, op, window, &|dx, dy, out| turned(box_path(kind, bounds, radius, k, dx, dy, out), turn), node, diags);
     let Some(path) = box_path(kind, bounds, radius, k, 0.0, 0.0, 0.0) else { return };
     if let Some(p) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&path, &p, FillRule::Winding, base, None); }
     stroke_v12(pm, &path, style, style.stroke_width, k, op, base, node, diags);
@@ -312,9 +328,11 @@ fn draw_line_v12(pm: &mut Pixmap, node: &str, from: Point, to: Point, style: &St
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_path(pm: &mut Pixmap, node: &str, bounds: Rect, path: &PathSpec, style: &Style, k: f32, base: Transform, diags: &mut Diags) {
+fn draw_path(pm: &mut Pixmap, node: &str, bounds: Rect, path: &PathSpec, style: &Style, k: f32, base: Transform, window: Transform, turn: Option<Transform>, diags: &mut Diags) {
     let Some(p) = effects::sk_path(path, bounds, k) else { return };
     let op = effects::opacity(style);
+    // The shadow is the path moved by the shadow's offset and turned with the node. Spread is not applied to a path.
+    shadows_v12(pm, style, k, op, window, &|dx, dy, _spread| turned(p.clone().transform(Transform::from_translate(dx, dy)), turn), node, diags);
     if let Some(fill) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&p, &fill, effects::sk_fill_rule(path.fill_rule), base, None); }
     stroke_v12(pm, &p, style, style.stroke_width, k, op, base, node, diags);
 }

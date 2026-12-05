@@ -1,10 +1,11 @@
 //! Refusals for contract v1.2 values that PresentationML does not store or draw yet (P0). A change or a write that
 //! carries such a value is refused as a whole. The message and the diagnostic name the fields, and nothing is dropped
-//! silently (R09). The reader never produces these values, so existing decks are unaffected.
+//! silently (R09). The reader produces a gradient only on rectangles, ellipses, and paths, and `check_gradient` accepts
+//! exactly those, so existing decks are unaffected.
 
 use designllm_contracts::{
-    Diagnostic, DltError, DltResult, ErrorCode, FillRule, Interaction, Node, NodeKind, Page, PathCommand, PathSpec, Shadow,
-    Style, StylePatch,
+    Diagnostic, DltError, DltResult, ErrorCode, FillRule, Gradient, Interaction, Node, NodeKind, Page, PathCommand, PathSpec,
+    Shadow, Style, StyleField, StylePatch,
 };
 use designllm_package::{is_cfb_container, opc, Package};
 
@@ -82,8 +83,19 @@ pub fn refuse(message: impl Into<String>, node_id: Option<&str>) -> DltError {
 }
 
 /// Refuses a style that carries a v1.2 value. `context` completes "not supported {context} yet".
+/// The v1.2 fields the PPTX reader and writer hold natively: text underline and strikethrough, the vertical alignment of a
+/// text body, and the dash of an outline. `check_node` refuses the dash on a text node, which has no outline.
+fn written_field(field: StyleField) -> bool {
+    matches!(field, StyleField::Underline | StyleField::Strikethrough | StyleField::VerticalAlign | StyleField::StrokeDash)
+}
+
 pub fn check_style(style: &Style, context: &str, node_id: Option<&str>) -> DltResult<()> {
-    let names: Vec<String> = style.non_default_v12_fields().into_iter().map(|field| field.name().to_string()).collect();
+    let names: Vec<String> = style
+        .non_default_v12_fields()
+        .into_iter()
+        .filter(|field| !written_field(*field))
+        .map(|field| field.name().to_string())
+        .collect();
     if names.is_empty() {
         return Ok(());
     }
@@ -96,16 +108,21 @@ pub fn check_patch(patch: &StylePatch, context: &str, node_id: Option<&str>) -> 
         let names: Vec<String> = patch.clear.iter().copied().map(|field| field.name().to_string()).collect();
         return Err(refuse(format!("clearing style fields ({}) is not supported {context} yet", names.join(", ")), node_id));
     }
-    let names: Vec<String> = patch.set_fields().into_iter().filter(|field| field.is_v12()).map(|field| field.name().to_string()).collect();
+    let names: Vec<String> = patch
+        .set_fields()
+        .into_iter()
+        .filter(|field| field.is_v12() && !written_field(*field))
+        .map(|field| field.name().to_string())
+        .collect();
     if names.is_empty() {
         return Ok(());
     }
     Err(refuse(format!("style {} is not supported {context} yet", names.join(", ")), node_id))
 }
 
-/// Refuses a shadow on a shape whose preset is not `rect` or `ellipse`. The reader models a shadow only on those two presets.
-/// Any other effect list stays as written, so a shadow written on another preset could not be read back. The node model
-/// has no preset, so the caller passes the `geometry` of the shape's mapping record.
+/// Refuses a new shadow on a shape whose preset is not `rect` or `ellipse`. The reader keeps the shadow of an imported
+/// preset outline (a rounded rectangle, a star) and draws it, but a shadow set in the app is refused on other presets.
+/// The node model has no preset, so the caller passes the `geometry` of the shape's mapping record.
 pub fn check_shadow_preset(preset: &str, node_id: &str, context: &str) -> DltResult<()> {
     if matches!(preset, "rect" | "ellipse") {
         return Ok(());
@@ -147,6 +164,36 @@ pub fn check_shadows(shadows: &[Shadow], kind: NodeKind, node_id: &str, context:
     }
     if parse_colour(&shadow.color).is_none() {
         return Err(DltError::invalid(format!("{node_id}: shadow colour {:?} must be #RRGGBB or #RRGGBBAA", shadow.color)));
+    }
+    Ok(())
+}
+
+/// Refuses a gradient fill that the canonical form cannot hold. A gradient belongs to a rectangle, an ellipse, or a vector
+/// path, the kinds the writer paints it on, and it has exactly two stops: a position in 0..=1000 and a `#RRGGBB` colour.
+/// The reader keeps the first and the last stop of a gradient with more stops, so every deck it reads is accepted.
+fn check_gradient(gradient: Option<Gradient>, kind: NodeKind, node_id: &str, context: &str) -> DltResult<()> {
+    let Some(gradient) = gradient else { return Ok(()) };
+    let id = Some(node_id);
+    if !matches!(kind, NodeKind::Rectangle | NodeKind::Ellipse | NodeKind::Path) {
+        return Err(refuse(
+            format!("gradient fills on {kind:?} nodes are not supported {context} yet; only rectangles, ellipses, and paths take a gradient"),
+            id,
+        ));
+    }
+    if gradient.stops.len() != 2 {
+        return Err(refuse(
+            format!("a gradient with {} stops is not supported {context} yet; a gradient has exactly two stops", gradient.stops.len()),
+            id,
+        ));
+    }
+    for stop in &gradient.stops {
+        if stop.pos_milli > 1000 {
+            return Err(DltError::invalid(format!("{node_id}: a gradient stop position must be 0 to 1000")));
+        }
+        let hex = stop.color.strip_prefix('#').unwrap_or("");
+        if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(DltError::invalid(format!("{node_id}: gradient stop colour {:?} must be #RRGGBB", stop.color)));
+        }
     }
     Ok(())
 }
@@ -236,6 +283,14 @@ pub fn check_node(node: &Node, context: &str) -> DltResult<()> {
     if node.kind == NodeKind::Path {
         ext.retain(|field| *field != "path");
     }
+    if node.kind != NodeKind::Group {
+        // A turn and a mirror are read from the shape's xfrm, drawn, and written back with it.
+        ext.retain(|field| !matches!(*field, "rotation_millidegrees" | "flip_h" | "flip_v"));
+    }
+    if node.kind == NodeKind::Image {
+        // The crop of a picture is read from `a:srcRect` and drawn.
+        ext.retain(|field| *field != "image_crop_pixel_rect");
+    }
     if !ext.is_empty() {
         return Err(refuse(format!("node fields {} are not supported {context} yet", ext.join(", ")), id));
     }
@@ -246,7 +301,11 @@ pub fn check_node(node: &Node, context: &str) -> DltResult<()> {
     }
     check_shadows(&style.shadows, node.kind, &node.id, context)?;
     style.shadows.clear();
+    check_gradient(style.gradient.take(), node.kind, &node.id, context)?;
     check_style(&style, context, id)?;
+    if node.kind == NodeKind::Text && node.style.stroke_dash.is_some() {
+        return Err(refuse(format!("style stroke_dash is not supported {context} yet on text nodes; text has no outline"), id));
+    }
     if let Some(layout) = &node.layout {
         let fields = layout.v12_fields();
         if !fields.is_empty() {
@@ -281,4 +340,68 @@ pub fn check_page(page: &Page, context: &str) -> DltResult<()> {
         return Err(refuse(format!("page names are not supported {context} yet"), None));
     }
     page.nodes.iter().try_for_each(|node| check_node(node, context))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use designllm_contracts::{StrokeDash, VerticalAlign};
+
+    #[test]
+    fn written_decorations_pass_and_other_v12_fields_are_still_refused() {
+        let decorated = Style {
+            underline: Some(true),
+            strikethrough: Some(true),
+            vertical_align: Some(VerticalAlign::Middle),
+            stroke_dash: Some(StrokeDash::Dashed),
+            ..Style::default()
+        };
+        assert!(check_style(&decorated, "in slides", None).is_ok());
+        let spaced = Style { letter_spacing: Some(100), ..Style::default() };
+        assert!(check_style(&spaced, "in slides", None).is_err());
+
+        let patch = StylePatch { underline: Some(true), stroke_dash: Some(StrokeDash::Dotted), ..StylePatch::default() };
+        assert!(check_patch(&patch, "in slides", None).is_ok());
+        let patch = StylePatch { letter_spacing: Some(100), ..StylePatch::default() };
+        assert!(check_patch(&patch, "in slides", None).is_err());
+    }
+
+    fn two_stop_gradient() -> Gradient {
+        Gradient {
+            angle_millideg: 90_000,
+            stops: vec![
+                designllm_contracts::GradientStop { pos_milli: 0, color: "#FF0000".into() },
+                designllm_contracts::GradientStop { pos_milli: 1000, color: "#0000FF".into() },
+            ],
+        }
+    }
+
+    #[test]
+    fn a_gradient_is_accepted_on_a_shape_and_refused_elsewhere() {
+        assert!(check_gradient(None, NodeKind::Text, "n", "in slides").is_ok());
+        assert!(check_gradient(Some(two_stop_gradient()), NodeKind::Rectangle, "n", "in slides").is_ok());
+        assert!(check_gradient(Some(two_stop_gradient()), NodeKind::Ellipse, "n", "in slides").is_ok());
+        assert!(check_gradient(Some(two_stop_gradient()), NodeKind::Path, "n", "in slides").is_ok());
+        assert!(check_gradient(Some(two_stop_gradient()), NodeKind::Text, "n", "in slides").is_err());
+        assert!(check_gradient(Some(two_stop_gradient()), NodeKind::Line, "n", "in slides").is_err());
+    }
+
+    #[test]
+    fn a_gradient_needs_two_stops_with_a_valid_position_and_colour() {
+        let mut three = two_stop_gradient();
+        three.stops.push(designllm_contracts::GradientStop { pos_milli: 500, color: "#00FF00".into() });
+        assert!(check_gradient(Some(three), NodeKind::Rectangle, "n", "in slides").is_err());
+        let mut far = two_stop_gradient();
+        far.stops[1].pos_milli = 1001;
+        assert!(check_gradient(Some(far), NodeKind::Rectangle, "n", "in slides").is_err());
+        let mut named = two_stop_gradient();
+        named.stops[0].color = "red".into();
+        assert!(check_gradient(Some(named), NodeKind::Rectangle, "n", "in slides").is_err());
+    }
+
+    #[test]
+    fn a_gradient_patch_is_still_refused() {
+        let patch = StylePatch { gradient: Some(two_stop_gradient()), ..StylePatch::default() };
+        assert!(check_patch(&patch, "in slides", None).is_err());
+    }
 }

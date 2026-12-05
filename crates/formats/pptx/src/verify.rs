@@ -301,6 +301,15 @@ fn compare_node(input: &VerifyInput<'_>, node: &Node, shape: &ReadShape, package
             }
         }
     }
+    // An absent vertical alignment draws from the body anchor, which a new shape writes as `anchor="t"`. The reader
+    // reads that anchor as top. Both draw at the top, so they compare equal.
+    for value in [&mut left, &mut right] {
+        if let Some(map) = value.as_object_mut() {
+            if map.get("vertical_align").is_some_and(|v| v == "top") {
+                map.remove("vertical_align");
+            }
+        }
+    }
     if left != right {
         blocking(result, "PPTX_SEMANTIC_MISMATCH", format!("shape {} style differs", expected.cnvpr_id));
     }

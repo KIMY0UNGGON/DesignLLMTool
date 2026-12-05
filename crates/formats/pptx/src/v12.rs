@@ -407,7 +407,7 @@ fn unmapped_reason(field: StyleField, kind: Kind) -> Option<&'static str> {
         (F::Gradient, Kind::Line) => Some("line gradient fill is not written"),
         (F::LineHeight | F::LetterSpacing | F::VerticalAlign, Kind::Text) => None,
         (F::LineHeight | F::LetterSpacing | F::VerticalAlign, _) => Some("this primitive has no text; not written"),
-        (F::FontWeight | F::Underline | F::Strikethrough, _) => Some("not written in this release"),
+        (F::FontWeight | F::Underline | F::Strikethrough | F::Baseline, _) => Some("not written in this release"),
         (F::StrokeStart | F::StrokeEnd, Kind::Line) => None,
         (F::StrokeStart | F::StrokeEnd, _) => Some("line-end markers apply only to connectors"),
         // The outline fields are written by every kind that has an outline; text has none.

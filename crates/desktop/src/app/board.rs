@@ -34,6 +34,50 @@ pub(super) enum LeftTab {
     Ai,
 }
 
+impl LeftTab {
+    /// The tab's name in the view commands (`view.left_tab`) and in the remembered settings.
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Layers => "layers",
+            Self::Tools => "tools",
+            Self::Ai => "ai",
+        }
+    }
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        [Self::Layers, Self::Tools, Self::Ai].into_iter().find(|tab| tab.name() == name)
+    }
+}
+
+/// The tabs of the right dock (`chrome.rs`, `draw_right_dock`): the selection's properties, and the agent activity feed
+/// (작업 기록) while 작업 과정 보기 is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RightTab {
+    Properties,
+    Activity,
+}
+
+impl RightTab {
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Properties => "properties",
+            Self::Activity => "activity",
+        }
+    }
+
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        [Self::Properties, Self::Activity].into_iter().find(|tab| tab.name() == name)
+    }
+
+    /// The tab's title, as the tab row shows it (translated by `tr`).
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Properties => "속성",
+            Self::Activity => "작업 기록",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
     Select,
@@ -55,6 +99,9 @@ pub(super) struct EditorView {
     pub left_tab: LeftTab,
     pub left_open: bool,
     pub right_open: bool,
+    pub right_tab: RightTab,
+    pub ribbon_open: bool,
+    pub ribbon_tab: super::ribbon::Tab,
     pub left_width: f32,
     pub right_width: f32,
     pub tool: Tool,
@@ -81,6 +128,9 @@ impl Default for EditorView {
             left_tab: LeftTab::Layers,
             left_open: true,
             right_open: true,
+            right_tab: RightTab::Properties,
+            ribbon_open: true,
+            ribbon_tab: super::ribbon::Tab::Home,
             left_width: theme::SIDEBAR_WIDTH,
             right_width: theme::PANEL_WIDTH,
             tool: Tool::Select,
@@ -382,9 +432,10 @@ impl DesktopApp {
 
     /// Multiplies the zoom by `factor`, keeping the board point under `anchor` fixed.
     pub(super) fn zoom_about(&mut self, board_rect: Rect, anchor: Pos2, factor: f32) {
+        let workbook = self.active.as_ref().is_some_and(|a| a.kind.is_workbook());
         let view = self.view();
         let old_origin = board_rect.min + view.pan;
-        let new_zoom = (view.zoom * factor).clamp(board::ZOOM_MIN, board::ZOOM_MAX);
+        let new_zoom = (view.zoom * factor).clamp(if workbook { 0.1 } else { board::ZOOM_MIN }, if workbook { 4.0 } else { board::ZOOM_MAX });
         if (new_zoom - view.zoom).abs() < 1e-6 {
             return;
         }
@@ -442,9 +493,13 @@ impl DesktopApp {
         self.board_rect = Some(board_rect);
         self.max_texture_side = ctx.input(|input| input.max_texture_side);
         ui.painter().rect_filled(board_rect, CornerRadius::ZERO, palette.board);
+        if self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+            self.draw_workbook(ui, &palette);
+            return;
+        }
         let response = ui.interact(board_rect, ui.id().with("board-surface"), Sense::click_and_drag());
         if self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::WebCode) {
-            self.draw_web_placeholder(ui, board_rect);
+            self.draw_web_board(ui, board_rect);
             return;
         }
         if self.artifact.is_none() {
@@ -553,6 +608,7 @@ impl DesktopApp {
         self.draw_multi_selection(ctx, ui, &palette, origin, view.zoom);
         self.draw_selection(ctx, ui, &palette, origin, view.zoom);
         self.draw_reservations(ui, &palette, origin, view.zoom);
+        self.paint_live(ui, &slots, origin, view.zoom);
         self.draw_lint_markers(ctx, ui, &palette, origin, view.zoom);
         self.draw_target_refusal(ctx, ui, &palette, origin, view.zoom);
     }
@@ -1114,23 +1170,6 @@ impl DesktopApp {
         }
     }
 
-    /// Stand-in for the web page: its preview is a separate window (WebView2), opened from here.
-    fn draw_web_placeholder(&mut self, ui: &mut Ui, board_rect: Rect) {
-        self.draw_web_mapping_entry(ui, board_rect);
-        let palette = theme::palette(ui.ctx());
-        let center = board_rect.center();
-        // GUI_DESIGN §8: without a preview engine the board shows its reason in one line; the code editor stays.
-        if let Some(reason) = self.web_runtime_unavailable.as_deref() {
-            ui.painter().text(center, egui::Align2::CENTER_CENTER, crate::i18n::tr(&reason), theme::font(theme::Type::Body), palette.ink_2);
-            return;
-        }
-        let rect = Rect::from_center_size(center, Vec2::new(200.0, theme::CONTROL_HEIGHT));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        if crate::widgets::labeled_button(&mut child, &palette, Some("play"), "웹 미리보기 열기", true).clicked() {
-            self.start_materialized_web_preview();
-        }
-    }
-
     /// A page shown larger than one texture may be (`board::MAX_PAGE_PIXELS`) is drawn from its whole-page texture
     /// at a lower resolution, with the part on screen rendered again at the physical resolution
     /// (`RenderRequest.region`, U7, §5.6). The region is asked for once the zoom has settled; until it arrives the
@@ -1214,7 +1253,7 @@ impl DesktopApp {
 
     /// Clears textures and transforms when another document opens (keeps the per-document view).
     pub(super) fn reset_board(&mut self) {
-        self.page_textures.clear();
+        for (i,page) in self.page_textures.drain() { self.live.remember_page(i,page); }
         self.region_textures.clear();
         self.requested_regions.clear();
         self.page_transforms.clear();
@@ -1241,7 +1280,7 @@ impl DesktopApp {
         let started = std::time::Instant::now();
         let texture = ctx.load_texture(format!("page-{page_index}"), image, TextureOptions::LINEAR);
         self.perf_texture(width, height, started.elapsed());
-        self.page_textures.insert(
+        let previous = self.page_textures.insert(
             page_index,
             PageTexture {
                 artifact_id: snapshot.artifact_id.clone(),
@@ -1254,6 +1293,9 @@ impl DesktopApp {
                 page: std::sync::Arc::new(render_page),
             },
         );
+        if let Some(page) = previous.filter(|p| p.revision != snapshot.revision) {
+            self.live.remember_page(page_index, page);
+        }
     }
 }
 

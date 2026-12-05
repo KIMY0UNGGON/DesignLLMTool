@@ -92,7 +92,7 @@ impl Refusals {
 fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
     match operation {
         Operation::SetStyle { node_ids, patch } => check_patch(patch, "", index, single(node_ids), out),
-        Operation::SetTextStyleRange { range, patch } => check_patch(patch, "", index, Some(&range.paragraph_id), out),
+        Operation::SetTextStyleRange { range, patch } => check_run_patch(patch, index, Some(&range.paragraph_id), out),
         Operation::SetNamedStyle { patch, .. } => check_patch(patch, "", index, None, out),
         Operation::SetVariantStyle { node_id, patch, .. } => check_patch(patch, "", index, Some(node_id), out),
         Operation::SetLayout { node_id, layout } => check_layout(layout, index, Some(node_id), out),
@@ -111,6 +111,7 @@ fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
         Operation::SetPageSize { page_id, .. } => out.add(index, "operation set_page_size", Some(page_id)),
         Operation::MoveNode { node_id, .. } => out.add(index, "operation move_node", Some(node_id)),
         Operation::SetZOrder { node_id, .. } => out.add(index, "operation set_z_order", Some(node_id)),
+        Operation::SetNodeTransform { node_id, .. } => out.add(index, "operation set_node_transform", Some(node_id)),
         Operation::SetNodeAppearance { node_ids, .. } => out.add(index, "operation set_node_appearance", single(node_ids)),
         Operation::SetNodeInfo { node_ids, .. } => out.add(index, "operation set_node_info", single(node_ids)),
         Operation::SetNodeList { node_id, .. } => out.add(index, "operation set_node_list", Some(node_id)),
@@ -119,6 +120,7 @@ fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
         Operation::SetCanvasTableColumnWidths { table_id, .. } => out.add(index, "operation set_canvas_table_column_widths", Some(table_id)),
         Operation::SetCanvasImageCrop { node_id, .. } => out.add(index, "operation set_canvas_image_crop", Some(node_id)),
         Operation::SetPageRole { page_id, .. } => out.add(index, "operation set_page_role", Some(page_id)),
+        Operation::SetPageLayout { page_id, .. } => out.add(index, "operation set_page_layout", Some(page_id)),
         Operation::InstantiateComponent { instance_id, .. } => out.add(index, "operation instantiate_component", Some(instance_id)),
         Operation::DetachInstance { instance_id } => out.add(index, "operation detach_instance", Some(instance_id)),
         Operation::RenamePage { page_id, .. } => out.add(index, "operation rename_page", Some(page_id)),
@@ -134,8 +136,9 @@ fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
         | Operation::RemoveNode { .. }
         | Operation::SetParagraphFormat { .. }
         | Operation::SetPageSetup { .. }
-        | Operation::SetTableDimensions { .. }
+        | Operation::EditOfficeObject { .. } | Operation::SetTableDimensions { .. }
         | Operation::RemovePage { .. }
+        | Operation::DuplicatePage { .. }
         | Operation::ReorderPages { .. }
         | Operation::SetPageNotes { .. }
         | Operation::ConnectDiagram { .. }
@@ -175,15 +178,36 @@ fn check_patch(patch: &StylePatch, scope: &str, index: usize, node_id: Option<&I
         out.add(index, format!("{scope}StylePatch.clear.{}", style_key(*field)), node_id);
     }
     for field in patch.set_fields() {
-        if field.is_v12() {
+        if field.is_v12() && !matches!(field, StyleField::Baseline) {
             out.add(index, format!("{scope}StylePatch.{}", style_key(field)), node_id);
+        }
+    }
+}
+
+/// The run fields a text-range patch may clear: the direct formatting that `apply_run_patch` resets.
+const RUN_CLEARABLE: [StyleField; 8] = [
+    StyleField::FontFamily, StyleField::FontSize, StyleField::Color, StyleField::Bold, StyleField::Italic,
+    StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline,
+];
+
+/// A text-range patch: underline, strikethrough and baseline are written to runs, and the run fields in
+/// `RUN_CLEARABLE` may be cleared. Every other v1.2 field, and a clear of any other field, is refused.
+fn check_run_patch(patch: &StylePatch, index: usize, node_id: Option<&Id>, out: &mut Refusals) {
+    for field in &patch.clear {
+        if !RUN_CLEARABLE.contains(field) {
+            out.add(index, format!("StylePatch.clear.{}", style_key(*field)), node_id);
+        }
+    }
+    for field in patch.set_fields() {
+        if field.is_v12() && !matches!(field, StyleField::Baseline | StyleField::Underline | StyleField::Strikethrough) {
+            out.add(index, format!("StylePatch.{}", style_key(field)), node_id);
         }
     }
 }
 
 /// A style value: each v1.2 field that carries a value.
 fn check_style(style: &Style, index: usize, node_id: Option<&Id>, out: &mut Refusals) {
-    for field in style.non_default_v12_fields() {
+    for field in style.non_default_v12_fields().into_iter().filter(|field| !matches!(field, StyleField::Baseline)) {
         out.add(index, format!("Style.{}", style_key(field)), node_id);
     }
 }
@@ -394,5 +418,6 @@ fn style_key(field: StyleField) -> &'static str {
         F::Strikethrough => "strikethrough",
         F::StrokeStart => "stroke_start",
         F::StrokeEnd => "stroke_end",
+        F::Baseline => "baseline",
     }
 }

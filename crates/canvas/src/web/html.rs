@@ -3,12 +3,13 @@
 //! Entity decoding, CDATA, and `<template>` are not supported. Anything the scanner cannot resolve is an error,
 //! never a guess.
 
+use super::ops::WEB_ATTR_FORBIDDEN;
 use crate::common::{invalid, unsupported};
 use designllm_contracts::{DltResult, WebFile};
 use std::collections::BTreeMap;
 
 pub(crate) const MAP_ATTR: &str = "data-dlm-map";
-const VOID: [&str; 14] = [
+pub(crate) const VOID: [&str; 14] = [
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
 ];
 
@@ -20,6 +21,10 @@ pub(crate) struct Attr {
     pub vstart: usize,
     pub vend: usize,
     pub quote: Option<u8>,
+    /// Byte offset of the attribute name.
+    pub nstart: usize,
+    /// Byte offset just after the whole attribute (after the closing quote when quoted).
+    pub end: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +128,8 @@ pub(crate) fn tokenize(html: &str) -> DltResult<Vec<Tag>> {
                             vstart: vs,
                             vend: ve,
                             quote: Some(quote),
+                            nstart: an_start,
+                            end: ve + 1,
                         });
                         q = ve + 1;
                     } else {
@@ -130,11 +137,19 @@ pub(crate) fn tokenize(html: &str) -> DltResult<Vec<Tag>> {
                         while j < b.len() && !b[j].is_ascii_whitespace() && b[j] != b'>' {
                             j += 1;
                         }
-                        attrs.push(Attr { name: aname, value: html[vs..j].to_string(), vstart: vs, vend: j, quote: None });
+                        attrs.push(Attr {
+                            name: aname,
+                            value: html[vs..j].to_string(),
+                            vstart: vs,
+                            vend: j,
+                            quote: None,
+                            nstart: an_start,
+                            end: j,
+                        });
                         q = j;
                     }
                 } else {
-                    attrs.push(Attr { name: aname, value: String::new(), vstart: q, vend: q, quote: None });
+                    attrs.push(Attr { name: aname, value: String::new(), vstart: q, vend: q, quote: None, nstart: an_start, end: q });
                 }
             }
             let end = q;
@@ -194,22 +209,25 @@ pub(crate) fn escape_attr(value: &str, quote: u8) -> String {
     out
 }
 
-/// Replaces the whole text or one attribute value of the single element that carries `data-dlm-map="map_id"`.
-/// The element must be unique. Text targets must hold text only. The mapping key itself cannot change.
+/// The attribute names a mapped edit may write. A name is lowercase letters, digits, `-` and `_`, so it cannot end the tag or
+/// start another attribute. Event handlers, `srcdoc`, `http-equiv` and `attributeName` are refused by name, present or not:
+/// a mapping never needs them. The list is the one the mapping guard in ops.rs refuses.
+fn check_attr_name(name: &str) -> DltResult<()> {
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_') {
+        return Err(invalid("WEB_PROPERTY", "attribute name must be lowercase letters, digits, - or _"));
+    }
+    if name.starts_with("on") || matches!(name, "srcdoc" | "http-equiv" | "attributename") {
+        return Err(invalid(WEB_ATTR_FORBIDDEN, format!("attribute {name} cannot be edited through a mapping")));
+    }
+    Ok(())
+}
+
+/// Replaces the whole text or one attribute value of the single element that carries `data-dlm-map="map_id"`. A missing
+/// attribute is added. The element must be unique. Text targets must hold text only. The mapping key itself cannot change,
+/// and an attribute name must pass `check_attr_name`.
 pub(crate) fn mapped_edit(html: &str, map_id: &str, property: &Property, value: &str) -> DltResult<String> {
     let tags = tokenize(html)?;
-    let hits = mapping_hits(&tags, map_id);
-    let si = match hits.len() {
-        0 => return Err(crate::common::fail(designllm_contracts::ErrorCode::NotFound, "WEB_MAPPING_NOT_FOUND", format!("mapping {map_id} does not exist"))),
-        1 => hits[0],
-        n => {
-            return Err(crate::common::fail(
-                designllm_contracts::ErrorCode::InvalidArgument,
-                "WEB_MAPPING_AMBIGUOUS",
-                format!("mapping {map_id} occurs {n} times"),
-            ))
-        }
-    };
+    let si = resolve_mapping(&tags, map_id)?;
     let start_tag = &tags[si];
     match property {
         Property::Attr(name) => {
@@ -217,9 +235,12 @@ pub(crate) fn mapped_edit(html: &str, map_id: &str, property: &Property, value: 
             if key == MAP_ATTR {
                 return Err(invalid("WEB_MAPPING_KEY", "the mapping attribute cannot be edited"));
             }
-            let attr = start_tag
-                .attr(&key)
-                .ok_or_else(|| crate::common::fail(designllm_contracts::ErrorCode::NotFound, "WEB_ATTR_MISSING", format!("attribute {key} is not on mapping {map_id}")))?;
+            // The name is checked as written, so an upper-case name is refused here as it is in ops.rs.
+            check_attr_name(name)?;
+            let Some(attr) = start_tag.attr(&key) else {
+                // A missing attribute is added after the element name, double-quoted and escaped like any other value.
+                return Ok(insert_attr(html, start_tag, &key, value));
+            };
             match attr.quote {
                 Some(quote) => {
                     let escaped = escape_attr(value, quote);
@@ -258,6 +279,46 @@ pub(crate) fn mapped_edit(html: &str, map_id: &str, property: &Property, value: 
             Ok(format!("{}{}{}", &html[..start_tag.end], escaped, &html[close.start..]))
         }
     }
+}
+
+/// The start tag a mapping id names. `@<offset>` is the element whose start tag begins at that byte offset: the id the served
+/// copy carries (source.rs). Any other id is a `data-dlm-map` value, which must occur exactly once.
+pub(crate) fn resolve_mapping(tags: &[Tag], map_id: &str) -> DltResult<usize> {
+    if let Some(digits) = map_id.strip_prefix('@').filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())) {
+        return match digits.parse::<usize>() {
+            Ok(offset) => tags.iter().position(|t| !t.closing && t.start == offset).ok_or_else(|| {
+                crate::common::fail(designllm_contracts::ErrorCode::NotFound, "WEB_MAPPING_NOT_FOUND", format!("no element starts at byte {offset}"))
+            }),
+            Err(_) => Err(crate::common::fail(designllm_contracts::ErrorCode::NotFound, "WEB_MAPPING_NOT_FOUND", format!("mapping {map_id} does not exist"))),
+        };
+    }
+    let hits = mapping_hits(tags, map_id);
+    match hits.len() {
+        0 => Err(crate::common::fail(designllm_contracts::ErrorCode::NotFound, "WEB_MAPPING_NOT_FOUND", format!("mapping {map_id} does not exist"))),
+        1 => Ok(hits[0]),
+        n => Err(crate::common::fail(designllm_contracts::ErrorCode::InvalidArgument, "WEB_MAPPING_AMBIGUOUS", format!("mapping {map_id} occurs {n} times"))),
+    }
+}
+
+/// `html` with ` name="value"` added to the start tag `tag`, right after the element name. The value is escaped as a quoted value.
+fn insert_attr(html: &str, tag: &Tag, name: &str, value: &str) -> String {
+    let at = tag.start + 1 + tag.name.len();
+    format!("{} {}=\"{}\"{}", &html[..at], name, escape_attr(value, b'"'), &html[at..])
+}
+
+/// `html` without the attribute `name` of the element that `map_id` names. Nothing changes when the element has no such attribute.
+/// The whitespace before the attribute goes with it, so the tag keeps its spacing.
+pub(crate) fn remove_attr(html: &str, map_id: &str, name: &str) -> DltResult<String> {
+    let tags = tokenize(html)?;
+    let si = resolve_mapping(&tags, map_id)?;
+    let tag = &tags[si];
+    let Some(attr) = tag.attr(name) else { return Ok(html.to_string()) };
+    let floor = tag.start + 1 + tag.name.len();
+    let mut start = attr.nstart;
+    while start > floor && html.as_bytes()[start - 1].is_ascii_whitespace() {
+        start -= 1;
+    }
+    Ok(format!("{}{}", &html[..start], &html[attr.end..]))
 }
 
 /// Resolves an `href` or `src` value to a project path, or None when it is external or outside the project.
@@ -453,5 +514,43 @@ mod tests {
         assert!(out.html.contains("<style>\np{color:red}</style>"));
         assert!(out.html.contains("<script>\nconsole.log(1);</script>"));
         assert_eq!(out.inlined, vec!["style.css".to_string(), "app.js".to_string()]);
+    }
+
+    #[test]
+    fn a_missing_attribute_is_inserted_after_the_name_quoted_and_escaped() {
+        let html = "<p data-dlm-map=\"m\">x</p>";
+        let out = mapped_edit(html, "m", &Property::Attr("alt".into()), "a \"b\" <c>").unwrap();
+        assert_eq!(out, "<p alt=\"a &quot;b&quot; &lt;c&gt;\" data-dlm-map=\"m\">x</p>");
+    }
+
+    #[test]
+    fn a_value_written_into_a_new_attribute_cannot_add_another_one() {
+        let html = "<p data-dlm-map=\"m\">x</p>";
+        let out = mapped_edit(html, "m", &Property::Attr("title".into()), "a\" onclick=\"alert(1)").unwrap();
+        let tags = tokenize(&out).unwrap();
+        assert!(tags[0].attr("onclick").is_none(), "no handler: {out}");
+        assert_eq!(tags[0].attr("title").unwrap().value, "a&quot; onclick=&quot;alert(1)");
+    }
+
+    #[test]
+    fn event_handlers_and_the_other_refused_names_are_refused_whether_or_not_the_element_has_them() {
+        let with = "<p data-dlm-map=\"m\" onclick=\"a()\" srcdoc=\"x\" http-equiv=\"refresh\">x</p>";
+        let without = "<p data-dlm-map=\"m\">x</p>";
+        for html in [with, without] {
+            for name in ["onclick", "onload", "on", "srcdoc", "http-equiv", "attributename"] {
+                let refused = mapped_edit(html, "m", &Property::Attr(name.into()), "x").unwrap_err();
+                assert_eq!(refused.diagnostics[0].code, WEB_ATTR_FORBIDDEN, "{name} in {html}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_that_could_break_the_tag_or_is_not_lowercase_is_refused() {
+        let html = "<p data-dlm-map=\"m\">x</p>";
+        for name in ["", "a b", "a\tb", "a\"b", "a'b", "a=b", "a>b", "a<b", "a/b", "xlink:href", "ALT", "a\u{0}b"] {
+            let refused = mapped_edit(html, "m", &Property::Attr(name.into()), "x").unwrap_err();
+            assert_eq!(refused.diagnostics[0].code, "WEB_PROPERTY", "{name:?}");
+        }
+        assert_eq!(mapped_edit(html, "m", &Property::Attr("data-x_1".into()), "y").unwrap(), "<p data-x_1=\"y\" data-dlm-map=\"m\">x</p>");
     }
 }

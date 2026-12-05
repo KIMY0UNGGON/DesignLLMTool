@@ -1,0 +1,19 @@
+[package]
+name = "designllm-xlsx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+designllm-contracts.workspace = true
+designllm-drawingml-chart = { path = "../../drawingml-chart" }
+designllm-package.workspace = true
+base64 = "=0.22.1"
+getrandom = "0.2"
+ironcalc = "=0.9.1"
+oxivba-core = "=0.8.0"
+ovba = "=0.7.1"
+roxmltree = "0.21.2"
+serde_json.workspace = true
+sha2.workspace = true
