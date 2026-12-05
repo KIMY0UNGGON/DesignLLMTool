@@ -9,7 +9,6 @@ use designllm_contracts::DltResult;
 use designllm_package::{xml, Package};
 use ironcalc::base::{cell::CellValue, expressions::utils::{number_to_column, parse_reference_a1, parse_reference_r1c1}, types::CellType, Model};
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 const BOOK: &str = "xl/workbook.xml";
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -367,31 +366,39 @@ pub(crate) fn engine_needed(refers_to: &str, sheets: &[String]) -> bool {
     !(is_range(&address.replace('$', "")) && sheets.contains(&sheet))
 }
 
-/// One name's probe cells in the scratch model: its formula at `value`, and ROWS and COLUMNS of it at `rows` and `columns`.
+/// One formula name in the scratch sheet: its formula text as the engine evaluates it, at `value`, and ROWS and COLUMNS of it at
+/// `rows` and `columns`.
 struct Probe {
     index: usize,
-    sheet: u32,
+    formula: String,
     value: (i32, i32),
     rows: (i32, i32),
     columns: (i32, i32),
 }
 
-/// Where `evaluate` writes its scratch cells: the sheet the workbook names are evaluated on, and every cell it writes.
+/// Where `evaluate` writes its scratch cells: the scratch sheet, and every cell it writes.
 #[derive(Default)]
 struct Scratch {
     sheet: Option<u32>,
     cells: Vec<(u32, i32, i32)>,
 }
 
+/// The column of the scratch sheet where the arrays are written, right of the probe columns (1 to 3).
+const ARRAY_COLUMN: i32 = 5;
+/// How many names one formula name may expand into, in all (a name read by many names is expanded each time).
+const EXPANSIONS: usize = 1_000;
+
 /// Sets `value` of each name that `engine_needed` picks, as Excel's 이름 관리자 shows it.
 ///
 /// The formulas are evaluated in `model`, the calculation model the caller has read the sheets from and saves nothing from
-/// again. A workbook name is evaluated on a sheet of its own, and a sheet name on its own sheet, far from the data, so that the
-/// sheet's names resolve as they do in Excel. Beside each formula, ROWS and COLUMNS of it give the size of its result. A single
-/// value is read from its cell. An array is written as an array formula over an area of that size and read element by element.
-/// The model is evaluated once for the values and once more when an array has to be written, and not at all when no name needs
-/// the engine. Afterwards each cell written is removed and the scratch sheet is deleted, so the model holds the cells the file
-/// gave it again.
+/// again. Every such formula is evaluated on one scratch sheet, which has no names of its own, so a name formula sees the
+/// workbook's names and the sheets' cells, and a sheet's own names only through the sheet's name (`Sheet2!Local_Total`): what
+/// Excel does (measured in `testdata/06_sheet_scoped_names_truth.json`). Names that a formula reads are put into it first
+/// (`expand_name`). No cell of a sheet the file has is written, so its far corner holds what the file holds. Beside each formula,
+/// ROWS and COLUMNS of it give the size of its result. A single value is read from its cell. An array is written as an array
+/// formula over an area of that size and read element by element. The model is evaluated once for the values and once more when an
+/// array has to be written, and not at all when no name needs the engine. Afterwards each cell written is removed and the scratch
+/// sheet is deleted, so the model holds the cells the file gave it again.
 pub(crate) fn engine_values(model: &mut Model<'_>, rows: &mut [DefinedName]) -> DltResult<()> {
     let mut scratch = Scratch::default();
     evaluate(model, rows, &mut scratch);
@@ -413,33 +420,20 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
     if pending.is_empty() {
         return;
     }
+    let names = rows.to_vec();
+    let sheet = *scratch.sheet.get_or_insert_with(|| model.new_sheet().1);
     let mut probes: Vec<Probe> = Vec::new();
-    let mut workbook_probes = 0;
-    let mut sheet_probes: HashMap<u32, i32> = HashMap::new();
-    for index in pending {
-        let (sheet, value, rows_at, columns_at) = match rows[index].scope {
-            None => {
-                let sheet = *scratch.sheet.get_or_insert_with(|| model.new_sheet().1);
-                workbook_probes += 1;
-                (sheet, (workbook_probes, 1), (workbook_probes, 2), (workbook_probes, 3))
-            }
-            Some(sheet) if (sheet as usize) < sheets.len() => {
-                let used = sheet_probes.entry(sheet).or_insert(0);
-                let row = LAST_ROW - *used;
-                *used += 1;
-                (sheet, (row, LAST_COLUMN), (row, LAST_COLUMN - 1), (row, LAST_COLUMN - 2))
-            }
-            Some(_) => continue,
-        };
-        scratch.cells.extend([value, rows_at, columns_at].map(|(row, column)| (sheet, row, column)));
-        probes.push(Probe { index, sheet, value, rows: rows_at, columns: columns_at });
+    for (position, index) in pending.into_iter().enumerate() {
+        let row = position as i32 + 1;
+        let (value, rows_at, columns_at) = ((row, 1), (row, 2), (row, 3));
+        scratch.cells.extend([value, rows_at, columns_at].map(|(r, c)| (sheet, r, c)));
+        probes.push(Probe { index, formula: expand_name(&names, index, &sheets), value, rows: rows_at, columns: columns_at });
     }
     let mut live: Vec<Probe> = Vec::new();
     for probe in probes {
-        let formula = rows[probe.index].refers_to.clone();
-        let written = [(probe.value, format!("={formula}")), (probe.rows, format!("=ROWS({formula})")), (probe.columns, format!("=COLUMNS({formula})"))]
+        let written = [(probe.value, format!("={}", probe.formula)), (probe.rows, format!("=ROWS({})", probe.formula)), (probe.columns, format!("=COLUMNS({})", probe.formula))]
             .into_iter()
-            .all(|((row, column), text)| model.set_user_input(probe.sheet, row, column, text).is_ok());
+            .all(|((row, column), text)| model.set_user_input(sheet, row, column, text).is_ok());
         if written {
             live.push(probe);
         }
@@ -447,7 +441,7 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
     model.evaluate();
     let mut arrays: Vec<(Probe, i32, i32)> = Vec::new();
     for probe in live {
-        let (height, width) = (count_at(model, probe.sheet, probe.rows), count_at(model, probe.sheet, probe.columns));
+        let (height, width) = (count_at(model, sheet, probe.rows), count_at(model, sheet, probe.columns));
         match (height, width) {
             (Some(height), Some(width)) if height * width > 1 => {
                 if height * width > ARRAY_CELL_LIMIT {
@@ -456,53 +450,264 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
                     arrays.push((probe, height as i32, width as i32));
                 }
             }
-            _ => rows[probe.index].value = Some(cell_text(model, probe.sheet, probe.value.0, probe.value.1, false)),
+            _ => rows[probe.index].value = Some(cell_text(model, sheet, probe.value.0, probe.value.1, false)),
         }
     }
     if arrays.is_empty() {
         return;
     }
-    // Each array is written over an area of its own: a workbook name's arrays stack down the scratch sheet from column E, a
-    // sheet name's stack up from the bottom of its sheet, left of the probe columns.
-    let mut workbook_top = 1;
-    let mut sheet_bottom: HashMap<u32, i32> = HashMap::new();
-    let mut areas: Vec<(usize, u32, i32, i32, i32, i32)> = Vec::new();
+    // The arrays stack down the scratch sheet from its top, one after the other, in the array column.
+    let mut top = 1;
+    let mut areas: Vec<(usize, i32, i32, i32)> = Vec::new();
     for (probe, height, width) in arrays {
-        let sheet = probe.sheet;
-        let (top, left) = match rows[probe.index].scope {
-            None => {
-                let top = workbook_top;
-                workbook_top += height;
-                (top, 5)
-            }
-            Some(_) => {
-                let bottom = sheet_bottom.entry(sheet).or_insert(LAST_ROW);
-                let top = *bottom - height + 1;
-                *bottom = top - 1;
-                (top, LAST_COLUMN - 10 - width + 1)
-            }
-        };
-        let fits = top >= 1 && top + height - 1 <= LAST_ROW && left >= 1 && left + width - 1 <= LAST_COLUMN;
+        let fits = top + height - 1 <= LAST_ROW && ARRAY_COLUMN + width - 1 <= LAST_COLUMN;
         if !fits {
             rows[probe.index].value = Some("{...}".into());
             continue;
         }
-        let formula = format!("={}", rows[probe.index].refers_to);
-        scratch.cells.extend((top..top + height).flat_map(|row| (left..left + width).map(move |column| (sheet, row, column))));
-        if model.set_user_array_formula(sheet, top, left, width, height, &formula).is_ok() {
-            areas.push((probe.index, sheet, top, left, height, width));
+        let formula = format!("={}", probe.formula);
+        scratch.cells.extend((top..top + height).flat_map(|row| (ARRAY_COLUMN..ARRAY_COLUMN + width).map(move |column| (sheet, row, column))));
+        if model.set_user_array_formula(sheet, top, ARRAY_COLUMN, width, height, &formula).is_ok() {
+            areas.push((probe.index, top, height, width));
         }
+        top += height;
     }
     if areas.is_empty() {
         return;
     }
     model.evaluate();
-    for (index, sheet, top, left, height, width) in areas {
+    for (index, top, height, width) in areas {
         let lines: Vec<String> = (0..height)
-            .map(|r| (0..width).map(|c| cell_text(model, sheet, top + r, left + c, true)).collect::<Vec<_>>().join(","))
+            .map(|r| (0..width).map(|c| cell_text(model, sheet, top + r, ARRAY_COLUMN + c, true)).collect::<Vec<_>>().join(","))
             .collect();
         rows[index].value = Some(format!("{{{}}}", lines.join(";")));
     }
+}
+
+/// The formula of the name at `index`, as the scratch sheet evaluates it. Excel reads a name in a name formula as a workbook name
+/// when it is unqualified, and as the sheet's name when it is qualified by `Sheet!` (measured: Sheet1's `L1_Chain = L1_Q*3` is
+/// #NAME? and `Sheet1!L1_Q*3` is 0.6). The scratch sheet has no names of its own, and the engine does not read a name whose formula
+/// is an expression inside another formula, so every visible name the formula reads is put in its place, in parentheses. A name
+/// that leads back to itself is #NAME? (measured: `SelfRef = SelfRef+1`). A name that is not visible stays as it is.
+fn expand_name(names: &[DefinedName], index: usize, sheets: &[String]) -> String {
+    let mut stack = vec![(names[index].scope, names[index].name.to_uppercase())];
+    let mut budget = EXPANSIONS;
+    expand(&names[index].refers_to, names[index].scope, names, sheets, &mut stack, &mut budget)
+}
+
+/// The text of a formula, with the names it reads in place. `reader` is the scope of the name whose formula the text is.
+fn expand(text: &str, reader: Option<u32>, names: &[DefinedName], sheets: &[String], stack: &mut Vec<(Option<u32>, String)>, budget: &mut usize) -> String {
+    let mut out = String::new();
+    for piece in pieces(text) {
+        let (sheet, name, raw) = match piece {
+            Piece::Text(text) => {
+                out.push_str(&text);
+                continue;
+            }
+            Piece::Name { sheet, name, raw } => (sheet, name, raw),
+        };
+        let found = visible(names, sheets, reader, sheet.as_deref(), &name);
+        let Some(found) = found.filter(|_| *budget > 0) else {
+            out.push_str(&raw);
+            continue;
+        };
+        *budget -= 1;
+        let key = (found.scope, found.name.to_uppercase());
+        if stack.contains(&key) {
+            out.push_str("#NAME?");
+            continue;
+        }
+        stack.push(key);
+        let inner = expand(&found.refers_to, found.scope, names, sheets, stack, budget);
+        stack.pop();
+        out.push('(');
+        out.push_str(&inner);
+        out.push(')');
+    }
+    out
+}
+
+/// The name a formula reads. A qualified name (`Sheet2!Local_Total`) is that sheet's name. An unqualified one is a workbook name. A
+/// workbook name's formula also takes a sheet's name when no workbook name has it (measured: `Local_Total*2` as a workbook name,
+/// with Local_Total only on Sheet2, is stored and shown as `Sheet2!Local_Total*2` and is 14; as a sheet name it is #NAME?). When
+/// several sheets have the name, the first sheet's is taken; Excel's choice there is not measured.
+fn visible<'a>(names: &'a [DefinedName], sheets: &[String], reader: Option<u32>, sheet: Option<&str>, name: &str) -> Option<&'a DefinedName> {
+    let same = |candidate: &&DefinedName| candidate.name.eq_ignore_ascii_case(name);
+    match sheet {
+        Some(sheet) => {
+            let index = sheets.iter().position(|s| s.eq_ignore_ascii_case(sheet))? as u32;
+            names.iter().filter(same).find(|candidate| candidate.scope == Some(index))
+        }
+        None => names.iter().filter(same).find(|candidate| candidate.scope.is_none()).or_else(|| {
+            if reader.is_some() {
+                return None;
+            }
+            names.iter().filter(same).filter(|candidate| candidate.scope.is_some()).min_by_key(|candidate| candidate.scope)
+        }),
+    }
+}
+
+/// A piece of a formula's text: a name it reads, with the sheet its `Sheet!` qualifier names (if any) and the text as written, or
+/// any other text.
+enum Piece {
+    Text(String),
+    Name { sheet: Option<String>, name: String, raw: String },
+}
+
+/// Splits a formula into the names it reads and the other text. Quoted texts, structured references, error values and numbers are
+/// text, and so are function names, TRUE and FALSE, cell and column or row references (A1 or R1C1), and identifiers next to `$` or `:`.
+fn pieces(text: &str) -> Vec<Piece> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<Piece> = Vec::new();
+    let mut plain = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let skip = match c {
+            '"' => quoted_end(&chars, i, '"'),
+            '[' => bracket_end(&chars, i),
+            '#' => error_end(&chars, i),
+            c if c.is_ascii_digit() => number_end(&chars, i),
+            _ => i,
+        };
+        if skip > i {
+            plain.extend(&chars[i..skip]);
+            i = skip;
+            continue;
+        }
+        // The sheet qualifier, when there is one: a quoted sheet name or a name, followed by `!`.
+        let (sheet, start) = if c == '\'' {
+            let end = quoted_end(&chars, i, '\'');
+            if chars.get(end) != Some(&'!') {
+                plain.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            (Some(chars[i + 1..end - 1].iter().collect::<String>().replace("''", "'")), end + 1)
+        } else if is_name_start(c) {
+            let end = name_end(&chars, i);
+            if chars.get(end) == Some(&'!') {
+                (Some(chars[i..end].iter().collect::<String>()), end + 1)
+            } else {
+                (None, i)
+            }
+        } else {
+            plain.push(c);
+            i += 1;
+            continue;
+        };
+        if start >= chars.len() || !is_name_start(chars[start]) {
+            let stop = start.min(chars.len());
+            plain.extend(&chars[i..stop]);
+            i = stop;
+            continue;
+        }
+        let end = name_end(&chars, start);
+        let ident: String = chars[start..end].iter().collect();
+        let after = chars.get(end).copied();
+        let before = if sheet.is_none() && i > 0 { chars.get(i - 1).copied() } else { None };
+        let reference = matches!(after, Some('(' | '[' | '$' | ':' | '!'))
+            || matches!(before, Some('$' | ':'))
+            || (sheet.is_none() && (ident.eq_ignore_ascii_case("TRUE") || ident.eq_ignore_ascii_case("FALSE")))
+            || is_cell(&ident)
+            || r1c1_like(&ident);
+        if reference {
+            plain.extend(&chars[i..end]);
+        } else {
+            if !plain.is_empty() {
+                out.push(Piece::Text(std::mem::take(&mut plain)));
+            }
+            out.push(Piece::Name { sheet, name: ident, raw: chars[i..end].iter().collect() });
+        }
+        i = end;
+    }
+    if !plain.is_empty() {
+        out.push(Piece::Text(plain));
+    }
+    out
+}
+
+fn is_name_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_' || c == '\\'
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '.' | '\\')
+}
+
+fn name_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() && is_name_char(chars[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// The index after the quoted text that starts at `start` (a doubled quote inside it is one quote); the end of the text if unclosed.
+fn quoted_end(chars: &[char], start: usize, quote: char) -> usize {
+    let mut i = start + 1;
+    while i < chars.len() {
+        if chars[i] == quote {
+            if chars.get(i + 1) == Some(&quote) {
+                i += 2;
+                continue;
+            }
+            return i + 1;
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// The index after the structured reference (`[...]`, nested brackets counted) that starts at `start`.
+fn bracket_end(chars: &[char], start: usize) -> usize {
+    let mut depth = 0i32;
+    for (offset, c) in chars[start..].iter().enumerate() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return start + offset + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    chars.len()
+}
+
+/// The index after the error value (`#NAME?`, `#DIV/0!`, ...) that starts at `start`; `start` itself when none starts there.
+fn error_end(chars: &[char], start: usize) -> usize {
+    const ERRORS: [&str; 12] = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A", "#GETTING_DATA", "#SPILL!", "#CALC!", "#CIRC!", "#ERROR!"];
+    for error in ERRORS {
+        let len = error.chars().count();
+        if chars.len() >= start + len && chars[start..start + len].iter().copied().eq(error.chars()) {
+            return start + len;
+        }
+    }
+    start
+}
+
+/// The index after the number that starts at `start` (digits, a point, and an exponent).
+fn number_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '.') {
+        i += 1;
+    }
+    if i < chars.len() && matches!(chars[i], 'E' | 'e') {
+        let mut j = i + 1;
+        if j < chars.len() && matches!(chars[j], '+' | '-') {
+            j += 1;
+        }
+        if j < chars.len() && chars[j].is_ascii_digit() {
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            i = j;
+        }
+    }
+    i
 }
 
 /// The count a probe cell holds (ROWS or COLUMNS of a formula), when it is a whole number of at least 1.

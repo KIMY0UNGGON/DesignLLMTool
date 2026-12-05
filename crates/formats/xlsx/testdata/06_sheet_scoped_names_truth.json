@@ -1,0 +1,394 @@
+{
+ "source": "Excel 16 ko-KR (own DispatchEx instance). 이름 관리자 값 column read through UI Automation (target/agile/s20w/truth/s2w_final_uia.png); Evaluate in Excel where the 값 is {...}.",
+ "fixture": "06_sheet_scoped_names.xlsx (truth/s2w_final.xlsx, built by target/agile/s20w/make_final.py)",
+ "check": "engine: the engine value must equal excel_value. text: the desktop shows the value from the text, the engine gives none. known_limit: not asserted.",
+ "names": [
+  {
+   "name": "AllSheetsB2",
+   "scope": "workbook",
+   "refers_to": "Sheet1:Sheet2!$B$2",
+   "excel": "{...}",
+   "excel_value": null,
+   "check": "text",
+   "note": "3-D reference, shown as {...}"
+  },
+  {
+   "name": "CircWb",
+   "scope": "workbook",
+   "refers_to": "Sheet2!$D$6*2",
+   "excel": "#VALUE!",
+   "excel_value": null,
+   "check": "known_limit",
+   "note": "Excel: the circular cell reads as empty text, so +/* gives #VALUE!. Engine: Sheet2!D6 is =CircWb+1, and a cell formula that uses an expression name gets #NAME? from the engine (IronCalc 0.9.1), so no cycle is seen"
+  },
+  {
+   "name": "CircWbRef",
+   "scope": "workbook",
+   "refers_to": "Sheet2!$D$7",
+   "excel": "",
+   "excel_value": null,
+   "check": "known_limit",
+   "note": "Excel: the circular cell itself shows empty. Engine: the cell shows #CIRC! (cell-level circular text, not a name rule)"
+  },
+  {
+   "name": "ConstPi",
+   "scope": "workbook",
+   "refers_to": "6.28318",
+   "excel": "6.28318",
+   "excel_value": null,
+   "check": "text",
+   "note": "number constant"
+  },
+  {
+   "name": "L1_Arr",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$B$3:$B$5*2",
+   "excel": "{20;40;60}",
+   "excel_value": "{20;40;60}",
+   "check": "engine",
+   "note": ""
+  },
+  {
+   "name": "L1_Cell",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$XFD$10*2",
+   "excel": "200",
+   "excel_value": "200",
+   "check": "engine",
+   "note": "data in the last column, row 10 (XFD10 = 100)"
+  },
+  {
+   "name": "L1_Chain",
+   "scope": "Sheet1",
+   "refers_to": "L1_Q*3",
+   "excel": "#NAME?",
+   "excel_value": "#NAME?",
+   "check": "engine",
+   "note": "an unqualified sheet name is not visible from a name formula"
+  },
+  {
+   "name": "L1_Circ",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$C$20+1",
+   "excel": "#VALUE!",
+   "excel_value": null,
+   "check": "known_limit",
+   "note": "as CircWb: Sheet1!C20 is =L1_Circ*2 and the engine reads it as #NAME?"
+  },
+  {
+   "name": "L1_CircRef",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$C$21",
+   "excel": "",
+   "excel_value": null,
+   "check": "known_limit",
+   "note": "as CircWbRef: Sheet1!C21 is =L1_CircRef+1, the engine shows #CIRC! there"
+  },
+  {
+   "name": "L1_Q",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$B$2*2",
+   "excel": "0.2",
+   "excel_value": "0.2",
+   "check": "engine",
+   "note": ""
+  },
+  {
+   "name": "L1_QualChain",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!L1_Q*3",
+   "excel": "{...}",
+   "excel_value": "0.6",
+   "check": "engine",
+   "note": "Name Manager shows {...} for a sheet-qualified name; the value compared here is Excel's Evaluate (0.6). The desktop display rule is not changed in S2-0w"
+  },
+  {
+   "name": "L1_Shadow",
+   "scope": "Sheet1",
+   "refers_to": "TaxRate*100",
+   "excel": "10",
+   "excel_value": "10",
+   "check": "engine",
+   "note": "the workbook TaxRate (0.1), not Sheet1's TaxRate (20)"
+  },
+  {
+   "name": "L1_SumWhole",
+   "scope": "Sheet1",
+   "refers_to": "SUM(Sheet1!$XFD:$XFD)+1",
+   "excel": "{...}",
+   "excel_value": null,
+   "check": "text",
+   "note": "a function is shown as {...} from its text; Evaluate gives 101"
+  },
+  {
+   "name": "L1_WbRef",
+   "scope": "Sheet1",
+   "refers_to": "W_Q*3",
+   "excel": "0.6",
+   "excel_value": "0.6",
+   "check": "engine",
+   "note": "a workbook name whose formula is another name's formula"
+  },
+  {
+   "name": "L1_Whole",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$XFD:$XFD*2",
+   "excel": "{...}",
+   "excel_value": "{...}",
+   "check": "engine",
+   "note": "a whole column: 1048576 cells, shown as {...}; Evaluate gives 200 at row 10"
+  },
+  {
+   "name": "L2_Chain",
+   "scope": "Sheet2",
+   "refers_to": "L2_Far+1",
+   "excel": "#NAME?",
+   "excel_value": "#NAME?",
+   "check": "engine",
+   "note": "an unqualified sheet name is not visible from a name formula"
+  },
+  {
+   "name": "L2_Empty",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!$XFA$1048576+1",
+   "excel": "1",
+   "excel_value": "1",
+   "check": "engine",
+   "note": "an empty far-corner cell is 0"
+  },
+  {
+   "name": "L2_Far",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!$XFD$1048576*2",
+   "excel": "10",
+   "excel_value": "10",
+   "check": "engine",
+   "note": "far-corner cell holding data (XFD1048576 = 5)"
+  },
+  {
+   "name": "L2_FarSum",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!$XFC$1048576*3+Sheet2!$XFB$1048576",
+   "excel": "15",
+   "excel_value": "15",
+   "check": "engine",
+   "note": "XFC1048576 = 4, XFB1048576 = 3"
+  },
+  {
+   "name": "L2_Shadow",
+   "scope": "Sheet2",
+   "refers_to": "TaxRate*100",
+   "excel": "10",
+   "excel_value": "10",
+   "check": "engine",
+   "note": "the workbook TaxRate, not Sheet2's TaxRate (0.25)"
+  },
+  {
+   "name": "L2_WholeRow",
+   "scope": "Sheet2",
+   "refers_to": "SUM(Sheet2!$1048576:$1048576)*2",
+   "excel": "{...}",
+   "excel_value": null,
+   "check": "text",
+   "note": "a function is shown as {...} from its text; Evaluate gives 24"
+  },
+  {
+   "name": "Local_Total",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!$C$5",
+   "excel": "7",
+   "excel_value": null,
+   "check": "text",
+   "note": "a cell reference"
+  },
+  {
+   "name": "LocalArr",
+   "scope": "Sheet2",
+   "refers_to": "Sheet1!$B$3:$B$5*2",
+   "excel": "{20;40;60}",
+   "excel_value": "{20;40;60}",
+   "check": "engine",
+   "note": "a sheet name's array"
+  },
+  {
+   "name": "LocalDouble",
+   "scope": "Sheet2",
+   "refers_to": "Local_Total*2",
+   "excel": "#NAME?",
+   "excel_value": "#NAME?",
+   "check": "engine",
+   "note": "Excel does not read Sheet2's Local_Total from a name formula (unqualified). Evaluate gives #NAME?"
+  },
+  {
+   "name": "LocalQualDouble",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!Local_Total*2",
+   "excel": "{...}",
+   "excel_value": "14",
+   "check": "engine",
+   "note": "qualified sheet name; the display is {...} in Excel (not mirrored), the value is 14"
+  },
+  {
+   "name": "M_S1_B3",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!B3*4",
+   "excel": "40",
+   "excel_value": "40",
+   "check": "engine",
+   "note": ""
+  },
+  {
+   "name": "M_S2_B3",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!B3*4",
+   "excel": "1",
+   "excel_value": "1",
+   "check": "engine",
+   "note": ""
+  },
+  {
+   "name": "M_WB_B2",
+   "scope": "workbook",
+   "refers_to": "Sheet1!B2*2",
+   "excel": "0.2",
+   "excel_value": "0.2",
+   "check": "engine",
+   "note": ""
+  },
+  {
+   "name": "NetPrice",
+   "scope": "workbook",
+   "refers_to": "TaxRate*100",
+   "excel": "10",
+   "excel_value": "10",
+   "check": "engine",
+   "note": "the workbook TaxRate"
+  },
+  {
+   "name": "Qty",
+   "scope": "workbook",
+   "refers_to": "Sheet1!$B$3:$B$5",
+   "excel": "{\"10\";\"20\";\"30\"}",
+   "excel_value": null,
+   "check": "text",
+   "note": "a range of texts"
+  },
+  {
+   "name": "Secret_Hidden",
+   "scope": "workbook",
+   "refers_to": "Sheet1!$A$1",
+   "excel": "Rate",
+   "excel_value": null,
+   "check": "text",
+   "note": "hidden: not listed by 이름 관리자"
+  },
+  {
+   "name": "SelfRef",
+   "scope": "workbook",
+   "refers_to": "SelfRef+1",
+   "excel": "#NAME?",
+   "excel_value": "#NAME?",
+   "check": "engine",
+   "note": "a name that refers to itself"
+  },
+  {
+   "name": "TaxRate",
+   "scope": "Sheet1",
+   "refers_to": "Sheet1!$B$4",
+   "excel": "20",
+   "excel_value": null,
+   "check": "text",
+   "note": "a cell reference"
+  },
+  {
+   "name": "TaxRate",
+   "scope": "Sheet2",
+   "refers_to": "Sheet2!$B$3",
+   "excel": "0.25",
+   "excel_value": null,
+   "check": "text",
+   "note": "a cell reference"
+  },
+  {
+   "name": "TaxRate",
+   "scope": "workbook",
+   "refers_to": "Sheet1!$B$2",
+   "excel": "0.1",
+   "excel_value": null,
+   "check": "text",
+   "note": "a cell reference"
+  },
+  {
+   "name": "TaxShadow2",
+   "scope": "Sheet2",
+   "refers_to": "TaxRate*100",
+   "excel": "10",
+   "excel_value": "10",
+   "check": "engine",
+   "note": "the workbook TaxRate"
+  },
+  {
+   "name": "W_Q",
+   "scope": "workbook",
+   "refers_to": "Sheet1!$B$2*2",
+   "excel": "0.2",
+   "excel_value": "0.2",
+   "check": "engine",
+   "note": ""
+  },
+  {
+   "name": "WbChain",
+   "scope": "workbook",
+   "refers_to": "W_Q*3",
+   "excel": "0.6",
+   "excel_value": "0.6",
+   "check": "engine",
+   "note": "a workbook name chained through another workbook name"
+  },
+  {
+   "name": "WbChain2",
+   "scope": "workbook",
+   "refers_to": "WbChain*2",
+   "excel": "1.2",
+   "excel_value": "1.2",
+   "check": "engine",
+   "note": "a chain of two workbook names"
+  },
+  {
+   "name": "WbFar",
+   "scope": "workbook",
+   "refers_to": "Sheet2!$XFD$1048576*2",
+   "excel": "10",
+   "excel_value": "10",
+   "check": "engine",
+   "note": "far-corner cell holding data"
+  },
+  {
+   "name": "WbQual",
+   "scope": "workbook",
+   "refers_to": "Sheet1!L1_Q*3",
+   "excel": "{...}",
+   "excel_value": "0.6",
+   "check": "engine",
+   "note": "qualified sheet name; display {...} not mirrored, value 0.6"
+  },
+  {
+   "name": "WbSeesLocal",
+   "scope": "workbook",
+   "refers_to": "Sheet2!Local_Total*2",
+   "excel": "{...}",
+   "excel_value": "14",
+   "check": "engine",
+   "note": "qualified sheet name; display {...} not mirrored, value 14"
+  },
+  {
+   "name": "세율",
+   "scope": "workbook",
+   "refers_to": "Sheet1!$B$2",
+   "excel": "0.1",
+   "excel_value": null,
+   "check": "text",
+   "note": "a cell reference"
+  }
+ ]
+}

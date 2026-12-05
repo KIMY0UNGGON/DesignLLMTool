@@ -1,6 +1,8 @@
 //! The 값 of a formula name that the desktop cannot read from its text (`names::engine_values`). The expectations are what
 //! Excel 16 ko-KR's 이름 관리자 shows, measured in `crates/desktop/src/app/workbook/defined_names_truth.json` (sections m2 and
-//! m4). The sheet is `Sheet1` with A1 `Rate`, B2 0.1 (so `TaxRate` is B2), and B3:B5 = 10, 20, 30.
+//! m4) and, for the sheet-scoped names, in `testdata/06_sheet_scoped_names_truth.json` (the measured book
+//! `testdata/06_sheet_scoped_names.xlsx`). The sheet is `Sheet1` with A1 `Rate`, B2 0.1 (so `TaxRate` is B2), and B3:B5 = 10,
+//! 20, 30.
 use super::*;
 
 const SHEET: &str = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Rate</t></is></c></row><row r="2"><c r="B2"><v>0.1</v></c></row><row r="3"><c r="B3"><v>10</v></c></row><row r="4"><c r="B4"><v>20</v></c></row><row r="5"><c r="B5"><v>30</v></c></row></sheetData></worksheet>"#;
@@ -98,17 +100,17 @@ fn the_fixture_net_price_is_ten_and_its_text_names_have_no_value() {
 }
 
 #[test]
-fn a_sheet_scoped_formula_name_is_evaluated_on_its_own_sheet() {
-    // Not measured in Excel: Local_Total is Sheet2!C5 (7 in the fixture), so Sheet2's LocalDouble = Local_Total*2 is 14.
+fn a_sheet_name_does_not_see_the_local_names_of_its_sheet() {
+    // Measured in Excel (이름 관리자 값 #NAME?): Sheet2's Local_Total (C5 = 7) is visible to a cell of Sheet2, not to a name.
     let mut pkg = Package::open(include_bytes!("../testdata/05_defined_names.xlsx")).unwrap();
     names::add(&mut pkg, "LocalDouble", Some(1), "Local_Total*2", false, None).unwrap();
     let artifact = open(&pkg.encode().unwrap());
-    assert_eq!(value_of(&artifact, "LocalDouble", Some(1)).as_deref(), Some("14"));
+    assert_eq!(value_of(&artifact, "LocalDouble", Some(1)).as_deref(), Some("#NAME?"));
 }
 
 #[test]
 fn a_sheet_scoped_array_name_is_written_on_its_own_sheet() {
-    // Not measured in Excel: the fixture's Sheet1!B3:B5 is 10, 20, 30 (Qty lists them), so Sheet2's LocalArr is {20;40;60}.
+    // Measured in Excel (이름 관리자 값 {20;40;60}): Sheet1!B3:B5 is 10, 20, 30, so Sheet2's LocalArr is {20;40;60}.
     let mut pkg = Package::open(include_bytes!("../testdata/05_defined_names.xlsx")).unwrap();
     names::add(&mut pkg, "LocalArr", Some(1), "Sheet1!$B$3:$B$5*2", false, None).unwrap();
     let artifact = open(&pkg.encode().unwrap());
@@ -182,6 +184,92 @@ fn a_workbook_without_engine_names_is_not_evaluated() {
     names::engine_values(&mut model, &mut rows).unwrap();
     assert_eq!(model.get_worksheets_properties().len(), before, "no scratch sheet is added");
     assert!(rows.iter().all(|row| row.value.is_none()));
+}
+
+const MEASURED_BOOK: &[u8] = include_bytes!("../testdata/06_sheet_scoped_names.xlsx");
+const MEASURED_TRUTH: &str = include_str!("../testdata/06_sheet_scoped_names_truth.json");
+
+/// Each name of the measured book whose 값 the engine gives (check `engine`) has the value Excel shows, and each name the desktop
+/// shows from its text (check `text`) has no engine value. The `known_limit` rows are not asserted; their notes say why.
+#[test]
+fn the_measured_book_has_the_values_excel_shows() {
+    let truth: Value = serde_json::from_str(MEASURED_TRUTH).unwrap();
+    let artifact = open(MEASURED_BOOK);
+    let mut mismatches = Vec::new();
+    for item in truth["names"].as_array().unwrap() {
+        let name = item["name"].as_str().unwrap();
+        let scope: Option<u64> = match item["scope"].as_str().unwrap() {
+            "workbook" => None,
+            "Sheet1" => Some(0),
+            "Sheet2" => Some(1),
+            other => panic!("unknown scope {other}"),
+        };
+        let shown = value_of(&artifact, name, scope);
+        match item["check"].as_str().unwrap() {
+            "engine" => {
+                let excel = item["excel_value"].as_str().unwrap();
+                if shown.as_deref() != Some(excel) {
+                    mismatches.push(format!("{name} ({}) = {}: Excel {excel:?}, ours {shown:?}", item["scope"], item["refers_to"]));
+                }
+            }
+            "text" if shown.is_some() => mismatches.push(format!("{name} ({}) is shown from its text, but has {shown:?}", item["scope"])),
+            _ => {}
+        }
+    }
+    assert!(mismatches.is_empty(), "values differ from Excel:\n{}", mismatches.join("\n"));
+}
+
+#[test]
+fn a_sheet_name_reads_the_workbook_name_not_the_sheet_name_of_the_same_name() {
+    // Measured: Sheet1's TaxRate is 20 and the workbook TaxRate is 0.1, so L1_Shadow = TaxRate*100 is 10 (Sheet2's too).
+    let artifact = open(MEASURED_BOOK);
+    assert_eq!(value_of(&artifact, "L1_Shadow", Some(0)).as_deref(), Some("10"));
+    assert_eq!(value_of(&artifact, "L2_Shadow", Some(1)).as_deref(), Some("10"));
+}
+
+#[test]
+fn a_far_corner_cell_is_read_as_the_data_in_it() {
+    // Measured: Sheet2's XFB1048576, XFC1048576 and XFD1048576 hold 3, 4 and 5; Sheet1's XFD10 holds 100.
+    let artifact = open(MEASURED_BOOK);
+    assert_eq!(value_of(&artifact, "L2_Far", Some(1)).as_deref(), Some("10"));
+    assert_eq!(value_of(&artifact, "L2_FarSum", Some(1)).as_deref(), Some("15"));
+    assert_eq!(value_of(&artifact, "L1_Cell", Some(0)).as_deref(), Some("200"));
+    assert_eq!(value_of(&artifact, "WbFar", None).as_deref(), Some("10"));
+}
+
+#[test]
+fn a_formula_name_that_uses_another_formula_name_takes_its_value() {
+    // Measured: W_Q = Sheet1!$B$2*2 is 0.2, WbChain = W_Q*3 is 0.6, WbChain2 = WbChain*2 is 1.2, Sheet1's L1_WbRef = W_Q*3 is 0.6.
+    let artifact = open(MEASURED_BOOK);
+    assert_eq!(value_of(&artifact, "WbChain", None).as_deref(), Some("0.6"));
+    assert_eq!(value_of(&artifact, "WbChain2", None).as_deref(), Some("1.2"));
+    assert_eq!(value_of(&artifact, "L1_WbRef", Some(0)).as_deref(), Some("0.6"));
+}
+
+#[test]
+fn a_sheet_qualified_name_in_a_formula_name_is_the_name_of_that_sheet() {
+    // Measured (Evaluate): Sheet1!L1_Q*3 is 0.6 and Sheet2!Local_Total*2 is 14. The 이름 관리자 shows {...} for these; the desktop
+    // dialog still shows the value (its display rule is a follow-up in workbook-ui).
+    let artifact = open(MEASURED_BOOK);
+    assert_eq!(value_of(&artifact, "L1_QualChain", Some(0)).as_deref(), Some("0.6"));
+    assert_eq!(value_of(&artifact, "LocalQualDouble", Some(1)).as_deref(), Some("14"));
+    assert_eq!(value_of(&artifact, "WbSeesLocal", None).as_deref(), Some("14"));
+}
+
+#[test]
+fn the_scratch_evaluation_changes_nothing_in_the_measured_book() {
+    let package = Package::open(MEASURED_BOOK).unwrap();
+    let saved = package.encode().unwrap();
+    let (mut model, _) = read_calc(MEASURED_BOOK, Some(&BTreeSet::new())).unwrap();
+    let sheets_before = model.get_worksheets_properties().len();
+    let cells_before = cells_of(&model);
+    let view_before = serde_json::to_string(&view(&model, &package).unwrap()).unwrap();
+    let mut rows = names::list(&package).unwrap();
+    names::engine_values(&mut model, &mut rows).unwrap();
+    assert_eq!(model.get_worksheets_properties().len(), sheets_before, "the scratch sheet is deleted");
+    assert_eq!(cells_of(&model), cells_before, "the stored cells, circular ones included, are the ones the file gave the model");
+    assert_eq!(serde_json::to_string(&view(&model, &package).unwrap()).unwrap(), view_before, "the view is the same");
+    assert_eq!(package.encode().unwrap(), saved, "the saved bytes are the same");
 }
 
 #[derive(Default)]
