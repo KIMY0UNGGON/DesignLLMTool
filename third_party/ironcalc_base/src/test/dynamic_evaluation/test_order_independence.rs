@@ -147,7 +147,8 @@ pub(super) fn snapshot(model: &Model) -> Vec<String> {
             }
             let text = model._get_text_at(0, row, column);
             if !text.is_empty() {
-                lines.push(format!("{}: {text}", cell_name(row, column)));
+                let frozen = if model.is_frozen_at(0, row, column) { " FROZEN" } else { "" };
+                lines.push(format!("{}: {text}{frozen}", cell_name(row, column)));
             }
         }
     }
@@ -185,7 +186,7 @@ fn random_sheets_are_order_independent_fixed_points() {
             .iter()
             .chain(second.iter())
             .chain(other_first.iter())
-            .any(|l| l.ends_with("#SPILL!") || l.ends_with("#CIRC!"));
+            .any(|l| l.ends_with("#SPILL!") || l.ends_with("#CIRC!") || l.ends_with("FROZEN"));
         let same_state = history_dependent || (first == second && first == other_first);
         if !same_state || unevaluated || !inconsistencies.is_empty() {
             failures.push(format!(

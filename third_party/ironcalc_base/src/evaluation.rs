@@ -47,7 +47,7 @@ use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
 use crate::model::Model;
-use crate::types::{ArrayKind, Cell, Worksheet};
+use crate::types::{ArrayKind, Cell, FormulaValue, Worksheet};
 
 /// The hasher of the maps the evaluation keeps about positions. Their keys are
 /// three small integers and every formula looks several of them up, which
@@ -385,10 +385,25 @@ pub(crate) struct Evaluation {
     /// The cell the driver is evaluating: the root of the current recursion,
     /// on whose behalf every read of the pass is recorded.
     pub(crate) root: Option<CellReferenceIndex>,
-    /// Cells known to be circular. Marked on the stack when a read closes a
-    /// loop, or by the driver when an anchor's spill contradicts its own inputs;
-    /// the latter survive restarts within one evaluation.
+    /// Cells known to be circular: each array formula of a loop (`close_loop`),
+    /// an array formula that reads a frozen cell (`freeze_reader`), and the
+    /// anchors the driver marked when an anchor's spill contradicts its own
+    /// inputs. The last survive restarts within one evaluation.
     pub(crate) circular: HashSet<CellKey, KeyBuild>,
+    /// Scalar formulas frozen in the current pass: the cells of a loop, and the formulas that read one of them. They are not computed,
+    /// and they keep the value they have (see `close_loop`, `freeze_reader`, `store_frozen`).
+    pub(crate) frozen: HashSet<CellKey, KeyBuild>,
+    /// The sheet whose formulas are evaluated live (see `Model::set_live_sheet`). Its formulas are never frozen.
+    pub(crate) live_sheet: Option<u32>,
+    /// Cells visited in the current pass whose loop is not closed yet, with their `Visit`. A cell leaves this map when the root of its
+    /// loop finishes (`close_loop`).
+    pub(crate) visits: HashMap<CellKey, Visit, KeyBuild>,
+    /// The visited cells whose loop is not closed yet, in the order they were visited.
+    pub(crate) open: Vec<CellKey>,
+    /// The index the next visited cell gets in the current pass.
+    pub(crate) next_index: u32,
+    /// Cells that read themselves in their current run: a loop of one cell.
+    pub(crate) self_read: HashSet<CellKey, KeyBuild>,
     /// What formulas saw at the positions they read in the current pass, and
     /// the root of the recursion the read was made in (the cell the driver was
     /// evaluating at the time), one record per kind.
@@ -453,6 +468,14 @@ fn default_max_depth() -> usize {
     DEFAULT_MAX_DEPTH
 }
 
+/// Tarjan's bookkeeping for a cell visited in the current pass: its position in the order of visits, and the smallest position of an
+/// open cell that its loop reaches (see `evaluate_formula_cell`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Visit {
+    pub(crate) index: u32,
+    pub(crate) low: u32,
+}
+
 impl Default for Evaluation {
     fn default() -> Self {
         Evaluation {
@@ -461,6 +484,12 @@ impl Default for Evaluation {
             stack: Vec::new(),
             root: None,
             circular: HashSet::default(),
+            frozen: HashSet::default(),
+            live_sheet: None,
+            visits: HashMap::default(),
+            open: Vec::new(),
+            next_index: 0,
+            self_read: HashSet::default(),
             seen: HashMap::default(),
             seen_ranges: Vec::new(),
             restart: None,
@@ -531,6 +560,19 @@ impl<'a> Model<'a> {
         }
         self.evaluation.restarts_in_last_evaluation = log.restarts;
         self.evaluate_conditional_formatting();
+    }
+
+    /// Marks the sheet whose formulas are evaluated live: a formula there is never frozen, so it reads what the cells it uses hold, as
+    /// Excel's `Evaluate` does for a name. The xlsx crate evaluates the values of names on such a scratch sheet (`names.rs`). `None`
+    /// turns it off.
+    pub fn set_live_sheet(&mut self, sheet: Option<u32>) {
+        self.evaluation.live_sheet = sheet;
+    }
+
+    /// Whether the last evaluation froze the formula at this position (see `close_loop`). A frozen formula keeps its value, which depends on
+    /// the order the formulas were entered in, so it is not checked against its formula.
+    pub(crate) fn is_frozen_at(&self, sheet: u32, row: i32, column: i32) -> bool {
+        self.evaluation.frozen.contains(&(sheet, row, column))
     }
 
     /// Sets how many formulas deep the evaluation may recurse. A formula that
@@ -695,6 +737,11 @@ impl<'a> Model<'a> {
         state.depth = 0;
         state.unwinding = false;
         state.circular = circular_anchors.iter().copied().collect();
+        state.frozen.clear();
+        state.visits.clear();
+        state.open.clear();
+        state.next_index = 0;
+        state.self_read.clear();
         state.in_pass = true;
         // dynamic links (HYPERLINK) are rebuilt on every evaluation
         self.links.clear();
@@ -820,6 +867,12 @@ impl<'a> Model<'a> {
         }
     }
 
+    /// Evaluates a formula cell, or reads it if it was evaluated in this pass. A read of a cell that is on the stack closes a loop.
+    ///
+    /// Loops are found the way Tarjan finds strongly connected components: each visited cell gets an index and a lowlink, the smallest
+    /// index of an open cell that its loop reaches (`link_to_open`). The root of a loop is the first of its cells to finish with its own
+    /// index as lowlink. `run_top` closes the loop as a whole (`close_loop`), so the verdict on a loop does not depend on the cell the
+    /// recursion entered it at.
     fn evaluate_formula_cell(
         &mut self,
         cell_reference: CellReferenceIndex,
@@ -828,16 +881,33 @@ impl<'a> Model<'a> {
         let key = key(cell_reference);
         match self.evaluation.cells.get(&key) {
             Some(CellState::Evaluating) => {
-                self.mark_cycle(cell_reference);
+                if let Some(&reader) = self.evaluation.stack.last() {
+                    if reader == cell_reference {
+                        self.evaluation.self_read.insert(key);
+                    }
+                    self.link_to_open(reader, key);
+                }
                 return circular_reference(cell_reference);
             }
-            Some(CellState::Evaluated) => return self.stored_value(cell_reference),
+            Some(CellState::Evaluated) => {
+                if let Some(&reader) = self.evaluation.stack.last() {
+                    self.link_to_open(reader, key);
+                    if self.evaluation.frozen.contains(&key) {
+                        self.freeze_reader(reader);
+                    }
+                }
+                return self.stored_value(cell_reference);
+            }
             None => {}
         }
         self.evaluation.cells.insert(key, CellState::Evaluating);
         // Everything above this length is this cell and what it needs.
         let base = self.evaluation.stack.len();
         self.evaluation.stack.push(cell_reference);
+        let index = self.evaluation.next_index;
+        self.evaluation.next_index += 1;
+        self.evaluation.visits.insert(key, Visit { index, low: index });
+        self.evaluation.open.push(key);
         if self.too_deep() {
             // Too deep. The cell is not run: it stays on the stack, still
             // `Evaluating`, and so will every cell above it as the recursion
@@ -846,6 +916,16 @@ impl<'a> Model<'a> {
             return CalcResult::EmptyCell;
         }
         let result = self.run_top(cell_reference, cell);
+        if !self.evaluation.unwinding {
+            // The formula that read this one is the cell below it on the stack. An unwound cell stays on the stack and is not the
+            // reader: the replay reads it again, and links and freezes its reader then.
+            if let Some(&reader) = base.checked_sub(1).and_then(|below| self.evaluation.stack.get(below)) {
+                self.link_to_open(reader, key);
+                if self.evaluation.frozen.contains(&key) {
+                    self.freeze_reader(reader);
+                }
+            }
+        }
         if self.evaluation.depth > 0 || !self.evaluation.unwinding {
             return result;
         }
@@ -898,17 +978,19 @@ impl<'a> Model<'a> {
                         // pass. Let go of it rather than loop on it.
                         self.evaluation.stack.pop();
                         self.evaluation.cells.insert(key(top), CellState::Evaluated);
+                        self.evaluation.visits.remove(&key(top));
+                        self.evaluation.open.retain(|open| *open != key(top));
                     }
                 }
             }
         }
     }
 
-    /// Runs the formula of the cell on top of the stack, stores the result and
-    /// takes the cell off the stack. If the pass is being abandoned nothing is
-    /// stored. If the recursion is unwinding nothing is stored either, and the
-    /// cell stays on the stack, `Evaluating`: it has not been evaluated yet.
-    /// A read that closes a loop through it is then still a cycle.
+    /// Runs the formula of the cell on top of the stack and takes the cell off the stack. The root of a loop (see `evaluate_formula_cell`)
+    /// closes it and stores the values of all its cells (`close_loop`). Any other cell stores nothing yet, because the loop it is in is
+    /// not known until its root has finished. If the pass is being abandoned nothing is stored. If the recursion is unwinding nothing is
+    /// stored either, and the cell stays on the stack, `Evaluating`: it has not been evaluated yet. A read that closes a loop through it
+    /// is then still a cycle.
     fn run_top(&mut self, cell_reference: CellReferenceIndex, cell: FormulaCell) -> CalcResult {
         let key = key(cell_reference);
         // A formula can attach a link to its cell as it runs (HYPERLINK). A
@@ -917,6 +999,11 @@ impl<'a> Model<'a> {
         if !self.links.is_empty() {
             self.links.remove(&key);
         }
+        // A run starts afresh: the reads of an earlier run that was unwound are made again by this one.
+        if let Some(visit) = self.evaluation.visits.get_mut(&key) {
+            visit.low = visit.index;
+        }
+        self.evaluation.self_read.remove(&key);
         self.evaluation.depth += 1;
         let result = if self.evaluation.circular.contains(&key) {
             circular_reference(cell_reference)
@@ -933,22 +1020,28 @@ impl<'a> Model<'a> {
         } else {
             result
         };
-        let stored = if self.evaluation.restart.is_some() {
-            // Abandoned pass: store nothing.
-            Ok(())
-        } else {
-            self.set_cells_with_result(cell_reference, cell, &result)
-        };
         self.evaluation.stack.pop();
-        if let Err(message) = stored {
-            // Not expected to happen; keep the cell from being evaluated again.
-            self.evaluation.cells.insert(key, CellState::Evaluated);
-            return CalcResult::new_error(Error::ERROR, cell_reference, message);
-        }
         if self.evaluation.restart.is_some() {
+            // Abandoned pass: store nothing.
             return CalcResult::EmptyCell;
         }
+        let is_root = self
+            .evaluation
+            .visits
+            .get(&key)
+            .map_or(true, |visit| visit.low == visit.index);
+        if !is_root {
+            // Its loop is still open: the root of that loop classifies the cell. Whoever reads it now is on the same loop, and gets
+            // the value it stores, which is overwritten when the loop closes.
+            self.evaluation.cells.insert(key, CellState::Evaluated);
+            return self.stored_value(cell_reference);
+        }
+        let stored = self.close_loop(cell_reference, cell, &result);
         self.evaluation.cells.insert(key, CellState::Evaluated);
+        if let Err(message) = stored {
+            // Not expected to happen; keep the cell from being evaluated again.
+            return CalcResult::new_error(Error::ERROR, cell_reference, message);
+        }
         // Return what was stored, so that a dependent evaluated in this pass
         // sees the same value it would read from the sheet later: the first
         // element of a spilled array, or the error the result was turned into.
@@ -997,16 +1090,103 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// A read closed a loop at `from`: every cell on the stack from `from` to the
-    /// top is on the loop. They all store `#CIRC!`, whatever their formula would
-    /// have made of the error, so that the verdict does not depend on where the
-    /// recursion entered the loop.
-    fn mark_cycle(&mut self, from: CellReferenceIndex) {
-        let Some(start) = self.evaluation.stack.iter().rposition(|c| *c == from) else {
+    /// `reader` read the cell `cell`, which is visited but whose loop is still open: the loop of `reader` reaches what the loop of `cell`
+    /// reaches (Tarjan's lowlink).
+    fn link_to_open(&mut self, reader: CellReferenceIndex, cell: CellKey) {
+        let Some(low) = self.evaluation.visits.get(&cell).map(|visit| visit.low) else {
             return;
         };
-        for cell in &self.evaluation.stack[start..] {
-            self.evaluation.circular.insert(key(*cell));
+        if let Some(visit) = self.evaluation.visits.get_mut(&key(reader)) {
+            visit.low = visit.low.min(low);
+        }
+    }
+
+    /// Closes the loop of which `cell_reference` is the root: the cells visited since the root and still open belong to it, and the
+    /// loop is classified as a whole. A loop of scalar formulas outside the live sheet is frozen: each of its cells keeps the value it
+    /// has, and the formulas that read it are frozen too (`freeze_reader`). Any other loop is circular: each of its cells stores `#CIRC!`.
+    /// A cell on no loop stores its result, or keeps its value if it reads a frozen cell.
+    fn close_loop(
+        &mut self,
+        cell_reference: CellReferenceIndex,
+        cell: FormulaCell,
+        result: &CalcResult,
+    ) -> Result<(), String> {
+        let root = key(cell_reference);
+        let members: Vec<CellKey> = match self.evaluation.open.iter().rposition(|open| *open == root) {
+            Some(position) => self.evaluation.open.split_off(position),
+            None => vec![root],
+        };
+        for member in &members {
+            self.evaluation.visits.remove(member);
+        }
+        if members.len() == 1 && !self.evaluation.self_read.contains(&root) {
+            return if self.evaluation.frozen.contains(&root) {
+                self.store_frozen(cell_reference, cell)
+            } else {
+                self.set_cells_with_result(cell_reference, cell, result)
+            };
+        }
+        let references: Vec<CellReferenceIndex> = members
+            .iter()
+            .map(|member| CellReferenceIndex {
+                sheet: member.0,
+                row: member.1,
+                column: member.2,
+            })
+            .collect();
+        let scalar = references.iter().all(|reference| {
+            matches!(self.fetch_cell(*reference).as_deref(), Some(Cell::CellFormula { .. }))
+                && self.evaluation.live_sheet != Some(reference.sheet)
+        });
+        let mut stored: Result<(), String> = Ok(());
+        for reference in references {
+            let Some(member_cell) = self.fetch_cell(reference).as_deref().and_then(FormulaCell::of) else {
+                continue;
+            };
+            let outcome = if scalar {
+                self.evaluation.frozen.insert(key(reference));
+                self.store_frozen(reference, member_cell)
+            } else {
+                self.evaluation.frozen.remove(&key(reference));
+                self.evaluation.circular.insert(key(reference));
+                self.set_cells_with_result(reference, member_cell, &circular_reference(reference))
+            };
+            if stored.is_ok() {
+                stored = outcome;
+            }
+        }
+        stored
+    }
+
+    /// A formula read a frozen cell, so the formula that read it (`reader`) is frozen as well: what it computes comes from values that do not
+    /// change. An array formula that reads a frozen cell is circular instead (`#CIRC!`), as every formula that read a loop was before.
+    /// A live sheet's formulas are never frozen.
+    fn freeze_reader(&mut self, reader: CellReferenceIndex) {
+        if self.evaluation.live_sheet == Some(reader.sheet) {
+            return;
+        }
+        match self.fetch_cell(reader).as_deref() {
+            Some(Cell::CellFormula { .. }) => {
+                self.evaluation.frozen.insert(key(reader));
+            }
+            Some(Cell::ArrayFormula { .. }) => {
+                self.evaluation.circular.insert(key(reader));
+            }
+            _ => {}
+        }
+    }
+
+    /// Stores what a frozen formula keeps: nothing, since its value is the one it has. A formula with no value yet (one entered on a loop,
+    /// or read by one) stores 0, which is what Excel shows for it.
+    fn store_frozen(&mut self, cell_reference: CellReferenceIndex, cell: FormulaCell) -> Result<(), String> {
+        let unevaluated = matches!(
+            self.fetch_cell(cell_reference).as_deref(),
+            Some(Cell::CellFormula { v: FormulaValue::Unevaluated, .. } | Cell::ArrayFormula { v: FormulaValue::Unevaluated, .. })
+        );
+        if unevaluated {
+            self.set_cells_with_result(cell_reference, cell, &CalcResult::Number(0.0))
+        } else {
+            Ok(())
         }
     }
 

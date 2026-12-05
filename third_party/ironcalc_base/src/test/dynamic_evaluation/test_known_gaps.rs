@@ -303,7 +303,8 @@ fn every_member_of_a_cycle_reports_circ() {
     }
 }
 
-// The same rule applied to a scalar cycle: IFERROR does not hide it.
+// A scalar loop is not an error value: B1 closes it and shows 0, and A1, which was entered first and
+// is frozen on the loop, keeps its 0. IFERROR has no error to catch.
 #[test]
 fn iferror_does_not_hide_a_cycle() {
     let mut model = new_empty_model();
@@ -313,8 +314,8 @@ fn iferror_does_not_hide_a_cycle() {
 
     model.evaluate();
 
-    assert_eq!(model._get_text("A1"), "#CIRC!");
-    assert_eq!(model._get_text("B1"), "#CIRC!");
+    assert_eq!(model._get_text("A1"), "0");
+    assert_eq!(model._get_text("B1"), "0");
 }
 
 // ── Stale read edges of a retracted cell are ignored ────────────────────────

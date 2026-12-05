@@ -402,6 +402,7 @@ const EXPANSIONS: usize = 1_000;
 pub(crate) fn engine_values(model: &mut Model<'_>, rows: &mut [DefinedName]) -> DltResult<()> {
     let mut scratch = Scratch::default();
     evaluate(model, rows, &mut scratch);
+    model.set_live_sheet(None);
     for (sheet, row, column) in scratch.cells {
         if let Ok(worksheet) = model.workbook.worksheet_mut(sheet) {
             worksheet.sheet_data.remove_cell(row, column);
@@ -422,6 +423,8 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
     }
     let names = rows.to_vec();
     let sheet = *scratch.sheet.get_or_insert_with(|| model.new_sheet().1);
+    // A name's value is what its formula reads now, also where it reads a loop: the probes are live (`set_live_sheet`).
+    model.set_live_sheet(Some(sheet));
     let mut probes: Vec<Probe> = Vec::new();
     for (position, index) in pending.into_iter().enumerate() {
         let row = position as i32 + 1;
@@ -565,6 +568,81 @@ fn targets(names: &[DefinedName], sheets: &[String]) -> Vec<Vec<Option<usize>>> 
                     }
                 })
                 .collect()
+        })
+        .collect()
+}
+
+/// The calculation copy of a workbook with the name formulas bound as Excel binds them when it opens the file (`targets`). An
+/// unqualified reference that reads a local name is written with that name's sheet, so `Local_Total*2` on the workbook reads
+/// `Sheet2!Local_Total*2` (measured: `testdata/07_local_name_binding_truth.json`). Excel saves that form as well (measured with a
+/// copy of `testdata/06_sheet_scoped_names.xlsx`); the saved package keeps the stored text, since both forms bind to the same value.
+/// `None` when no name changes.
+pub(crate) fn bind_for_calculation(prepared: &[u8]) -> DltResult<Option<Vec<u8>>> {
+    let mut package = Package::open(prepared)?;
+    let rows = list(&package)?;
+    let sheets = sheet_names(&package)?;
+    let bound = bound_formulas(&rows, &sheets);
+    if bound.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let edited = {
+        let bytes = package.part(BOOK)?;
+        let book = sheet::document(bytes)?;
+        // The same names `list` reads, in the same order.
+        let elements: Vec<_> = book
+            .descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "definedName")
+            .filter(|n| n.attribute("name").is_some_and(|name| !name.starts_with("_xlnm.")))
+            .collect();
+        let mut edits = Vec::new();
+        for (node, formula) in elements.iter().zip(&bound) {
+            if let Some(formula) = formula {
+                edits.push(xml::set_text(bytes, &node.range(), formula)?);
+            }
+        }
+        xml::apply_checked(bytes, edits)?
+    };
+    package.set_part(BOOK, edited)?;
+    Ok(Some(package.encode()?))
+}
+
+/// The sheet names in workbook order: the index of a sheet is the `localSheetId` of its local names.
+fn sheet_names(package: &Package) -> DltResult<Vec<String>> {
+    let book = sheet::document(package.part(BOOK)?)?;
+    Ok(book
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "sheet")
+        .filter_map(|n| n.attribute("name").map(str::to_owned))
+        .collect())
+}
+
+/// The formula of each name with a reference that `targets` binds to a local name, written with that name's sheet; `None` when the
+/// formula stays as written. A workbook name stays as written, and so does a reference that stays unbound.
+fn bound_formulas(names: &[DefinedName], sheets: &[String]) -> Vec<Option<String>> {
+    let targets = targets(names, sheets);
+    names
+        .iter()
+        .enumerate()
+        .map(|(owner, name)| {
+            let mut changed = false;
+            let mut text = String::new();
+            for (position, piece) in pieces(&name.refers_to).into_iter().enumerate() {
+                match piece {
+                    Piece::Text(plain) => text.push_str(&plain),
+                    Piece::Name { sheet: None, raw, .. } => {
+                        let local = targets[owner][position].and_then(|found| names[found].scope).and_then(|scope| sheets.get(scope as usize));
+                        match local {
+                            Some(sheet) => {
+                                changed = true;
+                                text.push_str(&format!("{}!{raw}", sheet_reference(sheet)));
+                            }
+                            None => text.push_str(&raw),
+                        }
+                    }
+                    Piece::Name { raw, .. } => text.push_str(&raw),
+                }
+            }
+            changed.then_some(text)
         })
         .collect()
 }

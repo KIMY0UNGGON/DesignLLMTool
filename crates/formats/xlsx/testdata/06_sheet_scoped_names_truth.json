@@ -17,9 +17,9 @@
    "scope": "workbook",
    "refers_to": "Sheet2!$D$6*2",
    "excel": "#VALUE!",
-   "excel_value": null,
-   "check": "known_limit",
-   "note": "Excel: the circular cell reads as empty text, so +/* gives #VALUE!. Engine: Sheet2!D6 is =CircWb+1, and a cell formula that uses an expression name gets #NAME? from the engine (IronCalc 0.9.1), so no cycle is seen"
+   "excel_value": "#VALUE!",
+   "check": "engine",
+   "note": "Excel: the circular cell reads as empty text, so +/* gives #VALUE!. Engine: Sheet2!D6 is =CircWb+1 with no cached value, so it loads as empty text and stays so (a loop of scalar formulas is frozen); the name gives #VALUE! too"
   },
   {
    "name": "CircWbRef",
@@ -27,8 +27,8 @@
    "refers_to": "Sheet2!$D$7",
    "excel": "",
    "excel_value": null,
-   "check": "known_limit",
-   "note": "Excel: the circular cell itself shows empty. Engine: the cell shows #CIRC! (cell-level circular text, not a name rule)"
+   "check": "text",
+   "note": "a single cell reference, so the desktop shows the cell value (not the engine). Excel: the circular cell itself shows empty; the engine cell Sheet2!D7 shows empty too (engine_names_tests cycles)"
   },
   {
    "name": "ConstPi",
@@ -71,9 +71,9 @@
    "scope": "Sheet1",
    "refers_to": "Sheet1!$C$20+1",
    "excel": "#VALUE!",
-   "excel_value": null,
-   "check": "known_limit",
-   "note": "as CircWb: Sheet1!C20 is =L1_Circ*2 and the engine reads it as #NAME?"
+   "excel_value": "#VALUE!",
+   "check": "engine",
+   "note": "as CircWb: Sheet1!C20 is =L1_Circ*2 with no cached value, frozen as empty text; the engine gives #VALUE! too"
   },
   {
    "name": "L1_CircRef",
@@ -81,8 +81,8 @@
    "refers_to": "Sheet1!$C$21",
    "excel": "",
    "excel_value": null,
-   "check": "known_limit",
-   "note": "as CircWbRef: Sheet1!C21 is =L1_CircRef+1, the engine shows #CIRC! there"
+   "check": "text",
+   "note": "as CircWbRef: a single cell reference; Sheet1!C21 is =L1_CircRef+1 and shows empty in the engine too"
   },
   {
    "name": "L1_Q",
@@ -217,7 +217,7 @@
    "excel": "#NAME?",
    "excel_value": "#NAME?",
    "check": "engine",
-   "note": "Excel does not read Sheet2's Local_Total from a name formula (unqualified). Evaluate gives #NAME?"
+   "note": "unqualified Local_Total in a name on Sheet2: the first unqualified reference to Local_Total in list order, so the 07 binding rule keeps it unbound. Evaluate gives #NAME?"
   },
   {
    "name": "LocalQualDouble",
@@ -379,7 +379,7 @@
    "excel": "{...}",
    "excel_value": "14",
    "check": "engine",
-   "note": "qualified sheet name; display {...} not mirrored, value 14"
+   "note": "the file stores Local_Total*2; Excel binds it to Sheet2's Local_Total when it opens the file (07 binding rule), so the value is 14. Display {...} is not mirrored. Excel writes Sheet2!Local_Total*2 on save; the engine keeps the stored text"
   },
   {
    "name": "세율",

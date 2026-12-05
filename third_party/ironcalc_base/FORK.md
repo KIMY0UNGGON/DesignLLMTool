@@ -39,5 +39,39 @@ Changes from the published crate:
   name in the same cell is a cycle and gives `#NAME?`; a chain deeper than `MAX_DEFINED_NAME_DEPTH` (64) gives `#NAME?` (src/model.rs).
   Why: a name cycle used to be a stack overflow path once expressions could be evaluated. The engine's stack budget
   (`too_deep`) is not used for names: it is for cells, which can be replayed when the recursion unwinds, and names cannot.
-  The cycle through cells is still found by the cell evaluation (`#CIRC!` display and Excel's name-cycle values are not
-  changed here).
+  The cycle through cells is found by the cell evaluation; its values are in the loop bullet below (S2-0x2).
+- Loops of ordinary formulas (S2-0x2; replaces the `#CIRC!` rule for cell cycles, also for loops that pass through names).
+  Excel 16 ko-KR, own instance, automatic calculation, iteration off (measured in target/agile/s20x2/excel/measurement*.json):
+  the cell that closes a loop shows 0; the other cells of the loop keep the value they had; a formula that reads a loop
+  computed before the loop was closed keeps its value; a formula entered on a loop shows 0; a file without cached values
+  loads the loop cells and their readers as empty text; formulas that are not on a loop are calculated.
+  Engine (src/evaluation.rs): a loop is found inside the recursion the way Tarjan finds strongly connected components
+  (`Visit`, `Evaluation::visits`, `open`, `next_index`, `self_read`; `evaluate_formula_cell`, `link_to_open`, `run_top`).
+  The root of a component, the first of its cells to finish with its own index as lowlink, classifies all of the
+  component's cells at once in `close_loop`: a component of scalar formulas that are not on the live sheet is frozen (each
+  cell keeps its stored value, and a cell with none stores 0); any other component is circular (each cell stores `#CIRC!`).
+  A formula that reads a frozen cell is frozen (`freeze_reader`); an array formula that reads one is circular. Cells that are
+  on no loop store as before. `run_pass` clears the bookkeeping for each pass.
+- File references for the S2-0x2 engine changes (src/evaluation.rs): fields `circular` 392, `frozen` 395, `live_sheet` 397,
+  `visits` 400, `open` 402, `next_index` 404, `self_read` 406; `Visit` 474; `set_live_sheet` 568; `is_frozen_at` 574;
+  `run_pass` 730 (clears the bookkeeping at 741); `evaluate_formula_cell` 876; `run_top` 994; `link_to_open` 1095;
+  `close_loop` 1108; `freeze_reader` 1164; `store_frozen` 1181. Test files: src/test/test_circular_excel.rs (new),
+  src/test/mod.rs line 8.
+- Why the component, not the stack segment where a loop was closed: a verdict taken per cell kind on the segment gave a
+  different result for a loop with an array member, depending on the cell the recursion entered it at. Random sheets with
+  different depth limits showed it (test/dynamic_evaluation/test_unwind_replay.rs `random_sheets_do_not_depend_on_the_limit`).
+- Public for the xlsx layer and the tests: `Model::set_live_sheet` (src/evaluation.rs; the sheet whose formulas are never
+  frozen, set by crates/formats/xlsx/src/names.rs around each name evaluation) and `Model::is_frozen_at`.
+- Limits, not measured against Excel: a loop that contains an array or spill formula keeps `#CIRC!` for all its cells; a
+  loop that contains a formula on the live sheet is circular; a reader that takes a cell's address without reading its
+  value (ROWS, COLUMNS, ISFORMULA, CELL) is not frozen (its value does not depend on the loop); a formula whose reads depend
+  on a loop cell's value (IF or ISERROR on a loop cell) is covered only by the random sheet tests; batch edits in one
+  `evaluate()` and the stale caches of dependents of a loop are not measured; CalculateFull (Excel shows 0 for loaded
+  uncached loop readers there) is not modelled.
+- Tests changed with this: test/dynamic_evaluation/{oracle, test_history_independence, test_order_independence,
+  test_known_gaps, test_unwind_replay}.rs and test/test_circular_references.rs expect the frozen values (0, or the value kept)
+  where a loop is scalar, instead of `#CIRC!`; the snapshots mark frozen cells `FROZEN` and the oracle skips them. New:
+  test/test_circular_excel.rs (8 tests, the Excel rules above).
+- Uncached formula cells: crates/formats/xlsx/src/lib.rs `uncached_formulas_as_empty_text` marks a formula cell with no
+  cached value as empty text in the calculation copy before the import, because the published importer gives `#ERROR!` for
+  it. The engine is unchanged for this.

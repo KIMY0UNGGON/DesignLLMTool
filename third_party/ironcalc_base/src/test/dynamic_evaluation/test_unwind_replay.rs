@@ -42,7 +42,8 @@ fn reverse_chain_with_a_tiny_limit() {
 }
 
 // A ring longer than the limit: the read that closes it meets a cell that is
-// on the stack but no longer running. It is a cycle all the same.
+// on the stack but no longer running. It is a cycle all the same, and every cell of a
+// scalar ring shows 0 (frozen, never computed).
 #[test]
 fn ring_longer_than_the_limit() {
     for max_depth in [1, 2, 3] {
@@ -57,7 +58,7 @@ fn ring_longer_than_the_limit() {
         for row in 1..=n {
             assert_eq!(
                 model._get_text(&format!("A{row}")),
-                "#CIRC!",
+                "0",
                 "A{row}, max_depth = {max_depth}"
             );
         }
@@ -119,8 +120,8 @@ fn the_stack_limit_alone_is_enough() {
     assert_eq!(model._get_text("A1"), "7");
 }
 
-// A chain that leads into a ring: the ring is circular, and the chain carries
-// the error, as it does without a limit.
+// A chain that leads into a ring: the ring is a scalar loop, so its cells and the
+// chain that reads it show 0 (frozen), as they do without a limit.
 #[test]
 fn chain_into_a_ring() {
     for max_depth in [1, 2, 3, usize::MAX] {
@@ -132,7 +133,7 @@ fn chain_into_a_ring() {
         model._set("B3", "=B1+1");
         model.evaluate();
         for cell in ["B1", "B2", "B3", "A12", "A1"] {
-            assert_eq!(model._get_text(cell), "#CIRC!", "{cell}, {max_depth}");
+            assert_eq!(model._get_text(cell), "0", "{cell}, {max_depth}");
         }
     }
 }

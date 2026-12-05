@@ -191,6 +191,44 @@ pub fn edit_chart_cell(bytes: &[u8], sheet_name: &str, addr: &str, value: &str) 
     Ok(ChartWorkbookEdit { bytes: pkg.encode()?, changed })
 }
 
+/// The calculation copy with each formula cell that has no cached value holding empty text. Excel shows such a formula on a loop as
+/// empty text (measured: `testdata/06_sheet_scoped_names.xlsx`), and the engine keeps the value it is given there. Formulas that are not
+/// on a loop are calculated as before. `None` when no cell changes.
+fn uncached_formulas_as_empty_text(prepared: &[u8]) -> DltResult<Option<Vec<u8>>> {
+    let mut package = Package::open(prepared)?;
+    let mut edited_any = false;
+    for part in sheet::parts(&package)? {
+        if sheet::part_kind(&package, &part)? != "worksheet" {
+            continue;
+        }
+        let edits = {
+            let bytes = package.part(&part)?;
+            let doc = sheet::document(bytes)?;
+            let mut edits = Vec::new();
+            for cell in doc.descendants().filter(|c| c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c")) && c.attribute("t").is_none()) {
+                let Some(formula) = sheet::child(cell, "f") else {
+                    continue;
+                };
+                if formula.attribute("t") == Some("array") || sheet::child(cell, "v").is_some() {
+                    continue;
+                }
+                edits.push(designllm_package::xml::set_attribute(bytes, &cell.range(), "t", "str")?);
+                edits.push(designllm_package::xml::insert_at(formula.range().end, r#"<v xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"></v>"#));
+            }
+            edits
+        };
+        if !edits.is_empty() {
+            let edited = designllm_package::xml::apply_checked(package.part(&part)?, edits)?;
+            package.set_part(&part, edited)?;
+            edited_any = true;
+        }
+    }
+    if !edited_any {
+        return Ok(None);
+    }
+    Ok(Some(package.encode()?))
+}
+
 fn blank() -> DltResult<Vec<u8>> {
     let mut model = Model::new_empty("Workbook", "en", "UTC", "en").map_err(invalid)?;
     model.workbook.styles.fonts[0].name = "Calibri".into();
@@ -237,6 +275,8 @@ fn read_model(bytes: &[u8]) -> DltResult<Model<'static>> {
 /// recalculates every formula cell.
 fn read_calc(bytes: &[u8], recalc: Option<&BTreeSet<calc::Key>>) -> DltResult<(Model<'static>, CalcState)> {
     let (prepared, special_functions) = sheet::calculation_copy(bytes)?;
+    let prepared = uncached_formulas_as_empty_text(&prepared)?.map_or(prepared, std::borrow::Cow::Owned);
+    let prepared = names::bind_for_calculation(&prepared)?.map_or(prepared, std::borrow::Cow::Owned);
     let mut workbook = std::panic::catch_unwind(|| load_from_xlsx_bytes(&prepared, "Workbook", "en", "UTC"))
         .map_err(|_| invalid("unsupported workbook structure in calculation import"))?
         .map_err(invalid)?;

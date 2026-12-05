@@ -205,7 +205,8 @@ fn snapshot(model: &Model) -> Vec<String> {
             for column in 1..=(COLS + 6) {
                 let text = model._get_text_at(sheet, row, column);
                 if !text.is_empty() {
-                    lines.push(format!("{sheet}:{}: {text}", cell_name(row, column)));
+                    let frozen = if model.is_frozen_at(sheet, row, column) { " FROZEN" } else { "" };
+                    lines.push(format!("{sheet}:{}: {text}{frozen}", cell_name(row, column)));
                 }
             }
         }
@@ -275,7 +276,7 @@ fn edit_histories_end_in_the_same_state_as_a_fresh_model() {
             .chain(history_again.iter())
             .chain(fresh_once.iter())
             .chain(fresh_twice.iter())
-            .any(|l| l.ends_with("#SPILL!") || l.ends_with("#CIRC!"));
+            .any(|l| l.ends_with("#SPILL!") || l.ends_with("#CIRC!") || l.ends_with("FROZEN"));
         let same_state = history_dependent
             || (history == fresh_once && history == history_again && fresh_once == fresh_twice);
         if !same_state || !inconsistencies.is_empty() {

@@ -2,8 +2,8 @@
 
 // The consistency oracle of evaluation.
 //
-// A sheet is consistent when every formula cell that does not hold #CIRC!
-// stores what its formula gives when evaluated against the sheet itself, and
+// A sheet is consistent when every formula cell that does not hold #CIRC! and is not
+// frozen on a loop (`Model::is_frozen_at`) stores what its formula gives when evaluated against the sheet itself, and
 // every array result either occupies its area as spill cells of the anchor or
 // is blocked and the anchor holds #SPILL!. The oracle re-runs every formula
 // against the final sheet and reports every violation. It also reports spill
@@ -129,6 +129,10 @@ pub(crate) fn violations(model: &mut Model) -> Vec<String> {
             continue;
         }
 
+        // A formula frozen on a loop keeps its value, which depends on the order the formulas were entered in.
+        if model.is_frozen_at(sheet, row, column) {
+            continue;
+        }
         let node = model.parsed_formulas[sheet as usize][formula as usize]
             .0
             .clone();
