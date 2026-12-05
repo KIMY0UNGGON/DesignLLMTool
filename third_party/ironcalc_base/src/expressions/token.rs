@@ -219,7 +219,12 @@ pub enum TableReference {
 pub enum TokenType {
     Illegal(LexerError),
     EOF,
-    Ident(String),      // abc123
+    Ident(String), // abc123
+    /// A defined name written with its sheet: `Sheet2!Local_Total` (sheet, name)
+    QualifiedName {
+        sheet: String,
+        name: String,
+    },
     String(String),     // "A season"
     Number(f64),        // 123.4
     Boolean(bool),      // TRUE | FALSE

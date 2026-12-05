@@ -105,9 +105,18 @@ pub(crate) enum ParsedDefinedName {
     RangeReference(Range),
     /// `=LAMBDA(params..., body)`
     LambdaDefinition(Vec<NamedVariable>, Node),
-    /// `=SomethingElse`
+    /// An expression, a constant or a relative reference. It is evaluated in
+    /// the cell that uses the name (see `evaluate_defined_name_expression`).
+    Expression(Arc<Node>),
+    /// A formula that does not parse
     InvalidDefinedNameFormula,
 }
+
+/// How many defined names may be evaluated one inside another. A name that
+/// comes back to itself in the same cell is a cycle and is `#NAME?` before this
+/// limit is reached; the limit only stops a long chain of names from using more
+/// stack than the thread has.
+const MAX_DEFINED_NAME_DEPTH: usize = 64;
 
 /// Formatting settings for a locale
 pub struct FmtSettings {
@@ -200,6 +209,9 @@ pub struct Model<'a> {
     pub parsed_formulas: Vec<Vec<(Arc<Node>, StaticResult)>>,
     /// A list of parsed defined names
     pub(crate) parsed_defined_names: HashMap<(Option<u32>, String), ParsedDefinedName>,
+    /// The defined names whose expression is being evaluated, each with the
+    /// cell it is evaluated for. See `evaluate_defined_name_expression`.
+    pub(crate) names_in_progress: Vec<(Option<u32>, String, CellReferenceIndex)>,
     /// An optimization to lookup strings faster
     pub(crate) shared_strings: HashMap<String, usize>,
     /// An instance of the parser
@@ -388,29 +400,125 @@ impl<'a> Model<'a> {
             Node::NamedVariableKind { .. } => self.variable_value(node, cell),
             // A defined name that stands for a reference is that reference,
             // to a single cell as well
-            Node::DefinedNameKind((name, scope, _)) => {
-                if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, *scope) {
-                    match parsed_defined_name {
-                        ParsedDefinedName::CellReference(reference) => {
-                            return CalcResult::Range {
-                                left: reference,
-                                right: reference,
-                            };
-                        }
-                        ParsedDefinedName::RangeReference(range) => {
-                            return CalcResult::Range {
-                                left: range.left,
-                                right: range.right,
-                            };
-                        }
-                        ParsedDefinedName::LambdaDefinition(..)
-                        | ParsedDefinedName::InvalidDefinedNameFormula => {}
-                    }
-                }
-                self.evaluate_node_in_context(node, cell)
-            }
+            Node::DefinedNameKind((name, scope, _))
+            | Node::QualifiedNameKind {
+                defined: (name, scope, _),
+                ..
+            } => self.defined_name_as_reference(node, name, *scope, cell),
             _ => self.evaluate_node_in_context(node, cell),
         }
+    }
+
+    /// A defined name where a reference is wanted (see `evaluate_node_with_reference`).
+    /// `node` is the name itself, for the cases that are not a reference.
+    fn defined_name_as_reference(
+        &mut self,
+        node: &Node,
+        name: &str,
+        scope: Option<u32>,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, scope) {
+            match parsed_defined_name {
+                ParsedDefinedName::CellReference(reference) => {
+                    return CalcResult::Range {
+                        left: reference,
+                        right: reference,
+                    };
+                }
+                ParsedDefinedName::RangeReference(range) => {
+                    return CalcResult::Range {
+                        left: range.left,
+                        right: range.right,
+                    };
+                }
+                ParsedDefinedName::Expression(formula) => {
+                    return self.evaluate_defined_name_expression(name, scope, formula, cell, true);
+                }
+                ParsedDefinedName::LambdaDefinition(..)
+                | ParsedDefinedName::InvalidDefinedNameFormula => {}
+            }
+        }
+        self.evaluate_node_in_context(node, cell)
+    }
+
+    /// A defined name where a value is wanted (see `evaluate_node_in_context`).
+    fn defined_name_value(
+        &mut self,
+        name: &str,
+        scope: Option<u32>,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, scope) else {
+            return CalcResult::new_error(
+                Error::NAME,
+                cell,
+                format!("Defined name \"{name}\" not found."),
+            );
+        };
+        match parsed_defined_name {
+            ParsedDefinedName::CellReference(reference) => self.evaluate_cell(reference),
+            ParsedDefinedName::RangeReference(range) => CalcResult::Range {
+                left: range.left,
+                right: range.right,
+            },
+            ParsedDefinedName::LambdaDefinition(param_names, body) => {
+                let lambda_id = self.get_next_lambda_id();
+                self.lambdas.insert(lambda_id, (param_names, body));
+                CalcResult::Lambda(lambda_id)
+            }
+            ParsedDefinedName::Expression(formula) => {
+                self.evaluate_defined_name_expression(name, scope, formula, cell, false)
+            }
+            ParsedDefinedName::InvalidDefinedNameFormula => CalcResult::new_error(
+                Error::NAME,
+                cell,
+                format!("Defined name \"{name}\" is not a reference."),
+            ),
+        }
+    }
+
+    /// Evaluates the expression of a defined name in the cell that uses it, as
+    /// if the expression were written there: a relative reference is relative
+    /// to that cell, and a name that is not a reference gives its value.
+    ///
+    /// A name that is already being evaluated for the same cell is a cycle and
+    /// is `#NAME?`, as is a chain of names deeper than `MAX_DEFINED_NAME_DEPTH`.
+    /// Cycles through cells are found by the evaluation of the cells.
+    fn evaluate_defined_name_expression(
+        &mut self,
+        name: &str,
+        scope: Option<u32>,
+        formula: Arc<Node>,
+        cell: CellReferenceIndex,
+        as_reference: bool,
+    ) -> CalcResult {
+        let frame = (scope, name.to_lowercase(), cell);
+        if self.names_in_progress.contains(&frame) {
+            return CalcResult::new_error(
+                Error::NAME,
+                cell,
+                format!("Defined name \"{name}\" refers to itself."),
+            );
+        }
+        // A chain of names is cut at a fixed depth. The engine's stack budget
+        // (`too_deep`) is not used here: it is for cells, which can be replayed
+        // once the recursion unwinds, and a name cannot.
+        if self.names_in_progress.len() >= MAX_DEFINED_NAME_DEPTH {
+            return CalcResult::new_error(
+                Error::NAME,
+                cell,
+                format!("Defined name \"{name}\" is nested too deeply."),
+            );
+        }
+        self.names_in_progress.push(frame);
+        let result = if as_reference {
+            self.evaluate_node_with_reference(&formula, cell)
+        } else {
+            self.evaluate_node_in_context(&formula, cell)
+        };
+        self.names_in_progress.pop();
+        result
     }
 
     /// What a variable of a LET or a parameter of a LAMBDA is bound to.
@@ -801,35 +909,11 @@ impl<'a> Model<'a> {
                 self.call_lambda(lambda_result, args, cell)
             }
             ArrayKind(s) => CalcResult::Array(s.to_owned()),
-            DefinedNameKind((name, scope, _)) => {
-                if let Ok(Some(parsed_defined_name)) = self.get_parsed_defined_name(name, *scope) {
-                    match parsed_defined_name {
-                        ParsedDefinedName::CellReference(reference) => {
-                            self.evaluate_cell(reference)
-                        }
-                        ParsedDefinedName::RangeReference(range) => CalcResult::Range {
-                            left: range.left,
-                            right: range.right,
-                        },
-                        ParsedDefinedName::LambdaDefinition(param_names, body) => {
-                            let lambda_id = self.get_next_lambda_id();
-                            self.lambdas.insert(lambda_id, (param_names, body));
-                            CalcResult::Lambda(lambda_id)
-                        }
-                        ParsedDefinedName::InvalidDefinedNameFormula => CalcResult::new_error(
-                            Error::NAME,
-                            cell,
-                            format!("Defined name \"{name}\" is not a reference."),
-                        ),
-                    }
-                } else {
-                    CalcResult::new_error(
-                        Error::NAME,
-                        cell,
-                        format!("Defined name \"{name}\" not found."),
-                    )
-                }
-            }
+            DefinedNameKind((name, scope, _))
+            | QualifiedNameKind {
+                defined: (name, scope, _),
+                ..
+            } => self.defined_name_value(name, *scope, cell),
             TableNameKind(s) => CalcResult::new_error(
                 Error::NAME,
                 cell,
@@ -1851,6 +1935,7 @@ impl<'a> Model<'a> {
             shared_formula_lookup: Vec::new(),
             shared_strings,
             parsed_defined_names: HashMap::new(),
+            names_in_progress: Vec::new(),
             parser,
             language,
             locale,

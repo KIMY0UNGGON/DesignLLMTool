@@ -475,6 +475,11 @@ fn to_string_moved(
             format!("{{{matrix_string}}}")
         }
         DefinedNameKind((name, ..)) => name.to_string(),
+        QualifiedNameKind {
+            sheet_name,
+            defined,
+            ..
+        } => format!("{sheet_name}!{}", defined.0),
         TableNameKind(name) => name.to_string(),
         NamedVariableKind { name, id: _ } => name.to_string(),
         CompareKind { kind, left, right } => format!(

@@ -9,9 +9,13 @@ pub fn column_to_number(column: &str) -> Result<i32, String> {
     if column.is_empty() {
         return Err("Column identifier cannot be empty.".to_string());
     }
-
     if !column.is_ascii() {
         return Err("Column identifier must be ASCII.".to_string());
+    }
+    // The last column is XFD: a longer run of letters cannot be a column, and
+    // multiplying it out overflows (a name such as `TaxRate` is not a column).
+    if column.len() > 3 {
+        return Err("Column is not valid.".to_string());
     }
 
     let mut column_number = 0;
@@ -225,16 +229,17 @@ pub fn is_valid_a1_identifier(name: &str) -> bool {
     };
 
     // The first character of a name must be a letter, an underscore character (_), or a backslash (\).
-    if !(first.is_ascii_alphabetic() || first == '_' || first == '\\') {
+    // A letter is any letter of the alphabet, so a Korean name such as 세율 is valid.
+    if !(first.is_alphabetic() || first == '_' || first == '\\') {
         return false;
     }
     if upper == *"TRUE" || upper == *"FALSE" {
         return false;
     }
-    if parse_reference_a1(name).is_some() {
+    if parse_reference_a1(&upper).is_some() {
         return false;
     }
-    if parse_reference_r1c1(name).is_some() {
+    if parse_reference_r1c1(&upper).is_some() {
         return false;
     }
     for ch in chars {
@@ -244,6 +249,21 @@ pub fn is_valid_a1_identifier(name: &str) -> bool {
     }
 
     true
+}
+
+/// `RC`, `R5C` and `R1C` (R1C1 references without brackets) are not names. `parse_reference_r1c1` needs four
+/// characters, so the lexer reads these as identifiers and this check refuses them.
+pub fn is_r1c1_identifier(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    match upper
+        .strip_prefix('R')
+        .and_then(|body| body.split_once('C'))
+    {
+        Some((row, column)) => {
+            row.chars().all(|c| c.is_ascii_digit()) && column.chars().all(|c| c.is_ascii_digit())
+        }
+        None => false,
+    }
 }
 
 pub fn is_valid_identifier(name: &str) -> bool {

@@ -69,6 +69,8 @@ mod data_tools_tests;
 #[cfg(test)]
 mod name_values_tests;
 #[cfg(test)]
+mod engine_names_tests;
+#[cfg(test)]
 mod tests;
 pub struct WorkbookEngine;
 const MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";

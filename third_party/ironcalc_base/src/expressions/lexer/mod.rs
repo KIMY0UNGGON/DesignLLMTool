@@ -343,9 +343,9 @@ impl<'a> Lexer<'a> {
                             let next_char_is_colon = self.peek_char() == Some(':');
 
                             if peek_char == Some('!') {
-                                // reference
+                                // reference, or a defined name with its sheet
                                 self.position += 1;
-                                return self.consume_range(Some(name));
+                                return self.consume_sheet_qualified(name);
                             } else if peek_char == Some('$') {
                                 self.position = position - 1;
                                 return self.consume_range(None);
@@ -790,7 +790,28 @@ impl<'a> Lexer<'a> {
         if self.next_token() != TokenType::Bang {
             return TokenType::Illegal(self.set_error("Expected '!'", self.position));
         }
-        self.consume_range(Some(sheet_name))
+        self.consume_sheet_qualified(sheet_name)
+    }
+
+    /// What follows `Sheet!`: a defined name qualified with its sheet,
+    /// `Sheet2!Local_Total`, or else a reference. The identifier is read first,
+    /// because a name can begin like a cell: `L1_Q` is a name, `L1` is a cell.
+    /// A name followed by `:` starts a range (`Sheet1!A:A`), and one followed by `[` is an R1C1 offset.
+    /// The sheet is checked by the parser.
+    fn consume_sheet_qualified(&mut self, sheet: String) -> TokenType {
+        let after_bang = self.position;
+        let name = self.consume_identifier();
+        let next = self.peek_char();
+        // `R` and `C` are not names, and neither are `RC`, `R5C` or `R1C`: in R1C1 text they are references.
+        if utils::is_valid_identifier(&name)
+            && !utils::is_r1c1_identifier(&name)
+            && next != Some(':')
+            && next != Some('[')
+        {
+            return TokenType::QualifiedName { sheet, name };
+        }
+        self.position = after_bang;
+        self.consume_range(Some(sheet))
     }
 
     fn consume_range(&mut self, sheet: Option<String>) -> TokenType {

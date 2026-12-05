@@ -115,42 +115,9 @@ impl<'a> Model<'a> {
         let mut parsed_defined_names = HashMap::new();
 
         for (name, formula, sheet_id) in entries {
-            let parsed_defined_name_formula = if let Ok(reference) =
-                ParsedReference::parse_reference_formula(None, &formula, self.locale, |n| {
-                    self.get_sheet_index_by_name(n)
-                }) {
-                match reference {
-                    ParsedReference::CellReference(cell_reference) => {
-                        ParsedDefinedName::CellReference(cell_reference)
-                    }
-                    ParsedReference::Range(left, right) => {
-                        ParsedDefinedName::RangeReference(Range { left, right })
-                    }
-                }
-            } else {
-                // Try the full parser — the formula might be a LAMBDA definition.
-                // Defined-name formulas may carry a leading '='; strip it before parsing.
-                let formula_body = formula.strip_prefix('=').unwrap_or(&formula);
-                let dummy_ref = CellReferenceRC {
-                    sheet: self
-                        .workbook
-                        .worksheets
-                        .first()
-                        .map(|ws| ws.get_name())
-                        .unwrap_or_else(|| "Sheet1".to_string()),
-                    row: 1,
-                    column: 1,
-                };
-                // Defined-name formulas are stored internally in English, so
-                // they must be parsed with the English parser regardless of the
-                // user's active language.
-                match self.parse_internal_formula(formula_body, &dummy_ref) {
-                    Node::LambdaDefKind { parameters, body } => {
-                        ParsedDefinedName::LambdaDefinition(parameters, *body)
-                    }
-                    _ => ParsedDefinedName::InvalidDefinedNameFormula,
-                }
-            };
+            let context_sheet = self.name_context_sheet(sheet_id);
+            let parsed_defined_name_formula =
+                self.parse_defined_name_formula(&formula, &context_sheet);
 
             let local_sheet_index = if let Some(sid) = sheet_id {
                 if let Some(idx) = self.get_sheet_index_by_sheet_id(sid) {
@@ -170,6 +137,95 @@ impl<'a> Model<'a> {
         }
 
         self.parsed_defined_names = parsed_defined_names;
+    }
+
+    /// The sheet an unqualified reference in a defined name is on: the sheet of
+    /// a sheet-scoped name (Excel stores such a reference qualified with it), or
+    /// the first sheet for a workbook name.
+    fn name_context_sheet(&self, sheet_id: Option<u32>) -> String {
+        let scope = sheet_id.and_then(|sid| self.get_sheet_index_by_sheet_id(sid));
+        self.workbook
+            .worksheets
+            .get(scope.unwrap_or(0) as usize)
+            .map(|ws| ws.get_name())
+            .unwrap_or_else(|| "Sheet1".to_string())
+    }
+
+    /// What a defined name's formula stands for (see `ParsedDefinedName`).
+    ///
+    /// A reference with absolute parts is a cell or a range, as before. A
+    /// relative reference is an expression: it is stored from A1 and so is
+    /// relative to the cell that uses the name, as Excel evaluates it.
+    fn parse_defined_name_formula(
+        &mut self,
+        formula: &str,
+        context_sheet: &str,
+    ) -> ParsedDefinedName {
+        // Defined-name formulas may carry a leading '='; strip it before parsing.
+        let body = formula.strip_prefix('=').unwrap_or(formula);
+        // A LAMBDA is parsed in the first sheet, as it always was.
+        let first_sheet = self
+            .workbook
+            .worksheets
+            .first()
+            .map(|ws| ws.get_name())
+            .unwrap_or_else(|| "Sheet1".to_string());
+        let node = self.parse_defined_name_body(body, &first_sheet, false);
+        if !is_relative_reference(&node) {
+            if let Ok(reference) =
+                ParsedReference::parse_reference_formula(None, formula, self.locale, |n| {
+                    self.get_sheet_index_by_name(n)
+                })
+            {
+                return match reference {
+                    ParsedReference::CellReference(cell_reference) => {
+                        ParsedDefinedName::CellReference(cell_reference)
+                    }
+                    ParsedReference::Range(left, right) => {
+                        ParsedDefinedName::RangeReference(Range { left, right })
+                    }
+                };
+            }
+        }
+        match node {
+            Node::LambdaDefKind {
+                parameters,
+                body: lambda_body,
+            } => ParsedDefinedName::LambdaDefinition(parameters, *lambda_body),
+            // A reference to a sheet that does not exist, or a formula that does
+            // not parse, is invalid as a whole.
+            Node::ErrorKind(_)
+            | Node::ParseErrorKind { .. }
+            | Node::WrongReferenceKind { .. }
+            | Node::WrongRangeKind { .. } => ParsedDefinedName::InvalidDefinedNameFormula,
+            // An expression, a constant or a relative reference. The names in it
+            // are workbook names only (see `Parser::set_global_names_only`).
+            _ => ParsedDefinedName::Expression(std::sync::Arc::new(self.parse_defined_name_body(
+                body,
+                context_sheet,
+                true,
+            ))),
+        }
+    }
+
+    /// Parses the formula of a defined name in the context of `sheet`.
+    /// Defined-name formulas are stored internally in English, so they are
+    /// parsed with the English parser regardless of the user's active language.
+    fn parse_defined_name_body(
+        &mut self,
+        body: &str,
+        sheet: &str,
+        workbook_names_only: bool,
+    ) -> Node {
+        let context = CellReferenceRC {
+            sheet: sheet.to_string(),
+            row: 1,
+            column: 1,
+        };
+        self.parser.set_global_names_only(workbook_names_only);
+        let node = self.parse_internal_formula(body, &context);
+        self.parser.set_global_names_only(false);
+        node
     }
 
     /// Reparses all formulas and defined names
@@ -657,6 +713,7 @@ impl<'a> Model<'a> {
             parsed_formulas,
             shared_formula_lookup: Vec::new(),
             parsed_defined_names: HashMap::new(),
+            names_in_progress: Vec::new(),
             parser,
             locale,
             language,
@@ -672,6 +729,25 @@ impl<'a> Model<'a> {
         model.parse_formulas();
         model.evaluate_conditional_formatting();
         Ok(model)
+    }
+}
+
+/// Whether a parsed reference has a relative part (`B2`, `$B2`, `B$2:C5`).
+fn is_relative_reference(node: &Node) -> bool {
+    match node {
+        Node::ReferenceKind {
+            absolute_row,
+            absolute_column,
+            ..
+        } => !(*absolute_row && *absolute_column),
+        Node::RangeKind {
+            absolute_row1,
+            absolute_column1,
+            absolute_row2,
+            absolute_column2,
+            ..
+        } => !(*absolute_row1 && *absolute_column1 && *absolute_row2 && *absolute_column2),
+        _ => false,
     }
 }
 

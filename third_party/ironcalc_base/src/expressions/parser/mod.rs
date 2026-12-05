@@ -46,7 +46,7 @@ use super::token::OpUnary;
 use super::token::TableReference;
 use super::token::TokenType;
 use super::types::*;
-use super::utils::number_to_column;
+use super::utils::{number_to_column, quote_name};
 
 use token::OpCompare;
 
@@ -226,6 +226,14 @@ pub enum Node {
     },
     ArrayKind(Vec<Vec<ArrayNode>>),
     DefinedNameKind(DefinedNameS),
+    /// A defined name written with its sheet, `Sheet2!Local_Total`: the sheet
+    /// as written (quoted when needed), its index, and what the name resolves
+    /// to, as `DefinedNameKind` does.
+    QualifiedNameKind {
+        sheet_name: String,
+        sheet_index: u32,
+        defined: DefinedNameS,
+    },
     TableNameKind(String),
     NamedVariableKind {
         name: String,
@@ -276,6 +284,10 @@ pub struct Parser<'a> {
     /// function/name completion even when the surrounding parse succeeds (`SU`,
     /// `A1+F`) or fails for an unrelated reason (`IF(VLOOK`). See that method.
     trailing_name: Option<(String, usize)>,
+    /// Set while the formula of a defined name is parsed: an unqualified name
+    /// is then a workbook name only, as in Excel (a sheet's own name is not
+    /// visible from a name formula).
+    global_names_only: bool,
 }
 
 pub fn new_parser_english<'a>(
@@ -312,7 +324,13 @@ impl<'a> Parser<'a> {
             language,
             expecting_here: vec![ExpectedTokens::Other],
             trailing_name: None,
+            global_names_only: false,
         }
+    }
+
+    /// See `global_names_only`.
+    pub fn set_global_names_only(&mut self, value: bool) {
+        self.global_names_only = value;
     }
     pub fn set_lexer_mode(&mut self, mode: lexer::LexerMode) {
         self.lexer.set_lexer_mode(mode)
@@ -427,9 +445,11 @@ impl<'a> Parser<'a> {
     //  * Some((Some(index), formula)): If there is a defined name local to that sheet
     //  * Some(None): If there is a global defined name
     fn get_defined_name(&self, name: &str, sheet: u32) -> Option<(Option<u32>, String)> {
-        for (df_name, df_scope, df_formula) in &self.defined_names {
-            if name.to_lowercase() == df_name.to_lowercase() && df_scope == &Some(sheet) {
-                return Some((*df_scope, df_formula.to_owned()));
+        if !self.global_names_only {
+            for (df_name, df_scope, df_formula) in &self.defined_names {
+                if name.to_lowercase() == df_name.to_lowercase() && df_scope == &Some(sheet) {
+                    return Some((*df_scope, df_formula.to_owned()));
+                }
             }
         }
         for (df_name, df_scope, df_formula) in &self.defined_names {
@@ -438,6 +458,30 @@ impl<'a> Parser<'a> {
             }
         }
         None
+    }
+
+    /// `Sheet!Name`: the name of that sheet, or else the workbook name, as
+    /// Excel resolves it. A name that is not defined there is `#NAME?` when
+    /// evaluated; a sheet that does not exist is `#REF!`.
+    fn qualified_name_node(&self, sheet: String, name: String) -> Node {
+        let Some(sheet_index) = self.get_sheet_index_by_name(&sheet) else {
+            return Node::ErrorKind(token::Error::REF);
+        };
+        let lower = name.to_lowercase();
+        let find = |scope: Option<u32>| {
+            self.defined_names.iter().find(|(df_name, df_scope, _)| {
+                *df_scope == scope && df_name.to_lowercase() == lower
+            })
+        };
+        let defined = match find(Some(sheet_index)).or_else(|| find(None)) {
+            Some((_, scope, formula)) => (name, *scope, formula.to_owned()),
+            None => (name, Some(sheet_index), String::new()),
+        };
+        Node::QualifiedNameKind {
+            sheet_name: quote_name(&sheet),
+            sheet_index,
+            defined,
+        }
     }
 
     fn parse_expr(&mut self) -> Node {
@@ -1016,6 +1060,7 @@ impl<'a> Parser<'a> {
                 let name = name.trim_start_matches("_xlpm.").to_string();
                 Node::NamedVariableKind { name, id: None }
             }
+            TokenType::QualifiedName { sheet, name } => self.qualified_name_node(sheet, name),
             TokenType::Error(kind) => Node::ErrorKind(kind),
             TokenType::Illegal(error) => Node::ParseErrorKind {
                 formula: self.lexer.get_formula(),

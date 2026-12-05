@@ -153,6 +153,22 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
                 }
             }
         }
+        Node::QualifiedNameKind {
+            sheet_name,
+            sheet_index,
+            defined,
+        } => {
+            if add && is_range_reference(&defined.2) {
+                *node = Node::ImplicitIntersection {
+                    automatic: true,
+                    child: Box::new(Node::QualifiedNameKind {
+                        sheet_name: sheet_name.to_owned(),
+                        sheet_index: *sheet_index,
+                        defined: defined.to_owned(),
+                    }),
+                }
+            }
+        }
         Node::NamedVariableKind { name, id } => {
             if add {
                 *node = Node::ImplicitIntersection {
@@ -235,6 +251,7 @@ pub fn remove_redundant_implicit_intersection(node: &mut Node, add: bool) {
         | Node::RangeKind { .. }
         | Node::OpRangeKind { .. }
         | Node::DefinedNameKind(_)
+        | Node::QualifiedNameKind { .. }
         | Node::NamedVariableKind { .. }
         | Node::TableNameKind(_)
         | Node::LambdaDefKind { .. }
@@ -376,7 +393,7 @@ pub(crate) fn run_static_analysis_on_node(node: &Node) -> StaticResult {
         | Node::CompareKind { left, right, .. } => static_analysis_op_nodes(left, right),
 
         // defined names
-        Node::DefinedNameKind(_) => {
+        Node::DefinedNameKind(_) | Node::QualifiedNameKind { .. } => {
             // TODO: We could do better if we tracked the defined names
             StaticResult::Unknown
         }
