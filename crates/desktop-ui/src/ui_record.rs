@@ -4,11 +4,11 @@
 
 use std::cell::RefCell;
 
-use eframe::egui::{Id, Rect, Response, Ui};
+use egui::{Id, Rect, Response, Ui};
 
 /// One control as the frame drew it: its label or hover text, its rectangle and whether it took clicks.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Control {
+pub struct Control {
     pub label: String,
     /// The widget id (keyboard focus is told by it).
     pub id: Id,
@@ -26,22 +26,22 @@ thread_local! {
 }
 
 /// Starts recording this thread's controls for a new frame, dropping what an unfinished frame left.
-pub(crate) fn begin() {
+pub fn begin() {
     FRAME.with(|frame| *frame.borrow_mut() = Some(Vec::new()));
 }
 
 /// Stops the recording and returns the frame's controls in drawing order.
-pub(crate) fn finish() -> Vec<Control> {
+pub fn finish() -> Vec<Control> {
     FRAME.with(|frame| frame.borrow_mut().take()).unwrap_or_default()
 }
 
 /// Records a drawn control while a recording runs.
-pub(crate) fn note(ui: &Ui, label: &str, response: &Response) {
+pub fn note(ui: &Ui, label: &str, response: &Response) {
     push(ui, label, response, false);
 }
 
 /// Records a control only a person may press (task 69 item 8: approvals). Its rectangle is reported, marked.
-pub(crate) fn note_human_only(ui: &Ui, label: &str, response: &Response) {
+pub fn note_human_only(ui: &Ui, label: &str, response: &Response) {
     push(ui, label, response, true);
 }
 

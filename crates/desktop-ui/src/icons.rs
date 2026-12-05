@@ -5,7 +5,7 @@
 
 use std::{cell::RefCell, collections::HashMap};
 
-use eframe::egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui};
+use egui::{Color32, ColorImage, Context, Painter, Pos2, Rect, TextureHandle, TextureOptions, Ui};
 use designllm_render::{rasterize_icon, IconOptions};
 
 use crate::icons_table::ICONS;
@@ -17,7 +17,6 @@ thread_local! {
 }
 
 /// Whether `name` is a known icon.
-#[cfg(test)]
 pub fn exists(name: &str) -> bool {
     source(name).is_some()
 }
@@ -99,16 +98,15 @@ pub fn straight_rgba(svg: &str, size: u32) -> Option<Vec<u8>> {
 }
 
 /// The window and taskbar icon: the 48 px master, which Windows scales for the smaller uses.
-pub fn window_icon() -> std::sync::Arc<eframe::egui::IconData> {
+pub fn window_icon() -> std::sync::Arc<egui::IconData> {
     let size = 48;
     let rgba = straight_rgba(include_str!("../../../design/icons/app/app-48.svg"), size).unwrap_or_else(|| vec![0; (size * size * 4) as usize]);
-    std::sync::Arc::new(eframe::egui::IconData { rgba, width: size, height: size })
+    std::sync::Arc::new(egui::IconData { rgba, width: size, height: size })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui;
 
     #[test]
     fn every_icon_the_index_names_is_included_and_has_a_source() {
@@ -150,9 +148,9 @@ mod tests {
     }
 }
 
-/// Writes `assets/app.ico` (16, 24, 32, 48, 256 px; PNG entries) from the app icon masters. The
+/// Writes `crates/desktop/assets/app.ico` (16, 24, 32, 48, 256 px; PNG entries) from the app icon masters. The
 /// file is checked in and `build.rs` embeds it. Run this only when the icon design changes:
-/// `cargo test -p designllm-desktop regenerate_app_icon_file -- --ignored`.
+/// `cargo test -p designllm-desktop-ui regenerate_app_icon_file -- --ignored`.
 #[cfg(test)]
 mod app_icon_file {
     use std::path::Path;
@@ -199,7 +197,8 @@ mod app_icon_file {
         for (_, png) in &images {
             file.extend_from_slice(png);
         }
-        std::fs::create_dir_all(root.join("assets")).expect("assets folder");
-        std::fs::write(root.join("assets").join("app.ico"), file).expect("app.ico is written");
+        let assets = root.join("../desktop/assets");
+        std::fs::create_dir_all(&assets).expect("assets folder");
+        std::fs::write(assets.join("app.ico"), file).expect("app.ico is written");
     }
 }

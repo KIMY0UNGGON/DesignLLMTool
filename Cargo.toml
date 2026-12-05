@@ -21,6 +21,7 @@ members = [
     "crates/bridge",
     "crates/host",
     "crates/runtimes",
+    "crates/desktop-ui",
     "crates/desktop",
     "crates/application",
     "tests/integration",

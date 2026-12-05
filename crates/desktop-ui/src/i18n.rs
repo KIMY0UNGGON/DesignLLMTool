@@ -191,8 +191,8 @@ struct Template {
     literal: usize,
 }
 
-/// Every table of every area.
-fn areas() -> [&'static [(&'static str, &'static str)]; 17] {
+/// Every table of every area. The desktop's tests check the command labels against them.
+pub fn areas() -> [&'static [(&'static str, &'static str)]; 17] {
     [
         common::ENTRIES,
         home::ENTRIES,
@@ -473,33 +473,6 @@ mod tests {
             "차트로 만들 데이터 범위를 선택하세요", "차트 시트", "대화 상자 시트", "매크로 시트", "확인", "취소", "차트", "제목",
             "없음", "위", "아래", "왼쪽", "오른쪽",
         ] {
-            assert!(keys.contains(&text), "{text} has no English entry");
-        }
-    }
-
-    /// Every X5-C command label and the texts of the X5-C alerts and tables have an English entry.
-    #[test]
-    fn the_x5c_labels_and_texts_have_english_entries() {
-        let keys: Vec<&str> = areas().iter().flat_map(|area| area.iter().map(|(korean, _)| *korean)).collect();
-        for id in [
-            "workbook.cf_manage", "workbook.cf_new", "workbook.cf_add", "workbook.cf_edit", "workbook.cf_delete", "workbook.cf_move",
-            "workbook.cf_clear", "workbook.dv_open", "workbook.dv_set", "workbook.dv_clear", "workbook.dv_circles",
-            "workbook.data_dialog_open",
-            "workbook.dedupe_run",
-            "workbook.sort_run",
-            "workbook.subtotal_run",
-            "workbook.text_to_columns_run",
-            "workbook.outline_group",
-            "workbook.outline_levels",
-            "workbook.protect_sheet_run",
-            "workbook.unprotect_sheet_run",
-            "workbook.protect_workbook_run",
-            "workbook.unprotect_workbook_run",
-        ] {
-            let label = crate::commands::find(id).expect("the X5-C command is registered").label;
-            assert!(keys.contains(&label), "{id} label {label} has no English entry");
-        }
-        for text in ["이 값은 이 셀에 정의된 데이터 유효성 검사 제한에 부합하지 않습니다.", "조건부 서식 규칙 관리자", "데이터 유효성 검사", "새 서식 규칙"] {
             assert!(keys.contains(&text), "{text} has no English entry");
         }
     }

@@ -1,0 +1,19 @@
+[package]
+name = "designllm-desktop-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+designllm-contracts.workspace = true
+designllm-render.workspace = true
+# The egui that eframe 0.33.3 (crates/desktop) uses. eframe enables egui with default-features = false, bytemuck and
+# default_fonts; the same features here keep the desktop build's egui features unchanged.
+egui = { version = "=0.33.3", default-features = false, features = ["bytemuck", "default_fonts"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The app icon writer (icons.rs, ignored test).
+image = { version = "=0.25.10", default-features = false, features = ["png"] }

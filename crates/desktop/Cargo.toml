@@ -16,6 +16,7 @@ designllm-render.workspace = true
 designllm-runtimes.workspace = true
 designllm-web-preview.workspace = true
 designllm-workbook-render = { path = "../workbook-render" }
+designllm-desktop-ui = { path = "../desktop-ui" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

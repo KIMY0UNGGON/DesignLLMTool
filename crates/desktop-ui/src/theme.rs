@@ -13,7 +13,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui::{
+use egui::{
     self, Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
     Shadow, Stroke, Style, TextStyle, Theme,
 };
@@ -592,7 +592,7 @@ pub fn display_font(bold: bool, size: f32) -> FontId {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{RawInput, Visuals};
+    use egui::{RawInput, Visuals};
 
     fn style_in_effect(ctx: &Context, system: Option<Theme>) -> Arc<Style> {
         let input = RawInput {

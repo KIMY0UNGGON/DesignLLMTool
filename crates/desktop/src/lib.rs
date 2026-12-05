@@ -1,24 +1,22 @@
 mod app;
 mod board;
 mod commands;
-mod content_icons;
 mod dialogs;
 mod figure_layout;
 mod frame;
 pub mod gl_probe;
 mod grapheme;
-mod i18n;
-mod icons;
-mod icons_table;
 mod notice;
 mod pixels;
 pub mod renderer;
 mod smoke_window;
 mod rpc;
 mod strings;
-mod theme;
-mod ui_record;
-mod widgets;
+
+pub(crate) use designllm_desktop_ui::{content_icons, i18n, icons, theme, ui_record, widgets};
+// The icon table is read by tests only (app/shape_insert.rs).
+#[cfg(test)]
+pub(crate) use designllm_desktop_ui::icons_table;
 
 use std::path::Path;
 

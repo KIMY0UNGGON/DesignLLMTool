@@ -4,7 +4,7 @@
 
 use std::ops::RangeInclusive;
 
-use eframe::egui::{
+use egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke,
     StrokeKind, TextEdit, Ui, Vec2,
 };
