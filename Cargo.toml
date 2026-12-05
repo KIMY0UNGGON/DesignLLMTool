@@ -27,6 +27,7 @@ members = [
     "crates/application",
     "tests/integration",
 ]
+exclude = ["third_party"]
 resolver = "3"
 
 [workspace.package]
@@ -62,6 +63,10 @@ designllm-host = { path = "crates/host" }
 designllm-runtimes = { path = "crates/runtimes" }
 designllm-desktop = { path = "crates/desktop" }
 designllm-application = { path = "crates/application", default-features = false }
+
+# IronCalc engine, patched in this repository (third_party/ironcalc_base/FORK.md).
+[patch.crates-io]
+ironcalc_base = { path = "third_party/ironcalc_base" }
 
 [profile.dev]
 debug = 0

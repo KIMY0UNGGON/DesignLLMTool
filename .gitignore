@@ -8,3 +8,4 @@
 # macOS and Linux packages that install.sh downloads from the GitHub release.
 /release/DesignLLMTool-*-mcp-macos-*/
 /release/DesignLLMTool-*-mcp-linux-*/
+third_party/*/Cargo.lock

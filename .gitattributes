@@ -8,3 +8,5 @@ assets/** -text
 design/** -text
 # Shell scripts run on macOS and Linux: keep LF line endings on every checkout.
 *.sh text eol=lf
+# Vendored third-party source (IronCalc fork): keep the published bytes, never convert line endings.
+third_party/** -text
