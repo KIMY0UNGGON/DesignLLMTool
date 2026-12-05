@@ -186,31 +186,7 @@ impl Drop for Surface {
     }
 }
 
-/// `board` without the floating side docks on its edges (D1): a dock at the left edge cuts the board from the left, a
-/// dock at the right edge from the right. A dock elsewhere on the board changes nothing here.
-pub(super) fn visible_board(board: Rect, docks: &[Rect]) -> Rect {
-    docks.iter().fold(board, |b, dock| {
-        if !dock.intersect(b).is_positive() {
-            b
-        } else if dock.left() <= b.left() + 0.5 {
-            Rect::from_min_max(Pos2::new(dock.right().min(b.right()), b.top()), b.max)
-        } else if dock.right() >= b.right() - 0.5 {
-            Rect::from_min_max(b.min, Pos2::new(dock.left().max(b.left()), b.bottom()))
-        } else {
-            b
-        }
-    })
-}
-
 impl DesktopApp {
-    /// The side panels that float over the board instead of docking beside it, from the same geometry `draw_frame`
-    /// draws with (`frame::editor_frame` on the open view).
-    pub(super) fn floating_docks(&self, ctx: &Context) -> Vec<Rect> {
-        let view = self.view_ref();
-        let geometry = crate::frame::editor_frame(ctx.content_rect(), view.left_open, view.left_width, view.right_open, view.right_width);
-        geometry.left.filter(|_| !geometry.left_docked).into_iter().collect()
-    }
-
     pub(in crate::app) fn sync_web_surface(&mut self, ctx: &Context) {
         if self.web_preview_state.surface.is_none() {
             return;

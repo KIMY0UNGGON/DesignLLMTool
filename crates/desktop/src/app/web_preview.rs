@@ -268,19 +268,21 @@ impl DesktopApp {
             // A new host is for another document or a fresh start: the one parked before is stopped (one hidden host at most).
             #[cfg(windows)]
             { self.web_preview_state.parked = None; }
-            let mut parent = self.parent_hwnd.ok_or_else(|| DltError::invalid("missing web board window"))?;
+            let parent = self.parent_hwnd.ok_or_else(|| DltError::invalid("missing web board window"))?;
+            // Windows: the host's parent is the page's surface, placed over the board.
             #[cfg(windows)]
-            {
+            let parent = {
                 #[cfg(test)] let fake = self.fake_preview_command.is_some();
                 #[cfg(not(test))] let fake = false;
-                if !fake {
+                if fake { parent } else {
                     let board = self.board_rect.unwrap_or(Rect::ZERO);
                     let scale = self.exit_ctx.as_ref().map_or(1.0, Context::pixels_per_point);
                     let surface = surface::Surface::new(parent, board, scale).map_err(|e| DltError::new(ErrorCode::Unavailable, e.to_string()))?;
-                    parent = surface.handle();
+                    let handle = surface.handle();
                     self.web_preview_state.surface = Some(surface);
+                    handle
                 }
-            }
+            };
             let mut child = self.spawn_web_host(&load.entry_path, parent, Some(&frame))?;
             let stdout = child.stdout.take().expect("stdout was piped");
             let (tx, rx) = mpsc::channel();
@@ -465,11 +467,19 @@ impl DesktopApp {
     #[cfg(not(windows))]
     pub(super) fn return_focus_from_board(&self, _ctx: &Context) {}
 
+    /// The side panels that float over the board instead of docking beside it, from the same geometry `draw_frame`
+    /// draws with (`frame::editor_frame` on the open view).
+    fn floating_docks(&self, ctx: &Context) -> Vec<Rect> {
+        let view = self.view_ref();
+        let geometry = crate::frame::editor_frame(ctx.content_rect(), view.left_open, view.left_width, view.right_open, view.right_width);
+        geometry.left.filter(|_| !geometry.left_docked).into_iter().collect()
+    }
+
     pub(super) fn draw_web_board(&mut self, ui: &mut Ui, board: Rect) {
         let palette = crate::theme::palette(ui.ctx());
-        // The floating side dock cuts the board (`surface::visible_board`); the toolbar and the page both use what it leaves.
+        // The floating side dock cuts the board (`visible_board`); the toolbar and the page both use what it leaves.
         let docks = self.floating_docks(ui.ctx());
-        let visible = surface::visible_board(board, &docks);
+        let visible = visible_board(board, &docks);
         let view_width = self.view_group_rect.map_or(0.0, |rect| rect.width());
         let toolbar_width = self.web_preview_state.toolbar_width.unwrap_or(WEB_TOOLBAR_WIDTH_GUESS);
         let layout = web_toolbar_layout(visible, toolbar_width, view_width);
@@ -520,6 +530,22 @@ impl DesktopApp {
 const WEB_TOOLBAR_GAP: f32 = 8.0;
 /// The toolbar pill's width before a frame has measured it.
 const WEB_TOOLBAR_WIDTH_GUESS: f32 = 240.0;
+
+/// `board` without the floating side docks on its edges (D1): a dock at the left edge cuts the board from the left, a
+/// dock at the right edge from the right. A dock elsewhere on the board changes nothing here.
+fn visible_board(board: Rect, docks: &[Rect]) -> Rect {
+    docks.iter().fold(board, |b, dock| {
+        if !dock.intersect(b).is_positive() {
+            b
+        } else if dock.left() <= b.left() + 0.5 {
+            Rect::from_min_max(Pos2::new(dock.right().min(b.right()), b.top()), b.max)
+        } else if dock.right() >= b.right() - 0.5 {
+            Rect::from_min_max(b.min, Pos2::new(dock.left().max(b.left()), b.bottom()))
+        } else {
+            b
+        }
+    })
+}
 
 /// Where the web board's toolbar and page go on `visible` (the board without the floating side docks). The toolbar pill sits
 /// at the top left and the view pill at the top right, on one row when both fit side by side, otherwise the toolbar takes a

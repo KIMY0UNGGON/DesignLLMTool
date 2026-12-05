@@ -1,5 +1,7 @@
 use super::*;
-use crate::app::test_support::{screen, summary, Harness, Host, Window};
+use crate::app::test_support::{Harness, Host, Window};
+#[cfg(windows)]
+use crate::app::test_support::{screen, summary};
 
 #[test]
 fn board_opens_the_existing_web_mapping_editor() {
