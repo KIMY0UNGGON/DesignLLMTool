@@ -100,8 +100,9 @@ fn the_fixture_net_price_is_ten_and_its_text_names_have_no_value() {
 }
 
 #[test]
-fn a_sheet_name_does_not_see_the_local_names_of_its_sheet() {
-    // Measured in Excel (이름 관리자 값 #NAME?): Sheet2's Local_Total (C5 = 7) is visible to a cell of Sheet2, not to a name.
+fn the_first_reference_to_a_local_name_is_not_bound() {
+    // Measured (testdata/07_local_name_binding_truth.json): the first formula in the list that reads Local_Total stays as it is and
+    // is #NAME?; a later one reads a local name (the test below).
     let mut pkg = Package::open(include_bytes!("../testdata/05_defined_names.xlsx")).unwrap();
     names::add(&mut pkg, "LocalDouble", Some(1), "Local_Total*2", false, None).unwrap();
     let artifact = open(&pkg.encode().unwrap());
@@ -310,4 +311,23 @@ fn an_edit_keeps_the_values_and_changes_only_the_edited_cell() {
     assert_eq!(value_of(&edited, "NetPrice", None).as_deref(), Some("10"), "the name keeps its value after an edit");
     assert_eq!(sheets(&edited).unwrap()[0].cells["B9"].display, "7", "the edit is in the cell");
     assert_eq!(sheets(&edited).unwrap()[0].cells["B3"].display, "10", "the other cells are as they were");
+}
+
+/// The fixture 05 with five names appended in this order. The first formula that reads Local_Total is #NAME?. Each later one reads
+/// the local name of the lowest-numbered sheet listed before it: RefSecond reads Sheet2's (listed before Sheet1's, which comes later),
+/// RefThird reads Sheet1's (listed before it), and RefFourth, a Sheet2 name, reads Sheet1's (the sheet name does not limit it).
+/// Measured in Excel: testdata/07_local_name_binding_truth.json.
+#[test]
+fn a_later_reference_to_a_local_name_reads_the_lowest_sheet_listed_before_it() {
+    let mut pkg = Package::open(include_bytes!("../testdata/05_defined_names.xlsx")).unwrap();
+    names::add(&mut pkg, "RefFirst", Some(1), "Local_Total*2", false, None).unwrap();
+    names::add(&mut pkg, "RefSecond", None, "Local_Total*3", false, None).unwrap();
+    names::add(&mut pkg, "Local_Total", Some(0), "Sheet1!$B$3", false, None).unwrap();
+    names::add(&mut pkg, "RefThird", None, "Local_Total*4", false, None).unwrap();
+    names::add(&mut pkg, "RefFourth", Some(1), "Local_Total*5", false, None).unwrap();
+    let artifact = open(&pkg.encode().unwrap());
+    assert_eq!(value_of(&artifact, "RefFirst", Some(1)).as_deref(), Some("#NAME?"));
+    assert_eq!(value_of(&artifact, "RefSecond", None).as_deref(), Some("21"));
+    assert_eq!(value_of(&artifact, "RefThird", None).as_deref(), Some("40"));
+    assert_eq!(value_of(&artifact, "RefFourth", Some(1)).as_deref(), Some("50"));
 }

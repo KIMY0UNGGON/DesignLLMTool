@@ -1,0 +1,267 @@
+{
+ "source": "Excel 16 via COM: Workbooks.Open of files written from the fixture 05 (testdata/05_defined_names.xlsx) with the names appended in the given order; values are Evaluate results after a fresh open; RefersTo as Excel stores it after the open.",
+ "binding_rule": "Unqualified reference in a name formula: a workbook name of that name when there is one. Otherwise the first reference to the name in list order stays unbound (#NAME?, text unchanged); each later reference binds to the local name of the lowest-numbered sheet among the local names of that name listed before the formula (none listed before: unbound).",
+ "fixture_rows": [
+  {
+   "name": "Local_Total",
+   "scope": "Sheet1",
+   "excel_refers_to": "=Sheet1!$B$3",
+   "excel_value": 10.0
+  },
+  {
+   "name": "RefFirst",
+   "scope": "Sheet2",
+   "excel_refers_to": "=Local_Total*2",
+   "excel_value": "#NAME?"
+  },
+  {
+   "name": "RefFourth",
+   "scope": "Sheet2",
+   "excel_refers_to": "=Sheet1!Local_Total*5",
+   "excel_value": 50.0
+  },
+  {
+   "name": "RefSecond",
+   "scope": null,
+   "excel_refers_to": "=Sheet2!Local_Total*3",
+   "excel_value": 21.0
+  },
+  {
+   "name": "RefThird",
+   "scope": null,
+   "excel_refers_to": "=Sheet1!Local_Total*4",
+   "excel_value": 40.0
+  }
+ ],
+ "probe_variants": {
+  "reload:v1_s2_s3_o2_then_WA_WB_WC_SOwn_SY": {
+   "order": [
+    "L2",
+    "L3",
+    "O2",
+    "WA",
+    "WB",
+    "WC",
+    "SOwn",
+    "SY"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*2",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*3",
+     "excel_value": 21.0
+    },
+    {
+     "name": "WC",
+     "scope": null,
+     "excel_refers_to": "=Only2*7",
+     "excel_value": "#NAME?"
+    }
+   ]
+  },
+  "reload:v2_s3_s2_o2_then_WA_WB_WC_SOwn_SY": {
+   "order": [
+    "L3",
+    "L2",
+    "O2",
+    "WA",
+    "WB",
+    "WC",
+    "SOwn",
+    "SY"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*2",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*3",
+     "excel_value": 21.0
+    },
+    {
+     "name": "WC",
+     "scope": null,
+     "excel_refers_to": "=Only2*7",
+     "excel_value": "#NAME?"
+    }
+   ]
+  },
+  "reload:v3_names_then_s2_s3_o2": {
+   "order": [
+    "WA",
+    "WB",
+    "WC",
+    "SOwn",
+    "SY",
+    "L2",
+    "L3",
+    "O2"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*2",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*3",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WC",
+     "scope": null,
+     "excel_refers_to": "=Only2*7",
+     "excel_value": "#NAME?"
+    }
+   ]
+  },
+  "reload:v4_s2_s3_o2_then_WB_WA_WC_SOwn_SY": {
+   "order": [
+    "L2",
+    "L3",
+    "O2",
+    "WB",
+    "WA",
+    "WC",
+    "SOwn",
+    "SY"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*2",
+     "excel_value": 14.0
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*3",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WC",
+     "scope": null,
+     "excel_refers_to": "=Only2*7",
+     "excel_value": "#NAME?"
+    }
+   ]
+  },
+  "reload:v5_s2_s3_o2_then_SY_SOwn_WC_WA_WB": {
+   "order": [
+    "L2",
+    "L3",
+    "O2",
+    "SY",
+    "SOwn",
+    "WC",
+    "WA",
+    "WB"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*2",
+     "excel_value": 14.0
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*3",
+     "excel_value": 21.0
+    },
+    {
+     "name": "WC",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Only2*7",
+     "excel_value": 42.0
+    }
+   ]
+  },
+  "reload2:w1_WA_before_defs_then_WB": {
+   "order": [
+    "WA",
+    "L2",
+    "L3",
+    "O2",
+    "WB"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*2",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*3",
+     "excel_value": 21.0
+    }
+   ]
+  },
+  "reload2:w2_L3_WA_WB_L2_O2": {
+   "order": [
+    "L3",
+    "WA",
+    "WB",
+    "L2",
+    "O2"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*2",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Sheet3!Local_Total*3",
+     "excel_value": 300.0
+    }
+   ]
+  },
+  "reload2:w3_L2_WA_L3_WB": {
+   "order": [
+    "L2",
+    "WA",
+    "L3",
+    "WB",
+    "O2"
+   ],
+   "names": [
+    {
+     "name": "WA",
+     "scope": null,
+     "excel_refers_to": "=Local_Total*2",
+     "excel_value": "#NAME?"
+    },
+    {
+     "name": "WB",
+     "scope": null,
+     "excel_refers_to": "=Sheet2!Local_Total*3",
+     "excel_value": 21.0
+    }
+   ]
+  }
+ }
+}

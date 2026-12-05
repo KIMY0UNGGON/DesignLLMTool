@@ -121,7 +121,7 @@ pub fn name_value(refers_to: &str, sheets: &[Worksheet], engine: Option<&str>) -
     if is_number_literal(text) {
         return constant_number(text).unwrap_or_default();
     }
-    if is_array_formula(text) {
+    if is_array_formula(text) || reads_through_sheet(text) {
         return "{...}".into();
     }
     let from_engine = || engine.unwrap_or_default().to_owned();
@@ -198,6 +198,15 @@ pub fn text_constant(text: &str) -> Option<String> {
         out.push(c);
     }
     Some(out)
+}
+
+/// Whether the formula reads a name through a sheet (`Sheet1!L1_Q*3`, `Sheet2!Local_Total*2`). Excel shows {...} for such a formula,
+/// where a formula that reads cells through a sheet shows its value (measured: `testdata` 06 truth, `Sheet1!$XFD$10*2` is 200).
+fn reads_through_sheet(text: &str) -> bool {
+    text.match_indices('!').any(|(at, _)| {
+        let run: String = text[at + 1..].chars().take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '\\' | '$')).collect();
+        !run.is_empty() && range_bounds(&run.replace('$', "")).is_none()
+    })
 }
 
 /// Whether a formula has a function call, a parenthesis or a percent sign outside its quoted texts and sheet names. Excel
@@ -323,5 +332,18 @@ mod tests {
         assert_eq!(text_constant("\"a\"\"b\""), Some("a\"b".to_owned()));
         assert_eq!(text_constant("\"a\"&\"b\""), None);
         assert_eq!(constant_number("-0.5").as_deref(), Some("-0.5"));
+    }
+}
+
+#[cfg(test)]
+mod qualified_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_formula_that_reads_a_name_through_a_sheet_shows_braces() {
+        // Measured (testdata 06 truth): Sheet1!L1_Q*3 and Sheet2!Local_Total*2 show {...}; an unqualified name shows its value.
+        assert_eq!(name_value("Sheet1!L1_Q*3", &[], Some("0.6")), "{...}");
+        assert_eq!(name_value("Sheet2!Local_Total*2", &[], Some("14")), "{...}");
+        assert_eq!(name_value("TaxRate*100", &[], Some("10")), "10");
     }
 }

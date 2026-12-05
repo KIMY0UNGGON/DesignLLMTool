@@ -484,41 +484,40 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
     }
 }
 
-/// The formula of the name at `index`, as the scratch sheet evaluates it. Excel reads a name in a name formula as a workbook name
-/// when it is unqualified, and as the sheet's name when it is qualified by `Sheet!` (measured: Sheet1's `L1_Chain = L1_Q*3` is
-/// #NAME? and `Sheet1!L1_Q*3` is 0.6). The scratch sheet has no names of its own, and the engine does not read a name whose formula
-/// is an expression inside another formula, so every visible name the formula reads is put in its place, in parentheses. A name
-/// that leads back to itself is #NAME? (measured: `SelfRef = SelfRef+1`). A name that is not visible stays as it is.
+/// The formula of the name at `index`, as the scratch sheet evaluates it. The scratch sheet has no names of its own, and the engine
+/// does not read a name whose formula is an expression inside another formula, so each name the formula reads is put in its place,
+/// in parentheses, where `targets` binds it. A name that leads back to itself is #NAME? (measured: `SelfRef = SelfRef+1`). A name
+/// that is not bound stays as it is, and the scratch sheet reads it as #NAME?.
 fn expand_name(names: &[DefinedName], index: usize, sheets: &[String]) -> String {
+    let targets = targets(names, sheets);
     let mut stack = vec![(names[index].scope, names[index].name.to_uppercase())];
     let mut budget = EXPANSIONS;
-    expand(&names[index].refers_to, names[index].scope, names, sheets, &mut stack, &mut budget)
+    expand(index, names, &targets, &mut stack, &mut budget)
 }
 
-/// The text of a formula, with the names it reads in place. `reader` is the scope of the name whose formula the text is.
-fn expand(text: &str, reader: Option<u32>, names: &[DefinedName], sheets: &[String], stack: &mut Vec<(Option<u32>, String)>, budget: &mut usize) -> String {
+/// The formula of the name `owner`, with the names it reads in place (see `expand_name`).
+fn expand(owner: usize, names: &[DefinedName], targets: &[Vec<Option<usize>>], stack: &mut Vec<(Option<u32>, String)>, budget: &mut usize) -> String {
     let mut out = String::new();
-    for piece in pieces(text) {
-        let (sheet, name, raw) = match piece {
+    for (position, piece) in pieces(&names[owner].refers_to).into_iter().enumerate() {
+        let raw = match piece {
             Piece::Text(text) => {
                 out.push_str(&text);
                 continue;
             }
-            Piece::Name { sheet, name, raw } => (sheet, name, raw),
+            Piece::Name { raw, .. } => raw,
         };
-        let found = visible(names, sheets, reader, sheet.as_deref(), &name);
-        let Some(found) = found.filter(|_| *budget > 0) else {
+        let Some(found) = targets[owner][position].filter(|_| *budget > 0) else {
             out.push_str(&raw);
             continue;
         };
         *budget -= 1;
-        let key = (found.scope, found.name.to_uppercase());
+        let key = (names[found].scope, names[found].name.to_uppercase());
         if stack.contains(&key) {
             out.push_str("#NAME?");
             continue;
         }
         stack.push(key);
-        let inner = expand(&found.refers_to, found.scope, names, sheets, stack, budget);
+        let inner = expand(found, names, targets, stack, budget);
         stack.pop();
         out.push('(');
         out.push_str(&inner);
@@ -527,24 +526,132 @@ fn expand(text: &str, reader: Option<u32>, names: &[DefinedName], sheets: &[Stri
     out
 }
 
-/// The name a formula reads. A qualified name (`Sheet2!Local_Total`) is that sheet's name. An unqualified one is a workbook name. A
-/// workbook name's formula also takes a sheet's name when no workbook name has it (measured: `Local_Total*2` as a workbook name,
-/// with Local_Total only on Sheet2, is stored and shown as `Sheet2!Local_Total*2` and is 14; as a sheet name it is #NAME?). When
-/// several sheets have the name, the first sheet's is taken; Excel's choice there is not measured.
-fn visible<'a>(names: &'a [DefinedName], sheets: &[String], reader: Option<u32>, sheet: Option<&str>, name: &str) -> Option<&'a DefinedName> {
-    let same = |candidate: &&DefinedName| candidate.name.eq_ignore_ascii_case(name);
-    match sheet {
-        Some(sheet) => {
-            let index = sheets.iter().position(|s| s.eq_ignore_ascii_case(sheet))? as u32;
-            names.iter().filter(same).find(|candidate| candidate.scope == Some(index))
+/// Which name each reference of each formula name reads, by index into `names`: `targets[owner][k]` is the name that the `k`-th
+/// piece of the formula of `owner` reads, None for text and for a reference that is not bound. Excel binds the references in the
+/// order the names are listed, as it reads the file (measured: `testdata/07_local_name_binding_truth.json`). A reference with no
+/// sheet reads the workbook name of that name when there is one. Otherwise its first reference in the list stays unbound (#NAME?),
+/// and each later one reads the local name of the lowest-numbered sheet among the local names of that name listed before the
+/// formula, or stays unbound when there is none. A reference with a sheet reads the local name of that sheet.
+fn targets(names: &[DefinedName], sheets: &[String]) -> Vec<Vec<Option<usize>>> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    names
+        .iter()
+        .enumerate()
+        .map(|(owner, name)| {
+            pieces(&name.refers_to)
+                .into_iter()
+                .map(|piece| {
+                    let Piece::Name { sheet, name: read, .. } = piece else { return None };
+                    match sheet {
+                        Some(sheet) => {
+                            let index = sheets.iter().position(|s| s.eq_ignore_ascii_case(&sheet))? as u32;
+                            names.iter().position(|c| c.scope == Some(index) && c.name.eq_ignore_ascii_case(&read))
+                        }
+                        None => {
+                            let first = seen.insert(read.to_uppercase());
+                            if let Some(workbook) = names.iter().position(|c| c.scope.is_none() && c.name.eq_ignore_ascii_case(&read)) {
+                                return Some(workbook);
+                            }
+                            if first {
+                                return None;
+                            }
+                            names[..owner]
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| c.scope.is_some() && c.name.eq_ignore_ascii_case(&read))
+                                .min_by_key(|(_, c)| c.scope)
+                                .map(|(i, _)| i)
+                        }
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The formula as Excel stores a typed one (measured in the Name Manager dialog: `testdata/08_typed_name_truth.json`). A cell
+/// reference with no sheet is qualified with the active sheet: `B2*2` is `Sheet1!B2*2`, `$B$2` is `Sheet1!$B$2` and `B2:B4` is
+/// `Sheet1!B2:B4`. A name with no sheet is qualified with it only when that sheet has a local name of that name: `TaxRate*100` on
+/// Sheet1, which has a local TaxRate, is `Sheet1!TaxRate*100`, and on Sheet2, which has none, it stays as typed. The scope of the new
+/// name does not change the qualifier. `active` is the zero-based index of the sheet the Name Manager was opened on.
+pub(crate) fn stored_formula(package: &Package, model: &Model<'_>, active: usize, refers_to: &str) -> DltResult<String> {
+    let sheet = model.get_worksheets_properties().get(active).map(|p| p.name.clone()).ok_or_else(|| invalid("unknown worksheet"))?;
+    let locals: Vec<String> = list(package)?.into_iter().filter(|n| n.scope == Some(active as u32)).map(|n| n.name).collect();
+    Ok(qualify(refers_to, &sheet, &|name| locals.iter().any(|local| local.eq_ignore_ascii_case(name))))
+}
+
+/// `text` with the sheet qualifier on each reference that has none (see `stored_formula`). `has_local` tells whether the sheet has a
+/// local name of the given name. A reference that is already qualified is copied as written.
+fn qualify(text: &str, sheet: &str, has_local: &dyn Fn(&str) -> bool) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let prefix = format!("{}!", sheet_reference(sheet));
+    let mut out = String::new();
+    // True right after a cell reference, while only `:` has come since: the cell after the `:` is the end of the same range.
+    let mut after_cell = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let qualifier_end = match c {
+            '\'' => Some(quoted_end(&chars, i, '\'')),
+            c if is_name_start(c) || c == '$' => Some(token_end(&chars, i)),
+            _ => None,
+        };
+        if let Some(end) = qualifier_end.filter(|&end| chars.get(end) == Some(&'!')) {
+            let target_end = token_end(&chars, end + 1);
+            let target: String = chars[end + 1..target_end].iter().collect();
+            out.extend(&chars[i..target_end]);
+            after_cell = is_cell(&target.replace('$', ""));
+            i = target_end;
+            continue;
         }
-        None => names.iter().filter(same).find(|candidate| candidate.scope.is_none()).or_else(|| {
-            if reader.is_some() {
-                return None;
+        let skip = match c {
+            '"' => quoted_end(&chars, i, '"'),
+            '\'' => quoted_end(&chars, i, '\''),
+            '[' => bracket_end(&chars, i),
+            '#' => error_end(&chars, i),
+            c if c.is_ascii_digit() => number_end(&chars, i),
+            _ => i,
+        };
+        if skip > i {
+            out.extend(&chars[i..skip]);
+            after_cell = false;
+            i = skip;
+            continue;
+        }
+        if !(is_name_start(c) || c == '$') {
+            after_cell = after_cell && c == ':';
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let end = token_end(&chars, i);
+        let token: String = chars[i..end].iter().collect();
+        let bare = token.replace('$', "");
+        let word = chars.get(end) != Some(&'(') && !bare.eq_ignore_ascii_case("TRUE") && !bare.eq_ignore_ascii_case("FALSE");
+        if word && is_cell(&bare) {
+            if !after_cell {
+                out.push_str(&prefix);
             }
-            names.iter().filter(same).filter(|candidate| candidate.scope.is_some()).min_by_key(|candidate| candidate.scope)
-        }),
+            after_cell = true;
+        } else {
+            if word && bare.chars().next().is_some_and(is_name_start) && has_local(&bare) {
+                out.push_str(&prefix);
+            }
+            after_cell = false;
+        }
+        out.push_str(&token);
+        i = end;
     }
+    out
+}
+
+/// The index after the name, cell reference or `$`-marked reference that starts at `start`.
+fn token_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() && (is_name_char(chars[i]) || chars[i] == '$') {
+        i += 1;
+    }
+    i
 }
 
 /// A piece of a formula's text: a name it reads, with the sheet its `Sheet!` qualifier names (if any) and the text as written, or
@@ -978,5 +1085,42 @@ mod tests {
         assert_eq!(list(&pkg).unwrap()[0].refers_to, "Sheet1!$A$1", "a row inserted below the name leaves it in place");
         crate::structural::apply(&mut pkg, 0, crate::refshift::Axis::Row, 0, 1, true).unwrap();
         assert_eq!(list(&pkg).unwrap()[0].refers_to, "Sheet1!$A$2", "a row inserted above the name moves it down");
+    }
+}
+
+#[cfg(test)]
+mod typed_reference_tests {
+    use super::*;
+
+    // Measured in the Name Manager (testdata/08_typed_name_truth.json): a cell reference gets the active sheet and keeps its `$`; a
+    // name gets it only when the active sheet has a local name of that name.
+    #[test]
+    fn a_typed_cell_reference_is_stored_with_the_active_sheet() {
+        let no_locals = |_: &str| false;
+        assert_eq!(qualify("B2*2", "Sheet1", &no_locals), "Sheet1!B2*2");
+        assert_eq!(qualify("$B$2", "Sheet1", &no_locals), "Sheet1!$B$2");
+        assert_eq!(qualify("B2:B4", "Sheet1", &no_locals), "Sheet1!B2:B4");
+        assert_eq!(qualify("SUM(B2:B4)", "Sheet1", &no_locals), "SUM(Sheet1!B2:B4)");
+        assert_eq!(qualify("\"B2\"&C3", "Sheet1", &no_locals), "\"B2\"&Sheet1!C3");
+        assert_eq!(qualify("B2", "My Sheet", &no_locals), "'My Sheet'!B2");
+    }
+
+    #[test]
+    fn a_typed_name_is_stored_with_the_active_sheet_only_when_that_sheet_has_a_local_name_of_it() {
+        let no_locals = |_: &str| false;
+        assert_eq!(qualify("Local_Total*2", "Sheet1", &no_locals), "Local_Total*2");
+        let has_total = |name: &str| name.eq_ignore_ascii_case("Local_Total");
+        assert_eq!(qualify("Local_Total*2", "Sheet2", &has_total), "Sheet2!Local_Total*2");
+        let has_tax = |name: &str| name.eq_ignore_ascii_case("TaxRate");
+        assert_eq!(qualify("TaxRate*100", "Sheet1", &has_tax), "Sheet1!TaxRate*100");
+        assert_eq!(qualify("TRUE", "Sheet1", &has_tax), "TRUE");
+    }
+
+    #[test]
+    fn a_reference_that_has_its_sheet_is_stored_as_typed() {
+        let no_locals = |_: &str| false;
+        assert_eq!(qualify("Sheet2!B2*2", "Sheet1", &no_locals), "Sheet2!B2*2");
+        assert_eq!(qualify("'My Sheet'!B2", "Sheet1", &no_locals), "'My Sheet'!B2");
+        assert_eq!(qualify("Sheet2!B2:B4", "Sheet1", &no_locals), "Sheet2!B2:B4");
     }
 }

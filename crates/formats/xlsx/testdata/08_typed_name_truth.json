@@ -1,0 +1,86 @@
+{
+ "source": "Excel 16 Name Manager (UI automation, typed in 새 이름 with the name box, scope list and 참조 대상 box), stored RefersTo read back via COM and saved XML (truth files ui_typed_com.json, ui_typed_com_Sheet2.json).",
+ "typed_as": {
+  "U_Rel": "=B2*2",
+  "U_Abs": "=$B$2",
+  "U_Range": "=B2:B4",
+  "U_LocalRef": "=Local_Total*2",
+  "U_TaxPrec": "=TaxRate*100",
+  "U_Sc2Rel": "=B2*2 (scope Sheet2)",
+  "U_A2Rel": "=B2*2",
+  "U_A2Tax": "=TaxRate*100",
+  "U_A2Local": "=Local_Total*2",
+  "U_S1Loc": "=Local_Total*2 (scope Sheet1)",
+  "U_S1Rel": "=B2*2 (scope Sheet1)"
+ },
+ "book": "Sheet1 local TaxRate = Sheet1!$B$4; workbook TaxRate = Sheet1!$B$2; Sheet2 local Local_Total = Sheet2!$C$5 (no Sheet1 or Sheet2 local TaxRate on Sheet2).",
+ "cases": [
+  {
+   "active_sheet": "Sheet1",
+   "name": "U_Abs",
+   "scope": null,
+   "excel_refers_to": "=Sheet1!$B$2"
+  },
+  {
+   "active_sheet": "Sheet1",
+   "name": "U_LocalRef",
+   "scope": null,
+   "excel_refers_to": "=Local_Total*2"
+  },
+  {
+   "active_sheet": "Sheet1",
+   "name": "U_Range",
+   "scope": null,
+   "excel_refers_to": "=Sheet1!B2:B4"
+  },
+  {
+   "active_sheet": "Sheet1",
+   "name": "U_Rel",
+   "scope": null,
+   "excel_refers_to": "=Sheet1!B2*2"
+  },
+  {
+   "active_sheet": "Sheet1",
+   "name": "U_TaxPrec",
+   "scope": null,
+   "excel_refers_to": "=Sheet1!TaxRate*100"
+  },
+  {
+   "active_sheet": "Sheet1",
+   "name": "U_Sc2Rel",
+   "scope": "Sheet2",
+   "excel_refers_to": "=Sheet1!B2*2"
+  },
+  {
+   "active_sheet": "Sheet2",
+   "name": "U_A2Local",
+   "scope": null,
+   "excel_refers_to": "=Sheet2!Local_Total*2"
+  },
+  {
+   "active_sheet": "Sheet2",
+   "name": "U_A2Rel",
+   "scope": null,
+   "excel_refers_to": "=Sheet2!B2*2"
+  },
+  {
+   "active_sheet": "Sheet2",
+   "name": "U_A2Tax",
+   "scope": null,
+   "excel_refers_to": "=TaxRate*100"
+  },
+  {
+   "active_sheet": "Sheet2",
+   "name": "U_S1Loc",
+   "scope": "Sheet1",
+   "excel_refers_to": "=Sheet2!Local_Total*2"
+  },
+  {
+   "active_sheet": "Sheet2",
+   "name": "U_S1Rel",
+   "scope": "Sheet1",
+   "excel_refers_to": "=Sheet2!B2*2"
+  }
+ ],
+ "note": "Sheet-scoped names are listed twice by the workbook collection; the duplicate is dropped here. A scope of null is a workbook name."
+}

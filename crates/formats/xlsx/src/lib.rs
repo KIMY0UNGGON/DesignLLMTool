@@ -696,9 +696,15 @@ impl EngineAdapter for WorkbookEngine {
                     OfficeEdit::SetSheetVisibility { visible } => tabs::set_visibility(&mut package, s, *visible)?,
                     OfficeEdit::SetCalcMode { mode } => calc::set_mode(&mut package, *mode)?,
                     OfficeEdit::Recalculate { sheet: only } => recalculate = Some(*only),
-                    OfficeEdit::AddDefinedName { name, scope, refers_to, hidden, comment } => names::add(&mut package, name, *scope, refers_to, *hidden, comment.as_deref())?,
+                    OfficeEdit::AddDefinedName { name, scope, refers_to, hidden, comment } => {
+                        let model = read_model(&package.encode()?)?;
+                        let stored = names::stored_formula(&package, &model, s, refers_to)?;
+                        names::add(&mut package, name, *scope, &stored, *hidden, comment.as_deref())?
+                    }
                     OfficeEdit::EditDefinedName { name, scope, new_name, new_scope, refers_to, hidden, comment } => {
-                        names::edit(&mut package, name, *scope, new_name, *new_scope, refers_to, *hidden, comment.as_deref())?
+                        let model = read_model(&package.encode()?)?;
+                        let stored = names::stored_formula(&package, &model, s, refers_to)?;
+                        names::edit(&mut package, name, *scope, new_name, *new_scope, &stored, *hidden, comment.as_deref())?
                     }
                     OfficeEdit::DeleteDefinedName { name, scope } => names::delete(&mut package, name, *scope)?,
                     OfficeEdit::CreateNamesFromSelection { range, top, left, bottom, right } => {
