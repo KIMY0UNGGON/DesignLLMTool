@@ -1,6 +1,7 @@
 //! Page content: cell fills, borders, gridlines and text (wrapped, clipped or spilling into blank cells as Excel does).
 
 use crate::geometry::{column_letters, Grid, Span};
+use crate::device_widths;
 use crate::paginate::Tile;
 use crate::placement;
 use designllm_contracts::{
@@ -829,17 +830,22 @@ pub(crate) fn text_shape(
     }
 }
 
-/// Shapes a run of text for the print grid. Excel prints every glyph advance as a whole number of device px (0.12 pt, 600 dpi), so
-/// each advance is rounded to the nearest device px and the glyphs are placed from those sums (X5-E). Measured on the held-out
-/// workbooks: rounding to nearest cut H03 from 5.7/5.4/3.4 % to 2.8/3.0/1.7 % and H05 (A4) page 1 from 11.2 % to 8.9 %; rounding
-/// down made every page worse.
+/// Shapes a run of text for the print grid. Excel prints each glyph advance as a whole number of device px (0.12 pt, 600 dpi).
+/// Arial glyphs at 8 to 12 pt take that width from the font's `hdmx` table (`device_widths`), as Excel's PDFs show. Other glyphs
+/// round their exact advance to the nearest device px. The glyphs are placed from those sums (X5-E).
 pub(crate) fn shape(renderer: &dyn RenderProvider, text: &str, style: &Style) -> DltResult<ShapedText> {
     let mut shaped = renderer.shape_text(text, style)?;
     let step = (placement::DEVICE_PT * EMU_PT).round() as i64;
+    let starts: Vec<u32> = shaped.glyphs.iter().map(|glyph| glyph.grapheme_start).collect();
+    let table = device_widths::glyph_device_px(text, style, &starts);
     let mut x = shaped.glyphs.first().map_or(0, |g| g.position.x);
-    for glyph in shaped.glyphs.iter_mut() {
+    for (glyph, px) in shaped.glyphs.iter_mut().zip(table) {
         glyph.position.x = x;
-        x += (glyph.advance_x as f64 / step as f64).round() as i64 * step;
+        let device_px = match px {
+            Some(px) => i64::from(px),
+            None => (glyph.advance_x as f64 / step as f64).round() as i64,
+        };
+        x += device_px * step;
     }
     if !shaped.glyphs.is_empty() {
         shaped.size.width = x;

@@ -3,7 +3,7 @@
 
 use crate::{charts, layout, select_pages, LayoutOptions};
 use designllm_contracts::{
-    AssetStore, DltError, DltResult, EncodedOutput, HitTestResult, Point, Primitive, Rect, RenderPage, RenderProfile,
+    AssetStore, DltError, DltResult, EncodedOutput, GlyphMetric, HitTestResult, Point, Primitive, Rect, RenderPage, RenderProfile,
     RenderProvider, RenderScene, ShapedText, Size, Style, TextPosition, TextRange, WorkbookCell, WorkbookPageSetup,
     Worksheet,
 };
@@ -619,4 +619,117 @@ fn chart_frames() {
             .bytes;
         std::fs::write(out.join(format!("c_render_{name}.png")), bytes).unwrap();
     }
+}
+
+/// Glyphs with exact advances: one glyph per character, advancing by Arial's unhinted width (`hmtx` units of 2048 per em) at
+/// the style's size. Unlike `Stub`, it fills `glyphs`, so the print grid has real advances to place.
+struct ExactArial;
+
+impl ExactArial {
+    /// Arial `hmtx` widths of the few characters the print-grid tests use.
+    fn units(c: char) -> i64 {
+        match c {
+            'y' => 1024,
+            'w' => 1479,
+            'b' => 1139,
+            ' ' => 569,
+            _ => 1139,
+        }
+    }
+}
+
+impl RenderProvider for ExactArial {
+    fn shape_text(&self, text: &str, style: &Style) -> DltResult<ShapedText> {
+        let em = style.font_size;
+        let mut glyphs = Vec::new();
+        let mut x = 0i64;
+        for (index, c) in text.chars().enumerate() {
+            let advance = Self::units(c) * em / 2048;
+            let index = index as u32;
+            glyphs.push(GlyphMetric {
+                glyph_id: index,
+                font_key: "arial".into(),
+                position: Point { x, y: 0 },
+                advance_x: advance,
+                grapheme_start: index,
+                grapheme_end: index + 1,
+            });
+            x += advance;
+        }
+        let ascent = em * 9 / 10;
+        let descent = em / 5;
+        Ok(ShapedText {
+            size: Size { width: x, height: ascent + descent },
+            baseline: ascent,
+            ascent,
+            descent,
+            line_gap: 0,
+            cap_height: em * 7 / 10,
+            glyphs,
+            caret_x: Vec::new(),
+            grapheme_rects: Vec::new(),
+            fonts_used: Vec::new(),
+            missing_glyphs: Vec::new(),
+        })
+    }
+
+    fn encode(&self, _scene: &RenderScene, _format: &str, _profile: &RenderProfile, _assets: &dyn AssetStore) -> DltResult<EncodedOutput> {
+        Err(DltError::unsupported("the exact-advance stub does not encode"))
+    }
+
+    fn font_catalog_fingerprint(&self) -> String {
+        "exact-arial".into()
+    }
+
+    fn available_fonts(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn hit_test(&self, _page: &RenderPage, _point: Point) -> DltResult<Option<HitTestResult>> {
+        Ok(None)
+    }
+
+    fn caret_rect(&self, _page: &RenderPage, _position: &TextPosition) -> DltResult<Rect> {
+        Err(DltError::unsupported("the exact-advance stub has no carets"))
+    }
+
+    fn selection_rects(&self, _page: &RenderPage, _range: &TextRange) -> DltResult<Vec<Rect>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Excel's 10 pt on the 600 dpi print grid: 9.96 pt (83 device px per em). One device px is 1524 EMU.
+const TEN_PT_GRID: i64 = 126_492;
+const DEVICE_PX: i64 = 1_524;
+
+fn grid_style(family: &str, bold: bool) -> Style {
+    Style { font_family: family.into(), font_size: TEN_PT_GRID, bold, ..Style::default() }
+}
+
+#[test]
+fn print_grid_arial_uses_gdi_device_widths() {
+    // Exact 'y' is 41.5 device px at 83 px per em. Excel prints it at 39 px (Arial hdmx); nearest rounding gives 42.
+    let shaped = crate::draw::shape(&ExactArial, "y", &grid_style("Arial", false)).unwrap();
+    assert_eq!(shaped.size.width, 39 * DEVICE_PX);
+}
+
+#[test]
+fn print_grid_arial_run_sums_gdi_device_widths() {
+    // 'w' is 59 px (exact 59.9) and 'y' 39 px (exact 41.5), so the second glyph starts at 59 px.
+    let shaped = crate::draw::shape(&ExactArial, "wy", &grid_style("Arial", false)).unwrap();
+    assert_eq!(shaped.glyphs[1].position.x, 59 * DEVICE_PX);
+    assert_eq!(shaped.size.width, 98 * DEVICE_PX);
+}
+
+#[test]
+fn print_grid_arial_bold_uses_the_bold_widths() {
+    let shaped = crate::draw::shape(&ExactArial, "y", &grid_style("Arial", true)).unwrap();
+    assert_eq!(shaped.size.width, 45 * DEVICE_PX);
+}
+
+#[test]
+fn print_grid_other_fonts_round_to_the_nearest_device_px() {
+    // Calibri has no table here, so its exact 41.5 px rounds to 42 px as before.
+    let shaped = crate::draw::shape(&ExactArial, "y", &grid_style("Calibri", false)).unwrap();
+    assert_eq!(shaped.size.width, 42 * DEVICE_PX);
 }

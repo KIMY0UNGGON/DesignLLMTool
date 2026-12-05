@@ -4,6 +4,7 @@
 
 mod charts;
 mod conditional;
+mod device_widths;
 mod icons;
 mod draw;
 mod geometry;
