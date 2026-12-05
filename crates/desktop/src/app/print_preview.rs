@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::rpc::RpcPayload;
-use designllm_contracts::{RenderProfile, RenderRequest, RenderSnapshot, Worksheet};
+use designllm_contracts::{RenderProfile, RenderRequest, RenderSnapshot};
 use eframe::egui::{self, Color32, Context, Id, Rect, Sense};
 use serde_json::Value;
 
@@ -21,65 +21,7 @@ pub(crate) enum PrintTicket {
     Asset { page_index: u32 },
 }
 
-/// The print preview of one workbook, open until its window is closed.
-#[derive(Clone)]
-pub(super) struct Preview {
-    /// The revision the pages are rendered at; a newer revision is asked for again.
-    pub(super) revision: u64,
-    /// Zero-based index of the page shown or asked for.
-    pub(super) page: u32,
-    /// Pages in the engine's layout of the revision, once a page has been rendered.
-    pub(super) total: Option<u32>,
-    /// The ticket of the request the preview waits for.
-    pub(super) latest: Option<u64>,
-    pub(super) image: Option<egui::TextureHandle>,
-    pub(super) failed: Option<String>,
-}
-
-/// The page-level view state of one workbook (the grid's `page` field).
-#[derive(Clone, Default)]
-pub(super) struct PageState {
-    /// Page boundaries drawn over the grid (`workbook.page_break_preview`).
-    pub(super) break_preview: bool,
-    /// The print preview window, while it is open.
-    pub(super) preview: Option<Preview>,
-    /// The page boundaries of the last sheet asked for, kept until the sheet or its revision changes.
-    breaks: Option<BreakCache>,
-}
-
-/// The page boundaries of one sheet at one revision: the first rows and first columns of the pages after the first.
-#[derive(Clone)]
-struct BreakCache {
-    sheet: usize,
-    revision: u64,
-    rows: Vec<u32>,
-    cols: Vec<u32>,
-}
-
-/// The renderer that measures the text for the page-break preview: the bundled fonts with the installed fallbacks, as the print
-/// path has them. Loaded once; `None` when the bundled fonts cannot be found, and the preview then shows no breaks.
-fn measuring_renderer() -> Option<&'static designllm_render::Renderer> {
-    static RENDERER: std::sync::OnceLock<Option<designllm_render::Renderer>> = std::sync::OnceLock::new();
-    RENDERER
-        .get_or_init(|| designllm_render::bundled_font_directory().and_then(|dir| designllm_render::Renderer::new(&dir)).ok())
-        .as_ref()
-}
-
-impl PageState {
-    /// The page boundaries of sheet `sheet` at `revision`, computed again only when the sheet or its revision changed.
-    pub(super) fn page_breaks(&mut self, sheet: usize, revision: u64, ws: &Worksheet) -> (Vec<u32>, Vec<u32>) {
-        let fresh = self.breaks.as_ref().is_some_and(|cache| cache.sheet == sheet && cache.revision == revision);
-        if !fresh {
-            let setup = ws.page_setup.clone().unwrap_or_default();
-            let (rows, cols) = match measuring_renderer() {
-                Some(renderer) => designllm_workbook_render::page_breaks(ws, &setup, renderer),
-                None => (Vec::new(), Vec::new()),
-            };
-            self.breaks = Some(BreakCache { sheet, revision, rows, cols });
-        }
-        self.breaks.as_ref().map(|cache| (cache.rows.clone(), cache.cols.clone())).unwrap_or_default()
-    }
-}
+pub(super) use designllm_workbook_ui::page_state::Preview;
 
 impl DesktopApp {
     /// `workbook.page_preview`: opens the print preview of the active workbook at its first page.

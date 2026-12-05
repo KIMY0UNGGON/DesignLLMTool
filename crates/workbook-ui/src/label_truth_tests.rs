@@ -1,13 +1,14 @@
 //! The labels of the 수식 tab dialogs against labels_truth.json (next to this file): the Excel 16 (Korean) texts, read through
 //! UI Automation and MSAA; the smart tag (error button) menus were read from screenshots, as their MSAA children have no names.
 //! The texts are compared without the mnemonic letters (계산(E) is 계산).
-use super::{defined_names::labels as names, error_check, evaluate, functions};
-use crate::i18n::{set_language, tr, Language};
-use serde_json::Value;
 
-const TRUTH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/app/workbook/labels_truth.json");
+pub use super::{defined_names::labels as names, error_check, evaluate, functions};
+use designllm_desktop_ui::i18n::{set_language, tr, Language};
+pub use serde_json::Value;
 
-fn truth() -> Value {
+const TRUTH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/labels_truth.json");
+
+pub fn truth() -> Value {
     let text = std::fs::read_to_string(TRUTH).unwrap_or_else(|error| panic!("{TRUTH}: {error}"));
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{TRUTH}: {error}"))
 }

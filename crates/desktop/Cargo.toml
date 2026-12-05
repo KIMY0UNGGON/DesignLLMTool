@@ -17,6 +17,7 @@ designllm-runtimes.workspace = true
 designllm-web-preview.workspace = true
 designllm-workbook-render = { path = "../workbook-render" }
 designllm-desktop-ui = { path = "../desktop-ui" }
+designllm-workbook-ui = { path = "../workbook-ui" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -54,6 +55,8 @@ eframe = { version = "=0.33.3", default-features = false, features = ["x11", "wa
 windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_Security", "Win32_System_StationsAndDesktops", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# The grid's test helpers (GridState::*_for_test) are used by the desktop tests only.
+designllm-workbook-ui = { path = "../workbook-ui", features = ["test-support"] }
 designllm-xlsx.workspace = true
 # The real engine, store and renderer, so the figure-creation tests send the window's own change
 # sets to the same code the host runs. Tests only; the product reaches the host through the bridge.

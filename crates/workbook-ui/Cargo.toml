@@ -1,0 +1,22 @@
+[package]
+name = "designllm-workbook-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+# The grid's test helpers (GridState::*_for_test) are compiled for the desktop tests, which turn this feature on through
+# their dev-dependency. The product build does not carry them.
+test-support = []
+
+[dependencies]
+designllm-contracts.workspace = true
+designllm-desktop-ui = { path = "../desktop-ui" }
+designllm-render.workspace = true
+designllm-workbook-render = { path = "../workbook-render" }
+# The egui that eframe 0.33.3 (crates/desktop) uses, with the features designllm-desktop-ui enables, so no second egui is built.
+egui = { version = "=0.33.3", default-features = false, features = ["bytemuck", "default_fonts"] }
+fontdb = "=0.23.0"
+ironcalc = "=0.9.1"
+serde_json.workspace = true

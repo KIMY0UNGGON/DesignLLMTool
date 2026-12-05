@@ -2,23 +2,24 @@
 //! cells the pointer reaches, along the axis the pointer moved farther. A double-click fills down to the last row of the
 //! neighbouring column that has data. Both send one `AutoFill` edit with Excel's default fill type.
 
-use super::filter::{area_text, Funnels};
+
+pub use super::filter::{area_text, Funnels};
 use super::*;
-use designllm_contracts::{AutoFillKind, OfficeEdit, Worksheet};
+pub use designllm_contracts::{AutoFillKind, OfficeEdit, Worksheet};
 
 /// ((top, left), (bottom, right)) of a cell range, one-based.
-pub(super) type Bounds = ((u32, u32), (u32, u32));
+pub type Bounds = ((u32, u32), (u32, u32));
 
 /// A handle drag in progress: the selection it started from, and the cell the pointer is over.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct FillDrag {
+pub struct FillDrag {
     source: Bounds,
-    pub(super) hover: Option<(u32, u32)>,
+    pub hover: Option<(u32, u32)>,
 }
 
 /// The range a drag from `source` fills when the pointer is on the cell `hover`. The fill runs along the axis the pointer has
 /// moved farther (ties go down or right). The destination includes the source, as `AutoFill` requires.
-pub(super) fn drag_destination(source: Bounds, hover: (u32, u32)) -> Option<Bounds> {
+pub fn drag_destination(source: Bounds, hover: (u32, u32)) -> Option<Bounds> {
     let ((r1, c1), (r2, c2)) = source;
     let (row, col) = hover;
     let (down, up) = (row.saturating_sub(r2), r1.saturating_sub(row));
@@ -38,7 +39,7 @@ pub(super) fn drag_destination(source: Bounds, hover: (u32, u32)) -> Option<Boun
 
 /// The range a double-click on the handle fills: down from the selection to the last row of the neighbouring column (the
 /// column left of it, else the one right of it) that has data there. `filled(row, column)` tells whether a cell has data.
-pub(super) fn fill_down_end(source: Bounds, filled: impl Fn(u32, u32) -> bool) -> Option<Bounds> {
+pub fn fill_down_end(source: Bounds, filled: impl Fn(u32, u32) -> bool) -> Option<Bounds> {
     let ((r1, c1), (r2, c2)) = source;
     let neighbour = [(c1 > 1).then(|| c1 - 1), (c2 < MAX_COL).then(|| c2 + 1)]
         .into_iter()
@@ -75,7 +76,7 @@ fn fill_edit(grid: &mut GridState, source: Bounds, destination: Bounds) -> Opera
 
 /// Draws the handle on the bottom-right cell of the selection and runs its drag and double-click. Returns the fill to send
 /// once the grid is drawn, because sending needs the whole app.
-pub(super) fn draw_handle(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut GridState, id: &str, geometry: &Funnels<'_>) -> Option<Operation> {
+pub fn draw_handle(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut GridState, id: &str, geometry: &Funnels<'_>) -> Option<Operation> {
     if grid.has_edits() {
         return None;
     }

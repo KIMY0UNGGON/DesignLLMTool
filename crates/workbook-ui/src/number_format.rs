@@ -1,4 +1,4 @@
-pub(super) fn format_summary_number(value: f64, code: &str) -> String {
+pub fn format_summary_number(value: f64, code: &str) -> String {
     if code == "# ?/?" && value.is_finite() {
         let whole = value.abs().floor();
         let fraction = value.abs() - whole;

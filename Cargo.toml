@@ -22,6 +22,7 @@ members = [
     "crates/host",
     "crates/runtimes",
     "crates/desktop-ui",
+    "crates/workbook-ui",
     "crates/desktop",
     "crates/application",
     "tests/integration",
