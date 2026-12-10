@@ -27,6 +27,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Private-repository Linux runners have 2 cores and 7 GB RAM; the release build of the desktop and host crates
+      # (thin LTO, one codegen unit) exceeds that and the runner is killed (exit 143). Swap lets it finish.
+      - name: Add swap (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          dir=/
+          if [ -d /mnt ] && [ "$(df --output=avail -k /mnt | tail -1)" -gt 12000000 ]; then dir=/mnt; fi
+          sudo fallocate -l 8G "$dir/extra-swap"
+          sudo chmod 600 "$dir/extra-swap"
+          sudo mkswap "$dir/extra-swap"
+          sudo swapon "$dir/extra-swap"
+          free -h
+          df -h / /mnt || true
+
       - name: Test installer (Windows)
         if: matrix.platform == 'win-x64'
         shell: powershell
