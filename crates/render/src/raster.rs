@@ -182,22 +182,8 @@ pub(crate) fn shape_path(kind: ShapeKind, x: f32, y: f32, w: f32, h: f32) -> Opt
     let h = h.max(0.01);
     match kind {
         ShapeKind::Ellipse => PathBuilder::from_oval(tiny_skia::Rect::from_xywh(x, y, w, h)?),
-        ShapeKind::RoundRect => {
-            let r = (w.min(h) * 0.1).max(0.0);
-            let mut pb = PathBuilder::new();
-            let c = 0.552_284_8 * r;
-            pb.move_to(x + r, y);
-            pb.line_to(x + w - r, y);
-            pb.cubic_to(x + w - r + c, y, x + w, y + r - c, x + w, y + r);
-            pb.line_to(x + w, y + h - r);
-            pb.cubic_to(x + w, y + h - r + c, x + w - r + c, y + h, x + w - r, y + h);
-            pb.line_to(x + r, y + h);
-            pb.cubic_to(x + r - c, y + h, x, y + h - r + c, x, y + h - r);
-            pb.line_to(x, y + r);
-            pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
-            pb.close();
-            pb.finish()
-        }
+        // The v1.1 round rectangle: corners of 10% of the shorter side.
+        ShapeKind::RoundRect => effects::rounded_rect(x, y, w, h, w.min(h) * 0.1),
         ShapeKind::Rect | ShapeKind::Unknown => Some(PathBuilder::from_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?)),
     }
 }
@@ -261,8 +247,8 @@ fn shadows_v12(pm: &mut Pixmap, style: &Style, k: f32, opacity: f32, window: Tra
     for s in &style.shadows {
         let Some(c) = diags.color(&s.color, node) else { continue };
         let c = faded(c, opacity);
-        if let Some((x0, y0, w, h, a)) = effects::shadow_alpha(s, k, visible, shape_at, c.a) {
-            effects::composite(pm, (x0 as f32 - ox).round() as i32, (y0 as f32 - oy).round() as i32, w, h, &a, c);
+        if let Some(shadow) = effects::shadow_alpha(s, k, visible, shape_at, c.a) {
+            effects::composite(pm, (shadow.x0 as f32 - ox).round() as i32, (shadow.y0 as f32 - oy).round() as i32, &shadow, c);
         }
     }
 }

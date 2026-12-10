@@ -25,21 +25,12 @@ fn searchable(pkg: &Package, cell: Node, look_in: FindLookIn) -> DltResult<Optio
     let text = match kind {
         "s" => {
             let index: usize = cell.children().find(|n| n.tag_name().name() == "v").and_then(|v| v.text()).unwrap_or("").parse().map_err(invalid)?;
-            shared_string(pkg, index)?
+            sheet::shared_string(pkg, index)?
         }
-        "inlineStr" => cell.descendants().filter(|n| n.tag_name().name() == "t").filter_map(|n| n.text()).collect(),
+        "inlineStr" => sheet::child(cell, "is").map(sheet::string_item_text).unwrap_or_default(),
         _ => return Ok(None),
     };
     Ok(Some(text))
-}
-
-fn shared_string(pkg: &Package, index: usize) -> DltResult<String> {
-    if !pkg.has_part("xl/sharedStrings.xml") {
-        return Ok(String::new());
-    }
-    let d = sheet::document(pkg.part("xl/sharedStrings.xml")?)?;
-    let item = d.root_element().children().filter(|n| n.is_element()).nth(index).ok_or_else(|| invalid("shared string index out of range"))?;
-    Ok(item.descendants().filter(|n| n.tag_name().name() == "t").filter_map(|n| n.text()).collect())
 }
 
 /// Replaces `find` with `replace` in `text`. Returns None when nothing matched.
@@ -132,5 +123,23 @@ mod tests {
     #[test]
     fn no_match_is_none() {
         assert_eq!(replace_in("abc", "zz", "y", &options(false, false)), None);
+    }
+
+    /// The searched text is the cell text: rich-text runs are joined and phonetic guide runs (`rPh`) are left out, for
+    /// shared and inline strings alike.
+    #[test]
+    fn phonetic_runs_are_not_part_of_the_searched_text() {
+        const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+        let strings = format!(
+            r#"<sst xmlns="{NS}"><si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh></si><si><r><t>a</t></r><r><rPr><b/></rPr><t>b</t></r><rPh sb="0" eb="1"><t>x</t></rPh></si></sst>"#
+        );
+        pkg.set_part("xl/sharedStrings.xml", strings.into_bytes()).unwrap();
+        let sheet = format!(
+            r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="inlineStr"><is><t>大阪</t><rPh sb="0" eb="2"><t>オオサカ</t></rPh></is></c></row></sheetData></worksheet>"#
+        );
+        let doc = sheet::document(sheet.as_bytes()).unwrap();
+        let texts: Vec<Option<String>> = doc.descendants().filter(|n| n.has_tag_name((NS, "c"))).map(|c| searchable(&pkg, c, FindLookIn::Values).unwrap()).collect();
+        assert_eq!(texts, [Some("東京".to_owned()), Some("ab".to_owned()), Some("大阪".to_owned())]);
     }
 }

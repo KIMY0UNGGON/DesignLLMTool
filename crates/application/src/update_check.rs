@@ -98,16 +98,12 @@ fn read_cache(path: &Path) -> Option<CachedCheck> {
     serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Writes the cache through a temporary file and a rename, so a reader never sees half a file.
+/// Writes the cache atomically, so a reader never sees half a file.
 fn write_cache(path: &Path, cached: &CachedCheck) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, serde_json::to_vec(cached).map_err(std::io::Error::other)?)?;
-    std::fs::rename(&temporary, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&temporary);
-    })
+    designllm_fsx::write_atomic(path, &serde_json::to_vec(cached).map_err(std::io::Error::other)?)
 }
 
 /// One check against the cache at `cache`: a check younger than 24 hours is used as it is; otherwise `fetch` asks GitHub

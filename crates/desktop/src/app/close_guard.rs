@@ -257,23 +257,14 @@ impl DesktopApp {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             return;
         }
-        self.held_edits.clear();
+        self.reset_closing_state();
+        // Discarding also drops the figure, crop and PDF evidence work and the open grids, which a forced close keeps.
         self.held_pdf_evidence.clear();
         self.held_pdf_warnings.clear();
         self.cancel_export_confirmations();
         self.discard_figure_work();
-        self.held_refusal_id = None;
-        self.refusal = None;
-        self.refusal_ids.clear();
-        self.refusal_fixes.clear();
         self.workbook_grids.clear();
-        self.board_memo_editor = None;
-        self.board_memo_mutation = None;
-        self.board_memo_gesture = None;
-        self.page_section_editor = None;
-        self.page_section_mutation = None;
         self.image_crop_editor = None;
-        self.discard_video_insert_for_close();
         if self.inline_text_has_close_work() {
             self.close_after_inline_cleanup = true;
             self.close_confirmation_open = true;
@@ -480,12 +471,19 @@ impl DesktopApp {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
+    /// Leaves after the inline session's reservation could not be released. The board's editors and the held edits go as
+    /// on every close (`reset_closing_state`); the figure, crop and PDF evidence work stays, so its drafts are written back
+    /// for the next start (drafts_tests).
     pub(super) fn force_close_after_release_failure(&mut self, ctx: &Context) {
         self.drop_editor_drafts();
+        self.reset_closing_state();
+        self.finalize_close_after_inline_cleanup(ctx);
+    }
+
+    /// Drops what every close drops: the held edits and refusals, the board memo and page section editors, and a video
+    /// insertion (`close_discarding`, `force_close_after_release_failure`).
+    fn reset_closing_state(&mut self) {
         self.held_edits.clear();
-        self.inline_text_edit = None;
-        self.text_adapter = GraphemeAdapter::default();
-        self.text_editor_focused = false;
         self.held_refusal_id = None;
         self.refusal = None;
         self.refusal_ids.clear();
@@ -495,16 +493,7 @@ impl DesktopApp {
         self.board_memo_gesture = None;
         self.page_section_editor = None;
         self.page_section_mutation = None;
-        self.close_release_failed = false;
-        self.close_after_inline_cleanup = false;
-        self.close_release_pending = false;
         self.discard_video_insert_for_close();
-        self.close_inline_session_id = None;
-        self.close_reservation_id = None;
-        self.close_outcome_uncertain = false;
-        self.close_confirmation_open = false;
-        self.permit_close_once = true;
-        ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
     /// Whether a dialog that answers Enter and Esc is open (68d: the close and switch questions, the lost host, the agent's

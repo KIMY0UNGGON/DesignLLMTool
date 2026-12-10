@@ -114,6 +114,7 @@ impl DesktopApp {
                     _ => {}
                 }
                 self.handle_video_offscreen_reply(&pending.action, &reply.result);
+                self.answer_offscreen_ui_asset(&pending.action, &reply.result);
                 if let PendingAction::FlowFindPage { request } = &pending.action {
                     self.flow_find_page_dropped(request);
                 }
@@ -377,7 +378,11 @@ impl DesktopApp {
                             self.ui.run_guard_version = None;
                             continue;
                         }
-                        PendingAction::UiComplete | PendingAction::UiAsset { .. } | PendingAction::GetParkedJob { .. } | PendingAction::HostProbe => continue,
+                        PendingAction::UiAsset { run_id, path, .. } => {
+                            self.fail_ui_asset(&run_id, &path, error);
+                            continue;
+                        }
+                        PendingAction::UiComplete | PendingAction::GetParkedJob { .. } | PendingAction::HostProbe => continue,
                         // A failed loss preview leaves the list empty; the export itself still dry-runs first.
                         // A refusal is not asked again for the same settings (the open menu would ask every frame); a passing
                         // failure (the host busy, the link) is asked again after a short wait. Other settings are asked at once.
@@ -457,6 +462,12 @@ impl DesktopApp {
                             }
                         }
                     }
+                    // A refused Remove Duplicates run removed nothing, so it gets no message (workbook/data_tools.rs).
+                    if matches!(action, PendingAction::Apply) {
+                        self.forget_pending_dedupe();
+                    }
+                    // A refused playback export plays nothing: its scratch folder goes now (web_preview.rs).
+                    super::web_preview::discard_pending_play_files(&action);
                     // A reserved node refuses the edit: the callout names the node, and the status line stays clear.
                     let on_node = error.code == ErrorCode::TargetBusy;
                     if matches!(action, PendingAction::Apply | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {

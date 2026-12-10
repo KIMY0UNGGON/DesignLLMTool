@@ -177,7 +177,7 @@ fn run(program: &Path, args: &[&str], header: Vec<u8>, body: Vec<u8>, limits: Li
     let Ok((mut child, job)) = win::spawn_suspended_in_limited_job(program, &args, cwd, Some(limits.memory)) else {
         return Finish::Unavailable;
     };
-    if win::resume_child(&child).is_err() {
+    if win::resume_child_in_job(&child, &job).is_err() {
         let _ = job.terminate(1);
         let _ = child.kill();
         let _ = child.wait();
@@ -219,7 +219,7 @@ fn run(program: &Path, args: &[&str], header: Vec<u8>, body: Vec<u8>, limits: Li
     // Set when the host gives up the read (its connection closed, its job was canceled, the host stops): the job ends now.
     let cancel = designllm_core::current_pdf_read_cancel();
     let watch = loop {
-        match child.try_wait() {
+        match win::try_wait_and_cleanup(&mut child, &job) {
             Ok(Some(status)) => break Watch::Exited(status),
             Ok(None) => {}
             Err(error) => break Watch::Unwatchable(error),

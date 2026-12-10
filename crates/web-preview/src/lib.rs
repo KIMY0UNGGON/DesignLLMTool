@@ -26,7 +26,10 @@ mod edit;
 pub use edit::{mode_frame, restore_frame, EDIT_MESSAGE_PREFIX};
 mod stale_temp;
 
-pub use stale_temp::{process_tag, remove_orphaned_temp_files, remove_orphaned_video_poster_work};
+pub use stale_temp::{
+    process_tag, remove_orphaned_preview_sessions, remove_orphaned_temp_dirs, remove_orphaned_temp_files,
+    remove_orphaned_video_poster_work,
+};
 
 #[cfg(windows)]
 mod host;
@@ -131,6 +134,9 @@ pub struct PreviewTarget {
     pub folder: PathBuf,
     pub entry: String,
     pub url: String,
+    /// When set, this preview was opened from a single HTML file and must serve ONLY this canonical file (never sibling
+    /// files in `folder`, such as `%TEMP%`).
+    pub single_file: Option<PathBuf>,
 }
 
 /// Facts observed during a smoke session. Tests and the GUI smoke command read these.
@@ -176,11 +182,11 @@ fn clean_windows_path(path: PathBuf) -> PathBuf {
 pub fn preview_target(path: &Path) -> DltResult<PreviewTarget> {
     let meta = std::fs::metadata(path)
         .map_err(|_| DltError::new(ErrorCode::NotFound, format!("preview path does not exist: {}", path.display())))?;
-    let (folder, entry) = if meta.is_dir() {
+    let (folder, entry, single_file) = if meta.is_dir() {
         if !path.join("index.html").is_file() {
             return Err(DltError::invalid(format!("{} has no index.html", path.display())));
         }
-        (path.to_path_buf(), "index.html".to_string())
+        (path.to_path_buf(), "index.html".to_string(), None)
     } else if meta.is_file() {
         let name = path
             .file_name()
@@ -191,7 +197,8 @@ pub fn preview_target(path: &Path) -> DltResult<PreviewTarget> {
             return Err(DltError::invalid("only .html or .htm files can be previewed"));
         }
         let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        (folder, name)
+        let canonical_file = std::fs::canonicalize(path).ok();
+        (folder, name, canonical_file)
     } else {
         return Err(DltError::invalid("preview path is neither a file nor a folder"));
     };
@@ -203,7 +210,7 @@ pub fn preview_target(path: &Path) -> DltResult<PreviewTarget> {
         ));
     }
     let url = format!("{PREVIEW_ORIGIN}{}", percent_encode_segment(&entry));
-    Ok(PreviewTarget { folder, entry, url })
+    Ok(PreviewTarget { folder, entry, url, single_file })
 }
 
 #[cfg(windows)]
@@ -218,6 +225,7 @@ fn host_options<'a>(
 ) -> host::SessionOptions<'a> {
     host::SessionOptions {
         folder: &target.folder,
+        single_file: target.single_file.as_deref(),
         entry_url: target.url.clone(),
         parent: parent_hwnd,
         board_hash: None,
@@ -244,7 +252,7 @@ pub fn run(path: &Path, parent_hwnd: Option<isize>, invisible: bool) -> DltResul
             Some(_) => return Err(DltError::invalid("web entry differs from its materialized revision")),
             None => preview_target(path)?,
         };
-        let user_data = user_data_folder()?;
+        let (user_data, _profile_cleanup) = session_user_data_folder()?;
         let mut options = host_options(&target, parent_hwnd, invisible, invisible, DEFAULT_SMOKE_TIMEOUT, &runtime, &user_data);
         options.board_hash = load.as_ref().map(|load| load.source_hash.as_str());
         options.contain = true;
@@ -263,7 +271,7 @@ pub fn smoke(path: &Path, timeout: Duration) -> DltResult<SmokeReport> {
     {
         let runtime = resolve_runtime()?;
         let target = preview_target(path)?;
-        let user_data = user_data_folder()?;
+        let (user_data, _profile_cleanup) = session_user_data_folder()?;
         let options = host_options(&target, None, true, true, timeout, &runtime, &user_data);
         let session = host::run_session(options)?;
         Ok(SmokeReport {
@@ -313,8 +321,8 @@ pub fn extract_video_poster_cancellable(
     if timeout.is_zero() {
         return Err(DltError::invalid("video poster timeout must be greater than zero"));
     }
-    if expected_asset_sha256.len() != 64 || !expected_asset_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(DltError::invalid("expected video asset SHA-256 must contain 64 hexadecimal characters"));
+    if !designllm_contracts::is_sha256_hex(expected_asset_sha256) {
+        return Err(DltError::invalid("expected video asset SHA-256 must contain 64 lowercase hexadecimal characters"));
     }
     if cancellation.is_cancelled() {
         return Err(DltError::new(ErrorCode::Canceled, "video poster extraction was canceled"));
@@ -577,8 +585,32 @@ struct PosterTempDirs(Vec<PathBuf>);
 #[cfg(windows)]
 impl Drop for PosterTempDirs {
     fn drop(&mut self) {
-        for path in &self.0 { let _ = std::fs::remove_dir_all(path); }
+        for path in &self.0 {
+            // WebView2 helper processes can release file locks slightly after the controller closes.
+            for attempt in 0..12 {
+                if !path.exists() || std::fs::remove_dir_all(path).is_ok() {
+                    break;
+                }
+                if attempt + 1 < 12 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
     }
+}
+
+/// Allocates an isolated per-session WebView2 profile folder unless `DESIGNLLM_WEBVIEW2_USER_DATA` explicitly pins one,
+/// preventing `localStorage`, `IndexedDB`, cookies, Cache API, and OPFS from leaking across unrelated artifacts.
+#[cfg(windows)]
+fn session_user_data_folder() -> DltResult<(PathBuf, Option<PosterTempDirs>)> {
+    if let Some(value) = std::env::var_os(WEBVIEW2_USER_DATA_ENV).filter(|v| !v.is_empty()) {
+        return Ok((PathBuf::from(value), None));
+    }
+    let _ = remove_orphaned_preview_sessions();
+    let base = user_data_folder()?;
+    let session = base.join("sessions").join(format!("{}{}", process_tag(), new_id()));
+    std::fs::create_dir_all(&session)?;
+    Ok((session.clone(), Some(PosterTempDirs(vec![session]))))
 }
 
 #[cfg(windows)]
@@ -611,7 +643,8 @@ fn extract_video_poster_windows(
     std::fs::write(scratch.join("index.html"), video_poster_html(file_name, media_timeout))?;
 
     let runtime = resolve_runtime()?;
-    let target = preview_target(&scratch.join("index.html"))?;
+    // Pass the private scratch directory so `index.html` can load its sibling local video copy inside `scratch`.
+    let target = preview_target(&scratch)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     check_video_work(Some(cancellation), deadline)?;
     let host_timeout = remaining.saturating_add(Duration::from_secs(30));

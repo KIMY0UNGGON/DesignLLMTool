@@ -31,8 +31,6 @@ pub use designllm_package::opc::{CONTENT_TYPES_PART, REL_IMAGE, REL_OFFICE_DOCUM
 pub const REL_STYLES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles";
 /// Relationship type of `word/numbering.xml`.
 pub const REL_NUMBERING: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering";
-/// The numbering part that carries the lists DesignLLMTool creates (added when the package has none).
-pub const NUMBERING_PART: &str = "word/numbering.xml";
 /// Content type of `word/numbering.xml`.
 pub(crate) const CT_NUMBERING: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 pub(crate) const CT_DOCUMENT_MAIN: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
@@ -40,8 +38,6 @@ pub(crate) const CT_STYLES: &str = "application/vnd.openxmlformats-officedocumen
 pub const MAIN_DOCUMENT_PART: &str = "word/document.xml";
 pub const STYLES_PART: &str = "word/styles.xml";
 pub const DOCUMENT_RELS_PART: &str = "word/_rels/document.xml.rels";
-/// Parts this engine may rewrite. Every other part of the original package stays byte-identical.
-pub const MUTABLE_PARTS: [&str; 5] = [MAIN_DOCUMENT_PART, STYLES_PART, DOCUMENT_RELS_PART, CONTENT_TYPES_PART, NUMBERING_PART];
 
 /// A picture inserted by a change (not present in the original package).
 #[derive(Clone, Debug)]
@@ -111,17 +107,16 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
     let dropped_parts: BTreeSet<String> = dropped.iter().map(|picture| picture.part.clone()).collect();
 
     if !state.overrides.is_empty() {
-        let styles_name = styles_part_name(&rels_map);
-        if let Some(name) = styles_name {
-            let bytes = package.part(&name)?.to_vec();
-            let mut merged = base_styles.clone();
-            merged.apply_overrides(&state.overrides);
-            let keys: BTreeSet<String> = state.overrides.keys().cloned().collect();
-            let rewritten = styles::write_style_overrides(&bytes, &merged, &keys)?;
-            package.set_part(&name, rewritten)?;
-        }
+        let name = styles_part(&rels, &doc_part);
+        let bytes = package.part(&name)?.to_vec();
+        let mut merged = base_styles.clone();
+        merged.apply_overrides(&state.overrides);
+        let keys: BTreeSet<String> = state.overrides.keys().cloned().collect();
+        let rewritten = styles::write_style_overrides(&bytes, &merged, &keys)?;
+        package.set_part(&name, rewritten)?;
     }
 
+    let rels_part = opc::rels_part_for(&doc_part);
     if !media.is_empty() {
         for picture in media.values() {
             package.set_part(&picture.part, picture.bytes.clone())?;
@@ -133,11 +128,11 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
             updated_rels.push(Relationship {
                 id: picture.rel_id.clone(),
                 rel_type: REL_IMAGE.to_string(),
-                target: picture.part.trim_start_matches("word/").to_string(),
+                target: picture.part.strip_prefix(folder_of(&doc_part)).unwrap_or(&picture.part).to_string(),
                 external: false,
             });
         }
-        package.set_part(DOCUMENT_RELS_PART, opc::rels_to_xml(&updated_rels))?;
+        package.set_part(&rels_part, opc::rels_to_xml(&updated_rels))?;
         let mut content_types = ContentTypes::parse(package.part(CONTENT_TYPES_PART)?)?;
         for picture in distinct.values() {
             if content_types.content_type_for(&picture.part).is_none() {
@@ -146,25 +141,26 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
         }
         package.set_part(CONTENT_TYPES_PART, content_types.to_xml())?;
     } else if !dropped_rels.is_empty() {
-        let rels_bytes = package.part(DOCUMENT_RELS_PART)?.to_vec();
-        package.set_part(DOCUMENT_RELS_PART, remove_relationships(&rels_bytes, &dropped_rels)?)?;
+        let rels_bytes = package.part(&rels_part)?.to_vec();
+        package.set_part(&rels_part, remove_relationships(&rels_bytes, &dropped_rels)?)?;
     }
 
-    write_created_lists(&mut package, &state.records, &rels_map)?;
+    write_created_lists(&mut package, &state.records, &doc_part)?;
     let released_parts = drop_unused_parts(&mut package, dropped_parts)?;
     Ok(Encoded { bytes: package.encode()?, released_parts })
 }
 
-/// Writes the definitions of the lists that DesignLLMTool created into `word/numbering.xml`. A definition the file has
-/// already must be of the same kind (the list is reused, not written again). The part, its relationship and its content
-/// type are added when the package has none.
-fn write_created_lists(package: &mut Package, records: &Records, rels_map: &BTreeMap<String, String>) -> DltResult<()> {
+/// Writes the definitions of the lists that DesignLLMTool created into the numbering part of `doc_part`. A definition the
+/// file has already must be of the same kind (the list is reused, not written again). The part (`numbering.xml` next to
+/// the document part), its relationship and its content type are added when the package has none.
+fn write_created_lists(package: &mut Package, records: &Records, doc_part: &str) -> DltResult<()> {
     let created = model::created_lists(records);
     if created.is_empty() {
         return Ok(());
     }
-    let existing = rels_map.values().find(|target| target.ends_with("numbering.xml")).cloned();
-    let name = existing.clone().unwrap_or_else(|| NUMBERING_PART.to_string());
+    let mut rels = read_rels(package, doc_part)?;
+    let related = related_part(&rels, doc_part, REL_NUMBERING).is_some();
+    let name = numbering_part(&rels, doc_part);
     let original = package.part(&name).ok().map(|bytes| bytes.to_vec());
     let numbering = crate::numbering::Numbering::parse(original.as_deref())?;
     let mut fresh = Vec::new();
@@ -184,13 +180,11 @@ fn write_created_lists(package: &mut Package, records: &Records, rels_map: &BTre
     let abstracts: Vec<String> = fresh
         .iter()
         .map(|(_, list)| crate::numbering::created_abstract_xml(list.abstract_id, &list.kind, list.marker.as_deref()))
-        .collect();
+        .collect::<DltResult<_>>()?;
     let nums: Vec<String> = fresh.iter().map(|(num_id, list)| crate::numbering::created_num_xml(*num_id, list.abstract_id)).collect();
     package.set_part(&name, crate::numbering::with_definitions(&base, &abstracts, &nums)?)?;
-    if existing.is_none() {
+    if !related {
         // A new part is related from the document and typed in the content types.
-        let doc_part = main_document_part(package)?;
-        let mut rels = read_rels(package, &doc_part)?;
         if rels.iter().all(|rel| rel.id != "rIdDltNumbering") {
             rels.push(Relationship {
                 id: "rIdDltNumbering".to_string(),
@@ -199,7 +193,7 @@ fn write_created_lists(package: &mut Package, records: &Records, rels_map: &BTre
                 external: false,
             });
         }
-        package.set_part(DOCUMENT_RELS_PART, opc::rels_to_xml(&rels))?;
+        package.set_part(&opc::rels_part_for(doc_part), opc::rels_to_xml(&rels))?;
         let mut content_types = ContentTypes::parse(package.part(CONTENT_TYPES_PART)?)?;
         content_types.set_override(&format!("/{name}"), CT_NUMBERING);
         package.set_part(CONTENT_TYPES_PART, content_types.to_xml())?;
@@ -232,8 +226,37 @@ pub fn read_rels(package: &Package, doc_part: &str) -> DltResult<Vec<Relationshi
     opc::parse_rels(package.part(&name)?)
 }
 
-fn styles_part_name(rels: &BTreeMap<String, String>) -> Option<String> {
-    rels.values().find(|t| t.ends_with("styles.xml")).cloned().or_else(|| Some(STYLES_PART.to_string()))
+/// The folder of a part name with its trailing `/` (`word/` for `word/document.xml`); empty at the package root.
+fn folder_of(part: &str) -> &str {
+    part.rfind('/').map_or("", |slash| &part[..=slash])
+}
+
+/// The part that `doc_part` relates (internally) with `rel_type`, from the document's relationships `rels`.
+pub fn related_part(rels: &[Relationship], doc_part: &str, rel_type: &str) -> Option<String> {
+    rels.iter().find(|r| r.rel_type == rel_type && !r.external).and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
+}
+
+/// The styles part of `doc_part`: the one it relates, else `styles.xml` next to it (`word/styles.xml`).
+pub fn styles_part(rels: &[Relationship], doc_part: &str) -> String {
+    related_part(rels, doc_part, REL_STYLES).unwrap_or_else(|| format!("{}styles.xml", folder_of(doc_part)))
+}
+
+/// The numbering part of `doc_part`: the one it relates, else `numbering.xml` next to it (where a new one is written).
+pub fn numbering_part(rels: &[Relationship], doc_part: &str) -> String {
+    related_part(rels, doc_part, REL_NUMBERING).unwrap_or_else(|| format!("{}numbering.xml", folder_of(doc_part)))
+}
+
+/// The parts an edit may rewrite in a package whose main document part is `doc_part`: the document part, its
+/// relationships, its styles and numbering parts, and the content types. Every other part stays byte-identical.
+pub fn mutable_parts(package: &Package, doc_part: &str) -> DltResult<Vec<String>> {
+    let rels = read_rels(package, doc_part)?;
+    Ok(vec![
+        doc_part.to_string(),
+        opc::rels_part_for(doc_part),
+        styles_part(&rels, doc_part),
+        numbering_part(&rels, doc_part),
+        CONTENT_TYPES_PART.to_string(),
+    ])
 }
 
 /// Plans the pictures that the change adds or replaces: relationship ids, part names, and docPr ids. Pictures
@@ -262,7 +285,8 @@ fn plan_media(
         .max()
         .unwrap_or(0)
         + 1;
-    let mut next_media = existing_names.iter().filter(|n| n.starts_with("word/media/")).count() as u64 + 1;
+    let media = format!("{}media/", folder_of(doc_part));
+    let mut next_media = existing_names.iter().filter(|n| n.starts_with(&media)).count() as u64 + 1;
     let tree = Tree::parse(doc_bytes)?;
     let mut next_docpr = tree
         .root()
@@ -287,10 +311,10 @@ fn plan_media(
             None => {
                 let rel_id = format!("rId{next_rel}");
                 next_rel += 1;
-                let mut part = format!("word/media/image{next_media}.{extension}");
+                let mut part = format!("{media}image{next_media}.{extension}");
                 while existing_names.contains(&part) {
                     next_media += 1;
-                    part = format!("word/media/image{next_media}.{extension}");
+                    part = format!("{media}image{next_media}.{extension}");
                 }
                 next_media += 1;
                 by_sha.insert(asset.sha256.clone(), (rel_id.clone(), part.clone(), extension.to_string()));

@@ -61,6 +61,9 @@ pub struct HostOptions {
     /// Executables allowed to hold the gui role besides the application next to the host (`DesignLLMTool.exe`).
     /// Tests and development only: the product sets none.
     pub gui_executables: Vec<PathBuf>,
+    /// Explicit GUI capability token. When `None` (default), the host generates a fresh 256-bit CSPRNG token and
+    /// publishes it to the per-user private token file for the lifetime of the host.
+    pub gui_token: Option<String>,
     /// Executable locations for the runtimes.
     pub runtime: RuntimeConfig,
     /// Managed hosts: time to wait for the first client before exiting.
@@ -84,6 +87,7 @@ impl Default for HostOptions {
         HostOptions {
             host_program: None,
             gui_executables: Vec::new(),
+            gui_token: None,
             runtime: RuntimeConfig::from_env(),
             startup_grace: Duration::from_secs(20),
             idle_grace: Duration::from_secs(5),

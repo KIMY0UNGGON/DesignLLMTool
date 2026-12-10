@@ -60,8 +60,8 @@ impl DesktopApp {
     fn image_replace_command(&mut self, args: &Value) -> Result<(), String> {
         let node_id = required_text(args, "node_id")?.to_owned();
         let asset_sha256 = required_text(args, "asset_sha256")?.to_owned();
-        if asset_sha256.len() != 64 || !asset_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err("자산 해시(asset_sha256)는 64자리 16진수여야 합니다".into());
+        if !designllm_contracts::is_sha256_hex(&asset_sha256) {
+            return Err("자산 해시(asset_sha256)는 64자리 소문자 16진수여야 합니다".into());
         }
         // The image button's import, applying on this node under its token (image_edit.rs), is the change the button started.
         let started = self.pending_image_replacement.as_ref()

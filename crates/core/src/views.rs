@@ -2,6 +2,7 @@
 //! page, client transform), target reservations, cached layouts and render snapshots.
 use crate::blobs::StagingAssets;
 use crate::errors::{err, invalid};
+use crate::scope::WorkbookRange;
 use designllm_contracts::*;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -12,6 +13,8 @@ pub const DEFAULT_RESERVATION_MS: u64 = 30_000;
 pub const MAX_RESERVATION_MS: u64 = 300_000;
 const SCENE_CACHE: usize = 4;
 const SNAPSHOT_CACHE: usize = 96;
+/// Standalone previews (such as `render.chart` PNGs) held in memory for follow-up `asset.read`.
+const CHART_PREVIEW_CACHE: usize = 64;
 /// Raw pixels of `render.pixels` held for the most recently answered snapshots (68i): at most this many bytes in all. A page whose
 /// pixels alone are larger is not held.
 const PIXEL_CACHE_BYTES: usize = 160 * 1024 * 1024;
@@ -45,10 +48,27 @@ pub struct Reservation {
     pub expires: Instant,
 }
 
-/// The ids of `ids` that a reservation holds, on its current revision or (`extra`, by reservation id) on a candidate.
+/// The ids of `ids` that a reservation holds, on its current revision or (`extra`, by reservation id) on a candidate. An id
+/// is held as it is, and a workbook range that is not listed cell by cell (a whole column or row, or a very large range:
+/// `WorkbookRange::listed`) as a rectangle: it holds every cell and range it overlaps, and is held by each held one it overlaps.
 fn held_hits(reservation: &Reservation, extra: &BTreeMap<String, BTreeSet<String>>, ids: &BTreeSet<String>) -> Vec<String> {
     let also = extra.get(&reservation.reservation_id);
-    ids.iter().filter(|id| reservation.held.contains(*id) || also.is_some_and(|set| set.contains(*id))).cloned().collect()
+    let held = || reservation.held.iter().chain(also.into_iter().flatten());
+    // Every unlisted range contains ':'; listed cells do not, and need no parsing here.
+    let unlisted_held: Vec<WorkbookRange> = held()
+        .filter(|id| id.contains(':'))
+        .filter_map(|id| WorkbookRange::parse(id))
+        .filter(|range| !range.listed())
+        .collect();
+    let mut all_held: Option<Vec<WorkbookRange>> = None;
+    ids.iter().filter(|id| {
+        if reservation.held.contains(*id) || also.is_some_and(|set| set.contains(*id)) { return true; }
+        if unlisted_held.is_empty() && !id.contains(':') { return false; }
+        let Some(range) = WorkbookRange::parse(id) else { return false };
+        if unlisted_held.iter().any(|held| held.overlaps(&range)) { return true; }
+        if range.listed() { return false; }
+        all_held.get_or_insert_with(|| held().filter_map(|id| WorkbookRange::parse(id)).collect()).iter().any(|held| held.overlaps(&range))
+    }).cloned().collect()
 }
 
 #[derive(Default)]
@@ -144,7 +164,7 @@ impl Views {
         self.prune();
         for r in self.reservations.values() {
             if r.artifact_id == req.artifact_id && (r.job_id.is_some() || r.owner != req.owner) {
-                let hit: Vec<String> = r.held.intersection(&held).cloned().collect();
+                let hit = held_hits(r, &BTreeMap::new(), &held);
                 if !hit.is_empty() {
                     let mut e = err(ErrorCode::TargetBusy, format!("targets are reserved by {:?}", r.owner));
                     e.affected_ids = hit;
@@ -180,6 +200,9 @@ pub struct RenderCache {
     order: VecDeque<String>,
     by_key: HashMap<SnapshotKey, String>,
     previews: HashMap<String, (String, Arc<Vec<u8>>)>,
+    /// Standalone previews (such as `render.chart`), bounded LRU oldest first.
+    chart_previews: HashMap<String, (String, Arc<Vec<u8>>)>,
+    chart_preview_order: VecDeque<String>,
     /// (snapshot id, its raw pixels), oldest first.
     pixels: VecDeque<(String, Arc<RasterPixels>)>,
 }
@@ -215,7 +238,19 @@ impl RenderCache {
             }
         }
     }
-    pub fn preview(&self, hash: &str) -> Option<(String, Arc<Vec<u8>>)> { self.previews.get(hash).cloned() }
+    pub fn put_preview(&mut self, asset: &AssetRef, bytes: Arc<Vec<u8>>) {
+        self.chart_previews.insert(asset.sha256.clone(), (asset.mime.clone(), bytes));
+        self.chart_preview_order.retain(|hash| hash != &asset.sha256);
+        self.chart_preview_order.push_back(asset.sha256.clone());
+        while self.chart_preview_order.len() > CHART_PREVIEW_CACHE {
+            if let Some(oldest) = self.chart_preview_order.pop_front() {
+                self.chart_previews.remove(&oldest);
+            }
+        }
+    }
+    pub fn preview(&self, hash: &str) -> Option<(String, Arc<Vec<u8>>)> {
+        self.previews.get(hash).or_else(|| self.chart_previews.get(hash)).cloned()
+    }
     /// The raw pixels held for snapshot `id`.
     pub fn pixels_of(&self, id: &str) -> Option<Arc<RasterPixels>> { self.pixels.iter().find(|(held, _)| held == id).map(|(_, pixels)| Arc::clone(pixels)) }
     /// Holds the raw pixels of snapshot `id` as the most recently used (again, when they were held already), dropping the least
@@ -286,6 +321,40 @@ mod tests {
         assert!(views.busy_any("book", "owner", Some("job")).is_none());
         assert!(views.busy_any("other-book", "other", None).is_none());
     }
+    fn ids(values: &[&str]) -> BTreeSet<String> { values.iter().map(|value| value.to_string()).collect() }
+
+    #[test]
+    fn a_whole_column_reservation_holds_every_cell_in_it() {
+        let mut views = Views::default();
+        views.reserve_job("reservation".into(), "book", "job", "job owner".into(), ids(&["1!A:A"]), ids(&["1!A:A"]));
+        // A cell of the column, a listed range across it and a larger range across it are held; the next column, another
+        // sheet and another workbook are not.
+        let (hit, owner) = views.busy("book", &ids(&["1!A5"]), "user", None).expect("a cell of a reserved column is busy");
+        assert_eq!((hit, owner.as_str()), (vec!["1!A5".to_string()], "job owner"));
+        assert_eq!(views.busy("book", &ids(&["1!B5", "1!A1048576", "1!C:C"]), "user", None).unwrap().0, vec!["1!A1048576".to_string()]);
+        assert!(views.busy("book", &ids(&["1!A1:B2"]), "user", None).is_some());
+        assert!(views.busy("book", &ids(&["1!1:3"]), "user", None).is_some(), "whole rows cross the reserved column");
+        assert!(views.busy("book", &ids(&["1!B5", "1!B:D", "2!A5", "1!AA1"]), "user", None).is_none());
+        assert!(views.busy("other-book", &ids(&["1!A5"]), "user", None).is_none());
+        // The job itself passes; a user cannot reserve a cell inside the column.
+        assert!(views.busy("book", &ids(&["1!A5"]), "user", Some("job")).is_none());
+        let request = ReservationRequest { artifact_id: "book".into(), expected_revision: 0, view_id: "view".into(), owner: "user".into(), node_ids: vec!["1!A7".into()] };
+        let refused = views.reserve(&request, 1_000, ids(&["1!A7"])).unwrap_err();
+        assert_eq!((refused.code, refused.affected_ids), (ErrorCode::TargetBusy, vec!["1!A7".to_string()]));
+        assert!(views.check_free("book", &ids(&["1!A2:A3"]), "another job").is_err());
+    }
+
+    #[test]
+    fn a_cell_reservation_is_hit_by_a_change_of_its_whole_column_or_a_large_range() {
+        let mut views = Views::default();
+        views.reserve_job("reservation".into(), "book", "job", "job owner".into(), ids(&["1!C10"]), ids(&["1!C10"]));
+        assert_eq!(views.busy("book", &ids(&["1!C:C"]), "user", None).unwrap().0, vec!["1!C:C".to_string()]);
+        assert!(views.busy("book", &ids(&["1!10:10"]), "user", None).is_some());
+        // 200,000 cells: not listed cell by cell, compared as a rectangle.
+        assert!(views.busy("book", &ids(&["1!A1:D50000"]), "user", None).is_some());
+        assert!(views.busy("book", &ids(&["1!D:F", "1!11:20", "2!C:C", "1!A11:D50000"]), "user", None).is_none());
+    }
+
     fn t(dpi: u32, zoom: u32, ox: i64, oy: i64, crop: Option<Rect>) -> ViewTransform { ViewTransform { id: "t".into(), dpi, zoom_milli: zoom, offset_x_micropx: ox, offset_y_micropx: oy, crop } }
     #[test]
     fn transform_roundtrip_and_rounding() {
@@ -309,5 +378,21 @@ mod tests {
         assert_eq!(div_round(-5, 2), -3);
         assert!(check_transform(&t(0, 1000, 0, 0, None)).is_err());
         assert!(check_transform(&t(96, 0, 0, 0, None)).is_err());
+    }
+
+    #[test]
+    fn standalone_chart_previews_are_readable_and_bounded() {
+        let mut cache = RenderCache::default();
+        let mut hashes = Vec::new();
+        for i in 0..(CHART_PREVIEW_CACHE + 5) {
+            let bytes = format!("png-{i}").into_bytes();
+            let hash = sha256(&bytes);
+            let asset = AssetRef { sha256: hash.clone(), mime: "image/png".into(), bytes: bytes.len() as u64 };
+            cache.put_preview(&asset, Arc::new(bytes));
+            hashes.push(hash);
+        }
+        assert!(cache.preview(&hashes[0]).is_none(), "oldest standalone preview should be evicted");
+        let latest = cache.preview(hashes.last().unwrap()).expect("latest standalone preview must remain readable");
+        assert_eq!(latest.0, "image/png");
     }
 }

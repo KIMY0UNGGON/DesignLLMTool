@@ -23,6 +23,12 @@ impl AgyProfile {
     pub fn create() -> DltResult<Self> {
         let name = format!("designllm-{}", designllm_contracts::new_id());
         let directory = std::env::temp_dir().join(&name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&directory)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir(&directory)?;
         let tools = tools_for(Scope::JobBound).into_iter().map(|tool| format!("mcp_{MCP_SERVER_NAME}_{}", tool.name)).collect();
         let profile = Self { log: directory.join("agy.log"), directory, name, tools };
@@ -53,11 +59,7 @@ impl AgyProfile {
 
 impl Drop for AgyProfile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(self.agent_path());
-        let _ = fs::remove_file(&self.log);
-        let _ = fs::remove_dir(self.directory.join(".agents/agents"));
-        let _ = fs::remove_dir(self.directory.join(".agents"));
-        let _ = fs::remove_dir(&self.directory);
+        let _ = fs::remove_dir_all(&self.directory);
     }
 }
 

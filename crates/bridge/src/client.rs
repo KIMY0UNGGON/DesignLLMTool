@@ -73,13 +73,16 @@ pub struct ClientOptions {
     pub role: ClientRole,
     /// Job binding. Only bridges started for an app job set it; the host verifies it.
     pub job: Option<JobRef>,
+    /// Optional explicit GUI capability token. When unset for `ClientRole::Gui`, the client reads the host's per-user
+    /// token file automatically.
+    pub gui_token: Option<String>,
     /// Deadline for one request.
     pub call_timeout: Duration,
 }
 
 impl ClientOptions {
     pub fn for_role(role: ClientRole) -> Self {
-        ClientOptions { role, job: None, call_timeout: DEFAULT_CALL_TIMEOUT }
+        ClientOptions { role, job: None, gui_token: None, call_timeout: DEFAULT_CALL_TIMEOUT }
     }
 }
 
@@ -175,7 +178,7 @@ impl Client {
     pub fn with_job(workspace: &Path, job: JobRef) -> Self {
         Self::with_options(
             workspace,
-            ClientOptions { role: ClientRole::Bridge, job: Some(job), call_timeout: DEFAULT_CALL_TIMEOUT },
+            ClientOptions { role: ClientRole::Bridge, job: Some(job), gui_token: None, call_timeout: DEFAULT_CALL_TIMEOUT },
         )
     }
 
@@ -332,7 +335,7 @@ impl Connection {
             stop: (Mutex::new(false), Condvar::new()),
             hello: OnceLock::new(),
         });
-        conn.spawn_threads(Arc::clone(&events))?;
+        conn.spawn_threads(Arc::clone(&events), options.role == ClientRole::Gui)?;
 
         let mut params = json!({
             "client_role": options.role.wire_name(),
@@ -346,6 +349,12 @@ impl Connection {
         }
         if let Some(job) = &options.job {
             params["job_ref"] = protocol::job_ref_value(&job.job_id, &job.attempt_id);
+        }
+        if options.role == ClientRole::Gui {
+            let token = options.gui_token.clone().or_else(|| pipe::read_gui_token(pipe_name).ok());
+            if let Some(token) = token {
+                params["gui_token"] = json!(token);
+            }
         }
         match conn.request(METHOD_HELLO, params, HANDSHAKE_DEADLINE) {
             Ok((hello, _)) => {
@@ -366,11 +375,11 @@ impl Connection {
         Ok(conn)
     }
 
-    fn spawn_threads(self: &Arc<Self>, events: Arc<EventHub>) -> DltResult<()> {
+    fn spawn_threads(self: &Arc<Self>, events: Arc<EventHub>, allow_binary: bool) -> DltResult<()> {
         let reader = Arc::clone(self);
         thread::Builder::new()
             .name("designllm-client-reader".into())
-            .spawn(move || reader_loop(reader, events))
+            .spawn(move || reader_loop(reader, events, allow_binary))
             .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot start reader thread: {e}")))?;
         let beat = Arc::clone(self);
         thread::Builder::new()
@@ -420,11 +429,15 @@ impl Connection {
             })?;
         let written = {
             let _guard = lock(&self.writer);
-            self.pipe.write_all(&frame, WRITE_DEADLINE)
+            self.pipe.write_all_checked(&frame, WRITE_DEADLINE)
         };
-        if let Err(e) = written {
+        if let Err((e, bytes_written)) = written {
             lock(&self.pending).remove(&id);
             self.shutdown();
+            if bytes_written == 0 {
+                // Zero bytes reached the pipe (e.g. stale broken pipe before write): safe to reconnect and retry once (`BUG-12`).
+                return Err(Failure::NotSent(connection_lost(&format!("write failed before sending: {e}"))));
+            }
             return Err(Failure::MaybeSent(connection_lost(&format!("write failed: {e}"))));
         }
         match rx.recv_timeout(deadline) {
@@ -480,8 +493,8 @@ fn fail_mismatched_response(conn: &Connection, payload: &[u8], error: DltError) 
     }
 }
 
-fn reader_loop(conn: Arc<Connection>, events: Arc<EventHub>) {
-    let mut decoder = FrameDecoder::with_binary();
+fn reader_loop(conn: Arc<Connection>, events: Arc<EventHub>, allow_binary: bool) {
+    let mut decoder = if allow_binary { FrameDecoder::with_binary() } else { FrameDecoder::new() };
     let mut buffer = vec![0u8; 64 * 1024];
     // Binary frames go with the next response: the host writes them and that response under one hold of its write lock (68i).
     let mut binary: Vec<Vec<u8>> = Vec::new();
@@ -497,7 +510,7 @@ fn reader_loop(conn: Arc<Connection>, events: Arc<EventHub>) {
                 for frame in frames {
                     let payload = match frame {
                         Frame::Binary(payload) => {
-                            binary_bytes += payload.len();
+                            binary_bytes = binary_bytes.saturating_add(payload.len());
                             if binary_bytes > MAX_ATTACHMENT_BYTES {
                                 break 'read;
                             }
@@ -516,8 +529,15 @@ fn reader_loop(conn: Arc<Connection>, events: Arc<EventHub>) {
                             }
                         }
                         Ok(IpcMessage::Event(event)) => deliver_event(&events, event),
-                        Ok(IpcMessage::Request(_)) => {}
-                        Err(error) => fail_mismatched_response(&conn, &payload, error),
+                        Ok(IpcMessage::Request(_)) => {
+                            binary.clear();
+                            binary_bytes = 0;
+                        }
+                        Err(error) => {
+                            binary.clear();
+                            binary_bytes = 0;
+                            fail_mismatched_response(&conn, &payload, error);
+                        }
                     }
                 }
             }

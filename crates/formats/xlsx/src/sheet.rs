@@ -19,8 +19,12 @@ fn relationship_kind(rel_type: &str) -> Option<&'static str> {
 
 pub(super) fn part_kind(pkg: &Package, part: &str) -> DltResult<&'static str> {
     for rel in opc::parse_rels(pkg.part(&opc::rels_part_for(BOOK))?)? {
-        if !rel.external && relationship_kind(&rel.rel_type).is_some() && opc::resolve_target(BOOK, &rel.target)? == part {
-            return Ok(relationship_kind(&rel.rel_type).unwrap());
+        if !rel.external {
+            if let Some(kind) = relationship_kind(&rel.rel_type) {
+                if opc::resolve_target(BOOK, &rel.target)? == part {
+                    return Ok(kind);
+                }
+            }
         }
     }
     Err(invalid("missing sheet relationship"))
@@ -32,6 +36,34 @@ pub(super) fn document(bytes: &[u8]) -> DltResult<Document<'_>> {
 
 pub(super) fn child<'a>(node: Node<'a, 'a>, tag: &str) -> Option<Node<'a, 'a>> {
     node.children().find(|n| n.has_tag_name((NS, tag)))
+}
+
+/// The text of a string item (a shared string `si`, or the `is` of an inline-string cell): its `t`, or the `t` of each
+/// rich-text run `r`. The phonetic guide runs (`rPh`) are not part of the cell text.
+pub(super) fn string_item_text(item: Node<'_, '_>) -> String {
+    item.children()
+        .filter_map(|n| if n.has_tag_name((NS, "r")) { child(n, "t") } else { n.has_tag_name((NS, "t")).then_some(n) })
+        .filter_map(|t| t.text())
+        .collect()
+}
+
+/// Days to add to a date serial of this workbook to get the serial of the same day in the 1900 date system: 1462 when
+/// the workbook uses the 1904 date system (`workbookPr date1904`), else 0.
+pub(super) fn date_system_offset(pkg: &Package) -> DltResult<f64> {
+    let doc = document(pkg.part(BOOK)?)?;
+    let date1904 = child(doc.root_element(), "workbookPr").and_then(|n| n.attribute("date1904")).is_some_and(|v| matches!(v, "1" | "true"));
+    Ok(if date1904 { 1462.0 } else { 0.0 })
+}
+
+/// The text of shared string `index`; empty when the workbook has no shared strings.
+pub(super) fn shared_string(pkg: &Package, index: usize) -> DltResult<String> {
+    const SHARED: &str = "xl/sharedStrings.xml";
+    if !pkg.has_part(SHARED) {
+        return Ok(String::new());
+    }
+    let doc = document(pkg.part(SHARED)?)?;
+    let item = doc.root_element().children().filter(|n| n.has_tag_name((NS, "si"))).nth(index);
+    Ok(string_item_text(item.ok_or_else(|| invalid("shared string index out of range"))?))
 }
 
 /// DrawingML chart workbooks often omit the optional style collections. IronCalc needs them for its calculation model.
@@ -46,7 +78,7 @@ pub(super) fn calculation_copy(bytes: &[u8]) -> DltResult<(std::borrow::Cow<'_, 
             let mut path = format!("xl/worksheets/__designllm_placeholder_{index}.xml");
             while pkg.has_part(&path) { path.push('_'); }
             pkg.set_part(&path, format!(r#"<worksheet xmlns="{NS}"><sheetData/></worksheet>"#).into_bytes())?;
-            rel.target = path.strip_prefix("xl/").unwrap().to_owned();
+            rel.target = path.strip_prefix("xl/").unwrap_or(&path).to_owned();
             rel.rel_type = format!("{REL}/worksheet");
             replaced = true;
         }
@@ -209,13 +241,14 @@ pub(super) fn freeze_panes(pkg: &mut Package, part: &str, row: u32, column: u32,
         bytes = xml::apply_checked(&bytes, vec![edit])?;
     }
     let doc = document(&bytes)?;
-    let views = child(doc.root_element(), "sheetViews").unwrap();
+    let views = child(doc.root_element(), "sheetViews").ok_or_else(|| invalid("missing sheetViews"))?;
     if child(views, "sheetView").is_none() {
         let edit = xml::insert_child(&bytes, &views.range(), None, &format!(r#"<sheetView xmlns="{NS}" workbookViewId="0"/>"#))?;
         bytes = xml::apply_checked(&bytes, vec![edit])?;
     }
     let doc = document(&bytes)?;
-    let view = child(child(doc.root_element(), "sheetViews").unwrap(), "sheetView").unwrap();
+    let views = child(doc.root_element(), "sheetViews").ok_or_else(|| invalid("missing sheetViews"))?;
+    let view = child(views, "sheetView").ok_or_else(|| invalid("missing sheetView"))?;
     let split = row > view_row || column > view_column;
     let plain = view.children().any(|n| n.has_tag_name((NS, "selection")) && n.attribute("pane").is_none());
     // Unfreezing keeps the active cell of the pane that was active (Excel: freeze at B3, unfreeze -> selection B3).
@@ -442,7 +475,7 @@ fn cell_value(input: &str) -> DltResult<(&'static str, String)> {
         if formula.trim().is_empty() || formula.encode_utf16().count() > 8192 {
             return Err(invalid("invalid formula length"));
         }
-        return Ok(("n", format!(r#"<f xmlns="{NS}">{}</f>"#, xml::escape_text(formula)?)));
+        return Ok(("n", format!(r#"<f xmlns="{NS}">{}</f>"#, xml::escape_text(&crate::xlfn::with_prefixes(formula))?)));
     }
     if input.is_empty() {
         return Ok(("n", String::new()));
@@ -526,7 +559,7 @@ pub(super) fn set_cell(pkg: &Package, part: &str, addr: &str, row: i32, col: i32
             }
         }
         if let Some(c) = current {
-            if input.strip_prefix('=').is_some_and(|f| child(c, "f").is_some_and(|old| old.attribute("t").is_none() && old.text() == Some(f))) {
+            if input.strip_prefix('=').is_some_and(|f| child(c, "f").is_some_and(|old| old.attribute("t").is_none() && old.text() == Some(crate::xlfn::with_prefixes(f).as_str()))) {
                 return Ok(bytes.to_vec());
             }
             if c.attribute("cm").is_some()

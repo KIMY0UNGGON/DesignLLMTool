@@ -11,7 +11,7 @@
 use super::{capability_report, html, paths, validate_project};
 use crate::canvas::model::into_result;
 use crate::canvas::tokens::validate_definition;
-use crate::common::{css_px, fail, invalid, EMU_PER_CSS_PX};
+use crate::common::{css_px, css_string, fail, invalid, CSS_STRING_ESCAPES, EMU_PER_CSS_PX};
 use designllm_contracts::{
     sha256, Artifact, ArtifactBody, DesignSystemRef, DltError, DltResult, ErrorCode, PreparedChange, TokenDef, TokenValues,
     WebDocument, WebFile,
@@ -32,10 +32,9 @@ const BLOCK_CLOSE: &str = "}";
 const TOP_INDENT: &str = "  ";
 const MEDIA_INDENT: &str = "    ";
 const PROPERTY_PREFIX: &str = "--dl-";
-/// A quoted font family ends with this fallback. The generator writes the characters listed in `FAMILY_ESCAPES` as CSS escapes,
-/// and the body reader accepts exactly these spellings.
+/// A quoted font family ends with this fallback. The generator writes the characters listed in `CSS_STRING_ESCAPES` as CSS
+/// escapes (`css_string`), and the body reader accepts exactly these spellings.
 const FAMILY_TAIL: &str = "\", sans-serif";
-const FAMILY_ESCAPES: [(char, &str); 4] = [('\\', "\\\\"), ('"', "\\\""), ('<', "\\3C "), ('>', "\\3E ")];
 
 /// Token ids become CSS property names: non-empty, lower-case ASCII letters, digits and `-` only.
 fn valid_css_name(id: &str) -> bool {
@@ -60,7 +59,7 @@ fn generated_body(content: &str) -> Result<&str, Origin> {
         .strip_prefix(HEADER_START)
         .and_then(|rest| rest.strip_suffix(HEADER_END))
         .ok_or(Origin::Foreign)?;
-    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+    if !designllm_contracts::is_sha256_hex(hex) {
         return Err(Origin::Foreign);
     }
     if sha256(body.as_bytes()) == hex && is_generator_layout(body) {
@@ -129,16 +128,7 @@ fn css_family(name: &str) -> DltResult<String> {
     if name.chars().any(char::is_control) {
         return Err(invalid("WEB_TOKEN_FONT", "font family token values must not contain control characters"));
     }
-    let mut out = String::with_capacity(name.len() + 16);
-    out.push('"');
-    for ch in name.chars() {
-        match FAMILY_ESCAPES.iter().find(|(text, _)| *text == ch) {
-            Some((_, escape)) => out.push_str(escape),
-            None => out.push(ch),
-        }
-    }
-    out.push_str(FAMILY_TAIL);
-    Ok(out)
+    Ok(format!("\"{}{FAMILY_TAIL}", css_string(name)))
 }
 
 /// The generated file's project path: the entry's folder plus the fixed name.
@@ -443,11 +433,11 @@ fn unescape_family(inner: &str) -> Option<String> {
     let mut out = String::with_capacity(inner.len());
     let mut rest = inner;
     while let Some(ch) = rest.chars().next() {
-        let escape = FAMILY_ESCAPES.iter().find(|(_, escape)| rest.starts_with(*escape)).copied();
+        let escape = CSS_STRING_ESCAPES.iter().find(|(_, escape)| rest.starts_with(*escape)).copied();
         if let Some((text, escape)) = escape {
             out.push(text);
             rest = &rest[escape.len()..];
-        } else if ch.is_control() || FAMILY_ESCAPES.iter().any(|(text, _)| *text == ch) {
+        } else if ch.is_control() || CSS_STRING_ESCAPES.iter().any(|(text, _)| *text == ch) {
             return None;
         } else {
             out.push(ch);
@@ -537,6 +527,8 @@ mod tests {
         let hostile = css_family("A\"B\\C</style>").unwrap();
         assert_eq!(hostile, "\"A\\\"B\\\\C\\3C /style\\3E \", sans-serif");
         assert!(!hostile.to_ascii_lowercase().contains("</style"));
+        assert_eq!(family_name(&hostile).as_deref(), Some("A\"B\\C</style>"), "the reader takes the shared escapes back");
+        assert_eq!(family_name("\"A\\A B\", sans-serif"), None, "a control escape is not a spelling the generator writes");
         assert!(css_family("tab\there").is_err());
     }
 

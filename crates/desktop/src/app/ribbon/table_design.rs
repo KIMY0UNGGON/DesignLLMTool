@@ -6,6 +6,7 @@ use super::*;
 use crate::app::workbook::table_tools;
 use crate::app::workbook::x5g::a1_range;
 use crate::theme;
+use crate::widgets::parse_color;
 use designllm_workbook_render::{builtin, TableStyleSpec};
 use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
@@ -102,41 +103,31 @@ fn paint_thumbnail(painter: &egui::Painter, rect: Rect, spec: &TableStyleSpec) {
     painter.rect_filled(rect, CornerRadius::ZERO, Color32::WHITE);
     let row_height = rect.height() / 4.0;
     let row = |index: usize| Rect::from_min_size(pos2(rect.left(), rect.top() + row_height * index as f32), vec2(rect.width(), row_height));
-    if let Some(fill) = spec.header_fill.and_then(hex) {
+    if let Some(fill) = spec.header_fill.and_then(parse_color) {
         painter.rect_filled(row(0), CornerRadius::ZERO, fill);
     }
     for index in 1..4 {
         let fill = if index % 2 == 1 { spec.band1_fill } else { spec.band2_fill };
-        if let Some(fill) = fill.and_then(hex) {
+        if let Some(fill) = fill.and_then(parse_color) {
             painter.rect_filled(row(index), CornerRadius::ZERO, fill);
         }
     }
     for index in 0..4 {
         let text = if index == 0 { spec.header_font_color } else { spec.whole_font_color };
         let bar = Rect::from_min_size(pos2(rect.left() + rect.width() * 0.14, row(index).center().y - 1.0), vec2(rect.width() * 0.6, 2.0));
-        painter.rect_filled(bar, CornerRadius::ZERO, text.and_then(hex).unwrap_or(Color32::BLACK));
+        painter.rect_filled(bar, CornerRadius::ZERO, text.and_then(parse_color).unwrap_or(Color32::BLACK));
     }
-    if let Some(colour) = spec.header_bottom_border.and_then(hex) {
+    if let Some(colour) = spec.header_bottom_border.and_then(parse_color) {
         painter.line_segment([row(1).left_top(), row(1).right_top()], Stroke::new(1.0, colour));
     }
-    if let Some(colour) = spec.body_horizontal_border.and_then(hex) {
+    if let Some(colour) = spec.body_horizontal_border.and_then(parse_color) {
         for index in 2..4 {
             painter.line_segment([row(index).left_top(), row(index).right_top()], Stroke::new(1.0, colour));
         }
     }
-    if let Some(colour) = spec.border_outer.and_then(hex) {
+    if let Some(colour) = spec.border_outer.and_then(parse_color) {
         painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(1.0, colour), StrokeKind::Inside);
     }
-}
-
-/// A `#RRGGBB` colour code as a colour.
-fn hex(value: &str) -> Option<Color32> {
-    let digits = value.strip_prefix('#')?;
-    if digits.len() != 6 {
-        return None;
-    }
-    let number = u32::from_str_radix(digits, 16).ok()?;
-    Some(Color32::from_rgb((number >> 16) as u8, (number >> 8) as u8, number as u8))
 }
 
 #[cfg(test)]
@@ -145,9 +136,8 @@ mod tests {
 
     #[test]
     fn x5g_table_colour_codes_parse_as_rgb() {
-        assert_eq!(hex("#4472C4"), Some(Color32::from_rgb(0x44, 0x72, 0xC4)));
-        assert_eq!(hex("4472C4"), None);
-        assert_eq!(hex("#4472C"), None);
+        assert_eq!(parse_color("#4472C4"), Some(Color32::from_rgb(0x44, 0x72, 0xC4)));
+        assert_eq!(parse_color("#4472C"), None);
     }
 
     #[test]

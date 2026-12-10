@@ -155,7 +155,7 @@ impl Workspace {
         let asker = match job {
             Some(job) => {
                 let artifact_id = store::job_row(&self.conn, &job.job_id)?.artifact_id;
-                store::check_job_write(&self.conn, job, &artifact_id, &BTreeSet::new())?;
+                crate::jobs::check_job_write(&self.conn, job, &artifact_id, &BTreeSet::new())?;
                 Some(job.clone())
             }
             None => None,
@@ -243,7 +243,7 @@ impl Workspace {
         for (job_id, attempt_id) in attempts {
             let live = store::job_row(&self.conn, &job_id).is_ok_and(|row| {
                 let attempt = JobRef { job_id: job_id.clone(), attempt_id: attempt_id.clone() };
-                store::check_job_write(&self.conn, &attempt, &row.artifact_id, &BTreeSet::new()).is_ok()
+                crate::jobs::check_job_write(&self.conn, &attempt, &row.artifact_id, &BTreeSet::new()).is_ok()
             });
             if !live { self.job_template_previews.remove(&(job_id, attempt_id)); }
         }

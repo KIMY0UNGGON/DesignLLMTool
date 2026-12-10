@@ -248,7 +248,8 @@ pub fn parts_of(tree: &Tree<'_>, node: Node<'_, '_>, rank_of: fn(&str) -> Option
 
 /// Sets a known child. The first existing child with this key is replaced in place and any further
 /// duplicates are dropped. A missing child is inserted before the first known child whose rank is
-/// greater; unknown children never move.
+/// greater, or else right after the last known child, so it stays ahead of the extension children
+/// (`w14:*`, `mc:AlternateContent`) that end the list. Unknown children never move.
 pub fn set_part(parts: &mut Vec<Part>, key: &str, rank: u32, bytes: Vec<u8>) {
     let mut pending = Some(bytes);
     let mut out: Vec<Part> = Vec::with_capacity(parts.len() + 1);
@@ -262,7 +263,11 @@ pub fn set_part(parts: &mut Vec<Part>, key: &str, rank: u32, bytes: Vec<u8>) {
         }
     }
     if let Some(b) = pending {
-        let position = out.iter().position(|p| p.rank != u32::MAX && p.rank > rank).unwrap_or(out.len());
+        let known = |p: &Part| p.rank != u32::MAX;
+        let position = out
+            .iter()
+            .position(|p| known(p) && p.rank > rank)
+            .unwrap_or_else(|| out.iter().rposition(known).map_or(0, |last| last + 1));
         out.insert(position, Part { key: key.to_string(), rank, bytes: b });
     }
     *parts = out;
@@ -386,6 +391,26 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "<w:pPr><x:ext/><w:spacing w:after=\"0\"/><w:jc w:val=\"center\"/></w:pPr>"
         );
+    }
+
+    #[test]
+    fn a_new_child_goes_before_trailing_extensions_and_revision_records() {
+        let rank = |key: &str| crate::props::rpr_rank(key).unwrap();
+        let part = |key: &str, rank: u32| Part { key: key.into(), rank, bytes: format!("<{key}/>").into_bytes() };
+        let keys = |parts: &[Part]| parts.iter().map(|p| p.key.clone()).collect::<Vec<_>>();
+
+        let mut parts = vec![part("w:b", rank("w:b")), part("w14:ligatures", u32::MAX)];
+        set_part(&mut parts, "w:sz", rank("w:sz"), b"<w:sz w:val=\"24\"/>".to_vec());
+        assert_eq!(keys(&parts), ["w:b", "w:sz", "w14:ligatures"]);
+
+        let mut parts = vec![part("w14:ligatures", u32::MAX)];
+        set_part(&mut parts, "w:i", rank("w:i"), b"<w:i/>".to_vec());
+        assert_eq!(keys(&parts), ["w:i", "w14:ligatures"]);
+
+        // CT_RPr ends with the revision record of the old properties.
+        let mut parts = vec![part("w:b", rank("w:b")), part("w:rPrChange", rank("w:rPrChange"))];
+        set_part(&mut parts, "w:lang", rank("w:lang"), b"<w:lang w:val=\"en-US\"/>".to_vec());
+        assert_eq!(keys(&parts), ["w:b", "w:lang", "w:rPrChange"]);
     }
 
     #[test]

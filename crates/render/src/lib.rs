@@ -9,6 +9,7 @@
 //!   Editability::Objects), `svg-outline` (one page, glyph paths, `text_outlined`,
 //!   Editability::Vector), `pdf` (all pages, embedded subset fonts, Editability::Vector).
 //! - Queries take page EMU; core validates snapshot ids and view transforms first.
+pub mod content_icons;
 mod effects;
 mod encode;
 mod fonts;
@@ -76,8 +77,8 @@ pub struct RendererOptions {
 }
 impl Default for RendererOptions { fn default() -> Self { Self { system_fonts: true } } }
 
-/// Shaping inputs: text, family, size, weight, italic, letter spacing, line height.
-type ShapeKey = (String, String, i64, u16, bool, Option<i64>, Option<u32>);
+/// Shaping inputs: text, family, east-asia family, size, weight, italic, letter spacing, line height.
+type ShapeKey = (String, String, Option<String>, i64, u16, bool, Option<i64>, Option<u32>);
 const SHAPE_CACHE_LIMIT: usize = 50_000;
 
 pub(crate) fn requested_font_weight(style: &Style) -> u16 {
@@ -183,7 +184,16 @@ fn scene_diags(scene: &RenderScene) -> encode::Diags {
 impl RenderProvider for Renderer {
     fn shape_text(&self, text: &str, style: &Style) -> DltResult<ShapedText> {
         v12::validate_font_weight(style)?;
-        let key: ShapeKey = (text.to_string(), style.font_family.clone(), style.font_size, requested_font_weight(style), style.italic, style.letter_spacing, style.line_height_milli);
+        let key: ShapeKey = (
+            text.to_string(),
+            style.font_family.clone(),
+            style.east_asia_family.clone(),
+            style.font_size,
+            requested_font_weight(style),
+            style.italic,
+            style.letter_spacing,
+            style.line_height_milli,
+        );
         if let Some(hit) = self.cache.lock().ok().and_then(|c| c.get(&key).cloned()) { return Ok(hit); }
         let shaped = shape::shape(&self.book, text, style)?;
         if let Ok(mut cache) = self.cache.lock() {
@@ -373,6 +383,20 @@ mod turn_tests {
         assert!(text.contains("translate(") && text.contains("feGaussianBlur"), "the shadow is a blurred path moved by its offset: {text}");
         let pdf = renderer.encode_region(&path_scene(None), "pdf", &profile, None, &NoAssets).expect("pdf draws a path shadow").bytes;
         assert!(pdf.starts_with(b"%PDF"), "a PDF is written");
+    }
+
+    #[test]
+    fn a_pdf_shadow_is_one_colour_pixel_under_its_soft_mask() {
+        let pdf = renderer().encode_region(&scene(None), "pdf", &RenderProfile::default(), None, &NoAssets).unwrap().bytes;
+        let doc = lopdf::Document::load_mem(&pdf).expect("the PDF parses");
+        let images: Vec<&lopdf::Dictionary> =
+            doc.objects.values().filter_map(|object| object.as_stream().ok()).map(|stream| &stream.dict).filter(|dict| dict.get(b"SMask").is_ok()).collect();
+        assert_eq!(images.len(), 1, "one shadow image");
+        let size = |dict: &lopdf::Dictionary| (dict.get(b"Width").unwrap().as_i64().unwrap(), dict.get(b"Height").unwrap().as_i64().unwrap());
+        assert_eq!(size(images[0]), (1, 1), "the colour is a single pixel");
+        let mask = doc.get_object(images[0].get(b"SMask").unwrap().as_reference().unwrap()).unwrap().as_stream().unwrap();
+        let (width, height) = size(&mask.dict);
+        assert!(width > 100 && height > 50, "the mask keeps the shadow's raster: {width} x {height}");
     }
 
     #[test]

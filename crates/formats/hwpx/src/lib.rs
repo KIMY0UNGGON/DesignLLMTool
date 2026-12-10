@@ -172,6 +172,16 @@ impl EngineAdapter for HwpxEngine {
     }
 
     fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        let mut diagnostics = self.validate_blocking(artifact, context);
+        if let Ok(doc) = body(artifact) {
+            if !diagnostics.iter().any(|d| d.blocking) {
+                diagnostics.extend(designllm_quality::flow_quality_warnings(doc));
+            }
+        }
+        diagnostics
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
         match self.encode_native(artifact, context) {
             Err(error) => error_diagnostics(error),
             Ok(output) => {

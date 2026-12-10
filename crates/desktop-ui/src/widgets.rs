@@ -808,14 +808,26 @@ pub fn inline_edit(
         .show(ui)
 }
 
-/// Parses `#RRGGBB` (the `#` is optional).
+/// The channels of a hex colour, straight alpha: `#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA` (the `#` optional, white space
+/// around ignored; alpha 255 when absent), the forms the renderer paints (`contracts::color`). The window reads every hex
+/// colour here, so a short form is never read as six digits (`#FFF` is white, not `#000FFF`). Only ASCII hex digits
+/// count: a sign or other text is refused.
+pub fn hex_rgba(text: &str) -> Option<[u8; 4]> {
+    let text = text.trim();
+    let colour = designllm_contracts::color::parse_hex_digits(text.strip_prefix('#').unwrap_or(text))?;
+    Some([colour.r, colour.g, colour.b, colour.a])
+}
+
+/// A hex colour in any form `hex_rgba` reads, to paint.
+pub fn parse_color(text: &str) -> Option<Color32> {
+    hex_rgba(text).map(|[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a))
+}
+
+/// `#RRGGBB` only (the `#` optional): the form colour fields take and documents store, so a field that checks its text here
+/// sends six digits.
 pub fn parse_hex(text: &str) -> Option<Color32> {
-    let digits = text.trim().trim_start_matches('#');
-    if digits.len() != 6 || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let value = u32::from_str_radix(digits, 16).ok()?;
-    Some(Color32::from_rgb((value >> 16) as u8, (value >> 8) as u8, value as u8))
+    let text = text.trim();
+    (text.strip_prefix('#').unwrap_or(text).len() == 6).then(|| parse_color(text)).flatten()
 }
 
 /// `#RRGGBB` in upper case.
@@ -1571,7 +1583,21 @@ mod tests {
         assert_eq!(parse_hex("1E7F4F"), Some(Color32::from_rgb(0x1e, 0x7f, 0x4f)));
         assert_eq!(parse_hex("#12345"), None);
         assert_eq!(parse_hex("#GG0000"), None);
+        assert_eq!(parse_hex("#FFF"), None, "a field takes six digits");
         assert_eq!(normalise_hex("#1e7f4f"), "#1E7F4F");
+    }
+
+    #[test]
+    fn every_hex_form_is_read_by_its_digits() {
+        assert_eq!(hex_rgba("#FFF"), Some([255, 255, 255, 255]), "a short form is not six digits");
+        assert_eq!(hex_rgba(" 1e7f4f "), Some([0x1e, 0x7f, 0x4f, 255]));
+        assert_eq!(hex_rgba("#1E7F4F80"), Some([0x1e, 0x7f, 0x4f, 0x80]));
+        assert_eq!(parse_color("#f00"), Some(Color32::RED));
+        assert_eq!(parse_color("#00000000"), Some(Color32::TRANSPARENT));
+        assert_eq!(hex_rgba("#F008"), Some([255, 0, 0, 0x88]), "the short form with alpha, as the renderer reads it");
+        for bad in ["", "#", "#12", "#12345", "#1234567", "#+1+2+3", "#GG0000", "#abc€", "##FFFFFF"] {
+            assert_eq!(hex_rgba(bad), None, "{bad}");
+        }
     }
 
     fn screen_input(events: Vec<egui::Event>) -> egui::RawInput {

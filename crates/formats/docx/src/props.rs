@@ -162,6 +162,9 @@ pub struct ParaProps {
     /// `w:numPr`: the list (`w:numId`; 0 is no list) and the level (`w:ilvl`, 0 when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num: Option<(u32, u8)>,
+    /// `w:outlineLvl`: 0-based outline level (0 = Heading 1 .. 5 = Heading 6, 9 = body). Read-only metadata.
+    #[serde(skip)]
+    pub outline_lvl: Option<u8>,
 }
 
 fn align_model(val: &str) -> Option<&'static str> {
@@ -233,6 +236,12 @@ impl ParaProps {
                 };
             } else if is_w(child, "pageBreakBefore") {
                 out.page_break_before = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "outlineLvl") {
+                if let Some(lvl) = w_attr(child, "val").and_then(units::parse_int) {
+                    if (0..=9).contains(&lvl) {
+                        out.outline_lvl = Some(lvl as u8);
+                    }
+                }
             }
         }
         out
@@ -278,7 +287,7 @@ pub fn rpr_rank(key: &str) -> Option<u32> {
         "w:outline", "w:shadow", "w:emboss", "w:imprint", "w:noProof", "w:snapToGrid", "w:vanish", "w:webHidden",
         "w:color", "w:spacing", "w:w", "w:kern", "w:position", "w:sz", "w:szCs", "w:highlight", "w:u", "w:effect",
         "w:bdr", "w:shd", "w:fitText", "w:vertAlign", "w:rtl", "w:cs", "w:em", "w:lang", "w:eastAsianLayout",
-        "w:specVanish", "w:oMath",
+        "w:specVanish", "w:oMath", "w:rPrChange",
     ];
     ORDER.iter().position(|k| *k == key).map(|p| p as u32 + 1)
 }

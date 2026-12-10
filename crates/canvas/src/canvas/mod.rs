@@ -255,8 +255,8 @@ fn video_static_export_diagnostics(doc: &CanvasDocument, scene: &RenderScene) ->
     diagnostics
 }
 
-/// Structural, figure-link, asset, and layout diagnostics for a document. Blocking entries mean the document is invalid.
-fn check(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>) -> Vec<Diagnostic> {
+/// Structural, figure-link, and asset diagnostics without running layout or non-blocking design lints.
+fn check_structural(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>) -> Vec<Diagnostic> {
     let mut diagnostics = model::validate_document(doc);
     if model::any_blocking(&diagnostics) {
         return diagnostics;
@@ -301,6 +301,12 @@ fn check(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>
         return diagnostics;
     }
     diagnostics.extend(video_asset_diagnostics(doc, context.assets));
+    diagnostics
+}
+
+/// Structural, figure-link, asset, and layout diagnostics for a document. Blocking entries mean the document is invalid.
+fn check_inner(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>, include_warnings: bool) -> Vec<Diagnostic> {
+    let mut diagnostics = check_structural(doc, links, context);
     if model::any_blocking(&diagnostics) {
         return diagnostics;
     }
@@ -309,11 +315,15 @@ fn check(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>
             let frames = out.frames.clone();
             match scene_of(out) {
                 Ok(scene) => {
-                    // The template rules run on the laid-out document as warnings: an edit is never refused by them.
-                    // v1.1 documents keep their validate and change outputs byte for byte: the warnings come only with v1.2 values.
-                    let warnings = if native::uses_v12(doc) { templates::design_warnings(doc, &scene, &frames) } else { Vec::new() };
-                    diagnostics.extend(scene.diagnostics);
-                    diagnostics.extend(warnings);
+                    if include_warnings {
+                        // The template and design-quality rules run on every laid-out Canvas document as non-blocking warnings
+                        // regardless of whether v1.2 fields are used, closing the v1.1 quality bypass.
+                        let warnings = templates::design_warnings(doc, &scene, &frames);
+                        diagnostics.extend(scene.diagnostics);
+                        diagnostics.extend(warnings);
+                    } else {
+                        diagnostics.extend(scene.diagnostics.into_iter().filter(|d| d.blocking));
+                    }
                 }
                 Err(err) => diagnostics.push(blocking("LAYOUT", err.message, None)),
             }
@@ -321,6 +331,10 @@ fn check(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>
         Err(err) => diagnostics.push(blocking("LAYOUT", err.message, None)),
     }
     diagnostics
+}
+
+fn check(doc: &CanvasDocument, links: &[FigureLink], context: &EngineContext<'_>) -> Vec<Diagnostic> {
+    check_inner(doc, links, context, true)
 }
 
 /// The page-tree node with this id, and the index of its page.
@@ -661,7 +675,6 @@ impl EngineAdapter for CanvasEngine {
         guard::check_document(&doc)?;
         model::into_result(model::validate_document(&doc))?;
         model::into_result(tokens::validate_artifact_state(&artifact))?;
-        model::into_result(tokens::validate_artifact_state(&artifact))?;
         native::restore_assets(&decoded.assets, context.assets)?;
         let diagnostics = check(&doc, &artifact.figure_links, context);
         model::into_result(diagnostics.clone())?;
@@ -824,7 +837,7 @@ impl EngineAdapter for CanvasEngine {
         next.body = ArtifactBody::Canvas(working);
         next.figure_links = links;
         next.capabilities = capability_report();
-        let mut diagnostics = check(canvas_doc(&next)?, &next.figure_links, context);
+        let mut diagnostics = check_structural(canvas_doc(&next)?, &next.figure_links, context);
         diagnostics.extend(tokens::validate_artifact_state(&next));
         diagnostics.extend(component_diagnostics);
         let diagnostics = model::into_result(diagnostics)?;
@@ -839,6 +852,18 @@ impl EngineAdapter for CanvasEngine {
                 diagnostics.extend(check(doc, &artifact.figure_links, context));
                 diagnostics.extend(tokens::validate_artifact_state(artifact));
                 diagnostics
+            }
+            Err(err) => err.diagnostics,
+        }
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        match canvas_doc(artifact) {
+            Ok(doc) => {
+                let mut diagnostics = guard::document_diagnostics(doc);
+                diagnostics.extend(check_inner(doc, &artifact.figure_links, context, false));
+                diagnostics.extend(tokens::validate_artifact_state(artifact));
+                diagnostics.into_iter().filter(|d| d.blocking).collect()
             }
             Err(err) => err.diagnostics,
         }

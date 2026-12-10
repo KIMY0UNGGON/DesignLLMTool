@@ -1,5 +1,5 @@
 use designllm_contracts::{design_themes::DesignThemeEntry, new_id, ArtifactKind, Intent};
-use eframe::egui::{self, Color32, Sense, Ui, Vec2};
+use eframe::egui::{self, Sense, Ui, Vec2};
 use serde_json::{json, Value};
 
 use super::{properties::section_head, DesktopApp, PendingAction};
@@ -90,11 +90,9 @@ impl DesktopApp {
             ui.label(crate::i18n::tr(&entry.summary));
             if !entry.tags.is_empty() { ui.label(crate::i18n::tr(&entry.tags.join(" · "))); }
             ui.horizontal_wrapped(|ui| {
-                for color in entry.colors.values() {
-                    if let Ok(rgb) = u32::from_str_radix(color.trim_start_matches('#'), 16) {
-                        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        ui.painter().rect_filled(rect, 2.0, Color32::from_rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
-                    }
+                for color in entry.colors.values().filter_map(|color| widgets::parse_color(color)) {
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 2.0, color);
                 }
                 if widgets::labeled_button(ui, palette, None, "적용", false).clicked() { selected = Some(entry.clone()); }
             });

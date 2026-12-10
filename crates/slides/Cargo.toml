@@ -8,14 +8,15 @@ description = "Slides engine: native PPTX-backed pages, text, shapes, pictures, 
 
 [dependencies]
 designllm-contracts.workspace = true
+designllm-quality.workspace = true
 designllm-package.workspace = true
 designllm-pptx.workspace = true
 designllm-xlsx.workspace = true
 designllm-drawingml-chart = { path = "../drawingml-chart" }
 roxmltree = "0.21.2"
 rhwp-ooxml-chart = "=0.1.0"
-resvg = { version = "=0.45.1", default-features = false, features = ["text"] }
-tiny-skia = { version = "=0.11.4", features = ["png-format"] }
+resvg = { version = "=0.47.0", default-features = false, features = ["text"] }
+tiny-skia = { version = "=0.12.0", features = ["png-format"] }
 # Shaping, and font-name matching (`face_matches_family`), as the flow and canvas engines use it.
 designllm-render.workspace = true
 serde.workspace = true

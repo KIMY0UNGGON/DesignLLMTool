@@ -142,10 +142,10 @@ pub(super) fn open_file(path: &Path, write: bool, strict: bool) -> DltResult<Fil
         use std::os::windows::fs::OpenOptionsExt;
         options.share_mode(0x1 | 0x2 | 0x4).custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK); // also refuse a swapped FIFO
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK); // also refuse a swapped FIFO on Linux and macOS
     }
     let file = options.open(path).map_err(path_error)?;
     let meta = file.metadata()?;
@@ -182,7 +182,20 @@ pub(super) fn canonical_file(path: &Path, strict: bool) -> Option<PathBuf> {
         let guard = open_file(&leaf, false, true).ok()?;
         fs::read_link(format!("/proc/self/fd/{}", guard.as_raw_fd())).ok()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{CStr, OsString};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStringExt;
+        let guard = open_file(&leaf, false, true).ok()?;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        if unsafe { libc::fcntl(guard.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        let cstr = CStr::from_bytes_until_nul(&buf).ok()?;
+        Some(PathBuf::from(OsString::from_vec(cstr.to_bytes().to_vec())))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         file_metadata(&leaf, true).ok()??;
         fs::canonicalize(leaf).ok()

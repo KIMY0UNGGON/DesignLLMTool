@@ -14,10 +14,6 @@ designllm-bridge.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-[dev-dependencies]
-# Test-only: decoding image content returned by the MCP bridge. Same pinned version as the bridge.
-base64 = "=0.22.1"
-
 # Test-only helper executable (mock agent, MCP bridge, host, and a CLI client for the integration tests).
 # It is not a product binary: root's application provides the product CLI. Do not package it.
 [[bin]]

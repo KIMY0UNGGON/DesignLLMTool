@@ -197,30 +197,13 @@ pub(super) fn update(path: &Path, change: impl FnOnce(&mut GuiSettings)) -> std:
     Ok(moved)
 }
 
-/// Writes `text` through a temporary file, synced before it takes the place of the old file: a crash leaves the old file
-/// or the new one, never half a file. The temporary file has a name of its own (two windows writing the same file never share
-/// one), and it is removed when the write fails.
+/// Writes `text` atomically (`designllm_fsx::write_atomic`): a crash leaves the old file or the new one, never half a
+/// file, and two windows writing the same file never share a temporary file.
 pub(super) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
-    let temporary = path.with_file_name(format!("{name}.{}.tmp", designllm_contracts::new_id()));
-    let result = write_then_replace(&temporary, path, text);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-fn write_then_replace(temporary: &Path, path: &Path, text: &str) -> std::io::Result<()> {
-    {
-        // A new file only: an existing one is never written through, and the handle is closed before the rename.
-        let mut file = std::fs::File::create_new(temporary)?;
-        std::io::Write::write_all(&mut file, text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(temporary, path)
+    designllm_fsx::write_atomic(path, text.as_bytes())
 }
 
 /// Writes the settings through a temporary file, so a crash never leaves half a file.

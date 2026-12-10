@@ -83,7 +83,7 @@ impl DesktopApp {
     fn menu_item(&mut self, ui: &mut Ui, label: &str, id: &str, args: serde_json::Value, enabled: bool) {
         if ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label))).clicked() {
             self.invoke_ui(id, args);
-            ui.close_menu();
+            ui.close();
         }
     }
 

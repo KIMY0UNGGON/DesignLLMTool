@@ -65,8 +65,11 @@ pub(crate) fn write_zip(entries: &[(String, Vec<u8>)]) -> DltResult<Vec<u8>> {
         };
         let (method, payload): (u16, &[u8]) =
             if deflated.len() < data.len() { (8, &deflated) } else { (0, data) };
-        let offset = out.len() as u32;
+        let offset = u32::try_from(out.len()).map_err(|_| fail(ErrorCode::InvalidArgument, "ZIP_TOO_LARGE", "archive exceeds ZIP32 offset limit"))?;
         let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| fail(ErrorCode::InvalidArgument, "ZIP_NAME", "entry name exceeds ZIP32 length limit"))?;
+        let payload_len = u32::try_from(payload.len()).map_err(|_| fail(ErrorCode::InvalidArgument, "ZIP_TOO_LARGE", "compressed entry exceeds ZIP32 limit"))?;
+        let data_len = u32::try_from(data.len()).map_err(|_| fail(ErrorCode::InvalidArgument, "ZIP_TOO_LARGE", "entry exceeds ZIP32 limit"))?;
         out.extend_from_slice(&SIG_LOCAL.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
@@ -74,9 +77,9 @@ pub(crate) fn write_zip(entries: &[(String, Vec<u8>)]) -> DltResult<Vec<u8>> {
         out.extend_from_slice(&DOS_TIME.to_le_bytes());
         out.extend_from_slice(&DOS_DATE.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&payload_len.to_le_bytes());
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name_bytes);
         out.extend_from_slice(payload);
@@ -89,9 +92,9 @@ pub(crate) fn write_zip(entries: &[(String, Vec<u8>)]) -> DltResult<Vec<u8>> {
         central.extend_from_slice(&DOS_TIME.to_le_bytes());
         central.extend_from_slice(&DOS_DATE.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&payload_len.to_le_bytes());
+        central.extend_from_slice(&data_len.to_le_bytes());
+        central.extend_from_slice(&name_len.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra
         central.extend_from_slice(&0u16.to_le_bytes()); // comment
         central.extend_from_slice(&0u16.to_le_bytes()); // disk
@@ -137,6 +140,7 @@ pub(crate) fn read_zip(bytes: &[u8]) -> DltResult<Vec<(String, Vec<u8>)>> {
 
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
+    let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     let mut total: u64 = 0;
     let mut pos = cd_offset;
     for _ in 0..count {
@@ -172,15 +176,35 @@ pub(crate) fn read_zip(bytes: &[u8]) -> DltResult<Vec<(String, Vec<u8>)>> {
         if name.ends_with('/') {
             continue;
         }
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
+            || name.split('/').any(|seg| seg == ".." || seg == ".")
+        {
+            return Err(invalid("ZIP_NAME", format!("entry {name} contains a disallowed path segment")));
+        }
         if !seen.insert(name.clone()) {
             return Err(invalid("ZIP_DUPLICATE", format!("entry {name} appears more than once")));
         }
         if u64::from(uncomp_size) > MAX_ENTRY_BYTES {
             return Err(fail(ErrorCode::InvalidArgument, "ZIP_ENTRY_TOO_LARGE", format!("entry {name} is too large")));
         }
-        total += u64::from(uncomp_size);
+        total = total.saturating_add(u64::from(uncomp_size));
         if total > MAX_TOTAL_BYTES {
             return Err(fail(ErrorCode::InvalidArgument, "ZIP_TOTAL_TOO_LARGE", "archive expands beyond the limit"));
+        }
+        const MAX_RATIO: u64 = 1000;
+        const RATIO_MIN_BYTES: u64 = 64 * 1024;
+        if u64::from(uncomp_size) >= RATIO_MIN_BYTES
+            && u128::from(u64::from(uncomp_size)) > u128::from(u64::from(comp_size).max(1)) * u128::from(MAX_RATIO)
+        {
+            return Err(fail(ErrorCode::InvalidArgument, "ZIP_RATIO", format!("entry {name} exceeds maximum compression ratio")));
+        }
+        if total >= RATIO_MIN_BYTES
+            && u128::from(total) > u128::from((bytes.len() as u64).max(1)) * u128::from(MAX_RATIO)
+        {
+            return Err(fail(ErrorCode::InvalidArgument, "ZIP_RATIO", "archive exceeds maximum aggregate compression ratio"));
         }
 
         if le32(bytes, local_offset)? != SIG_LOCAL {
@@ -188,10 +212,18 @@ pub(crate) fn read_zip(bytes: &[u8]) -> DltResult<Vec<(String, Vec<u8>)>> {
         }
         let local_name_len = le16(bytes, local_offset + 26)? as usize;
         let local_extra_len = le16(bytes, local_offset + 28)? as usize;
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_start = local_offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| invalid("ZIP_TRUNCATED", format!("entry {name} header offset overflow")))?;
+        let data_end = data_start
+            .checked_add(comp_size as usize)
+            .ok_or_else(|| invalid("ZIP_TRUNCATED", format!("entry {name} data offset overflow")))?;
         let raw = bytes
-            .get(data_start..data_start + comp_size as usize)
+            .get(data_start..data_end)
             .ok_or_else(|| invalid("ZIP_TRUNCATED", format!("entry {name} data is truncated")))?;
+        spans.push(local_offset..data_end);
         let data = match method {
             0 => raw.to_vec(),
             8 => {
@@ -215,6 +247,10 @@ pub(crate) fn read_zip(bytes: &[u8]) -> DltResult<Vec<(String, Vec<u8>)>> {
             return Err(invalid("ZIP_CRC", format!("entry {name} fails its CRC-32 check")));
         }
         out.push((name, data));
+    }
+    spans.sort_unstable_by_key(|s| s.start);
+    if spans.windows(2).any(|w| w[0].end > w[1].start) {
+        return Err(invalid("ZIP_OVERLAP", "archive entries overlap"));
     }
     if out.len() > MAX_ENTRIES {
         return Err(invalid("ZIP_TOO_MANY_ENTRIES", format!("archive has more than {MAX_ENTRIES} entries")));

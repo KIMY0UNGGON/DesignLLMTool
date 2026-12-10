@@ -76,10 +76,20 @@ impl DesktopApp {
         Ok(())
     }
 
+    /// The sheet and the cell range (`A1:B2`) a range command acts on: the selection, with whole rows and columns cut down to
+    /// the part in use (`used_part_of_selection`). `Ok(None)` when none of it is in use, so there is nothing to change.
+    fn workbook_command_range(&self) -> Result<Option<(usize, String)>, String> {
+        let (sheet, r1, c1, r2, c2, _) = self.workbook_selection_key().ok_or("셀을 선택해 주세요")?;
+        let active = self.active.as_ref().ok_or("통합 문서가 아닙니다")?;
+        let artifact = self.artifact.as_ref().filter(|a| a.id == active.id && a.revision == active.revision).ok_or("작업물을 아직 읽는 중입니다")?;
+        let ArtifactBody::Workbook(sheets) = &artifact.body else { return Err("통합 문서가 아닙니다".into()) };
+        let ws = sheets.get(sheet).ok_or("시트를 찾을 수 없습니다")?;
+        Ok(used_part_of_selection(ws, (r1, c1), (r2, c2)).map(|(start, end)| (sheet, range_address(start, end))))
+    }
+
     pub(super) fn workbook_border_command(&mut self, id: &str) -> Result<(), String> {
         use designllm_contracts::{BorderPreset, OfficeEdit};
         if !self.x5g_cells_ready() { return Err("셀 편집을 먼저 완료해 주세요".into()); }
-        let (sheet, r1, c1, r2, c2, _) = self.workbook_selection_key().ok_or("셀을 선택해 주세요")?;
         let preset = match id {
             "workbook.border_all" => BorderPreset::All, "workbook.border_outside" => BorderPreset::Outside,
             "workbook.border_none" => BorderPreset::None, "workbook.border_bottom" => BorderPreset::Bottom,
@@ -87,22 +97,21 @@ impl DesktopApp {
             "workbook.border_right" => BorderPreset::Right, "workbook.border_thick_outside" => BorderPreset::ThickOutside,
             _ => return Err("알 수 없는 명령입니다".into()),
         };
-        let range = format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2);
+        let Some((sheet, range)) = self.workbook_command_range()? else { return Ok(()) };
         self.change_needed(vec![Operation::EditOfficeObject { object_id: (sheet + 1).to_string(), edit: OfficeEdit::SetBorders { range, preset, color: None } }])
     }
 
     pub(super) fn workbook_indent_command(&mut self, id: &str) -> Result<(), String> {
         use designllm_contracts::{OfficeEdit, UnderlineKind};
         if !self.x5g_cells_ready() { return Err("셀 편집을 먼저 완료해 주세요".into()); }
-        let (sheet, r1, c1, r2, c2, _) = self.workbook_selection_key().ok_or("셀을 선택해 주세요")?;
-        let range = format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2);
-        let edit = match id {
-            "workbook.indent_increase" => OfficeEdit::CellIndent { range, delta: 1 },
-            "workbook.indent_decrease" => OfficeEdit::CellIndent { range, delta: -1 },
-            "workbook.underline_double" => OfficeEdit::CellUnderline { range, kind: UnderlineKind::Double },
+        let edit: fn(String) -> OfficeEdit = match id {
+            "workbook.indent_increase" => |range| OfficeEdit::CellIndent { range, delta: 1 },
+            "workbook.indent_decrease" => |range| OfficeEdit::CellIndent { range, delta: -1 },
+            "workbook.underline_double" => |range| OfficeEdit::CellUnderline { range, kind: UnderlineKind::Double },
             _ => return Err("알 수 없는 명령입니다".into()),
         };
-        self.change_needed(vec![Operation::EditOfficeObject { object_id: (sheet + 1).to_string(), edit }])
+        let Some((sheet, range)) = self.workbook_command_range()? else { return Ok(()) };
+        self.change_needed(vec![Operation::EditOfficeObject { object_id: (sheet + 1).to_string(), edit: edit(range) }])
     }
 
     pub(super) fn workbook_edit_command(&mut self, id: &str) -> Result<(), String> {
@@ -145,7 +154,8 @@ impl DesktopApp {
         if matches!(id, "workbook.clear_contents" | "workbook.clear_all" | "workbook.clear_formats") {
             use designllm_contracts::{ClearCellsWhat, OfficeEdit};
             let what = match id { "workbook.clear_all" => ClearCellsWhat::All, "workbook.clear_formats" => ClearCellsWhat::Formats, _ => ClearCellsWhat::Contents };
-            let range = format!("{}:{}", address(r1, c1), address(r2, c2));
+            let Some((start, end)) = used_part_of_selection(ws, (r1, c1), (r2, c2)) else { return Ok(()) };
+            let range = range_address(start, end);
             return self.change_needed(vec![Operation::EditOfficeObject { object_id: sheet.to_string(), edit: OfficeEdit::ClearCells { range, what } }]);
         } else {
             let function = match id {
@@ -226,7 +236,7 @@ impl DesktopApp {
             "workbook.decimal_increase" | "workbook.decimal_decrease" => decimal_format(&current, &display, id == "workbook.decimal_increase"),
             _ => return Err("알 수 없는 명령입니다".into()),
         };
-        let range = format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2);
+        let range = range_address((r1, c1), (r2, c2));
         self.change_needed(vec![Operation::EditOfficeObject { object_id: (sheet + 1).to_string(), edit: OfficeEdit::CellFormat { range, number_format: Some(code), wrap_text: None } }])
     }
     pub(super) fn workbook_selection_key(&self) -> Option<(usize, u32, u32, u32, u32, u64)> {
@@ -317,7 +327,7 @@ impl DesktopApp {
         let artifact = self.artifact.as_ref().filter(|a| a.id == active.id && a.revision == active.revision).ok_or("셀을 선택해 주세요")?;
         let ArtifactBody::Workbook(sheets) = &artifact.body else { return Err("통합 문서가 아닙니다".into()) };
         let worksheet = sheets.get(sheet).ok_or("셀을 선택해 주세요")?;
-        let range = format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2);
+        let range = range_address((r1, c1), (r2, c2));
         let object_id = (sheet + 1).to_string();
         let target = format!("{object_id}!{range}");
         let style = |patch| Operation::SetStyle { node_ids: vec![target.clone()], patch };
@@ -378,10 +388,10 @@ impl DesktopApp {
             "workbook.insert_rows" => OfficeEdit::InsertRows { row: r1 - 1, count: r2 - r1 + 1 },
             "workbook.delete_rows" => OfficeEdit::DeleteRows { row: r1 - 1, count: r2 - r1 + 1 },
             "workbook.insert_columns" => OfficeEdit::InsertColumns { column: c1 - 1, count: c2 - c1 + 1 },
-            "workbook.insert_cells_right" => OfficeEdit::InsertCells { range: format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2), shift: InsertShift::Right },
-            "workbook.insert_cells_down" => OfficeEdit::InsertCells { range: format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2), shift: InsertShift::Down },
-            "workbook.delete_cells_left" => OfficeEdit::DeleteCells { range: format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2), shift: DeleteShift::Left },
-            "workbook.delete_cells_up" => OfficeEdit::DeleteCells { range: format!("{}{}:{}{}", column_name(c1), r1, column_name(c2), r2), shift: DeleteShift::Up },
+            "workbook.insert_cells_right" => OfficeEdit::InsertCells { range: range_address((r1, c1), (r2, c2)), shift: InsertShift::Right },
+            "workbook.insert_cells_down" => OfficeEdit::InsertCells { range: range_address((r1, c1), (r2, c2)), shift: InsertShift::Down },
+            "workbook.delete_cells_left" => OfficeEdit::DeleteCells { range: range_address((r1, c1), (r2, c2)), shift: DeleteShift::Left },
+            "workbook.delete_cells_up" => OfficeEdit::DeleteCells { range: range_address((r1, c1), (r2, c2)), shift: DeleteShift::Up },
             "workbook.delete_columns" => OfficeEdit::DeleteColumns { column: c1 - 1, count: c2 - c1 + 1 },
             "workbook.hide_rows" | "workbook.unhide_rows" => {
                 let edit = OfficeEdit::SetRowsHidden { row: r1 - 1, count: r2 - r1 + 1, hidden: id == "workbook.hide_rows" };
@@ -810,11 +820,15 @@ impl DesktopApp {
             self.chart_flush();
             return;
         }
-        if revision != grid.revision && !grid.has_edits() && grid.confirmed.is_none() {
-            grid.clip = None;
-            let selection = grid.selection;
-            grid.choose(grid.sheet, grid.row, grid.col, ws, revision);
-            grid.selection = selection;
+        if revision != grid.revision && !grid.waiting() && grid.confirmed.is_none() {
+            if grid.has_edits() {
+                rebase_entry(grid, ws, revision);
+            } else {
+                grid.clip = None;
+                let selection = grid.selection;
+                grid.choose(grid.sheet, grid.row, grid.col, ws, revision);
+                grid.selection = selection;
+            }
         }
         let waiting = grid.pending.is_some() || grid.confirmed.is_some();
         if grid.grid_focused && !grid.has_edits() && !waiting && !egui::Popup::is_any_open(ui.ctx()) && ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -1388,8 +1402,10 @@ impl DesktopApp {
             let funnels = filter::Funnels {
                 origin, gutter, row_header, x_axis: &x_axis, y_axis: &y_axis, band, viewport, zoom,
             };
-            filter_command = filter::draw_funnels(ui, p, ws, grid, &pane_id, &funnels);
-            fill_command = fill::draw_handle(ui, p, ws, grid, &pane_id, &funnels);
+            // Each pane of a split draws its own funnels and fill handle: a later pane must not drop an earlier one's command.
+            let (filter, fill) = (filter::draw_funnels(ui, p, ws, grid, &pane_id, &funnels), fill::draw_handle(ui, p, ws, grid, &pane_id, &funnels));
+            filter_command = filter_command.take().or(filter);
+            fill_command = fill_command.take().or(fill);
             charts::draw_charts(ui, p, ws, grid, revision, &pane_id, &funnels);
             })
         };
@@ -1550,6 +1566,33 @@ impl DesktopApp {
             self.save_active();
         }
     }
+}
+
+/// A cell entry still being typed when the workbook moved on to `revision` (another commit, or the refusal of its own send
+/// with `RevisionConflict`): the typed `input` stays, and the entry is based on the shown revision with the cell's current
+/// content as its `original`. Kept on the old base, every send of it would be refused again.
+fn rebase_entry(grid: &mut GridState, ws: &designllm_contracts::Worksheet, revision: u64) {
+    grid.original = ws.cells.get(&format!("{}{}", column_name(grid.col), grid.row)).map(|cell| cell.input.clone()).unwrap_or_default();
+    grid.revision = revision;
+}
+
+/// The part of the selection `(r1, c1)..=(r2, c2)` that is in use. Whole rows, whole columns or the whole sheet (Ctrl+A)
+/// end at the sheet's last used row or column (a cell or a merge); any other selection is kept as it is. `None` when no
+/// selected row or column is in use. The host refuses a cell range over 100 000 cells.
+fn used_part_of_selection(ws: &designllm_contracts::Worksheet, (r1, c1): (u32, u32), (r2, c2): (u32, u32)) -> Option<((u32, u32), (u32, u32))> {
+    if r2 < MAX_ROW && c2 < MAX_COL {
+        return Some(((r1, c1), (r2, c2)));
+    }
+    let ends = ws.cells.keys().filter_map(|address| parse_address(address))
+        .chain(ws.merges.iter().filter_map(|merge| merge_range(merge)).map(|(_, end)| end));
+    let (last_row, last_col) = ends.fold((ws.rows, ws.columns), |(row, col), (r, c)| (row.max(r), col.max(c)));
+    let (r2, c2) = (if r2 == MAX_ROW { last_row } else { r2 }, if c2 == MAX_COL { last_col } else { c2 });
+    (r1 <= r2 && c1 <= c2).then_some(((r1, c1), (r2, c2)))
+}
+
+/// The A1 address of the cell range from `(r1, c1)` to `(r2, c2)`, as `A1:B2`.
+fn range_address((r1, c1): (u32, u32), (r2, c2): (u32, u32)) -> String {
+    format!("{}{r1}:{}{r2}", column_name(c1), column_name(c2))
 }
 
 #[cfg(test)]
@@ -1835,6 +1878,73 @@ mod layout_tests {
             && args["operations"][0]["edit"]["action"] == "set_cell_text"
             && args["operations"][0]["edit"]["cell"] == "A1"
             && args["operations"][0]["edit"]["text"] == ""));
+    }
+
+    /// An entry typed before another commit moved the workbook on is sent on the new revision, so it is not refused again and
+    /// again (it used to keep the base it was typed on), and the typed text is what the cell gets.
+    #[test]
+    fn a_cell_entry_typed_before_another_commit_is_sent_on_the_new_revision() {
+        use super::super::test_support::{Host, Window};
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Entry");
+        host.apply(&id, vec![Operation::SetText { node_id: "1!A1".into(), text: "old".into() }], [Intent::Content].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().input = "typed".into();
+
+        host.apply(&id, vec![Operation::SetText { node_id: "1!A1".into(), text: "theirs".into() }], [Intent::Content].into()).unwrap();
+        window.app.refresh_active();
+        window.settle(&mut host);
+        window.draw(&mut host, 1.0);
+        let grid = &window.app.workbook_grids[&id];
+        assert_eq!((grid.input.as_str(), grid.original.as_str()), ("typed", "theirs"), "the typed text stays, on the cell's new content");
+
+        let mark = window.calls.len();
+        window.app.submit_workbook_edit(&id);
+        window.settle(&mut host);
+        let (_, sent, answer) = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").expect("the entry is sent");
+        assert!(!answer.is_null(), "the host takes the entry: {sent}");
+        let ArtifactBody::Workbook(sheets) = &host.artifact(&id).body else { panic!("a workbook") };
+        assert_eq!(sheets[0].cells["A1"].input, "typed");
+    }
+
+    /// Clear, borders and indent of whole rows, whole columns or the whole sheet (Ctrl+A) reach only the used range: the host
+    /// refuses a range over 100 000 cells. A selection inside the sheet is sent as it is.
+    #[test]
+    fn whole_sheet_and_column_commands_reach_only_the_used_range() {
+        use super::super::test_support::{Host, Window};
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Used range");
+        host.apply(&id, vec![
+            Operation::SetText { node_id: "1!A1".into(), text: "1".into() },
+            Operation::SetText { node_id: "1!C4".into(), text: "x".into() },
+        ], [Intent::Content].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        for (command, selection, range) in [
+            ("workbook.border_all", ((1, 2), (MAX_ROW, 2)), "B1:B4"),
+            ("workbook.indent_increase", ((2, 1), (2, MAX_COL)), "A2:C2"),
+            // The bottom border of B4 is also B5's top border (formats/xlsx style.rs), so row 5 is used now.
+            ("workbook.clear_contents", ((1, 1), (MAX_ROW, MAX_COL)), "A1:C5"),
+            ("workbook.border_outside", ((5, 5), (6, 6)), "E5:F6"),
+        ] {
+            window.draw(&mut host, 1.0);
+            window.app.workbook_grids.get_mut(&id).unwrap().select_for_test(selection.0, selection.1);
+            let mark = window.calls.len();
+            window.step(&mut host, command, json!({})).unwrap_or_else(|error| panic!("{command}: {error}"));
+            let (_, sent, answer) = window.calls[mark..].iter().find(|(method, _, _)| method == "changes.apply").unwrap_or_else(|| panic!("{command} sends a change"));
+            assert_eq!(sent["operations"][0]["edit"]["range"], range, "{command}");
+            assert!(!answer.is_null(), "{command}: the host takes the range");
+        }
+        let ArtifactBody::Workbook(sheets) = &host.artifact(&id).body else { panic!("a workbook") };
+        assert!(sheets[0].cells.values().all(|cell| cell.input.is_empty()), "the whole sheet was cleared");
+
+        let empty = host.create("xlsx", "Empty");
+        let mut window = Window::open(&mut host, &empty);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&empty).unwrap().select_for_test((1, 1), (MAX_ROW, MAX_COL));
+        let mark = window.calls.len();
+        window.step(&mut host, "workbook.clear_contents", json!({})).expect("nothing to clear is no error");
+        assert!(!window.calls[mark..].iter().any(|(method, _, _)| method == "changes.apply"), "an empty sheet sends no change");
     }
 
     #[test]

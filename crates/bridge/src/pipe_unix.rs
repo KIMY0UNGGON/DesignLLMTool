@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -82,16 +82,97 @@ impl Drop for Listener {
     }
 }
 
-/// Listeners by socket path. A weak entry lets later instances find the listener the first instance created.
-fn listeners() -> &'static Mutex<HashMap<String, Weak<Listener>>> {
-    static LISTENERS: OnceLock<Mutex<HashMap<String, Weak<Listener>>>> = OnceLock::new();
+/// The registry entry of one name. Server instances that are waiting for a client own the listener; the registry
+/// itself only points at it, so the socket and its lock go away with the last waiting instance (`SEC-08`).
+struct Registered {
+    listener: Weak<Listener>,
+    /// The listener an instance released when it accepted its client, held until the next instance of the name takes
+    /// it. Without it the accepting instance would drop the last strong reference before the server loop could create
+    /// the next instance, which closes the socket on the first connection. The number identifies the accept that made
+    /// the handoff, so an older connection of the same listener never takes a newer handoff.
+    handoff: Option<(u64, Arc<Listener>)>,
+}
+
+/// Numbers the handoffs of all names.
+static HANDOFFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Listeners by socket path.
+fn listeners() -> &'static Mutex<HashMap<String, Registered>> {
+    static LISTENERS: OnceLock<Mutex<HashMap<String, Registered>>> = OnceLock::new();
     LISTENERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Waits up to `timeout` for `events` on `fd`, waking early if `wake_fd` becomes readable.
+fn poll_fd_with_wake(fd: libc::c_int, events: libc::c_short, wake_fd: Option<libc::c_int>, timeout: Duration) -> io::Result<(libc::c_short, bool)> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(wake) = wake_fd {
+            let mut entries = [
+                libc::pollfd { fd, events, revents: 0 },
+                libc::pollfd { fd: wake, events: libc::POLLIN, revents: 0 },
+            ];
+            let n = unsafe { libc::poll(entries.as_mut_ptr(), 2, timeout_ms(remaining)) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Ok((0, false));
+            }
+            return Ok((entries[0].revents, entries[1].revents != 0));
+        }
+        let revents = poll_fd(fd, events, remaining)?;
+        return Ok((revents, false));
+    }
+}
+
+fn new_wake_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok((read, write))
 }
 
 /// One end of a connection, or a server instance waiting for one. Safe to share between threads.
 pub struct Pipe {
-    listener: Option<Arc<Listener>>,
+    listener: Mutex<Option<Arc<Listener>>>,
+    /// The handoff this instance made when it accepted its client (see [`Registered::handoff`]).
+    released: Mutex<Option<u64>>,
+    wake: Option<(OwnedFd, OwnedFd)>,
     stream: OnceLock<UnixStream>,
+}
+
+impl Drop for Pipe {
+    /// A handoff that no next instance took (the server loop ended after this client) ends with this connection, so
+    /// the socket and its lock do not outlive the server.
+    fn drop(&mut self) {
+        let Some(released) = self.released.get_mut().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        let unclaimed = {
+            let mut registry = lock_listeners();
+            registry
+                .values_mut()
+                .find(|entry| entry.handoff.as_ref().is_some_and(|(id, _)| *id == released))
+                .and_then(|entry| entry.handoff.take())
+        };
+        // Dropped outside the registry lock: the last reference removes the socket file.
+        drop(unclaimed);
+    }
 }
 
 impl Pipe {
@@ -100,7 +181,7 @@ impl Pipe {
         set_no_sigpipe(&stream);
         let cell = OnceLock::new();
         let _ = cell.set(stream);
-        Ok(Pipe { listener: None, stream: cell })
+        Ok(Pipe { listener: Mutex::new(None), released: Mutex::new(None), wake: None, stream: cell })
     }
 
     fn stream(&self) -> io::Result<&UnixStream> {
@@ -138,43 +219,58 @@ impl Pipe {
 
     /// Writes the whole buffer within `timeout`. A timeout can leave a partial frame in the socket, so the caller must
     /// close the connection after an error.
-    pub fn write_all(&self, mut buf: &[u8], timeout: Duration) -> io::Result<()> {
-        let stream = self.stream()?;
+    pub fn write_all(&self, buf: &[u8], timeout: Duration) -> io::Result<()> {
+        self.write_all_checked(buf, timeout).map_err(|(err, _)| err)
+    }
+
+    /// Like [`Pipe::write_all`], returning `(error, total_bytes_written)` on failure so callers can distinguish
+    /// a dead connection before any byte was written (`0`) from a partial frame write (`> 0`).
+    pub fn write_all_checked(&self, mut buf: &[u8], timeout: Duration) -> Result<(), (io::Error, usize)> {
+        let stream = self.stream().map_err(|e| (e, 0))?;
         let deadline = Instant::now() + timeout;
+        let mut total_written = 0usize;
         while !buf.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"));
+                return Err((io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"), total_written));
             }
-            let events = poll_fd(stream.as_raw_fd(), libc::POLLOUT, remaining)?;
+            let events = poll_fd(stream.as_raw_fd(), libc::POLLOUT, remaining).map_err(|e| (e, total_written))?;
             if events == 0 {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"));
+                return Err((io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"), total_written));
             }
             if events & (libc::POLLHUP | libc::POLLERR) != 0 && events & libc::POLLOUT == 0 {
-                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed by peer"));
+                return Err((io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed by peer"), total_written));
             }
             let chunk = &buf[..buf.len().min(MAX_IO_CHUNK)];
             match (&*stream).write(chunk) {
-                Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed by peer")),
-                Ok(n) => buf = &buf[n..],
+                Ok(0) => return Err((io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed by peer"), total_written)),
+                Ok(n) => {
+                    total_written += n;
+                    buf = &buf[n..];
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err((e, total_written)),
             }
         }
         Ok(())
     }
 
-    /// Server side: waits up to `timeout` for a client. `Ok(false)` means the timeout passed without one.
+    /// Server side: waits up to `timeout` for a client. `Ok(false)` means the timeout passed (or cancel fired) without one.
+    /// Once a client is accepted, the listening handle is detached from this `Pipe` so accepted connections never pin
+    /// the socket file or its `flock` after shutdown (`SEC-08`).
     pub fn wait_for_client(&self, timeout: Duration) -> io::Result<bool> {
         if self.stream.get().is_some() {
             return Ok(true);
         }
         let listener = self
             .listener
-            .as_ref()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "not a server instance"))?;
-        let events = poll_fd(listener.socket.as_raw_fd(), libc::POLLIN, timeout)?;
-        if events == 0 {
+        let wake_fd = self.wake.as_ref().map(|(read, _)| read.as_raw_fd());
+        let (events, woken) = poll_fd_with_wake(listener.socket.as_raw_fd(), libc::POLLIN, wake_fd, timeout)?;
+        if woken || events == 0 {
             return Ok(false);
         }
         match listener.socket.accept() {
@@ -182,6 +278,9 @@ impl Pipe {
                 stream.set_nonblocking(true)?;
                 set_no_sigpipe(&stream);
                 let _ = self.stream.set(stream);
+                if let Some(released) = self.listener.lock().unwrap_or_else(PoisonError::into_inner).take() {
+                    *self.released.lock().unwrap_or_else(PoisonError::into_inner) = hand_off(released);
+                }
                 Ok(true)
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted) => {
@@ -238,6 +337,10 @@ impl Pipe {
     /// Wakes every pending operation on this connection (used during shutdown). The connection cannot be used after.
     pub fn cancel_pending(&self) {
         self.disconnect();
+        if let Some((_, write)) = &self.wake {
+            let byte = 1u8;
+            let _ = unsafe { libc::write(write.as_raw_fd(), &byte as *const u8 as *const libc::c_void, 1) };
+        }
     }
 }
 
@@ -371,11 +474,43 @@ fn is_private_dir(dir: &Path) -> bool {
     }
 }
 
-/// The directory that holds this user's sockets.
+/// Ensures `dir` exists with mode `0700` and belongs exclusively to the current user.
+fn ensure_private_dir(dir: &Path) -> Option<PathBuf> {
+    if let Some(parent) = dir.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    is_private_dir(dir).then(|| dir.to_path_buf())
+}
+
+/// True when `<dir>/<24-hex>.sock` stays within `MAX_SOCKET_PATH`.
+fn fits_socket_path(dir: &Path) -> bool {
+    dir.join("000000000000000000000000.sock").as_os_str().len() <= MAX_SOCKET_PATH
+}
+
+/// The directory that holds this user's sockets: `$XDG_RUNTIME_DIR` first, then a private `0700` directory inside
+/// `$HOME` (avoiding predictable `/tmp/dllm-<uid>` pre-creation DoS on multi-user systems, `SEC-08`), falling back to
+/// `<temp_dir>/dllm-<uid>` only when `$HOME` is unavailable or exceeds `sun_path`.
 fn socket_dir() -> DltResult<PathBuf> {
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        if runtime.is_absolute() && is_private_dir(&runtime) {
+        if runtime.is_absolute() && is_private_dir(&runtime) && fits_socket_path(&runtime) {
             return Ok(runtime);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let candidate = if cfg!(target_os = "macos") {
+            home.join("Library").join("Caches").join("dllm")
+        } else {
+            home.join(".cache").join("dllm")
+        };
+        if fits_socket_path(&candidate) {
+            if let Some(dir) = ensure_private_dir(&candidate) {
+                return Ok(dir);
+            }
         }
     }
     let dir = std::env::temp_dir().join(format!("dllm-{}", unsafe { libc::geteuid() }));
@@ -414,8 +549,20 @@ pub fn pipe_name_for(root: &Path) -> DltResult<String> {
     Ok(path.to_string_lossy().into_owned())
 }
 
-fn lock_listeners() -> std::sync::MutexGuard<'static, HashMap<String, Weak<Listener>>> {
+fn lock_listeners() -> std::sync::MutexGuard<'static, HashMap<String, Registered>> {
     listeners().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps `listener` for the next server instance of its name (see [`Registered::handoff`]) and returns the number of
+/// the handoff, or `None` when the name is no longer registered to this listener (then `listener` simply drops).
+fn hand_off(listener: Arc<Listener>) -> Option<u64> {
+    let mut registry = lock_listeners();
+    let name = listener.path.to_string_lossy().into_owned();
+    let entry = registry.get_mut(&name).filter(|entry| entry.listener.ptr_eq(&Arc::downgrade(&listener)))?;
+    let id = HANDOFFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A handoff no instance took yet is replaced: the listener is the same, only the newest accept owns it.
+    entry.handoff = Some((id, listener));
+    Some(id)
 }
 
 /// Binds the socket for `name` and takes ownership of the name.
@@ -452,20 +599,31 @@ fn bind_listener(name: &str) -> DltResult<Arc<Listener>> {
 /// later instances share the listener the first one created.
 pub fn create_server_instance(name: &str, first: bool) -> DltResult<Pipe> {
     let mut registry = lock_listeners();
-    registry.retain(|_, weak| weak.strong_count() > 0);
-    let listener = match registry.get(name).and_then(Weak::upgrade) {
+    registry.retain(|_, entry| entry.listener.strong_count() > 0);
+    let existing = registry.get_mut(name).and_then(|entry| match entry.handoff.take() {
+        Some((_, handed_off)) if !first => Some(handed_off),
+        Some(kept) => {
+            // An owner refusal leaves the handoff in place for the running server loop.
+            let listener = Arc::clone(&kept.1);
+            entry.handoff = Some(kept);
+            Some(listener)
+        }
+        None => entry.listener.upgrade(),
+    });
+    let listener = match existing {
         Some(existing) if !first => existing,
         Some(_) => {
-            return Err(DltError::new(ErrorCode::WorkspaceLocked, "cannot create pipe instance: this process already serves the name"))
+            return Err(DltError::new(ErrorCode::WorkspaceLocked, "cannot create pipe instance: this process already serves the name"));
         }
         None if first => {
             let listener = bind_listener(name)?;
-            registry.insert(name.to_string(), Arc::downgrade(&listener));
+            registry.insert(name.to_string(), Registered { listener: Arc::downgrade(&listener), handoff: None });
             listener
         }
         None => return Err(DltError::new(ErrorCode::Io, "cannot create pipe instance: the listener is closed")),
     };
-    Ok(Pipe { listener: Some(listener), stream: OnceLock::new() })
+    let wake = new_wake_pipe().map_err(DltError::from)?;
+    Ok(Pipe { listener: Mutex::new(Some(listener)), released: Mutex::new(None), wake: Some(wake), stream: OnceLock::new() })
 }
 
 /// Connects to the host listening on `name`. Waits up to `wait` in total while the listen queue is full.
@@ -491,6 +649,48 @@ pub fn connect_client(name: &str, wait: Duration) -> Result<Pipe, ConnectError> 
 /// Windows reports ERROR_NO_DATA while a previous client is still disconnecting. Unix sockets have no such state.
 pub fn is_no_data(_err: &io::Error) -> bool {
     false
+}
+
+/// Path of the per-host GUI capability token file, inside the private `0700` socket folder.
+pub fn gui_token_path(pipe_name: &str) -> DltResult<PathBuf> {
+    Ok(PathBuf::from(format!("{pipe_name}.gui-token")))
+}
+
+/// Atomically publishes the host's GUI capability token with mode `0600` (the temporary file is created exclusively, so
+/// a link planted at its name is never followed).
+pub fn write_gui_token(pipe_name: &str, token: &str) -> DltResult<PathBuf> {
+    let path = gui_token_path(pipe_name)?;
+    designllm_fsx::write_atomic_private(&path, token.as_bytes())
+        .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot publish GUI token {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// Reads the host's GUI capability token after verifying owner UID and `0600` permissions (`O_NOFOLLOW`).
+pub fn read_gui_token(pipe_name: &str) -> DltResult<String> {
+    let path = gui_token_path(pipe_name)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot open GUI token {}: {e}", path.display())))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot stat GUI token {}: {e}", path.display())))?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(DltError::invalid("GUI token file does not belong exclusively to the current user"));
+    }
+    if meta.len() > 256 {
+        return Err(DltError::invalid("GUI token file is unexpectedly large"));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes)
+        .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot read GUI token {}: {e}", path.display())))?;
+    let text = String::from_utf8(bytes).map_err(|_| DltError::invalid("GUI token file is not UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(DltError::invalid("GUI token file is empty"));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -549,5 +749,31 @@ mod tests {
         assert_eq!(first.read_some(&mut buf, Duration::from_secs(2)).unwrap(), ReadOutcome::Eof);
         drop(first);
         assert!(matches!(connect_client(&name, Duration::from_millis(100)), Err(ConnectError::NotRunning)));
+    }
+
+    /// The server loop accepts a client, then creates the next instance: the listener must survive that step (it used
+    /// to drop with the first client, so the host stopped on its first connection), and it must go away with the last
+    /// waiting instance.
+    #[test]
+    fn the_next_instance_keeps_listening_after_a_client_is_accepted() {
+        let root = std::env::temp_dir().join(format!("dllm-pipe-next-{}", std::process::id()));
+        let name = pipe_name_for(&root).unwrap();
+        let first = create_server_instance(&name, true).unwrap();
+        let mut current = first;
+        for _ in 0..2 {
+            let client = std::thread::spawn({
+                let name = name.clone();
+                move || connect_client(&name, Duration::from_secs(2)).unwrap_or_else(|_| panic!("the client connects"))
+            });
+            assert!(current.wait_for_client(Duration::from_secs(2)).unwrap());
+            let next = create_server_instance(&name, false).expect("the listener is still open after an accept");
+            let accepted = std::mem::replace(&mut current, next);
+            drop(client.join().unwrap());
+            drop(accepted);
+        }
+        assert!(create_server_instance(&name, true).is_err(), "a second owner is still refused");
+        drop(current);
+        assert!(matches!(connect_client(&name, Duration::from_millis(100)), Err(ConnectError::NotRunning)));
+        assert!(create_server_instance(&name, true).is_ok(), "the name is free again");
     }
 }

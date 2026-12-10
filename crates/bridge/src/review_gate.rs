@@ -82,10 +82,14 @@ pub fn change_set_refusal(change_set: &Value) -> Option<DltError> {
     operations_refusal(&operations)
 }
 
-/// [`change_set_refusal`] of the params of a `changes.apply` or `changes.validate` request. None for any other method.
+/// [`change_set_refusal`] of the params of a `changes.apply`, `changes.validate`, or `proposal.create` request.
+/// None for any other method.
 pub fn agent_refusal(method: &str, arguments: &Value) -> Option<DltError> {
-    if !matches!(method, "changes.apply" | "changes.validate") { return None; }
-    change_set_refusal(arguments)
+    match method {
+        "changes.apply" | "changes.validate" => change_set_refusal(arguments),
+        "proposal.create" => arguments.get("change_set").and_then(change_set_refusal),
+        _ => None,
+    }
 }
 
 /// The review operations that moving figure `from` to `to` amounts to: `put_evidence` of each evidence record of `to` that
@@ -101,9 +105,8 @@ pub fn review_operations(from: Artifact, to: Artifact) -> Vec<Operation> {
     operations
 }
 
-/// Evidence has no equality of its own; two records are the same when they serialize the same.
 fn same_record(a: &Evidence, b: &Evidence) -> bool {
-    serde_json::to_value(a).ok().is_some_and(|a| serde_json::to_value(b).ok() == Some(a))
+    a == b
 }
 
 /// [`operations_refusal`] of an undo, redo or undo_change that would move each artifact from the first of its pair to the
@@ -133,4 +136,25 @@ pub fn ui_run_history_call(run: &Value, view: &UiState, workspace_id: &str) -> O
         params["change_id"] = run.get("args").and_then(|args| args.get("change_id")).cloned().unwrap_or_default();
     }
     Some((method, params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposal_create_cannot_smuggle_a_review_gate_approval() {
+        let params = json!({
+            "change_set": {
+                "operations": [{
+                    "op": "set_figure_visual_review",
+                    "expected": null,
+                    "review": { "state": "approved", "approved_digest": "0".repeat(64) }
+                }]
+            }
+        });
+        let err = agent_refusal("proposal.create", &params).expect("proposal.create must be gated");
+        assert_eq!(err.code, ErrorCode::ContentLocked);
+        assert_eq!(err.affected_ids, vec![VISUAL_REVIEW_ID]);
+    }
 }

@@ -45,7 +45,10 @@ pub(super) fn replacements(body: &ArtifactBody, find: &str, text: &str) -> Vec<O
                 {
                     continue;
                 }
-                for (index, line) in node.text.split('\n').enumerate() {
+                // Last paragraph first: a replacement with a line break splits its paragraph, and `#pN` of a later
+                // paragraph would then name the one after it.
+                let lines: Vec<&str> = node.text.split('\n').collect();
+                for (index, line) in lines.into_iter().enumerate().rev() {
                     let ends: Vec<_> = line.grapheme_indices(true).map(|(i, _)| i).chain([line.len()]).collect();
                     paragraph(&format!("{}#p{index}", node.id), line, &ends);
                 }
@@ -103,5 +106,33 @@ impl DesktopApp {
                 }
                 ui.data_mut(|d| d.insert_temp(id, (find, text)));
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::Host;
+    use super::*;
+
+    /// A slide replacement that adds a line break splits its paragraph; the later paragraphs are replaced first, so each
+    /// `#pN` still names the paragraph its match was found in.
+    #[test]
+    fn a_replacement_with_a_line_break_reaches_every_slide_paragraph_it_was_found_in() {
+        let mut host = Host::start();
+        let id = host.create("slides", "Replace");
+        let node = serde_json::from_value(json!({"id": "text-1", "kind": "text", "bounds": {"x": 0, "y": 0, "width": 3000000, "height": 1200000}, "text": "a a\nb\na"})).unwrap();
+        let page = Page { id: "page-1".into(), size: Size::slide(), nodes: vec![node], notes: String::new(), name: None, role: None };
+        host.apply(&id, vec![Operation::InsertPage { index: 0, page }], [Intent::Content].into()).unwrap();
+
+        let ops = replacements(&host.artifact(&id).body, "a", "x\ny");
+        let order: Vec<String> = ops.iter().map(|op| match op {
+            Operation::ReplaceText { range, .. } => format!("{}@{}", range.paragraph_id, range.start),
+            other => panic!("a text replacement, not {other:?}"),
+        }).collect();
+        assert_eq!(order, ["text-1#p2@0", "text-1#p0@2", "text-1#p0@0"], "last paragraph first, last match first");
+        host.apply(&id, ops, [Intent::Content].into()).unwrap();
+        let ArtifactBody::Slides(document) = &host.artifact(&id).body else { panic!("slides") };
+        let text = document.pages.iter().flat_map(|page| &page.nodes).find(|node| node.id == "text-1").map(|node| node.text.clone());
+        assert_eq!(text.as_deref(), Some("x\ny x\ny\nb\nx\ny"));
     }
 }

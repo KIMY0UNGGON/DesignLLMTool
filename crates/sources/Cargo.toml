@@ -6,11 +6,11 @@ rust-version.workspace = true
 publish = false
 
 # PDF evidence extraction (G0 candidate A: lopdf parser + own text state machine).
-# lopdf 0.42.0 (MIT, MSRV 1.85) with default features off: no chrono/jiff/rayon/time.
+# lopdf 0.47 (MIT, MSRV 1.88) aligned with render/figures; default features off: no chrono/jiff/rayon/time.
 # flate2 1.1.11 (MIT OR Apache-2.0, MSRV 1.67): strict FlateDecode, already in the lock through lopdf.
 [dependencies]
 designllm-contracts.workspace = true
-lopdf = { version = "0.42", default-features = false }
+lopdf = { version = "0.47", default-features = false }
 flate2 = "1"
 
 [dev-dependencies]

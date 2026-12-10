@@ -19,10 +19,7 @@ impl BoardRevision {
             .entry_path
             .to_str()
             .ok_or_else(|| DltError::invalid("invalid web entry"))?;
-        if [root, entry].iter().any(|s| s.chars().any(char::is_control))
-            || self.source_hash.len() != 64
-            || !self.source_hash.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if [root, entry].iter().any(|s| s.chars().any(char::is_control)) || !designllm_contracts::is_sha256_hex(&self.source_hash) {
             return Err(DltError::invalid("invalid materialized web revision"));
         }
         Ok(format!("load revision\t{}\t{root}\t{entry}", self.source_hash))
@@ -68,6 +65,7 @@ impl BoardRevision {
             .collect();
         target.url = format!("{}{}", super::PREVIEW_ORIGIN, path.join("/"));
         target.folder = clean_windows_path(root);
+        target.single_file = None;
         Ok(target)
     }
 }

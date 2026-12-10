@@ -8,6 +8,8 @@ description = "DesignLLMTool protocol client, IPC framing, and attach-only MCP s
 
 [dependencies]
 designllm-contracts.workspace = true
+designllm-quality.workspace = true
+designllm-fsx.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 schemars.workspace = true

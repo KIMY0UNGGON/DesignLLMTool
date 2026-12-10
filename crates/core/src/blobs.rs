@@ -1,10 +1,10 @@
 //! Content-addressed immutable blobs under `<root>/blobs` (file name = lowercase SHA-256 hex) and
 //! the AssetStore views engines receive. Engines only ever see a [`StagingAssets`]: puts stay in
 //! memory until the core commits them; reads fall through to durable canonical blobs.
-use crate::errors::{integrity, invalid, io_store, not_found, storage};
+use crate::errors::{integrity, invalid, io_store, not_found, sql, storage};
 use crate::fsx;
 use designllm_contracts::{sha256, AssetRef, AssetStore, DltResult};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 const TEMP_SUFFIX: &str = ".partial";
 
-pub fn is_hash(name: &str) -> bool { name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
+pub use designllm_contracts::is_sha256_hex as is_hash;
 
 /// Durability points observable by fault-injection hooks (tests only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +110,32 @@ impl BlobStore {
         scan.foreign.sort();
         Ok(scan)
     }
+}
+
+/// Every blob the store database references: the snapshots of artifacts, revisions and undo entries, assets, figure renders,
+/// and the blobs a migration checkpoint pins. Open-time recovery keeps exactly these.
+pub fn referenced_blobs(conn: &rusqlite::Connection) -> DltResult<HashSet<String>> {
+    let mut referenced = base_referenced_blobs(conn)?;
+    let pin_table: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_backup_blobs'",
+        [], |row| row.get(0),
+    ).map_err(sql)?;
+    if pin_table > 0 {
+        let mut st = conn.prepare("SELECT sha256 FROM schema_backup_blobs").map_err(sql)?;
+        let rows = st.query_map([], |row| row.get::<_, String>(0)).map_err(sql)?;
+        referenced.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?);
+    }
+    Ok(referenced)
+}
+
+fn base_referenced_blobs(conn: &rusqlite::Connection) -> DltResult<HashSet<String>> {
+    let mut st = conn.prepare(
+        "SELECT current_snapshot FROM artifacts UNION SELECT base_snapshot FROM artifacts UNION SELECT saved_snapshot FROM artifacts WHERE saved_snapshot IS NOT NULL \
+         UNION SELECT snapshot FROM revisions UNION SELECT before_snapshot FROM undo_log UNION SELECT after_snapshot FROM undo_log \
+         UNION SELECT sha256 FROM assets UNION SELECT sha256 FROM figure_renders",
+    ).map_err(sql)?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
+    rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(sql)
 }
 
 /// Canonical assets: durable blobs plus the committed metadata index (mirrors the `assets` table).

@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use designllm_contracts::{ArtifactKind, DltError, DltResult, ErrorCode, JobRef};
+use designllm_quality::{self as design_quality, QualityWaiver};
+use designllm_contracts::{ArtifactKind, Diagnostic, DltError, DltResult, ErrorCode, JobRef, RenderScene, MAX_FRAME_BYTES};
 use serde_json::{json, Value};
 
 use crate::assets::{base64_encode, fetch_asset};
-use crate::catalog::{find, tools_for, validate_arguments, Post, Scope, ToolSpec};
+use crate::catalog::{find, tools_for, Post, Scope, ToolSpec};
 use crate::client::{Client, ClientRole};
 use crate::manual;
 use crate::update_notice::UpdateSlot;
@@ -122,17 +123,31 @@ struct Permits {
     freed: Condvar,
 }
 
+/// RAII permit guard: releases the concurrency slot even if a worker unwinds (`BUG-11`).
+struct PermitGuard<'a> {
+    permits: &'a Permits,
+}
+
+impl Drop for PermitGuard<'_> {
+    fn drop(&mut self) {
+        self.permits.release();
+    }
+}
+
 impl Permits {
-    fn acquire(&self) {
+    fn acquire(&self) -> PermitGuard<'_> {
         let mut used = lock(&self.used);
         while *used >= MAX_CONCURRENT_CALLS {
             used = self.freed.wait(used).unwrap_or_else(PoisonError::into_inner);
         }
         *used += 1;
+        PermitGuard { permits: self }
     }
 
     fn release(&self) {
-        *lock(&self.used) -= 1;
+        let mut used = lock(&self.used);
+        *used = used.saturating_sub(1);
+        drop(used);
         self.freed.notify_one();
     }
 }
@@ -161,6 +176,8 @@ struct GuideState {
     delivered: BTreeSet<&'static str>,
     /// Guides put into a response that has not been written yet: changes for them are held until it is.
     pending: BTreeSet<&'static str>,
+    /// Guides whose response is actively being written out (waited on per-key without holding `guides` across I/O, `BUG-11`).
+    writing: BTreeSet<&'static str>,
     artifacts: BTreeMap<String, (ArtifactKind, String)>,
 }
 
@@ -201,6 +218,15 @@ fn lookup_failed(mut error: DltError) -> DltError {
     error
 }
 
+/// GUI-internal / low-level viewport-coordinate tools hidden from `tools/list` by default (shown with `DESIGNLLM_MCP_ALL_TOOLS=1` or `DESIGNLLM_MCP_COMPACT=0`).
+const GUI_INTERNAL_TOOLS: &[&str] = &[
+    "selection_set",
+    "view_transform_set",
+    "render_hit_test",
+    "render_caret_rect",
+    "render_selection_rects",
+];
+
 /// Protocol state for one stdio session.
 pub struct McpServer {
     backend: Arc<dyn ToolBackend>,
@@ -217,6 +243,25 @@ pub struct McpServer {
     /// connection does not: the job's prompt already carries the guide (`manual::job_design_guidance`).
     guide_gate: bool,
     guides: Mutex<GuideState>,
+    guides_cv: Condvar,
+    /// Recently suggested direction archetype IDs on this connection so successive designs diversify.
+    recent_directions: Mutex<Vec<String>>,
+    /// Explicit per-artifact design-quality waivers `(rule_code, target_id, reason)`.
+    waivers: Mutex<BTreeMap<String, Vec<QualityWaiver>>>,
+    /// Modification time and length of `quality_waivers.json` when `waivers` was last read from it (`None`: no file),
+    /// so a change another bridge of the same workspace makes is picked up before diagnostics are filtered.
+    waivers_seen: Mutex<Option<(Option<std::time::SystemTime>, u64)>>,
+    /// Serializes disk persistence of `quality_waivers.json` (`BUG-11`).
+    waiver_io: Mutex<()>,
+    /// Latest rendered revision and page indices visually inspected via `render_get` on this connection (per artifact, `MCP-03`).
+    rendered_revisions: Mutex<BTreeMap<String, (u64, BTreeSet<u32>)>>,
+    /// Most recent `(revision, raw_diagnostics, post_waiver_diagnostics)` observed per artifact (`BUG-11`).
+    last_diagnostics: Mutex<BTreeMap<String, (Option<u64>, Vec<Diagnostic>, Vec<Diagnostic>)>>,
+    /// When true (`DESIGNLLM_STRICT_EXPORT=1` or `.with_strict_export(true)`), `artifact_export` refuses
+    /// when unresolved `error`-severity quality diagnostics exist or `render_get` was not called on that revision.
+    strict_export: bool,
+    /// When true (the default; off with `DESIGNLLM_MCP_ALL_TOOLS=1` or `DESIGNLLM_MCP_COMPACT=0`), hides low-level GUI-only tools from `tools/list`.
+    compact_tools: bool,
     /// A newer release found by the background update check (`--mcp` workspace connections only).
     update: Option<UpdateSlot>,
     /// Whether this connection has told the agent about it: once per connection.
@@ -246,6 +291,23 @@ impl McpServer {
             client_label: Mutex::new("AI".into()),
             guide_gate: false,
             guides: Mutex::new(GuideState::default()),
+            guides_cv: Condvar::new(),
+            recent_directions: Mutex::new(Vec::new()),
+            waivers: Mutex::new(BTreeMap::new()),
+            waivers_seen: Mutex::new(None),
+            waiver_io: Mutex::new(()),
+            rendered_revisions: Mutex::new(BTreeMap::new()),
+            last_diagnostics: Mutex::new(BTreeMap::new()),
+            strict_export: std::env::var("DESIGNLLM_STRICT_EXPORT").ok().as_deref() == Some("1"),
+            compact_tools: match (
+                std::env::var("DESIGNLLM_MCP_ALL_TOOLS").ok().as_deref(),
+                std::env::var("DESIGNLLM_MCP_COMPACT").ok().as_deref(),
+            ) {
+                (Some("1"), _) => false,
+                (_, Some("0")) => false,
+                (_, Some("1")) => true,
+                _ => true,
+            },
             update: None,
             update_told: AtomicBool::new(false),
         }
@@ -254,6 +316,18 @@ impl McpServer {
     /// The same server without the guide gate, for in-process callers that test engine behaviour rather than agent guidance.
     pub fn without_guide_gate(mut self) -> Self {
         self.guide_gate = false;
+        self
+    }
+
+    /// Enables or disables blocking `artifact_export` on unresolved error diagnostics or unrendered revisions.
+    pub fn with_strict_export(mut self, strict: bool) -> Self {
+        self.strict_export = strict;
+        self
+    }
+
+    /// Enables or disables hiding low-level GUI-internal tools from `tools/list`.
+    pub fn with_compact_tools(mut self, compact: bool) -> Self {
+        self.compact_tools = compact;
         self
     }
 
@@ -291,21 +365,40 @@ impl McpServer {
         Ok(lock(&self.guides).artifacts.get(artifact_id).cloned())
     }
 
-    /// Records the id, kind and title of every artifact summary in a `workspace.list` answer.
+    /// Records the id, kind and title of every artifact summary in a `workspace.list` answer,
+    /// updating changed titles and pruning deleted artifacts from session maps (`MCP-03`).
     fn learn_artifacts(&self, listing: &Value) {
         let Some(items) = listing.get("artifacts").and_then(Value::as_array) else { return };
-        let mut guides = lock(&self.guides);
-        for item in items {
-            learn_summary(&mut guides, item);
+        let mut live_ids: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut guides = lock(&self.guides);
+            for item in items {
+                learn_summary(&mut guides, item);
+                if let Some(id) = item.get("id").or_else(|| item.get("artifact_id")).and_then(Value::as_str) {
+                    live_ids.insert(id.to_owned());
+                }
+            }
+            if !live_ids.is_empty() || items.is_empty() {
+                guides.artifacts.retain(|id, _| live_ids.contains(id));
+            }
+        }
+        if !live_ids.is_empty() || items.is_empty() {
+            lock(&self.rendered_revisions).retain(|id, _| live_ids.contains(id));
+            lock(&self.last_diagnostics).retain(|id, _| live_ids.contains(id));
         }
     }
 
     /// The guide state of an artifact for this connection. The key is checked first, so a delivered guide costs no text.
     /// `force` claims the guide again even when it was delivered (an explicit `design_guide` request).
-    fn claim(&self, kind: ArtifactKind, title: &str, force: bool) -> Claim {
+    /// When `compact` is true (automatic injection on `artifact_create`/`open`/`inspect`/`validate` and `GUIDE_REQUIRED`),
+    /// returns the <= 4 KB compact brief instead of dumping the full reference bundle.
+    fn claim(&self, kind: ArtifactKind, title: &str, force: bool, compact: bool) -> Claim {
         let key = manual::guide_key(kind, title);
         {
             let mut guides = lock(&self.guides);
+            while !force && guides.writing.contains(key) {
+                guides = self.guides_cv.wait(guides).unwrap_or_else(PoisonError::into_inner);
+            }
             if !force {
                 if guides.delivered.contains(key) {
                     return Claim::Delivered;
@@ -316,7 +409,8 @@ impl McpServer {
             }
             guides.pending.insert(key);
         }
-        Claim::Claimed(key, manual::guide_for(kind, title).text)
+        let guide = if compact { manual::compact_guide_for(kind, title) } else { manual::guide_for(kind, title) };
+        Claim::Claimed(key, guide.text)
     }
 
     /// Marks the guides a response carried as delivered, once that response is written. Called by the stdio loop after the
@@ -328,8 +422,11 @@ impl McpServer {
         let mut guides = lock(&self.guides);
         for key in keys {
             guides.pending.remove(key);
+            guides.writing.remove(key);
             guides.delivered.insert(key);
         }
+        drop(guides);
+        self.guides_cv.notify_all();
     }
 
     /// Forgets guides whose response could not be written: the next change for them delivers the guide again.
@@ -337,23 +434,51 @@ impl McpServer {
         let mut guides = lock(&self.guides);
         for key in keys {
             guides.pending.remove(key);
+            guides.writing.remove(key);
         }
+        drop(guides);
+        self.guides_cv.notify_all();
     }
 
-    /// Writes a response that carries `keys` and records them as delivered in one step: guide checks wait while it is
-    /// written, so a client that has read the guide is never told it is still on its way. A failed write releases them.
+    /// Writes a response that carries `keys` and records them as delivered once done without holding the global
+    /// `guides` mutex across blocking I/O (`BUG-11`). Changes targeting the same guide key wait on `guides_cv` while
+    /// unrelated guide keys and artifact lookups remain unblocked.
     pub fn write_delivering(&self, keys: &[&'static str], write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         if keys.is_empty() {
             return write();
         }
-        let mut guides = lock(&self.guides);
-        let written = write();
-        for key in keys {
-            guides.pending.remove(key);
-            if written.is_ok() {
-                guides.delivered.insert(key);
+        struct WritingGuard<'a> {
+            server: &'a McpServer,
+            keys: &'a [&'static str],
+            settled: bool,
+        }
+        impl Drop for WritingGuard<'_> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    self.server.release(self.keys);
+                }
             }
         }
+        {
+            let mut guides = lock(&self.guides);
+            for key in keys {
+                guides.writing.insert(key);
+            }
+        }
+        let mut guard = WritingGuard { server: self, keys, settled: false };
+        let written = write();
+        {
+            let mut guides = lock(&self.guides);
+            for key in keys {
+                guides.writing.remove(key);
+                guides.pending.remove(key);
+                if written.is_ok() {
+                    guides.delivered.insert(key);
+                }
+            }
+        }
+        guard.settled = true;
+        self.guides_cv.notify_all();
         written
     }
 
@@ -389,7 +514,7 @@ impl McpServer {
         }
         let Some(artifact_id) = self.guided_target(call).map_err(lookup_failed)? else { return Ok(None) };
         let Some((kind, title)) = self.artifact_info(&artifact_id).map_err(lookup_failed)? else { return Ok(None) };
-        let text = match self.claim(kind, &title, false) {
+        let text = match self.claim(kind, &title, false, true) {
             Claim::Delivered => return Ok(None),
             Claim::Pending => format!(
                 "{GUIDE_REQUIRED}: nothing was applied. The design guide for {artifact_id} is in another response of this connection that you have not received yet. Read it, then send this call again."
@@ -437,16 +562,16 @@ impl McpServer {
                         (kind, call.arguments.get("title").and_then(Value::as_str).unwrap_or_default().to_string())
                     }
                 };
-                let Claim::Claimed(key, guide) = self.claim(kind, &title, false) else { return None };
+                let Claim::Claimed(key, guide) = self.claim(kind, &title, false, true) else { return None };
                 delivered.push(key);
-                Some(json!({ "type": "text", "text": format!("Design guide for this artifact (mandatory; read it before the first change):\n\n{guide}") }))
+                Some(json!({ "type": "text", "text": format!("Design guide for this artifact (compact; mandatory before the first change):\n\n{guide}") }))
             }
             _ => None,
         }
     }
 
     /// After a successful apply: the design-quality warnings of the committed revision, read from the receipt's own
-    /// diagnostics (no second validation), so the agent sees them without asking.
+    /// diagnostics (no second validation), ordered `error` -> `warning` -> `advisory` so the agent sees critical issues first.
     fn quality_note(&self, call: &PendingCall, receipt: &Value) -> Option<Value> {
         if call.tool.method != "changes.apply" {
             return None;
@@ -455,30 +580,42 @@ impl McpServer {
         // token change also reports warnings of the artifacts that use it, each naming its artifact in `params.artifact_id`.
         let target = call.arguments.get("artifact_id").and_then(Value::as_str);
         let mut seen = BTreeSet::new();
-        let warnings: Vec<String> = receipt
+        let mut entries: Vec<(designllm_quality::QualitySeverity, String)> = receipt
             .get("diagnostics")
             .and_then(Value::as_array)?
             .iter()
             .filter(|d| d.get("blocking") != Some(&Value::Bool(true)))
             .filter(|d| d.get("code").and_then(Value::as_str).is_some_and(|code| manual::DESIGN_QUALITY_CODES.contains(&code)))
-            .map(|d| {
+            .filter_map(|d| {
                 let code = d.get("code").and_then(Value::as_str).unwrap_or_default();
                 let node = d.get("node_id").and_then(Value::as_str).unwrap_or("-");
                 let message = d.get("message").and_then(Value::as_str).unwrap_or_default();
-                match d.pointer("/params/artifact_id").and_then(Value::as_str).filter(|owner| Some(*owner) != target) {
-                    Some(owner) => format!("- {code} on {node} in artifact {owner}: {message}"),
-                    None => format!("- {code} on {node}: {message}"),
-                }
+                let params: BTreeMap<String, Value> = d
+                    .get("params")
+                    .and_then(Value::as_object)
+                    .map(|obj| obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                    .unwrap_or_default();
+                let severity = params
+                    .get("severity")
+                    .and_then(Value::as_str)
+                    .and_then(designllm_quality::QualitySeverity::parse)
+                    .unwrap_or_else(|| designllm_quality::default_severity(code, &params));
+                let sev_label = severity.as_str();
+                let line = match d.pointer("/params/artifact_id").and_then(Value::as_str).filter(|owner| Some(*owner) != target) {
+                    Some(owner) => format!("- [{sev_label}] {code} on {node} in artifact {owner}: {message}"),
+                    None => format!("- [{sev_label}] {code} on {node}: {message}"),
+                };
+                seen.insert(line.clone()).then_some((severity, line))
             })
-            .filter(|line| seen.insert(line.clone()))
-            .take(QUALITY_NOTE_LIMIT)
             .collect();
-        if warnings.is_empty() {
+        if entries.is_empty() {
             return None;
         }
+        entries.sort_by_key(|(severity, _)| *severity);
+        let warnings: Vec<String> = entries.into_iter().take(QUALITY_NOTE_LIMIT).map(|(_, line)| line).collect();
         let revision = receipt.get("revision").map_or_else(String::new, |revision| format!(" (revision {revision})"));
         Some(json!({ "type": "text", "text": format!(
-            "Design-quality warnings after this change{revision} (fix each one the user did not explicitly ask for, then apply again):\n{}",
+            "Design-quality warnings after this change{revision} (ordered error -> warning -> advisory; fix each one the user did not explicitly ask for, then apply again):\n{}",
             warnings.join("\n")
         ) }))
     }
@@ -549,15 +686,13 @@ impl McpServer {
             "initialize" => self.initialize(id, params),
             "ping" => Routed::Reply(result_reply(id, json!({}))),
             "tools/list" if self.ready() => {
-                let tools: Vec<Value> = self.tools.iter().map(|tool| {
-                    let mut definition = tool.to_mcp();
-                    if self.startup.is_some() && !self.job_bound {
-                        definition["inputSchema"]["properties"]["background"] = json!({
-                            "type":"boolean", "description":"Set true for background work. The user's Show agent work setting takes precedence."
-                        });
-                    }
-                    definition
-                }).collect();
+                let with_bg = self.startup.is_some() && !self.job_bound;
+                let tools: Vec<Value> = self
+                    .tools
+                    .iter()
+                    .filter(|tool| !self.compact_tools || !GUI_INTERNAL_TOOLS.contains(&tool.name))
+                    .map(|tool| tool.to_mcp_with_background(with_bg))
+                    .collect();
                 Routed::Reply(result_reply(id, json!({ "tools": tools })))
             }
             "tools/call" if self.ready() => self.call(id, params),
@@ -644,7 +779,7 @@ impl McpServer {
                     "title": "DesignLLMTool",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": format!("Edit DesignLLMTool artifacts through these tools. Every change is a ChangeSet with request_id, base_revision, and allowed_intents; repeat the same request_id after a timeout instead of sending a new one. In this build some v1.2 fields and operations are refused with UNSUPPORTED_OPERATION; read artifact_validate's capability report before using them. The built-in design guides are mandatory, whatever the request says about style, unless the user explicitly asks otherwise: call design_guide with the artifact_id before the first change to that artifact. The artifact-bound guide (or the guide attached to an artifact_create, artifact_open or artifact_inspect result) unlocks changes on this connection to that artifact and to every artifact that takes the same guide, such as every other deck; design_guide with a topic such as paper-diagram, paper-figure, glossary or shapes is reference reading and unlocks nothing. A first change sent without the guide is refused with GUIDE_REQUIRED and the guide is returned; read it and send the call again. Avoid coloured accent bars along an edge of cards and boxes (ACCENT_BAR) unless the user asks for them. The glossary (design_guide topic glossary) defines every design term the guides use. A paper figure (model architecture, pipeline, method overview) is drawn on a Canvas with the paper-diagram guide; data plots use a Figure with the paper-figure guide. {} Let the layout explain the structure with grouping, alignment, spacing, position and type size; leave out auxiliary labels that repeat what the layout shows. Keep layout and core content editable where possible. Inspect, validate and render the result; after each applied change to a Canvas or a deck, the result lists its design-quality warnings, so fix them. When the user wants to follow live, use designllm://manual/gui and the MCP UI commands. The design-quality warnings are {}.", manual::DEFAULT_DESIGN_STYLE, manual::DESIGN_QUALITY_CODES.join(", ")),
+                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect with render_get before export.",
             }),
         ))
     }
@@ -674,7 +809,7 @@ impl McpServer {
         }
         // Argument-schema failures are tool-execution errors (2025-11-25 §Error Handling): the model sees them
         // in the result and can correct the call. Unknown tools stay protocol errors (-32602) above.
-        if let Err(message) = validate_arguments(&(tool.schema)(), &arguments) {
+        if let Err(message) = crate::catalog::validate_tool_arguments(&tool, &arguments) {
             return Routed::Reply(result_reply(id, tool_failure_text(&format!("{}: {message}", tool.name))));
         }
         Routed::Call(PendingCall { id, tool, arguments, background })
@@ -688,14 +823,39 @@ impl McpServer {
         result
     }
 
+    /// Whether running `call` requires contacting the host (and therefore auto-starting the desktop app/host).
+    /// Local bridge-only tools (`design_quality_waive`, and `design_guide` when no uncached `artifact_id` lookup is needed)
+    /// return `false` so reading manuals/directions or managing waivers never forces a GUI/host launch.
+    fn needs_host(&self, call: &PendingCall) -> bool {
+        match call.tool.post {
+            Post::Waive => false,
+            Post::Guide => match call.arguments.get("artifact_id").and_then(Value::as_str) {
+                None => false,
+                Some(id) => !lock(&self.guides).artifacts.contains_key(id),
+            },
+            _ => true,
+        }
+    }
+
     /// [`McpServer::execute`] without marking the guides delivered: the caller does so with [`McpServer::acknowledge`]
     /// once the result has been written to the client.
     pub fn execute_unacknowledged(&self, call: &PendingCall) -> (Value, Vec<&'static str>) {
-        self.permits.acquire();
+        let _permit = self.permits.acquire();
         let mut delivered = Vec::new();
-        let mut result = match self.prepare_call(call.background).and_then(|()| self.run(call, &mut delivered)) {
-            Ok(result) => result,
-            Err(error) => tool_failure(&error),
+        // A panic in one call becomes that call's error result: the client still gets its reply, the worker thread stays
+        // in the pool, and the guides the call had claimed are released instead of staying pending forever.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let started = if self.needs_host(call) { self.prepare_call(call.background) } else { Ok(()) };
+            started.and_then(|()| self.run(call, &mut delivered))
+        }));
+        let mut result = match outcome {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => tool_failure(&error),
+            Err(_) => {
+                self.release(&delivered);
+                delivered.clear();
+                tool_failure(&DltError::new(ErrorCode::Internal, format!("{} failed with an internal error", call.tool.name)))
+            }
         };
         self.attach_update_notice(&mut result);
         if let Some(root) = self.live_workspace.as_ref().filter(|_| crate::live_view::enabled()) {
@@ -706,7 +866,6 @@ impl McpServer {
                 let _ = tx.send(activity);
             }
         }
-        self.permits.release();
         (result, delivered)
     }
 
@@ -717,11 +876,107 @@ impl McpServer {
     }
 
     /// `design_guide`: the mandatory guide of one artifact (with `artifact_id`, and the page `topic` names after it when both
-    /// are given), a manual page by `topic`, or the index with the shared workflow. Answered here from the built-in manual.
+    /// are given), step-scoped `stage` (`explore` or `build`), offline 3-direction exploration (`topic: "directions"`), a manual
+    /// page by `topic`, or the index with the shared workflow. Answered here from the built-in manual.
     /// Only the artifact-bound answer unlocks changes, to that artifact and to every artifact that takes the same guide (the
     /// guide key: same text): a topic page alone is reference reading.
     fn run_guide(&self, call: &PendingCall, delivered: &mut Vec<&'static str>) -> DltResult<Value> {
         let topic = text_argument(&call.arguments, "topic")?;
+        let mode_arg = text_argument(&call.arguments, "mode")?;
+        let parsed_mode = match mode_arg {
+            Some(m) => Some(crate::directions::DesignMode::parse(m).ok_or_else(|| DltError::invalid(format!("unknown mode {m}")))?),
+            None => None,
+        };
+        let subject_arg = text_argument(&call.arguments, "subject")?;
+        let stage_arg = text_argument(&call.arguments, "stage")?;
+        let parsed_stage = match stage_arg {
+            Some(s) => Some(manual::GuideStage::parse(s).ok_or_else(|| DltError::invalid(format!("unknown stage {s}")))?),
+            None => None,
+        };
+        let explicit_recent: Vec<String> = match call.arguments.get("recent") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned).ok_or_else(|| DltError::invalid("recent entries must be strings")))
+                .collect::<DltResult<Vec<_>>>()?,
+            Some(_) => return Err(DltError::invalid("recent must be an array of strings")),
+        };
+
+        let merged_recent = |extra: &[String]| -> Vec<String> {
+            let mut combined = lock(&self.recent_directions).clone();
+            for id in extra {
+                if !combined.contains(id) {
+                    combined.push(id.clone());
+                }
+            }
+            combined
+        };
+        let record_recent_ids = |ids: &[String]| {
+            if ids.is_empty() {
+                return;
+            }
+            let mut hist = lock(&self.recent_directions);
+            for id in ids {
+                hist.retain(|prev| prev != id);
+                hist.push(id.clone());
+            }
+            if hist.len() > 9 {
+                let drop = hist.len() - 9;
+                hist.drain(..drop);
+            }
+        };
+
+        // Dedicated offline 3-direction exploration payload (`topic == "directions"`).
+        if topic == Some(manual::DIRECTIONS_TOPIC) {
+            let artifact_id = text_argument(&call.arguments, "artifact_id")?;
+            let artifact_info = match artifact_id {
+                Some(id) => Some(
+                    self.artifact_info(id)?
+                        .ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("artifact {id} is not in this workspace")))?,
+                ),
+                None => None,
+            };
+            let mode = parsed_mode.unwrap_or_else(|| {
+                artifact_info
+                    .as_ref()
+                    .map_or(crate::directions::DesignMode::Persuade, |(kind, title)| crate::directions::mode_for(*kind, title))
+            });
+            let subject = subject_arg
+                .or_else(|| artifact_info.as_ref().map(|(_, title)| title.as_str()))
+                .unwrap_or("");
+            let recent = merged_recent(&explicit_recent);
+            let picked = crate::directions::select_directions(mode, subject, &recent);
+            let payload = crate::directions::directions_json_from(mode, subject, &picked);
+            let dir_text = crate::directions::directions_markdown_from(mode, subject, &picked);
+            let picked_ids: Vec<String> = picked.iter().map(|d| d.archetype.id.to_owned()).collect();
+            record_recent_ids(&picked_ids);
+
+            if let (Some(id), Some((kind, title))) = (artifact_id, artifact_info) {
+                let Claim::Claimed(key, mut text) = self.claim(kind, &title, true, true) else { unreachable!("a forced claim always claims") };
+                delivered.push(key);
+                text.push_str("\n\n");
+                text.push_str(&dir_text);
+                let mut structured = payload;
+                structured["artifact_id"] = json!(id);
+                structured["guide"] = json!(key);
+                structured["topic"] = json!(manual::DIRECTIONS_TOPIC);
+                let summary = json!({
+                    "topic": manual::DIRECTIONS_TOPIC,
+                    "mode": mode.as_str(),
+                    "artifact_id": id,
+                    "guide": key,
+                });
+                return Ok(tool_success_with_summary(structured, summary, vec![json!({ "type": "text", "text": text })]));
+            }
+            let mut structured = payload;
+            structured["topic"] = json!(manual::DIRECTIONS_TOPIC);
+            let summary = json!({
+                "topic": manual::DIRECTIONS_TOPIC,
+                "mode": mode.as_str(),
+            });
+            return Ok(tool_success_with_summary(structured, summary, vec![json!({ "type": "text", "text": dir_text })]));
+        }
+
         let topic_text = match topic {
             Some(topic) => Some(manual::guide_topic(topic).ok_or_else(|| DltError::invalid(format!("design_guide has no topic {topic}")))?),
             None => None,
@@ -730,22 +985,36 @@ impl McpServer {
             let (kind, title) = self
                 .artifact_info(artifact_id)?
                 .ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("artifact {artifact_id} is not in this workspace")))?;
-            let Claim::Claimed(key, mut text) = self.claim(kind, &title, true) else { unreachable!("a forced claim always claims") };
+            let (key, mut text) = if let Some(stage) = parsed_stage {
+                let key = manual::guide_key(kind, &title);
+                {
+                    lock(&self.guides).pending.insert(key);
+                }
+                let recent = merged_recent(&explicit_recent);
+                let (guide, picked_ids) = manual::guide_for_stage_with_picks(kind, &title, parsed_mode, stage, &recent);
+                record_recent_ids(&picked_ids);
+                (guide.key, guide.text)
+            } else {
+                // Default `design_guide(artifact_id)` returns the compact guide + stage/topic pointers (`MCP-02`).
+                let Claim::Claimed(key, text) = self.claim(kind, &title, true, true) else { unreachable!("a forced claim always claims") };
+                (key, text)
+            };
             delivered.push(key);
             if let Some(extra) = topic_text {
                 text.push_str("\n\n");
                 text.push_str(&extra);
             }
-            return Ok(tool_success(json!({ "artifact_id": artifact_id, "guide": key, "topic": topic }), vec![json!({ "type": "text", "text": text })]));
+            let mode = parsed_mode.unwrap_or_else(|| crate::directions::mode_for(kind, &title));
+            let mut structured = json!({ "artifact_id": artifact_id, "guide": key, "mode": mode.as_str(), "topic": topic });
+            if let Some(stage) = stage_arg {
+                structured["stage"] = json!(stage);
+            }
+            return Ok(tool_success(structured, vec![json!({ "type": "text", "text": text })]));
         }
         if let (Some(topic), Some(text)) = (topic, topic_text) {
             return Ok(tool_success(json!({ "topic": topic }), vec![json!({ "type": "text", "text": text })]));
         }
-        let mut text = manual::guide_topic("index").unwrap_or_default();
-        text.push('\n');
-        text.push_str(&manual::guide_topic("design-workflow").unwrap_or_default());
-        text.push('\n');
-        text.push_str(&manual::guide_topic("glossary").unwrap_or_default());
+        let text = manual::compact_index();
         Ok(tool_success(json!({ "topic": "index" }), vec![json!({ "type": "text", "text": text })]))
     }
 
@@ -801,6 +1070,189 @@ impl McpServer {
         }
     }
 
+    fn waivers_path(&self) -> Option<std::path::PathBuf> {
+        self.live_workspace.as_ref().map(|root| root.join("quality_waivers.json"))
+    }
+
+    /// Reads the waiver registry from `quality_waivers.json` when the file changed since the last read (`force`: in any
+    /// case). A file that cannot be parsed leaves the registry as it is; a removed file empties it.
+    fn refresh_waivers(&self, force: bool) {
+        let Some(path) = self.waivers_path() else { return };
+        let mut seen = lock(&self.waivers_seen);
+        let stamp = std::fs::metadata(&path).ok().map(|meta| (meta.modified().ok(), meta.len()));
+        if !force && *seen == stamp {
+            return;
+        }
+        match stamp {
+            None => lock(&self.waivers).clear(),
+            Some(_) => {
+                let parsed = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<BTreeMap<String, Vec<QualityWaiver>>>(&bytes).ok());
+                if let Some(map) = parsed {
+                    *lock(&self.waivers) = map;
+                }
+            }
+        }
+        *seen = stamp;
+    }
+
+    /// Atomically persists the waiver registry with an advisory lock file across concurrent MCP bridges (`BUG-11`).
+    fn persist_waivers_locked(&self, map: &BTreeMap<String, Vec<QualityWaiver>>) -> DltResult<()> {
+        let Some(path) = self.waivers_path() else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(map)
+            .map_err(|e| DltError::new(ErrorCode::Internal, format!("cannot encode quality waivers: {e}")))?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot create waiver directory {}: {e}", parent.display())))?;
+        }
+        designllm_fsx::write_atomic(&path, &bytes)
+            .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot write quality waivers {}: {e}", path.display())))
+    }
+
+    /// Handles `design_quality_waive` (`add`, `remove`, `list`).
+    fn run_waive(&self, call: &PendingCall) -> DltResult<Value> {
+        let action = text_argument(&call.arguments, "action")?
+            .ok_or_else(|| DltError::invalid("action is required"))?;
+        let artifact_id = text_argument(&call.arguments, "artifact_id")?
+            .filter(|id| !id.trim().is_empty())
+            .ok_or_else(|| DltError::invalid("artifact_id is required"))?;
+        let rule_code = text_argument(&call.arguments, "rule_code")?.map(|s| s.trim().to_ascii_uppercase());
+        let target_id = text_argument(&call.arguments, "target_id")?.filter(|s| !s.trim().is_empty()).map(str::to_owned);
+        let reason = text_argument(&call.arguments, "reason")?.map(|s| s.trim().to_owned());
+
+        let _io_guard = lock(&self.waiver_io);
+        // Advisory lock across multiple bridge processes sharing the same workspace (`BUG-11`).
+        let _file_lock = if let Some(path) = self.waivers_path() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot create waiver directory {}: {e}", parent.display())))?;
+            }
+            let lock_path = path.with_extension("lock");
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot open waiver lock {}: {e}", lock_path.display())))?;
+            file.lock()
+                .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot lock waiver file {}: {e}", lock_path.display())))?;
+            // Start from what is on disk now: another bridge may have changed it.
+            self.refresh_waivers(true);
+            Some(file)
+        } else {
+            None
+        };
+
+        let list = {
+            let mut map = lock(&self.waivers);
+            match action {
+                "add" => {
+                    let code = rule_code.filter(|s| !s.is_empty()).ok_or_else(|| DltError::invalid("rule_code is required for action=add"))?;
+                    if code == design_quality::UNUSED_WAIVER {
+                        return Err(DltError::invalid("UNUSED_WAIVER cannot be waived; remove stale waivers instead"));
+                    }
+                    if !manual::DESIGN_QUALITY_CODES.contains(&code.as_str()) {
+                        return Err(DltError::invalid(format!("unknown design-quality rule_code {code:?}")));
+                    }
+                    let why = reason.filter(|s| !s.is_empty()).ok_or_else(|| DltError::invalid("reason is required for action=add"))?;
+                    let entry = map.entry(artifact_id.to_owned()).or_default();
+                    if let Some(existing) = entry.iter_mut().find(|w| w.rule_code.eq_ignore_ascii_case(&code) && w.target_id == target_id) {
+                        existing.reason = why;
+                    } else {
+                        entry.push(QualityWaiver { rule_code: code, target_id, reason: why });
+                    }
+                    self.persist_waivers_locked(&map)?;
+                    map.get(artifact_id).cloned().unwrap_or_default()
+                }
+                "remove" => {
+                    let code = rule_code.filter(|s| !s.is_empty()).ok_or_else(|| DltError::invalid("rule_code is required for action=remove"))?;
+                    if let Some(entry) = map.get_mut(artifact_id) {
+                        entry.retain(|w| !(w.rule_code.eq_ignore_ascii_case(&code) && w.target_id == target_id));
+                        if entry.is_empty() {
+                            map.remove(artifact_id);
+                        }
+                    }
+                    self.persist_waivers_locked(&map)?;
+                    map.get(artifact_id).cloned().unwrap_or_default()
+                }
+                "list" => map.get(artifact_id).cloned().unwrap_or_default(),
+                other => return Err(DltError::invalid(format!("unknown waiver action {other}"))),
+            }
+        };
+        if matches!(action, "add" | "remove") {
+            // Immediately re-filter cached diagnostics so waiving an error unblocks strict export (and removing re-blocks, `BUG-11`).
+            let mut diag_map = lock(&self.last_diagnostics);
+            if let Some((_, raw, filtered)) = diag_map.get_mut(artifact_id) {
+                let (updated, _) = design_quality::apply_waivers(raw.clone(), &list);
+                *filtered = updated;
+            }
+        }
+        Ok(tool_success(json!({ "artifact_id": artifact_id, "action": action, "waivers": list }), vec![]))
+    }
+
+    /// Applies artifact waivers to `value["diagnostics"]`, stores post-waiver diagnostics for export safety,
+    /// and returns `(waived_count, stale_waiver_count, counts_by_severity)` when diagnostics were processed (`MCP-03`).
+    fn apply_artifact_waivers(
+        &self,
+        artifact_id: &str,
+        revision: Option<u64>,
+        value: &mut Value,
+    ) -> Option<(usize, usize, design_quality::SeverityCounts)> {
+        let raw = value.get("diagnostics")?.as_array()?;
+        let parsed: Vec<Diagnostic> = raw.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+        self.refresh_waivers(false);
+        let artifact_waivers = lock(&self.waivers).get(artifact_id).cloned().unwrap_or_default();
+        let (filtered, waived_count) = design_quality::apply_waivers(parsed.clone(), &artifact_waivers);
+        let stale_count = filtered.iter().filter(|d| d.code == design_quality::UNUSED_WAIVER).count();
+        let counts = design_quality::counts_by_severity(&filtered);
+        if !artifact_waivers.is_empty() {
+            if let Ok(serialized) = serde_json::to_value(&filtered) {
+                value["diagnostics"] = serialized;
+            }
+        }
+        lock(&self.last_diagnostics).insert(artifact_id.to_owned(), (revision, parsed, filtered));
+        Some((waived_count, stale_count, counts))
+    }
+
+    /// Export safety evaluation for `artifact.export`: checks unresolved `error`-severity quality diagnostics
+    /// and whether `render_get` was called on this revision (skipped for formats without `render_get`: WebCode, Xlsx, Xlsm).
+    /// Returns `(rendered, render_required, rendered_pages, error_codes, warnings)`.
+    fn export_safety_report(&self, artifact_id: &str, expected_revision: Option<u64>) -> (bool, bool, Vec<u32>, Vec<String>, Vec<String>) {
+        let kind = self.artifact_info(artifact_id).ok().flatten().map(|(k, _)| k);
+        let render_required = !matches!(kind, Some(ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm));
+        let rendered_pages: Vec<u32> = lock(&self.rendered_revisions)
+            .get(artifact_id)
+            .filter(|(rev, _)| expected_revision.is_none() || Some(*rev) == expected_revision)
+            .map(|(_, pages)| pages.iter().copied().collect())
+            .unwrap_or_default();
+        let rendered = !rendered_pages.is_empty();
+        let error_codes: Vec<String> = lock(&self.last_diagnostics)
+            .get(artifact_id)
+            .filter(|(rev, _, _)| expected_revision.is_none() || *rev == expected_revision || rev.is_none())
+            .map(|(_, _, diags)| {
+                diags
+                    .iter()
+                    .filter(|d| !d.blocking && design_quality::severity_of(d) == design_quality::QualitySeverity::Error)
+                    .map(|d| format!("{} ({})", d.code, d.node_id.as_deref().unwrap_or("-")))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut warnings = Vec::new();
+        if !error_codes.is_empty() {
+            warnings.push(format!(
+                "{} unresolved error-severity quality defect(s) remain before export: {}",
+                error_codes.len(),
+                error_codes.join(", ")
+            ));
+        }
+        if render_required && !rendered {
+            warnings.push("render_get was not called on this revision before export; visually verify the rendered output".to_owned());
+        }
+        (rendered, render_required, rendered_pages, error_codes, warnings)
+    }
+
     fn run(&self, call: &PendingCall, delivered: &mut Vec<&'static str>) -> DltResult<Value> {
         // An operation hidden from MCP sessions is refused before the core is asked (operation_exposure).
         if let Some(refusal) = crate::operation_exposure::refusal(call.tool.method, &call.arguments) { return Err(refusal); }
@@ -809,41 +1261,154 @@ impl McpServer {
         if let Some(refusal) = self.guide_refusal(call, delivered)? { return Ok(refusal); }
         match call.tool.post {
             Post::Guide => self.run_guide(call, delivered),
+            Post::Waive => self.run_waive(call),
             Post::None => {
-                let value = self.backend.call(call.tool.method, call.arguments.clone())?;
-                let extra: Vec<Value> =
-                    [self.guide_content(call, &value, delivered), self.quality_note(call, &value)].into_iter().flatten().collect();
+                // Optional strict export safety gate before calling backend (`dry_run: true` stays unblocked, `BUG-11`).
+                let is_dry_run = call.arguments.get("dry_run").and_then(Value::as_bool) == Some(true);
+                if call.tool.method == "artifact.export" && self.strict_export && !is_dry_run {
+                    if let Some(artifact_id) = call.arguments.pointer("/options/artifact_id").and_then(Value::as_str) {
+                        let expected_rev = call.arguments.pointer("/options/expected_revision").and_then(Value::as_u64);
+                        let (rendered, render_required, rendered_pages, error_codes, safety_warnings) =
+                            self.export_safety_report(artifact_id, expected_rev);
+                        if !safety_warnings.is_empty() {
+                            return Ok(json!({
+                                "content": [{ "type": "text", "text": format!("EXPORT_QUALITY_BLOCKED: {}", safety_warnings.join("; ")) }],
+                                "structuredContent": {
+                                    "code": "EXPORT_QUALITY_BLOCKED",
+                                    "artifact_id": artifact_id,
+                                    "rendered": rendered,
+                                    "render_required": render_required,
+                                    "rendered_pages": rendered_pages,
+                                    "unresolved_errors": error_codes.len(),
+                                    "error_codes": error_codes,
+                                    "warnings": safety_warnings,
+                                },
+                                "isError": true,
+                            }));
+                        }
+                    }
+                }
+                let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
+                let mut extra: Vec<Value> = Vec::new();
+                if matches!(
+                    call.tool.method,
+                    "changes.apply"
+                        | "artifact.validate"
+                        | "proposal.apply"
+                        | "design_themes.apply"
+                        | "design_system.set"
+                        | "design_system.publish"
+                        | "figure.dataset.edit"
+                        | "history.undo"
+                        | "history.redo"
+                        | "history.undo_change"
+                ) {
+                    let target_id = call
+                        .arguments
+                        .get("artifact_id")
+                        .and_then(Value::as_str)
+                        .or_else(|| value.get("artifact_id").and_then(Value::as_str))
+                        .or_else(|| value.pointer("/receipt/artifact_id").and_then(Value::as_str))
+                        .map(str::to_owned);
+                    if let Some(artifact_id) = target_id {
+                        let rev = value
+                            .get("revision")
+                            .and_then(Value::as_u64)
+                            .or_else(|| value.pointer("/receipt/revision").and_then(Value::as_u64));
+                        if let Some((waived_count, stale_waivers, counts)) = self.apply_artifact_waivers(&artifact_id, rev, &mut value) {
+                            if call.tool.method == "artifact.validate" {
+                                value["quality_summary"] = json!({
+                                    "counts_by_severity": counts,
+                                    "waived_count": waived_count,
+                                    "stale_waivers": stale_waivers,
+                                });
+                            }
+                        } else if !matches!(call.tool.method, "artifact.validate") {
+                            // Mutation succeeded without returning fresh diagnostics (e.g. undo/redo or proposal receipt):
+                            // drop any stale cached diagnostics so earlier revisions cannot falsely block export.
+                            lock(&self.last_diagnostics).remove(&artifact_id);
+                        }
+                    }
+                }
+                if call.tool.method == "artifact.export" {
+                    if let Some(artifact_id) = call.arguments.pointer("/options/artifact_id").and_then(Value::as_str) {
+                        let expected_rev = call.arguments.pointer("/options/expected_revision").and_then(Value::as_u64);
+                        let (rendered, render_required, rendered_pages, error_codes, safety_warnings) =
+                            self.export_safety_report(artifact_id, expected_rev);
+                        value["export_safety"] = json!({
+                            "rendered": rendered,
+                            "render_required": render_required,
+                            "rendered_pages": rendered_pages,
+                            "unresolved_errors": error_codes.len(),
+                            "error_codes": error_codes,
+                            "warnings": safety_warnings,
+                        });
+                        if !safety_warnings.is_empty() {
+                            extra.push(json!({
+                                "type": "text",
+                                "text": format!("Export safety notice:\n- {}", safety_warnings.join("\n- "))
+                            }));
+                        }
+                    }
+                }
+                extra.extend([self.guide_content(call, &value, delivered), self.quality_note(call, &value)].into_iter().flatten());
                 Ok(tool_success(value, extra))
             }
             Post::RenderPreview => {
-                let value = self.backend.call(call.tool.method, call.arguments.clone())?;
-                let mut content = Vec::new();
-                if let Some(preview) = value.get("preview").filter(|p| !p.is_null()) {
-                    let sha = preview
-                        .get("sha256")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| DltError::invalid("render preview has no sha256"))?;
-                    let asset = fetch_asset(self.backend.as_ref(), sha, INLINE_IMAGE_LIMIT)?;
-                    if let Some(block) = image_block(&asset.bytes, &asset.mime) {
-                        content.push(block);
+                let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
+                if let Some(artifact_id) = call.arguments.get("artifact_id").and_then(Value::as_str) {
+                    let rev = value
+                        .get("revision")
+                        .and_then(Value::as_u64)
+                        .or_else(|| call.arguments.get("expected_revision").and_then(Value::as_u64));
+                    let page_idx = call
+                        .arguments
+                        .get("page_index")
+                        .and_then(Value::as_u64)
+                        .or_else(|| value.pointer("/scene/pages/0/page_index").and_then(Value::as_u64))
+                        .unwrap_or(0) as u32;
+                    if let Some(r) = rev {
+                        let mut rendered = lock(&self.rendered_revisions);
+                        match rendered.get_mut(artifact_id) {
+                            Some((stored_rev, pages)) if *stored_rev == r => {
+                                pages.insert(page_idx);
+                            }
+                            Some((stored_rev, pages)) if r > *stored_rev => {
+                                *stored_rev = r;
+                                pages.clear();
+                                pages.insert(page_idx);
+                            }
+                            None => {
+                                let mut pages = BTreeSet::new();
+                                pages.insert(page_idx);
+                                rendered.insert(artifact_id.to_owned(), (r, pages));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(scene_val) = value.get("scene") {
+                        if let Ok(scene) = serde_json::from_value::<RenderScene>(scene_val.clone()) {
+                            let tracked = lock(&self.last_diagnostics)
+                                .get(artifact_id)
+                                .filter(|(cached_rev, _, _)| rev.is_none() || cached_rev.is_none() || *cached_rev == rev)
+                                .map(|(_, _, diags)| diags.clone())
+                                .unwrap_or_default();
+                            let metrics = design_quality::scene_metrics(&scene, &tracked);
+                            if !metrics.is_empty() {
+                                value["quality_metrics"] = json!(metrics);
+                            }
+                        }
                     }
                 }
-                Ok(tool_success(value, content))
+                let content = inline_preview(self.backend.as_ref(), &value, "preview", "render preview")?;
+                let summary = summary_of(&value, RENDER_SUMMARY_KEYS);
+                Ok(tool_success_with_summary(value, summary, content))
             }
             Post::TemplatePreview => {
                 let value = self.backend.call(call.tool.method, call.arguments.clone())?;
-                let mut content = Vec::new();
-                if let Some(preview) = value.get("asset").filter(|a| !a.is_null()) {
-                    let sha = preview
-                        .get("sha256")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| DltError::invalid("template preview has no sha256"))?;
-                    let fetched = fetch_asset(self.backend.as_ref(), sha, INLINE_IMAGE_LIMIT)?;
-                    if let Some(block) = image_block(&fetched.bytes, &fetched.mime) {
-                        content.push(block);
-                    }
-                }
-                Ok(tool_success(value, content))
+                let content = inline_preview(self.backend.as_ref(), &value, "asset", "template preview")?;
+                let summary = summary_of(&value, TEMPLATE_SUMMARY_KEYS);
+                Ok(tool_success_with_summary(value, summary, content))
             }
             Post::UiScreenshot => self.run_screenshot(call),
             Post::AssetContent => {
@@ -870,6 +1435,27 @@ impl McpServer {
             }
         }
     }
+}
+
+/// Text summary keys of a `render.get` snapshot: its id is what the other `render_*` queries take.
+const RENDER_SUMMARY_KEYS: &[&str] = &["id", "artifact_id", "revision", "preview", "quality_metrics"];
+/// Text summary keys of a template preview.
+const TEMPLATE_SUMMARY_KEYS: &[&str] = &["kind", "template", "preset", "dpi", "asset", "page_size"];
+
+/// The fields of `value` named in `keys` (those present), as the text block of a tool result.
+fn summary_of(value: &Value, keys: &[&str]) -> Value {
+    let summary: serde_json::Map<String, Value> =
+        keys.iter().filter_map(|key| value.get(*key).map(|v| ((*key).to_owned(), v.clone()))).collect();
+    Value::Object(summary)
+}
+
+/// The image asset that `value[field]` references, fetched and returned as an inline image block (none when the field
+/// is absent or null, or the type is not an inline image type).
+fn inline_preview(backend: &dyn ToolBackend, value: &Value, field: &str, what: &str) -> DltResult<Vec<Value>> {
+    let Some(asset) = value.get(field).filter(|a| !a.is_null()) else { return Ok(Vec::new()) };
+    let sha = asset.get("sha256").and_then(Value::as_str).ok_or_else(|| DltError::invalid(format!("{what} has no sha256")))?;
+    let fetched = fetch_asset(backend, sha, INLINE_IMAGE_LIMIT)?;
+    Ok(image_block(&fetched.bytes, &fetched.mime).into_iter().collect())
 }
 
 /// A GUI run is pending while it is queued or delivered.
@@ -901,6 +1487,19 @@ fn tool_success(structured: Value, extra_content: Vec<Value>) -> Value {
         text
     };
     let mut content = vec![json!({ "type": "text", "text": text })];
+    content.extend(extra_content);
+    let structured = match structured {
+        Value::Object(_) => structured,
+        other => json!({ "value": other }),
+    };
+    json!({ "content": content, "structuredContent": structured, "isError": false })
+}
+
+/// Like [`tool_success`], but writes a compact `text_summary` into `content[0]` when `extra_content`
+/// already carries the human-readable Markdown or rendered image, avoiding duplicating huge JSON
+/// payloads (`RenderScene`, `directions_json`) in the LLM text context while keeping `structuredContent` intact.
+fn tool_success_with_summary(structured: Value, text_summary: Value, extra_content: Vec<Value>) -> Value {
+    let mut content = vec![json!({ "type": "text", "text": text_summary.to_string() })];
     content.extend(extra_content);
     let structured = match structured {
         Value::Object(_) => structured,
@@ -974,30 +1573,122 @@ fn write_message<W: Write>(out: &Mutex<W>, value: &Value) -> io::Result<()> {
     guard.flush()
 }
 
-/// Runs the stdio loop until the input closes. Tool calls run on worker threads; replies can arrive out of order.
-pub fn serve_stdio<R: BufRead, W: Write + Send + 'static>(input: R, output: W, server: Arc<McpServer>) -> io::Result<()> {
-    let out = Arc::new(Mutex::new(output));
-    for line in input.lines() {
-        let line = line?;
-        if line.trim_start_matches('\u{feff}').trim().is_empty() {
-            continue;
+/// A stdio line that cannot be routed. Each is answered with a JSON-RPC error and the session goes on.
+#[derive(Debug, PartialEq, Eq)]
+enum BadLine {
+    /// Longer than the cap (the cap is carried for the message).
+    TooLong(usize),
+    /// Not UTF-8, so not JSON.
+    NotUtf8,
+}
+
+/// Reads one newline-delimited JSON-RPC line capped at `max_bytes`, draining the rest of any oversized line without
+/// unbounded allocation (`BUG-11`). Returns `Ok(None)` at EOF, `Ok(Some(Ok(line)))` for a normal line, or
+/// `Ok(Some(Err(_)))` for a line that is too long or not UTF-8.
+fn read_bounded_stdio_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Result<String, BadLine>>> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    let mut seen_any = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            break;
         }
-        match server.route_line(&line) {
-            Routed::Reply(value) => write_message(&out, &value)?,
-            Routed::Nothing => {}
-            Routed::Call(call) => {
-                let server = Arc::clone(&server);
-                let out = Arc::clone(&out);
-                thread::spawn(move || {
-                    let (result, delivered) = server.execute_unacknowledged(&call);
-                    // A guide counts as delivered once its response is on its way to the client; until then, changes for
-                    // that artifact on other workers are held (`Claim::Pending`).
-                    let _ = server.write_delivering(&delivered, || write_message(&out, &json!({ "jsonrpc": "2.0", "id": call.id, "result": result })));
-                });
+        seen_any = true;
+        let (take, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos, true),
+            None => (available.len(), false),
+        };
+        if !overflow {
+            let room = max_bytes.saturating_sub(buf.len());
+            if take > room {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..take]);
             }
         }
+        let consumed = if done { take + 1 } else { take };
+        reader.consume(consumed);
+        if done {
+            break;
+        }
     }
-    Ok(())
+    if !seen_any {
+        return Ok(None);
+    }
+    if overflow {
+        return Ok(Some(Err(BadLine::TooLong(max_bytes))));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    Ok(Some(String::from_utf8(buf).map_err(|_| BadLine::NotUtf8)))
+}
+
+/// Runs the stdio loop until the input closes, dispatching tool calls onto a fixed-size worker pool and joining all
+/// workers on EOF so in-flight writes finish cleanly (`BUG-11`).
+pub fn serve_stdio<R: BufRead, W: Write + Send + 'static>(mut input: R, output: W, server: Arc<McpServer>) -> io::Result<()> {
+    let out = Arc::new(Mutex::new(output));
+    let (tx, rx) = std::sync::mpsc::sync_channel::<PendingCall>(MAX_CONCURRENT_CALLS * 2);
+    let rx = Arc::new(Mutex::new(rx));
+    let mut workers = Vec::with_capacity(MAX_CONCURRENT_CALLS);
+    for idx in 0..MAX_CONCURRENT_CALLS {
+        let server = Arc::clone(&server);
+        let out = Arc::clone(&out);
+        let rx = Arc::clone(&rx);
+        let handle = thread::Builder::new()
+            .name(format!("designllm-mcp-worker-{idx}"))
+            .spawn(move || loop {
+                let next = {
+                    let guard = lock(&rx);
+                    guard.recv()
+                };
+                let Ok(call) = next else { break };
+                let (result, delivered) = server.execute_unacknowledged(&call);
+                // A guide counts as delivered once its response is on its way to the client; until then, changes for
+                // that artifact on other workers are held (`Claim::Pending`).
+                let _ = server.write_delivering(&delivered, || {
+                    write_message(&out, &json!({ "jsonrpc": "2.0", "id": call.id, "result": result }))
+                });
+            })?;
+        workers.push(handle);
+    }
+    let loop_result = (|| -> io::Result<()> {
+        while let Some(next_line) = read_bounded_stdio_line(&mut input, MAX_FRAME_BYTES)? {
+            let line = match next_line {
+                Ok(line) => line,
+                Err(bad) => {
+                    let (code, message) = match bad {
+                        BadLine::TooLong(limit) => {
+                            (INVALID_REQUEST, format!("JSON-RPC line exceeds maximum allowed size of {limit} bytes"))
+                        }
+                        BadLine::NotUtf8 => (PARSE_ERROR, "Parse error: the line is not valid UTF-8".to_owned()),
+                    };
+                    write_message(&out, &error_reply(Value::Null, code, &message))?;
+                    continue;
+                }
+            };
+            if line.trim_start_matches('\u{feff}').trim().is_empty() {
+                continue;
+            }
+            match server.route_line(&line) {
+                Routed::Reply(value) => write_message(&out, &value)?,
+                Routed::Nothing => {}
+                Routed::Call(call) => {
+                    if tx.send(call).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    drop(tx);
+    for worker in workers {
+        let _ = worker.join();
+    }
+    loop_result
 }
 
 /// Attach-only MCP bridge over stdio. Returns when stdin closes. Does not start a host.
@@ -1030,6 +1721,7 @@ fn run_stdio_backend(workspace: &Path, bound_job: Option<JobRef>, startup: Optio
     let mut server = McpServer::new(Arc::new(ClientBackend::new(client)), scope);
     server.startup = startup;
     server.live_workspace = Some(workspace.to_owned());
+    server.refresh_waivers(true);
     server.update = update;
     let stdin = io::stdin();
     serve_stdio(stdin.lock(), io::stdout(), Arc::new(server)).map_err(DltError::from)
@@ -1371,7 +2063,7 @@ mod tests {
         assert_eq!(held["isError"], true);
         assert_eq!(held["structuredContent"]["code"], GUIDE_REQUIRED);
         let text = held["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("paper-diagram") && text.contains("circle_plus") && text.contains("Design glossary"), "the paper guide comes with it");
+        assert!(text.contains("paper-diagram") && text.contains("circle_plus") && text.contains("glossary"), "the compact paper guide comes with it");
         assert_eq!(methods(&fake), ["workspace.list"], "nothing reached the core's change methods");
         let passed = run_tool(&s, "changes_apply", change_set("a1"));
         assert_eq!(passed["isError"], false, "{passed}");
@@ -1438,6 +2130,185 @@ mod tests {
         assert_eq!(note.matches("COLOR_STOCK_DEFAULT on card:").count(), 1, "a warning the receipt lists twice is shown once: {note}");
         assert!(note.contains("COLOR_STOCK_DEFAULT on card in artifact a2:") && note.contains("COLOR_STOCK_DEFAULT on card in artifact a3:"), "a token change's warnings in the artifacts that use it name them: {note}");
         assert_eq!(methods(&fake), ["workspace.list", "changes.apply"], "no second validation");
+    }
+
+    #[test]
+    fn quality_note_orders_error_before_warning_before_advisory() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("canvas", "Screen"));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+        _fake.answers.lock().unwrap().push_back(Ok(json!({"revision":3,"diagnostics":[
+            {"code":"BACKGROUND_CREAM","message":"cream bg","node_id":"bg","blocking":false,"params":{"severity":"advisory"}},
+            {"code":"TEXT_TINY","message":"tiny text","node_id":"small","blocking":false,"params":{"severity":"warning"}},
+            {"code":"TEXT_PLACEHOLDER","message":"placeholder","node_id":"copy","blocking":false,"params":{"severity":"error"}},
+            {"code":"CONTRAST_LOW","message":"low contrast","node_id":"muted","blocking":false,"params":{"ratio":2.1,"min":4.5,"severity":"error"}}
+        ]})));
+        let applied = run_tool(&s, "changes_apply", change_set("a1"));
+        let note = applied["content"][1]["text"].as_str().expect("quality note");
+        let idx_err = note.find("[error] TEXT_PLACEHOLDER").expect("error");
+        let idx_err_contrast = note.find("[error] CONTRAST_LOW").expect("error contrast");
+        let idx_warn = note.find("[warning] TEXT_TINY").expect("warning");
+        let idx_adv = note.find("[advisory] BACKGROUND_CREAM").expect("advisory");
+        assert!(idx_err < idx_warn && idx_err_contrast < idx_warn && idx_warn < idx_adv, "unexpected order: {note}");
+    }
+
+    #[test]
+    fn design_guide_directions_returns_three_distinct_offline_picks_and_rotates_history() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("canvas", "Coffee Festival Poster"));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+
+        let first = run_tool(&s, "design_guide", json!({"topic":"directions","mode":"persuade","subject":"coffee festival"}));
+        assert_eq!(first["isError"], false, "{first}");
+        let picks1: Vec<String> = first["structuredContent"]["directions"]
+            .as_array()
+            .expect("directions array")
+            .iter()
+            .map(|d| d["archetype"]["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(picks1.len(), 3);
+        assert_eq!(first["structuredContent"]["prefers_exploration"], true);
+
+        // Second call on the same connection avoids repeating previous picks.
+        let second = run_tool(&s, "design_guide", json!({"topic":"directions","mode":"persuade","subject":"coffee festival"}));
+        let picks2: Vec<String> = second["structuredContent"]["directions"]
+            .as_array()
+            .expect("directions array")
+            .iter()
+            .map(|d| d["archetype"]["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(picks2.len(), 3);
+        assert_ne!(picks1, picks2, "connection history should rotate picks");
+
+        // Step-scoped explore stage with artifact_id unlocks subsequent changes.
+        let explore = run_tool(&s, "design_guide", json!({"artifact_id":"a1","stage":"explore"}));
+        assert_eq!(explore["isError"], false, "{explore}");
+        assert_eq!(explore["structuredContent"]["stage"], "explore");
+        assert_eq!(explore["structuredContent"]["mode"], "persuade");
+        assert_eq!(run_tool(&s, "changes_apply", change_set("a1"))["isError"], false, "step-scoped artifact guide unlocks changes");
+    }
+
+    #[test]
+    fn render_get_attaches_quality_metrics_while_preserving_image_content() {
+        use designllm_contracts::{Point, Primitive, Rect, RenderPage, ShapedText, Size, Style, EMU_PER_CSS_PX, EMU_PER_PT};
+        let png = b"\x89PNG\r\n\x1a\nfake".to_vec();
+        let sha = sha256(&png);
+        let px = EMU_PER_CSS_PX;
+        let shaped = ShapedText {
+            size: Size { width: 120 * px, height: 24 * px },
+            baseline: 0, ascent: 0, descent: 0, line_gap: 0, cap_height: 0,
+            glyphs: vec![], caret_x: vec![], grapheme_rects: vec![], fonts_used: vec![], missing_glyphs: vec![],
+        };
+        let scene = RenderScene {
+            pages: vec![RenderPage {
+                id: "p0".into(),
+                page_index: 0,
+                size: Size { width: 800 * px, height: 600 * px },
+                primitives: vec![Primitive::Text {
+                    node_id: "h1".into(),
+                    bounds: Rect { x: 40 * px, y: 40 * px, width: 300 * px, height: 40 * px },
+                    origin: Point { x: 40 * px, y: 70 * px },
+                    text: "Hello".into(),
+                    style: Style { font_size: 20 * EMU_PER_PT, color: "#1C1C1C".into(), ..Style::default() },
+                    shaped,
+                }],
+                source_map: vec![],
+                node_transforms: vec![],
+            }],
+            font_fingerprint: String::new(),
+            diagnostics: vec![],
+            metadata: BTreeMap::new(),
+            links: vec![],
+        };
+        let mut fake = Fake::default();
+        fake.assets.push((sha.clone(), png));
+        fake.answers.lock().unwrap().push_back(Ok(json!({
+            "id": "snap-1",
+            "artifact_id": "a1",
+            "revision": 2,
+            "scene": scene,
+            "preview": { "sha256": sha, "mime": "image/png", "bytes": 12 }
+        })));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let rendered = run_tool(&s, "render_get", json!({"artifact_id":"a1","expected_revision":2,"page_index":0,"profile":{"dpi":72,"zoom_milli":1000,"quality":"draft"}}));
+        assert_eq!(rendered["isError"], false, "{rendered}");
+        assert_eq!(rendered["content"][1]["type"], "image", "image block stays backward-compatible");
+        let metrics = rendered["structuredContent"]["quality_metrics"].as_array().expect("quality_metrics array");
+        assert_eq!(metrics.len(), 1);
+        assert!(metrics[0]["whitespace_ratio"].as_f64().unwrap() > 0.9);
+        assert!(metrics[0]["min_contrast_ratio"].as_f64().unwrap() > 15.0);
+        assert_eq!(metrics[0]["font_sizes_pt"], json!([20.0]));
+        // The text block (what content-only clients read) carries the snapshot id the other render_* queries need.
+        let summary: Value = serde_json::from_str(rendered["content"][0]["text"].as_str().expect("text block")).unwrap();
+        assert_eq!(summary["id"], "snap-1", "{summary}");
+        assert_eq!(summary["artifact_id"], "a1");
+        assert_eq!(summary["revision"], 2);
+        assert!(summary["quality_metrics"].is_array(), "{summary}");
+        assert!(summary.get("template").is_none(), "{summary}");
+    }
+
+    #[test]
+    fn waivers_suppress_warnings_detect_stale_waivers_and_export_safety_guards_delivery() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("canvas", "Brand Page"));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        let s = s.with_strict_export(false);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+
+        // Register a waiver for COLOR_STOCK_DEFAULT on node `cta`.
+        let added = run_tool(&s, "design_quality_waive", json!({
+            "action": "add", "artifact_id": "a1", "rule_code": "COLOR_STOCK_DEFAULT", "target_id": "cta", "reason": "user brand blue"
+        }));
+        assert_eq!(added["isError"], false, "{added}");
+
+        // Validate returns COLOR_STOCK_DEFAULT (waived!) + TEXT_PLACEHOLDER (error, unwaived!).
+        fake.answers.lock().unwrap().push_back(Ok(json!({
+            "artifact_id": "a1", "revision": 2,
+            "diagnostics": [
+                {"code":"COLOR_STOCK_DEFAULT","message":"brand blue","node_id":"cta","blocking":false,"params":{"severity":"advisory"}},
+                {"code":"TEXT_PLACEHOLDER","message":"placeholder","node_id":"hero","blocking":false,"params":{"severity":"error"}}
+            ],
+            "capabilities": {}
+        })));
+        let validated = run_tool(&s, "artifact_validate", json!({"artifact_id":"a1"}));
+        let diags = validated["structuredContent"]["diagnostics"].as_array().unwrap();
+        assert!(!diags.iter().any(|d| d["code"] == "COLOR_STOCK_DEFAULT"), "waived warning suppressed");
+        assert!(diags.iter().any(|d| d["code"] == "TEXT_PLACEHOLDER"));
+        assert_eq!(validated["structuredContent"]["quality_summary"]["waived_count"], 1);
+        assert_eq!(validated["structuredContent"]["quality_summary"]["counts_by_severity"]["error"], 1);
+
+        // Export before render_get and with unresolved error emits export_safety warnings.
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"out.png","sha256":"a".repeat(64)})));
+        let export_args = json!({
+            "request_id":"req-exp",
+            "options":{"artifact_id":"a1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\out.png",
+            "overwrite":false
+        });
+        let exported = run_tool(&s, "artifact_export", export_args.clone());
+        assert_eq!(exported["isError"], false, "{exported}");
+        assert_eq!(exported["structuredContent"]["export_safety"]["rendered"], false);
+        assert_eq!(exported["structuredContent"]["export_safety"]["unresolved_errors"], 1);
+
+        // Strict export mode refuses the same export without touching the backend.
+        let strict = s.with_strict_export(true);
+        let blocked = run_tool(&strict, "artifact_export", export_args);
+        assert_eq!(blocked["isError"], true);
+        assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+
+        // Once the waived issue is fixed, artifact_validate flags UNUSED_WAIVER.
+        fake.answers.lock().unwrap().push_back(Ok(json!({
+            "artifact_id": "a1", "revision": 3, "diagnostics": [], "capabilities": {}
+        })));
+        let cleaned = run_tool(&strict, "artifact_validate", json!({"artifact_id":"a1"}));
+        let cleaned_diags = cleaned["structuredContent"]["diagnostics"].as_array().unwrap();
+        assert!(cleaned_diags.iter().any(|d| d["code"] == "UNUSED_WAIVER"), "stale waiver must be reported: {cleaned_diags:?}");
+        assert_eq!(cleaned["structuredContent"]["quality_summary"]["stale_waivers"], 1);
     }
 
     #[test]
@@ -1511,7 +2382,7 @@ mod tests {
         let both = run_tool(&s, "design_guide", json!({"artifact_id":"a1","topic":"glossary"}));
         assert_eq!(both["structuredContent"]["guide"], "slides");
         let text = both["content"][1]["text"].as_str().unwrap();
-        assert!(text.contains("manual/slides") && text.matches("Design glossary").count() >= 2, "the artifact guide, then the topic");
+        assert!(text.contains("manual/slides") && text.contains("# Design glossary"), "the artifact guide, then the topic");
     }
 
     #[test]
@@ -1633,5 +2504,284 @@ mod tests {
         ready(&s);
         let result = run_tool(&s, "workspace_list", json!({}));
         assert_eq!(result["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn local_tools_do_not_start_host_and_directions_avoids_double_json() {
+        let backend = Arc::new(Fake::default());
+        let mut server = McpServer::new(backend.clone(), Scope::Workspace);
+        let starts = Arc::new(Mutex::new(0usize));
+        let observed = starts.clone();
+        server.startup = Some(Startup {
+            start: Box::new(move |_| {
+                *lock(&observed) += 1;
+                Ok(())
+            }),
+            gate: Mutex::new(()),
+        });
+        ready(&server);
+
+        let index = run_tool(&server, "design_guide", json!({}));
+        assert_eq!(index["isError"], false);
+        assert!(index["content"][1]["text"].as_str().unwrap().len() <= 3_000, "no-arg design_guide stays compact");
+
+        let dirs = run_tool(&server, "design_guide", json!({"topic":"directions","mode":"persuade","subject":"launch"}));
+        assert_eq!(dirs["isError"], false);
+        assert!(dirs["content"][0]["text"].as_str().unwrap().len() < 200, "content[0] should be a compact summary, not duplicated directions JSON");
+        assert!(dirs["structuredContent"]["directions"].as_array().is_some(), "structuredContent remains complete");
+
+        let waive = run_tool(&server, "design_quality_waive", json!({"action":"list","artifact_id":"a1"}));
+        assert_eq!(waive["isError"], false);
+
+        assert_eq!(*lock(&starts), 0, "local-only tools must not invoke host startup");
+
+        // Caching artifact_id via workspace_list allows design_guide(artifact_id) without another startup.
+        backend.answers.lock().unwrap().push_back(listing("canvas", "Landing"));
+        assert_eq!(run_tool(&server, "workspace_list", json!({}))["isError"], false);
+        assert_eq!(*lock(&starts), 1);
+        assert_eq!(run_tool(&server, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+        assert_eq!(*lock(&starts), 1, "cached artifact_id in design_guide should not invoke startup again");
+    }
+
+    #[test]
+    fn strict_export_allows_web_code_and_xlsx_without_render_get_and_tracks_rendered_pages() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"workspace_id":"w","artifacts":[
+            {"id":"web1","kind":"web_code","title":"Site","revision":1,"engine_id":"e","dirty":false},
+            {"id":"xl1","kind":"xlsx","title":"Sheet","revision":1,"engine_id":"e","dirty":false},
+            {"id":"cv1","kind":"canvas","title":"Poster","revision":2,"engine_id":"e","dirty":false}
+        ]})));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        let s = s.with_strict_export(true);
+        ready(&s);
+        assert_eq!(run_tool(&s, "workspace_list", json!({}))["isError"], false);
+
+        // WebCode HTML export succeeds in strict_export mode without render_get (no deadlock).
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"site.html","sha256":"a".repeat(64)})));
+        let web_exp = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-web",
+            "options":{"artifact_id":"web1","expected_revision":1,"format":"html","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\site.html",
+            "overwrite":false
+        }));
+        assert_eq!(web_exp["isError"], false, "WebCode strict export must not deadlock: {web_exp}");
+        assert_eq!(web_exp["structuredContent"]["export_safety"]["render_required"], false);
+
+        // Xlsx export succeeds in strict_export mode without render_get.
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"sheet.pdf","sha256":"b".repeat(64)})));
+        let xl_exp = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-xl",
+            "options":{"artifact_id":"xl1","expected_revision":1,"format":"pdf","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\sheet.pdf",
+            "overwrite":false
+        }));
+        assert_eq!(xl_exp["isError"], false, "Xlsx strict export must not deadlock: {xl_exp}");
+        assert_eq!(xl_exp["structuredContent"]["export_safety"]["render_required"], false);
+
+        // Canvas still requires render_get and reports rendered_pages once rendered.
+        let blocked = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-cv-blocked",
+            "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\cv.png",
+            "overwrite":false
+        }));
+        assert_eq!(blocked["isError"], true);
+        assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision":2,"preview":null})));
+        assert_eq!(run_tool(&s, "render_get", json!({"artifact_id":"cv1","expected_revision":2,"page_index":0,"profile":{"dpi":72,"zoom_milli":1000,"quality":"draft"}}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"cv.png","sha256":"c".repeat(64)})));
+        let ok = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-cv-ok",
+            "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\cv.png",
+            "overwrite":false
+        }));
+        assert_eq!(ok["isError"], false, "{ok}");
+        assert_eq!(ok["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
+    }
+
+    #[test]
+    fn compact_tools_hides_gui_internal_tools_from_tools_list() {
+        let fake: Arc<dyn ToolBackend> = Arc::new(Fake::default());
+        let full = McpServer::new(fake.clone(), Scope::Workspace).with_compact_tools(false);
+        let compact = McpServer::new(fake, Scope::Workspace).with_compact_tools(true);
+        for s in [&full, &compact] {
+            let _ = s.route(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}));
+            let _ = s.route(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+        }
+        let list_names = |s: &McpServer| -> Vec<String> {
+            let Routed::Reply(reply) = s.route(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})) else { panic!("reply") };
+            reply["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+        };
+        let full_names = list_names(&full);
+        let compact_names = list_names(&compact);
+        assert_eq!(full_names.len() - compact_names.len(), GUI_INTERNAL_TOOLS.len());
+        for hidden in GUI_INTERNAL_TOOLS {
+            assert!(full_names.iter().any(|n| n == hidden));
+            assert!(!compact_names.iter().any(|n| n == hidden));
+        }
+    }
+
+    /// The `tools/list` reply a client gets by default (compact) and with every tool, as sent on the wire.
+    /// Measured 2026-12-10 (`MCP-02`); the bounds keep a ~5 % margin so growth is a deliberate change.
+    #[test]
+    fn tools_list_reply_sizes_stay_within_budget() {
+        let fake: Arc<dyn ToolBackend> = Arc::new(Fake::default());
+        let size = |compact: bool| -> usize {
+            let s = McpServer::new(fake.clone(), Scope::Workspace).with_compact_tools(compact);
+            let _ = s.route(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}));
+            let _ = s.route(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+            let Routed::Reply(reply) = s.route(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})) else { panic!("reply") };
+            serde_json::to_string(&reply).expect("serialize").len()
+        };
+        let (compact, full) = (size(true), size(false));
+        eprintln!("tools/list bytes: compact {compact}, all tools {full}");
+        assert!(compact < full);
+        assert!(compact < COMPACT_TOOLS_LIST_BUDGET, "compact tools/list grew to {compact} bytes");
+        assert!(full < FULL_TOOLS_LIST_BUDGET, "full tools/list grew to {full} bytes");
+    }
+    const COMPACT_TOOLS_LIST_BUDGET: usize = 134_000;
+    const FULL_TOOLS_LIST_BUDGET: usize = 142_000;
+
+    #[test]
+    fn template_preview_text_summary_keeps_template_fields() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({
+            "kind": "canvas",
+            "template": "minimal-card",
+            "preset": "dark",
+            "dpi": 96,
+            "asset": null,
+            "page_size": { "width": 1000, "height": 1000 }
+        })));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let reply = run_tool(&s, "templates_preview", json!({ "kind": "canvas", "template": "minimal-card", "dpi": 96 }));
+        assert_eq!(reply["isError"], false, "{reply}");
+        let text = reply["content"][0]["text"].as_str().expect("summary text");
+        let parsed: Value = serde_json::from_str(text).expect("summary JSON");
+        assert_eq!(parsed["kind"], "canvas");
+        assert_eq!(parsed["template"], "minimal-card");
+        assert_eq!(parsed["preset"], "dark");
+        assert_eq!(parsed["dpi"], 96);
+    }
+
+    #[test]
+    fn waive_validates_rule_codes_and_updates_strict_export_and_dry_run_bypasses_strict_block() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({
+            "workspace_id": "w",
+            "artifacts": [
+                {"id":"cv1","kind":"canvas","title":"Card","revision":2,"engine_id":"e","dirty":false}
+            ]
+        })));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        let s = s.with_strict_export(true);
+        ready(&s);
+        assert_eq!(run_tool(&s, "workspace_list", json!({}))["isError"], false);
+        // Reject unknown and UNUSED_WAIVER codes.
+        assert_eq!(run_tool(&s, "design_quality_waive", json!({
+            "action": "add", "artifact_id": "cv1", "rule_code": "UNUSED_WAIVER", "reason": "nope"
+        }))["isError"], true);
+        assert_eq!(run_tool(&s, "design_quality_waive", json!({
+            "action": "add", "artifact_id": "cv1", "rule_code": "NOT_A_REAL_RULE", "reason": "nope"
+        }))["isError"], true);
+        // Mark revision 2 rendered and inject an error-severity diagnostic via artifact_validate.
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision":2,"preview":null})));
+        assert_eq!(run_tool(&s, "render_get", json!({"artifact_id":"cv1","expected_revision":2,"page_index":0,"profile":{"dpi":72,"zoom_milli":1000,"quality":"draft"}}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(Ok(json!({
+            "artifact_id": "cv1", "revision": 2,
+            "diagnostics": [{"code":"TEXT_PLACEHOLDER","message":"placeholder","node_id":"n1","blocking":false,"params":{}}]
+        })));
+        assert_eq!(run_tool(&s, "artifact_validate", json!({"artifact_id":"cv1"}))["isError"], false);
+        // dry_run: true must bypass strict_export blocking.
+        fake.answers.lock().unwrap().push_back(Ok(json!({"dry_run":true,"artifact_id":"cv1","revision":2,"format":"png","mime":"image/png","bytes":10,"editability":"none","losses":[],"diagnostics":[]})));
+        let dry = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-dry", "dry_run": true,
+            "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"", "overwrite":false
+        }));
+        assert_eq!(dry["isError"], false, "dry_run must not be blocked by strict_export: {dry}");
+        // Real export is blocked until waived.
+        let blocked = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-real-1",
+            "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\cv.png", "overwrite":false
+        }));
+        assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+        // Adding a waiver immediately unblocks strict export without requiring another artifact_validate call.
+        assert_eq!(run_tool(&s, "design_quality_waive", json!({
+            "action": "add", "artifact_id": "cv1", "rule_code": "TEXT_PLACEHOLDER", "target_id": "n1", "reason": "user requested template placeholder"
+        }))["isError"], false);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"cv.png","sha256":"d".repeat(64)})));
+        let unblocked = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-real-2",
+            "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\cv.png", "overwrite":false
+        }));
+        assert_eq!(unblocked["isError"], false, "waiver must immediately unblock strict export: {unblocked}");
+        // Removing the waiver immediately re-blocks strict export.
+        assert_eq!(run_tool(&s, "design_quality_waive", json!({
+            "action": "remove", "artifact_id": "cv1", "rule_code": "TEXT_PLACEHOLDER", "target_id": "n1"
+        }))["isError"], false);
+        let reblocked = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-real-3",
+            "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\cv.png", "overwrite":false
+        }));
+        assert_eq!(reblocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+    }
+
+    #[test]
+    fn bounded_stdio_line_rejects_oversized_input_without_oom() {
+        let mut reader = std::io::Cursor::new(b"123456789012345\nok\n");
+        assert_eq!(read_bounded_stdio_line(&mut reader, 8).unwrap(), Some(Err(BadLine::TooLong(8))));
+        assert_eq!(read_bounded_stdio_line(&mut reader, 8).unwrap(), Some(Ok("ok".to_string())));
+        assert_eq!(read_bounded_stdio_line(&mut reader, 8).unwrap(), None);
+    }
+
+    /// A panic inside one call becomes that call's error result, and the next call is served as usual.
+    #[test]
+    fn a_panicking_call_answers_with_an_internal_error() {
+        struct Flaky(Mutex<bool>);
+        impl ToolBackend for Flaky {
+            fn call(&self, _method: &str, _params: Value) -> DltResult<Value> {
+                let first = std::mem::replace(&mut *self.0.lock().unwrap(), false);
+                assert!(!first, "backend bug on the first call");
+                Ok(json!({"workspaces": []}))
+            }
+        }
+        let server = McpServer::new(Arc::new(Flaky(Mutex::new(true))), Scope::Workspace);
+        ready(&server);
+        let failed = run_tool(&server, "workspace_list", json!({}));
+        assert_eq!(failed["isError"], true, "{failed}");
+        assert_eq!(failed["structuredContent"]["code"], "INTERNAL", "{failed}");
+        assert_eq!(run_tool(&server, "workspace_list", json!({}))["isError"], false);
+    }
+
+    /// One line that is not UTF-8 gets a parse error; the session goes on (it used to end the server).
+    #[test]
+    fn serve_stdio_answers_invalid_utf8_and_keeps_serving() {
+        let (_fake, s) = server_with(Fake::default(), Scope::Workspace);
+        let input = b"\xff\xfe{}\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        serve_stdio(io::Cursor::new(&input[..]), Sink(Arc::clone(&out)), Arc::new(s)).unwrap();
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let replies: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(replies.len(), 2, "{text}");
+        assert_eq!(replies[0]["error"]["code"], PARSE_ERROR);
+        assert_eq!(replies[1]["id"], 1, "{text}");
+        assert!(replies[1].get("result").is_some(), "{text}");
     }
 }

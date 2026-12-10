@@ -2,7 +2,7 @@
 //! coordinates; each command updates the guard plan so the saved file can be checked.
 use crate::guard::{NamedStylePlan, PicturePlan, Plan};
 use crate::inspect;
-use crate::project::{self, IdMap, LocKind, NodeLoc};
+use crate::project::{self, emu_to_hu, IdMap, LocKind, NodeLoc};
 use crate::view::{self, CharStyle, DocView, ParaView};
 use designllm_contracts::*;
 use designllm_contracts::media_header::{self, png_size, FIGURE_REPRESENTATIONS};
@@ -403,8 +403,8 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
                 if pic.shape_attr.rotation_angle.rem_euclid(360) != 0 || pic.shape_attr.horz_flip || pic.shape_attr.vert_flip { return Err(DltError::unsupported("Rotated or flipped pictures cannot get a new image")); }
                 (pic.image_attr.bin_data_id, (pic.common.width, pic.common.height))
             };
-            let index = rhwp_content_index(core.document(), position);
-            let same = index.and_then(|i| core.document().bin_data_content.get(i)).map(|c| sha256(&c.data.load()) == asset.sha256).unwrap_or(false);
+            let index = crate::bin_data::content_index(core.document(), position);
+            let same = crate::bin_data::picture_bytes(core.document(), position).is_some_and(|b| sha256(&b) == asset.sha256);
             if !same {
                 let added = usize::from(position) > plan.original_bin_data && index == Some(usize::from(position) - 1);
                 if added {
@@ -670,12 +670,6 @@ fn set_named_style_char(doc: &mut rhwp::model::document::Document, style: usize,
     Ok((old, u32::from(new), repointed))
 }
 
-/// Index into `bin_data_content` of 1-based BinData position `id` (rhwp's lookup rule).
-fn rhwp_content_index(doc: &rhwp::model::document::Document, id: u16) -> Option<usize> {
-    let index = usize::from(id.checked_sub(1)?);
-    if index < doc.bin_data_content.len() { Some(index) } else { doc.bin_data_content.iter().position(|c| c.id == id) }
-}
-
 // ------------------------------------------------------------------ translation
 
 pub struct Translation { pub edits: Vec<NativeEdit>, pub diagnostics: Vec<Diagnostic>, pub new_ids: Vec<(Id, NodeLoc)> }
@@ -784,8 +778,6 @@ fn hwp_text_ok(text: &str) -> DltResult<()> {
     Ok(())
 }
 
-fn round_hu(emu: i64) -> i64 { quantize(emu, EMU_PER_HWPUNIT).map(|v| v / EMU_PER_HWPUNIT).unwrap_or(emu / EMU_PER_HWPUNIT) }
-
 fn rounding_diag(code_target: &str, requested: i64, applied_hu: i64) -> Option<Diagnostic> {
     let applied = applied_hu * EMU_PER_HWPUNIT;
     (applied != requested).then(|| Diagnostic { code: diag_codes::NATIVE_UNIT_ROUNDING.into(), message: format!("{code_target}: requested {requested} EMU, stored {applied} EMU ({applied_hu} HWPUNIT)"), node_id: None, blocking: false, params: Default::default() })
@@ -829,7 +821,7 @@ fn char_props(core: &mut Core, patch: &StylePatch, current_rel: u8, diags: &mut 
     if let Some(i) = patch.italic { props.insert("italic".into(), json!(i)); }
     if let Some(size) = patch.font_size {
         if size <= 0 { return Err(DltError::invalid("Font size must be positive")); }
-        let hu = round_hu(size);
+        let hu = emu_to_hu(size);
         let rel = i64::from(if current_rel == 0 { 100 } else { current_rel });
         let base = (hu * 100 + rel / 2) / rel;
         if base * rel / 100 != hu { return Err(unsupported("The requested size cannot be stored exactly with this character's relative size")); }
@@ -895,7 +887,7 @@ fn para_format_props(format: &ParagraphFormat, current: &ParagraphFormat, fmt: &
     }
     for (key, want, have, name) in [("spacingBefore", format.space_before, current.space_before, "space_before"), ("spacingAfter", format.space_after, current.space_after, "space_after"), ("indent", format.indent, current.indent, "indent")] {
         if want != have {
-            let hu = round_hu(want);
+            let hu = emu_to_hu(want);
             diags.extend(rounding_diag(name, want, hu));
             props.insert(key.into(), json!(hu * 2));
         }
@@ -918,7 +910,7 @@ fn para_format_props(format: &ParagraphFormat, current: &ParagraphFormat, fmt: &
             diags.push(Diagnostic { code: "hwp_line_spacing_mapped".into(), message: "Single line spacing is stored as 100% (proportional) in HWP".into(), node_id: Some(node_id.clone()), blocking: false, params: Default::default() });
         }
     } else if !single && format.line_spacing_percent.is_none() && (current.line_spacing_percent.is_some() || format.line_spacing != current.line_spacing) {
-        let hu = round_hu(format.line_spacing);
+        let hu = emu_to_hu(format.line_spacing);
         diags.extend(rounding_diag("line_spacing", format.line_spacing, hu));
         props.insert("lineSpacingType".into(), json!("Fixed"));
         props.insert("lineSpacing".into(), json!(hu * 2));
@@ -1059,14 +1051,14 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             let loc = ids.loc(section_id).filter(|l| l.kind == LocKind::Section).ok_or_else(|| not_found("Section", section_id))?;
             let s = loc.path[0];
             let pd = core.document().sections.get(s).map(|x| x.section_def.page_def.clone()).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "Section mapping invalid"))?;
-            let (w, h) = (round_hu(setup.size.width), round_hu(setup.size.height));
+            let (w, h) = (emu_to_hu(setup.size.width), emu_to_hu(setup.size.height));
             let (nw, nh) = if pd.landscape { (h, w) } else { (w, h) };
-            let left = round_hu(setup.margin_left) - i64::from(pd.margin_gutter);
-            let top = round_hu(setup.margin_top) - i64::from(pd.margin_header);
-            let bottom = round_hu(setup.margin_bottom) - i64::from(pd.margin_footer);
-            let right = round_hu(setup.margin_right);
+            let left = emu_to_hu(setup.margin_left) - i64::from(pd.margin_gutter);
+            let top = emu_to_hu(setup.margin_top) - i64::from(pd.margin_header);
+            let bottom = emu_to_hu(setup.margin_bottom) - i64::from(pd.margin_footer);
+            let right = emu_to_hu(setup.margin_right);
             if left < 0 || top < 0 || bottom < 0 { return Err(unsupported("The margins are smaller than the HWP header/footer/gutter areas of this section")); }
-            for (name, want, hu) in [("width", setup.size.width, w), ("height", setup.size.height, h), ("margin_left", setup.margin_left, round_hu(setup.margin_left)), ("margin_top", setup.margin_top, round_hu(setup.margin_top)), ("margin_right", setup.margin_right, right), ("margin_bottom", setup.margin_bottom, round_hu(setup.margin_bottom))] {
+            for (name, want, hu) in [("width", setup.size.width, w), ("height", setup.size.height, h), ("margin_left", setup.margin_left, emu_to_hu(setup.margin_left)), ("margin_top", setup.margin_top, emu_to_hu(setup.margin_top)), ("margin_right", setup.margin_right, right), ("margin_bottom", setup.margin_bottom, emu_to_hu(setup.margin_bottom))] {
                 diags.extend(rounding_diag(name, want, hu));
             }
             let props = json!({"width": nw, "height": nh, "marginLeft": left, "marginRight": right, "marginTop": top, "marginBottom": bottom});
@@ -1080,7 +1072,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             let mut widths = Vec::new();
             for w in column_widths {
                 if *w <= 0 { return Err(DltError::invalid("Column widths must be positive")); }
-                let hu = round_hu(*w);
+                let hu = emu_to_hu(*w);
                 diags.extend(rounding_diag("column_width", *w, hu));
                 widths.push(u32::try_from(hu).map_err(|_| DltError::invalid("Column width too large"))?);
             }
@@ -1154,7 +1146,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                     let ncols = u16::try_from(cols).map_err(|_| DltError::invalid("Too many columns"))?;
                     let mut edits = vec![NativeEdit::InsertTable { section: s, para: q, rows, cols: ncols }];
                     let mut widths = Vec::new();
-                    for w in &t.column_widths { let hu = round_hu(*w); diags.extend(rounding_diag("column_width", *w, hu)); widths.push(u32::try_from(hu.max(1)).map_err(|_| DltError::invalid("Column width too large"))?); }
+                    for w in &t.column_widths { let hu = emu_to_hu(*w); diags.extend(rounding_diag("column_width", *w, hu)); widths.push(u32::try_from(hu.max(1)).map_err(|_| DltError::invalid("Column width too large"))?); }
                     edits.push(NativeEdit::ColumnWidths { section: s, para: q, control: 0, widths });
                     new_ids.push((t.id.clone(), NodeLoc { kind: LocKind::Table, path: vec![s, q, 0] }));
                     for (r, row) in t.rows.iter().enumerate() {
@@ -1196,7 +1188,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                     if node.bounds.width <= 0 || node.bounds.height <= 0 { return Err(DltError::invalid("A new image needs a positive size")); }
                     let extension = image_extension(&asset.mime).ok_or_else(|| unsupported(format!("Images of type {} cannot be inserted into HWP (png, jpeg, bmp, gif)", asset.mime)))?.to_string();
                     let (_, px_width, px_height) = image_bytes(assets, &asset)?;
-                    let (w, h) = (round_hu(node.bounds.width), round_hu(node.bounds.height));
+                    let (w, h) = (emu_to_hu(node.bounds.width), emu_to_hu(node.bounds.height));
                     if w < 1 || h < 1 { return Err(DltError::invalid("The image is smaller than one HWPUNIT")); }
                     diags.extend(rounding_diag("image_width", node.bounds.width, w));
                     diags.extend(rounding_diag("image_height", node.bounds.height, h));
@@ -1325,9 +1317,9 @@ pub fn translate_figure_link(link: &FigureLink, body: &FlowDocument, ids: &IdMap
     let width = i64::from(pic.common.width);
     if width < 1 { return Err(DltError::new(ErrorCode::IntegrityError, format!("Picture {target} has no width"))); }
     let height_emu = aspect_height(width * EMU_PER_HWPUNIT, pw, ph)?;
-    let height = round_hu(height_emu).max(1);
+    let height = emu_to_hu(height_emu).max(1);
     let mut diagnostics: Vec<Diagnostic> = rounding_diag("figure_height", height_emu, height).into_iter().map(|mut d| { d.node_id = Some(target.to_string()); d }).collect();
-    let current = rhwp_content_index(core.document(), pic.image_attr.bin_data_id).and_then(|i| core.document().bin_data_content.get(i)).map(|b| sha256(&b.data.load()));
+    let current = crate::bin_data::picture_bytes(core.document(), pic.image_attr.bin_data_id).map(|b| sha256(&b));
     let dim = (pw * 75, ph * 75);
     let fresh = current.as_deref() == Some(link.render_hash.as_str()) && i64::from(pic.common.height) == height
         && (pic.crop.left, pic.crop.top, pic.crop.right, pic.crop.bottom) == (0, 0, dim.0 as i32, dim.1 as i32) && pic.img_dim == dim

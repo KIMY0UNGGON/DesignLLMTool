@@ -190,7 +190,7 @@ impl Counters {
         let level = numbering.level(num_id, ilvl)?;
         let counters = self.values.entry(num_id).or_insert([None; 9]);
         let value = match counters[ilvl as usize] {
-            Some(value) => value + 1,
+            Some(value) => value.saturating_add(1),
             None => level.start,
         };
         counters[ilvl as usize] = Some(value);
@@ -218,6 +218,9 @@ fn marker_text(numbering: &Numbering, num_id: u32, counters: &[Option<u32>; 9], 
             let mut out = String::new();
             let mut i = 0;
             while i < chars.len() {
+                if out.len() >= MAX_MARKER_BYTES {
+                    break;
+                }
                 let placeholder = chars[i] == '%' && chars.get(i + 1).is_some_and(|c| ('1'..='9').contains(c));
                 if !placeholder {
                     out.push(chars[i]);
@@ -240,8 +243,19 @@ fn marker_text(numbering: &Numbering, num_id: u32, counters: &[Option<u32>; 9], 
     }
 }
 
-/// `value` in the number format `fmt`. Letters repeat after z (27 is "aa"), roman numerals are the usual ones.
+/// Largest number written as letters or roman numerals; a larger one (a file can start a level anywhere up to
+/// `u32::MAX`) is written in decimal, so one marker stays a few kilobytes at most.
+const MAX_FORMATTED_NUMBER: u32 = 100_000;
+
+/// Longest marker text, in bytes. A level text that repeats its placeholders stops expanding here.
+const MAX_MARKER_BYTES: usize = 1024;
+
+/// `value` in the number format `fmt`. Letters repeat after z (27 is "aa"), roman numerals are the usual ones. Above
+/// `MAX_FORMATTED_NUMBER` every format counts in decimal.
 pub(crate) fn format_number(value: u32, fmt: &Fmt) -> String {
+    if value > MAX_FORMATTED_NUMBER {
+        return value.to_string();
+    }
     match fmt {
         Fmt::DecimalZero => format!("{value:02}"),
         Fmt::LowerLetter => letters(value, b'a'),
@@ -344,14 +358,10 @@ pub(crate) fn checked_marker(kind: &TextListKind, marker: &str) -> DltResult<Opt
     }
 }
 
-/// The text of an XML attribute value.
-fn escape_xml(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
 /// XML of a list definition that DesignLLMTool creates: nine levels, each indented by 0.5 inch and hung by 0.25 inch. A
 /// bullet is Symbol's unless the marker gives the glyph; numbers take `decimal`, `lowerLetter` and `lowerRoman` in turn.
-pub(crate) fn created_abstract_xml(abstract_id: u32, kind: &TextListKind, marker: Option<&str>) -> String {
+/// A marker with a character XML cannot hold is refused.
+pub(crate) fn created_abstract_xml(abstract_id: u32, kind: &TextListKind, marker: Option<&str>) -> DltResult<String> {
     let mut levels = String::new();
     for ilvl in 0..9u32 {
         let left = 720 * (ilvl + 1);
@@ -368,12 +378,12 @@ pub(crate) fn created_abstract_xml(abstract_id: u32, kind: &TextListKind, marker
         } else {
             ""
         };
-        let text = escape_xml(&level_text(kind, marker, ilvl));
+        let text = designllm_package::xml::escape_attr(&level_text(kind, marker, ilvl))?;
         levels.push_str(&format!(
             "<w:lvl w:ilvl=\"{ilvl}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"{fmt}\"/><w:lvlText w:val=\"{text}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{left}\" w:hanging=\"360\"/></w:pPr>{font}</w:lvl>"
         ));
     }
-    format!("<w:abstractNum w:abstractNumId=\"{abstract_id}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>{levels}</w:abstractNum>")
+    Ok(format!("<w:abstractNum w:abstractNumId=\"{abstract_id}\"><w:multiLevelType w:val=\"hybridMultilevel\"/>{levels}</w:abstractNum>"))
 }
 
 /// XML of the `w:num` that points at a list definition created by DesignLLMTool.
@@ -402,7 +412,8 @@ pub(crate) fn effective(original: Option<&[u8]>, created: &[(u32, crate::model::
     if created.is_empty() {
         return Numbering::parse(original);
     }
-    let abstracts: Vec<String> = created.iter().map(|(_, c)| created_abstract_xml(c.abstract_id, &c.kind, c.marker.as_deref())).collect();
+    let abstracts: Vec<String> =
+        created.iter().map(|(_, c)| created_abstract_xml(c.abstract_id, &c.kind, c.marker.as_deref())).collect::<DltResult<_>>()?;
     let nums: Vec<String> = created.iter().map(|(num_id, c)| created_num_xml(*num_id, c.abstract_id)).collect();
     let base = original.map_or_else(|| EMPTY_NUMBERING.as_bytes().to_vec(), |bytes| bytes.to_vec());
     let bytes = with_definitions(&base, &abstracts, &nums)?;
@@ -476,6 +487,24 @@ mod tests {
         assert_eq!(format_number(14, &Fmt::LowerRoman), "xiv");
         assert_eq!(format_number(7, &Fmt::DecimalZero), "07");
         assert_eq!(format_number(3, &Fmt::Other("ganada".into())), "3");
+        assert_eq!(format_number(100_001, &Fmt::UpperRoman), "100001", "a huge number falls back to decimal");
+        assert_eq!(format_number(u32::MAX, &Fmt::LowerLetter), u32::MAX.to_string());
+    }
+
+    /// A level that starts at `u32::MAX` and repeats its placeholder does not build a huge marker, and counting past
+    /// the start saturates instead of overflowing.
+    #[test]
+    fn a_huge_start_value_gives_a_short_marker() {
+        let text = "%1".repeat(10_000);
+        let xml = format!(
+            r#"<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="4294967295"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="{text}"/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>"#
+        );
+        let numbering = Numbering::parse(Some(xml.as_bytes())).unwrap();
+        let got = markers(&numbering, &[(1, 0), (1, 0)]);
+        for marker in &got {
+            assert!(marker.len() <= MAX_MARKER_BYTES + 16, "marker of {} bytes", marker.len());
+            assert!(marker.starts_with("4294967295"));
+        }
     }
 
     #[test]
@@ -488,7 +517,8 @@ mod tests {
 
     #[test]
     fn created_definitions_are_inserted_before_the_num_elements() {
-        let abstracts = vec![created_abstract_xml(9, &TextListKind::Numbered, None)];
+        let abstracts = vec![created_abstract_xml(9, &TextListKind::Numbered, None).unwrap()];
+        assert!(created_abstract_xml(9, &TextListKind::Bullet, Some("\u{1}")).is_err(), "a marker XML cannot hold is refused");
         let nums = vec![created_num_xml(7, 9)];
         let out = String::from_utf8(with_definitions(NUMBERING.as_bytes(), &abstracts, &nums).unwrap()).unwrap();
         let abstract_at = out.find("<w:abstractNum w:abstractNumId=\"9\"").unwrap();

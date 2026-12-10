@@ -13,17 +13,12 @@ const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 const REL_NS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 const REL_TABLE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/table";
 const TABLE_TYPE: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
-const SHARED: &str = "xl/sharedStrings.xml";
 /// Text Excel writes in the first cell of a totals row.
 const TOTALS_LABEL: &str = "요약";
 const DEFAULT_STYLE: &str = "TableStyleMedium2";
 
 fn doc(bytes: &[u8]) -> DltResult<Document<'_>> {
     Document::parse(std::str::from_utf8(bytes).map_err(invalid)?).map_err(invalid)
-}
-
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
 fn address(row: i32, column: i32) -> String {
@@ -120,23 +115,14 @@ fn cell_text(pkg: &Package, sheet_bytes: &[u8], row: i32, column: i32) -> DltRes
             return Ok(match c.attribute("t") {
                 Some("s") => {
                     let index: usize = element_child(c, "v").and_then(|v| v.text()).unwrap_or("").parse().map_err(invalid)?;
-                    shared_string(pkg, index)?
+                    sheet::shared_string(pkg, index)?
                 }
-                Some("inlineStr") => c.descendants().filter(|n| n.tag_name().name() == "t").filter_map(|n| n.text()).collect(),
+                Some("inlineStr") => sheet::child(c, "is").map(sheet::string_item_text).unwrap_or_default(),
                 _ => element_child(c, "v").and_then(|v| v.text()).unwrap_or("").to_string(),
             });
         }
     }
     Ok(String::new())
-}
-
-fn shared_string(pkg: &Package, index: usize) -> DltResult<String> {
-    if !pkg.has_part(SHARED) {
-        return Ok(String::new());
-    }
-    let d = doc(pkg.part(SHARED)?)?;
-    let item = d.root_element().children().filter(|n| n.is_element()).nth(index).ok_or_else(|| invalid("shared string index out of range"))?;
-    Ok(item.descendants().filter(|n| n.tag_name().name() == "t").filter_map(|n| n.text()).collect())
 }
 
 /// Column names of a table from its header cells: blank and repeated names get Excel's defaults (열N, name2).
@@ -171,39 +157,30 @@ fn write_headers(pkg: &mut Package, part: &str, bounds: Bounds, names: &[String]
     Ok(())
 }
 
-fn table_xml(id: u32, name: &str, reference: &str, header: bool, columns: &[String], style: &str) -> String {
-    let header_rows = if header { "" } else { " headerRowCount=\"0\"" };
-    let filter = if header { format!("<autoFilter ref=\"{reference}\"/>") } else { String::new() };
-    let cols: String = columns.iter().enumerate().map(|(i, c)| format!("<tableColumn id=\"{}\" name=\"{}\"/>", i + 1, escape(c))).collect();
-    format!(
-        "<table xmlns=\"{NS}\" id=\"{id}\" name=\"{n}\" displayName=\"{n}\" ref=\"{reference}\" totalsRowShown=\"0\"{header_rows}>{filter}<tableColumns count=\"{}\">{cols}</tableColumns><tableStyleInfo name=\"{}\" showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
-        columns.len(),
-        escape(style),
-        n = escape(name)
-    )
+/// `tableColumn` elements for `(index, name)` pairs; the id is the index plus one.
+fn table_columns_xml<'a>(columns: impl Iterator<Item = (usize, &'a String)>) -> DltResult<String> {
+    columns.map(|(i, c)| Ok(format!("<tableColumn id=\"{}\" name=\"{}\"/>", i + 1, xml::escape_attr(c)?))).collect()
 }
 
-/// `target` relative to the folder of the owner part (`xl/worksheets/sheet1.xml` to `xl/tables/table1.xml` is `../tables/table1.xml`).
-fn relative(owner: &str, target: &str) -> String {
-    let owner_dir: Vec<&str> = owner.split('/').collect();
-    let owner_dir = &owner_dir[..owner_dir.len() - 1];
-    let target: Vec<&str> = target.split('/').collect();
-    let common = owner_dir.iter().zip(target.iter()).take_while(|(a, b)| a == b).count();
-    let mut out = "../".repeat(owner_dir.len() - common);
-    out.push_str(&target[common..].join("/"));
-    out
+fn table_xml(id: u32, name: &str, reference: &str, header: bool, columns: &[String], style: &str) -> DltResult<String> {
+    let header_rows = if header { "" } else { " headerRowCount=\"0\"" };
+    let filter = if header { format!("<autoFilter ref=\"{reference}\"/>") } else { String::new() };
+    let cols = table_columns_xml(columns.iter().enumerate())?;
+    Ok(format!(
+        "<table xmlns=\"{NS}\" id=\"{id}\" name=\"{n}\" displayName=\"{n}\" ref=\"{reference}\" totalsRowShown=\"0\"{header_rows}>{filter}<tableColumns count=\"{}\">{cols}</tableColumns><tableStyleInfo name=\"{}\" showFirstColumn=\"0\" showLastColumn=\"0\" showRowStripes=\"1\" showColumnStripes=\"0\"/></table>",
+        columns.len(),
+        xml::escape_attr(style)?,
+        n = xml::escape_attr(name)?
+    ))
 }
 
 /// Links the table part `table` to the sheet `part` (relationship, tablePart entry, content type).
 fn link(pkg: &mut Package, part: &str, table: &str) -> DltResult<()> {
     let rels_part = opc::rels_part_for(part);
     let mut rels = if pkg.has_part(&rels_part) { opc::parse_rels(pkg.part(&rels_part)?)? } else { Vec::new() };
-    let mut number = 1;
-    while rels.iter().any(|r| r.id == format!("rId{number}")) {
-        number += 1;
-    }
-    let id = format!("rId{number}");
-    rels.push(opc::Relationship { id: id.clone(), rel_type: REL_TABLE.to_string(), target: relative(part, table), external: false });
+    let id = opc::next_rel_id(&rels);
+    let target = opc::relative_target(part, table);
+    rels.push(opc::Relationship { id: id.clone(), rel_type: REL_TABLE.to_string(), target, external: false });
     pkg.set_part(&rels_part, opc::rels_to_xml(&rels))?;
 
     let mut types = opc::ContentTypes::parse(pkg.part(opc::CONTENT_TYPES_PART)?)?;
@@ -257,7 +234,7 @@ pub(crate) fn create(pkg: &mut Package, part: &str, bounds: Bounds, header: bool
     }
     let table = next_table_part(pkg);
     let id = next_table_id(pkg)?;
-    let xml = table_xml(id, &table_name, &reference(bounds), header, &columns, style_name.unwrap_or(DEFAULT_STYLE));
+    let xml = table_xml(id, &table_name, &reference(bounds), header, &columns, style_name.unwrap_or(DEFAULT_STYLE))?;
     pkg.set_part(&table, xml.into_bytes())?;
     link(pkg, part, &table)
 }
@@ -270,7 +247,7 @@ pub(crate) fn set_style(pkg: &mut Package, part: &str, name: &str, style_name: &
         let d = doc(&bytes)?;
         let info = element_child(d.root_element(), "tableStyleInfo").ok_or_else(|| invalid("table has no style"))?;
         let flags = ["showFirstColumn", "showLastColumn", "showRowStripes", "showColumnStripes"];
-        let mut edits = vec![xml::set_attribute(&bytes, &info.range(), "name", &escape(style_name))?];
+        let mut edits = vec![xml::set_attribute(&bytes, &info.range(), "name", style_name)?];
         for (flag, on) in flags.iter().zip(options) {
             edits.push(xml::set_attribute(&bytes, &info.range(), flag, if on { "1" } else { "0" })?);
         }
@@ -327,7 +304,7 @@ pub(crate) fn set_totals_row(pkg: &mut Package, part: &str, name: &str, visible:
         if let Some(cols) = element_child(root, "tableColumns") {
             for (i, col) in cols.children().filter(|n| n.is_element()).enumerate() {
                 if visible && i == 0 {
-                    edits.push(xml::set_attribute(&bytes, &col.range(), "totalsRowLabel", &escape(TOTALS_LABEL))?);
+                    edits.push(xml::set_attribute(&bytes, &col.range(), "totalsRowLabel", TOTALS_LABEL)?);
                 }
                 if !visible {
                     edits.extend(remove_attr(&bytes, &col.range(), "totalsRowLabel")?);
@@ -381,7 +358,7 @@ pub(crate) fn set_total(pkg: &mut Package, part: &str, name: &str, column: u32, 
     let row = bounds.1 .0;
     let cell_column = bounds.0 .1 + column as i32;
     let formula = match subtotal_code(total) {
-        Some((code, _)) => format!("=SUBTOTAL({code},{}[{}])", table_name(&bytes)?, escape_column(&header_name)),
+        Some((code, _)) => format!("=SUBTOTAL({code},{}[{}])", table_name(&bytes)?, table_refs::escape_column(&header_name)),
         None => String::new(),
     };
     let sheet_bytes = sheet::set_cell(pkg, part, &address(row, cell_column), row, cell_column, &formula)?;
@@ -403,18 +380,6 @@ pub(crate) fn set_total(pkg: &mut Package, part: &str, name: &str, column: u32, 
 fn table_name(bytes: &[u8]) -> DltResult<String> {
     let d = doc(bytes)?;
     Ok(d.root_element().attribute("displayName").or_else(|| d.root_element().attribute("name")).unwrap_or("").to_string())
-}
-
-/// Escapes the special characters of a column name inside a structured reference.
-fn escape_column(name: &str) -> String {
-    let mut out = String::new();
-    for c in name.chars() {
-        if matches!(c, '[' | ']' | '#' | '\'') {
-            out.push('\'');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Resizes the table to `bounds` (표 크기 조정). Added columns get default names and header text.
@@ -482,12 +447,7 @@ pub(crate) fn resize(pkg: &mut Package, part: &str, name: &str, bounds: Bounds) 
         for col in existing.iter().skip(width) {
             edits.push(xml::remove_element(&col.range()));
         }
-        let fragment: String = columns
-            .iter()
-            .enumerate()
-            .skip(existing.len())
-            .map(|(i, c)| format!("<tableColumn id=\"{}\" name=\"{}\"/>", i + 1, escape(c)))
-            .collect();
+        let fragment = table_columns_xml(columns.iter().enumerate().skip(existing.len()))?;
         if !fragment.is_empty() {
             edits.push(xml::insert_child(&bytes, &cols_node.range(), None, &fragment)?);
         }
@@ -602,7 +562,8 @@ fn set_cell_style(pkg: &mut Package, part: &str, row: i32, column: i32, style: &
 /// rows it gains with the same formula (see `resize`).
 pub(crate) fn set_calculated_column(pkg: &mut Package, part: &str, name: &str, column: u32, formula: &str) -> DltResult<()> {
     let formula = formula.trim();
-    let formula = formula.strip_prefix('=').unwrap_or(formula).trim();
+    let formula = crate::xlfn::with_prefixes(formula.strip_prefix('=').unwrap_or(formula).trim());
+    let formula = formula.as_str();
     if formula.is_empty() || formula.encode_utf16().count() > 8192 {
         return Err(invalid("calculated column formula is empty or too long"));
     }
@@ -650,8 +611,8 @@ pub(crate) fn rename(pkg: &mut Package, part: &str, name: &str, new_name: &str) 
         let d = doc(&bytes)?;
         let root = d.root_element();
         vec![
-            xml::set_attribute(&bytes, &root.range(), "name", &escape(new_name))?,
-            xml::set_attribute(&bytes, &root.range(), "displayName", &escape(new_name))?,
+            xml::set_attribute(&bytes, &root.range(), "name", new_name)?,
+            xml::set_attribute(&bytes, &root.range(), "displayName", new_name)?,
         ]
     };
     pkg.set_part(&table, xml::apply_checked(&bytes, splices)?)?;
@@ -677,7 +638,7 @@ pub(crate) fn rename_column(pkg: &mut Package, part: &str, name: &str, old: &str
         let column = element_child(root, "tableColumns")
             .and_then(|c| c.children().find(|n| n.is_element() && n.attribute("name") == Some(old)))
             .ok_or_else(|| invalid(format!("column not found: {old}")))?;
-        xml::set_attribute(&bytes, &column.range(), "name", &escape(new))?
+        xml::set_attribute(&bytes, &column.range(), "name", new)?
     };
     pkg.set_part(&table, xml::apply_checked(&bytes, vec![splice])?)?;
     table_refs::rewrite_package(pkg, &tables, &table_refs::Mode::RenameColumn { table: name, old, new })
@@ -883,22 +844,30 @@ pub(crate) fn register(bytes: &[u8], workbook: &mut ironcalc::base::types::Workb
 mod tests {
     use super::*;
 
-    #[test]
-    fn relative_target_climbs_from_the_worksheets_folder() {
-        assert_eq!(relative("xl/worksheets/sheet1.xml", "xl/tables/table1.xml"), "../tables/table1.xml");
-        assert_eq!(relative("xl/worksheets/sheet2.xml", "xl/worksheets/extra.xml"), "extra.xml");
-    }
 
     #[test]
     fn table_xml_lists_columns_and_style() {
-        let xml = table_xml(3, "표1", "A1:B4", true, &["Qty".to_string(), "열2".to_string()], "TableStyleLight9");
+        let xml = table_xml(3, "표1", "A1:B4", true, &["Qty".to_string(), "열2".to_string()], "TableStyleLight9").unwrap();
         assert!(xml.contains(r#"<table xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" id="3" name="표1" displayName="표1" ref="A1:B4" totalsRowShown="0"><autoFilter ref="A1:B4"/><tableColumns count="2"><tableColumn id="1" name="Qty"/><tableColumn id="2" name="열2"/></tableColumns><tableStyleInfo name="TableStyleLight9""#), "{xml}");
     }
 
     #[test]
     fn structured_column_names_escape_special_characters() {
-        assert_eq!(escape_column("a[b]"), "a'[b']");
-        assert_eq!(escape_column("plain"), "plain");
+        assert_eq!(table_refs::escape_column("a[b]"), "a'[b']");
+        assert_eq!(table_refs::escape_column("plain"), "plain");
+    }
+
+    /// A name with `&` is escaped once: renaming the table and a column to "R&D" stores `R&amp;D`, which reads back as "R&D".
+    #[test]
+    fn renamed_names_are_escaped_once() {
+        let (mut pkg, part) = filter_fixture();
+        rename(&mut pkg, &part, "Table1", "R&D").expect("rename table");
+        rename_column(&mut pkg, &part, "R&D", "Price", "P&L").expect("rename column");
+        let table = find_table(&pkg, &part, "R&D").expect("found by its unescaped name");
+        let text = text_of(&pkg, &table);
+        assert!(text.contains(r#"name="R&amp;D" displayName="R&amp;D""#), "{text}");
+        assert!(text.contains(r#"name="P&amp;L""#), "{text}");
+        assert!(!text.contains("&amp;amp;"), "{text}");
     }
 
     fn filter_fixture() -> (Package, String) {

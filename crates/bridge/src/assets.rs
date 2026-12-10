@@ -66,7 +66,18 @@ pub fn fetch_asset(backend: &dyn ToolBackend, sha256_hex: &str, max_bytes: u64) 
         if bytes.is_empty() && !eof {
             return Err(integrity("asset.read made no progress"));
         }
-        offset += bytes.len() as u64;
+        let next_len = (data.len() as u64).saturating_add(bytes.len() as u64);
+        if next_len > max_bytes {
+            return Err(DltError::invalid(format!(
+                "asset chunk stream exceeded the inline limit of {max_bytes} bytes"
+            )));
+        }
+        if next_len > total_bytes {
+            return Err(integrity(format!(
+                "asset.read returned {next_len} bytes, exceeding declared total_bytes {total_bytes}"
+            )));
+        }
+        offset = next_len;
         data.extend_from_slice(&bytes);
         if eof {
             break;
@@ -155,5 +166,24 @@ mod tests {
         let backend = Serve { data: vec![], chunk: 4096, calls: Mutex::new(vec![]) };
         let fetched = fetch_asset(&backend, &digest(&[]), 1024).expect("empty asset");
         assert!(fetched.bytes.is_empty());
+    }
+
+    #[test]
+    fn lying_total_bytes_cannot_exceed_max_bytes_across_chunks() {
+        struct LyingBackend;
+        impl ToolBackend for LyingBackend {
+            fn call(&self, _method: &str, params: Value) -> DltResult<Value> {
+                let offset = params["offset"].as_u64().unwrap();
+                Ok(json!({
+                    "mime": "image/png",
+                    "base64": base64_encode(&vec![0xABu8; 64]),
+                    "offset": offset,
+                    "eof": false,
+                    "total_bytes": 100,
+                }))
+            }
+        }
+        let err = fetch_asset(&LyingBackend, &digest(b"x"), 100).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
     }
 }

@@ -1,6 +1,6 @@
 use designllm_contracts::{new_id, Diagnostic, DltError, DltResult, ErrorCode, PDF_EDIT_FAILED, PDF_EDIT_NO_TEXT, PDF_EDIT_WORD_REQUIRED};
 use designllm_runtimes::win::{self, JobObject};
-use std::{fs, io::{BufRead, BufReader, Read, Write}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{fs, io::{BufRead, BufReader, Read, Write}, os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle}, path::{Path, PathBuf}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use windows_sys::Win32::{
     Foundation::FILETIME,
     System::Threading::{GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE},
@@ -55,10 +55,15 @@ struct ConversionFolder(PathBuf);
 
 impl Drop for ConversionFolder {
     fn drop(&mut self) {
-        for name in ["convert.vbs", "source.pdf", "converted.docx"] {
-            let _ = fs::remove_file(self.0.join(name));
+        // Retry briefly while Word releases handles on `source.pdf`, `~$converted.docx`, or `~WRL*.tmp`.
+        for attempt in 0..10 {
+            if !self.0.exists() || fs::remove_dir_all(&self.0).is_ok() {
+                break;
+            }
+            if attempt + 1 < 10 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
-        let _ = fs::remove_dir(&self.0);
     }
 }
 
@@ -82,40 +87,71 @@ pub(crate) fn convert(pdf: &[u8], cancel: &designllm_core::PdfCancel) -> DltResu
     let (mut process, job) = win::spawn_suspended_in_job(&cscript, &args, &folder.0)?;
     let mut stdin = process.stdin.take().expect("spawn provides stdin");
     let stdout = process.stdout.take().expect("spawn provides stdout");
+    let stderr = process.stderr.take();
     let (sender, owner) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let stdout_reader = std::thread::spawn(move || {
         let mut line = String::new();
-        if BufReader::new(stdout).take(64).read_line(&mut line).is_ok() {
+        let mut reader = BufReader::new(stdout);
+        if (&mut reader).take(64).read_line(&mut line).is_ok() {
             let _ = sender.send(line.trim().parse::<isize>().ok());
         }
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
     });
-    win::resume_child(&process)?;
+    let stderr_drain = std::thread::spawn(move || {
+        if let Some(mut stderr) = stderr {
+            let _ = std::io::copy(&mut stderr, &mut std::io::sink());
+        }
+    });
+    struct ProcessGuard<'a> {
+        process: &'a mut std::process::Child,
+        job: &'a JobObject,
+        stdout_reader: Option<std::thread::JoinHandle<()>>,
+        stderr_drain: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for ProcessGuard<'_> {
+        fn drop(&mut self) {
+            let _ = self.job.terminate(1);
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+            if let Some(h) = self.stdout_reader.take() { let _ = h.join(); }
+            if let Some(h) = self.stderr_drain.take() { let _ = h.join(); }
+        }
+    }
+    let guard = ProcessGuard {
+        process: &mut process,
+        job: &job,
+        stdout_reader: Some(stdout_reader),
+        stderr_drain: Some(stderr_drain),
+    };
+    win::resume_child(guard.process)?;
     let deadline = Instant::now() + Duration::from_secs(70);
     let mut waiting_for_word = true;
     let mut owns_word = false;
     let mut cancel_deadline = None;
     let status = loop {
-        if let Some(status) = process.try_wait()? { break status; }
+        if let Some(status) = guard.process.try_wait()? { break status; }
         let now = Instant::now();
         let canceled = cancel.is_canceled();
         // If Word is still starting, give the script a short chance to identify it before ending the job.
         if canceled { cancel_deadline.get_or_insert(now + Duration::from_secs(1)); }
         if waiting_for_word {
             if let Ok(window) = owner.try_recv() {
-                owns_word = window.is_some_and(|window| assign_word(&job, window, launched).is_ok());
+                owns_word = window.is_some_and(|window| assign_word(guard.job, window, launched).is_ok());
                 let command = if owns_word && !canceled && now < deadline { b"convert\n".as_slice() } else { b"cancel\n".as_slice() };
-                stdin.write_all(command)?;
+                let _ = stdin.write_all(command);
                 waiting_for_word = false;
             }
         }
         if now >= deadline || (canceled && owns_word) || cancel_deadline.is_some_and(|at| now >= at) {
-            let _ = job.terminate(1);
-            let _ = process.wait();
+            drop(stdin);
+            drop(guard);
             if canceled { return Err(DltError::new(ErrorCode::Canceled, "PDF conversion was canceled")); }
             return Err(conversion_error(ErrorCode::Unavailable, PDF_EDIT_FAILED, "PDF conversion did not finish in 70 seconds"));
         }
         std::thread::sleep(Duration::from_millis(50));
     };
+    drop(stdin);
+    drop(guard);
     match status.code() {
         Some(0) if target.is_file() => {}
         Some(2) => return Err(conversion_error(ErrorCode::UnsupportedOperation, PDF_EDIT_WORD_REQUIRED, "editing PDFs requires Microsoft Word on this PC")),
@@ -147,11 +183,13 @@ fn assign_word(job: &JobObject, window: isize, launched: SystemTime) -> std::io:
     { return Err(std::io::Error::last_os_error()); }
     let created = u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime);
     let started = launched.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)?.as_nanos() / 100 + 116_444_736_000_000_000;
+    // Allow 100 ms slack for Windows system-tick granularity (~15.6 ms) between `SystemTime::now()` and `GetProcessTimes`.
+    let started_min = started.saturating_sub(1_000_000);
     let path = String::from_utf16_lossy(&path[..length as usize]);
-    if u128::from(created) < started || Path::new(&path).file_name().is_none_or(|name| !name.eq_ignore_ascii_case("winword.exe")) {
+    if u128::from(created) < started_min || Path::new(&path).file_name().is_none_or(|name| !name.eq_ignore_ascii_case("winword.exe")) {
         return Err(invalid_owner());
     }
-    job.assign(handle)
+    job.assign(process.as_handle())
 }
 
 fn conversion_error(error_code: ErrorCode, diagnostic_code: &str, message: &str) -> DltError {

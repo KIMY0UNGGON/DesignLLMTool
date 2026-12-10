@@ -10,6 +10,7 @@
 //! override are rebuilt; every other byte, including unknown subtrees and comments, is copied
 //! verbatim from the source.
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use roxmltree::{Document, Node, NodeId};
 
@@ -22,22 +23,35 @@ pub const NS_OPF: &str = "http://www.idpf.org/2007/opf/";
 /// Element names whose anchor is skipped; their children attach to the enclosing anchor.
 const TRANSPARENT: &[&str] = &["hp:run", "hp:t", "hp:tr"];
 
+/// Deepest element nesting a part may have. Rendering and model reading walk the tree recursively, so deeper input is
+/// refused when the part is parsed instead of overflowing the stack. A table nested `MAX_TABLE_NESTING` (32) levels
+/// deep is about 200 levels.
+pub const MAX_DEPTH: usize = 512;
+
+/// Most bytes all anchors of a part may take: 16 times the part, at least 64 MiB and at most 1 GiB. An anchor repeats
+/// its ancestors' anchors, so deep nesting makes them grow with the square of the depth; real parts need a few times
+/// their size.
+fn max_anchor_bytes(src: &str) -> usize {
+    src.len().saturating_mul(16).clamp(64 << 20, 1 << 30)
+}
+
 /// A parsed part with stable anchors for every element and comment.
 pub struct Xml<'a> {
     pub src: &'a str,
     pub doc: Document<'a>,
-    keys: HashMap<NodeId, String>,
-    by_key: HashMap<String, NodeId>,
+    /// Both maps share each anchor string.
+    keys: HashMap<NodeId, Arc<str>>,
+    by_key: HashMap<Arc<str>, NodeId>,
 }
 
 impl<'a> Xml<'a> {
     pub fn parse(src: &'a str) -> Result<Self, String> {
         let doc = Document::parse(src).map_err(|e| format!("XML parse failed: {e}"))?;
-        let pairs = compute_keys(&doc, src);
+        let pairs = compute_keys(&doc, src)?;
         let mut keys = HashMap::with_capacity(pairs.len());
         let mut by_key = HashMap::with_capacity(pairs.len());
         for (id, key) in pairs {
-            by_key.insert(key.clone(), id);
+            by_key.insert(Arc::clone(&key), id);
             keys.insert(id, key);
         }
         let xml = Xml { src, doc, keys, by_key };
@@ -52,7 +66,7 @@ impl<'a> Xml<'a> {
 
     /// Anchor of an element, comment, or processing instruction. Text nodes have none.
     pub fn key(&self, node: Node<'_, 'a>) -> Option<&str> {
-        self.keys.get(&node.id()).map(String::as_str)
+        self.keys.get(&node.id()).map(|key| &**key)
     }
 
     pub fn node(&self, key: &str) -> Option<Node<'_, 'a>> {
@@ -188,53 +202,70 @@ fn segment(node: Node<'_, '_>, src: &str) -> String {
     name
 }
 
-fn occurrence(counts: &mut HashMap<String, u32>, seg: &str, base: &str) -> String {
-    let full = if base.is_empty() { seg.to_string() } else { format!("{base}/{seg}") };
-    let counter = counts.entry(full.clone()).or_insert(0);
-    let key = format!("{full}#{counter}");
-    *counter += 1;
-    key
-}
+/// An anchored element open during [`compute_keys`]: its anchor and the occurrence counts of the segments below it.
+type Base = (Arc<str>, HashMap<String, u32>);
 
-fn compute_keys(doc: &Document<'_>, src: &str) -> Vec<(NodeId, String)> {
-    let mut out = Vec::new();
-    let mut counts: HashMap<String, u32> = HashMap::new();
-    let root = doc.root_element();
-    let root_key = occurrence(&mut counts, &segment(root, src), "");
-    out.push((root.id(), root_key.clone()));
-    let mut transparent = 0usize;
-    walk(root, &root_key, src, &mut counts, &mut out, &mut transparent);
-    out
-}
-
-fn walk(
-    node: Node<'_, '_>,
-    base: &str,
-    src: &str,
-    counts: &mut HashMap<String, u32>,
-    out: &mut Vec<(NodeId, String)>,
-    transparent: &mut usize,
-) {
-    for child in node.children() {
-        if child.is_element() {
-            let name = qname_at(src, child.range().start + 1);
-            if TRANSPARENT.contains(&name) {
-                *transparent += 1;
-                out.push((child.id(), format!("~{transparent}")));
-                walk(child, base, src, counts, out, transparent);
-            } else {
-                let key = occurrence(counts, &segment(child, src), base);
-                out.push((child.id(), key.clone()));
-                walk(child, &key, src, counts, out, transparent);
-            }
-        } else if child.is_comment() {
-            let key = occurrence(counts, "#comment", base);
-            out.push((child.id(), key));
-        } else if child.is_pi() {
-            let key = occurrence(counts, "#pi", base);
-            out.push((child.id(), key));
+/// The anchor of the next `seg` below the innermost open anchored element (`{base}/{seg}#{k}`), or `{seg}#0` for the root.
+fn occurrence(bases: &mut [Base], seg: &str) -> Arc<str> {
+    match bases.last_mut() {
+        Some((base, counts)) => {
+            let counter = counts.entry(seg.to_string()).or_insert(0);
+            let key = format!("{base}/{seg}#{counter}");
+            *counter += 1;
+            key.into()
         }
+        None => format!("{seg}#0").into(),
     }
+}
+
+/// Anchors of the elements, comments and processing instructions under the root, in document order. The walk keeps
+/// its own stack, so nesting costs no call stack; it fails past [`MAX_DEPTH`] or [`max_anchor_bytes`].
+fn compute_keys(doc: &Document<'_>, src: &str) -> Result<Vec<(NodeId, Arc<str>)>, String> {
+    let root = doc.root_element();
+    let limit = max_anchor_bytes(src);
+    let mut out: Vec<(NodeId, Arc<str>)> = Vec::new();
+    let mut bytes = 0usize;
+    let mut bases: Vec<Base> = Vec::new();
+    // The elements on the path to the current node, root first, and whether each has its own anchor (and so an entry
+    // in `bases`).
+    let mut open: Vec<(NodeId, bool)> = Vec::new();
+    let mut transparent = 0usize;
+    for node in root.descendants() {
+        // Pre-order: close the elements that the node is not inside.
+        let parent = node.parent().map(|p| p.id());
+        while open.last().is_some_and(|(id, _)| Some(*id) != parent) {
+            if open.pop().is_some_and(|(_, own)| own) {
+                bases.pop();
+            }
+        }
+        let key = if node.is_element() {
+            if open.len() >= MAX_DEPTH {
+                return Err(format!("elements are nested more than {MAX_DEPTH} levels deep"));
+            }
+            let own = node == root || !TRANSPARENT.contains(&qname_at(src, node.range().start + 1));
+            open.push((node.id(), own));
+            if own {
+                let key = occurrence(&mut bases, &segment(node, src));
+                bases.push((Arc::clone(&key), HashMap::new()));
+                key
+            } else {
+                transparent += 1;
+                format!("~{transparent}").into()
+            }
+        } else if node.is_comment() {
+            occurrence(&mut bases, "#comment")
+        } else if node.is_pi() {
+            occurrence(&mut bases, "#pi")
+        } else {
+            continue;
+        };
+        bytes = bytes.saturating_add(key.len());
+        if bytes > limit {
+            return Err(format!("element anchors exceed {limit} bytes"));
+        }
+        out.push((node.id(), key));
+    }
+    Ok(out)
 }
 
 /// Replacement rules applied while rendering a part. Keys are anchors from [`Xml::key`].
@@ -315,12 +346,15 @@ pub struct InlineRun {
     pub items: Vec<Item>,
 }
 
-pub fn esc_text(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+/// Escapes text content with the shared package rules; a character XML 1.0 cannot represent is an error.
+pub fn esc_text(s: &str) -> Result<String, String> {
+    designllm_package::xml::escape_text(s).map_err(|e| e.message)
 }
 
-pub fn esc_attr(s: &str) -> String {
-    esc_text(s).replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
+/// Escapes a double-quoted attribute value with the shared package rules; a character XML 1.0 cannot represent is an
+/// error.
+pub fn esc_attr(s: &str) -> Result<String, String> {
+    designllm_package::xml::escape_attr(s).map_err(|e| e.message)
 }
 
 /// Renders a whole part with overrides applied.
@@ -439,7 +473,7 @@ impl Renderer<'_, '_> {
             present.insert(attr.name());
             if let Some(v) = self.ov.attrs.get(&(key.to_string(), attr.name().to_string())) {
                 let r = attr.range_value();
-                edits.push((r.start, r.end, esc_attr(v)));
+                edits.push((r.start, r.end, esc_attr(v)?));
             }
         }
         let mut missing: Vec<(&String, &String)> = self
@@ -457,7 +491,7 @@ impl Renderer<'_, '_> {
             };
             let mut text = String::new();
             for (name, value) in missing {
-                text.push_str(&format!(" {name}=\"{}\"", esc_attr(value)));
+                text.push_str(&format!(" {name}=\"{}\"", esc_attr(value)?));
             }
             edits.push((insert_at, insert_at, text));
         }
@@ -538,7 +572,7 @@ impl Renderer<'_, '_> {
                             self.out.extend_from_slice(format!("<{t_name}>").as_bytes());
                             t_open = true;
                         }
-                        self.out.extend_from_slice(esc_text(text).as_bytes());
+                        self.out.extend_from_slice(esc_text(text)?.as_bytes());
                     }
                     Item::TAtom(atom) => {
                         if !t_open {
@@ -631,6 +665,39 @@ mod tests {
         );
         let out = String::from_utf8(render_part(&xml, &ov).expect("render")).expect("utf8");
         assert!(out.contains(r#"<hp:p id="0" paraPrIDRef="1"><hp:run charPrIDRef="3"><hp:t>new &lt;x&gt;</hp:t></hp:run><hx:node k="v"/><!-- c --></hp:p>"#), "{out}");
+    }
+
+    #[test]
+    fn anchors_below_transparent_elements_share_the_enclosing_counts() {
+        let src = r#"<hs:sec xmlns:hs="urn:s" xmlns:hp="urn:p"><hp:p><hp:run><hp:ctrl/><!-- a --></hp:run><hp:run><hp:ctrl/></hp:run></hp:p></hs:sec>"#;
+        let xml = Xml::parse(src).expect("parse");
+        let keys: Vec<&str> = xml.doc.root_element().descendants().filter_map(|n| xml.key(n)).collect();
+        assert_eq!(keys, ["hs:sec#0", "hs:sec#0/hp:p#0", "~1", "hs:sec#0/hp:p#0/hp:ctrl#0", "hs:sec#0/hp:p#0/#comment#0", "~2", "hs:sec#0/hp:p#0/hp:ctrl#1"]);
+        assert!(xml.node("hs:sec#0/hp:p#0/hp:ctrl#1").is_some());
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_without_recursion() {
+        // 50,000 nested runs once overflowed the stack; transparent elements count toward the depth too.
+        let n = 50_000;
+        let src = format!(r#"<hs:sec xmlns:hs="urn:s" xmlns:hp="urn:p"><hp:p>{}{}</hp:p></hs:sec>"#, "<hp:run>".repeat(n), "</hp:run>".repeat(n));
+        let err = Xml::parse(&src).err().expect("refused");
+        assert!(err.contains("nested"), "{err}");
+        let ok = |depth: usize| format!(r#"<hs:sec xmlns:hs="urn:s" xmlns:hp="urn:p">{}{}</hs:sec>"#, "<hp:x>".repeat(depth - 1), "</hp:x>".repeat(depth - 1));
+        assert!(Xml::parse(&ok(MAX_DEPTH)).is_ok());
+        assert!(Xml::parse(&ok(MAX_DEPTH + 1)).is_err());
+    }
+
+    #[test]
+    fn characters_xml_cannot_hold_are_refused() {
+        assert_eq!(esc_text("a<b\r").unwrap(), "a&lt;b&#13;");
+        assert_eq!(esc_attr("\"x\"\t").unwrap(), "&quot;x&quot;&#9;");
+        assert!(esc_text("bell \u{7}").is_err());
+        assert!(esc_attr("nul \u{0}").is_err());
+        let xml = Xml::parse(SAMPLE).expect("parse");
+        let mut ov = Overrides::default();
+        ov.regen.insert("hs:sec#0/hp:p[id=0]#0".into(), vec![InlineRun { char_pr: 0, items: vec![Item::Text("\u{1}".into())] }]);
+        assert!(render_part(&xml, &ov).is_err());
     }
 
     #[test]

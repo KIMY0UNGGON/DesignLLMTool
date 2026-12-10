@@ -53,7 +53,7 @@ impl DesktopApp {
     pub(super) fn note_host_reply(&mut self, ticket: u64, error: Option<&DltError>) {
         // The bridge marks its own transport failures retryable (bridge client.rs: the pipe cannot be opened, no answer in
         // time); an IO error the host reports about a file is not, and says nothing about the link.
-        let unreachable = error.is_some_and(|error| error.code == ErrorCode::HostNotRunning || (error.code == ErrorCode::Io && error.retryable));
+        let unreachable = error.is_some_and(super::ui_channel::transport_failed);
         if self.host_link.probe == Some(ticket) {
             self.host_link.probe = None;
             self.host_link.lost |= unreachable;

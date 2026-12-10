@@ -39,6 +39,26 @@ fn leaving_cancels_a_pending_canvas_play_export() {
 }
 
 #[test]
+fn a_refused_or_unstarted_playback_removes_its_scratch_folder() {
+    let mut h = Harness::new();
+    h.open_document("canvas", 1);
+    h.app.play_canvas().unwrap();
+    let sent = h.sent();
+    let (_, _, params) = sent.iter().find(|(_, method, _)| method == "artifact.export").expect("the dry run is sent");
+    let dir = PathBuf::from(params["target_path"].as_str().expect("a target path")).parent().expect("a folder").to_path_buf();
+    assert!(dir.exists(), "the scratch folder is made when the playback is asked for");
+    h.answer(&sent, "artifact.export", Err(DltError::new(ErrorCode::Unavailable, "refused")));
+    assert!(!dir.exists(), "a refused export plays nothing, so its folder goes");
+
+    let dir = std::env::temp_dir().join(format!("{PLAY_TEMP_DIR_PREFIX}{}", new_id()));
+    std::fs::create_dir_all(&dir).expect("a scratch folder");
+    h.app.parent_hwnd = None;
+    let _ = h.app.launch_canvas_playback(&dir.join("index.html"));
+    assert!(!dir.exists(), "a host that does not start plays nothing, so its folder goes");
+    assert!(h.app.web_preview_state.play_temp_dir.is_none());
+}
+
+#[test]
 fn the_preview_reason_is_read_from_the_end_of_a_bounded_stderr_file() {
     let folder = std::env::temp_dir().join(format!("designllm-preview-stderr-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a test folder");
@@ -210,6 +230,8 @@ fn leaving_a_loaded_web_board_parks_its_host_and_returning_shows_the_same_proces
     let mut h = Harness::new();
     open_loaded_web_board(&mut h);
     let pid = h.app.web_preview_child.as_ref().unwrap().id();
+    let shown = h.app.web_preview_state.shown.clone();
+    assert!(shown.is_some(), "the loaded frame is known");
     show_canvas(&mut h);
     assert!(h.app.web_preview_child.is_none());
     assert!(!h.app.web_preview_state.active());
@@ -219,6 +241,7 @@ fn leaving_a_loaded_web_board_parks_its_host_and_returning_shows_the_same_proces
     h.app.poll_web_preview_child();
     assert_eq!(h.app.web_preview_child.as_ref().map(|c| c.id()), Some(pid), "the same host shows the page again");
     assert!(h.app.web_preview_state.active() && h.app.web_preview_state.has_loaded);
+    assert_eq!(h.app.web_preview_state.shown, shown, "edit reports of the restored page name the frame it shows");
     assert!(h.sent().iter().all(|(_, method, _)| method != "web.materialize"), "an unchanged revision is not requested again");
 }
 

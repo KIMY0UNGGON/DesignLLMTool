@@ -192,23 +192,13 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, band: Band) -> DltRes
     let mut changed = BTreeSet::new();
 
     // Refuse what cannot be moved safely before any part is changed.
+    structural::refuse_unmovable(pkg, &parts, &target, "cell insert or delete")?;
     {
         let bytes = pkg.part(&target)?;
         let doc = sheet::document(bytes)?;
-        for n in doc.descendants().filter(|n| n.is_element()) {
-            if matches!(n.tag_name().name(), "sheetProtection" | "rowBreaks" | "colBreaks" | "drawing" | "legacyDrawing" | "legacyDrawingHF" | "oleObjects" | "controls" | "pivotTableParts") {
-                return Err(DltError::unsupported(format!("cell insert or delete does not yet support worksheet {}", n.tag_name().name())));
-            }
-        }
         for f in doc.descendants().filter(|n| n.has_tag_name((NS, "f")) && n.attribute("t") == Some("array")) {
             let range = f.attribute("ref").ok_or_else(|| invalid("array formula missing range"))?;
             if band.touches(rect_of(range)?) { return Err(DltError::unsupported("cell insert or delete cuts through an array formula")); }
-        }
-    }
-    for part in &parts {
-        let doc = sheet::document(pkg.part(part)?)?;
-        if doc.descendants().any(|n| n.has_tag_name((NS, "f")) && n.attribute("t") == Some("dataTable")) {
-            return Err(DltError::unsupported("cell insert or delete does not yet support data-table formulas"));
         }
     }
     let rel_path = opc::rels_part_for(&target);
@@ -223,31 +213,12 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, band: Band) -> DltRes
         }
     }
 
-    structural::expand_shared(pkg, &target)?;
+    structural::expand_affected_shared(pkg, &parts, &sheet_names, sheet_index)?;
 
     // Formulas, names, and charts name cells by address, so they are rewritten before the cells move.
-    for (i, part) in parts.iter().enumerate() {
-        let bytes = pkg.part(part)?.to_vec();
-        let doc = sheet::document(&bytes)?;
-        let mut edits = Vec::new();
-        for f in doc.descendants().filter(|n| n.has_tag_name((NS, "f"))) {
-            if let Some(text) = f.text() {
-                let updated = rewrite_formula(text, Some(&sheet_names[i]), &sheet_names, &target_name, &band)?;
-                if updated != text {
-                    let address = f.parent().and_then(|n| n.attribute("r")).ok_or_else(|| invalid("formula has no cell address"))?;
-                    changed.insert(format!("{}!{address}", i + 1));
-                    edits.push(xml::set_text(&bytes, &f.range(), &updated)?);
-                }
-            }
-        }
-        for f in doc.descendants().filter(|n| n.is_element() && n.tag_name().namespace() == Some(NS) && matches!(n.tag_name().name(), "formula" | "formula1" | "formula2")) {
-            if let Some(text) = f.text() {
-                let updated = rewrite_formula(text, Some(&sheet_names[i]), &sheet_names, &target_name, &band)?;
-                if updated != text { edits.push(xml::set_text(&bytes, &f.range(), &updated)?); }
-            }
-        }
-        if !edits.is_empty() { pkg.set_part(part, xml::apply_checked(&bytes, edits)?)?; }
-    }
+    structural::rewrite_sheet_formulas(pkg, &parts, &sheet_names, &mut changed, |text, sheet| {
+        rewrite_formula(text, Some(sheet), &sheet_names, &target_name, &band)
+    })?;
     for path in pkg.names().into_iter().filter(|p| p.starts_with("xl/tables/") && p.ends_with(".xml")).collect::<Vec<_>>() {
         let doc = sheet::document(pkg.part(&path)?)?;
         for n in doc.descendants().filter(|n| n.is_element() && matches!(n.tag_name().name(), "calculatedColumnFormula" | "totalsRowFormula")) {
@@ -441,6 +412,7 @@ fn update_ranges(pkg: &mut Package, target: &str, sheet_index: usize, band: &Ban
     }
     let bytes_after = if edits.is_empty() { bytes.clone() } else { xml::apply_checked(&bytes, edits)? };
     pkg.set_part(target, bytes_after)?;
+    structural::map_x14_ranges(pkg, target, |old| map_sqref(old, band))?;
     refresh_dimension(pkg, target)
 }
 

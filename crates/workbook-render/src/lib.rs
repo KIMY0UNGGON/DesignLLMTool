@@ -2,7 +2,9 @@
 //! encodes as PDF or PNG. Pagination follows Excel: sheet sizes in points (96 dpi pixels x 0.75), scale or
 //! fit-to-page, manual breaks, print titles, and "down, then over" page order.
 
+pub mod a1;
 mod charts;
+pub mod color;
 mod conditional;
 mod device_widths;
 mod icons;
@@ -19,14 +21,14 @@ mod table_style;
 mod tests;
 
 pub use charts::chart_scene;
-pub use geometry::{column_index, parse_cell, parse_range, Span};
+pub use geometry::{parse_range, Span};
 pub use header::{print_date, print_time};
 pub use picture::picture_info;
 pub use table_style::{builtin, TableStyleSpec};
 pub use conditional::{evaluate, evaluate_detailed, CfEvaluation, CfGrid, CfOverride, CfValue, DataBarMark, IconMark};
 
 use designllm_contracts::{
-    AssetRef, DltResult, Primitive, RenderPage, RenderProvider, RenderScene, Size, Style, WorkbookPageSetup, Worksheet,
+    AssetRef, Diagnostic, DltResult, Primitive, RenderPage, RenderProvider, RenderScene, Size, Style, WorkbookPageSetup, Worksheet,
 };
 use std::collections::BTreeMap;
 
@@ -54,30 +56,55 @@ pub struct LayoutOptions {
     pub charts: BTreeMap<String, Vec<u8>>,
 }
 
-/// Lays out the visible sheets of a workbook, in tab order, into one scene. `page_index` runs across the sheets.
+/// Lays out the visible sheets of a workbook, in tab order, into one scene. `page_index` runs across the sheets. A job of more
+/// than `paginate::MAX_PAGES` pages keeps the first ones and carries a `WORKBOOK_PAGES_TRUNCATED` diagnostic.
 pub fn layout(sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions) -> DltResult<RenderScene> {
+    // Excel numbers &P and &N across the sheets of one print job, so every printed sheet is planned before any is laid out.
+    let mut planned: Vec<SheetPlan<'_>> = Vec::new();
+    let mut room = paginate::MAX_PAGES;
+    let mut truncated = false;
+    for (sheet_no, ws) in sheets.iter().enumerate().filter(|(_, ws)| ws.visible && !ws.very_hidden) {
+        let setup: WorkbookPageSetup = ws.page_setup.clone().unwrap_or_default();
+        let Some(grid) = geometry::Grid::new_measured(ws, &setup, renderer) else { continue };
+        let plan = paginate::plan(&grid, &setup, room);
+        room -= plan.tiles.len();
+        truncated |= plan.truncated;
+        planned.push(SheetPlan { sheet_no, ws, setup, grid, plan });
+    }
+    let job_total: u32 = planned.iter().map(|sheet| sheet.plan.tiles.len() as u32).sum();
     let mut pages: Vec<RenderPage> = Vec::new();
-    // Excel numbers &P and &N across the sheets of one print job, so every printed sheet is counted before any is laid out.
-    let printed: Vec<(usize, &Worksheet)> = sheets.iter().enumerate().filter(|(_, ws)| ws.visible && !ws.very_hidden).collect();
-    let counts: Vec<u32> = printed.iter().map(|(_, ws)| sheet_page_count(ws, renderer)).collect();
-    let job_total: u32 = counts.iter().sum();
     let mut before = 0u32;
-    for (&(sheet_no, ws), count) in printed.iter().zip(counts) {
+    for sheet in &planned {
         let numbering = Numbering { before, job_total };
-        let mut sheet_pages = sheet_pages(sheet_no, ws, sheets, renderer, options, numbering)?;
-        before += count;
-        pages.append(&mut sheet_pages);
+        pages.append(&mut sheet_pages(sheet, sheets, renderer, options, numbering)?);
+        before += sheet.plan.tiles.len() as u32;
     }
     for (index, page) in pages.iter_mut().enumerate() {
         page.page_index = index as u32;
     }
+    let diagnostics = truncated.then(|| Diagnostic {
+        code: "WORKBOOK_PAGES_TRUNCATED".into(),
+        message: format!("the print job has more than {} pages; only the first {} are laid out", paginate::MAX_PAGES, paginate::MAX_PAGES),
+        node_id: None,
+        blocking: false,
+        params: BTreeMap::new(),
+    });
     Ok(RenderScene {
         pages,
         font_fingerprint: renderer.font_catalog_fingerprint(),
-        diagnostics: Vec::new(),
+        diagnostics: diagnostics.into_iter().collect(),
         metadata: BTreeMap::new(),
         links: Vec::new(),
     })
+}
+
+/// One printed sheet with its grid and page plan, built once for the page count and the pages.
+struct SheetPlan<'a> {
+    sheet_no: usize,
+    ws: &'a Worksheet,
+    setup: WorkbookPageSetup,
+    grid: geometry::Grid<'a>,
+    plan: paginate::Plan,
 }
 
 /// The page boundaries of one sheet under its page setup, for the page-break preview: the first rows and first columns of the
@@ -113,21 +140,9 @@ struct Numbering {
     job_total: u32,
 }
 
-/// Number of pages a sheet prints to (0 when it has nothing to print).
-fn sheet_page_count(ws: &Worksheet, renderer: &dyn RenderProvider) -> u32 {
-    let setup: WorkbookPageSetup = ws.page_setup.clone().unwrap_or_default();
-    match geometry::Grid::new_measured(ws, &setup, renderer) {
-        Some(grid) => paginate::plan(&grid, &setup).tiles.len() as u32,
-        None => 0,
-    }
-}
-
-fn sheet_pages(sheet_no: usize, ws: &Worksheet, sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions, numbering: Numbering) -> DltResult<Vec<RenderPage>> {
-    let setup: WorkbookPageSetup = ws.page_setup.clone().unwrap_or_default();
-    let Some(grid) = geometry::Grid::new_measured(ws, &setup, renderer) else {
-        return Ok(Vec::new());
-    };
-    let plan = paginate::plan(&grid, &setup);
+fn sheet_pages(sheet: &SheetPlan<'_>, sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions, numbering: Numbering) -> DltResult<Vec<RenderPage>> {
+    let SheetPlan { sheet_no, ws, setup, grid, plan } = sheet;
+    let sheet_no = *sheet_no;
     let scale = plan.scale;
     let paper = plan.paper;
     let (printable_w, printable_h) = paginate::printable(&setup, paper);

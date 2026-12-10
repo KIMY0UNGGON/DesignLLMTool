@@ -38,7 +38,12 @@ pub(super) fn set_visibility(pkg: &mut Package, i: usize, visible: bool) -> DltR
     }
     let bytes = pkg.part(BOOK)?;
     let doc = sheet::document(bytes)?;
-    let tab = sheet::child(doc.root_element(), "sheets").unwrap().children().filter(|n| n.has_tag_name((NS, "sheet"))).nth(i).unwrap();
+    let tab = sheet::child(doc.root_element(), "sheets")
+        .ok_or_else(|| invalid("missing sheets"))?
+        .children()
+        .filter(|n| n.has_tag_name((NS, "sheet")))
+        .nth(i)
+        .ok_or_else(|| invalid("unknown worksheet"))?;
     if visible && tab.attribute("state") == Some("veryHidden") { return Err(invalid("cannot unhide a very hidden worksheet")); }
     let mut edits = vec![xml::set_attribute(bytes, &tab.range(), "state", if visible { "visible" } else { "hidden" })?];
     let fallback = sheets.iter().position(|s| s.1 && s.0 != current.0).unwrap_or(i);
@@ -237,7 +242,12 @@ pub(super) fn rename(pkg: &mut Package, id: &str, name: &str) -> DltResult<()> {
     rewrite_references(pkg, &sheets[i].0, Some(name))?;
     let bytes = pkg.part(BOOK)?;
     let doc = sheet::document(bytes)?;
-    let tab = sheet::child(doc.root_element(), "sheets").unwrap().children().filter(|n| n.has_tag_name((NS, "sheet"))).nth(i).unwrap();
+    let tab = sheet::child(doc.root_element(), "sheets")
+        .ok_or_else(|| invalid("missing sheets"))?
+        .children()
+        .filter(|n| n.has_tag_name((NS, "sheet")))
+        .nth(i)
+        .ok_or_else(|| invalid("unknown worksheet"))?;
     let edit = xml::set_attribute(bytes, &tab.range(), "name", name)?;
     pkg.set_part(BOOK, xml::apply_checked(bytes, vec![edit])?)?;
     let mut names: Vec<_> = sheets.iter().map(|s| s.0.clone()).collect();
@@ -274,7 +284,12 @@ pub(super) fn remove(pkg: &mut Package, id: &str) -> DltResult<()> {
     let part = sheet::parts(pkg)?[i].clone();
     let bytes = pkg.part(BOOK)?;
     let doc = sheet::document(bytes)?;
-    let tab = sheet::child(doc.root_element(), "sheets").unwrap().children().filter(|n| n.has_tag_name((NS, "sheet"))).nth(i).unwrap();
+    let tab = sheet::child(doc.root_element(), "sheets")
+        .ok_or_else(|| invalid("missing sheets"))?
+        .children()
+        .filter(|n| n.has_tag_name((NS, "sheet")))
+        .nth(i)
+        .ok_or_else(|| invalid("unknown worksheet"))?;
     let rel_id = tab.attribute((REL, "id")).ok_or_else(|| invalid("missing sheet relationship"))?.to_string();
     rewrite_references(pkg, &sheets[i].0, None)?;
     let order: Vec<_> = (0..sheets.len()).filter(|n| *n != i).collect();

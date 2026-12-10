@@ -483,35 +483,63 @@ pub fn float_shadow() -> Vec<Shadow> {
     Elevation::Float.layers(false).map(|(x, y, blur, spread, color)| Shadow { offset: [x, y], blur, spread, color }).to_vec()
 }
 
+/// Loads Pretendard Regular & Bold once at runtime from `assets/fonts` (`BUILD-03`), avoiding embedding 5.4 MB of TTF
+/// bytes inside the executable binary alongside the already-shipped `assets/fonts/` folder.
+fn runtime_pretendard_fonts() -> &'static (Option<Arc<FontData>>, Option<Arc<FontData>>) {
+    static FONTS: std::sync::OnceLock<(Option<Arc<FontData>>, Option<Arc<FontData>>)> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let mut dirs = Vec::new();
+        if let Ok(dir) = designllm_render::bundled_font_directory() {
+            dirs.push(dir);
+        }
+        if cfg!(any(debug_assertions, test)) {
+            dirs.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts"));
+        }
+        for dir in dirs {
+            let regular = std::fs::read(dir.join(designllm_render::BUNDLED_REGULAR)).ok().map(|b| Arc::new(FontData::from_owned(b)));
+            let bold = std::fs::read(dir.join(designllm_render::BUNDLED_BOLD)).ok().map(|b| Arc::new(FontData::from_owned(b)));
+            if regular.is_some() || bold.is_some() {
+                return (regular, bold);
+            }
+        }
+        // No bundled fonts (a bare or broken install): egui's own faces have no Hangul, so the startup error window
+        // that reports the missing fonts would be unreadable. Use the system Korean face where there is one.
+        let windows_fonts = std::env::var_os("WINDIR").map(|dir| std::path::PathBuf::from(dir).join("Fonts"));
+        let read = |name: &str| {
+            windows_fonts.as_ref().and_then(|dir| std::fs::read(dir.join(name)).ok()).map(|b| Arc::new(FontData::from_owned(b)))
+        };
+        (read("malgun.ttf"), read("malgunbd.ttf"))
+    })
+}
+
 pub fn install(ctx: &Context) {
     let regular = "pretendard-regular";
     let bold = "pretendard-bold";
     let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        regular.into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../../../assets/fonts/Pretendard-Regular.ttf"
-        ))),
-    );
-    fonts.font_data.insert(
-        bold.into(),
-        Arc::new(FontData::from_static(include_bytes!(
-            "../../../assets/fonts/Pretendard-Bold.ttf"
-        ))),
-    );
-    fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .insert(0, regular.into());
-    fonts.families.insert(
-        FontFamily::Name("Pretendard Regular".into()),
-        vec![regular.into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name("Pretendard Bold".into()),
-        vec![bold.into()],
-    );
+    let (regular_data, bold_data) = runtime_pretendard_fonts();
+    if let Some(data) = regular_data {
+        fonts.font_data.insert(regular.into(), Arc::clone(data));
+    }
+    if let Some(data) = bold_data {
+        fonts.font_data.insert(bold.into(), Arc::clone(data));
+    }
+    let has_regular = fonts.font_data.contains_key(regular);
+    let has_bold = fonts.font_data.contains_key(bold);
+    // egui's default faces (Ubuntu, emoji, icon font) stay after Pretendard as glyph fallbacks.
+    let fallbacks = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    if has_regular {
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, regular.into());
+    }
+    // The named families are always registered: `display_font` and `TextStyle::Heading` use them, and epaint panics on
+    // an unknown family. Without the font folder they fall back to egui's default faces.
+    let with_fallbacks = |first: Option<&str>| {
+        let mut chain: Vec<String> = first.map(|name| vec![name.to_owned()]).unwrap_or_default();
+        chain.extend(fallbacks.iter().cloned());
+        chain
+    };
+    fonts.families.insert(FontFamily::Name("Pretendard Regular".into()), with_fallbacks(has_regular.then_some(regular)));
+    let bold_face = if has_bold { Some(bold) } else { has_regular.then_some(regular) };
+    fonts.families.insert(FontFamily::Name("Pretendard Bold".into()), with_fallbacks(bold_face));
     ctx.set_fonts(fonts);
 
     // `Context::set_style` writes the style of the theme that is active right now, which before
@@ -643,17 +671,7 @@ mod tests {
     #[test]
     fn text_colours_reach_the_contrast_the_design_promises() {
         // §5.1: every text colour is at least 4.5:1 on white; the accent is 4.5:1 too.
-        fn luminance(c: Color32) -> f64 {
-            let channel = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-        }
-        fn ratio(a: Color32, b: Color32) -> f64 {
-            let (la, lb) = (luminance(a), luminance(b));
-            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-        }
+        let ratio = wcag_contrast;
         for ink in [LIGHT.ink, LIGHT.ink_2, LIGHT.ink_3, LIGHT.accent, LIGHT.accent_ink, LIGHT.danger, LIGHT.warn] {
             assert!(ratio(ink, LIGHT.surface) >= 4.5, "{ink:?} on surface");
         }
@@ -665,26 +683,15 @@ mod tests {
         }
     }
 
-    /// WCAG 2.x relative luminance and contrast ratio.
-    fn wcag_luminance(c: Color32) -> f64 {
-        let channel = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
-        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-    }
-
+    /// WCAG 2.1 contrast ratio (`contracts::color`, the rule the quality checks use).
     fn wcag_contrast(a: Color32, b: Color32) -> f64 {
-        let (la, lb) = (wcag_luminance(a), wcag_luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        use designllm_contracts::color::Rgba;
+        Rgba::opaque(a.r(), a.g(), a.b()).contrast_ratio(Rgba::opaque(b.r(), b.g(), b.b()))
     }
 
     /// CIE L*a*b* (D65) and the CIE76 colour difference.
     fn lab(c: Color32) -> [f64; 3] {
-        let channel = |v: u8| {
-            let v = f64::from(v) / 255.0;
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-        };
+        let channel = |v: u8| designllm_contracts::color::srgb_to_linear(f64::from(v));
         let (r, g, b) = (channel(c.r()), channel(c.g()), channel(c.b()));
         let x = (0.4124 * r + 0.3576 * g + 0.1805 * b) / 0.95047;
         let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -740,12 +747,12 @@ mod tests {
     fn hex(value: &serde_json::Value) -> Color32 {
         let text = value.as_str().unwrap_or_else(|| panic!("a colour, got {value}"));
         let digits = text.trim_start_matches('#');
-        let n = u32::from_str_radix(digits, 16).expect("hex");
-        match digits.len() {
-            6 => rgb(n),
-            8 => rgba(n),
-            _ => panic!("{text} is not #RRGGBB or #RRGGBBAA"),
-        }
+        let colour = match digits.len() {
+            6 | 8 => designllm_contracts::color::parse_hex_digits(digits),
+            _ => None,
+        };
+        let c = colour.unwrap_or_else(|| panic!("{text} is not #RRGGBB or #RRGGBBAA"));
+        if digits.len() == 6 { rgb(u32::from_be_bytes([0, c.r, c.g, c.b])) } else { rgba(u32::from_be_bytes([c.r, c.g, c.b, c.a])) }
     }
 
     fn colours(palette: &Palette) -> Vec<(&'static str, Color32)> {

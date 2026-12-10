@@ -63,7 +63,6 @@ pub struct PlotData {
     pub x_axis: Option<ResolvedAxis>,
     pub y_caption: String,
     pub x_caption: String,
-    pub dataset_id: String,
 }
 
 pub struct PlotBuild {
@@ -72,11 +71,41 @@ pub struct PlotBuild {
 }
 
 fn caption(label: &str, unit: &str) -> String {
-    if label.trim().is_empty() {
+    let label = label.trim();
+    let unit = unit.trim();
+    if unit.is_empty() {
+        label.to_owned()
+    } else if label.is_empty() {
         format!("({unit})")
     } else {
         format!("{label} ({unit})")
     }
+}
+
+/// Whether an axis label names an unambiguously dimensionless scientific quantity (counts, epochs, indices,
+/// ratios, scores, ML metrics, years) where `unit: None` / `""` is scientifically valid without triggering `UNIT_REQUIRED`.
+fn is_dimensionless_axis(label: &str) -> bool {
+    let lower = label.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const KO: &[&str] = &["정확도", "손실", "확률", "회차", "개수", "비율", "점수", "연도"];
+    if KO.iter().any(|w| lower.contains(w)) {
+        return true;
+    }
+    const EN: &[&str] = &[
+        "epoch", "epochs", "step", "steps", "iteration", "iterations", "iter", "count", "counts",
+        "index", "rank", "layer", "layers", "year", "years", "quarter", "f1", "auc", "auroc",
+        "bleu", "rouge", "map", "iou", "loss", "perplexity", "accuracy", "precision", "recall",
+        "probability", "ratio", "score", "ph",
+    ];
+    EN.iter().any(|word| {
+        lower.match_indices(word).any(|(start, _)| {
+            let before = lower[..start].chars().next_back();
+            let after = lower[start + word.len()..].chars().next();
+            !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+        })
+    })
 }
 
 fn parse_bound(text: &str, what: &str, d: &mut Vec<Diagnostic>, pid: &str) -> Option<Exact> {
@@ -258,6 +287,7 @@ pub fn build(doc: &FigureDocument, panel: &FigurePanel, spec: &PlotSpec) -> Plot
     };
     let y_unit = match spec.y_axis.unit.as_deref().map(str::trim) {
         Some(u) if !u.is_empty() => u.to_owned(),
+        _ if is_dimensionless_axis(&spec.y_axis.label) => String::new(),
         _ => {
             d.push(diag::blocking(code::UNIT_REQUIRED, Some(pid), "the y axis unit is required; units are never inferred"));
             return finish(None, d);
@@ -286,6 +316,7 @@ pub fn build(doc: &FigureDocument, panel: &FigurePanel, spec: &PlotSpec) -> Plot
         };
         let x_unit = match spec.x_axis.unit.as_deref().map(str::trim) {
             Some(u) if !u.is_empty() => u.to_owned(),
+            _ if is_dimensionless_axis(&spec.x_axis.label) => String::new(),
             _ => {
                 d.push(diag::blocking(code::UNIT_REQUIRED, Some(pid), "the numeric x axis unit is required"));
                 return finish(None, d);
@@ -665,7 +696,6 @@ pub fn build(doc: &FigureDocument, panel: &FigurePanel, spec: &PlotSpec) -> Plot
         x_axis,
         y_caption: caption(&spec.y_axis.label, &y_unit),
         x_caption,
-        dataset_id: ds.id.clone(),
     };
     finish(Some(data), d)
 }

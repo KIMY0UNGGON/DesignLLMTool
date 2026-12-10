@@ -43,7 +43,7 @@ fn ensure_collections(bytes: &mut Vec<u8>) -> DltResult<()> {
         let d = doc(bytes)?;
         let root = d.root_element();
         if child(root, name).is_some() { continue; }
-        let rank = ORDER.iter().position(|v| *v == name).unwrap();
+        let rank = ORDER.iter().position(|v| *v == name).ok_or_else(|| invalid("unknown stylesheet collection"))?;
         let before = root.children().filter(Node::is_element).find(|n| ORDER.iter().position(|v| *v == n.tag_name().name()).is_some_and(|i| i > rank)).map(|n| n.range().start);
         let count = if name == "fills" { 2 } else { 1 };
         let insert = xml::insert_child(bytes, &root.range(), before, &format!("<{name} xmlns=\"{NS}\" count=\"{count}\">{item}</{name}>"))?;
@@ -92,8 +92,8 @@ fn append_record(original: &mut Vec<u8>, modified: &[u8], group: &str, index: us
     Ok(count)
 }
 fn color(value: &str) -> DltResult<String> {
-    let (r, g, b, a) = designllm_contracts::design_quality::rgba(value).ok_or_else(|| invalid("color must be #RRGGBB or #RRGGBBAA"))?;
-    Ok(format!("{a:02X}{r:02X}{g:02X}{b:02X}"))
+    let c = designllm_contracts::color::parse_css(value).ok_or_else(|| invalid("color must be #RRGGBB or #RRGGBBAA"))?;
+    Ok(format!("{:02X}{:02X}{:02X}{:02X}", c.a, c.r, c.g, c.b))
 }
 fn leaf(name: &str, attr: &str, value: &str) -> DltResult<String> {
     Ok(format!("<{name} xmlns=\"{NS}\" {attr}=\"{}\"/>", xml::escape_attr(value)?))
@@ -184,7 +184,9 @@ fn styled_xf(styles: &mut Vec<u8>, xf_index: usize, patch: &StylePatch) -> DltRe
         ] {
             if touched(field) {
                 if field == F::Align && !matches!(val, "left" | "center" | "right" | "justify") { return Err(invalid("invalid horizontal alignment")); }
-                let d = doc(&work)?; let xf = record(d.root_element(), "cellXfs", xf_index)?; let alignment = child(xf, "alignment").unwrap();
+                let d = doc(&work)?;
+                let xf = record(d.root_element(), "cellXfs", xf_index)?;
+                let alignment = child(xf, "alignment").ok_or_else(|| invalid("missing cell alignment element"))?;
                 let edit = xml::set_attribute(&work, &alignment.range(), name, val)?;
                 work = xml::apply(&work, vec![edit])?;
             }
@@ -374,7 +376,8 @@ pub(super) fn format(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i3
                 change_child(&mut work, "cellXfs", old, "alignment", Some(&format!("<alignment xmlns=\"{NS}\"/>")))?;
             }
             let d = doc(&work)?;
-            let align = child(record(d.root_element(), "cellXfs", old)?, "alignment").unwrap();
+            let align = child(record(d.root_element(), "cellXfs", old)?, "alignment")
+                .ok_or_else(|| invalid("missing cell alignment element"))?;
             let edit = xml::set_attribute(&work, &align.range(), "wrapText", if wrap { "1" } else { "0" })?;
             work = xml::apply(&work, vec![edit])?;
             set_attr(&mut work, "cellXfs", old, "applyAlignment", "1")?;
@@ -446,11 +449,10 @@ pub(super) fn apply_with(pkg: &mut Package, part: &str, range: ((i32, i32), (i32
         if rels.iter().any(|r| r.rel_type.ends_with("/styles")) {
             return Err(DltError::unsupported("workbook uses a nonstandard styles part"));
         }
-        let mut number = 1;
-        while rels.iter().any(|r| r.id == format!("rId{number}")) { number += 1; }
+        let id = opc::next_rel_id(&rels);
         let bytes = pkg.part(&rels_part)?;
         let d = doc(bytes)?;
-        let fragment = format!("<Relationship xmlns=\"{}\" Id=\"rId{number}\" Type=\"{}/styles\" Target=\"styles.xml\"/>", opc::NS_PACKAGE_RELATIONSHIPS, opc::NS_OFFICE_RELATIONSHIPS);
+        let fragment = format!("<Relationship xmlns=\"{}\" Id=\"{id}\" Type=\"{}/styles\" Target=\"styles.xml\"/>", opc::NS_PACKAGE_RELATIONSHIPS, opc::NS_OFFICE_RELATIONSHIPS);
         let edit = xml::insert_child(bytes, &d.root_element().range(), None, &fragment)?;
         let rels_xml = xml::apply_checked(bytes, vec![edit])?;
         let bytes = pkg.part(opc::CONTENT_TYPES_PART)?;

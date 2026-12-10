@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use designllm_contracts::{CoreEvent, DltResult};
-use designllm_core::{EventBatch, PdfCancel, Workspace};
+use designllm_contracts::{CoreEvent, DltError, DltResult, ErrorCode};
+use designllm_core::{PdfCancel, Workspace};
 
 use crate::jobs::JobSupervisor;
 use crate::rasters::RasterPermits;
@@ -212,6 +212,8 @@ pub(crate) struct Shared {
     pub pipe_name: String,
     pub mode: HostMode,
     pub options: HostOptions,
+    /// Per-host secret capability token required for `client_role: "gui"` (`SEC-05`).
+    pub gui_token: String,
     pub pid: u32,
     pub life: Mutex<Life>,
     pub stopping: AtomicBool,
@@ -223,7 +225,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(workspace: Workspace, pipe_name: String, mode: HostMode, options: HostOptions) -> Self {
+    pub(crate) fn new(workspace: Workspace, pipe_name: String, mode: HostMode, options: HostOptions, gui_token: String) -> Self {
         let root = workspace.root().to_path_buf();
         Shared {
             core: Mutex::new(workspace),
@@ -232,6 +234,7 @@ impl Shared {
             pipe_name,
             mode,
             options,
+            gui_token,
             pid: std::process::id(),
             life: Mutex::new(Life::default()),
             stopping: AtomicBool::new(false),
@@ -242,10 +245,30 @@ impl Shared {
         }
     }
 
-    /// Runs one core operation under the workspace lock. The lock is released before the result is used.
-    pub(crate) fn core_call<T>(&self, f: impl FnOnce(&mut Workspace) -> T) -> T {
-        let mut ws = lock(&self.core);
-        f(&mut ws)
+    /// Runs one core operation under the workspace lock, failing closed if the workspace mutex is
+    /// poisoned (`SEC-04`). A panic inside `f` immediately initiates host shutdown so subsequent
+    /// requests never observe partially mutated workspace invariants (e.g. `PathCaller`).
+    pub(crate) fn try_core_call<T>(&self, f: impl FnOnce(&mut Workspace) -> T) -> DltResult<T> {
+        struct PanicShutdown<'a>(&'a Shared);
+        impl Drop for PanicShutdown<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.begin_shutdown();
+                }
+            }
+        }
+        let mut ws = match self.core.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                self.begin_shutdown();
+                return Err(DltError::new(
+                    ErrorCode::Internal,
+                    "workspace state was poisoned by an earlier panic; host is shutting down",
+                ));
+            }
+        };
+        let _watch = PanicShutdown(self);
+        Ok(f(&mut ws))
     }
 
     /// Admits one connection. Returns false once the host is closing.
@@ -292,8 +315,7 @@ impl Shared {
         }
         loop {
             let last = self.pump_seq.load(Ordering::SeqCst);
-            let batch: DltResult<EventBatch> = self.core_call(|ws| ws.events_after(last, EVENT_BATCH));
-            let Ok(batch) = batch else { return };
+            let Ok(Ok(batch)) = self.try_core_call(|ws| ws.events_after(last, EVENT_BATCH)) else { return };
             if batch.resync_required {
                 let marker = designllm_bridge::protocol::event(
                     batch.last_seq,
@@ -331,8 +353,7 @@ impl Shared {
     pub(crate) fn backfill(&self, sub: &Subscriber) {
         loop {
             let after = sub.after();
-            let batch = self.core_call(|ws| ws.events_after(after, EVENT_BATCH));
-            let Ok(batch) = batch else { return };
+            let Ok(Ok(batch)) = self.try_core_call(|ws| ws.events_after(after, EVENT_BATCH)) else { return };
             if batch.resync_required {
                 sub.offer_resync(batch.last_seq, serde_json::json!(batch.artifacts));
             }
@@ -416,5 +437,40 @@ mod tests {
         release.cancel();
         assert_eq!(first.join().unwrap(), Some(()));
         assert_eq!(reads.list(None, &cancel).run(|| 7), Some(7));
+    }
+
+    #[test]
+    fn workspace_mutex_poison_fails_closed_and_initiates_shutdown() {
+        struct DummyRenderer;
+        impl designllm_contracts::RenderProvider for DummyRenderer {
+            fn shape_text(&self, _: &str, _: &designllm_contracts::Style) -> DltResult<designllm_contracts::ShapedText> {
+                Err(DltError::invalid("unused"))
+            }
+            fn encode(&self, _: &designllm_contracts::RenderScene, _: &str, _: &designllm_contracts::RenderProfile, _: &dyn designllm_contracts::AssetStore) -> DltResult<designllm_contracts::EncodedOutput> {
+                Err(DltError::invalid("unused"))
+            }
+            fn font_catalog_fingerprint(&self) -> String { "dummy".into() }
+            fn available_fonts(&self) -> Vec<String> { Vec::new() }
+            fn hit_test(&self, _: &designllm_contracts::RenderPage, _: designllm_contracts::Point) -> DltResult<Option<designllm_contracts::HitTestResult>> { Ok(None) }
+            fn caret_rect(&self, _: &designllm_contracts::RenderPage, _: &designllm_contracts::TextPosition) -> DltResult<designllm_contracts::Rect> {
+                Ok(designllm_contracts::Rect { x: 0, y: 0, width: 1, height: 1 })
+            }
+            fn selection_rects(&self, _: &designllm_contracts::RenderPage, _: &designllm_contracts::TextRange) -> DltResult<Vec<designllm_contracts::Rect>> { Ok(Vec::new()) }
+        }
+        let dir = std::env::temp_dir().join(format!("dlt-host-poison-{}", designllm_contracts::new_id()));
+        let ws = Workspace::open(&dir, Vec::new(), Arc::new(DummyRenderer)).expect("workspace");
+        let shared = Arc::new(Shared::new(ws, "test-pipe".into(), HostMode::Headless, HostOptions::default(), "tok".into()));
+        assert!(!shared.is_stopping());
+        let shared_panic = Arc::clone(&shared);
+        let panicked = thread::spawn(move || {
+            let _ = shared_panic.try_core_call(|_ws| -> () { panic!("simulated core panic") });
+        })
+        .join();
+        assert!(panicked.is_err());
+        assert!(shared.is_stopping(), "panic inside core lock must initiate fail-closed shutdown");
+        let err = shared.try_core_call(|ws| ws.id().to_string()).expect_err("poisoned workspace must refuse further calls");
+        assert_eq!(err.code, ErrorCode::Internal);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

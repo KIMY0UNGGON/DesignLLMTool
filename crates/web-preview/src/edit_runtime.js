@@ -7,6 +7,31 @@
   var ROOT_TAGS = { html: true, head: true, body: true };
   var VOID_TAGS = { area: true, base: true, br: true, col: true, embed: true, hr: true, img: true, input: true, link: true, meta: true,
     param: true, source: true, track: true, wbr: true };
+  var NONCE = '__DLT_EDIT_NONCE__';
+  var _webview = window.chrome && window.chrome.webview;
+  var _postMessage = _webview && typeof _webview.postMessage === 'function' ? _webview.postMessage.bind(_webview) : null;
+  var _addWebMessageListener = _webview && typeof _webview.addEventListener === 'function' ? _webview.addEventListener.bind(_webview) : null;
+  // Built-ins captured before any page script runs, so a page cannot change what the runtime reads or sends by replacing
+  // them (a page-defined Object.prototype.toJSON or Element.prototype.getAttribute, for example).
+  var _uncurry = Function.prototype.bind.bind(Function.prototype.call);
+  var _getAttribute = _uncurry(Element.prototype.getAttribute);
+  var _hasAttribute = _uncurry(Element.prototype.hasAttribute);
+  var _charCodeAt = _uncurry(String.prototype.charCodeAt);
+  var _toLowerCase = _uncurry(String.prototype.toLowerCase);
+  var _objectKeys = Object.keys;
+  var _isArray = Array.isArray;
+  var _jsonParse = JSON.parse;
+  var _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  // Event fields are prototype getters a page could redefine to turn the user's own key or click into another command.
+  function getter(proto, name) {
+    return _uncurry(_getOwnPropertyDescriptor(proto, name).get);
+  }
+  var _eventTarget = getter(Event.prototype, 'target');
+  var _keyboard = {};
+  ['key', 'ctrlKey', 'metaKey', 'shiftKey', 'altKey', 'isComposing', 'keyCode'].forEach(function (name) {
+    _keyboard[name] = getter(KeyboardEvent.prototype, name);
+  });
+  var HEX = '0123456789abcdef';
   var active = false;
   var rev = '';
   var hoverEl = null;
@@ -16,15 +41,55 @@
   var boxes = null;
   var pending = false;
 
-  function post(message) {
-    var webview = window.chrome && window.chrome.webview;
-    if (webview && typeof webview.postMessage === 'function') {
-      webview.postMessage('designllm.edit ' + JSON.stringify(message));
+  // A JSON string literal. Control characters (C0, DEL and C1, which the host refuses raw) and every surrogate are escaped.
+  function quote(text) {
+    var out = '"';
+    for (var i = 0; i < text.length; i++) {
+      var c = _charCodeAt(text, i);
+      if (c === 34) {
+        out += '\\"';
+      } else if (c === 92) {
+        out += '\\\\';
+      } else if (c < 32 || (c >= 0x7f && c <= 0x9f) || (c >= 0xd800 && c <= 0xdfff)) {
+        out += '\\u' + HEX[(c >> 12) & 15] + HEX[(c >> 8) & 15] + HEX[(c >> 4) & 15] + HEX[c & 15];
+      } else {
+        out += text[i];
+      }
     }
+    return out + '"';
+  }
+
+  // JSON for the runtime's own messages: strings, numbers, booleans, null, arrays and own enumerable keys of objects. It never
+  // calls toJSON or any other page-replaceable method. Undefined object values are left out, like the built-in serializer.
+  function encode(value) {
+    if (value === null || value === undefined) return 'null';
+    var type = typeof value;
+    if (type === 'string') return quote(value);
+    if (type === 'boolean') return value ? 'true' : 'false';
+    if (type === 'number') return value === value && value !== Infinity && value !== -Infinity ? '' + value : 'null';
+    if (type !== 'object') return 'null';
+    var out = '';
+    var i;
+    if (_isArray(value)) {
+      for (i = 0; i < value.length; i++) out += (i ? ',' : '') + encode(value[i]);
+      return '[' + out + ']';
+    }
+    var keys = _objectKeys(value);
+    for (i = 0; i < keys.length; i++) {
+      var item = value[keys[i]];
+      if (item === undefined) continue;
+      out += (out ? ',' : '') + quote(keys[i]) + ':' + encode(item);
+    }
+    return '{' + out + '}';
+  }
+
+  function post(message) {
+    if (!active || !_postMessage) return;
+    _postMessage('designllm.edit ' + NONCE + ' ' + encode(message));
   }
 
   function isOurs(node) {
-    return !!node && node.nodeType === 1 && node.hasAttribute('data-dlt-ui');
+    return !!node && node.nodeType === 1 && _hasAttribute(node, 'data-dlt-ui');
   }
 
   // The index of an element among its siblings, not counting the runtime's own overlay.
@@ -74,7 +139,7 @@
   }
 
   function srcOf(el) {
-    return el.getAttribute('data-dlt-src') || '';
+    return _getAttribute(el, 'data-dlt-src') || '';
   }
 
   // Why an element cannot be edited, or '' when it can: no source element (a script made it), or the same source element
@@ -85,7 +150,7 @@
     var all = document.querySelectorAll('[data-dlt-src]');
     var same = 0;
     for (var i = 0; i < all.length; i++) {
-      if (all[i].getAttribute('data-dlt-src') === src) same++;
+      if (srcOf(all[i]) === src) same++;
     }
     return same === 1 ? { ok: true, reason: '' } : { ok: false, reason: 'copy' };
   }
@@ -126,7 +191,7 @@
     var owner = sheet.ownerNode;
     if (!owner) return null;
     if (owner.tagName === 'STYLE') {
-      var src = owner.getAttribute('data-dlt-src') || '';
+      var src = srcOf(owner);
       var cut = src.lastIndexOf(':');
       return cut > 0 ? src.slice(0, cut) : null;
     }
@@ -212,7 +277,7 @@
     var tag = el.tagName.toLowerCase();
     var attrs = {};
     ['href', 'src', 'alt', 'title'].forEach(function (name) {
-      if (el.hasAttribute(name)) attrs[name] = el.getAttribute(name);
+      if (_hasAttribute(el, name)) attrs[name] = _getAttribute(el, name);
     });
     var canText = ed.ok && textEditable(el);
     return {
@@ -222,7 +287,7 @@
       dom: domPath(el),
       tag: tag,
       id: el.id || '',
-      cls: el.getAttribute('class') || '',
+      cls: _getAttribute(el, 'class') || '',
       editable: ed.ok,
       reason: ed.reason,
       textEditable: canText,
@@ -241,7 +306,7 @@
     host = document.createElement('div');
     host.setAttribute('data-dlt-ui', '');
     host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;overflow:visible;pointer-events:none;z-index:2147483647;';
-    var root = host.attachShadow({ mode: 'open' });
+    var root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = '<style>' +
       '.box{position:fixed;box-sizing:border-box;pointer-events:none;display:none;}' +
       '.hover{border:1px dashed #d9480f;}' +
@@ -287,7 +352,7 @@
   function chipText(el) {
     var text = el.tagName.toLowerCase();
     if (el.id) text += '#' + el.id;
-    var cls = (el.getAttribute('class') || '').trim().split(/\s+/)[0];
+    var cls = (_getAttribute(el, 'class') || '').trim().split(/\s+/)[0];
     if (cls) text += '.' + cls;
     var ed = editability(el);
     if (!ed.ok) text += ed.reason === 'script' ? '  (no source: made by a script)' : '  (copy of a source element)';
@@ -389,7 +454,9 @@
     schedule();
   }
 
-  function onBlur() {
+  // Every input handler ignores events a page script made (dispatchEvent), so only the user's own input becomes an edit.
+  function onBlur(e) {
+    if (!e.isTrusted) return;
     if (editing) finishText(true);
   }
 
@@ -403,9 +470,28 @@
     post({ kind: 'edit', rev: rev, op: op, src: srcOf(selEl) });
   }
 
+  // The element an event is about, read through the captured getter.
+  function targetOf(e) {
+    var el = _eventTarget(e);
+    return el instanceof Element ? el : null;
+  }
+
+  // The fields of a key event the runtime acts on, read through the captured getters.
+  function keyOf(e) {
+    var key = _keyboard.key(e);
+    return {
+      key: key,
+      lower: _toLowerCase(key),
+      mod: _keyboard.ctrlKey(e) || _keyboard.metaKey(e),
+      shift: _keyboard.shiftKey(e),
+      alt: _keyboard.altKey(e),
+      composing: _keyboard.isComposing(e) || _keyboard.keyCode(e) === 229
+    };
+  }
+
   function onMove(e) {
-    if (!active || editing) return;
-    var el = e.target instanceof Element ? e.target : null;
+    if (!e.isTrusted || !active || editing) return;
+    var el = targetOf(e);
     if (el && (isOurs(el) || el === document.documentElement)) el = null;
     if (el !== hoverEl) {
       hoverEl = el;
@@ -414,8 +500,8 @@
   }
 
   function onClick(e) {
-    if (!active) return;
-    var el = e.target instanceof Element ? e.target : null;
+    if (!e.isTrusted || !active) return;
+    var el = targetOf(e);
     if (editing && el && editing.el.contains(el)) return;
     e.preventDefault();
     e.stopPropagation();
@@ -428,8 +514,8 @@
   }
 
   function onDoubleClick(e) {
-    if (!active) return;
-    var el = e.target instanceof Element ? e.target : null;
+    if (!e.isTrusted || !active) return;
+    var el = targetOf(e);
     if (!el || isOurs(el) || editing) return;
     e.preventDefault();
     e.stopPropagation();
@@ -438,12 +524,13 @@
   }
 
   function onKey(e) {
-    if (!active) return;
-    var mod = e.ctrlKey || e.metaKey;
-    var key = e.key.toLowerCase();
+    if (!e.isTrusted || !active) return;
+    var k = keyOf(e);
+    var mod = k.mod;
+    var key = k.lower;
     if (editing) {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (key === 'enter' && !e.shiftKey) {
+      if (k.composing) return;
+      if (key === 'enter' && !k.shift) {
         e.preventDefault();
         e.stopPropagation();
         finishText(true);
@@ -454,12 +541,12 @@
       }
       return;
     }
-    if (mod && key === 'z' && !e.shiftKey) {
+    if (mod && key === 'z' && !k.shift) {
       post({ kind: 'command', rev: rev, name: 'undo' });
       e.preventDefault();
       return;
     }
-    if (mod && (key === 'y' || (key === 'z' && e.shiftKey))) {
+    if (mod && (key === 'y' || (key === 'z' && k.shift))) {
       post({ kind: 'command', rev: rev, name: 'redo' });
       e.preventDefault();
       return;
@@ -473,13 +560,13 @@
     if (mod && key === 'd') {
       e.preventDefault();
       act('duplicate');
-    } else if (e.altKey && e.key === 'ArrowUp') {
+    } else if (k.alt && k.key === 'ArrowUp') {
       e.preventDefault();
       act('move-up');
-    } else if (e.altKey && e.key === 'ArrowDown') {
+    } else if (k.alt && k.key === 'ArrowDown') {
       e.preventDefault();
       act('move-down');
-    } else if (e.key === 'Delete' || e.key === 'Backspace') {
+    } else if (k.key === 'Delete' || k.key === 'Backspace') {
       e.preventDefault();
       act('remove');
     }
@@ -511,7 +598,7 @@
   function onHost(data) {
     var m = null;
     try {
-      m = typeof data === 'string' ? JSON.parse(data) : data;
+      m = typeof data === 'string' ? _jsonParse(data) : data;
     } catch (e) {
       return;
     }
@@ -530,8 +617,8 @@
   }, true);
   window.addEventListener('scroll', function () { if (active) schedule(); }, true);
   window.addEventListener('resize', function () { if (active) schedule(); });
-  if (window.chrome && window.chrome.webview && typeof window.chrome.webview.addEventListener === 'function') {
-    window.chrome.webview.addEventListener('message', function (e) {
+  if (_addWebMessageListener) {
+    _addWebMessageListener('message', function (e) {
       onHost(e.data);
     });
   }

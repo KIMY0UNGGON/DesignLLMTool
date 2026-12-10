@@ -717,27 +717,70 @@ pub(super) fn whole_deck(kind: ArtifactKind, format: &str) -> bool {
     kind == ArtifactKind::Slides && format.eq_ignore_ascii_case("pptx")
 }
 
+/// The largest file `native_kind` reads to find its `format`. It runs on the UI thread, and a native project file may be as
+/// large as `NATIVE_MAX_FILE_BYTES` (256 MiB).
+const NATIVE_SNIFF_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 /// The kind a file of this tool names in its `format` (`designllm.canvas`, `designllm.web`, `designllm.figure-project`: the
-/// native writers of canvas and figures). Office files, links and anything that is not a JSON document with a known format are
-/// left to the core (None).
+/// native writers of canvas and figures). The core reads the kind of a `.designllm` file itself, off the UI thread, and knows
+/// Office files by their extension, so those are left to it (None), as are links and anything that is not a JSON document with
+/// a known format. A file larger than `NATIVE_SNIFF_MAX_BYTES` is not read: its legacy native extension (`.canvas`, `.figure`,
+/// `.web`) names its kind.
 fn native_kind(path: &std::path::Path) -> Option<ArtifactKind> {
+    use std::io::Read;
     #[derive(serde::Deserialize)]
     struct Head {
         format: Option<String>,
     }
     let extension = path.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    if matches!(extension.as_str(), "pptx" | "docx" | "hwpx" | "hwp" | "xlsx" | "xlsm" | "pdf") {
+    if matches!(extension.as_str(), "designllm" | "pptx" | "docx" | "hwpx" | "hwp" | "xlsx" | "xlsm" | "pdf") {
         return None;
     }
-    if !std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let head: Head = serde_json::from_reader(std::io::BufReader::new(file)).ok()?;
-    match head.format.as_deref()? {
-        "designllm.canvas" => Some(ArtifactKind::Canvas),
-        "designllm.web" => Some(ArtifactKind::WebCode),
-        "designllm.figure-project" => Some(ArtifactKind::Figure),
+    let metadata = std::fs::symlink_metadata(path).ok().filter(std::fs::Metadata::is_file)?;
+    let by_extension = match extension.as_str() {
+        "canvas" => Some(ArtifactKind::Canvas),
+        "web" => Some(ArtifactKind::WebCode),
+        "figure" => Some(ArtifactKind::Figure),
         _ => None,
+    };
+    if metadata.len() > NATIVE_SNIFF_MAX_BYTES {
+        return by_extension;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(NATIVE_SNIFF_MAX_BYTES).read_to_end(&mut bytes).ok()?;
+    let format = serde_json::from_slice::<Head>(&bytes).ok().and_then(|head| head.format);
+    match format.as_deref() {
+        Some("designllm.canvas") => Some(ArtifactKind::Canvas),
+        Some("designllm.web") => Some(ArtifactKind::WebCode),
+        Some("designllm.figure-project") => Some(ArtifactKind::Figure),
+        _ => by_extension,
+    }
+}
+
+#[cfg(test)]
+mod native_kind_tests {
+    use super::*;
+
+    #[test]
+    fn a_native_file_is_known_without_reading_a_large_file_on_the_ui_thread() {
+        let folder = std::env::temp_dir().join(format!("designllm-native-kind-{}", new_id()));
+        std::fs::create_dir_all(&folder).expect("a test folder");
+        let small = folder.join("old.canvas");
+        std::fs::write(&small, br#"{"format":"designllm.figure-project"}"#).expect("a small file");
+        assert_eq!(native_kind(&small), Some(ArtifactKind::Figure), "a small file names its kind in its format");
+        let other = folder.join("project.json");
+        std::fs::write(&other, br#"{"format":"designllm.web"}"#).expect("a small file");
+        assert_eq!(native_kind(&other), Some(ArtifactKind::WebCode));
+        let designllm = folder.join("project.designllm");
+        std::fs::write(&designllm, br#"{"format":"designllm.canvas"}"#).expect("a native file");
+        assert_eq!(native_kind(&designllm), None, "the core reads a .designllm file's kind itself");
+        let large = folder.join("big.figure");
+        let file = std::fs::File::create(&large).expect("a large file");
+        file.set_len(NATIVE_SNIFF_MAX_BYTES + 1).expect("a sparse large file");
+        assert_eq!(native_kind(&large), Some(ArtifactKind::Figure), "a large file is known by its legacy extension, unread");
+        let large_other = folder.join("big.json");
+        std::fs::File::create(&large_other).expect("a large file").set_len(NATIVE_SNIFF_MAX_BYTES + 1).expect("a sparse large file");
+        assert_eq!(native_kind(&large_other), None);
+        std::fs::remove_dir_all(folder).expect("the test folder is removed");
     }
 }

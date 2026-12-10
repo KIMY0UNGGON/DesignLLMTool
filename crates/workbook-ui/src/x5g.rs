@@ -73,25 +73,8 @@ pub struct Sheet<'a> {
     pub selection: ((u32, u32), (u32, u32)),
 }
 
-/// Parses an A1 cell or range (`B2`, `$B$2:C5`) into one-based (row, column) bounds.
-pub fn parse_area(text: &str) -> Option<((u32, u32), (u32, u32))> {
-    let (first, last) = text.split_once(':').unwrap_or((text, text));
-    let (r1, c1) = parse_cell(first)?;
-    let (r2, c2) = parse_cell(last)?;
-    Some(((r1.min(r2), c1.min(c2)), (r1.max(r2), c1.max(c2))))
-}
-
-fn parse_cell(text: &str) -> Option<(u32, u32)> {
-    let text: String = text.trim().chars().filter(|c| *c != '$').collect();
-    let letters: String = text.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
-    let digits = &text[letters.len()..];
-    if letters.is_empty() || digits.is_empty() {
-        return None;
-    }
-    let column = letters.to_ascii_uppercase().bytes().fold(0u32, |acc, b| acc * 26 + u32::from(b - b'A' + 1));
-    let row: u32 = digits.parse().ok()?;
-    (row >= 1).then_some((row, column))
-}
+/// Parses an A1 cell or range (`B2`, `$B$2:C5`) into one-based (row, column) bounds inside the sheet.
+pub use designllm_workbook_render::a1::parse_area;
 
 pub fn inside(bounds: ((u32, u32), (u32, u32)), (row, col): (u32, u32)) -> bool {
     let ((top, left), (bottom, right)) = bounds;
@@ -99,14 +82,12 @@ pub fn inside(bounds: ((u32, u32), (u32, u32)), (row, col): (u32, u32)) -> bool 
 }
 
 /// The A1 address of a one-based (row, column) cell.
-pub fn a1(row: u32, column: u32) -> String {
-    format!("{}{}", column_name(column), row)
-}
+pub use designllm_workbook_render::a1::cell_text as a1;
 
 /// The A1 text of one-based bounds, such as `B2:C5`; a single cell gives `B2:B2`.
 pub fn a1_range(bounds: ((u32, u32), (u32, u32))) -> String {
     let ((top, left), (bottom, right)) = bounds;
-    format!("{}:{}", a1(top, left), a1(bottom, right))
+    designllm_workbook_render::a1::range_text(top, left, bottom, right)
 }
 
 
@@ -129,6 +110,11 @@ mod tests {
         assert_eq!(a1(10, 28), "AB10");
         assert_eq!(a1_range(((1, 1), (2, 3))), "A1:C2");
         assert_eq!(parse_area("B2:C3"), Some(((2, 2), (3, 3))));
+        assert_eq!(parse_area(" $c$3:b2 "), Some(((2, 2), (3, 3))));
+        // 이동 refuses addresses past the sheet instead of overflowing or jumping off it.
+        assert_eq!(parse_area("AAAAAAAA1"), None);
+        assert_eq!(parse_area("A99999999"), None);
+        assert_eq!(parse_area("XFD1048576"), Some(((1_048_576, 16_384), (1_048_576, 16_384))));
         assert!(inside(((2, 2), (3, 3)), (3, 3)));
         assert!(!inside(((2, 2), (3, 3)), (4, 3)));
     }

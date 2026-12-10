@@ -58,17 +58,10 @@ pub fn type_name(chart_type: WorkbookChartType) -> &'static str {
 
 /// `#RRGGBB` as its three channels; None for any other text.
 fn parse_hex(text: &str) -> Option<[u8; 3]> {
-    let hex = text.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
-    Some([channel(0)?, channel(2)?, channel(4)?])
+    designllm_workbook_render::color::parse_rgb(text.strip_prefix('#')?)
 }
 
-fn hex_of(rgb: [u8; 3]) -> String {
-    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
-}
+use designllm_workbook_render::color::rgb_text as hex_of;
 
 /// The picture of one chart: the revision it was drawn from, the revision it was last asked for, and its texture.
 #[derive(Default)]
@@ -408,6 +401,7 @@ mod tests {
         assert_eq!(hex_of([0x44, 0x72, 0xC4]), "#4472C4");
         assert_eq!(parse_hex("4472C4"), None, "the # is required");
         assert_eq!(parse_hex("#44"), None);
+        assert_eq!(parse_hex("#abc€"), None, "six bytes that are not six hex digits are refused, not sliced");
     }
 
     #[test]

@@ -694,7 +694,7 @@ fn string_end(data: &[u8], start: usize) -> Option<usize> {
 /// Splits a CMap, or the cleartext of a Type 1 program (`type1_encoding`), into tokens. White space and comments separate
 /// tokens and are skipped. A literal string is one token, so operators inside it are never read. A name keeps its slash.
 /// The error reasons do not name the data: the ToUnicode error puts its own subject in front of them.
-fn tokenize(data: &[u8], budget: &mut Budget<'_>) -> Result<Vec<Token>, &'static str> {
+fn tokenize(data: &[u8], budget: &mut ParseBudget<'_>) -> Result<Vec<Token>, &'static str> {
     let mut out = Vec::new();
     let mut counted = 0usize;
     let mut i = 0usize;
@@ -836,23 +836,38 @@ fn range_text(units: &[u16], offset: u32) -> Result<String, &'static str> {
     decode_utf16_units(prefix.iter().copied().chain(std::iter::once(last)))
 }
 
-/// Work counters of one ToUnicode CMap: its mapping entries and the work their code positions cost. A code read through a
-/// sequential destination costs one step per UTF-16 unit of that destination. The tokens and the steps are also charged to the page
-/// and the request. A charge that they refuse stops the parse, and the refusal is kept in `refused`. So the page fails for its budget,
-/// and the CMap is not taken for a damaged one.
-struct Budget<'m> {
+/// Work counters of one font-program parse (a ToUnicode CMap, or the cleartext of a Type 1 program): its mapping entries and the
+/// work their code positions cost. A code read through a sequential destination costs one step per UTF-16 unit of that destination.
+/// The tokens and the steps are also charged to the page and the request. A charge that they refuse stops the parse, and the refusal
+/// is kept in `refused`. So the page fails for its budget, and the program is not taken for a damaged one. The parse's own limits
+/// (`MAX_ENTRIES`, `MAX_WORK`) reject the program with a reason; they are not the page and request limits of `content::Budget`,
+/// which `meters` enforces.
+struct ParseBudget<'m> {
     entries: usize,
     work: usize,
     meters: Meters<'m>,
     refused: Option<PdfErr>,
 }
 
-/// The reason that stops a parse at a refused charge. `parse_to_unicode_within` returns the refusal in its place.
+/// The reason that stops a parse at a refused charge. `ParseBudget::run` returns the refusal in its place.
 const REFUSED: &str = "the page or request budget stopped the parse";
 
-impl<'m> Budget<'m> {
+impl<'m> ParseBudget<'m> {
     fn new(meters: Meters<'m>) -> Self {
-        Budget { entries: 0, work: 0, meters, refused: None }
+        ParseBudget { entries: 0, work: 0, meters, refused: None }
+    }
+
+    /// Runs `parse` with a fresh budget over `meters`. A failure that a refused page or request charge caused is that refusal, as an
+    /// error. Any other failure is the parse's own: `Ok(Err(..))`.
+    fn run<T, E>(meters: Meters<'m>, parse: impl FnOnce(&mut Self) -> Result<T, E>) -> PResult<Result<T, E>> {
+        let mut budget = ParseBudget::new(meters);
+        match parse(&mut budget) {
+            Ok(value) => Ok(Ok(value)),
+            Err(reason) => match budget.refused.take() {
+                Some(refusal) => Err(refusal),
+                None => Ok(Err(reason)),
+            },
+        }
     }
 
     fn entry(&mut self) -> Result<(), &'static str> {
@@ -995,7 +1010,7 @@ fn bfchar_block(
     code_len: usize,
     space: &[CodeBox],
     map: &mut CodeMap,
-    budget: &mut Budget,
+    budget: &mut ParseBudget,
 ) -> Result<usize, &'static str> {
     let mut pairs = 0usize;
     loop {
@@ -1036,7 +1051,7 @@ fn bfrange_block(
     space: &[CodeBox],
     map: &mut CodeMap,
     ignored: &mut u32,
-    budget: &mut Budget,
+    budget: &mut ParseBudget,
 ) -> Result<usize, &'static str> {
     let mut entries = 0usize;
     loop {
@@ -1141,18 +1156,11 @@ pub(crate) fn parse_to_unicode_within(
     implied: Option<&[CodeBox]>,
     meters: Meters<'_>,
 ) -> PResult<ToUnicodeMap> {
-    let mut budget = Budget::new(meters);
-    match parse_cmap(data, code_len, implied, &mut budget) {
-        Ok(map) => Ok(Ok(map)),
-        Err(reason) => match budget.refused.take() {
-            Some(refusal) => Err(refusal),
-            None => Ok(Err(reason)),
-        },
-    }
+    ParseBudget::run(meters, |budget| parse_cmap(data, code_len, implied, budget))
 }
 
 /// The rules of a ToUnicode CMap. Its charges go through `budget`, and the first refused charge stops the parse.
-fn parse_cmap(data: &[u8], code_len: usize, implied: Option<&[CodeBox]>, budget: &mut Budget<'_>) -> Result<ToUnicodeCMap, &'static str> {
+fn parse_cmap(data: &[u8], code_len: usize, implied: Option<&[CodeBox]>, budget: &mut ParseBudget<'_>) -> Result<ToUnicodeCMap, &'static str> {
     let tokens = tokenize(data, budget)?;
     if tokens.iter().any(|t| matches!(t, Token::Bad)) {
         return Err("ToUnicode has a hex string that is not closed or holds a byte other than hex digits");

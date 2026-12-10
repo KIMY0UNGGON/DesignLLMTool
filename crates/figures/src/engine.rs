@@ -59,6 +59,41 @@ impl FigureEngine {
         self.pptx = Some(exporter);
         self
     }
+
+    fn validate_inner(&self, artifact: &Artifact, context: &EngineContext<'_>, include_quality: bool) -> Vec<Diagnostic> {
+        match doc_of(artifact) {
+            Ok(doc) => {
+                // Kept but not rendered: reported as info, never refused (R09). Reported with a refused figure too.
+                let notes = if include_quality { guard::preserved_notes(doc) } else { Vec::new() };
+                // A refused v1.2 item is reported as its own blocking diagnostics, not as a layout failure.
+                if let Err(refused) = guard::require_document(doc) {
+                    let mut diags = refused.diagnostics;
+                    diags.extend(notes);
+                    return diags;
+                }
+                let mut diags = match validate::full(doc, &artifact.id, context.assets, context.renderer) {
+                    Ok(full) => {
+                        let mut out = full.diagnostics;
+                        if include_quality {
+                            let scene = full.built.map(|built| RenderScene {
+                                pages: vec![built.page],
+                                font_fingerprint: built.font_fingerprint,
+                                diagnostics: Vec::new(),
+                                metadata: BTreeMap::new(),
+                                links: Vec::new(),
+                            });
+                            out.extend(designllm_quality::figure_quality_warnings(doc, scene.as_ref()));
+                        }
+                        out
+                    }
+                    Err(e) => vec![diag::blocking("LAYOUT_FAILED", None, e.message)],
+                };
+                diags.extend(notes);
+                diags
+            }
+            Err(e) => vec![diag::blocking("ARTIFACT_KIND_MISMATCH", None, e.message)],
+        }
+    }
 }
 
 fn doc_of(artifact: &Artifact) -> DltResult<&FigureDocument> {
@@ -391,25 +426,11 @@ impl EngineAdapter for FigureEngine {
     }
 
     fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
-        match doc_of(artifact) {
-            Ok(doc) => {
-                // Kept but not rendered: reported as info, never refused (R09). Reported with a refused figure too.
-                let notes = guard::preserved_notes(doc);
-                // A refused v1.2 item is reported as its own blocking diagnostics, not as a layout failure.
-                if let Err(refused) = guard::require_document(doc) {
-                    let mut diags = refused.diagnostics;
-                    diags.extend(notes);
-                    return diags;
-                }
-                let mut diags = match validate::run(doc, &artifact.id, context.assets, context.renderer) {
-                    Ok(d) => d,
-                    Err(e) => vec![diag::blocking("LAYOUT_FAILED", None, e.message)],
-                };
-                diags.extend(notes);
-                diags
-            }
-            Err(e) => vec![diag::blocking("ARTIFACT_KIND_MISMATCH", None, e.message)],
-        }
+        self.validate_inner(artifact, context, true)
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        self.validate_inner(artifact, context, false).into_iter().filter(|d| d.blocking).collect()
     }
 
     fn content_digest(&self, artifact: &Artifact) -> DltResult<ContentDigest> {

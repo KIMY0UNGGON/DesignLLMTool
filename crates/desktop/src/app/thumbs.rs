@@ -3,6 +3,7 @@
 //! go through `call`: they are not scoped to the open document and never raise a message.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use designllm_contracts::{
     ArtifactKind, ArtifactSummary, AssetRef, ClientInfo, DltError, RenderProfile, RenderRequest, RenderSnapshot, Size, TemplateInfo, EMU_PER_INCH,
@@ -10,12 +11,14 @@ use designllm_contracts::{
 use eframe::egui::{self, Color32, Context, CornerRadius, Pos2, Rect, Ui, Vec2};
 use serde_json::{json, Value};
 
-use super::{board::default_page_size, DesktopApp, PendingAction, PendingRequest};
+use super::{board::default_page_size, ui_channel::transport_failed, DesktopApp, PendingAction, PendingRequest};
 use crate::rpc::RpcPayload;
 
 /// At most this many thumbnails are being made at once, so the list never floods the host.
 const IN_FLIGHT: usize = 2;
 const MAX_DPI: u32 = 600;
+/// How long a thumbnail whose request did not reach the host waits before it is asked for again.
+const RETRY: Duration = Duration::from_secs(5);
 /// How often the home asks the host who is connected, and asks again for an empty template list.
 const POLL: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -102,8 +105,10 @@ struct Thumb {
     shown: Option<ThumbImage>,
     /// (revision, dpi) of the request in flight.
     pending: Option<(u64, u32)>,
-    /// (revision, dpi) that failed; not asked for again.
+    /// (revision, dpi) the host could not picture; not asked for again.
     failed: Option<(u64, u32)>,
+    /// A request that did not reach the host (no link, or the transport failed) is asked for again from this time on.
+    retry_at: Option<Instant>,
     /// The page size the core reported last, so the next dpi fits the page.
     page: Option<Size>,
     /// The first regular page selected from the artifact snapshot, cached until its revision changes.
@@ -138,10 +143,14 @@ fn points_per_inch(page: Size, area: Vec2, fit: Fit) -> f32 {
     }
 }
 
-/// The dpi to ask for: the box's physical pixels per page inch, rounded up.
-pub(super) fn wanted_dpi(page: Size, area: Vec2, fit: Fit, pixels_per_point: f32) -> u32 {
-    let dpi = (points_per_inch(page, area, fit) * pixels_per_point).ceil();
-    (dpi as u32).clamp(1, MAX_DPI)
+/// The dpi to ask for: the box's physical pixels per page inch, rounded up, and no more than gives a picture whose longer side
+/// the GPU can hold (`max_texture_side`): a long page in a `Cover` box would otherwise ask for a texture egui cannot load.
+/// (`board::capped_dpi_within` does not fit here: it never goes under the board's 24 dpi, and thumbnails are smaller.)
+pub(super) fn wanted_dpi(page: Size, area: Vec2, fit: Fit, pixels_per_point: f32, max_texture_side: usize) -> u32 {
+    let dpi = ((points_per_inch(page, area, fit) * pixels_per_point).ceil() as u32).clamp(1, MAX_DPI);
+    let longest = inches(page.width).max(inches(page.height)).max(0.01);
+    let fits = ((max_texture_side as f32 / longest).floor() as u32).max(1);
+    dpi.min(fits)
 }
 
 /// The screen rectangle of the page and the part of the texture to show, for a page in `rect`.
@@ -189,11 +198,13 @@ impl DesktopApp {
             (cache.entry(key.clone()).or_default().clone(), in_flight)
         });
         let page = entry.page.unwrap_or_else(|| source.page_hint());
-        let dpi = wanted_dpi(page, rect.size(), fit, ppp);
+        let dpi = wanted_dpi(page, rect.size(), fit, ppp, ctx.input(|input| input.max_texture_side));
         let up_to_date = entry.shown.as_ref().is_some_and(|shown| shown.revision == revision && shown.dpi >= dpi);
         // A revision that failed once is not asked for again at any dpi (two boxes of one source at
-        // different sizes would otherwise ask in turn for ever).
-        let asked = entry.pending.is_some() || entry.failed.is_some_and(|(failed, _)| failed == revision);
+        // different sizes would otherwise ask in turn for ever). One that did not reach the host waits a moment.
+        let asked = entry.pending.is_some()
+            || entry.failed.is_some_and(|(failed, _)| failed == revision)
+            || entry.retry_at.is_some_and(|at| Instant::now() < at);
         let painted = entry.shown.as_ref().map(|shown| paint_picture(ui, rect, &shown.texture, shown.page, fit, corner));
         if !up_to_date && !asked && in_flight < IN_FLIGHT && ui.is_rect_visible(rect) {
             let page_index = match source {
@@ -226,7 +237,7 @@ impl DesktopApp {
         if sent {
             with_cache(ctx, |cache| cache.entry(key).or_default().pending = Some((revision, dpi)));
         } else {
-            thumb_failed(ctx, &key, revision, dpi);
+            thumb_unsent(ctx, &key);
         }
     }
 
@@ -260,12 +271,13 @@ impl DesktopApp {
     }
 
     pub(super) fn read_home_asset(&mut self, ctx: &Context, asset: AssetRef, key: String, revision: u64, dpi: u32, page: Size) {
+        with_cache(ctx, |cache| cache.entry(key.clone()).or_default().page = Some(page));
         if self.host_lost() {
+            thumb_unsent(ctx, &key);
             return;
         }
         let number = self.next_ticket;
         self.next_ticket += 1;
-        with_cache(ctx, |cache| cache.entry(key.clone()).or_default().page = Some(page));
         if self.rpc.read_asset(number, asset).is_ok() {
             let action = PendingAction::Thumb(ThumbTicket::Asset { artifact_id: key, revision, dpi, page });
             self.pending.insert(
@@ -273,7 +285,7 @@ impl DesktopApp {
                 PendingRequest { action, method: "asset.read".into(), artifact_id: None, require_active: false, apply: None, ui_run: None },
             );
         } else {
-            thumb_failed(ctx, &key, revision, dpi);
+            thumb_unsent(ctx, &key);
         }
     }
 
@@ -297,6 +309,11 @@ impl DesktopApp {
 
     /// The reply to a thumbnail request: the render snapshot (then its picture is read), or the picture.
     pub(super) fn thumb_reply(&mut self, ctx: &Context, ticket: ThumbTicket, result: Result<RpcPayload, DltError>) {
+        // A request that did not reach the host is asked for again; only the host's own answer marks a revision failed.
+        let unanswered = matches!(&result, Err(error) if transport_failed(error));
+        let fail = |ctx: &Context, key: &str, revision: u64, dpi: u32| {
+            if unanswered { thumb_unsent(ctx, key) } else { thumb_failed(ctx, key, revision, dpi) }
+        };
         match (ticket, result) {
             (ThumbTicket::Inspect { artifact_id, revision, dpi }, Ok(RpcPayload::Json(value))) => {
                 let page_index = (value.get("revision").and_then(Value::as_u64) == Some(revision))
@@ -305,13 +322,13 @@ impl DesktopApp {
                     Some(page_index) => {
                         with_cache(ctx, |cache| cache.entry(artifact_id.clone()).or_default().page_index = Some((revision, page_index)));
                         if !self.request_artifact_render(&artifact_id, revision, dpi, page_index) {
-                            thumb_failed(ctx, &artifact_id, revision, dpi);
+                            thumb_unsent(ctx, &artifact_id);
                         }
                     }
                     None => thumb_failed(ctx, &artifact_id, revision, dpi),
                 }
             }
-            (ThumbTicket::Inspect { artifact_id, revision, dpi }, _) => thumb_failed(ctx, &artifact_id, revision, dpi),
+            (ThumbTicket::Inspect { artifact_id, revision, dpi }, _) => fail(ctx, &artifact_id, revision, dpi),
             (ThumbTicket::Render { artifact_id, revision, dpi }, Ok(RpcPayload::Json(value))) => {
                 match serde_json::from_value::<RenderSnapshot>(value).ok().and_then(snapshot_picture) {
                     Some((asset, page)) => self.read_home_asset(ctx, asset, artifact_id, revision, dpi, page),
@@ -326,7 +343,7 @@ impl DesktopApp {
                     _ => thumb_failed(ctx, &key, 0, dpi),
                 }
             }
-            (ThumbTicket::TemplatePreview { key, dpi }, _) => thumb_failed(ctx, &key, 0, dpi),
+            (ThumbTicket::TemplatePreview { key, dpi }, _) => fail(ctx, &key, 0, dpi),
             (ThumbTicket::TemplateList, result) => {
                 self.home.feeds.templates_pending = false;
                 if let Ok(RpcPayload::Json(value)) = result {
@@ -360,7 +377,7 @@ impl DesktopApp {
             }
             (ThumbTicket::Proposal { proposal_id, dpi }, result) => self.proposal_previewed(ctx, &proposal_id, dpi, result),
             (ThumbTicket::Render { artifact_id, revision, dpi } | ThumbTicket::Asset { artifact_id, revision, dpi, .. }, _) => {
-                thumb_failed(ctx, &artifact_id, revision, dpi);
+                fail(ctx, &artifact_id, revision, dpi);
             }
         }
     }
@@ -433,6 +450,17 @@ pub(super) fn thumb_failed(ctx: &Context, artifact_id: &str, revision: u64, dpi:
     });
 }
 
+/// A thumbnail request that did not reach the host: nothing is held against the revision, and it is asked for again after
+/// `RETRY` (the frame then is asked for here, as nothing else may repaint the home).
+fn thumb_unsent(ctx: &Context, key: &str) {
+    with_cache(ctx, |cache| {
+        let entry = cache.entry(key.to_owned()).or_default();
+        entry.pending = None;
+        entry.retry_at = Some(Instant::now() + RETRY);
+    });
+    ctx.request_repaint_after(RETRY);
+}
+
 #[cfg(test)]
 mod thumb_tests {
     use super::*;
@@ -442,11 +470,39 @@ mod thumb_tests {
     #[test]
     fn the_dpi_gives_the_box_its_physical_pixels() {
         // An A4 page (8.27 in wide) filling a 64 pt row thumbnail at 1x needs 64 / 8.27 = 7.7 -> 8 dpi.
-        assert_eq!(wanted_dpi(A4, Vec2::new(64.0, 44.0), Fit::Cover, 1.0), 8);
+        assert_eq!(wanted_dpi(A4, Vec2::new(64.0, 44.0), Fit::Cover, 1.0, 8192), 8);
         // At 2x the same box needs twice the pixels.
-        assert_eq!(wanted_dpi(A4, Vec2::new(64.0, 44.0), Fit::Cover, 2.0), 16);
+        assert_eq!(wanted_dpi(A4, Vec2::new(64.0, 44.0), Fit::Cover, 2.0, 8192), 16);
         // A grid tile shows the whole page: the height decides (156 pt for 11.69 in).
-        assert_eq!(wanted_dpi(A4, Vec2::new(240.0, 180.0), Fit::Contain { margin: 12.0 }, 1.0), 14);
+        assert_eq!(wanted_dpi(A4, Vec2::new(240.0, 180.0), Fit::Contain { margin: 12.0 }, 1.0, 8192), 14);
+    }
+
+    #[test]
+    fn a_long_page_is_never_asked_for_larger_than_the_gpu_holds() {
+        // A strip 1 in wide and 300 in tall covering a 64 pt row at 2x wants 128 dpi: 38,400 px tall.
+        let strip = Size { width: EMU_PER_INCH, height: 300 * EMU_PER_INCH };
+        let wanted = wanted_dpi(strip, Vec2::new(64.0, 44.0), Fit::Cover, 2.0, usize::MAX);
+        assert_eq!(wanted, 128);
+        for side in [2048, 8192, 16384] {
+            let dpi = wanted_dpi(strip, Vec2::new(64.0, 44.0), Fit::Cover, 2.0, side);
+            assert!(dpi >= 1 && (300 * dpi) as usize <= side, "{dpi} dpi for a {side} px texture");
+        }
+    }
+
+    #[test]
+    fn a_request_that_did_not_reach_the_host_is_asked_again_and_a_refusal_is_not() {
+        let ctx = Context::default();
+        thumb_unsent(&ctx, "a");
+        thumb_failed(&ctx, "b", 3, 10);
+        with_cache(&ctx, |cache| {
+            let unsent = &cache["a"];
+            assert!(unsent.failed.is_none() && unsent.pending.is_none(), "nothing is held against the revision");
+            assert!(unsent.retry_at.is_some_and(|at| at > Instant::now()), "it waits a moment before asking again");
+            assert_eq!(cache["b"].failed, Some((3, 10)));
+        });
+        let not_running = DltError::new(designllm_contracts::ErrorCode::HostNotRunning, "gone");
+        assert!(transport_failed(&not_running));
+        assert!(!transport_failed(&DltError::new(designllm_contracts::ErrorCode::InvalidArgument, "no page")));
     }
 
     #[test]

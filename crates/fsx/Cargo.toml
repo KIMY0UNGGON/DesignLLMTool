@@ -1,0 +1,11 @@
+[package]
+name = "designllm-fsx"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Durable file primitives (flush, write-through rename, atomic replace) for every crate, core included."
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Atomic no-replace rename (renameat2 / renamex_np). MIT OR Apache-2.0.
+libc = "0.2"

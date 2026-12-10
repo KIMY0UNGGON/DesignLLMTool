@@ -7,9 +7,12 @@ pub(super) struct Loads {
     requests: Receiver<DltResult<Control>>,
     entry_url: String,
     awaiting: Option<(String, Instant)>,
+    current_rev: String,
     scroll: Option<(f64, f64)>,
     /// Edit mode as the desktop last set it. A completed load tells the page this value.
     mode: bool,
+    /// Per-session capability nonce embedded in the injected runtime script before page scripts run.
+    nonce: String,
 }
 
 impl Loads {
@@ -27,9 +30,19 @@ impl Loads {
             requests,
             entry_url: url.into(),
             awaiting: Some((hash.into(), Instant::now())),
+            current_rev: hash.into(),
             scroll: None,
             mode: false,
+            nonce: designllm_contracts::new_id(),
         }
+    }
+
+    pub(super) fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub(super) fn is_edit_mode(&self) -> bool {
+        self.mode
     }
 
     /// The next control frame. Frames wait while a load is in flight, so a selection restore arrives after its load.
@@ -48,16 +61,20 @@ impl Loads {
     }
 
     /// `edit mode`: the page's runtime is told at once when no load is in flight; otherwise the next completed load tells it.
+    /// `rev` is sent only when turning edit mode on so non-edit pages never observe the revision hash.
     pub(super) fn set_mode(&mut self, web: &ICoreWebView2, on: bool) -> DltResult<()> {
         self.mode = on;
         if self.awaiting.is_none() {
-            post_message(web, &edit::mode_message(on))?;
+            post_message(web, &edit::state_message_for_mode(&self.current_rev, on))?;
         }
         Ok(())
     }
 
-    /// `edit restore`: the selection the page restores, once the page has loaded (see `next`).
+    /// `edit restore`: the selection the page restores, once the page has loaded and edit mode is enabled.
     pub(super) fn restore(&self, web: &ICoreWebView2, json: &str) -> DltResult<()> {
+        if !self.mode {
+            return Ok(());
+        }
         post_message(web, &edit::restore_message(json))
     }
 
@@ -97,7 +114,8 @@ impl Loads {
             let script = format!("window.scrollTo({{left:{x},top:{y},behavior:'instant'}})");
             script_result(web, hwnd, parent, &script)?;
         }
-        post_message(web, &edit::state_message(&hash, self.mode))?;
+        self.current_rev = hash.clone();
+        post_message(web, &edit::state_message_for_mode(&hash, self.mode))?;
         let mut out = std::io::stdout().lock();
         writeln!(out, "loaded {hash}")?;
         out.flush()?;

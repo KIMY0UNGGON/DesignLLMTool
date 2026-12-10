@@ -8,7 +8,8 @@
 //! `render.get`.
 //!
 //! Held pixels are bounded by bytes ([`HELD_PIXEL_BYTES`]). A newer revision of a document drops the held pixels of its older
-//! revisions: the window shows one revision and does not read an older one. A stand-in whose pixels went is rendered again
+//! revisions: the window shows one revision and does not read an older one. Documents other than the one rendered last keep
+//! only [`OTHER_DOCUMENT_BYTES`] between them. A stand-in whose pixels went is rendered again
 //! from the request it came from, which the worker keeps longer ([`HELD_REQUESTS`]). A stand-in is never sent to the host as
 //! an asset hash. A host without raw pixels (another build, a renderer without them) answers `render.get` and its PNG.
 
@@ -27,6 +28,9 @@ const STAND_IN_PREFIX: &str = "pixels:";
 const RENDER_PIXELS: &str = "render.pixels";
 /// Raw pixels held for the window at most (a page texture is at most 16 M pixels, 64 MiB: `board::MAX_PAGE_PIXELS`).
 pub(crate) const HELD_PIXEL_BYTES: usize = 256 * 1024 * 1024;
+/// Of those, the pixels of documents other than the one rendered last (home thumbnails asked side by side, a document the window
+/// left) at most: a thumbnail is small, and a page of a document the window left is not read again.
+pub(crate) const OTHER_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 /// Render requests kept for the stand-ins whose pixels went, so they are rendered again instead of failing.
 pub(crate) const HELD_REQUESTS: usize = 1024;
 const ASSET_CHUNK: u64 = 4 * 1024 * 1024;
@@ -134,10 +138,44 @@ impl Previews {
     fn hold(&mut self, held: Held) {
         // The window shows one revision of a document: the pixels of its older revisions would not be read.
         self.held.retain(|old| old.artifact_id != held.artifact_id || old.revision >= held.revision);
+        let current = held.artifact_id.clone();
         self.held.push_back(held);
+        // The window shows one document: other documents keep only a little, oldest let go first.
+        let other_bytes = |held: &VecDeque<Held>| held.iter().filter(|held| held.artifact_id != current).map(|held| held.bytes).sum::<usize>();
+        while other_bytes(&self.held) > OTHER_DOCUMENT_BYTES.min(self.budget) {
+            let Some(oldest) = self.held.iter().position(|held| held.artifact_id != current) else { break };
+            self.held.remove(oldest);
+        }
         while self.held.iter().map(|held| held.bytes).sum::<usize>() > self.budget {
             self.held.pop_front();
         }
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    fn page(artifact_id: &str, bytes: usize) -> Held {
+        Held { stand_in: format!("{STAND_IN_PREFIX}{artifact_id}-{bytes}"), artifact_id: artifact_id.into(), revision: 1, size: [1, 1], chunks: Vec::new(), bytes }
+    }
+
+    #[test]
+    fn the_pixels_of_a_document_the_window_left_go_when_another_is_rendered() {
+        const MIB: usize = 1024 * 1024;
+        let mut previews = Previews::default();
+        // Three large pages of one document are held while it is shown.
+        for _ in 0..3 {
+            previews.hold(page("a1", 64 * MIB));
+        }
+        assert_eq!(previews.held_bytes(), 192 * MIB);
+        // Another document is rendered: the first one's large pages go, as they would not be read.
+        previews.hold(page("b1", MIB));
+        assert_eq!(previews.held_bytes(), MIB, "only the newest document's pixels stay");
+        // Small pictures of other documents (thumbnails asked side by side) are kept until read.
+        previews.hold(page("c1", MIB));
+        previews.hold(page("d1", MIB));
+        assert_eq!(previews.held_bytes(), 3 * MIB);
     }
 }
 

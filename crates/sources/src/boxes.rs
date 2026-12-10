@@ -224,7 +224,8 @@ impl LabelStyle {
 pub(crate) struct LabelRange {
     pub key: i64,
     pub style: LabelStyle,
-    /// The /P prefix, or None when it is longer than `MAX_PREFIX_BYTES`. The pages of such a range get their label omitted.
+    /// The /P prefix, or None when it is longer than `MAX_PREFIX_BYTES` or is not a valid text string (an unpaired UTF-16
+    /// surrogate, invalid UTF-8 after its byte order mark). The pages of such a range get their label omitted.
     pub prefix: Option<String>,
     pub start: i64,
 }
@@ -285,7 +286,8 @@ fn collect_nums(
             };
             let prefix = match value_of(doc, entry, b"P") {
                 Some(Object::String(bytes, _)) if bytes.len() > MAX_PREFIX_BYTES => None,
-                Some(Object::String(bytes, _)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                // A text string: UTF-16BE or UTF-8 after its byte order mark, otherwise PDFDocEncoding.
+                Some(text @ Object::String(..)) => lopdf::decode_text_string(text).ok(),
                 _ => Some(String::new()),
             };
             let start = value_of(doc, entry, b"St").and_then(|o| o.as_i64().ok()).unwrap_or(1);
@@ -486,5 +488,39 @@ mod tests {
         assert_eq!(ranges[0].style, LabelStyle::Unnumbered);
         let tight = Meter::request(crate::content::Budget { work: 1, ..REQUEST_BUDGET });
         assert_eq!(read_labels(&doc, &tight).unwrap_err().code(), "PDF_REQUEST_BUDGET");
+    }
+
+    /// Prefixes read from a one-level label tree whose ranges carry each of `prefixes` as /P, keyed 0, 1, ...
+    fn prefixes_of(prefixes: &[&[u8]]) -> Vec<Option<String>> {
+        let mut nums = Vec::new();
+        for (key, bytes) in prefixes.iter().enumerate() {
+            let mut entry = Dictionary::new();
+            entry.set("P", Object::String(bytes.to_vec(), lopdf::StringFormat::Hexadecimal));
+            nums.extend([Object::Integer(key as i64), Object::Dictionary(entry)]);
+        }
+        let mut labels = Dictionary::new();
+        labels.set("Nums", Object::Array(nums));
+        let mut catalog = Dictionary::new();
+        catalog.set("PageLabels", Object::Dictionary(labels));
+        let mut doc = Document::new();
+        doc.objects.insert((1, 0), Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference((1, 0)));
+        let ranges = read_labels(&doc, &Meter::request(REQUEST_BUDGET)).expect("a small tree is read");
+        ranges.into_iter().map(|r| r.prefix).collect()
+    }
+
+    #[test]
+    fn a_prefix_is_decoded_as_a_pdf_text_string() {
+        let prefixes = prefixes_of(&[
+            // UTF-16BE after its byte order mark: "부록-".
+            b"\xFE\xFF\xBD\x80\xB8\x5D\x00\x2D",
+            // UTF-8 after its byte order mark.
+            b"\xEF\xBB\xBFA\xC3\xA9-",
+            // PDFDocEncoding: 0x80 is a bullet, 0xE9 is e with acute.
+            b"\x80\xE9-",
+            // An unpaired surrogate is not a text string: the range's labels are omitted.
+            b"\xFE\xFF\xD8\x00",
+        ]);
+        assert_eq!(prefixes, vec![Some("부록-".to_string()), Some("Aé-".to_string()), Some("\u{2022}é-".to_string()), None]);
     }
 }

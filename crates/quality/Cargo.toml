@@ -1,0 +1,13 @@
+[package]
+name = "designllm-quality"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Design-quality warnings (lint rules) for canvas pages, decks, flow documents, figures and web pages, apart from the contracts so a rule change rebuilds only the engines that lint."
+
+[dependencies]
+designllm-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true

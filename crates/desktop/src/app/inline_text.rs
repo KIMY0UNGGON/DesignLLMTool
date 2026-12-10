@@ -372,7 +372,24 @@ impl DesktopApp {
             return;
         }
         self.clear_inline_draft(id);
-        self.inline_text_edit = None;
+        self.end_inline_text_session();
+    }
+
+    /// Closes the inline text session. Its committed text becomes the text target's original and the draft, so the target
+    /// holds no unsaved draft and agent follow and live view go on (`protect_text_draft`); the document text adapter starts
+    /// over, so the closed editor's layout and caret no longer take clicks or move the selection.
+    fn end_inline_text_session(&mut self) {
+        if let Some(session) = self.inline_text_edit.take() {
+            if let Some(TextTarget::Node { node_id: target, original, .. } | TextTarget::Paragraph { paragraph_id: target, original, .. }) =
+                self.text_target.as_mut()
+            {
+                if *target == session.node_id {
+                    original.clone_from(&session.committed_text);
+                    self.text_draft = session.committed_text;
+                }
+            }
+        }
+        self.text_adapter = GraphemeAdapter::default();
         self.text_editor_focused = false;
         self.refresh_active();
     }
@@ -399,9 +416,7 @@ impl DesktopApp {
             && session.reservation_id.is_none() && !session.reservation_release_failed)
         {
             self.clear_inline_draft(id);
-            self.inline_text_edit = None;
-            self.text_editor_focused = false;
-            self.refresh_active();
+            self.end_inline_text_session();
         }
     }
 
@@ -601,7 +616,7 @@ impl DesktopApp {
                 session.queue.push_front(edit);
             }
             session.conflict = Some(user_error(error));
-            session.retry_same_request = matches!(error.code, ErrorCode::Io | ErrorCode::Internal | ErrorCode::HostNotRunning | ErrorCode::Unavailable | ErrorCode::StorageFailure);
+            session.retry_same_request = super::messages::change_result_unknown(&error);
             session.retry_expected = matches!(error.code, ErrorCode::TargetBusy | ErrorCode::RevisionConflict);
             session.retry_allowed = session.retry_same_request;
             session.composing = false;
@@ -1130,9 +1145,7 @@ impl DesktopApp {
             session.finish_requested && session.in_flight.is_none() && session.queue.is_empty()
         };
         if finish {
-            self.inline_text_edit = None;
-            self.text_editor_focused = false;
-            self.refresh_active();
+            self.end_inline_text_session();
         } else {
             self.start_next_inline_text_change();
         }

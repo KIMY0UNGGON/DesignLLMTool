@@ -5,6 +5,11 @@ use crate::geometry::{title_columns, title_rows, Grid};
 use designllm_contracts::WorkbookPageSetup;
 use std::collections::BTreeSet;
 
+/// Most pages one print job lays out. A print range of the whole sheet (`A1:XFD1048576`, from a cell, a merge, a drawing or the
+/// print area) breaks into tens of millions of pages; the job keeps the first ones in print order and marks the cut
+/// (`Plan::truncated`).
+pub const MAX_PAGES: usize = 10_000;
+
 /// Paper size in points for one orientation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Paper {
@@ -25,6 +30,39 @@ pub struct Plan {
     /// Scale as a fraction: 1.0 is 100 %.
     pub scale: f64,
     pub paper: Paper,
+    /// The sheet breaks into more pages than the plan may hold: `tiles` are the first ones in print order.
+    pub truncated: bool,
+}
+
+/// A run of rows or columns that shares a page: its own indices, and whether the print titles repeat in front of them.
+#[derive(Debug, Clone, PartialEq)]
+struct Strip {
+    body: Vec<u32>,
+    titled: bool,
+}
+
+/// The strips of one axis, with the print titles that repeat in front of the titled ones. The titles are kept once, not in
+/// every strip, so a sheet of many strips costs no more than its rows.
+#[derive(Debug)]
+struct Strips {
+    strips: Vec<Strip>,
+    titles: Vec<u32>,
+}
+
+impl Strips {
+    /// The indices a page of `strip` shows: the titles first when they repeat.
+    fn indices(&self, strip: &Strip) -> Vec<u32> {
+        if strip.titled {
+            self.titles.iter().chain(&strip.body).copied().collect()
+        } else {
+            strip.body.clone()
+        }
+    }
+
+    /// Where the body of every strip after the first starts.
+    fn boundaries(&self) -> Vec<u32> {
+        self.strips.iter().skip(1).map(|strip| strip.body[0]).collect()
+    }
 }
 
 /// Paper for the orientation of the setup.
@@ -46,26 +84,15 @@ pub fn printable(setup: &WorkbookPageSetup, paper: Paper) -> (f64, f64) {
     )
 }
 
-/// Splits `first..=last` into strips whose sizes (in points, at the scale) fit in `avail` points.
-/// `titles` repeat at the start of every strip that begins after them. `breaks` start a new strip.
-fn strips(
-    first: u32,
-    last: u32,
-    size: impl Fn(u32) -> f64,
-    avail: f64,
-    breaks: &BTreeSet<u32>,
-    titles: &[u32],
-) -> Vec<Vec<u32>> {
+/// Splits `first..=last` into strips whose sizes (in points, at the scale) fit in `avail` points. `breaks` start a new strip.
+/// The print `titles` repeat in front of every strip that begins after them, and take their room from it. Hidden indices
+/// (size 0) are left out, titles too. So are titles past `last`: every strip begins at or before `last`, so those never repeat,
+/// and they lie past the sized rows and columns of the grid.
+fn strips(first: u32, last: u32, size: impl Fn(u32) -> f64, avail: f64, breaks: &BTreeSet<u32>, titles: &[u32]) -> Strips {
+    let titles: Vec<u32> = titles.iter().copied().filter(|&t| t <= last && size(t) > 0.0).collect();
     let title_size: f64 = titles.iter().map(|&t| size(t)).sum();
-    let title_last = titles.iter().copied().max().unwrap_or(0);
-    let repeats = |start: u32| !titles.is_empty() && start > title_last;
-    let finish = |body: Vec<u32>| -> Vec<u32> {
-        if repeats(body[0]) {
-            titles.iter().copied().chain(body).collect()
-        } else {
-            body
-        }
-    };
+    let title_last = titles.iter().copied().max();
+    let repeats = |start: u32| title_last.is_some_and(|t| start > t);
     let mut out = Vec::new();
     let mut body: Vec<u32> = Vec::new();
     let mut used = 0.0;
@@ -76,7 +103,8 @@ fn strips(
             continue;
         }
         if !body.is_empty() && (breaks.contains(&i) || used + s > cap) {
-            out.push(finish(std::mem::take(&mut body)));
+            let titled = repeats(body[0]);
+            out.push(Strip { body: std::mem::take(&mut body), titled });
             used = 0.0;
         }
         if body.is_empty() {
@@ -86,14 +114,15 @@ fn strips(
         used += s;
     }
     if !body.is_empty() {
-        out.push(finish(body));
+        let titled = repeats(body[0]);
+        out.push(Strip { body, titled });
     }
-    out
+    Strips { strips: out, titles }
 }
 
 /// Column strips and row strips at `scale` on a page of `pw` by `ph` points. Each row and column takes its device-pixel size at
 /// that scale (`draw::device_scaled`); the headings take their share of the page.
-fn strips_for(grid: &Grid<'_>, setup: &WorkbookPageSetup, scale: f64, pw: f64, ph: f64) -> (Vec<Vec<u32>>, Vec<Vec<u32>>) {
+fn strips_for(grid: &Grid<'_>, setup: &WorkbookPageSetup, scale: f64, pw: f64, ph: f64) -> (Strips, Strips) {
     let p = grid.print;
     let col_titles = setup.print_title_columns.as_deref().map(title_columns).unwrap_or_default();
     let row_titles = setup.print_title_rows.as_deref().map(title_rows).unwrap_or_default();
@@ -106,45 +135,53 @@ fn strips_for(grid: &Grid<'_>, setup: &WorkbookPageSetup, scale: f64, pw: f64, p
     (cols, rows)
 }
 
-/// The page plan of a sheet. Fit-to-page takes the largest whole percentage (at most 100 %) whose strips fit the page. Excel
-/// fits in whole percentages, and each row counts at its device-pixel size at that scale: H04 (46 rows of 121 px) fits at
-/// 73 % (88 px rows, 485.8 pt in 487.28 pt) and not at 74 % (90 px rows, 496.8 pt).
-pub fn plan(grid: &Grid<'_>, setup: &WorkbookPageSetup) -> Plan {
-    let paper = paper_for(setup);
-    let (pw, ph) = printable(setup, paper);
+/// The print scale as a fraction (1.0 is 100 %). Fit-to-page takes the largest whole percentage (at most 100 %) whose strips fit
+/// the page. Excel fits in whole percentages, and each row counts at its device-pixel size at that scale: H04 (46 rows of
+/// 121 px) fits at 73 % (88 px rows, 485.8 pt in 487.28 pt) and not at 74 % (90 px rows, 496.8 pt).
+fn print_scale(grid: &Grid<'_>, setup: &WorkbookPageSetup, pw: f64, ph: f64) -> f64 {
+    if !setup.fit_to_page {
+        return f64::from(setup.scale.clamp(10, 400)) / 100.0;
+    }
+    let within = |count: usize, most: u32| most == 0 || count as u64 <= u64::from(most);
     let fits = |scale: f64| {
         let (cols, rows) = strips_for(grid, setup, scale, pw, ph);
-        (setup.fit_to_width == 0 || cols.len() as u32 <= setup.fit_to_width) && (setup.fit_to_height == 0 || rows.len() as u32 <= setup.fit_to_height)
+        within(cols.strips.len(), setup.fit_to_width) && within(rows.strips.len(), setup.fit_to_height)
     };
-    let scale = if setup.fit_to_page {
-        (10..=100u32).rev().map(|pct| f64::from(pct) / 100.0).find(|&s| fits(s)).unwrap_or(0.10)
-    } else {
-        f64::from(setup.scale.clamp(10, 400)) / 100.0
-    };
+    (10..=100u32).rev().map(|pct| f64::from(pct) / 100.0).find(|&s| fits(s)).unwrap_or(0.10)
+}
+
+/// The paper, the scale and the column and row strips of a sheet under its setup.
+fn arrange(grid: &Grid<'_>, setup: &WorkbookPageSetup) -> (Paper, f64, Strips, Strips) {
+    let paper = paper_for(setup);
+    let (pw, ph) = printable(setup, paper);
+    let scale = print_scale(grid, setup, pw, ph);
     let (cols, rows) = strips_for(grid, setup, scale, pw, ph);
-    let mut tiles = Vec::with_capacity(cols.len() * rows.len());
-    for c in &cols {
-        for r in &rows {
-            tiles.push(Tile { rows: r.clone(), cols: c.clone() });
-        }
-    }
-    Plan { tiles, scale, paper }
+    (paper, scale, cols, rows)
+}
+
+/// The page plan of a sheet, at most `max_pages` pages in "down, then over" order.
+pub fn plan(grid: &Grid<'_>, setup: &WorkbookPageSetup, max_pages: usize) -> Plan {
+    let (paper, scale, cols, rows) = arrange(grid, setup);
+    let pages = cols.strips.len().saturating_mul(rows.strips.len());
+    let tiles = cols
+        .strips
+        .iter()
+        .flat_map(|c| rows.strips.iter().map(move |r| (c, r)))
+        .take(max_pages)
+        .map(|(c, r)| Tile { rows: rows.indices(r), cols: cols.indices(c) })
+        .collect();
+    Plan { tiles, scale, paper, truncated: pages > max_pages }
 }
 
 /// The page boundaries of a sheet for the page-break preview: the first body row and first body column of every strip after
-/// the first, ascending. Title rows and columns that repeat at the head of a strip are skipped, so a boundary is where the body
-/// of that page starts.
+/// the first, ascending. Title rows and columns that repeat at the head of a strip are not counted, so a boundary is where the
+/// body of that page starts. Only the strips are computed, never the pages, so a sheet of millions of pages costs its rows.
 pub fn page_breaks(grid: &Grid<'_>, setup: &WorkbookPageSetup) -> (Vec<u32>, Vec<u32>) {
-    let plan = plan(grid, setup);
-    let Some(first) = plan.tiles.first() else { return (Vec::new(), Vec::new()) };
-    let row_titles = setup.print_title_rows.as_deref().map(title_rows).unwrap_or_default();
-    let col_titles = setup.print_title_columns.as_deref().map(title_columns).unwrap_or_default();
-    let body_start = |strip: &[u32], titles: &[u32]| strip.iter().copied().find(|index| !titles.contains(index));
-    let row_strips = plan.tiles.iter().take_while(|tile| tile.cols == first.cols).map(|tile| tile.rows.as_slice());
-    let col_strips = plan.tiles.iter().filter(|tile| tile.rows == first.rows).map(|tile| tile.cols.as_slice());
-    let rows = row_strips.skip(1).filter_map(|strip| body_start(strip, &row_titles)).collect();
-    let cols = col_strips.skip(1).filter_map(|strip| body_start(strip, &col_titles)).collect();
-    (rows, cols)
+    let (_, _, cols, rows) = arrange(grid, setup);
+    if cols.strips.is_empty() || rows.strips.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    (rows.boundaries(), cols.boundaries())
 }
 
 #[cfg(test)]
@@ -155,29 +192,46 @@ mod tests {
         values.iter().copied().collect()
     }
 
+    /// The indices of every page of the strips, titles included.
+    fn pages(out: &Strips) -> Vec<Vec<u32>> {
+        out.strips.iter().map(|strip| out.indices(strip)).collect()
+    }
+
     #[test]
     fn strips_fill_each_page_then_start_the_next() {
         let out = strips(1, 10, |_| 10.0, 35.0, &set(&[]), &[]);
-        assert_eq!(out, vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9], vec![10]]);
+        assert_eq!(pages(&out), vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9], vec![10]]);
+        assert_eq!(out.boundaries(), vec![4, 7, 10]);
     }
 
     #[test]
     fn a_manual_break_starts_a_strip_even_when_space_remains() {
         let out = strips(1, 6, |_| 10.0, 1000.0, &set(&[4]), &[]);
-        assert_eq!(out, vec![vec![1, 2, 3], vec![4, 5, 6]]);
+        assert_eq!(pages(&out), vec![vec![1, 2, 3], vec![4, 5, 6]]);
     }
 
     #[test]
     fn title_rows_repeat_after_the_first_strip_only() {
         let out = strips(1, 20, |_| 10.0, 60.0, &set(&[]), &[1, 2]);
-        assert_eq!(out[0], vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(out[1], vec![1, 2, 7, 8, 9, 10]);
+        let pages = pages(&out);
+        assert_eq!(pages[0], vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(pages[1], vec![1, 2, 7, 8, 9, 10]);
+        assert_eq!(out.boundaries()[0], 7, "a boundary is where the body starts, after the repeated titles");
     }
 
     #[test]
     fn hidden_rows_take_no_space_and_are_left_out() {
         let out = strips(1, 4, |r| if r == 2 { 0.0 } else { 10.0 }, 20.0, &set(&[]), &[]);
-        assert_eq!(out, vec![vec![1, 3], vec![4]]);
+        assert_eq!(pages(&out), vec![vec![1, 3], vec![4]]);
+    }
+
+    #[test]
+    fn titles_past_the_last_index_are_never_sized_or_repeated() {
+        // Only 1..=3 are sized: asking for the size of 5 would be out of bounds.
+        let sized = [0.0, 10.0, 10.0, 10.0];
+        let out = strips(1, 3, |i| sized[i as usize], 15.0, &set(&[]), &[5]);
+        assert!(out.titles.is_empty());
+        assert_eq!(pages(&out), vec![vec![1], vec![2], vec![3]]);
     }
 }
 

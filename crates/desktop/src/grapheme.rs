@@ -246,6 +246,9 @@ impl GraphemeAdapter {
                         changed_cursor = true;
                     }
                 }
+                // No Paste or Cut while a composition is open: applied under the preedit (here, or by egui if it were
+                // forwarded), the commit that follows would be mapped against text Core never had.
+                Event::Paste(_) | Event::Cut if has_focus && self.ime_active => {}
                 Event::Paste(inserted) if has_focus && !inserted.is_empty() => {
                     self.apply_input_text(text, inserted, &mut primary, &mut secondary, false);
                     changed_cursor = true;
@@ -796,9 +799,15 @@ mod tests {
         }
     }
 
+    fn test_ctx() -> Context {
+        let ctx = Context::default();
+        designllm_desktop_ui::theme::install(&ctx);
+        ctx
+    }
+
     #[test]
     fn raw_input_hook_keeps_keyboard_caret_on_grapheme_boundaries() {
-        let ctx = Context::default();
+        let ctx = test_ctx();
         let id = Id::new("document-text-editor");
         ctx.memory_mut(|memory| memory.request_focus(id));
         let mut text = "한🧑‍🔬e\u{301}".to_owned();
@@ -823,7 +832,7 @@ mod tests {
 
     #[test]
     fn raw_input_hook_keeps_pointer_drag_selection_on_grapheme_boundaries() {
-        let ctx = Context::default();
+        let ctx = test_ctx();
         let id = Id::new("document-text-editor");
         ctx.memory_mut(|memory| memory.request_focus(id));
         let mut text = "한🧑‍🔬e\u{301}".to_owned();
@@ -1001,6 +1010,37 @@ mod tests {
         assert_eq!(second_text, "AB");
         assert!(edits.is_empty(), "cancelling preedit does not emit a text change");
     }
+    /// Paste and Cut during a composition change nothing, neither here nor in egui: the commit lands at the caret the
+    /// composition started from.
+    #[test]
+    fn paste_and_cut_are_dropped_while_a_composition_is_open() {
+        let ctx = Context::default();
+        let id = Id::new("ime-paste-editor");
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let mut text = String::from("AB");
+        let output = draw_text(&ctx, id, &mut text, test_input(Vec::new()));
+        set_cursor(&ctx, id, 1);
+        let mut adapter = GraphemeAdapter::default();
+        adapter.record_layout(&output);
+
+        let mut preedit = test_input(vec![Event::Ime(ImeEvent::Enabled), Event::Ime(ImeEvent::Preedit("ㅎ".into()))]);
+        adapter.raw_input_hook(&ctx, &mut preedit, id, &mut text);
+        draw_text(&ctx, id, &mut text, preedit);
+
+        let mut clipboard = test_input(vec![Event::Paste("XYZ".into()), Event::Cut]);
+        adapter.raw_input_hook(&ctx, &mut clipboard, id, &mut text);
+        assert!(clipboard.events.is_empty(), "neither event reaches egui");
+        assert!(adapter.take_input_edits().is_empty(), "nothing is pasted or cut");
+        draw_text(&ctx, id, &mut text, clipboard);
+
+        let mut commit = test_input(vec![Event::Ime(ImeEvent::Commit("한".into()))]);
+        adapter.raw_input_hook(&ctx, &mut commit, id, &mut text);
+        let edits = adapter.take_input_edits();
+        assert_eq!(text, "A한B");
+        assert_eq!(edits.len(), 1);
+        assert_eq!((edits[0].range.clone(), edits[0].text.as_str()), (1..1, "한"));
+    }
+
     #[test]
     fn scalar_ranges_map_only_at_unicode_16_grapheme_boundaries() {
         let text = "한🧑‍🔬e\u{301}";

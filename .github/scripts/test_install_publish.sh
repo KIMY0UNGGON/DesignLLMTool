@@ -41,3 +41,16 @@ rmdir "release/$name"
 bash install.sh --client print > install.log
 grep -Fq "Unpacked $name into release/" install.log
 test -x "release/$name/DesignLLMTool"
+
+# An archive holding a symbolic link is refused, and nothing is unpacked from it.
+rm -rf "release/$name"
+ln -s /etc/passwd "$scratch/dist/$name/link"
+(
+    cd "$scratch/dist"
+    COPYFILE_DISABLE=1 tar -czf "$name.tar.gz" "$name"
+    shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
+)
+bash install.sh --client print > install.log 2>&1 || true
+grep -Fq "holds links, special files, or paths outside" install.log
+if grep -Fq "Unpacked $name" install.log; then cat install.log >&2; exit 1; fi
+test ! -e "release/$name"

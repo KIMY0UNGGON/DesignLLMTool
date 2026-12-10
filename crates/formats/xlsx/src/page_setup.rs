@@ -4,7 +4,7 @@
 
 use crate::invalid;
 use designllm_contracts::{DltResult, WorkbookHeaderFooter, WorkbookPageMargins, WorkbookPageSetup};
-use designllm_package::Package;
+use designllm_package::{xml, Package};
 use roxmltree::{Document, Node};
 
 /// The print settings of the sheet at `sheet_index` (its 0-based position in the workbook). `None` when the sheet part
@@ -182,10 +182,6 @@ fn text(package: &Package, part: &str) -> DltResult<String> {
     String::from_utf8(package.part(part)?.to_vec()).map_err(invalid)
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
-}
-
 fn child<'a, 'input>(parent: Node<'a, 'input>, name: &str) -> Option<Node<'a, 'input>> {
     parent.children().find(|n| n.is_element() && n.tag_name().name() == name)
 }
@@ -227,12 +223,12 @@ fn fit_to_page(xml: &str, fit: bool) -> DltResult<String> {
     let mut auto_breaks = String::new();
     if let Some(pr) = sheet_pr {
         for attr in pr.attributes().filter(|a| a.namespace().is_none()) {
-            attrs += &format!(r#" {}="{}""#, attr.name(), escape(attr.value()));
+            attrs += &format!(r#" {}="{}""#, attr.name(), xml::escape_attr(attr.value())?);
         }
         for c in pr.children().filter(|n| n.is_element()) {
             if c.tag_name().name() == "pageSetUpPr" {
                 if let Some(v) = c.attribute("autoPageBreaks") {
-                    auto_breaks = format!(r#" autoPageBreaks="{}""#, escape(v));
+                    auto_breaks = format!(r#" autoPageBreaks="{}""#, xml::escape_attr(v)?);
                 }
             } else {
                 kept += &xml[c.range()];
@@ -243,7 +239,7 @@ fn fit_to_page(xml: &str, fit: bool) -> DltResult<String> {
     splice(xml, SHEET_ORDER, "sheetPr", Some(rebuilt))
 }
 
-fn page_setup_xml(setup: &WorkbookPageSetup, relationship: Option<&str>) -> String {
+fn page_setup_xml(setup: &WorkbookPageSetup, relationship: Option<&str>) -> DltResult<String> {
     let orientation = if setup.orientation == "landscape" { "landscape" } else { "portrait" };
     let mut attrs = format!(r#" paperSize="{}" orientation="{orientation}" scale="{}""#, setup.paper_size, setup.scale.clamp(10, 400));
     if setup.fit_to_page {
@@ -253,9 +249,9 @@ fn page_setup_xml(setup: &WorkbookPageSetup, relationship: Option<&str>) -> Stri
         attrs += &format!(r#" firstPageNumber="{}" useFirstPageNumber="1""#, setup.first_page_number);
     }
     if let Some(id) = relationship {
-        attrs += &format!(r#" r:id="{}""#, escape(id));
+        attrs += &format!(r#" r:id="{}""#, xml::escape_attr(id)?);
     }
-    format!("<pageSetup{attrs}/>")
+    Ok(format!("<pageSetup{attrs}/>"))
 }
 
 fn margins_xml(m: &WorkbookPageMargins) -> String {
@@ -296,7 +292,7 @@ fn header_footer_xml(xml: &str, setup: &WorkbookPageSetup) -> DltResult<Option<S
     if let Some(existing) = child(doc.root_element(), "headerFooter") {
         for name in ["differentOddEven", "differentFirst", "scaleWithDoc", "alignWithMargins"] {
             if let Some(v) = existing.attribute(name) {
-                attrs += &format!(r#" {name}="{}""#, escape(v));
+                attrs += &format!(r#" {name}="{}""#, xml::escape_attr(v)?);
             }
         }
         for c in existing.children().filter(|n| n.is_element() && !matches!(n.tag_name().name(), "oddHeader" | "oddFooter")) {
@@ -305,10 +301,10 @@ fn header_footer_xml(xml: &str, setup: &WorkbookPageSetup) -> DltResult<Option<S
     }
     let mut body = String::new();
     if let Some(codes) = section_codes(&setup.header) {
-        body += &format!("<oddHeader>{}</oddHeader>", escape(&codes));
+        body += &format!("<oddHeader>{}</oddHeader>", xml::escape_text(&codes)?);
     }
     if let Some(codes) = section_codes(&setup.footer) {
-        body += &format!("<oddFooter>{}</oddFooter>", escape(&codes));
+        body += &format!("<oddFooter>{}</oddFooter>", xml::escape_text(&codes)?);
     }
     body += &kept;
     Ok((!body.is_empty()).then(|| format!("<headerFooter{attrs}>{body}</headerFooter>")))
@@ -333,7 +329,7 @@ fn sheet_xml(xml: &str, setup: &WorkbookPageSetup) -> DltResult<String> {
         child(doc.root_element(), "pageSetup").and_then(|p| p.attribute((RELATIONSHIPS, "id")).map(str::to_owned))
     };
     let mut out = fit_to_page(xml, setup.fit_to_page)?;
-    out = splice(&out, SHEET_ORDER, "pageSetup", Some(page_setup_xml(setup, relationship.as_deref())))?;
+    out = splice(&out, SHEET_ORDER, "pageSetup", Some(page_setup_xml(setup, relationship.as_deref())?))?;
     out = splice(&out, SHEET_ORDER, "pageMargins", Some(margins_xml(&setup.margins)))?;
     out = splice(&out, SHEET_ORDER, "printOptions", print_options_xml(setup))?;
     let header_footer = header_footer_xml(&out, setup)?;
@@ -435,11 +431,11 @@ fn names_xml(book: &str, index: usize, area: Option<&str>, columns: Option<&str>
     }
     let mut added = String::new();
     if let Some(area) = area {
-        added += &format!(r#"<definedName name="_xlnm.Print_Area" localSheetId="{local}">{}</definedName>"#, escape(&format!("{prefix}{}", absolute(area))));
+        added += &format!(r#"<definedName name="_xlnm.Print_Area" localSheetId="{local}">{}</definedName>"#, xml::escape_text(&format!("{prefix}{}", absolute(area)))?);
     }
     let titles: Vec<String> = [columns, rows].into_iter().flatten().map(|t| format!("{prefix}{}", absolute(t))).collect();
     if !titles.is_empty() {
-        added += &format!(r#"<definedName name="_xlnm.Print_Titles" localSheetId="{local}">{}</definedName>"#, escape(&titles.join(",")));
+        added += &format!(r#"<definedName name="_xlnm.Print_Titles" localSheetId="{local}">{}</definedName>"#, xml::escape_text(&titles.join(","))?);
     }
     let body = format!("{kept}{added}");
     let replacement = (!body.is_empty()).then(|| format!("<definedNames>{body}</definedNames>"));

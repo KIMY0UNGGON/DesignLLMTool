@@ -1,7 +1,7 @@
 //! PDF encoder: multi-page, embedded subset fonts (Type0/CIDFontType2 or CFF, Identity-H) with
 //! ToUnicode and ActualText, images (JPEG pass-through, PNG/BMP as Flate RGB + SMask), shapes,
 //! lines. Page boxes use the exact EMU size in points (no integer truncation).
-use crate::effects::{self, faded};
+use crate::effects::{self, faded, PathSink};
 use crate::encode::{arrow_head, Diags, GlyphSource, ShapeKind};
 use crate::fonts::Face;
 use crate::paint::{crop_diagnostic_code, decode, jpeg_info, parse_color, sniff, validate_jpeg_crop_orientation, ImageKind, Rgba};
@@ -14,7 +14,6 @@ use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 
 const OBLIQUE: f32 = 0.2126;
-const KAPPA: f32 = 0.552_284_8;
 
 fn pt(emu: i64) -> f32 { emu as f32 / EMU_PER_PT as f32 }
 
@@ -340,7 +339,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                     }
                     let (x, y, w, hh) = (pt(bounds.x), h - pt(bounds.y + bounds.height), pt(bounds.width), pt(bounds.height));
                     match kind {
-                        ShapeKind::Ellipse => ellipse(&mut c, x, y, w, hh),
+                        ShapeKind::Ellipse => effects::ellipse_outline(&mut c, x, y, w, hh),
                         ShapeKind::RoundRect => round_rect(&mut c, x, y, w, hh),
                         _ => { c.rect(x, y, w, hh); }
                     }
@@ -568,31 +567,18 @@ fn cff_table(font: &[u8]) -> DltResult<Vec<u8>> {
     raw.table(ttf_parser::Tag::from_bytes(b"CFF ")).map(|t| t.to_vec()).ok_or_else(|| DltError::new(ErrorCode::Internal, "Subset CFF font has no CFF table"))
 }
 
-fn ellipse(c: &mut Content, x: f32, y: f32, w: f32, h: f32) {
-    let (rx, ry) = (w / 2.0, h / 2.0);
-    let (cx, cy) = (x + rx, y + ry);
-    let (ox, oy) = (rx * KAPPA, ry * KAPPA);
-    c.move_to(cx + rx, cy);
-    c.cubic_to(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry);
-    c.cubic_to(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
-    c.cubic_to(cx - rx, cy - oy, cx - ox, cy - ry, cx, cy - ry);
-    c.cubic_to(cx + ox, cy - ry, cx + rx, cy - oy, cx + rx, cy);
-    c.close_path();
+/// Shape outlines (`effects::rounded_rect_outline`, `effects::ellipse_outline`) are written into content streams as
+/// they are into tiny-skia paths.
+impl PathSink for Content {
+    fn move_to(&mut self, x: f32, y: f32) { Content::move_to(self, x, y); }
+    fn line_to(&mut self, x: f32, y: f32) { Content::line_to(self, x, y); }
+    fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) { Content::cubic_to(self, x1, y1, x2, y2, x, y); }
+    fn close(&mut self) { self.close_path(); }
 }
 
+/// The v1.1 round rectangle: corners of 10% of the shorter side.
 fn round_rect(c: &mut Content, x: f32, y: f32, w: f32, h: f32) {
-    let r = w.min(h) * 0.1;
-    let k = KAPPA * r;
-    c.move_to(x + r, y);
-    c.line_to(x + w - r, y);
-    c.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    c.line_to(x + w, y + h - r);
-    c.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    c.line_to(x + r, y + h);
-    c.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    c.line_to(x, y + r);
-    c.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    c.close_path();
+    effects::rounded_rect_outline(c, x, y, w, h, w.min(h) * 0.1);
 }
 
 // ---------------------------------------------------------------- contract v1.2 drawing (P1)
@@ -722,10 +708,13 @@ impl Fx<'_> {
         for s in &style.shadows {
             let Some(col) = diags.color(&s.color, node) else { continue };
             let col = faded(col, effects::opacity(style));
-            let Some((x0, y0, w, hh, alpha)) = effects::shadow_alpha(s, k, visible, shape, col.a) else { continue };
-            let color: Vec<u8> = std::iter::repeat([col.r, col.g, col.b]).take((w * hh) as usize).flatten().collect();
+            let Some(shadow) = effects::shadow_alpha(s, k, visible, shape, col.a) else { continue };
+            let (w, hh) = (shadow.width, shadow.height);
+            // A soft mask without /Matte need not match its image's size (both fill the unit square), so the colour is one
+            // pixel instead of a raster of the same colour.
+            let color = [col.r, col.g, col.b];
             let (img, mask) = ((self.alloc)(), (self.alloc)());
-            let adata = deflate(&alpha)?;
+            let adata = deflate(&shadow.alpha)?;
             let mut m = self.pdf.image_xobject(mask, &adata);
             m.width(w as i32).height(hh as i32).bits_per_component(8);
             m.filter(Filter::FlateDecode);
@@ -733,7 +722,7 @@ impl Fx<'_> {
             m.finish();
             let cdata = deflate(&color)?;
             let mut x = self.pdf.image_xobject(img, &cdata);
-            x.width(w as i32).height(hh as i32).bits_per_component(8);
+            x.width(1).height(1).bits_per_component(8);
             x.filter(Filter::FlateDecode);
             x.color_space().device_rgb();
             x.s_mask(mask);
@@ -741,8 +730,10 @@ impl Fx<'_> {
             let name = self.name("Sd");
             self.xobjects.push((name.clone(), img));
             let scale = 72.0 / PDF_SHADOW_DPI as f32;
+            // The raster spans `scale` page pixels per pixel when the shadow was computed at a reduced resolution.
+            let (span_w, span_h) = ((w * shadow.scale) as f32, (hh * shadow.scale) as f32);
             c.save_state();
-            c.transform([w as f32 * scale, 0.0, 0.0, hh as f32 * scale, x0 as f32 * scale, self.h() - (y0 as f32 + hh as f32) * scale]);
+            c.transform([span_w * scale, 0.0, 0.0, span_h * scale, shadow.x0 as f32 * scale, self.h() - (shadow.y0 as f32 + span_h) * scale]);
             c.x_object(Name(name.as_bytes()));
             c.restore_state();
             diags.add("shadow_rasterized", format!("The shadow of {node} is an image at {PDF_SHADOW_DPI} dpi in PDF"), Some(node), false);
@@ -822,7 +813,7 @@ impl Fx<'_> {
         let (x, y, w, hh) = (pt(bounds.x), h - pt(bounds.y + bounds.height), pt(bounds.width), pt(bounds.height));
         let r = pt(radius);
         let build = move |c: &mut Content| match kind {
-            ShapeKind::Ellipse => ellipse(c, x, y, w, hh),
+            ShapeKind::Ellipse => effects::ellipse_outline(c, x, y, w, hh),
             _ if r > 0.0 => round_rect_r(c, x, y, w, hh, r),
             _ => { c.rect(x, y, w, hh); }
         };
@@ -908,16 +899,5 @@ fn shadow_path(path: &PathSpec, bounds: Rect, k: f32, dx: f32, dy: f32) -> Optio
 fn pt_f64(emu: f64) -> f32 { (emu / EMU_PER_PT as f64) as f32 }
 
 fn round_rect_r(c: &mut Content, x: f32, y: f32, w: f32, h: f32, r: f32) {
-    let r = r.min(w / 2.0).min(h / 2.0);
-    let k = KAPPA * r;
-    c.move_to(x + r, y);
-    c.line_to(x + w - r, y);
-    c.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
-    c.line_to(x + w, y + h - r);
-    c.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
-    c.line_to(x + r, y + h);
-    c.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
-    c.line_to(x, y + r);
-    c.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
-    c.close_path();
+    effects::rounded_rect_outline(c, x, y, w, h, r.min(w / 2.0).min(h / 2.0));
 }

@@ -2,8 +2,6 @@
 //! Excel draws it: the precedents of the active cell, then the precedents of those, and so on (the dependents the same way).
 //! The references come from the formula text. A reference to another worksheet is not drawn, since an arrow cannot cross sheets.
 
-
-use super::*;
 pub use designllm_contracts::{WorkbookCell, Worksheet, WORKBOOK_NAMES_KEY};
 pub use std::collections::BTreeSet;
 
@@ -137,25 +135,10 @@ fn dependents_of(sheet: usize, cell: Cell, sheets: &[Worksheet], names: &[NameRe
 }
 
 /// The A1 address of a one-based cell.
-pub fn a1(row: u32, col: u32) -> String {
-    format!("{}{row}", column_name(col))
-}
+pub use designllm_workbook_render::a1::cell_text as a1;
 
 /// Reads an A1 address (with optional `$`) as a one-based cell.
-pub fn parse_a1(text: &str) -> Option<Cell> {
-    let text = text.replace('$', "");
-    let split = text.find(|c: char| c.is_ascii_digit())?;
-    let (letters, digits) = text.split_at(split);
-    if letters.is_empty() || letters.len() > 3 || !letters.chars().all(|c| c.is_ascii_alphabetic()) || !digits.chars().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let col = letters.to_ascii_uppercase().bytes().fold(0u32, |acc, b| acc * 26 + u32::from(b - b'A' + 1));
-    let row: u32 = digits.parse().ok()?;
-    if !(1..=16_384).contains(&col) || !(1..=1_048_576).contains(&row) {
-        return None;
-    }
-    Some((row, col))
-}
+pub use designllm_workbook_render::a1::parse_cell as parse_a1;
 
 /// One token of a formula. Operators and punctuation other than `!`, `:` and `(` are `Other`.
 #[derive(Debug, Clone, PartialEq)]

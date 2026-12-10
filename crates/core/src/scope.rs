@@ -62,29 +62,72 @@ pub(crate) fn closed_ids(artifact: &Artifact, roots: &BTreeSet<String>) -> DltRe
     Ok(allowed)
 }
 
+/// Rows and columns of a worksheet.
+const SHEET_ROWS: u32 = 1_048_576;
+const SHEET_COLUMNS: u32 = 16_384;
+/// A workbook range of at most this many cells is listed cell by cell in holds and changed ids (`include_workbook_cells`).
+const LISTED_CELLS: u64 = 100_000;
+
+/// The cells a workbook target id names: `<sheet>!A1`, `<sheet>!A1:C3`, the whole columns `<sheet>!A:C` or the whole rows
+/// `<sheet>!2:5`, the sheet by its 1-based number. A range that is not listed cell by cell (`listed`) is compared as a
+/// rectangle (`overlaps`, see `views::held_hits`), so a reservation of a whole column holds every cell in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkbookRange { sheet: usize, rows: (u32, u32), columns: (u32, u32), whole: bool }
+
+impl WorkbookRange {
+    pub(crate) fn parse(id: &str) -> Option<Self> {
+        fn column(letters: &str) -> Option<u32> {
+            if !(1..=3).contains(&letters.len()) || !letters.bytes().all(|b| b.is_ascii_uppercase()) { return None; }
+            let col = letters.bytes().fold(0u32, |n, b| n * 26 + u32::from(b - b'A' + 1));
+            (col <= SHEET_COLUMNS).then_some(col)
+        }
+        fn row(digits: &str) -> Option<u32> {
+            if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) { return None; }
+            digits.parse::<u32>().ok().filter(|row| (1..=SHEET_ROWS).contains(row))
+        }
+        fn cell(value: &str) -> Option<(u32, u32)> {
+            let split = value.bytes().take_while(u8::is_ascii_uppercase).count();
+            let (letters, digits) = value.split_at(split);
+            Some((row(digits)?, column(letters)?))
+        }
+        let (sheet, range) = id.split_once('!')?;
+        let sheet = sheet.parse::<usize>().ok().filter(|n| *n > 0)?;
+        let (first, last) = range.split_once(':').unwrap_or((range, range));
+        let (rows, columns, whole) = if let (Some((r1, c1)), Some((r2, c2))) = (cell(first), cell(last)) {
+            ((r1, r2), (c1, c2), false)
+        } else if !range.contains(':') {
+            return None;
+        } else if let (Some(c1), Some(c2)) = (column(first), column(last)) {
+            ((1, SHEET_ROWS), (c1, c2), true)
+        } else {
+            ((row(first)?, row(last)?), (1, SHEET_COLUMNS), true)
+        };
+        (rows.0 <= rows.1 && columns.0 <= columns.1).then_some(Self { sheet, rows, columns, whole })
+    }
+
+    /// Listed cell by cell where it is held or changed (`include_workbook_cells`): a literal id comparison finds its overlaps.
+    pub(crate) fn listed(&self) -> bool {
+        !self.whole && u64::from(self.rows.1 - self.rows.0 + 1) * u64::from(self.columns.1 - self.columns.0 + 1) <= LISTED_CELLS
+    }
+
+    pub(crate) fn overlaps(&self, other: &Self) -> bool {
+        self.sheet == other.sheet
+            && self.rows.0 <= other.rows.1 && other.rows.0 <= self.rows.1
+            && self.columns.0 <= other.columns.1 && other.columns.0 <= self.columns.1
+    }
+}
+
+/// Lists the cells of each workbook range among `roots` that is `listed`, as `<sheet>!<cell>` ids with the sheet number
+/// normalized. A larger range and a whole column or row stay one id, compared as a rectangle.
 fn include_workbook_cells(artifact: &Artifact, roots: &BTreeSet<String>, out: &mut BTreeSet<String>) {
     if !matches!(artifact.kind, ArtifactKind::Xlsx | ArtifactKind::Xlsm) { return; }
-    fn coordinate(value: &str) -> Option<(u32, u32)> {
-        let split = value.bytes().take_while(u8::is_ascii_uppercase).count();
-        if !(1..=3).contains(&split) { return None; }
-        let (letters, row) = value.split_at(split);
-        if row.starts_with('0') || !row.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        let row: u32 = row.parse().ok()?;
-        let col = letters.bytes().fold(0u32, |n, b| n * 26 + u32::from(b - b'A' + 1));
-        (row >= 1 && row <= 1_048_576 && col <= 16_384).then_some((row, col))
-    }
-    for id in roots {
-        let Some((sheet, range)) = id.split_once('!') else { continue };
-        let Some(sheet) = sheet.parse::<usize>().ok().filter(|n| *n > 0) else { continue };
-        let (first, last) = range.split_once(':').unwrap_or((range, range));
-        let (Some((r1, c1)), Some((r2, c2))) = (coordinate(first), coordinate(last)) else { continue };
-        if r1 > r2 || c1 > c2 || u64::from(r2-r1+1) * u64::from(c2-c1+1) > 100_000 { continue; }
-        for row in r1..=r2 {
-            for col in c1..=c2 {
+    for range in roots.iter().filter_map(|id| WorkbookRange::parse(id)).filter(WorkbookRange::listed) {
+        for row in range.rows.0..=range.rows.1 {
+            for col in range.columns.0..=range.columns.1 {
                 let mut n = col;
                 let mut letters = Vec::new();
                 while n > 0 { n -= 1; letters.push((b'A' + (n % 26) as u8) as char); n /= 26; }
-                out.insert(format!("{sheet}!{}{row}", letters.iter().rev().collect::<String>()));
+                out.insert(format!("{}!{}{row}", range.sheet, letters.iter().rev().collect::<String>()));
             }
         }
     }
@@ -296,24 +339,19 @@ impl Workspace {
 
     /// Recomputes the holds of every reservation on `artifact_id` after a commit moved the artifact to a new revision (so a
     /// new descendant of a reserved node is held too). If the artifact cannot be read, the holds fall back to the nodes
-    /// themselves and the error is returned.
-    pub(crate) fn refresh_holds(&mut self, artifact_id: &str) -> DltResult<()> {
+    /// themselves. It cannot fail: it runs after the commit is durable, so an error here must not turn an applied change into
+    /// a refusal; the next commit of the artifact recomputes the holds again.
+    pub(crate) fn refresh_holds(&mut self, artifact_id: &str) {
         let reservations = self.views.reservations_on(artifact_id);
-        if reservations.is_empty() { return Ok(()); }
+        if reservations.is_empty() { return; }
         let computed = self.load_revision(artifact_id, None).and_then(|(_, _, artifact, _)| {
             reservations.iter()
                 .map(|r| Ok((r.reservation_id.clone(), self.holds_in(r.job_id.as_deref(), &r.node_ids, &artifact)?)))
                 .collect::<DltResult<Vec<_>>>()
         });
         match computed {
-            Ok(held) => {
-                for (reservation_id, held) in held { self.views.set_held(&reservation_id, held); }
-                Ok(())
-            }
-            Err(error) => {
-                for r in reservations { self.views.set_held(&r.reservation_id, r.node_ids); }
-                Err(error)
-            }
+            Ok(held) => for (reservation_id, held) in held { self.views.set_held(&reservation_id, held); },
+            Err(_) => for r in reservations { self.views.set_held(&r.reservation_id, r.node_ids); },
         }
     }
 
@@ -461,6 +499,23 @@ mod tests {
         let mut expanded = changed.clone();
         include_workbook_cells(&workbook, &changed, &mut expanded);
         assert!(expanded.intersection(&held).any(|id| id == "1!C3"));
+    }
+
+    #[test]
+    fn whole_columns_rows_and_large_ranges_stay_one_rectangle() {
+        let workbook = Artifact::new(ArtifactKind::Xlsx, "test", "workbook.xlsx.v1", ArtifactBody::Workbook(vec![]));
+        let roots = BTreeSet::from(["1!A:A".to_string(), "1!3:4".to_string(), "1!A1:Z10000".to_string()]);
+        assert_eq!(closed_ids(&workbook, &roots).unwrap(), roots, "ranges too large to list are held as they are");
+        let parse = |id: &str| WorkbookRange::parse(id).unwrap();
+        assert!(!parse("1!A:A").listed() && !parse("1!3:4").listed() && !parse("1!A1:Z10000").listed());
+        assert!(parse("1!A1:Z3846").listed(), "100,000 cells or fewer are listed");
+        assert!(parse("1!A:A").overlaps(&parse("1!A1048576")));
+        assert!(parse("1!3:4").overlaps(&parse("1!XFD4")));
+        assert!(!parse("1!3:4").overlaps(&parse("1!A5")));
+        assert!(!parse("1!A:A").overlaps(&parse("2!A1")));
+        for id in ["1!A0", "1!XFE1", "1!A1048577", "0!A1", "1!B2:A1", "1!A:3", "1!A1:C", "1!a1", "A1", "1!"] {
+            assert_eq!(WorkbookRange::parse(id), None, "{id}");
+        }
     }
 
     #[test]

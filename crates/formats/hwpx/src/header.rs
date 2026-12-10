@@ -19,15 +19,8 @@ pub const FONT_REF_ATTRS: [&str; 7] = ["hangul", "latin", "hanja", "japanese", "
 /// Type information written on newly added `<hh:font>` entries.
 pub(crate) const DEFAULT_TYPE_INFO: &str = r##"<hh:typeInfo familyType="FCAT_GOTHIC" weight="6" proportion="4" contrast="0" strokeVariation="1" armStyle="1" letterform="1" midline="1" xHeight="1"/>"##;
 
-/// Converts EMU to HWPUNIT, rounding to nearest with ties away from zero.
-pub fn emu_to_hu(emu: i64) -> i64 {
-    let half = EMU_PER_HWPUNIT / 2;
-    if emu >= 0 {
-        (emu + half) / EMU_PER_HWPUNIT
-    } else {
-        -((-emu + half) / EMU_PER_HWPUNIT)
-    }
-}
+/// Converts EMU to HWPUNIT, rounding to nearest with ties away from zero (shared with the HWP engine).
+pub use designllm_hwp::project::emu_to_hu;
 
 pub fn is_el(node: Node<'_, '_>, ns: &str, local: &str) -> bool {
     node.is_element() && node.tag_name().name() == local && node.tag_name().namespace() == Some(ns)
@@ -608,13 +601,13 @@ impl HeaderPlan {
             let bytes: Vec<Vec<u8>> = self.font_added[i]
                 .iter()
                 .map(|(id, face)| {
-                    format!(
+                    Ok(format!(
                         "<hh:font id=\"{id}\" face=\"{}\" type=\"TTF\" isEmbedded=\"0\">{DEFAULT_TYPE_INFO}</hh:font>",
-                        crate::xmlx::esc_attr(face)
+                        crate::xmlx::esc_attr(face)?
                     )
-                    .into_bytes()
+                    .into_bytes())
                 })
-                .collect();
+                .collect::<Result<_, String>>()?;
             ov.append.insert(list.key.clone(), bytes);
             ov.set_attr(&list.key, "fontCnt", (existing + self.font_added[i].len()).to_string());
         }

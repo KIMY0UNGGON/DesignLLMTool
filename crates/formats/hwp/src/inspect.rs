@@ -116,12 +116,34 @@ pub fn read_file_header(bytes: &[u8]) -> Result<(FileHeaderInfo, bool), String> 
     Ok((header, has_signature_stream))
 }
 
+pub(crate) const MAX_HWP_STREAMS: usize = 10_000;
+pub(crate) const MAX_HWP_RAW_TOTAL: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_HWP_STREAM_INFLATED: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_HWP_TOTAL_INFLATED: u64 = 512 * 1024 * 1024;
+pub(crate) const MAX_HWP_RATIO: u64 = 1000;
+const HWP_RATIO_MIN_BYTES: u64 = 1024 * 1024;
+
 fn is_record_stream(path: &str) -> bool { path == "/DocInfo" || path.starts_with("/BodyText/Section") }
 
-fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn inflate_raw_bounded(data: &[u8], limit: u64) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    flate2::read::DeflateDecoder::new(data).take(512 * 1024 * 1024).read_to_end(&mut out).map_err(|e| format!("raw deflate failed: {e}"))?;
+    flate2::read::DeflateDecoder::new(data)
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| format!("raw deflate failed: {e}"))?;
+    if out.len() as u64 > limit {
+        return Err(format!("compressed HWP stream exceeds {limit} byte limit"));
+    }
+    if out.len() as u64 >= HWP_RATIO_MIN_BYTES
+        && u128::from(out.len() as u64) > u128::from((data.len() as u64).max(1)) * u128::from(MAX_HWP_RATIO)
+    {
+        return Err("compressed HWP stream exceeds maximum compression ratio".into());
+    }
     Ok(out)
+}
+
+fn inflate_raw(data: &[u8]) -> Result<Vec<u8>, String> {
+    inflate_raw_bounded(data, MAX_HWP_STREAM_INFLATED)
 }
 
 pub fn parse_records(data: &[u8]) -> Result<Vec<Record>, String> {
@@ -151,10 +173,21 @@ pub fn open(bytes: &[u8]) -> Result<Hwp5, String> {
     let strict_cfb = cfb::CompoundFile::open_strict(Cursor::new(bytes)).map(|_| ()).map_err(|e| e.to_string());
     let mut comp = cfb::CompoundFile::open(Cursor::new(bytes)).map_err(|e| format!("not a CFB file: {e}"))?;
     let paths: Vec<String> = comp.walk().filter(|e| e.is_stream()).map(|e| e.path().to_string_lossy().replace('\\', "/")).collect();
+    if paths.len() > MAX_HWP_STREAMS {
+        return Err(format!("HWP container has too many streams ({} > {MAX_HWP_STREAMS})", paths.len()));
+    }
     let mut streams = BTreeMap::new();
+    let mut total_raw: u64 = 0;
     for p in paths {
         let mut raw = Vec::new();
-        comp.open_stream(&p).and_then(|mut s| s.read_to_end(&mut raw)).map_err(|e| format!("read stream {p}: {e}"))?;
+        let remaining = MAX_HWP_RAW_TOTAL.saturating_sub(total_raw);
+        comp.open_stream(&p)
+            .and_then(|s| s.take(remaining.saturating_add(1)).read_to_end(&mut raw))
+            .map_err(|e| format!("read stream {p}: {e}"))?;
+        if raw.len() as u64 > remaining {
+            return Err(format!("HWP streams exceed total raw limit ({MAX_HWP_RAW_TOTAL} bytes)"));
+        }
+        total_raw = total_raw.saturating_add(raw.len() as u64);
         streams.insert(p, StreamInfo { raw, decoded: None });
     }
     let fh = streams.get("/FileHeader").ok_or_else(|| "missing /FileHeader".to_string())?;
@@ -170,10 +203,21 @@ pub fn open(bytes: &[u8]) -> Result<Hwp5, String> {
     };
     if signature_ok && !header.has_protected_markers() && !header.has_signature_markers() && !signature_stream {
         let keys: Vec<String> = streams.keys().filter(|k| is_record_stream(k)).cloned().collect();
+        let mut total_inflated: u64 = 0;
         for k in keys {
             let s = streams.get_mut(&k).unwrap();
-            let data = if header.compressed() { let d = inflate_raw(&s.raw).map_err(|e| format!("{k}: {e}"))?; s.decoded = Some(d.clone()); d } else { s.raw.clone() };
-            records.insert(k.clone(), parse_records(&data).map_err(|e| format!("{k}: {e}"))?);
+            let parsed = if header.compressed() {
+                let remaining = MAX_HWP_TOTAL_INFLATED.saturating_sub(total_inflated);
+                let budget = remaining.min(MAX_HWP_STREAM_INFLATED);
+                let d = inflate_raw_bounded(&s.raw, budget).map_err(|e| format!("{k}: {e}"))?;
+                total_inflated = total_inflated.saturating_add(d.len() as u64);
+                let recs = parse_records(&d).map_err(|e| format!("{k}: {e}"))?;
+                s.decoded = Some(d);
+                recs
+            } else {
+                parse_records(&s.raw).map_err(|e| format!("{k}: {e}"))?
+            };
+            records.insert(k, parsed);
         }
     }
     Ok(Hwp5 { header, strict_cfb, streams, records })
@@ -476,8 +520,8 @@ impl Hwp5 {
         for (idx, tag, name) in [(0, TAG_BIN_DATA, "BIN_DATA"), (8, TAG_BORDER_FILL, "BORDER_FILL"), (9, TAG_CHAR_SHAPE, "CHAR_SHAPE"), (10, TAG_TAB_DEF, "TAB_DEF"), (11, TAG_NUMBERING, "NUMBERING"), (12, TAG_BULLET, "BULLET"), (13, TAG_PARA_SHAPE, "PARA_SHAPE"), (14, TAG_STYLE, "STYLE")] {
             if ids[idx] != count(tag) { problems.push(format!("ID_MAPPINGS[{idx}] {name}={} but {} records", ids[idx], count(tag))); }
         }
-        let fonts: i32 = ids[1..8].iter().sum();
-        if fonts != count(TAG_FACE_NAME) { problems.push(format!("ID_MAPPINGS fonts={fonts} but {} FACE_NAME", count(TAG_FACE_NAME))); }
+        let fonts: i64 = ids[1..8].iter().map(|&v| i64::from(v)).sum();
+        if fonts != i64::from(count(TAG_FACE_NAME)) { problems.push(format!("ID_MAPPINGS fonts={fonts} but {} FACE_NAME", count(TAG_FACE_NAME))); }
         if let Some(n) = self.declared_section_count() {
             if n as usize != self.section_paths().len() { problems.push(format!("DOCUMENT_PROPERTIES sections={n} but {} BodyText streams", self.section_paths().len())); }
         }

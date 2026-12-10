@@ -77,6 +77,12 @@ pub struct OriginalPicture {
 
 /// Parses `document_bytes`.
 ///
+/// The numbering part among the parts the document part relates (`rels`, ids to part names): the one named
+/// `numbering.xml`, in whatever folder; `word/numbering.xml` when there is none.
+fn numbering_part(rels: &BTreeMap<String, String>) -> &str {
+    rels.values().find(|part| part.rsplit('/').next() == Some("numbering.xml")).map_or("word/numbering.xml", String::as_str)
+}
+
 /// `rels` maps relationship ids of the document part to package part names. `read_part` returns the
 /// payload of a package part, or `None` when it is missing.
 pub fn parse_document(
@@ -96,13 +102,13 @@ pub fn parse_document(
         .find(|(_, n)| is_w(*n, "body"))
         .ok_or_else(|| tree::malformed("w:body is missing"))?;
     // A numbering part that cannot be read leaves its lists out (the file keeps them), and the document says so.
-    let (numbering, numbering_diagnostic) = match Numbering::parse(read_part("word/numbering.xml").as_deref()) {
+    let (numbering, numbering_diagnostic) = match Numbering::parse(read_part(numbering_part(rels)).as_deref()) {
         Ok(numbering) => (numbering, None),
         Err(error) => (
             Numbering::default(),
             Some(diag::info(
                 diag::NUMBERING_MALFORMED,
-                format!("word/numbering.xml cannot be read, its lists are not shown: {}", error.message),
+                format!("{} cannot be read, its lists are not shown: {}", numbering_part(rels), error.message),
                 None,
             )),
         ),
@@ -117,6 +123,7 @@ pub fn parse_document(
         endnote_refs: 0,
         current_note: None,
         note_numbers: BTreeMap::new(),
+        table_depth: 0,
         canon_by_path: BTreeMap::new(),
         section_by_path: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -173,7 +180,7 @@ pub fn parse_part(
     let tree = Tree::parse(part_bytes)?;
     // A header or footer part has no numbering part of its own: its lists take the document's numbering as it is read
     // with the document (the lists of a header are kept in the file and not drawn with a marker).
-    let numbering = Numbering::parse(read_part("word/numbering.xml").as_deref()).unwrap_or_default();
+    let numbering = Numbering::parse(read_part(numbering_part(rels)).as_deref()).unwrap_or_default();
     let mut parser = Parser {
         styles,
         rels,
@@ -184,6 +191,7 @@ pub fn parse_part(
         endnote_refs: 0,
         current_note: None,
         note_numbers: BTreeMap::new(),
+        table_depth: 0,
         canon_by_path: BTreeMap::new(),
         section_by_path: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -225,7 +233,7 @@ pub(crate) fn parse_note_part(
     numbers: &BTreeMap<String, String>,
 ) -> DltResult<Vec<NoteBody>> {
     let tree = Tree::parse(part_bytes)?;
-    let numbering = Numbering::parse(read_part("word/numbering.xml").as_deref()).unwrap_or_default();
+    let numbering = Numbering::parse(read_part(numbering_part(rels)).as_deref()).unwrap_or_default();
     let mut parser = Parser {
         styles,
         rels,
@@ -234,6 +242,7 @@ pub(crate) fn parse_note_part(
         atoms: BTreeMap::new(),
         footnote_refs: 0,
         endnote_refs: 0,
+        table_depth: 0,
         canon_by_path: BTreeMap::new(),
         section_by_path: BTreeMap::new(),
         diagnostics: Vec::new(),
@@ -369,6 +378,8 @@ struct Parser<'a> {
     current_note: Option<String>,
     /// The number each note shows, by note key: the number of its reference in the body.
     note_numbers: BTreeMap<String, String>,
+    /// Current nested table recursion depth (capped to prevent stack overflow on crafted DOCX).
+    table_depth: u8,
 }
 
 /// Page setup from a `w:sectPr`. Missing values take the contract defaults (A4, 20 mm margins).
@@ -856,6 +867,8 @@ impl<'a> Parser<'a> {
         }
         let mut runs: Vec<TextRun> = Vec::new();
         let mut atoms: Vec<AtomRec> = Vec::new();
+        // How many atoms of each element name the paragraph has so far (the occurrence of the next one).
+        let mut atom_counts: BTreeMap<String, u32> = BTreeMap::new();
         // Zero-width markers are not model runs (flow counts every protected run as one grapheme).
         // They are written back at their original place, before the next run or after the last one.
         let mut pending_lead: Vec<usize> = Vec::new();
@@ -898,7 +911,9 @@ impl<'a> Parser<'a> {
                 self.records.insert(run_id, Rec::Run { origin: Some(index), atom: false, direct: names, rstyle, lead, revision: None });
                 continue;
             }
-            let occ = atoms.iter().filter(|a| a.qname == key).count() as u32;
+            let count = atom_counts.entry(key.clone()).or_insert(0);
+            let occ = *count;
+            *count += 1;
             let sha = sha256(t.raw(&t.span(*child)));
             atoms.push(AtomRec { qname: key, occ, sha });
             let (display, diagnostic) = atom_display(*child);
@@ -1071,8 +1086,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_table(&mut self, t: &Tree<'_>, tbl: Node<'_, '_>, path: Vec<usize>) -> DltResult<FlowBlock> {
+        const MAX_TABLE_NESTING: u8 = 32;
+        if self.table_depth >= MAX_TABLE_NESTING {
+            return Ok(self.opaque_block(t, tbl, path));
+        }
         match table_shape(tbl) {
-            Ok(shape) => self.build_table(t, path, shape),
+            Ok(shape) => {
+                self.table_depth += 1;
+                let res = self.build_table(t, path, shape);
+                self.table_depth -= 1;
+                res
+            }
             Err(reason) => {
                 let id = new_id();
                 let sha = sha256(t.raw(&t.span(tbl)));
@@ -1167,8 +1191,12 @@ fn table_shape<'n, 'i>(tbl: Node<'n, 'i>) -> Result<TableShape<'n, 'i>, String> 
         let twips = w_attr(col, "w").and_then(units::parse_int).ok_or("gridCol without a width")?;
         grid.push(units::twips_to_emu(twips).map_err(|_| "grid width overflows".to_string())?);
     }
+    const MAX_DOCX_TABLE_COLS: usize = 1_024;
     if grid.is_empty() {
         return Err("empty grid".into());
+    }
+    if grid.len() > MAX_DOCX_TABLE_COLS {
+        return Err(format!("table exceeds maximum column count ({MAX_DOCX_TABLE_COLS})"));
     }
     let mut rows = Vec::new();
     for (row_child_index, tr) in elements(tbl).into_iter().enumerate() {
@@ -1192,8 +1220,8 @@ fn table_shape<'n, 'i>(tbl: Node<'n, 'i>) -> Result<TableShape<'n, 'i>, String> 
                 .and_then(|p| elements(p).into_iter().find(|n| is_w(*n, "gridSpan")))
                 .and_then(|n| w_attr(n, "val").and_then(units::parse_int))
                 .unwrap_or(1);
-            if span < 1 {
-                return Err("gridSpan below one".into());
+            if span < 1 || span as usize > MAX_DOCX_TABLE_COLS {
+                return Err("gridSpan out of supported range".into());
             }
             let vmerge = match tcpr.and_then(|p| elements(p).into_iter().find(|n| is_w(*n, "vMerge"))) {
                 None => VMerge::None,
@@ -1205,8 +1233,12 @@ fn table_shape<'n, 'i>(tbl: Node<'n, 'i>) -> Result<TableShape<'n, 'i>, String> 
             if !elements(tc).into_iter().any(|n| !is_w(n, "tcPr")) {
                 return Err("cell without block content".into());
             }
+            let next_column = column.checked_add(span as usize).ok_or_else(|| "column span overflow".to_string())?;
+            if next_column > grid.len() {
+                return Err(format!("row exceeds grid columns ({next_column} > {})", grid.len()));
+            }
             cells.push(CellShape { node: tc, child_index, start: column, span: span as usize, vmerge });
-            column += span as usize;
+            column = next_column;
         }
         if column != grid.len() {
             return Err(format!("row covers {column} grid columns, the grid has {}", grid.len()));

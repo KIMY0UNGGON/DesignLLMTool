@@ -6,11 +6,13 @@
 //! Tool Annotations), and each value below states what the core enforces.
 
 use designllm_contracts::{
-    ChangeSet, CreateArtifactRequest, DesignSystemPublishRequest, DesignSystemSetRequest, ExportFileRequest, HistoryRequest, JobStartRequest, OpenRequest, RenderQuery,
+    ChangeSet, CreateArtifactRequest, DataTransform, DesignSystemPublishRequest, DesignSystemSetRequest, ExportFileRequest, HistoryRequest, JobStartRequest, OpenRequest, RenderQuery,
     RenderRequest, ReservationRequest, SaveRequest, SelectionRequest, UiRunRequest, UiScreenshotRequest, UndoChangeRequest,
 };
 use schemars::JsonSchema;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::protocol::JOB_SCOPE_METHODS;
 use designllm_contracts::design_themes::{DesignThemesApplyRequest, DesignThemesRecordRequest, DesignThemesSearchRequest};
@@ -52,6 +54,8 @@ pub enum Post {
     TemplatePreview,
     /// `manual.guide`: answered by the bridge from the built-in manual, never sent to the core.
     Guide,
+    /// `quality.waive`: explicit per-artifact/node design-quality waiver registry managed by the bridge.
+    Waive,
 }
 
 /// One MCP tool.
@@ -76,7 +80,337 @@ pub enum Scope {
 }
 
 fn schema_of<T: JsonSchema>() -> Value {
-    serde_json::to_value(schemars::schema_for!(T)).unwrap_or_else(|_| json!({ "type": "object" }))
+    let mut schema = serde_json::to_value(schemars::schema_for!(T)).unwrap_or_else(|_| json!({ "type": "object" }));
+    strip_schema_noise(&mut schema, true);
+    strip_verbose_descriptions(&mut schema, 120);
+    prune_unused_definitions(&mut schema);
+    schema
+}
+
+/// Removes schemars boilerplate (`$schema`, numeric `format` hints, `"default": null`, nested `title`)
+/// that bloats `tools/list` without affecting JSON Schema validation or agent understanding.
+/// Carefully avoids modifying keys inside `"properties"` / `"definitions"` maps (whose keys are field/type names).
+fn strip_schema_noise(value: &mut Value, is_root: bool) {
+    match value {
+        Value::Object(map) => {
+            if is_root {
+                map.remove("$schema");
+            } else {
+                map.remove("title");
+            }
+            if map.get("default") == Some(&Value::Null) {
+                map.remove("default");
+            }
+            if let Some(fmt) = map.get("format").and_then(Value::as_str) {
+                if matches!(
+                    fmt,
+                    "int8" | "int16" | "int32" | "int64" | "uint8" | "uint16" | "uint32" | "uint64" | "int" | "uint" | "float" | "double"
+                ) {
+                    map.remove("format");
+                }
+            }
+            for (k, v) in map.iter_mut() {
+                if k == "definitions" || k == "properties" || k == "patternProperties" {
+                    if let Value::Object(entries) = v {
+                        for entry in entries.values_mut() {
+                            strip_schema_noise(entry, false);
+                        }
+                    }
+                } else {
+                    strip_schema_noise(v, false);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_schema_noise(item, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Further compacts `definitions` inside the large `changes_apply` schema without dropping any
+/// field name, enum tag, nullable allowance, `"type"`, or `$ref` target (`BUG-10`):
+/// - removes redundant `"additionalProperties": false` and unsigned `"minimum": 0.0` on nested types;
+/// - collapses deep `OfficeEdit` `$ref` sub-schemas into typed placeholders referencing `workbook-edit`.
+fn compact_change_definitions(schema: &mut Value) {
+    fn walk(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if map.get("additionalProperties") == Some(&Value::Bool(false)) {
+                    map.remove("additionalProperties");
+                }
+                if map.get("minimum").and_then(Value::as_f64) == Some(0.0) {
+                    map.remove("minimum");
+                }
+                for (k, v) in map.iter_mut() {
+                    if k == "properties" || k == "patternProperties" {
+                        if let Value::Object(entries) = v {
+                            for entry in entries.values_mut() {
+                                walk(entry);
+                            }
+                        }
+                    } else {
+                        walk(v);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(defs) = schema.get_mut("definitions").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for def in defs.values_mut() {
+        walk(def);
+    }
+    // Snapshot the JSON kind of each definition so collapsing `OfficeEdit` `$ref`s preserves valid JSON types
+    // (string enums stay `"string"`, object types stay `"object"`, etc.) instead of emitting `{}` (`BUG-10`).
+    let ref_kinds: HashMap<String, Option<&'static str>> = defs
+        .iter()
+        .map(|(name, def)| {
+            let kind = if def.get("type") == Some(&json!("string"))
+                || def.get("enum").and_then(Value::as_array).is_some_and(|e| !e.is_empty() && e.iter().all(Value::is_string))
+            {
+                Some("string")
+            } else if def.get("type") == Some(&json!("array")) {
+                Some("array")
+            } else if def.get("type") == Some(&json!("integer")) {
+                Some("integer")
+            } else if def.get("type") == Some(&json!("number")) {
+                Some("number")
+            } else if def.get("type") == Some(&json!("boolean")) {
+                Some("boolean")
+            } else if def.get("type") == Some(&json!("object")) || def.get("properties").is_some() {
+                Some("object")
+            } else if let Some(opts) = def.get("oneOf").and_then(Value::as_array) {
+                let all_strings = !opts.is_empty()
+                    && opts.iter().all(|o| {
+                        o.get("type") == Some(&json!("string"))
+                            || o.get("enum").and_then(Value::as_array).is_some_and(|e| !e.is_empty() && e.iter().all(Value::is_string))
+                    });
+                let all_objects = !opts.is_empty()
+                    && opts.iter().all(|o| o.get("type") == Some(&json!("object")) || o.get("properties").is_some());
+                if all_strings { Some("string") } else if all_objects { Some("object") } else { None }
+            } else {
+                Some("object")
+            };
+            (format!("#/definitions/{name}"), kind)
+        })
+        .collect();
+    // Compact `OfficeEdit` variants: keep every `action` enum tag, property name, and `required` list,
+    // while collapsing deep workbook-only `$ref` sub-schemas (documented in `workbook-edit`) so
+    // `prune_unused_definitions` drops rarely-used Excel sub-type boilerplate from `tools/list`.
+    // Flattening `OfficeEdit` to a bare `{action}` object would hide every per-action field from clients that
+    // build arguments only from the declared schema (e.g. Gemini-based AGY), so the variants stay (`BUG-10`).
+    fn collapse_refs(value: &mut Value, ref_kinds: &HashMap<String, Option<&'static str>>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(target) = map.get("$ref").and_then(Value::as_str).map(str::to_owned) {
+                    let kind = ref_kinds.get(&target).copied().flatten();
+                    map.clear();
+                    if let Some(ty) = kind {
+                        map.insert("type".into(), json!(ty));
+                    } else {
+                        map.insert("description".into(), json!("See design_guide(topic='workbook-edit')"));
+                    }
+                    return;
+                }
+                for (k, v) in map.iter_mut() {
+                    if k == "properties" || k == "patternProperties" {
+                        if let Value::Object(entries) = v {
+                            for entry in entries.values_mut() {
+                                collapse_refs(entry, ref_kinds);
+                            }
+                        }
+                    } else {
+                        collapse_refs(v, ref_kinds);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collapse_refs(item, ref_kinds);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(office_edit) = defs.get_mut("OfficeEdit") {
+        if let Some(obj) = office_edit.as_object_mut() {
+            obj.insert("description".into(), json!("Office/workbook edits; see design_guide(topic='workbook-edit') for sub-field shapes."));
+        }
+        if let Some(options) = office_edit.get_mut("oneOf").and_then(Value::as_array_mut) {
+            for option in options.iter_mut() {
+                if let Some(props) = option.get_mut("properties").and_then(Value::as_object_mut) {
+                    for (field, field_schema) in props.iter_mut() {
+                        if field != "action" {
+                            collapse_refs(field_schema, &ref_kinds);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    prune_unused_definitions(schema);
+}
+
+/// Drops verbose Rust doc-comment descriptions inside `definitions` before `annotate_v12`,
+/// keeping only top-level `Operation` `oneOf` variant summaries so LLMs know what each op does
+/// without shipping tens of kilobytes of repeated sub-field Rust doc comments.
+fn trim_definition_descriptions(schema: &mut Value) {
+    fn clear_descriptions(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                map.remove("description");
+                for (k, v) in map.iter_mut() {
+                    if k == "properties" || k == "patternProperties" {
+                        if let Value::Object(entries) = v {
+                            for entry in entries.values_mut() {
+                                clear_descriptions(entry);
+                            }
+                        }
+                    } else {
+                        clear_descriptions(v);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    clear_descriptions(item);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(defs) = schema.get_mut("definitions").and_then(Value::as_object_mut) else {
+        return;
+    };
+    for (name, def) in defs.iter_mut() {
+        if name == "Operation" {
+            if let Some(options) = def.get_mut("oneOf").and_then(Value::as_array_mut) {
+                for option in options.iter_mut() {
+                    let saved = option.get("description").and_then(Value::as_str).map(|s| compact_description(s, 72));
+                    clear_descriptions(option);
+                    if let (Some(text), Some(obj)) = (saved, option.as_object_mut()) {
+                        obj.insert("description".into(), Value::String(text));
+                    }
+                }
+                continue;
+            }
+        }
+        clear_descriptions(def);
+    }
+}
+
+/// Recursively collects definition names referenced by `#/definitions/<Name>` in `value`.
+fn collect_definition_refs(value: &Value, out: &mut std::collections::BTreeSet<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(target) = map.get("$ref").and_then(Value::as_str).and_then(|s| s.strip_prefix("#/definitions/")) {
+                out.insert(target.to_owned());
+            }
+            for (k, v) in map {
+                if k != "$ref" {
+                    collect_definition_refs(v, out);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_definition_refs(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Drops entries from `schema["definitions"]` that are not transitively reachable from root `$ref`s.
+fn prune_unused_definitions(schema: &mut Value) {
+    let Some(root) = schema.as_object_mut() else {
+        return;
+    };
+    let mut initial = std::collections::BTreeSet::new();
+    for (k, v) in root.iter() {
+        if k != "definitions" {
+            collect_definition_refs(v, &mut initial);
+        }
+    }
+    let Some(defs) = root.get_mut("definitions").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let mut reachable = std::collections::BTreeSet::new();
+    let mut queue: Vec<String> = initial.into_iter().collect();
+    while let Some(name) = queue.pop() {
+        if !reachable.insert(name.clone()) {
+            continue;
+        }
+        if let Some(def) = defs.get(&name) {
+            let mut nested = std::collections::BTreeSet::new();
+            collect_definition_refs(def, &mut nested);
+            for target in nested {
+                if !reachable.contains(&target) {
+                    queue.push(target);
+                }
+            }
+        }
+    }
+    defs.retain(|name, _| reachable.contains(name));
+    if defs.is_empty() {
+        root.remove("definitions");
+    }
+}
+
+/// Compacts long Rust doc-comment descriptions inside JSON schemas to at most `max_len` bytes.
+fn strip_verbose_descriptions(value: &mut Value, max_len: usize) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(desc)) = map.get_mut("description") {
+                let compact = compact_description(desc, max_len);
+                *desc = compact;
+            }
+            for (k, v) in map.iter_mut() {
+                if k != "description" {
+                    strip_verbose_descriptions(v, max_len);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_verbose_descriptions(item, max_len);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn compact_description(raw: &str, max_len: usize) -> String {
+    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= max_len {
+        return collapsed;
+    }
+    if let Some(idx) = collapsed.find(". ") {
+        let first_sentence = &collapsed[..=idx];
+        if first_sentence.len() <= max_len && first_sentence.len() >= 20 {
+            return first_sentence.to_owned();
+        }
+    }
+    let mut end = max_len.saturating_sub(1);
+    while end > 0 && !collapsed.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(space) = collapsed[..end].rfind(' ') {
+        if space >= max_len / 2 {
+            end = space;
+        }
+    }
+    format!("{}…", collapsed[..end].trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace()))
 }
 
 /// Object schema with the listed properties. `additional` = false rejects unknown keys.
@@ -161,20 +495,20 @@ fn schema_save() -> Value {
 fn schema_export() -> Value {
     schema_of::<ExportFileRequest>()
 }
-/// Capability notes for the v1.2 items. Each note is appended after the contract's own doc comment, which stays as it is.
-const V12_NOTE: &str = "v1.2: support depends on the engine. artifact_validate returns the capability report (per feature: whether this engine supports it and why not). Unsupported values are refused with UNSUPPORTED_OPERATION; do not retry the same value unchanged.";
-const V12_OPEN_URL_NOTE: &str = "v1.2 (P2): Canvas supports OpenUrl for https:, mailto:, and tel: links in HTML/PDF. In mixed HTML action lists, OpenUrl runs at its stored position. The isolated WebView2 renderer blocks external navigation and new windows. Give each link an accessible name; HTML export reports HTML_LINK_ACCESSIBLE_NAME_MISSING when one is absent. Other engines may refuse it with UNSUPPORTED_OPERATION; check the per-engine capability report.";
-const V12_BACK_NOTE: &str = "v1.2 (P2): Canvas supports Back in exported HTML, returning to the previously shown page in that export; with no prior in-export page visit it does nothing. It does not use browser history. Other engines may refuse it with UNSUPPORTED_OPERATION; check the per-engine capability report.";
-const V12_EFFECTS_NOTE: &str = "v1.2 (P0): support depends on the engine. Canvas draws most of these values and a Figure some of them; a slide deck draws only an outer shadow; document engines refuse them. A value an engine does not draw is refused with UNSUPPORTED_OPERATION. The Effects feature of the capability report (artifact_validate) says what this engine supports and why not. Do not retry the same value unchanged.";
-const V12_VECTOR_NOTE: &str = "v1.2 (P0): Canvas supports this; other engines may refuse it with UNSUPPORTED_OPERATION. The VectorPaths feature of the capability report (artifact_validate) says whether this engine supports it and why not. Do not retry the same value unchanged.";
-const V12_GRID_NOTE: &str = "v1.2 (P0): Canvas supports this; other engines may refuse it with UNSUPPORTED_OPERATION. The GridLayout feature of the capability report (artifact_validate) says whether this engine supports it and why not. Do not retry the same value unchanged.";
-const V12_CLEAR_NOTE: &str = "v1.2 (P0): a non-empty clear is refused with UNSUPPORTED_OPERATION unless the engine supports clearing that field (Canvas clears most fields; a Figure refuses every clear). artifact_validate returns the capability report. Do not retry the same clear unchanged.";
-const V12_LISTS_NOTE: &str = "v1.2 (P2): Canvas supports bullet and numbered lists on Text nodes; each hard paragraph is one item and wrapped lines continue that item. Runtime support is reported in capability_extensions.lists by artifact.validate/context.read; other engines may refuse this value with UNSUPPORTED_OPERATION.";
+/// Capability notes for the v1.2 items. Kept concise so repeated fields do not bloat `tools/list`.
+const V12_NOTE: &str = "v1.2: check capability (UNSUPPORTED_OPERATION).";
+const V12_OPEN_URL_NOTE: &str = "v1.2: Canvas supports OpenUrl (https:, mailto:, tel: in HTML/PDF); check capability (UNSUPPORTED_OPERATION).";
+const V12_BACK_NOTE: &str = "v1.2: Canvas supports Back in exported HTML (prior in-export page, does nothing otherwise, no browser history); check capability (UNSUPPORTED_OPERATION).";
+const V12_EFFECTS_NOTE: &str = "v1.2 Effects: check capability (UNSUPPORTED_OPERATION).";
+const V12_VECTOR_NOTE: &str = "v1.2 VectorPaths: Canvas; check capability (UNSUPPORTED_OPERATION).";
+const V12_GRID_NOTE: &str = "v1.2 GridLayout: Canvas; check capability (UNSUPPORTED_OPERATION).";
+const V12_CLEAR_NOTE: &str = "v1.2 Clear: check capability (UNSUPPORTED_OPERATION).";
+const V12_LISTS_NOTE: &str = "v1.2 Lists: Canvas Text (capability_extensions.lists; UNSUPPORTED_OPERATION).";
 
-/// Style fields added in v1.2. Style and StylePatch use the same names.
+/// Style fields added in v1.2. Style and StylePatch use the same names (`MCP-05` includes stroke_start/stroke_end).
 const V12_STYLE_FIELDS: &[&str] = &[
     "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
-    "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "baseline",
+    "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "stroke_start", "stroke_end", "underline", "strikethrough", "baseline",
 ];
 const V12_LAYOUT_FIELDS: &[&str] = &["justify", "padding_sides", "grid_columns", "row_gap", "align_self", "grid_span", "mode"];
 const V12_BREAKPOINT_FIELDS: &[&str] = &["grid_columns", "justify"];
@@ -209,31 +543,60 @@ const V12_VARIANTS: &[(&str, &str, &str)] = &[
     ("Operation", "rename_page", V12_NOTE),
 ];
 
-/// Appends the v1.2 notes to the definitions of a change set schema.
+/// Appends consolidated v1.2 capability notes to definitions of a change set schema (`MCP-02`).
+/// Uses one compact header note per definition instead of repeating identical strings across 59 fields,
+/// while preserving specific `Interaction` (`open_url`, `back`) capability semantics on their variants.
 fn annotate_v12(schema: &mut Value) {
     let Some(defs) = schema.get_mut("definitions").and_then(Value::as_object_mut) else {
         return;
     };
+    let mut prop_notes: HashMap<&'static str, Vec<String>> = HashMap::new();
     for (definition, properties, note) in V12_PROPERTY_GROUPS {
-        let Some(fields) = defs.get_mut(*definition).and_then(|d| d.get_mut("properties")).and_then(Value::as_object_mut)
-        else {
+        let Some(fields) = defs.get(*definition).and_then(|d| d.get("properties")).and_then(Value::as_object) else {
             continue;
         };
-        for field in *properties {
-            if let Some(property) = fields.get_mut(*field) {
-                append_note(property, note);
-            }
+        let present: Vec<&str> = properties.iter().copied().filter(|f| fields.contains_key(*f)).collect();
+        if !present.is_empty() {
+            // Keep the scope after the colon ("Canvas", "Canvas Text (capability_extensions.lists)") so clients still
+            // see which artifacts and capability key gate the fields; only the shared UNSUPPORTED_OPERATION tail is folded.
+            let (name, rest) = note.split_once(':').unwrap_or((note, ""));
+            let scope = rest
+                .replace("check capability (UNSUPPORTED_OPERATION).", "")
+                .replace("; UNSUPPORTED_OPERATION)", ")");
+            let scope = scope.trim().trim_end_matches('.').trim_end_matches(';').trim();
+            let label = if scope.is_empty() { name.to_owned() } else { format!("{name} ({scope})") };
+            prop_notes.entry(*definition).or_default().push(format!("{label} [{}]", present.join(", ")));
         }
     }
+    for (definition, groups) in prop_notes {
+        if let Some(def) = defs.get_mut(definition) {
+            append_note(def, &format!("v1.2 capability-gated ({}; UNSUPPORTED_OPERATION if unsupported).", groups.join("; ")));
+        }
+    }
+    let mut variant_groups: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
     for (definition, variant, note) in V12_VARIANTS {
-        let Some(options) = defs.get_mut(*definition).and_then(|d| d.get_mut("oneOf")).and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for option in options.iter_mut() {
-            let hit = variant_names(option).contains(variant);
-            if hit {
-                append_note(option, note);
+        if *definition == "Interaction" {
+            let Some(options) = defs.get_mut(*definition).and_then(|d| d.get_mut("oneOf")).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for option in options.iter_mut() {
+                if variant_names(option).contains(variant) {
+                    append_note(option, note);
+                }
             }
+        } else {
+            variant_groups.entry(*definition).or_default().push(*variant);
+        }
+    }
+    for (definition, variants) in variant_groups {
+        if let Some(def) = defs.get_mut(definition) {
+            append_note(
+                def,
+                &format!(
+                    "v1.2 capability-gated variants [{}]: check capability (UNSUPPORTED_OPERATION).",
+                    variants.join(", ")
+                ),
+            );
         }
     }
 }
@@ -263,7 +626,46 @@ fn append_note(value: &mut Value, note: &str) {
 fn schema_change_set() -> Value {
     let mut schema = schema_of::<ChangeSet>();
     remove_hidden_operations(&mut schema);
+    prune_unused_definitions(&mut schema);
+    trim_definition_descriptions(&mut schema);
+    compact_change_definitions(&mut schema);
     annotate_v12(&mut schema);
+    schema
+}
+
+fn exposed_operation_tags() -> Vec<Value> {
+    crate::operation_exposure::OPERATIONS
+        .iter()
+        .filter(|(tag, _)| !crate::operation_exposure::is_hidden(tag))
+        .map(|(tag, _)| Value::String((*tag).to_owned()))
+        .collect()
+}
+
+/// Lightweight ChangeSet schema for `changes_validate` and `proposal_create`.
+/// Keeps the full top-level envelope and exposed `op` enum while deferring full `Operation`
+/// field definitions to `changes_apply` so `tools/list` does not triplicate ~100 KB of definitions.
+fn schema_change_set_compact() -> Value {
+    let mut schema = schema_of::<ChangeSet>();
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert(
+            "operations".into(),
+            json!({
+                "type": "array",
+                "description": "Uses the exact same ChangeSet/operations schema as changes_apply.",
+                "items": {
+                    "type": "object",
+                    "required": ["op"],
+                    "properties": {
+                        "op": {
+                            "type": "string",
+                            "enum": exposed_operation_tags(),
+                        }
+                    }
+                }
+            }),
+        );
+    }
+    prune_unused_definitions(&mut schema);
     schema
 }
 
@@ -276,20 +678,32 @@ fn remove_hidden_operations(schema: &mut Value) {
 }
 fn schema_dataset_edit() -> Value {
     let mut schema = schema_of::<ChangeSet>();
+    let mut transform_schema = schema_of::<DataTransform>();
+    if let Some(options) = transform_schema.get_mut("oneOf").and_then(Value::as_array_mut) {
+        // `figure.dataset.edit` accepts every `DataTransform` variant except `select_rows` (`BUG-10`).
+        options.retain(|opt| {
+            opt.pointer("/properties/type/enum")
+                .and_then(Value::as_array)
+                .is_none_or(|vals| !vals.iter().any(|v| v == "select_rows"))
+        });
+    }
+    let transform_defs = transform_schema.as_object_mut().and_then(|o| o.remove("definitions"));
     let properties = schema["properties"].as_object_mut().expect("ChangeSet object schema");
     properties.remove("operations");
     properties.remove("read_dependencies");
     properties.insert("dataset_id".into(), string());
     properties.insert("version_hash".into(), sha256_arg());
-    properties.insert("edits".into(), json!({"type":"array","minItems":1,"items":{
-        "type":"object","additionalProperties":false,
-        "required":["type","row_id","column_id","previous","replacement"],
-        "properties":{"type":{"const":"edit_cell"},"row_id":string(),"column_id":string(),"previous":string(),"replacement":string()}
-    }}));
+    properties.insert("edits".into(), json!({ "type": "array", "minItems": 1, "items": transform_schema }));
+    if let (Some(Value::Object(extra)), Some(defs)) = (transform_defs, schema.get_mut("definitions").and_then(Value::as_object_mut)) {
+        for (k, v) in extra {
+            defs.entry(k).or_insert(v);
+        }
+    }
     let required = schema["required"].as_array_mut().expect("ChangeSet required fields");
     required.retain(|v| v != "operations");
     required.extend([json!("dataset_id"), json!("version_hash"), json!("edits")]);
     schema["additionalProperties"] = json!(false);
+    prune_unused_definitions(&mut schema);
     schema
 }
 fn schema_history() -> Value {
@@ -340,10 +754,27 @@ fn schema_design_guide() -> Value {
     let topics: Vec<&str> = crate::manual::PAGES.iter().map(|page| page.slug).chain(["shapes-json", crate::manual::PAPER_DIAGRAM_EXAMPLE, crate::manual::SLIDES_EXAMPLE]).collect();
     object(
         json!({
-            "artifact_id": { "type": "string", "description": "Return the mandatory guide for this artifact (its kind and title choose the task guide)." },
-            "topic": { "type": "string", "enum": topics, "description": "Return one manual page: a task guide (paper-diagram, paper-figure, slides ...), glossary, shapes, shapes-json or another reference page." },
+            "artifact_id": { "type": "string", "description": "Return the mandatory guide for this artifact (its kind and title choose the task guide and mode)." },
+            "topic": { "type": "string", "enum": topics, "description": "Return one manual page: a task guide (paper-diagram, paper-figure, slides ...), directions (3 maximally distinct offline visual directions), glossary, shapes, shapes-json or another reference page." },
+            "mode": { "type": "string", "enum": ["persuade", "operate", "read", "experience"], "description": "Optional design mode override for topic=directions or step-scoped guidance." },
+            "subject": { "type": "string", "description": "Optional subject/topic phrase to deterministically seed 3 diverse visual directions when topic=directions." },
+            "recent": { "type": "array", "items": { "type": "string" }, "description": "Optional recently used archetype IDs to avoid repeating when topic=directions." },
+            "stage": { "type": "string", "enum": ["explore", "build"], "description": "Optional step-scoped guidance stage: explore (3-direction proposal previews) or build (implementation and quality checks)." },
         }),
         &[],
+        false,
+    )
+}
+fn schema_design_quality_waive() -> Value {
+    object(
+        json!({
+            "action": { "type": "string", "enum": ["add", "remove", "list"], "description": "Add, remove, or list explicit design-quality waivers for an artifact." },
+            "artifact_id": string(),
+            "rule_code": { "type": "string", "description": "Design-quality rule code to waive or remove (required for add/remove)." },
+            "target_id": { "type": ["string", "null"], "description": "Optional node ID; omit or null to waive across the whole artifact." },
+            "reason": { "type": "string", "description": "Why this exception is intentional (required for add)." },
+        }),
+        &["action", "artifact_id"],
         false,
     )
 }
@@ -444,7 +875,7 @@ fn schema_proposal_preview() -> Value {
 /// `{ change_set: ChangeSet }`. The ChangeSet's `#/definitions/...` references are lifted to the root so
 /// they still resolve after the ChangeSet is nested under a property.
 fn schema_proposal_create() -> Value {
-    let mut change_set = schema_change_set();
+    let mut change_set = schema_change_set_compact();
     let mut definitions = Map::new();
     if let Value::Object(map) = &mut change_set {
         map.remove("$schema");
@@ -557,14 +988,16 @@ fn entry(
 
 /// Method of the `design_guide` tool. The bridge answers it from [`crate::manual`]; the core has no such method.
 pub const GUIDE_METHOD: &str = "manual.guide";
+/// Method of the `design_quality_waive` tool. The bridge manages explicit quality waivers locally.
+pub const WAIVE_METHOD: &str = "quality.waive";
 /// Methods the bridge answers itself.
-pub const LOCAL_METHODS: &[&str] = &[GUIDE_METHOD];
+pub const LOCAL_METHODS: &[&str] = &[GUIDE_METHOD, WAIVE_METHOD];
 
 /// The full catalog. Names are `[a-z_]` only, which every model API accepts as a tool name.
 pub fn catalog() -> Vec<ToolSpec> {
     let t = entry;
     vec![
-        t("design_guide", GUIDE_METHOD, "Design guide", "Returns the mandatory design guide: with artifact_id, the guide for that artifact (shared workflow, the task guide its kind and title call for, design-quality checks and the design glossary); with topic, one manual page (paper-diagram, paper-figure, glossary, shapes, shapes-json ...); with both, the artifact guide followed by that page; with neither, the index and the shared workflow. Call it with the artifact_id before the first change to an artifact: the artifact-bound guide (from this tool, an artifact_create, artifact_open or artifact_inspect result, or a GUIDE_REQUIRED refusal) unlocks changes on this connection to that artifact and to every artifact that takes the same guide (for example every deck); a topic page alone is reference reading and unlocks nothing. The first change to an artifact whose guide this connection has not received is refused with GUIDE_REQUIRED and the guide.", READ, Post::Guide, schema_design_guide),
+        t("design_guide", GUIDE_METHOD, "Design guide", "Returns the mandatory design guide: with artifact_id, the compact guide for that artifact (mode, core rules, and pointers; pass stage='explore' or 'build', or topic='design-quality'/'glossary', for the full task guide, checks and glossary); with topic, one manual page (paper-diagram, paper-figure, glossary, shapes, shapes-json ...); with both, the artifact guide followed by that page; with neither, the index and the shared workflow. Call it with the artifact_id before the first change to an artifact: the artifact-bound guide (from this tool, an artifact_create, artifact_open or artifact_inspect result, or a GUIDE_REQUIRED refusal) unlocks changes on this connection to that artifact and to every artifact that takes the same guide (for example every deck); a topic page alone is reference reading and unlocks nothing. The first change to an artifact whose guide this connection has not received is refused with GUIDE_REQUIRED and the guide.", READ, Post::Guide, schema_design_guide),
         t("workspace_list", "workspace.list", "List artifacts", "Lists the artifacts in the open workspace with revision and dirty state. A workspace-scoped response may also include workspace_notices (Diagnostic entries) about migration, backup, or recovery; job-bound responses may omit this workspace-level field.", READ, Post::None, schema_workspace_list),
         t("artifact_create", "artifact.create", "Create artifact", "Creates a new artifact. Repeating the same request_id returns the stored receipt. Size is in EMU; the frame presets are in the designllm://presets resource.", CHANGE, Post::None, schema_create),
         t("artifact_open", "artifact.open", "Open file copy", "Imports a supported file as an artifact. Omit kind to infer Office files or native .designllm files. PDF opens as an editable DOCX copy using Microsoft Word on Windows. Recognized tables remain editable, and conversion may change the layout. The original file is not modified.", CHANGE, Post::None, schema_open),
@@ -573,7 +1006,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("artifact_save_state", "artifact.save_state", "Save state", "Returns the workspace revision, the last native-saved revision, the target hash, and whether the file changed outside the workspace.", READ, Post::None, schema_artifact_id),
         t("artifact_save", "artifact.save", "Save to file", "Writes the artifact in its native format: .designllm for Canvas, Figure and WebCode, .pptx for Slides, and the document extension for documents. Use artifact_export for other formats. In a project opened with --project, omit target_path to save in the project's artifacts folder and update that artifact's managed file on later saves. External changes and collisions are refused. For an explicit target_path, replacing a file requires overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_save),
         t("artifact_export", "artifact.export", "Export file", "Exports PDF, SVG, PNG, PPTX, or HTML and reports editability and losses. A WebCode artifact exports only html (the entry page with its local files inlined) or zip (every project file in one archive), and refuses page_indices. page_indices selects pages by 0-based index for PDF, PNG, and SVG; PPTX, DOCX, HWPX, and HWP exports write the whole file and refuse page_indices with UNSUPPORTED_OPERATION. PNG and SVG write one file per page, so they export exactly one page: pass page_indices when the artifact has several. An engine refuses a format it does not write with UNSUPPORTED_OPERATION. Replaces a file only with overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_export),
-        t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules. Does not change the artifact. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set),
+        t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules without modifying the artifact. Uses the exact same ChangeSet/operations schema as changes_apply. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set_compact),
         t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, set_interactions replaces the node's complete interaction list in supplied order; an empty list clears it. The existing set_interaction operation still replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged.", CHANGE, Post::None, schema_change_set),
         t("design_system_list", "design_system.list", "List design systems", "Lists published Canvas design systems by artifact_id, title, and current revision. It returns no token values and is workspace-scoped; job-bound connections cannot enumerate workspace systems.", READ, Post::None, schema_no_params),
         t("design_themes_search", "design_themes.search", "Search design themes", "Ranks themes by the count of distinct query words found in tags or summary, then newest recorded_at and id. An empty query lists recent entries.", READ, Post::None, schema_design_themes_search),
@@ -610,7 +1043,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("job_get", "job.get", "Get job", "Returns the state of a job and its current attempt.", READ, Post::None, schema_job_id_only),
         t("job_cancel", "job.cancel", "Cancel job", "Cancels a job. If attempt_id is supplied, it must still be the current attempt or the cancellation is refused with JOB_NOT_ACTIVE; omitting it preserves job-id-only behavior. Changes committed before cancellation remain, and later changes from the canceled attempt are refused.", CHANGE, Post::None, schema_job_cancel),
         t("job_resume", "job.resume", "Resume job", "Starts a new attempt for a failed or conflicted job.", AGENT_START, Post::None, schema_job_id_only),
-        t("proposal_create", "proposal.create", "Create proposal", "Stores a change draft for preview and later apply. Its fields and operations are checked against the target engine's capability report when validated or applied; artifact_validate reports that support. Unsupported values are refused with UNSUPPORTED_OPERATION.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_proposal_create),
+        t("proposal_create", "proposal.create", "Create proposal", "Stores a change draft for preview and later apply. Uses the exact same ChangeSet/operations schema as changes_apply. Its fields and operations are checked against the target engine's capability report when validated or applied; artifact_validate reports that support. Unsupported values are refused with UNSUPPORTED_OPERATION.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_proposal_create),
         t("proposal_get", "proposal.get", "Get proposal", "Returns a stored proposal with its base revision and diagnostics.", READ, Post::None, schema_proposal_id),
         t("proposal_preview", "proposal.preview", "Preview proposal", "Renders a stored proposal without changing the artifact.", READ, Post::None, schema_proposal_preview),
         t("proposal_apply", "proposal.apply", "Apply proposal", "Applies a stored proposal through the normal change-set checks, including engine capability and shared design-system group checks.", CHANGE, Post::None, schema_proposal_apply),
@@ -620,6 +1053,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("ui_command_get", "ui.command.get", "Get GUI run", "Reads a GUI run by run_id: status (queued, delivered, completed, failed or timed_out) and its result or error. A run is pending while it is queued or delivered. Only the most recent finished runs stay readable.", READ, Post::None, schema_ui_run_id),
         t("ui_command_run", "ui.command.run", "Run GUI command", "Queues a GUI command as the given actor and returns the run with status queued; read its outcome with ui_command_get. permission is the class this call grants: read, change, file_write or agent_start. A command that needs a higher class is refused with INVALID_ARGUMENT. Desktop file.save and file.export require file_write and an explicit target_path; they forward overwrite and expected_target_hash. Export accepts only explicitly allowed losses and returns its actual revision, path and hash. The Desktop view disables job-starting and other commands that lack safe result tracking; inspect enabled in ui_command_list. Direct artifact_save, artifact_export and job_start remain separate tools. A window started for UI tests (DESIGNLLM_UI_TEST_INPUT) also lists ui.input (synthetic pointer, key and IME input into its next frames; agent_start with content, design and data) and ui.layout (read: screen rectangles of panels, pages, nodes, table cells, memos, layer rows and controls); other windows do not list them. This tool is marked destructive and open world because views can publish commands with broader permissions. Refused at once: UNAVAILABLE when there is no live GUI view, CONTENT_LOCKED when the command's intents are not in allowed_intents, REVISION_CONFLICT when expected_state_seq is stale, and any disabled command.", RUN_ANY, Post::None, schema_ui_run),
         t("ui_screenshot", "ui.screenshot", "Screenshot GUI", "Captures the live GUI window as a PNG and returns it as image content. It queues a ui.screenshot run and waits up to timeout_ms (default 15000, at most 120000) for the GUI to finish. If the run is still pending when the wait ends, the result is an error with the run's status; read the run later with ui_command_get. UNAVAILABLE means no live GUI view.", CHANGE, Post::UiScreenshot, schema_ui_screenshot),
+        t("design_quality_waive", WAIVE_METHOD, "Waive quality rule", "Records, removes, or lists explicit reason-documented waivers (rule_code, target_id, reason) for intentional design-quality exceptions on an artifact. Waived warnings are suppressed until the underlying issue disappears, after which UNUSED_WAIVER reports stale waivers.", CHANGE, Post::Waive, schema_design_quality_waive),
     ]
 }
 
@@ -639,23 +1073,122 @@ pub fn find(tools: &[ToolSpec], name: &str) -> Option<ToolSpec> {
     tools.iter().find(|tool| tool.name == name).copied()
 }
 
-impl ToolSpec {
-    /// `tools/list` entry for this tool.
-    pub fn to_mcp(&self) -> Value {
-        json!({
-            "name": self.name,
-            "title": self.title,
-            "description": self.description,
-            "inputSchema": (self.schema)(),
-            "annotations": {
-                "title": self.title,
-                "readOnlyHint": self.hints.read_only,
-                "destructiveHint": self.hints.destructive,
-                "idempotentHint": self.hints.idempotent,
-                "openWorldHint": self.hints.open_world,
-            },
-        })
+/// Precomputed top-level validation metadata extracted once per tool (`MCP-01`).
+struct ArgRules {
+    required: Vec<String>,
+    known: Vec<String>,
+    forbid_extra: bool,
+    has_command_id: bool,
+}
+
+impl ArgRules {
+    fn from_schema(schema: &Value) -> Self {
+        let required = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let known: Vec<String> = schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|props| props.keys().cloned().collect())
+            .unwrap_or_default();
+        let has_command_id = known.iter().any(|k| k == "command_id");
+        let forbid_extra = schema.get("additionalProperties") == Some(&Value::Bool(false));
+        Self { required, known, forbid_extra, has_command_id }
     }
+
+    fn validate(&self, arguments: &Value) -> Result<(), String> {
+        let object: &Map<String, Value> = arguments
+            .as_object()
+            .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+        if self.has_command_id && object.get("command_id").and_then(Value::as_str) == Some("web.preview") {
+            return Err("web.preview was removed. Open the web artifact to see its page in the main window.".into());
+        }
+        for key in &self.required {
+            if !object.contains_key(key.as_str()) {
+                return Err(format!("missing required argument: {key}"));
+            }
+        }
+        if self.forbid_extra {
+            for key in object.keys() {
+                if !self.known.iter().any(|k| k == key) {
+                    return Err(format!("unknown argument: {key}"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct CachedTool {
+    mcp_plain: Value,
+    mcp_with_bg: Value,
+    rules: ArgRules,
+}
+
+fn cached_tools() -> &'static HashMap<&'static str, CachedTool> {
+    static CACHE: OnceLock<HashMap<&'static str, CachedTool>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let mut map = HashMap::new();
+        for tool in catalog() {
+            let schema = (tool.schema)();
+            let rules = ArgRules::from_schema(&schema);
+            let mcp_plain = build_mcp_entry(&tool, schema);
+            let mut mcp_with_bg = mcp_plain.clone();
+            mcp_with_bg["inputSchema"]["properties"]["background"] = json!({
+                "type": "boolean", "description": "Run headless."
+            });
+            map.insert(tool.name, CachedTool { mcp_plain, mcp_with_bg, rules });
+        }
+        map
+    })
+}
+
+fn build_mcp_entry(tool: &ToolSpec, input_schema: Value) -> Value {
+    json!({
+        "name": tool.name,
+        "title": tool.title,
+        "description": tool.description,
+        "inputSchema": input_schema,
+        "annotations": {
+            "title": tool.title,
+            "readOnlyHint": tool.hints.read_only,
+            "destructiveHint": tool.hints.destructive,
+            "idempotentHint": tool.hints.idempotent,
+            "openWorldHint": tool.hints.open_world,
+        },
+    })
+}
+
+impl ToolSpec {
+    /// `tools/list` entry for this tool (served from process-wide `OnceLock` cache, `MCP-01`).
+    pub fn to_mcp(&self) -> Value {
+        self.to_mcp_with_background(false)
+    }
+
+    /// `tools/list` entry for this tool, optionally including the `background` startup parameter (`MCP-01`).
+    pub fn to_mcp_with_background(&self, include_background: bool) -> Value {
+        if let Some(entry) = cached_tools().get(self.name) {
+            return if include_background { entry.mcp_with_bg.clone() } else { entry.mcp_plain.clone() };
+        }
+        let mut entry = build_mcp_entry(self, (self.schema)());
+        if include_background {
+            entry["inputSchema"]["properties"]["background"] = json!({
+                "type": "boolean", "description": "Run headless."
+            });
+        }
+        entry
+    }
+}
+
+/// Validates `arguments` against a catalog `ToolSpec` using its cached `ArgRules` without rebuilding
+/// the tool's JSON schema (`MCP-01`).
+pub fn validate_tool_arguments(tool: &ToolSpec, arguments: &Value) -> Result<(), String> {
+    if let Some(entry) = cached_tools().get(tool.name) {
+        return entry.rules.validate(arguments);
+    }
+    validate_arguments(&(tool.schema)(), arguments)
 }
 
 /// Checks `arguments` against the tool's object schema: required keys and, when the schema forbids
@@ -944,7 +1477,41 @@ mod tests {
             assert!(required.contains(&key), "{key} is required");
         }
         assert!(!required.contains(&"operations") && !required.contains(&"read_dependencies"));
-        assert_eq!(schema["properties"]["edits"]["items"]["properties"]["type"]["const"], "edit_cell");
+        let edit_tags: Vec<String> = schema["properties"]["edits"]["items"]["oneOf"]
+            .as_array()
+            .expect("edits items oneOf")
+            .iter()
+            .flat_map(|opt| opt["properties"]["type"]["enum"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        for expected in ["edit_cell", "add_column", "add_rows", "remove_row", "remove_column", "sort", "unit_scale"] {
+            assert!(edit_tags.iter().any(|t| t == expected), "missing DatasetEdit variant {expected}: {edit_tags:?}");
+        }
+        assert!(!edit_tags.iter().any(|t| t == "select_rows"), "select_rows must remain excluded");
+    }
+
+    #[test]
+    fn required_nullable_operations_preserve_null_and_explicit_types() {
+        let schema = schema_change_set();
+        let ops = schema["definitions"]["Operation"]["oneOf"].as_array().expect("Operation oneOf");
+        let set_plot_display = ops
+            .iter()
+            .find(|opt| variant_names(opt).contains(&"set_plot_display"))
+            .expect("set_plot_display op");
+        assert_eq!(set_plot_display.get("type"), Some(&json!("object")));
+        for field in ["expected_display", "display"] {
+            let field_schema = &set_plot_display["properties"][field];
+            let allows_null = field_schema
+                .get("anyOf")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|entry| entry.get("type") == Some(&json!("null"))))
+                || field_schema
+                    .get("type")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| arr.iter().any(|t| t == "null"));
+            assert!(allows_null, "required_nullable SetPlotDisplay.{field} must permit null: {field_schema}");
+        }
     }
 
     #[test]
@@ -962,7 +1529,7 @@ mod tests {
                 "source_extract_pdf", "source_import_csv", "figure_dataset_edit", "web_materialize", "job_start",
                 "job_get", "job_cancel", "job_resume", "proposal_create", "proposal_get", "proposal_preview",
                 "proposal_apply", "events_poll", "ui_state_read", "ui_command_list", "ui_command_get", "ui_command_run",
-                "ui_screenshot",
+                "ui_screenshot", "design_quality_waive",
             ],
             "a tool name changed; update this list deliberately"
         );
@@ -970,35 +1537,92 @@ mod tests {
 
     #[test]
     fn the_change_schemas_mark_v12_items_with_capability_notes() {
-        for tool in ["changes_validate", "changes_apply", "proposal_create"] {
-            let schema = (find(&tools_for(Scope::Workspace), tool).expect("tool").schema)();
-            let defs = &schema["definitions"];
-            for (definition, properties, _) in V12_PROPERTY_GROUPS {
-                for field in *properties {
-                    let text = defs[*definition]["properties"][*field]["description"].as_str().unwrap_or_default();
-                    assert!(
-                        text.contains("UNSUPPORTED_OPERATION") && text.contains("capability"),
-                        "{tool}: {definition}.{field} is not marked: {text:?}"
-                    );
-                }
+        let schema = (find(&tools_for(Scope::Workspace), "changes_apply").expect("tool").schema)();
+        let defs = &schema["definitions"];
+        for (definition, properties, _) in V12_PROPERTY_GROUPS {
+            let def_text = defs[*definition]["description"].as_str().unwrap_or_default();
+            assert!(
+                def_text.contains("UNSUPPORTED_OPERATION") && def_text.contains("capability"),
+                "changes_apply: {definition} definition lacks consolidated v1.2 capability note: {def_text:?}"
+            );
+            for field in *properties {
+                assert!(
+                    def_text.contains(field),
+                    "changes_apply: {definition} note omits v1.2 field {field}: {def_text:?}"
+                );
             }
-            for (definition, variant, _) in V12_VARIANTS {
+        }
+        for (definition, variant, _) in V12_VARIANTS {
+            if *definition == "Interaction" {
                 let option = defs[*definition]["oneOf"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .find(|option| variant_names(option).contains(variant))
-                    .unwrap_or_else(|| panic!("{tool}: {definition}.{variant} is missing"));
+                    .unwrap_or_else(|| panic!("changes_apply: {definition}.{variant} is missing"));
                 let text = option["description"].as_str().unwrap_or_default();
-                assert!(text.contains("UNSUPPORTED_OPERATION"), "{tool}: {definition}.{variant} is not marked: {text:?}");
-                if *definition == "Interaction" && *variant == "open_url" {
-                    assert!(text.contains("Canvas supports OpenUrl") && text.contains("https:") && text.contains("mailto:") && text.contains("tel:"), "{tool}: OpenUrl support note is incomplete: {text:?}");
+                assert!(text.contains("UNSUPPORTED_OPERATION"), "changes_apply: {definition}.{variant} is not marked: {text:?}");
+                if *variant == "open_url" {
+                    assert!(text.contains("Canvas supports OpenUrl") && text.contains("https:") && text.contains("mailto:") && text.contains("tel:"), "changes_apply: OpenUrl support note is incomplete: {text:?}");
                 }
-                if *definition == "Interaction" && *variant == "back" {
-                    assert!(text.contains("Canvas supports Back") && text.contains("exported HTML") && text.contains("does nothing") && text.contains("browser history"), "{tool}: Back support note is incomplete: {text:?}");
+                if *variant == "back" {
+                    assert!(text.contains("Canvas supports Back") && text.contains("exported HTML") && text.contains("does nothing") && text.contains("browser history"), "changes_apply: Back support note is incomplete: {text:?}");
                 }
+            } else {
+                let def_text = defs[*definition]["description"].as_str().unwrap_or_default();
+                assert!(
+                    def_text.contains("UNSUPPORTED_OPERATION") && def_text.contains(variant),
+                    "changes_apply: {definition} note omits v1.2 variant {variant}: {def_text:?}"
+                );
             }
         }
+        for tool in ["changes_validate", "proposal_create"] {
+            let spec = find(&tools_for(Scope::Workspace), tool).expect("tool");
+            assert!(spec.description.contains("changes_apply"), "{tool} should reference changes_apply schema");
+        }
+    }
+
+    #[test]
+    fn tools_list_payload_and_dataset_edit_schema_stay_compact() {
+        let mut sizes: Vec<(&str, usize)> = tools_for(Scope::Workspace)
+            .iter()
+            .map(|t| (t.name, serde_json::to_string(&t.to_mcp()).expect("serialize tool").len()))
+            .collect();
+        sizes.sort_by(|a, b| b.1.cmp(&a.1));
+        let apply = schema_change_set();
+        let mut def_sizes: Vec<(String, usize)> = apply["definitions"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::to_string(v).unwrap().len()))
+            .collect();
+        def_sizes.sort_by(|a, b| b.1.cmp(&a.1));
+        let tools: Vec<Value> = tools_for(Scope::Workspace)
+            .iter()
+            .map(|t| {
+                let mut m = t.to_mcp();
+                m["inputSchema"]["properties"]["background"] = json!({"type":"boolean","description":"Run headless."});
+                m
+            })
+            .collect();
+        let total_bytes = serde_json::to_string(&json!({"jsonrpc":"2.0","id":2,"result":{"tools":tools}}))
+            .expect("serialize tools/list")
+            .len();
+        // Budget allows strict JSON Schema (`type` and nullable `null` preserved on all definitions + full DataTransform
+        // variants in `figure_dataset_edit`). The reply a client actually gets is bounded in
+        // `mcp::tests::tools_list_reply_sizes_stay_within_budget`.
+        assert!(
+            total_bytes < 145_000,
+            "live tools/list payload exceeded compact budget: {total_bytes} bytes; top tools: {:?}; top defs in changes_apply: {:?}",
+            &sizes[..5.min(sizes.len())],
+            &def_sizes[..15.min(def_sizes.len())]
+        );
+        let dataset_schema = schema_dataset_edit();
+        let dataset_bytes = serde_json::to_string(&dataset_schema).expect("serialize dataset schema").len();
+        assert!(
+            dataset_bytes < 4_000,
+            "figure_dataset_edit schema leaked unused definitions: {dataset_bytes} bytes"
+        );
     }
 
     #[test]

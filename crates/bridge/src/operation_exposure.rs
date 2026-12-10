@@ -256,15 +256,22 @@ mod tests {
         }
     }
 
-    /// The `op` tags of the `Operation` options of a change set schema (root `definitions`).
+    /// The `op` tags of the `Operation` options of a change set schema (either full `definitions.Operation.oneOf`
+    /// or compact `operations.items.properties.op.enum` at root or under `change_set`).
     fn schema_tags(schema: &Value) -> BTreeSet<String> {
-        schema["definitions"]["Operation"]["oneOf"]
-            .as_array()
-            .expect("the Operation options")
-            .iter()
-            .flat_map(|option| option["properties"]["op"]["enum"].as_array().cloned().unwrap_or_default())
-            .filter_map(|tag| tag.as_str().map(str::to_owned))
-            .collect()
+        if let Some(options) = schema.pointer("/definitions/Operation/oneOf").and_then(Value::as_array) {
+            return options
+                .iter()
+                .flat_map(|option| option["properties"]["op"]["enum"].as_array().cloned().unwrap_or_default())
+                .filter_map(|tag| tag.as_str().map(str::to_owned))
+                .collect();
+        }
+        let compact_enum = schema
+            .pointer("/properties/operations/items/properties/op/enum")
+            .or_else(|| schema.pointer("/properties/change_set/properties/operations/items/properties/op/enum"))
+            .and_then(Value::as_array)
+            .expect("the Operation options or compact op enum");
+        compact_enum.iter().filter_map(|tag| tag.as_str().map(str::to_owned)).collect()
     }
 
     fn tool_schema(name: &str) -> Value {
@@ -320,13 +327,12 @@ mod tests {
 
     #[test]
     fn workbook_dimensions_are_exposed_in_change_schemas() {
-        for tool in ["changes_validate", "changes_apply"] {
-            let schema = tool_schema(tool);
-            let edits = schema["definitions"]["OfficeEdit"]["oneOf"].as_array().unwrap();
-            for action in ["column_width", "row_height", "cell_format", "cell_indent", "cell_underline", "freeze_panes", "insert_rows", "delete_rows", "insert_columns", "delete_columns", "insert_cells", "delete_cells", "set_auto_filter", "apply_filter", "clear_filter", "reapply_filter", "set_sheet_view", "set_window_split", "paint_formats", "apply_cell_style", "add_cell_style", "edit_cell_style", "delete_cell_style", "rename_cell_style", "create_table", "resize_table", "set_table_style", "set_table_totals_row", "set_table_total", "rename_table", "convert_table_to_range", "replace_text", "set_table_header_row", "set_table_filter_button", "set_table_calculated_column"] {
-                assert!(edits.iter().any(|edit| edit["properties"]["action"]["enum"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == action))), "{tool} is missing {action}");
-            }
+        let schema = tool_schema("changes_apply");
+        let edits = schema["definitions"]["OfficeEdit"]["oneOf"].as_array().unwrap();
+        for action in ["column_width", "row_height", "cell_format", "cell_indent", "cell_underline", "freeze_panes", "insert_rows", "delete_rows", "insert_columns", "delete_columns", "insert_cells", "delete_cells", "set_auto_filter", "apply_filter", "clear_filter", "reapply_filter", "set_sheet_view", "set_window_split", "paint_formats", "apply_cell_style", "add_cell_style", "edit_cell_style", "delete_cell_style", "rename_cell_style", "create_table", "resize_table", "set_table_style", "set_table_totals_row", "set_table_total", "rename_table", "convert_table_to_range", "replace_text", "set_table_header_row", "set_table_filter_button", "set_table_calculated_column"] {
+            assert!(edits.iter().any(|edit| edit["properties"]["action"]["enum"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == action))), "changes_apply is missing {action}");
         }
+        assert!(schema_tags(&tool_schema("changes_validate")).contains("edit_office_object"));
     }
 
     #[test]

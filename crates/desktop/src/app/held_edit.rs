@@ -114,13 +114,11 @@ impl DesktopApp {
 
     pub(super) fn confirm_held_edit_retry(&mut self, held_id: &str) {
         let Some(index) = self.held_edits.iter().position(|held| held.id == held_id && held.state == HeldEditState::Ready) else { return };
-        let Some((active, artifact, context)) = self.active.as_ref().zip(self.artifact.as_ref()).zip(self.context.as_ref())
-            .map(|((active, artifact), context)| (active, artifact, context)) else { return };
+        let Some(revision) = self.context.as_ref().filter(|_| self.active.is_some() && self.artifact.is_some()).map(|context| context.revision)
+        else { return };
         let held = self.held_edits[index].clone();
-        let synced = active.id == held.apply.artifact_id && artifact.id == active.id && context.artifact_id == active.id
-            && active.revision == artifact.revision && artifact.revision == context.revision
-            && held.checked_revision == Some(context.revision);
-        let base_still_current = held.retry_same_request || held.apply.base_revision == context.revision;
+        let synced = self.synced_revision(&held.apply.artifact_id).is_some_and(|synced| held.checked_revision == Some(synced));
+        let base_still_current = held.retry_same_request || held.apply.base_revision == revision;
         if !synced || !base_still_current || self.has_reservation_for_nodes(&held.nodes) {
             if let Some(held) = self.held_edits.get_mut(index) {
                 held.state = HeldEditState::NeedsReview;
@@ -139,10 +137,10 @@ impl DesktopApp {
 
         let mut apply = held.apply.clone();
         if !held.retry_same_request {
-            if apply.base_revision != context.revision {
+            if apply.base_revision != revision {
                 apply.request_id = new_id();
             }
-            apply.base_revision = context.revision;
+            apply.base_revision = revision;
         }
         apply.retryable = false;
         apply.held_edit_id = Some(held_id.to_owned());
@@ -220,10 +218,8 @@ impl DesktopApp {
             active.id == context.artifact_id && active.revision == context.revision
                 && self.reservations_for.as_deref() == Some(active.id.as_str())
         });
-        let document_synced = self.active.as_ref().zip(self.artifact.as_ref()).zip(self.context.as_ref()).is_some_and(|((active, artifact), context)| {
-            active.id == artifact.id && artifact.id == context.artifact_id
-                && active.revision == artifact.revision && artifact.revision == context.revision
-                && self.reservations_for.as_deref() == Some(active.id.as_str())
+        let document_synced = self.active.as_ref().is_some_and(|active| {
+            self.synced_revision(&active.id).is_some() && self.reservations_for.as_deref() == Some(active.id.as_str())
         });
         let revision = self.context.as_ref().map(|context| context.revision);
         let reserved_nodes: BTreeSet<String> = self.reservations.iter().flat_map(|reservation| reservation.node_ids.iter().cloned())

@@ -129,12 +129,21 @@ pub fn qname(xml: &[u8], start: usize) -> DltResult<String> {
 
 /// True for an empty element (`<x .../>`), where the start tag is the whole element.
 pub fn is_self_closing(xml: &[u8], element: &Range<usize>) -> DltResult<bool> {
+    if element.start >= element.end || element.end > xml.len() {
+        return Err(malformed("element byte range is out of bounds"));
+    }
     Ok(start_tag_end(xml, element.start)? == element.end)
 }
 
 /// Byte range of the element content between the start and end tags, or `None` when it is empty.
 pub fn content_range(xml: &[u8], element: &Range<usize>) -> DltResult<Option<Range<usize>>> {
+    if element.start >= element.end || element.end > xml.len() {
+        return Err(malformed("element byte range is out of bounds"));
+    }
     let tag_end = start_tag_end(xml, element.start)?;
+    if tag_end > element.end {
+        return Err(malformed("start tag extends past element range"));
+    }
     if tag_end == element.end {
         return Ok(None);
     }
@@ -189,46 +198,34 @@ pub fn attr_value_range(xml: &[u8], start: usize, name: &str) -> DltResult<Optio
     }
 }
 
+/// Whether XML 1.0 can represent `ch` (the `Char` production). The one table is `designllm_contracts::xml_escape`, which
+/// the writers that do not depend on this crate (SVG, chart XML) use too.
+pub use designllm_contracts::xml_escape::is_xml_char;
+
+/// The error for a character XML 1.0 cannot represent.
+fn unwritable(ch: char) -> DltError {
+    malformed(format!("character U+{:04X} cannot be written to XML", ch as u32))
+}
+
 /// Rejects characters that XML 1.0 cannot represent.
 pub fn check_xml_chars(text: &str) -> DltResult<()> {
-    for ch in text.chars() {
-        let code = ch as u32;
-        let allowed = matches!(code, 0x9 | 0xA | 0xD | 0x20..=0xD7FF | 0xE000..=0xFFFD | 0x10000..=0x10FFFF);
-        if !allowed {
-            return Err(malformed(format!("character U+{code:04X} cannot be written to XML")));
-        }
-    }
-    Ok(())
+    designllm_contracts::xml_escape::first_invalid_char(text).map_or(Ok(()), |ch| Err(unwritable(ch)))
 }
 
 /// Escapes text content. Carriage returns are written as `&#13;` so they survive line-end normalization.
 pub fn escape_text(text: &str) -> DltResult<String> {
-    check_xml_chars(text)?;
-    Ok(text
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('\r', "&#13;"))
+    designllm_contracts::xml_escape::escape_text(text).map_err(unwritable)
 }
 
 /// Escapes an attribute value for double-quoted output. Whitespace controls are written as character
 /// references so attribute-value normalization cannot change them.
 pub fn escape_attr(value: &str) -> DltResult<String> {
-    escape_attr_quoted(value, b'"')
+    designllm_contracts::xml_escape::escape_attr(value).map_err(unwritable)
 }
 
 /// `escape_attr` for a value inside `quote` quotes: in single quotes `'` is escaped as well.
 fn escape_attr_quoted(value: &str, quote: u8) -> DltResult<String> {
-    check_xml_chars(value)?;
-    let escaped = value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\n', "&#10;")
-        .replace('\r', "&#13;")
-        .replace('\t', "&#9;");
-    Ok(if quote == b'\'' { escaped.replace('\'', "&apos;") } else { escaped })
+    designllm_contracts::xml_escape::escape_attr_quoted(value, char::from(quote)).map_err(unwritable)
 }
 
 /// Sets attribute `name` on the element at `element`, keeping the quotes the attribute has. Inserts the attribute,
@@ -274,6 +271,9 @@ pub fn insert_child(xml: &[u8], parent: &Range<usize>, before: Option<usize>, fr
 fn expand_empty(xml: &[u8], element: &Range<usize>, body: &str) -> DltResult<Splice> {
     if !is_self_closing(xml, element)? {
         return Err(malformed("expand_empty called on a non-empty element"));
+    }
+    if element.end < element.start.saturating_add(2) || &xml[element.end - 2..element.end] != b"/>" {
+        return Err(malformed("self-closing element does not end with '/>'"));
     }
     let name = qname(xml, element.start)?;
     let head_end = element.end - 2;

@@ -55,16 +55,19 @@ impl JobSupervisor {
         }
     }
 
-    fn acquire_slot(&self, max: usize) {
+    fn acquire_slot(&self, max: usize) -> SlotGuard<'_> {
         let mut used = lock(&self.slots_used);
         while *used >= max {
             used = self.slots_freed.wait(used).unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *used += 1;
+        SlotGuard { jobs: self }
     }
 
     fn release_slot(&self) {
-        *lock(&self.slots_used) -= 1;
+        let mut used = lock(&self.slots_used);
+        *used = used.saturating_sub(1);
+        drop(used);
         self.slots_freed.notify_one();
     }
 
@@ -126,11 +129,22 @@ impl JobSupervisor {
     pub(crate) fn owns_pid(&self, pid: u32) -> DltResult<bool> {
         let watches: Vec<JobWatch> = lock(&self.live).iter().map(|(_, watch)| watch.clone()).collect();
         for watch in watches {
-            if watch.process_ids()?.contains(&pid) {
+            if watch.contains_pid(pid)? {
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+}
+
+/// Releases one parallel job slot on drop, even if the runner unwinds (`BUG-02`).
+struct SlotGuard<'a> {
+    jobs: &'a JobSupervisor,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        self.jobs.release_slot();
     }
 }
 
@@ -157,7 +171,7 @@ pub(crate) fn recover(shared: &std::sync::Arc<Shared>) {
             ErrorCode::Internal,
             "host_restarted: the host stopped before this job finished. Use job.resume to start a new attempt.",
         );
-        let _ = shared.core_call(|ws| ws.set_job_status(&job_ref, JobStatus::Failed, Some(error)));
+        let _ = shared.try_core_call(|ws| ws.set_job_status(&job_ref, JobStatus::Failed, Some(error)));
     }
 }
 
@@ -184,7 +198,7 @@ pub(crate) fn sweep(shared: &std::sync::Arc<Shared>) {
 pub(crate) fn stop_all(shared: &std::sync::Arc<Shared>) -> Vec<String> {
     let mut canceled = Vec::new();
     for job in active_jobs(shared).unwrap_or_default() {
-        if shared.core_call(|ws| ws.cancel_job(&job.id)).is_ok() {
+        if shared.try_core_call(|ws| ws.cancel_job(&job.id)).is_ok_and(|res| res.is_ok()) {
             canceled.push(job.id.clone());
         }
     }
@@ -197,7 +211,7 @@ pub(crate) fn stop_all(shared: &std::sync::Arc<Shared>) -> Vec<String> {
 /// Core job list. An unsupported query means the core has no job model yet, so no job can be active.
 /// Any other failure makes the caller treat the state as unknown.
 fn active_jobs(shared: &std::sync::Arc<Shared>) -> DltResult<Vec<Job>> {
-    match shared.core_call(|ws| ws.active_jobs()) {
+    match shared.try_core_call(|ws| ws.active_jobs())? {
         Ok(jobs) => Ok(jobs),
         Err(e) if e.code == ErrorCode::UnsupportedOperation => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -216,24 +230,25 @@ fn spawn_runner(shared: &std::sync::Arc<Shared>, job: JobRef) {
         .spawn(move || run_attempt(shared_for_thread, job_for_thread));
     if let Err(e) = spawned {
         let error = DltError::new(ErrorCode::Io, format!("cannot start the job runner thread: {e}"));
-        let _ = shared.core_call(|ws| ws.set_job_status(&job, JobStatus::Failed, Some(error)));
+        let _ = shared.try_core_call(|ws| ws.set_job_status(&job, JobStatus::Failed, Some(error)));
     }
 }
 
 /// Runner thread: waits for a parallel slot, then runs the attempt.
 fn run_attempt(shared: std::sync::Arc<Shared>, job: JobRef) {
-    shared.jobs.acquire_slot(shared.options.max_parallel_jobs.max(1));
-    let outcome = launch_and_wait(&shared, &job);
-    shared.jobs.release_slot();
+    let outcome = {
+        let _slot = shared.jobs.acquire_slot(shared.options.max_parallel_jobs.max(1));
+        launch_and_wait(&shared, &job)
+    };
     if let Err(error) = outcome {
-        let _ = shared.core_call(|ws| ws.set_job_status(&job, JobStatus::Failed, Some(error)));
+        let _ = shared.try_core_call(|ws| ws.set_job_status(&job, JobStatus::Failed, Some(error)));
     }
 }
 
 /// Starts the runtime for one attempt and reports its lifecycle to the core. Returns the error that should
 /// fail the job. A canceled or superseded attempt returns Ok: the core already holds the final state.
 fn launch_and_wait(shared: &std::sync::Arc<Shared>, job: &JobRef) -> Result<(), DltError> {
-    let job_context = shared.core_call(|ws| -> DltResult<Option<(JobStartRequest, ArtifactKind, String)>> {
+    let job_context = shared.try_core_call(|ws| -> DltResult<Option<(JobStartRequest, ArtifactKind, String)>> {
         let current = ws.job(&job.job_id)?;
         if current.attempt_id != job.attempt_id || current.status != JobStatus::Queued {
             return Ok(None);
@@ -242,7 +257,7 @@ fn launch_and_wait(shared: &std::sync::Arc<Shared>, job: &JobRef) -> Result<(), 
         let artifact_kind = ws.artifact_kind(&request.artifact_id)?;
         let title = ws.artifact_title(&request.artifact_id)?;
         Ok(Some((request, artifact_kind, title)))
-    })?;
+    })??;
     let Some((request, artifact_kind, title)) = job_context else {
         return Ok(());
     };
@@ -252,10 +267,10 @@ fn launch_and_wait(shared: &std::sync::Arc<Shared>, job: &JobRef) -> Result<(), 
         let root = designllm_contracts::local_path::local_app_data_dir()
             .ok_or_else(|| DltError::invalid("the local application data folder (LOCALAPPDATA or HOME) is required for Claude serialization"))?;
         let path = root.join("DesignLLMTool").join("runtime-locks").join("claude.lock");
-        let lease = crate::provider::acquire(&path, || shared.core_call(|ws| {
+        let lease = crate::provider::acquire(&path, || shared.try_core_call(|ws| {
             let current = ws.job(&job.job_id)?;
             Ok(current.attempt_id == job.attempt_id && current.status == JobStatus::Queued)
-        }))?;
+        })?)?;
         let Some(lease) = lease else { return Ok(()); };
         Some(lease)
     } else { None };
@@ -270,6 +285,7 @@ fn launch_and_wait(shared: &std::sync::Arc<Shared>, job: &JobRef) -> Result<(), 
     let design_guidance = designllm_bridge::manual::job_design_guidance(artifact_kind, &format!("{title}\n{}", request.prompt));
     let spec = LaunchSpec {
         job: job.clone(),
+        artifact_kind,
         request,
         workspace_root: shared.root.clone(),
         mcp: McpCommand::for_job(&program, &shared.root, job),
@@ -283,7 +299,7 @@ fn launch_and_wait(shared: &std::sync::Arc<Shared>, job: &JobRef) -> Result<(), 
     })?;
     shared.jobs.register(job, &attempt);
 
-    if shared.core_call(|ws| ws.set_job_status(job, JobStatus::Running, None)).is_err() {
+    if shared.try_core_call(|ws| ws.set_job_status(job, JobStatus::Running, None)).and_then(|r| r).is_err() {
         // Canceled or superseded while starting: the core refused the transition, so the process must not run.
         let _ = attempt.kill_tree();
         shared.jobs.unregister(job);
@@ -309,6 +325,8 @@ fn settle(attempt: &Attempt, outcome: WaitOutcome, shared: &std::sync::Arc<Share
     match outcome {
         WaitOutcome::TimedOut => {
             let _ = attempt.kill_tree();
+            // Reap the killed process so Unix does not accumulate zombies and pipes reach EOF before audit finishes.
+            let _ = attempt.wait_timeout(std::time::Duration::from_secs(5));
             if let Some(violation) = violation {
                 return Err(violation);
             }
@@ -327,8 +345,8 @@ fn settle(attempt: &Attempt, outcome: WaitOutcome, shared: &std::sync::Arc<Share
                 return Ok(());
             }
             if code == 0 {
-                shared.core_call(|ws| ws.set_job_status(job, JobStatus::Validating, None))?;
-                shared.core_call(|ws| ws.set_job_status(job, JobStatus::Completed, None))?;
+                shared.try_core_call(|ws| ws.set_job_status(job, JobStatus::Validating, None))??;
+                shared.try_core_call(|ws| ws.set_job_status(job, JobStatus::Completed, None))??;
                 return Ok(());
             }
             let tail: Vec<String> = {

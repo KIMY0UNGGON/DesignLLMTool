@@ -958,7 +958,7 @@ fn update_figure_link(
 /// Reads the PNG that a figure link names. The store must hold it as `image/png`, its bytes must hash to
 /// `render_hash`, and the bytes must start with the PNG signature.
 fn read_render(render_hash: &str, assets: &dyn AssetStore) -> DltResult<(AssetRef, Vec<u8>)> {
-    if !is_lowercase_sha256(render_hash) {
+    if !designllm_contracts::is_sha256_hex(render_hash) {
         return Err(invalid(format!("render hash {render_hash:?} is not a lowercase SHA-256 hex digest")));
     }
     let asset = assets.lookup(render_hash)?;
@@ -973,10 +973,6 @@ fn read_render(render_hash: &str, assets: &dyn AssetStore) -> DltResult<(AssetRe
         return Err(invalid(format!("render {render_hash} does not start with the PNG signature")));
     }
     Ok((asset, bytes))
-}
-
-fn is_lowercase_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The shared PNG rule (`media_header::png_size`), and both sizes at most 2^31 - 1 as the PNG format allows.

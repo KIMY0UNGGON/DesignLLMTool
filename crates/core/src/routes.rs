@@ -536,7 +536,8 @@ impl Workspace {
             return Err(invalid("that drawing is not a chart the renderer draws"));
         };
         let bytes = self.renderer.encode_region(&scene, "png", &req.profile, None, &assets)?.bytes;
-        let asset = assets.put(&bytes, "image/png")?;
+        let asset = AssetRef { sha256: sha256(&bytes), mime: "image/png".into(), bytes: bytes.len() as u64 };
+        self.renders.put_preview(&asset, Arc::new(bytes));
         to_value(&ChartImage { revision: artifact.revision, asset })
     }
 
@@ -636,7 +637,7 @@ impl Workspace {
         set.extend(self.renders.previews_of(&row.artifact_id));
         if attempt_id == row.current_attempt {
             let attempt = JobRef { job_id: row.job_id.clone(), attempt_id: attempt_id.to_string() };
-            if store::check_job_write(&self.conn, &attempt, &row.artifact_id, &BTreeSet::new()).is_ok() {
+            if crate::jobs::check_job_write(&self.conn, &attempt, &row.artifact_id, &BTreeSet::new()).is_ok() {
                 if let Some(previews) = self.job_template_previews.get(&(row.job_id.clone(), attempt_id.to_string())) { set.extend(previews.keys().cloned()); }
             }
         }
@@ -890,7 +891,7 @@ impl Workspace {
                 reference.figure_id == p.figure_id && reference.figure_revision == p.figure_revision
             });
             if !approved { return Err(invalid("figure revision is outside this job's declared figure_refs")); }
-            store::check_job_write(&self.conn, job, &row.artifact_id, &BTreeSet::new())?;
+            crate::jobs::check_job_write(&self.conn, job, &row.artifact_id, &BTreeSet::new())?;
             Some(row.artifact_id)
         } else { None };
         let (row, engine, artifact, _) = self.load_revision(&p.figure_id, Some(p.figure_revision))?;
@@ -915,7 +916,7 @@ impl Workspace {
         let asset = self.base.get_ref(&hash).unwrap_or(AssetRef { sha256: hash.clone(), mime: out.mime.clone(), bytes: out.bytes.len() as u64 });
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
         if let (Some(job), Some(artifact_id)) = (job, job_artifact_id.as_deref()) {
-            store::check_job_write(&tx, job, artifact_id, &BTreeSet::new())?;
+            crate::jobs::check_job_write(&tx, job, artifact_id, &BTreeSet::new())?;
         }
         store::insert_assets(&tx, std::slice::from_ref(&asset), "figure_render")?;
         tx.execute(

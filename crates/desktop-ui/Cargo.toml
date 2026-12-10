@@ -9,7 +9,9 @@ publish = false
 designllm-contracts.workspace = true
 designllm-render.workspace = true
 # The egui that eframe 0.33.3 (crates/desktop) uses. eframe enables egui with default-features = false, bytemuck and
-# default_fonts; the same features here keep the desktop build's egui features unchanged.
+# default_fonts; the same features here keep the desktop build's egui features unchanged. Pretendard is loaded at runtime
+# from `assets/fonts` (`BUILD-03`); `default_fonts` stays as the symbol/emoji fallback (egui's submenu arrow U+23F5 and
+# emoji are not in Pretendard) and as the only faces when the font folder is missing.
 egui = { version = "=0.33.3", default-features = false, features = ["bytemuck", "default_fonts"] }
 serde.workspace = true
 serde_json.workspace = true

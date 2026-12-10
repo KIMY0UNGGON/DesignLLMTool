@@ -12,11 +12,10 @@
 //! inserted next to, and the table grows by that width; deleting a column shrinks the table by the deleted width; rows
 //! keep the table width.
 use super::*;
-use super::table_edit::{control, encode, groups, table, CellRecords};
+use super::table_edit::{cell_header, commit_section, control, end, finish, groups, section, table, write_paragraph, CellRecords, Rewrite};
 use inspect::{RecNode, Record};
 use rhwp::model::{control::Control, table::{Cell, Table}};
 use std::collections::BTreeMap;
-use std::io::{Cursor, Write};
 
 /// One structural edit. Indices are zero-based; `count` is the number of rows or columns.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -322,52 +321,8 @@ fn fill_new_cells(core: &mut Core, (s, p, c): (usize, usize, usize), edit: Edit,
     Ok(())
 }
 
-/// End (exclusive) of a record and its children.
-fn end(node: &RecNode) -> usize {
-    node.children.last().map_or(node.index + 1, end)
-}
-
-/// Writes one cell paragraph: its original header and records, with the line segments that rhwp produced.
-fn write_paragraph(result: &mut Vec<Record>, sr: &[Record], dst: &[Record], sp: &RecNode, gp: &RecNode) -> DltResult<()> {
-    let mut header = sr[sp.index].clone();
-    let gh = &dst[gp.index].payload;
-    if header.payload.len() < 18 || gh.len() < 18 {
-        return Err(bad("short paragraph header"));
-    }
-    header.payload[3] = (header.payload[3] & 127) | (gh[3] & 128);
-    header.payload[16..18].copy_from_slice(&gh[16..18]);
-    result.push(header);
-    let seg = gp.children.iter().find(|n| dst[n.index].tag == inspect::TAG_PARA_LINE_SEG);
-    let mut written = false;
-    for n in &sp.children {
-        if sr[n.index].tag == inspect::TAG_PARA_LINE_SEG {
-            if let Some(seg) = seg {
-                result.extend_from_slice(&dst[seg.index..end(seg)]);
-                written = true;
-            }
-        } else {
-            result.extend_from_slice(&sr[n.index..end(n)]);
-        }
-    }
-    if !written {
-        if let Some(seg) = seg {
-            result.extend_from_slice(&dst[seg.index..end(seg)]);
-        }
-    }
-    Ok(())
-}
-
-/// The result of a structural edit: the section stream written into the file, the edited model, and the ID remapping of
-/// the table's cells (old cell index to new cell index, and old (cell, paragraph) to new (cell, paragraph)).
-pub(super) struct Structure {
-    pub(super) bytes: Vec<u8>,
-    pub(super) core: Core,
-    pub(super) cell_ids: BTreeMap<usize, usize>,
-    pub(super) para_ids: BTreeMap<(usize, usize), (usize, usize)>,
-}
-
 /// Applies a structural edit to the table at `loc` (section, paragraph, control) of the HWP file `source`.
-pub(super) fn edit_structure(source: Vec<u8>, loc: (usize, usize, usize), edit: Edit) -> DltResult<Structure> {
+pub(super) fn edit_structure(source: Vec<u8>, loc: (usize, usize, usize), edit: Edit) -> DltResult<Rewrite> {
     let (s, p, c) = loc;
     let original = inspect::open(&source).map_err(bad)?;
     let mut core = edit::open_core(&source)?;
@@ -391,8 +346,8 @@ pub(super) fn edit_structure(source: Vec<u8>, loc: (usize, usize, usize), edit: 
     let serialized = rhwp::serializer::serialize_hwp_with_report(core.document()).map_err(|e| bad(e.to_string()))?;
     let generated = inspect::open(&serialized.into_bytes()).map_err(bad)?;
     let path = format!("/BodyText/Section{s}");
-    let sr = original.records.get(&path).ok_or_else(|| bad("missing section"))?;
-    let dst = generated.records.get(&path).ok_or_else(|| bad("missing generated section"))?;
+    let sr = section(&original, &path)?;
+    let dst = section(&generated, &path)?;
     let ot = inspect::build_tree(sr).map_err(bad)?;
     let nt = inspect::build_tree(dst).map_err(bad)?;
     let host = ot.get(p).ok_or_else(|| bad("missing host paragraph"))?;
@@ -430,22 +385,7 @@ pub(super) fn edit_structure(source: Vec<u8>, loc: (usize, usize, usize), edit: 
         write_line_segments(&mut result, dst, nhost);
     }
     result.extend_from_slice(&sr[end(host)..]);
-
-    let mut cfb = cfb::CompoundFile::open(Cursor::new(source))?;
-    let section = encode(&result, original.header.compressed())?;
-    cfb.create_stream(&path)?.write_all(&section)?;
-    cfb.flush()?;
-    let bytes = cfb.into_inner().into_inner();
-
-    let parsed = inspect::open(&bytes).map_err(bad)?;
-    let existing_problems = inspect::section_consistency(sr);
-    if let Some(problem) = inspect::section_consistency(&parsed.records[&path]).into_iter().find(|p| !existing_problems.contains(p)) {
-        return Err(bad(problem));
-    }
-    let actual = view::inspect_view(&parsed).map_err(bad)?;
-    if let Some(diff) = view::first_difference(&view::rhwp_view(core.document()), &actual) {
-        return Err(bad(diff));
-    }
+    let bytes = commit_section(source, &path, sr, &result, original.header.compressed(), &core)?;
 
     let mut cell_ids = BTreeMap::new();
     let mut para_ids = BTreeMap::new();
@@ -457,7 +397,7 @@ pub(super) fn edit_structure(source: Vec<u8>, loc: (usize, usize, usize), edit: 
             }
         }
     }
-    Ok(Structure { bytes, core, cell_ids, para_ids })
+    Ok(Rewrite { bytes, core, original, cell_ids, para_ids })
 }
 
 /// The host paragraph's line segments as rhwp produced them (the table height changes with the rows).
@@ -489,19 +429,7 @@ fn write_table(
         match cell.old {
             Some(i) => {
                 let previous = olds.get(&(old.cells[i].row, old.cells[i].col)).ok_or_else(|| bad("missing original cell"))?;
-                let original = sr[previous.header.index].clone();
-                let g = &dst[generated.header.index].payload;
-                if original.payload.len() < 24 || g.len() < 24 || !generated.header.children.is_empty() || !previous.header.children.is_empty() {
-                    return Err(bad("unsupported cell header"));
-                }
-                let mut header = original.clone();
-                header.payload[0..2].copy_from_slice(&g[0..2]);
-                header.payload[8..24].copy_from_slice(&g[8..24]);
-                // The optional extension of the cell header may mirror the cell width.
-                if header.payload.len() >= 38 && g.len() >= 38 && original.payload[16..20] == original.payload[34..38] {
-                    header.payload[34..38].copy_from_slice(&g[16..20]);
-                }
-                result.push(header);
+                result.push(cell_header(sr, dst, Some(previous), generated)?);
                 if previous.paras.len() != generated.paras.len() {
                     return Err(bad("cell paragraph count changed"));
                 }
@@ -510,7 +438,7 @@ fn write_table(
                 }
             }
             None => {
-                result.push(dst[generated.header.index].clone());
+                result.push(cell_header(sr, dst, None, generated)?);
                 for gp in &generated.paras {
                     result.extend_from_slice(&dst[gp.index..end(gp)]);
                 }
@@ -522,59 +450,10 @@ fn write_table(
 
 /// Applies a structural edit as an engine change: the section is rewritten, the preview streams are refreshed, and the
 /// artifact is rebuilt from the new bytes, as the other table edits do.
-pub(super) fn apply(engine: &HwpEngine, a: &Artifact, mut ids: IdMap, id: &str, loc: (usize, usize, usize), edit: Edit, ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
-    let (s, p, c) = loc;
+pub(super) fn apply(engine: &HwpEngine, a: &Artifact, ids: IdMap, id: &str, loc: (usize, usize, usize), edit: Edit, ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
     let source = engine.encode_native(a, ctx)?.bytes;
-    let original = inspect::open(&source).map_err(bad)?;
-    let Structure { bytes, core, cell_ids, para_ids } = edit_structure(source, loc, edit)?;
-    ids.by_id.retain(|_, node| {
-        if !node.path.starts_with(&[s, p, c]) || node.path.len() < 4 {
-            return true;
-        }
-        let oi = node.path[3];
-        if node.path.len() == 4 {
-            if let Some(&ni) = cell_ids.get(&oi) {
-                node.path[3] = ni;
-                return true;
-            }
-        } else if let Some(&(ni, np)) = para_ids.get(&(oi, node.path[4])) {
-            node.path[3] = ni;
-            node.path[4] = np;
-            return true;
-        }
-        false
-    });
-    ids.rebuild();
-    let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes))?;
-    let projection = project::project(core.document(), Some(&ids), false, Assets::Store(ctx.assets))?;
-    if cfb.is_stream("/PrvText") {
-        let text: Vec<u8> = preview_text(&projection.document).encode_utf16().flat_map(u16::to_le_bytes).collect();
-        cfb.create_stream("/PrvText")?.write_all(&text)?;
-    }
-    let mut diagnostics = Vec::new();
-    if cfb.is_stream("/PrvImage") {
-        if let Some(image) = engine.preview_image(&projection.document, &original, ctx, &mut diagnostics)? {
-            cfb.create_stream("/PrvImage")?.write_all(&image)?;
-        } else {
-            cfb.remove_stream("/PrvImage")?;
-            diagnostics.push(diag("hwp_preview_image_removed", "The stale preview thumbnail was removed", false));
-        }
-    }
-    cfb.flush()?;
-    let bytes = cfb.into_inner().into_inner();
-    let mut next = engine.build(&bytes, &a.title, &a.origin, ctx.assets.put(&bytes, MIME_HWP)?, ctx)?;
-    next.id = a.id.clone();
-    next.revision = a.revision;
-    next.figure_links = a.figure_links.clone();
-    next.body = ArtifactBody::Flow(projection.document);
-    next.native.as_mut().unwrap().mappings = projection.ids.to_mappings();
-    let mut changed = changed_between(flow(a)?, flow(&next)?);
-    changed.push(id.into());
-    changed.sort();
-    changed.dedup();
-    Ok(PreparedChange { artifact: next, changed_ids: changed, diagnostics })
+    finish(engine, a, id, ids, loc, edit_structure(source, loc, edit)?, ctx)
 }
-
 
 #[cfg(test)]
 pub(crate) mod tests {

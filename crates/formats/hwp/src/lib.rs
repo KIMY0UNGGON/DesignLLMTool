@@ -15,6 +15,7 @@
 pub mod edit;
 pub mod guard;
 pub mod inspect;
+mod bin_data;
 mod compressed;
 mod lists;
 mod object_keep;
@@ -93,6 +94,8 @@ struct Session {
     ids: IdMap,
     body: FlowDocument,
     state: HwpState,
+    /// Pictures already stored by this session's projections.
+    pictures: bin_data::Memo,
 }
 
 fn state_of(artifact: &Artifact) -> DltResult<HwpState> {
@@ -331,7 +334,7 @@ impl HwpEngine {
                 let mut core = Core::new_empty();
                 core.set_document(doc);
                 let ids = IdMap::from_mappings(&native.mappings)?;
-                return Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state });
+                return Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state, pictures: Default::default() });
             }
         }
         let mut core = edit::open_core(&bytes)?;
@@ -339,7 +342,7 @@ impl HwpEngine {
         // Mappings describe the current state; replay only rebuilds the native model and plan.
         let ids = IdMap::from_mappings(&native.mappings)?;
         for e in &state.edits { edit::apply_native(&mut core, e, ctx.assets, &mut plan)?; }
-        Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state })
+        Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state, pictures: Default::default() })
     }
 
     /// Serialize the session's model and verify it against the original.
@@ -634,7 +637,19 @@ impl EngineAdapter for HwpEngine {
         }
     }
 
-    fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> { self.validate_inner(artifact, context) }
+    fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        let mut out = self.validate_inner(artifact, context);
+        if !out.iter().any(|d| d.blocking) {
+            if let Ok(doc) = flow(artifact) {
+                out.extend(designllm_quality::flow_quality_warnings(doc));
+            }
+        }
+        out
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        self.validate_inner(artifact, context).into_iter().filter(|d| d.blocking).collect()
+    }
 
     /// Flow content (text, atoms, structure, image bytes) plus the figure links: a link is a
     /// relation of the document (CONTRACTS.md §8), so changing it is a content change. Without
@@ -686,7 +701,7 @@ impl HwpEngine {
             for (id, loc) in tr.new_ids { changed.push(id.clone()); s.ids.insert(id, loc); }
             // The section of an inserted block changes its block list (`changed_between` keys a section by its setup only).
             if let Operation::InsertFlowBlock { section_id, .. } = op { if !changed.contains(section_id) { changed.push(section_id.clone()); } }
-            let proj = project::project(s.core.document(), Some(&s.ids), false, Assets::Store(context.assets))?;
+            let proj = project::project(s.core.document(), Some(&s.ids), false, Assets::Session(context.assets, &s.pictures))?;
             s.body = proj.document;
             s.ids = proj.ids;
             projected = Some(proj.diagnostics);

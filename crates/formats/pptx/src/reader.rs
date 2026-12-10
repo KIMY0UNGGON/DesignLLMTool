@@ -658,7 +658,7 @@ fn read_slide(
                 sc.part.push_region(&anchor, node);
                 // A group and a non-straight connector stay opaque, and are drawn from their preserved XML.
                 if is_el(node, NS_P, "grpSp") {
-                    group_items(env, &page_id, part, xml, offset, rels, node, Xf::IDENTITY, last_node.clone(), "group", &mut graphics_notes, &mut display);
+                    group_items(env, &page_id, part, xml, offset, rels, node, Xf::IDENTITY, last_node.clone(), "group", 0, &mut graphics_notes, &mut display);
                 }
                 if is_el(node, NS_P, "cxnSp") {
                     display.extend(elbow_connector_item(env, &page_id, "connector", node, Xf::IDENTITY, last_node.clone()));
@@ -1510,7 +1510,7 @@ fn part_graphics(
             None
         };
         if is_el(node, NS_P, "grpSp") {
-            group_items(env, page_id, part, xml, offset, rels, node, Xf::IDENTITY, None, origin, notes, &mut items);
+            group_items(env, page_id, part, xml, offset, rels, node, Xf::IDENTITY, None, origin, 0, notes, &mut items);
         }
         if read.is_none() && is_el(node, NS_P, "cxnSp") {
             items.extend(elbow_connector_item(env, page_id, origin, node, Xf::IDENTITY, None));
@@ -1574,10 +1574,15 @@ fn group_transform(group: XNode<'_, '_>, notes: &mut Vec<String>) -> Option<Xf> 
     Some(Xf { sx, sy, tx: x as f64 - ch_x as f64 * sx, ty: y as f64 - ch_y as f64 * sy })
 }
 
+/// Group shapes nested deeper than this are not drawn. Real decks nest a handful of levels; the limit keeps a crafted
+/// file from exhausting the stack, since each level is one call of `group_items`.
+const MAX_GROUP_DEPTH: usize = 64;
+
 /// The display-only drawing of the children of a group shape (`p:grpSp`), placed by the group's transform. `parent` maps
 /// the group's own parent space onto the slide. The children are drawn after the node `after`. They are read against a
 /// scratch part, so their regions and diagnostics are dropped; the group itself stays opaque in the file, and its
-/// display items are never written back. Nested groups are drawn the same way.
+/// display items are never written back. Nested groups are drawn the same way, up to `MAX_GROUP_DEPTH` levels (`depth`
+/// counts the groups around this one); deeper ones stay opaque and undrawn, and `notes` records that.
 #[allow(clippy::too_many_arguments)]
 fn group_items(
     env: &Env<'_>,
@@ -1590,9 +1595,14 @@ fn group_items(
     parent: Xf,
     after: Option<String>,
     origin: &str,
+    depth: usize,
     notes: &mut Vec<String>,
     out: &mut Vec<DisplayItem>,
 ) {
+    if depth >= MAX_GROUP_DEPTH {
+        notes.push("group_nesting_too_deep".into());
+        return;
+    }
     let Some(own) = group_transform(group, notes) else { return };
     let inner = parent.after(own);
     let mut scratch = PartCtx { part, xml, offset, regions: Vec::new(), diagnostics: Vec::new() };
@@ -1601,7 +1611,7 @@ fn group_items(
     let tree_anchor = format!("{origin}/p:grpSp[0]");
     for node in elements(group) {
         if is_el(node, NS_P, "grpSp") {
-            group_items(env, page_id, part, xml, offset, rels, node, inner, after.clone(), origin, notes, out);
+            group_items(env, page_id, part, xml, offset, rels, node, inner, after.clone(), origin, depth + 1, notes, out);
             continue;
         }
         let read = if is_el(node, NS_P, "sp") {
@@ -3062,5 +3072,30 @@ mod background_and_style_tests {
             assert_eq!(node.style.shadows.len(), 1);
             assert_eq!(node.kind, NodeKind::Rectangle);
         }
+    }
+
+    #[test]
+    fn deeply_nested_groups_are_drawn_to_the_depth_limit_without_exhausting_the_stack() {
+        let shape = |id: usize| {
+            format!(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="S{id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:sp>"#
+            )
+        };
+        let levels = 20_000;
+        let mut shapes = String::new();
+        for level in 0..levels {
+            shapes.push_str(&format!(r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="{}" name="G"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/>"#, 100_000 + level));
+            if level == 1 {
+                shapes.push_str(&shape(3));
+            }
+        }
+        shapes.push_str(&shape(2));
+        shapes.push_str(&"</p:grpSp>".repeat(levels));
+        let package = deck_with_slide("", &shapes, &[LAYOUT], None);
+        let page = first_page(&package);
+        let drawn = |id: &str| page.map.display.iter().any(|item| item.node.id.ends_with(&format!(":{id}")));
+        assert!(drawn("3"), "a shape in a shallow group is drawn");
+        assert!(!drawn("2"), "the shape below the depth limit is not drawn");
+        assert!(page.diagnostics.iter().any(|d| d.code == "PPTX_LAYOUT_GRAPHICS_NOT_DRAWN"));
     }
 }

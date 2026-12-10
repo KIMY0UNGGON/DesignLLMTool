@@ -571,13 +571,7 @@ impl DesktopApp {
         let accepted = |kind: ArtifactKind| {
             kind == ArtifactKind::Canvas || (link && matches!(kind, ArtifactKind::WebCode | ArtifactKind::Docx | ArtifactKind::Hwpx))
         };
-        if !accepted(active.kind)
-            || !accepted(artifact.kind)
-            || active.id != artifact.id
-            || artifact.id != context.artifact_id
-            || active.revision != artifact.revision
-            || artifact.revision != context.revision
-        {
+        if !accepted(active.kind) || !accepted(artifact.kind) || self.synced_revision(&active.id).is_none() {
             return Err("작업물 상태가 바뀌었습니다. 최신 내용을 다시 읽은 뒤 다시 시도해 주세요".into());
         }
         let default_intents = if link { commands::design_system_link_intents(artifact.kind) } else { intents(&[Intent::Design]) };
@@ -647,11 +641,10 @@ impl DesktopApp {
 
     pub(super) fn ensure_interaction_revision_matches_context(&self) -> Result<(), String> {
         let artifact = self.artifact.as_ref().ok_or("작업물을 아직 읽는 중입니다")?;
-        let context = self.context.as_ref().ok_or("작업물을 아직 읽는 중입니다")?;
-        if artifact.id != context.artifact_id
-            || self.active.as_ref().is_none_or(|active| active.id != artifact.id)
-            || artifact.revision != context.revision
-        {
+        if self.context.is_none() {
+            return Err("작업물을 아직 읽는 중입니다".into());
+        }
+        if self.synced_revision(&artifact.id).is_none() {
             return Err("작업물 상태가 바뀌었습니다. 최신 내용을 다시 불러온 뒤 다시 시도해 주세요".into());
         }
         Ok(())

@@ -1,36 +1,48 @@
-use designllm_contracts::WorkbookCell;
+use designllm_contracts::{DltResult, WorkbookCell};
 use designllm_package::{opc, Package};
 use roxmltree::{Document, Node};
 
-use crate::sheet;
+use crate::{invalid, sheet};
 
 pub(super) struct Colors {
     theme: Vec<Option<String>>,
     indexed: Vec<String>,
 }
 
-fn rgb(s: &str) -> Option<String> {
-    let s = s.strip_prefix('#').unwrap_or(s);
-    let s = if s.len() == 8 { &s[2..] } else { s };
-    (s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| format!("#{}", s.to_ascii_uppercase()))
+use designllm_contracts::color::{parse_argb, parse_hex, parse_rgb6, rgb_to_hex};
+
+/// `#RRGGBB` (upper case) of a colour attribute written `AARRGGBB` or `RRGGBB`, with or without `#`. Any other text,
+/// non-ASCII text included, gives None.
+pub(super) fn hex_of_argb(value: &str) -> Option<String> {
+    parse_argb(value.strip_prefix('#').unwrap_or(value)).map(rgb_to_hex)
 }
 
-fn tint(hex: &str, tint: f64) -> String {
-    if tint == 0.0 { return hex.to_owned(); }
-    let value = u32::from_str_radix(&hex[1..], 16).unwrap_or(0);
-    let (r, g, b) = (((value >> 16) & 255) as f64 / 255.0, ((value >> 8) & 255) as f64 / 255.0, (value & 255) as f64 / 255.0);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let d = max - min;
-    let l = (max + min) / 2.0;
-    let s = if d == 0.0 { 0.0 } else { d / (1.0 - (2.0 * l - 1.0).abs()) };
-    let h = if d == 0.0 { 0.0 } else if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+/// `RRGGBB` (upper case) of a colour given as `#RRGGBB` or `RRGGBB`.
+pub(super) fn rgb_of_hex(colour: &str) -> DltResult<String> {
+    let hex = colour.strip_prefix('#').unwrap_or(colour);
+    parse_rgb6(hex).map(|_| hex.to_ascii_uppercase()).ok_or_else(|| invalid("colours are #RRGGBB"))
+}
+
+/// Excel's tint of a colour (ECMA-376 §18.3.1.15): the HLS luminance moves toward black for a negative tint and toward
+/// white for a positive one; hue and saturation stay. The one tint of the crate: cell colours here and the cell style
+/// gallery (cell_styles.rs) both use it. The tint is clamped to -1..=1, and a non-finite tint is none.
+pub(super) fn excel_tint(rgb: [u8; 3], tint: f64) -> [u8; 3] {
+    use designllm_contracts::color::{hsl_to_rgb, rgb_of_unit, rgb_to_hsl, unit_rgb};
+    let tint = if tint.is_finite() { tint.clamp(-1.0, 1.0) } else { 0.0 };
+    if tint == 0.0 {
+        return rgb;
+    }
+    let [h, s, l] = rgb_to_hsl(unit_rgb(rgb));
     let l = if tint < 0.0 { l * (1.0 + tint) } else { l * (1.0 - tint) + tint }.clamp(0.0, 1.0);
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let x = c * (1.0 - (h.rem_euclid(2.0) - 1.0).abs());
-    let (r, g, b) = match h as u32 { 0 => (c, x, 0.0), 1 => (x, c, 0.0), 2 => (0.0, c, x), 3 => (0.0, x, c), 4 => (x, 0.0, c), _ => (c, 0.0, x) };
-    let m = l - c / 2.0;
-    format!("#{:02X}{:02X}{:02X}", ((r + m) * 255.0).round() as u8, ((g + m) * 255.0).round() as u8, ((b + m) * 255.0).round() as u8)
+    rgb_of_unit(hsl_to_rgb([h, s, l]))
+}
+
+/// `#RRGGBB` text tinted (`excel_tint`); text that is not a colour is kept as it is.
+fn tint(hex: &str, tint: f64) -> String {
+    match parse_hex(hex) {
+        Some(colour) if tint != 0.0 => rgb_to_hex(excel_tint(colour.rgb(), tint)),
+        _ => hex.to_owned(),
+    }
 }
 
 impl Colors {
@@ -39,15 +51,15 @@ impl Colors {
         let doc = package.part(&part).ok().and_then(|b| sheet::document(b).ok());
         let scheme = doc.as_ref().and_then(|d| d.descendants().find(|n| n.is_element() && n.tag_name().name() == "clrScheme"));
         let theme = ["lt1", "dk1", "lt2", "dk2", "accent1", "accent2", "accent3", "accent4", "accent5", "accent6", "hlink", "folHlink"].iter().map(|name| {
-            scheme.and_then(|n| n.children().find(|c| c.is_element() && c.tag_name().name() == *name)).and_then(|n| n.children().find(Node::is_element)).and_then(|n| n.attribute("lastClr").or_else(|| n.attribute("val"))).and_then(rgb)
+            scheme.and_then(|n| n.children().find(|c| c.is_element() && c.tag_name().name() == *name)).and_then(|n| n.children().find(Node::is_element)).and_then(|n| n.attribute("lastClr").or_else(|| n.attribute("val"))).and_then(hex_of_argb)
         }).collect();
-        let indexed = styles.and_then(|d| d.descendants().find(|n| n.is_element() && n.tag_name().name() == "indexedColors")).map(|n| n.children().filter(Node::is_element).map(|n| n.attribute("rgb").and_then(rgb).unwrap_or_else(|| "#000000".into())).collect()).unwrap_or_default();
+        let indexed = styles.and_then(|d| d.descendants().find(|n| n.is_element() && n.tag_name().name() == "indexedColors")).map(|n| n.children().filter(Node::is_element).map(|n| n.attribute("rgb").and_then(hex_of_argb).unwrap_or_else(|| "#000000".into())).collect()).unwrap_or_default();
         Self { theme, indexed }
     }
 
     fn resolve(&self, n: Node<'_, '_>) -> Option<String> {
-        let base = if let Some(value) = n.attribute("rgb") { rgb(value) } else if let Some(index) = n.attribute("theme").and_then(|v| v.parse::<usize>().ok()) { self.theme.get(index).cloned().flatten() } else if let Some(index) = n.attribute("indexed").and_then(|v| v.parse::<usize>().ok()) { self.indexed.get(index).cloned().or_else(|| (index < 64).then(|| ironcalc::base::colors::get_indexed_color(index as i32))) } else { None }?;
-        Some(tint(&base, n.attribute("tint").and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).unwrap_or(0.0).clamp(-1.0, 1.0)))
+        let base = if let Some(value) = n.attribute("rgb") { hex_of_argb(value) } else if let Some(index) = n.attribute("theme").and_then(|v| v.parse::<usize>().ok()) { self.theme.get(index).cloned().flatten() } else if let Some(index) = n.attribute("indexed").and_then(|v| v.parse::<usize>().ok()) { self.indexed.get(index).cloned().or_else(|| (index < 64).then(|| ironcalc::base::colors::get_indexed_color(index as i32))) } else { None }?;
+        Some(tint(&base, n.attribute("tint").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0)))
     }
 
     pub(super) fn apply(&self, root: Node<'_, '_>, xf: Option<Node<'_, '_>>, cell: &mut WorkbookCell) {
@@ -72,10 +84,24 @@ mod tests {
     use super::*;
     #[test]
     fn hsl_tints_and_rgb_alpha() {
-        assert_eq!(rgb("FF112233").as_deref(), Some("#112233"));
+        assert_eq!(hex_of_argb("FF112233").as_deref(), Some("#112233"));
         assert_eq!(tint("#000000", 0.5), "#808080");
         assert_eq!(tint("#FF0000", -0.5), "#800000");
         assert_eq!(tint("#FF0000", 0.5), "#FF8080");
+    }
+
+    /// Colour text from a file is checked as bytes before it is sliced: an 8-byte value that is not ASCII is no colour
+    /// (it used to panic on a char boundary).
+    #[test]
+    fn colour_text_that_is_not_hex_is_no_colour() {
+        assert_eq!(hex_of_argb("aBcDeF").as_deref(), Some("#ABCDEF"));
+        assert_eq!(hex_of_argb("#ff00ff").as_deref(), Some("#FF00FF"));
+        // "A\u{e9}23456" is eight bytes with a character across byte 2.
+        for value in ["A\u{e9}23456", "\u{e9}112233", "FF11223", "GG112233", ""] {
+            assert_eq!(hex_of_argb(value), None, "{value}");
+        }
+        assert_eq!(rgb_of_hex("#a1b2c3").unwrap(), "A1B2C3");
+        assert!(rgb_of_hex("\u{e9}1b2c").is_err() && rgb_of_hex("FFA1B2C3").is_err());
     }
 
     #[test]

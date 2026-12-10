@@ -16,7 +16,7 @@ pub fn lint_label(code: &str) -> Option<&'static str> {
         "OUT_OF_PAGE" => "페이지 밖",
         "TEMPLATE_FIT" => "템플릿 크기 맞지 않음",
         "TABLE_OVERFLOW" => "표가 본문보다 넓음",
-        // The design-quality warnings (contracts `design_quality`): non-blocking, shown on the node they name.
+        // The design-quality warnings (`designllm-quality`): non-blocking, shown on the node they name.
         "ICON_EMOJI" => "이모지를 아이콘으로 씀",
         "TEXT_PLACEHOLDER" => "자리표시 글",
         "TEXT_VAGUE_WORDING" => "빈 수사 문구",
@@ -39,6 +39,18 @@ pub fn lint_label(code: &str) -> Option<&'static str> {
         "CARD_NESTED" => "카드 안의 카드",
         "TEXT_EYEBROW" => "제목 위 꼬리표",
         "TEXT_SECTION_NUMBER" => "장식용 번호(01·02·03)",
+        "GRAY_ON_COLOR" => "유채색 배경 위 회색 글자",
+        "TYPE_HIERARCHY_FLAT" => "제목·본문 크기 차이 부족",
+        "TEXT_TINY" => "글자가 너무 작음",
+        "NODE_OVERLAP_TEXT" => "다른 요소가 글자를 가림",
+        "PADDING_CRAMPED" => "상자 안쪽 여백 부족",
+        "EDGE_FLUSH" => "페이지 가장자리에 너무 붙음",
+        "WHITESPACE_CROWDED" => "페이지 여백 부족",
+        "UNUSED_WAIVER" => "사용되지 않은 면제 규칙",
+        "FIGURE_CONTRAST_LOW" => "피규어 색상 대비 부족",
+        "SKIPPED_HEADING" => "제목 수준을 건너뜀",
+        "DOC_EXCESS_EMPTY_PARAGRAPHS" => "빈 단락이 연속으로 많음",
+        "DOC_TABLE_CELL_CROWDED" => "표 셀이 너무 좁고 과밀함",
         _ => return None,
     })
 }
@@ -58,7 +70,9 @@ mod tests {
             "TEXT_PLACEHOLDER", "TEXT_VAGUE_WORDING", "FILL_STOCK_GRADIENT", "SHADOW_HEAVY", "LAYOUT_REPEATED_CARDS", "LAYOUT_ALL_CENTERED",
             "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS", "COLOR_STOCK_DEFAULT", "ACCENT_BAR",
             "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
-            "SLIDE_TOPIC_TITLES",
+            "SLIDE_TOPIC_TITLES", "GRAY_ON_COLOR", "TYPE_HIERARCHY_FLAT", "TEXT_TINY", "NODE_OVERLAP_TEXT", "PADDING_CRAMPED",
+            "EDGE_FLUSH", "WHITESPACE_CROWDED", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
+            "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED",
         ] {
             assert_eq!(lint_label(code), rules[code]["label"].as_str(), "{code}");
         }

@@ -13,10 +13,22 @@ use crate::jobs::JobSupervisor;
 /// The application executable: `DesignLLMTool.exe` (`DesignLLMTool` on macOS and Linux), next to the running host executable.
 pub const APP_EXECUTABLE: &str = if cfg!(windows) { "DesignLLMTool.exe" } else { "DesignLLMTool" };
 
-/// Verifies a gui hello on `pipe`. `configured` lists extra executables allowed to hold the gui role (tests and
-/// development only; the product sets none). The refusal names the rule that failed.
-pub(crate) fn verify_gui_client(pipe: &Pipe, jobs: &JobSupervisor, configured: &[PathBuf]) -> DltResult<()> {
+/// Verifies a gui hello on `pipe`. Requires a matching per-host capability token (constant-time comparison), the
+/// application executable (or a configured test executable), and that the peer is not inside one of the host's jobs.
+pub(crate) fn verify_gui_client(
+    pipe: &Pipe,
+    jobs: &JobSupervisor,
+    configured: &[PathBuf],
+    expected_token: &str,
+    provided_token: Option<&str>,
+) -> DltResult<()> {
     let refuse = |why: String| DltError::invalid(format!("client_role gui is refused: {why}"));
+    let Some(provided) = provided_token else {
+        return Err(refuse("gui capability token is missing".into()));
+    };
+    if expected_token.is_empty() || !constant_time_eq(provided.as_bytes(), expected_token.as_bytes()) {
+        return Err(refuse("gui capability token is invalid".into()));
+    }
     let pid = pipe
         .client_process_id()
         .map_err(|e| refuse(format!("the client process could not be identified ({})", e.message)))?;
@@ -33,6 +45,17 @@ pub(crate) fn verify_gui_client(pipe: &Pipe, jobs: &JobSupervisor, configured: &
     }
 }
 
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// The executables that may hold the gui role: `configured`, then the application next to the host.
 pub(crate) fn allowed_executables(configured: &[PathBuf]) -> Vec<PathBuf> {
     let mut allowed = configured.to_vec();
@@ -42,13 +65,36 @@ pub(crate) fn allowed_executables(configured: &[PathBuf]) -> Vec<PathBuf> {
     allowed
 }
 
+/// Strips the Linux `/proc/<pid>/exe` `" (deleted)"` suffix appended after an in-place upgrade of a running binary.
+fn strip_linux_deleted_suffix(path: &Path) -> Option<PathBuf> {
+    let text = path.to_str()?;
+    text.strip_suffix(" (deleted)").map(PathBuf::from)
+}
+
 /// True when both paths name the same file. Both sides are resolved first, so links do not matter, letter case does not
 /// matter on Windows and macOS (case-insensitive file systems), and a missing file never matches.
 pub(crate) fn same_executable(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) if cfg!(any(windows, target_os = "macos")) => a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase(),
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
+    let Ok(canon_b) = std::fs::canonicalize(b) else {
+        return false;
+    };
+    let canon_a = match std::fs::canonicalize(a) {
+        Ok(path) => path,
+        Err(_) => {
+            // On Linux, an in-place binary replacement leaves `/proc/<pid>/exe` ending with `" (deleted)"`.
+            if cfg!(any(target_os = "linux", target_os = "android")) {
+                match strip_linux_deleted_suffix(a).and_then(|stripped| std::fs::canonicalize(&stripped).ok()) {
+                    Some(path) => path,
+                    None => return false,
+                }
+            } else {
+                return false;
+            }
+        }
+    };
+    if cfg!(any(windows, target_os = "macos")) {
+        canon_a.to_string_lossy().to_lowercase() == canon_b.to_string_lossy().to_lowercase()
+    } else {
+        canon_a == canon_b
     }
 }
 
@@ -65,5 +111,17 @@ mod tests {
             assert!(same_executable(&exe, &shouted));
         }
         assert!(!same_executable(&exe, Path::new(r"C:\no\such\folder\DesignLLMTool.exe")));
+    }
+
+    #[test]
+    fn constant_time_eq_and_deleted_suffix_behave_as_expected() {
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+        assert_eq!(
+            strip_linux_deleted_suffix(Path::new("/usr/bin/DesignLLMTool (deleted)")),
+            Some(PathBuf::from("/usr/bin/DesignLLMTool"))
+        );
+        assert_eq!(strip_linux_deleted_suffix(Path::new("/usr/bin/DesignLLMTool")), None);
     }
 }

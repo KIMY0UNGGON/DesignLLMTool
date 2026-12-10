@@ -4,11 +4,13 @@
 //! Coordinates are one-based, as the engine's ranges are (`B2:D9`).
 pub use designllm_workbook_ui::data_tools::*;
 
+pub(super) mod dialog_state;
 
 use super::conditional::{area_text, range_bounds};
 use super::*;
 use designllm_contracts::text_to_columns::{TextColumnFormat};
-use designllm_contracts::{OfficeEdit, OutlineAxis, SortKeySpec, SubtotalFunction, TextSplit};
+use designllm_contracts::{OfficeEdit, OutlineAxis, SortKeySpec, SubtotalFunction, TextSplit, Worksheet};
+use dialog_state::{sheet_arg, with_sheet, FactsKey, PendingDedupe, SheetDialog};
 use eframe::egui::{Align2, Color32, Id};
 use serde_json::{json, Value};
 
@@ -21,7 +23,8 @@ impl DesktopApp {
     }
 
     /// The data-tools commands. A dialog opens on the selection, or on the range the arguments give. A run command sends its edit to
-    /// the active sheet; a dedupe run also sets the message box with the count of values it removed.
+    /// the sheet its `sheet` argument names (a dialog's OK names the sheet the dialog was opened on), else to the active sheet; a
+    /// dedupe run also sets the message box with the count of values it removed once its change lands.
     pub(in crate::app) fn data_tools_command(&mut self, id: &str, args: &Value) -> Result<(), String> {
         if !self.x5g_cells_ready() {
             return Err("셀 편집을 먼저 완료해 주세요".into());
@@ -30,7 +33,7 @@ impl DesktopApp {
         let (sheet, selection) = {
             let grid = self.workbook_grids.get(&active).ok_or("셀을 선택해 주세요")?;
             let ((top, left), (bottom, right)) = grid.selection_bounds();
-            (grid.sheet, (top, left, bottom, right))
+            (sheet_arg(args, grid.sheet), (top, left, bottom, right))
         };
         let scope = match args.get("range").and_then(Value::as_str) {
             Some(text) => {
@@ -49,28 +52,24 @@ impl DesktopApp {
             "workbook.data_dialog_open" => {
                 let name = args.get("dialog").and_then(Value::as_str).ok_or("dialog 값이 필요합니다")?;
                 let kind = Kind::parse(name).ok_or_else(|| format!("알 수 없는 대화 상자입니다: {name}"))?;
-                let header = match self.artifact.as_ref().filter(|a| a.id == active).map(|a| &a.body) {
-                    Some(ArtifactBody::Workbook(sheets)) => looks_like_header(sheets.get(sheet), scope),
-                    _ => false,
-                };
+                let header = looks_like_header(self.worksheet(&active, sheet), scope);
                 let width = (scope.3 - scope.1 + 1) as usize;
                 let dialog = Dialog::open(kind, scope, header, width);
                 if let Some(grid) = self.workbook_grids.get_mut(&active) {
                     grid.data_tools.dialog = Some(dialog);
+                    SheetDialog::DataTools.opened(&active, sheet);
                 }
                 return Ok(());
             }
             "workbook.dedupe_run" => {
                 let columns = columns_arg(args)?;
                 let header = flag("header");
-                let before = self.data_rows(sheet, scope, &columns, header);
+                let before = data_rows(self.worksheet(&active, sheet), scope, &columns, header);
+                let revision = self.artifact.as_ref().filter(|a| a.id == active).map_or(0, |a| a.revision);
                 let edit = OfficeEdit::RemoveDuplicates { range, columns: columns.clone(), header };
                 self.data_change(Operation::EditOfficeObject { object_id: object, edit })?;
-                let after = self.data_rows(sheet, scope, &columns, header);
-                let message = dedupe_message(before.saturating_sub(after), after);
-                if let Some(grid) = self.workbook_grids.get_mut(&active) {
-                    grid.data_tools.message = Some(message);
-                }
+                // The change lands later: its message is built when the window holds the next revision (`draw_data_dialogs`).
+                dialog_state::set_pending_dedupe(Some(PendingDedupe { artifact: active, revision, sheet, scope, columns, header, before }));
                 return Ok(());
             }
             "workbook.sort_run" => {
@@ -103,48 +102,33 @@ impl DesktopApp {
         self.data_change(Operation::EditOfficeObject { object_id: object, edit })
     }
 
-    /// The rows under the header that hold a value in one of `columns`: the rows a Remove Duplicates run leaves behind.
-    fn data_rows(&self, sheet: usize, scope: (u32, u32, u32, u32), columns: &[u32], header: bool) -> usize {
-        let Some(ArtifactBody::Workbook(sheets)) = self.artifact.as_ref().map(|a| &a.body) else { return 0 };
-        let Some(ws) = sheets.get(sheet) else { return 0 };
-        let (top, _, bottom, _) = scope;
-        ((top + u32::from(header))..=bottom)
-            .filter(|row| columns.iter().any(|col| ws.cells.get(&cell_address(*row, *col)).is_some_and(|cell| !cell.input.is_empty())))
-            .count()
-    }
-
-    /// The column titles of the scope, and the fills and font colours below its header, read from the grid.
-    fn facts(&self, sheet: usize, scope: (u32, u32, u32, u32), header: bool) -> Facts {
-        let (top, left, bottom, right) = scope;
-        let ws = match self.artifact.as_ref().map(|a| &a.body) {
+    /// Sheet `sheet` (zero-based) of the workbook `artifact`, when the window holds it.
+    fn worksheet(&self, artifact: &str, sheet: usize) -> Option<&Worksheet> {
+        match self.artifact.as_ref().filter(|a| a.id == artifact).map(|a| &a.body) {
             Some(ArtifactBody::Workbook(sheets)) => sheets.get(sheet),
             _ => None,
-        };
-        let first = top + u32::from(header);
-        let mut facts = Facts::default();
-        for col in left..=right {
-            let title = if header { ws.and_then(|w| w.cells.get(&cell_address(top, col))).map(|cell| cell.display.clone()).filter(|text| !text.is_empty()) } else { None };
-            facts.titles.push(title.unwrap_or_else(|| column_name(col)));
-            let (mut fills, mut fonts) = (Vec::new(), Vec::new());
-            for row in first..=bottom {
-                let Some(cell) = ws.and_then(|w| w.cells.get(&cell_address(row, col))) else { continue };
-                if let Some(grid) = &cell.fill {
-                    push_colour(&mut fills, grid);
-                }
-                if let Some(grid) = &cell.color {
-                    push_colour(&mut fonts, grid);
-                }
-            }
-            facts.fills.push(fills);
-            facts.fonts.push(fonts);
         }
-        facts.texts = (first..=bottom).filter_map(|row| ws.and_then(|w| w.cells.get(&cell_address(row, left)))).map(|cell| cell.display.clone()).filter(|text| !text.is_empty()).collect();
-        facts
+    }
+
+    /// Sets the message box of a Remove Duplicates run once its change has landed: the rows it removed and the rows left.
+    fn finish_dedupe(&mut self, active: &str) {
+        let Some(revision) = self.artifact.as_ref().filter(|a| a.id == active).map(|a| a.revision) else { return };
+        let Some(pending) = dialog_state::take_landed_dedupe(active, revision) else { return };
+        let after = data_rows(self.worksheet(active, pending.sheet), pending.scope, &pending.columns, pending.header);
+        if let Some(grid) = self.workbook_grids.get_mut(active) {
+            grid.data_tools.message = Some(dedupe_message(pending.before.saturating_sub(after), after));
+        }
+    }
+
+    /// A refused change: a Remove Duplicates run waiting for its change gets no message.
+    pub(in crate::app) fn forget_pending_dedupe(&mut self) {
+        dialog_state::set_pending_dedupe(None);
     }
 
     /// Draws the message box of the last change, then the open dialog. OK sends the dialog's run command and closes the dialog.
     pub(in crate::app) fn draw_data_dialogs(&mut self, ctx: &egui::Context) {
         let Some(active) = self.active.as_ref().filter(|a| a.kind.is_workbook()).map(|a| a.id.clone()) else { return };
+        self.finish_dedupe(&active);
         if let Some(text) = self.workbook_grids.get(&active).and_then(|grid| grid.data_tools.message.clone()) {
             let mut open = true;
             let mut ok = false;
@@ -168,9 +152,12 @@ impl DesktopApp {
             }
             return;
         }
-        let Some(sheet) = self.workbook_grids.get(&active).map(|grid| grid.sheet) else { return };
+        let Some(active_sheet) = self.workbook_grids.get(&active).map(|grid| grid.sheet) else { return };
         let Some(mut dialog) = self.workbook_grids.get_mut(&active).and_then(|grid| grid.data_tools.dialog.take()) else { return };
-        let facts = self.facts(sheet, dialog.scope, dialog.header);
+        let sheet = SheetDialog::DataTools.sheet(&active, active_sheet);
+        let revision = self.artifact.as_ref().filter(|a| a.id == active).map_or(0, |a| a.revision);
+        let key = FactsKey { artifact: active.clone(), revision, sheet, scope: dialog.scope, header: dialog.header };
+        let facts = dialog_state::facts(key, || read_facts(self.worksheet(&active, sheet), dialog.scope, dialog.header));
         let mut open = true;
         let mut outcome = Outcome::Open;
         let title = crate::i18n::tr(dialog.kind.title()).into_owned();
@@ -207,7 +194,7 @@ impl DesktopApp {
         let keep = match outcome {
             Outcome::Submit => match dialog.submit() {
                 Ok((command, args)) => {
-                    self.invoke_ui(command, args);
+                    self.invoke_ui(command, with_sheet(args, sheet));
                     false
                 }
                 Err(message) => {
@@ -222,8 +209,54 @@ impl DesktopApp {
             if let Some(grid) = self.workbook_grids.get_mut(&active) {
                 grid.data_tools.dialog = Some(dialog);
             }
+        } else {
+            SheetDialog::DataTools.closed(&active);
+            dialog_state::forget_reads();
         }
     }
+}
+
+/// The rows under the header that hold a value in one of `columns`: the rows a Remove Duplicates run leaves behind. Rows below the
+/// sheet's last used row hold nothing and are not visited.
+fn data_rows(ws: Option<&Worksheet>, scope: (u32, u32, u32, u32), columns: &[u32], header: bool) -> usize {
+    let Some(ws) = ws else { return 0 };
+    let (top, _, bottom, _) = scope;
+    ((top + u32::from(header))..=bottom.min(ws.rows))
+        .filter(|row| columns.iter().any(|col| ws.cells.get(&cell_address(*row, *col)).is_some_and(|cell| !cell.input.is_empty())))
+        .count()
+}
+
+/// The column titles of the scope, and the fills and font colours below its header, read from the grid. Cells are looked up only
+/// inside the sheet's used range, so a whole-column or whole-sheet selection costs what the data costs, not what the selection
+/// spans; a column past the used range is empty and is titled by its letter.
+fn read_facts(ws: Option<&Worksheet>, scope: (u32, u32, u32, u32), header: bool) -> Facts {
+    let (top, left, bottom, right) = scope;
+    let (used_rows, used_columns) = ws.map_or((0, 0), |ws| (ws.rows, ws.columns));
+    let bottom = bottom.min(used_rows);
+    let cell = |row: u32, col: u32| ws.and_then(|ws| ws.cells.get(&cell_address(row, col)));
+    let first = top + u32::from(header);
+    let mut facts = Facts::default();
+    for col in left..=right {
+        let used = col <= used_columns;
+        let title = if header && used { cell(top, col).map(|cell| cell.display.clone()).filter(|text| !text.is_empty()) } else { None };
+        facts.titles.push(title.unwrap_or_else(|| column_name(col)));
+        let (mut fills, mut fonts) = (Vec::new(), Vec::new());
+        // A column past the used range has no cells to read, so its rows are not walked.
+        if used {
+            for cell in (first..=bottom).filter_map(|row| cell(row, col)) {
+                if let Some(grid) = &cell.fill {
+                    push_colour(&mut fills, grid);
+                }
+                if let Some(grid) = &cell.color {
+                    push_colour(&mut fonts, grid);
+                }
+            }
+        }
+        facts.fills.push(fills);
+        facts.fonts.push(fonts);
+    }
+    facts.texts = (first..=bottom).filter_map(|row| cell(row, left)).map(|cell| cell.display.clone()).filter(|text| !text.is_empty()).collect();
+    facts
 }
 
 #[cfg(test)]
@@ -245,5 +278,55 @@ mod tests {
         // No draw here: the window has not drawn the renamed sheet yet. A dialog sends no change. The run commands are left out:
         // the host refuses the outline change, because the command's Data intent does not cover the Content intent its edit needs.
         window.step(&mut host, "workbook.data_dialog_open", json!({"dialog": "outline_group"})).expect("the dialog opens right after the rename");
+    }
+
+    #[test]
+    fn a_dedupe_dialog_applies_to_the_sheet_it_was_opened_on_and_counts_once_the_change_lands() {
+        use crate::app::test_support::{Host, Window};
+        let mut host = Host::start();
+        let id = host.create("xlsx", "중복");
+        let texts = [("A1", "품목"), ("B1", "수량"), ("A2", "사과"), ("B2", "3"), ("A3", "배"), ("B3", "5"), ("A4", "사과"), ("B4", "3"), ("A5", "귤"), ("B5", "7")];
+        let operations = texts
+            .iter()
+            .map(|(cell, text)| Operation::EditOfficeObject {
+                object_id: "1".into(),
+                edit: OfficeEdit::SetCellText { cell: (*cell).into(), text: (*text).into(), confirmed: false },
+            })
+            .collect();
+        host.apply(&id, operations, [Intent::Content].into()).expect("the sheet's cells");
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).expect("the workbook has a grid").destination_for_test((1, 1), (5, 2));
+        window.step(&mut host, "workbook.data_dialog_open", json!({"dialog": "dedupe"})).expect("the dialog opens");
+        // The user switches to another sheet before pressing OK: OK still names the sheet the dialog was opened on.
+        window.app.workbook_grids.get_mut(&id).expect("the grid").sheet = 1;
+        let sheet = SheetDialog::DataTools.sheet(&id, 1);
+        assert_eq!(sheet, 0);
+        let args = with_sheet(json!({"range": "A1:B5", "columns": [1, 2], "header": true}), sheet);
+        let mark = window.calls.len();
+        window.step(&mut host, "workbook.dedupe_run", args).expect("the run is sent");
+        let sent: Vec<&Value> = window.calls[mark..].iter().filter(|(method, _, _)| method == "changes.apply").map(|(_, params, _)| params).collect();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].to_string().contains("\"object_id\":\"1\""), "the edit goes to sheet 1: {}", sent[0]);
+        assert!(window.app.workbook_grids[&id].data_tools.message.is_none(), "no count before the change lands");
+        window.draw(&mut host, 1.0);
+        window.draw(&mut host, 1.0);
+        assert_eq!(window.app.workbook_grids[&id].data_tools.message.as_deref(), Some(dedupe_message(1, 3).as_str()));
+    }
+
+    #[test]
+    fn facts_of_a_whole_column_selection_read_only_the_used_rows() {
+        let mut ws: Worksheet = serde_json::from_value(json!({
+            "name": "s", "visible": true, "rows": 3, "columns": 1, "cells": {}, "merges": [], "column_widths": [], "row_heights": {}, "hidden_rows": []
+        }))
+        .expect("a worksheet with the fields the test needs");
+        for (row, text) in [(1, "이름"), (2, "가"), (3, "나")] {
+            let cell = serde_json::from_value(json!({"input": text, "display": text, "bold": false, "italic": false})).expect("a cell");
+            ws.cells.insert(cell_address(row, 1), cell);
+        }
+        let facts = read_facts(Some(&ws), (1, 1, 1_048_576, 3), true);
+        assert_eq!(facts.titles, ["이름", "B", "C"]);
+        assert_eq!(facts.texts, ["가", "나"]);
+        assert_eq!(data_rows(Some(&ws), (1, 1, 1_048_576, 1), &[1], true), 2);
     }
 }

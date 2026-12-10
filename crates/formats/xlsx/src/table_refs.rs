@@ -158,8 +158,9 @@ fn unescape(chars: &[char]) -> String {
     out
 }
 
-/// Writes a column name inside brackets: `'` escapes the characters that have a meaning there.
-fn escape(name: &str) -> String {
+/// Writes a column name inside brackets: `'` escapes the characters that have a meaning there. This is the
+/// structured-reference escape, not an XML one.
+pub(crate) fn escape_column(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
         if matches!(c, '[' | ']' | '#' | '\'') {
@@ -309,23 +310,13 @@ fn column_range(table: &TableInfo, spec: &Spec) -> Option<(usize, usize)> {
     (range.0 <= range.1).then_some(range)
 }
 
-/// A sheet name as a formula writes it: quoted when it is not a plain name.
-fn quote_sheet(name: &str) -> String {
-    let plain = !name.chars().next().is_some_and(|c| c.is_ascii_digit()) && name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '.');
-    if plain {
-        name.to_string()
-    } else {
-        format!("'{}'", name.replace('\'', "''"))
-    }
-}
-
 /// The absolute A1 reference of a structured reference to `table`. Column references and header or totals cells
 /// are absolute; a this-row reference is column-absolute and row-relative (Excel writes `Data!$A2`). A this-row
 /// reference from outside the data rows covers the data rows with relative rows, as Excel does.
 fn to_a1(table: &TableInfo, spec: &Spec, site: Site) -> Option<String> {
     let (lo, hi) = column_range(table, spec)?;
     let (c1, c2) = (table.bounds.0 .1 + lo as i32, table.bounds.0 .1 + hi as i32);
-    let sheet = quote_sheet(&table.sheet);
+    let sheet = crate::tabs::quoted(&table.sheet);
     let letter = sqref::column_letters;
     let (first_row, last_row) = table.data_rows();
     if spec.this_row {
@@ -362,7 +353,7 @@ fn rename_column(chars: &[char], open: usize, close: usize, spec: &Spec, old: &s
         if !same(&name.value, old) || spans.iter().any(|s| s.0 == name.span.0) {
             continue;
         }
-        let text = if !name.bracketed && needs_brackets(new) { format!("[{}]", escape(new)) } else { escape(new) };
+        let text = if !name.bracketed && needs_brackets(new) { format!("[{}]", escape_column(new)) } else { escape_column(new) };
         spans.push((name.span.0, name.span.1, text));
     }
     if spans.is_empty() {

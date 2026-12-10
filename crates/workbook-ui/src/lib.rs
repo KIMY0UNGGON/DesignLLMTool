@@ -35,8 +35,14 @@ use egui::{Color32, Key, Pos2, Rect, Sense, Stroke, StrokeKind, Ui};
 
 pub const ROW: f32 = 27.0;
 pub const GUTTER: f32 = 48.0;
-pub const MAX_ROW: u32 = 1_048_576;
-pub const MAX_COL: u32 = 16_384;
+pub const MAX_ROW: u32 = a1::MAX_ROW;
+pub const MAX_COL: u32 = a1::MAX_COLUMN;
+
+use designllm_workbook_render::a1;
+/// Letters of a one-based column (`A`, `AB`); column 0 has none.
+pub use designllm_workbook_render::a1::column_letters as column_name;
+/// A cell address such as `B2` or `$B$2` as one-based (row, column), inside the sheet.
+pub use designllm_workbook_render::a1::parse_cell as parse_address;
 
 pub const NUMBER_FORMATS: [(&str, &str, &str); 11] = [
     ("general", "일반", "General"), ("number", "숫자", "#,##0.00"),
@@ -234,7 +240,7 @@ pub fn axes(ws: &Worksheet, mdw: f64) -> (Axis, Axis) {
         }
     }
     let mut rows: std::collections::BTreeMap<u32, f32> = ws.row_heights.iter().filter_map(|(r, h)| r.parse::<u32>().ok().filter(|r| (1..=MAX_ROW).contains(r)).map(|r| (r, row_pixels(*h)))).collect();
-    for &r in &ws.hidden_rows { rows.insert(r, 0.0); }
+    for &r in ws.hidden_rows.range(1..=MAX_ROW) { rows.insert(r, 0.0); }
     (Axis::new(column_pixels(ws.default_column_width.unwrap_or(8.43), mdw), columns), Axis::new(row_pixels(ws.default_row_height.unwrap_or(15.0)), rows))
 }
 
@@ -255,9 +261,9 @@ pub fn spill_columns(col: u32, occupied: &[u32], align: egui::Align, limit: u32)
     (left, right)
 }
 
+/// A range written top-left first (`B2:D4`, or one cell) as its two corners; `None` for a range written the other way round.
 pub fn merge_range(s: &str) -> Option<((u32, u32), (u32, u32))> {
-    let (a, b) = s.split_once(':').unwrap_or((s, s));
-    let (a, b) = (parse_address(a)?, parse_address(b)?);
+    let (a, b) = a1::parse_corners(s)?;
     (a.0 <= b.0 && a.1 <= b.1).then_some((a, b))
 }
 
@@ -384,28 +390,6 @@ pub fn workbook_font(ui: &Ui, requested: &mut std::collections::HashSet<String>,
     fallback
 }
 
-pub fn column_name(mut col: u32) -> String {
-    let mut buf = Vec::new();
-    while col > 0 {
-        col -= 1;
-        buf.push(b'A' + (col % 26) as u8);
-        col /= 26;
-    }
-    buf.into_iter().rev().map(char::from).collect()
-}
-
-pub fn parse_address(addr: &str) -> Option<(u32, u32)> {
-    let s = addr.trim().to_ascii_uppercase();
-    let split = s.bytes().take_while(u8::is_ascii_uppercase).count();
-    if !(1..=3).contains(&split) {
-        return None;
-    }
-    let (col, row) = s.split_at(split);
-    let col = col.bytes().fold(0u32, |n, b| n * 26 + u32::from(b - b'A' + 1));
-    let row = row.parse::<u32>().ok()?;
-    ((1..=MAX_ROW).contains(&row) && col <= MAX_COL).then_some((row, col))
-}
-
 impl GridState {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -512,5 +496,22 @@ mod layout_tests {
     fn parses_merged_ranges() {
         assert_eq!(merge_range("B2:D4"), Some(((2, 2), (4, 4))));
         assert_eq!(merge_range("D4:B2"), None);
+        assert_eq!(merge_range("B2"), Some(((2, 2), (2, 2))));
+        assert_eq!(parse_address("$B$2"), Some((2, 2)));
+        assert_eq!((column_name(0), column_name(28)), (String::new(), "AB".to_owned()));
+    }
+
+    #[test]
+    fn hidden_rows_outside_the_sheet_do_not_move_the_rows() {
+        let ws: Worksheet = serde_json::from_value(serde_json::json!({
+            "name": "S", "visible": true, "rows": 0, "columns": 0, "cells": {}, "merges": [], "column_widths": [],
+            "row_heights": {}, "hidden_rows": [0, 3, MAX_ROW + 1]
+        }))
+        .expect("a worksheet");
+        let (_, rows) = axes(&ws, 7.0);
+        let default = rows.size(1);
+        assert_eq!(rows.offset(2), default, "row 0 hides nothing");
+        assert_eq!(rows.size(3), 0.0);
+        assert_eq!(rows.offset(5), 3.0 * default);
     }
 }

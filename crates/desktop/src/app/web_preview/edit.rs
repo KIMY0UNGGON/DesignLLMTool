@@ -312,9 +312,12 @@ impl DesktopApp {
         state.loading.is_none() && self.active.as_ref().is_some_and(|active| active.revision == state.loaded_revision)
     }
 
-    /// One page report (the JSON after `edit\t`). Reports about another frame are dropped; a command is not tied to a frame,
-    /// so undo and redo still work after an edit while the new frame loads.
+    /// One page report (the JSON after `edit\t`). Ignored unless edit mode is currently active so untrusted page scripts
+    /// can never mutate source files or trigger undo/redo while viewing a preview.
     pub(super) fn web_page_message(&mut self, json: &str) {
+        if !self.web_preview_state.edit_mode {
+            return;
+        }
         let Ok(message) = serde_json::from_str::<PageMessage>(json) else { return };
         match message {
             PageMessage::Command { name } => match name.as_str() {
@@ -1032,6 +1035,37 @@ mod tests {
         assert_eq!(source(&mut host, &artifact), before, "the refused colour left the source alone");
         window.draw(&mut host, 1.0);
         assert!(drawn_on_row(&window, "rgb(0, 0, 0)", color.y), "the colour field shows the page's colour again");
+    }
+
+    #[test]
+    fn page_edit_and_command_messages_are_ignored_when_edit_mode_is_off() {
+        let mut host = Host::start();
+        let artifact = project(&mut host, CLASSED_PAGE);
+        let mut window = Window::open(&mut host, &artifact);
+        window.draw(&mut host, 1.0);
+        let before = source(&mut host, &artifact);
+        let offset = CLASSED_PAGE.find("<p ").expect("the paragraph");
+        let revision = window.app.active.as_ref().expect("open").revision;
+        {
+            let state = &mut window.app.web_preview_state;
+            state.edit_mode = false;
+            state.loading = None;
+            state.loaded_revision = revision;
+            state.shown = Some("r0".into());
+        }
+        let forged_edit = json!({
+            "kind": "edit",
+            "rev": "r0",
+            "op": "text",
+            "src": format!("index.html:{offset}"),
+            "value": "PWNED"
+        })
+        .to_string();
+        window.app.web_page_message(&forged_edit);
+        window.app.web_page_message(r#"{"kind":"command","name":"undo"}"#);
+        window.settle(&mut host);
+        assert_eq!(source(&mut host, &artifact), before, "forged page messages must do nothing when edit_mode is false");
+        assert!(window.app.web_preview_state.selection.is_none());
     }
 
     #[test]

@@ -165,10 +165,5 @@ fn fit_count(args: &Value, name: &str, default: u32) -> Result<u32, String> {
 
 /// `B2`, or `B2:D9` for a range: the A1 reference of the selection.
 pub fn a1(at: &PageSelection) -> String {
-    let first = format!("{}{}", column_name(at.left), at.top);
-    if (at.top, at.left) == (at.bottom, at.right) {
-        first
-    } else {
-        format!("{first}:{}{}", column_name(at.right), at.bottom)
-    }
+    designllm_workbook_render::a1::area_text(at.top, at.left, at.bottom, at.right)
 }

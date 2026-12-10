@@ -1,6 +1,7 @@
 //! Page content: cell fills, borders, gridlines and text (wrapped, clipped or spilling into blank cells as Excel does).
 
-use crate::geometry::{column_letters, Grid, Span};
+use crate::a1::column_letters;
+use crate::geometry::{Grid, Span};
 use crate::device_widths;
 use crate::paginate::Tile;
 use crate::placement;
@@ -574,28 +575,23 @@ impl Painter<'_, '_> {
         };
         if cell.wrap {
             let (lo, hi) = (l + pad_x + indent_l, rr - pad_x - indent_r);
-            let lines = wrap_lines(self.renderer, text, &style, emu(hi - lo))?;
+            // Excel steps wrapped lines of the normal font by the default row height (Malgun Gothic 11: 16.68 pt, cal_clip).
+            // Other fonts keep the shaped line height.
+            let normal_h = (style.font_family == self.grid.normal_family)
+                .then(|| self.grid.default_row_pt * size_pt / self.grid.normal_pt * self.scale)
+                .filter(|h| *h > 0.0);
+            // Excel shows the first ceil(inner height / line height) lines (at least one), anchored by the vertical alignment.
+            // Lines past that are clipped by the cell; a partly visible last line is drawn whole (no clip primitive here).
+            // The inner padding here is the 0.48 pt border offset (not measured for wrapped text).
+            let visible = |line_h: f64| ((b - t - 2.0 * GRID_ORIGIN_PT * self.scale) / line_h).ceil().max(1.0) as usize;
+            // With the normal font the line height is known before wrapping, so the text is wrapped only as far as it shows.
+            let lines = wrap_lines(self.renderer, text, &style, emu(hi - lo), normal_h.map_or(usize::MAX, visible))?;
             let mut shaped_lines = Vec::with_capacity(lines.len());
             for line in &lines {
                 shaped_lines.push(shape(self.renderer, line, &style)?);
             }
-            // Excel steps wrapped lines of the normal font by the default row height (Malgun Gothic 11: 16.68 pt, cal_clip).
-            // Other fonts keep the shaped line height.
-            let shaped_h = shaped_lines.iter().map(|s| s.size.height).max().unwrap_or(0) as f64 / EMU_PT;
-            let line_h = if style.font_family == self.grid.normal_family {
-                self.grid.default_row_pt * size_pt / self.grid.normal_pt * self.scale
-            } else {
-                shaped_h
-            };
-            // Excel shows the first ceil(inner height / line height) lines (at least one), anchored by the vertical alignment.
-            // Lines past that are clipped by the cell; a partly visible last line is drawn whole (no clip primitive here).
-            // The inner padding here is the 0.48 pt border offset (not measured for wrapped text).
-            let shown = if line_h > 0.0 {
-                let fits = ((b - t - 2.0 * GRID_ORIGIN_PT * self.scale) / line_h).ceil().max(1.0) as usize;
-                lines.len().min(fits)
-            } else {
-                lines.len()
-            };
+            let line_h = normal_h.unwrap_or_else(|| shaped_lines.iter().map(|s| s.size.height).max().unwrap_or(0) as f64 / EMU_PT);
+            let shown = if line_h > 0.0 { lines.len().min(visible(line_h)) } else { lines.len() };
             let block = line_h * shown as f64;
             // Baseline of the first line. Top: the top offset. Middle: the block centred in the cell, each line centred in
             // its own line pitch. Bottom: the last line's baseline sits the bottom offset above the bottom edge.
@@ -879,11 +875,15 @@ pub fn fit_prefix(renderer: &dyn RenderProvider, text: &str, style: &Style, max:
 /// Word wrap of `text` to `max` EMU, filling each line greedily (Excel 16). Explicit line breaks are kept. A line takes text up
 /// to the last break opportunity that still fits. Breaks come after a space, and between two Hangul syllables: ko-KR text
 /// splits as `있었습니` and `다.`, and `진` and `행될`. A run with no fitting opportunity breaks after its first grapheme.
-pub fn wrap_lines(renderer: &dyn RenderProvider, text: &str, style: &Style, max: i64) -> DltResult<Vec<String>> {
+/// Wrapping stops after `max_lines` lines (the ones a cell shows), so a long text in a short cell is not wrapped to its end.
+pub fn wrap_lines(renderer: &dyn RenderProvider, text: &str, style: &Style, max: i64, max_lines: usize) -> DltResult<Vec<String>> {
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut start = 0usize;
         loop {
+            if lines.len() >= max_lines {
+                return Ok(lines);
+            }
             if paragraph[start..].trim().is_empty() {
                 if start == 0 {
                     lines.push(String::new());
@@ -918,17 +918,13 @@ fn fits(renderer: &dyn RenderProvider, text: &str, style: &Style, max: i64) -> D
     Ok(shape(renderer, text.trim_end(), style)?.size.width <= max)
 }
 
-/// Byte offsets after `start` where a wrapped line may begin: after a space, or between two Hangul characters.
-fn break_opportunities(paragraph: &str, start: usize) -> Vec<usize> {
-    let chars: Vec<(usize, char)> = paragraph[start..].char_indices().map(|(i, c)| (start + i, c)).collect();
-    chars
-        .windows(2)
-        .filter_map(|pair| {
-            let (_, before) = pair[0];
-            let (at, after) = pair[1];
-            (before == ' ' || (is_hangul(before) && is_hangul(after))).then_some(at)
-        })
-        .collect()
+/// Byte offsets after `start` where a wrapped line may begin: after a space, or between two Hangul characters. Lazy, so a line
+/// reads only as far as it reaches.
+fn break_opportunities(paragraph: &str, start: usize) -> impl Iterator<Item = usize> + '_ {
+    let rest = &paragraph[start..];
+    rest.chars()
+        .zip(rest.char_indices().skip(1))
+        .filter_map(move |(before, (at, after))| (before == ' ' || (is_hangul(before) && is_hangul(after))).then_some(start + at))
 }
 
 /// Hangul syllables and the Hangul jamo blocks.
@@ -1031,16 +1027,6 @@ impl Painter<'_, '_> {
 
 /// `colour` (`#RRGGBB`) moved `amount` of the way towards white. Colours that do not parse stay as they are.
 fn tint_towards_white(colour: &str, amount: f64) -> String {
-    let hex = colour.trim_start_matches('#');
-    if hex.len() != 6 {
-        return colour.to_string();
-    }
-    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok().map(f64::from);
-    match (channel(0), channel(2), channel(4)) {
-        (Some(r), Some(g), Some(b)) => {
-            let mix = |v: f64| (v + (255.0 - v) * amount).round().clamp(0.0, 255.0) as u8;
-            format!("#{:02X}{:02X}{:02X}", mix(r), mix(g), mix(b))
-        }
-        _ => colour.to_string(),
-    }
+    let Some(rgb) = crate::color::parse_rgb(colour.trim_start_matches('#')) else { return colour.to_string() };
+    crate::color::rgb_text(rgb.map(|v| (f64::from(v) + (255.0 - f64::from(v)) * amount).round().clamp(0.0, 255.0) as u8))
 }

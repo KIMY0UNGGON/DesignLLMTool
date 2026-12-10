@@ -360,7 +360,7 @@ impl<'a> Planner<'a> {
         let id = format!("image{n}");
         let href = format!("BinData/image{n}.{ext}");
         self.manifest_adds.push(
-            format!("<opf:item id=\"{id}\" href=\"{href}\" media-type=\"{}\" isEmbeded=\"1\"/>", esc_attr(&asset.mime))
+            format!("<opf:item id=\"{id}\" href=\"{href}\" media-type=\"{}\" isEmbeded=\"1\"/>", esc_attr(&asset.mime).map_err(designllm_contracts::DltError::invalid)?)
                 .into_bytes(),
         );
         self.new_bins.push((href, bytes));
@@ -1047,9 +1047,10 @@ impl<'a> Planner<'a> {
                             _ => None,
                         })
                         .collect();
-                    format!("<hp:run charPrIDRef=\"{}\"><hp:t>{}</hp:t></hp:run>", run.char_pr, esc_text(&text))
+                    Ok(format!("<hp:run charPrIDRef=\"{}\"><hp:t>{}</hp:t></hp:run>", run.char_pr, esc_text(&text)?))
                 })
-                .collect()
+                .collect::<Result<String, String>>()
+                .map_err(designllm_contracts::DltError::invalid)?
         };
         let id = ids.take();
         let break_attr = page_break_value(None, p.format.page_break_before);

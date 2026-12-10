@@ -822,6 +822,8 @@ impl DesktopApp {
 
     fn play_dry_run_read(&mut self, mut request: ExportFileRequest, value: Value) {
         let Ok(dry) = serde_json::from_value::<ExportDryRun>(value) else {
+            // The playback ends here, so its scratch folder goes too.
+            super::web_preview::discard_pending_play_files(&PendingAction::PlayDryRun { request });
             self.set_error(String::from("재생할 화면을 만들지 못했습니다"));
             return;
         };
@@ -833,7 +835,10 @@ impl DesktopApp {
             Ok(params) => {
                 self.call("artifact.export", params, PendingAction::PlayExport { path });
             }
-            Err(_) => self.set_error(String::from("재생할 화면을 만들지 못했습니다")),
+            Err(_) => {
+                super::web_preview::discard_pending_play_files(&PendingAction::PlayExport { path });
+                self.set_error(String::from("재생할 화면을 만들지 못했습니다"));
+            }
         }
     }
 

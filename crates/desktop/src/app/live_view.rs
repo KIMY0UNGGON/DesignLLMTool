@@ -5,6 +5,8 @@ use eframe::egui::{Stroke, StrokeKind};
 mod replay;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod pending_tests;
 use replay::{Action, Step, Target};
 
 #[derive(Clone)]
@@ -29,23 +31,10 @@ impl Batch {
         let follow = !event.failed
             && !event.artifact.is_empty()
             && (event.method.starts_with("render.")
+                || crate::rpc::method_traits(&event.method).writes_revision
                 || matches!(
                     event.method.as_str(),
-                    "artifact.open"
-                        | "artifact.create"
-                        | "artifact.inspect"
-                        | "selection.set"
-                        | "context.read"
-                        | "changes.apply"
-                        | "proposal.apply"
-                        | "figure.dataset.edit"
-                        | "design_themes.apply"
-                        | "history.undo"
-                        | "history.redo"
-                        | "history.undo_change"
-                        | "design_system.set"
-                        | "design_system.publish"
-                        | "figure.render_link"
+                    "artifact.open" | "artifact.create" | "artifact.inspect" | "selection.set" | "context.read" | "figure.render_link"
                 ));
         Self {
             artifact: event.artifact.clone(),
@@ -279,8 +268,16 @@ impl LiveView {
             }
         }
         if batch.follow {
+            // Only the newest batch of an artifact waits: while the window is busy the queue would otherwise grow and then
+            // replay a stale backlog. A step the user clicked in the feed stays.
+            self.pending.retain(|(queued, clicked)| *clicked || queued.artifact != batch.artifact);
             self.pending.push_back((batch, false));
         }
+    }
+
+    /// Whether a newer batch of the agent's activity for `artifact` waits, so an older one of it need not be played.
+    fn newer_batch_waits(&self, artifact: &str) -> bool {
+        self.pending.iter().any(|(queued, clicked)| !clicked && queued.artifact == artifact)
     }
 
     /// What the viewer draws over the board of `artifact`: the timed overlays still running (kind by action, `cell` for a
@@ -431,12 +428,22 @@ impl DesktopApp {
         let busy = self.protect_editor_input() || self.workbook_live_busy();
         if busy {
             if let Some(p) = self.live.playing.take() {
-                let remaining = Batch { steps: p.batch.steps[p.index..].to_vec(), ..(*p.batch).clone() };
-                self.live.pending.push_front((Arc::new(remaining), p.clicked));
+                // The rest of the interrupted batch waits, unless a newer batch of its artifact already does.
+                if p.clicked || !self.live.newer_batch_waits(&p.batch.artifact) {
+                    let remaining = Batch { steps: p.batch.steps[p.index..].to_vec(), ..(*p.batch).clone() };
+                    self.live.pending.push_front((Arc::new(remaining), p.clicked));
+                }
             }
             return;
         }
         if self.live.playing.is_none() {
+            // A batch below the revision the work list shows for its artifact is stale: later changes are already in it.
+            let artifacts = &self.artifacts;
+            self.live.pending.retain(|(batch, clicked)| {
+                *clicked || batch.revision.is_none_or(|revision| {
+                    artifacts.iter().find(|listed| listed.id == batch.artifact).is_none_or(|listed| revision >= listed.revision)
+                })
+            });
             let Some((batch, clicked)) = self.live.pending.front().cloned() else { return };
             if self.active.as_ref().is_none_or(|a| a.id != batch.artifact) || self.screen != Screen::Editor {
                 if !self.can_follow_agent() {

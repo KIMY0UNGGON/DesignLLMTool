@@ -255,9 +255,7 @@ impl DesktopApp {
     fn user_write_pending_for(&self, artifact_id: &str) -> bool {
         self.pending.values().any(|pending| (pending.artifact_id.as_deref() == Some(artifact_id)
             || pending.apply.as_ref().is_some_and(|apply| apply.artifact_id == artifact_id))
-            && (pending.apply.is_some() || matches!(pending.method.as_str(),
-            "changes.apply" | "history.undo" | "history.redo" | "history.undo_change" | "figure.dataset.edit"
-                | "proposal.apply" | "design_system.publish" | "design_system.set")))
+            && (pending.apply.is_some() || crate::rpc::method_traits(&pending.method).writes_revision))
     }
 
     pub(super) fn resume_deferred_agent_revision(&mut self) {

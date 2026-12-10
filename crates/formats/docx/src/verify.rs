@@ -19,12 +19,16 @@ use crate::model;
 use crate::parse;
 use crate::styles::StyleTable;
 use crate::theme;
-use crate::write::{main_document_part, read_rels, CT_DOCUMENT_MAIN, CT_STYLES, REL_OFFICE_DOCUMENT, REL_STYLES, STYLES_PART};
+use crate::write::{main_document_part, read_rels, CT_DOCUMENT_MAIN, CT_STYLES, REL_OFFICE_DOCUMENT, REL_STYLES};
 
-/// One XML comment or processing instruction: its part, the qualified names of its element ancestors from
-/// the root down, and the SHA-256 of its bytes. Sibling positions are not part of the key, so an insertion
-/// elsewhere in the document leaves it unchanged. A dropped, added, or altered node always changes it.
+/// One XML comment or processing instruction: its part, a key of the qualified names of its element ancestors
+/// from the root down (see `ancestry_key`), and the SHA-256 of its bytes. Sibling positions are not part of the
+/// key, so an insertion elsewhere in the document leaves it unchanged. A dropped, added, or altered node always
+/// changes it.
 pub(crate) type MetadataNode = (String, String, String);
+
+/// Most XML comments and processing instructions a package may hold; a package with more is refused.
+const MAX_METADATA_NODES: usize = 100_000;
 
 /// Every XML comment and processing instruction of the package's XML parts, in part and document order.
 pub(crate) fn xml_metadata(bytes: &[u8]) -> designllm_contracts::DltResult<Vec<MetadataNode>> {
@@ -34,17 +38,42 @@ pub(crate) fn xml_metadata(bytes: &[u8]) -> designllm_contracts::DltResult<Vec<M
         let payload = package.part(&name)?;
         let text = std::str::from_utf8(payload).map_err(|e| designllm_contracts::DltError::invalid(e.to_string()))?;
         let doc = roxmltree::Document::parse(text).map_err(|e| designllm_contracts::DltError::invalid(e.to_string()))?;
+        // The key of each element is computed once, from its parent's key, so a deep document costs one hash per
+        // element instead of one ancestry string per comment.
+        let mut keys: std::collections::HashMap<roxmltree::NodeId, String> = std::collections::HashMap::new();
         for node in doc.descendants().filter(|n| n.is_comment() || n.is_pi()) {
-            let mut ancestry: Vec<String> = node
-                .ancestors()
-                .filter(|n| n.is_element())
-                .map(|e| format!("{{{}}}{}", e.tag_name().namespace().unwrap_or(""), e.tag_name().name()))
-                .collect();
-            ancestry.reverse();
-            result.push((name.clone(), ancestry.join("/"), sha256(&payload[node.range()])));
+            if result.len() >= MAX_METADATA_NODES {
+                return Err(designllm_contracts::DltError::unsupported(format!(
+                    "the package has more than {MAX_METADATA_NODES} XML comments and processing instructions"
+                )));
+            }
+            let key = node.parent_element().map_or_else(String::new, |parent| ancestry_key(parent, &mut keys));
+            result.push((name.clone(), key, sha256(&payload[node.range()])));
         }
     }
     Ok(result)
+}
+
+/// The key of `element`'s path from the root: the SHA-256 of its parent's key and its qualified name. Keys are
+/// memoized in `keys`, and the missing ones are filled in from the nearest known ancestor down, without recursion.
+fn ancestry_key(element: roxmltree::Node<'_, '_>, keys: &mut std::collections::HashMap<roxmltree::NodeId, String>) -> String {
+    let mut missing = Vec::new();
+    let mut current = Some(element);
+    let mut key = String::new();
+    while let Some(node) = current {
+        if let Some(known) = keys.get(&node.id()) {
+            key = known.clone();
+            break;
+        }
+        missing.push(node);
+        current = node.parent_element();
+    }
+    for node in missing.into_iter().rev() {
+        let name = node.tag_name();
+        key = sha256(format!("{key}/{{{}}}{}", name.namespace().unwrap_or(""), name.name()).as_bytes());
+        keys.insert(node.id(), key.clone());
+    }
+    key
 }
 
 /// `None` when `after` holds the same XML comments and processing instructions as `before`. Otherwise the
@@ -132,11 +161,7 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
         .iter()
         .map(|r| (r.id.clone(), opc::resolve_target(&doc_part, &r.target).unwrap_or_default()))
         .collect();
-    let styles_name = rels_map
-        .values()
-        .find(|t| t.ends_with("styles.xml"))
-        .cloned()
-        .unwrap_or_else(|| STYLES_PART.to_string());
+    let styles_name = crate::write::styles_part(&rels, &doc_part);
     let styles_bytes = package.part(&styles_name).ok().map(|b| b.to_vec());
     let theme_bytes = written_theme_bytes(&package, &doc_part, &rels);
     let styles = match StyleTable::parse_with_theme(styles_bytes.as_deref(), theme_bytes.as_deref()) {
@@ -370,6 +395,28 @@ mod tests {
                 (diag::IMMUTABLE_PART_CHANGED, "immutable part c.xml is missing", true),
             ]
         );
+    }
+
+    fn metadata_of(xml: &str) -> Vec<MetadataNode> {
+        let mut package = Package::new();
+        package.set_part("word/a.xml", xml.as_bytes().to_vec()).expect("set");
+        xml_metadata(&package.encode().expect("encode")).expect("metadata")
+    }
+
+    /// Comments under the same element path share a key, other paths differ, and a deep document with a comment at
+    /// every level is keyed in one pass (no ancestry string per comment).
+    #[test]
+    fn metadata_keys_follow_the_element_path() {
+        let nodes = metadata_of("<a><b><!--x--></b><b><!--y--></b><c><!--z--></c></a>");
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(nodes[0].1, nodes[1].1, "the same path");
+        assert_ne!(nodes[0].1, nodes[2].1, "another path");
+        assert_ne!(nodes[0].2, nodes[1].2, "the bytes differ");
+        let depth = 3000;
+        let deep = format!("{}{}", "<d><!--n-->".repeat(depth), "</d>".repeat(depth));
+        let nodes = metadata_of(&deep);
+        assert_eq!(nodes.len(), depth);
+        assert!(nodes.iter().all(|node| node.1.len() == 64), "each key is one hash");
     }
 
     #[test]

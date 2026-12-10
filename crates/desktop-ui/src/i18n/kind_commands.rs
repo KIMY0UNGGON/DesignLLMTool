@@ -142,7 +142,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("그림을 열어 주세요", "Open a figure"),
     ("이 패널은 그래프가 아닙니다", "This panel isn't a graph"),
     ("오차 기준 표시를 바꾸지 못했습니다. 그림이 최신 상태이고 다른 변경이 끝났는지 확인하세요", "Couldn't change the error bar type display. Check that the figure is up to date and other changes have finished"),
-    ("자산 해시(asset_sha256)는 64자리 16진수여야 합니다", "The asset hash (asset_sha256) must be 64 hex digits"),
+    ("자산 해시(asset_sha256)는 64자리 소문자 16진수여야 합니다", "The asset hash (asset_sha256) must be 64 lowercase hex digits"),
     ("지정한 이미지가 선택한 이미지와 다릅니다. 그 이미지를 먼저 고르세요", "The specified image differs from the selected image. Select that image first"),
     ("다른 작업이 이 이미지를 사용하는 중입니다. 끝난 뒤 다시 시도하세요", "Another task is using this image. Try again when it finishes"),
     ("변경을 보내지 못했습니다. 최신 상태를 확인한 뒤 다시 시도하세요", "Couldn't send the change. Check the latest state and try again"),

@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 designllm-contracts.workspace = true
+designllm-fsx.workspace = true
 designllm-core.workspace = true
 designllm-render.workspace = true
 designllm-docx.workspace = true

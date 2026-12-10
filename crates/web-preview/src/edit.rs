@@ -69,9 +69,38 @@ fn invalid_frame() -> DltError {
     DltError::invalid("invalid web board control frame")
 }
 
+/// The page runtime bound to a per-session capability `nonce` so untrusted page scripts cannot forge edit messages.
+#[cfg(any(windows, test))]
+pub(crate) fn runtime_script(nonce: &str) -> String {
+    debug_assert!(!nonce.is_empty() && !nonce.contains('\'') && !nonce.contains('\\') && !nonce.chars().any(char::is_control));
+    EDIT_RUNTIME.replace("__DLT_EDIT_NONCE__", nonce)
+}
+
+/// The stdout line for a page message authenticated with the session's `expected_nonce`: `edit\t<json>`.
+/// Refuses missing/mismatched nonces, oversized payloads, control characters, and non-object JSON.
+#[cfg(any(windows, test))]
+pub(crate) fn authenticated_edit_line(message: &str, expected_nonce: &str) -> Option<String> {
+    if expected_nonce.is_empty() {
+        return None;
+    }
+    let rest = message.strip_prefix(EDIT_MESSAGE_PREFIX)?;
+    let (nonce, payload) = rest.split_once(' ')?;
+    if nonce.len() != expected_nonce.len()
+        || nonce.bytes().zip(expected_nonce.bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0
+    {
+        return None;
+    }
+    if payload.len() > MAX_EDIT_MESSAGE_BYTES || payload.chars().any(char::is_control) {
+        return None;
+    }
+    matches!(serde_json::from_str::<serde_json::Value>(payload), Ok(serde_json::Value::Object(_)))
+        .then(|| format!("edit\t{payload}"))
+}
+
 /// The stdout line for a page message: `edit\t<json>`. None for any other message, and for one with a control character,
 /// which the runtime's JSON never has.
 #[cfg(any(windows, test))]
+#[allow(dead_code)]
 pub(crate) fn edit_line(message: &str) -> Option<String> {
     let payload = message.strip_prefix(EDIT_MESSAGE_PREFIX)?;
     (payload.len() <= MAX_EDIT_MESSAGE_BYTES && !payload.chars().any(char::is_control)).then(|| format!("edit\t{payload}"))
@@ -81,6 +110,12 @@ pub(crate) fn edit_line(message: &str) -> Option<String> {
 #[cfg(any(windows, test))]
 pub(crate) fn state_message(rev: &str, mode: bool) -> String {
     format!("{{\"rev\":\"{rev}\",\"mode\":{mode}}}")
+}
+
+/// When edit mode is off, omit `rev` so untrusted page scripts never learn the current revision hash.
+#[cfg(any(windows, test))]
+pub(crate) fn state_message_for_mode(rev: &str, mode: bool) -> String {
+    if mode { state_message(rev, true) } else { mode_message(false) }
 }
 
 /// The message that sets edit mode: `{"mode":<bool>}`.
@@ -168,6 +203,41 @@ mod tests {
         assert_eq!(served_bytes(root, &outside, "text/html", html.clone()), html);
         let bad = vec![0xff, 0xfe, b'<'];
         assert_eq!(served_bytes(root, &root.join("bad.html"), "text/html", bad.clone()), bad);
+    }
+
+    #[test]
+    fn authenticated_edit_messages_require_matching_session_nonce_and_object_json() {
+        let nonce = "0b1c2d3e-4f50-4a6b-8c7d-9e0f1a2b3c4d";
+        assert_eq!(
+            authenticated_edit_line(&format!("designllm.edit {nonce} {{\"kind\":\"deselect\"}}"), nonce).as_deref(),
+            Some("edit\t{\"kind\":\"deselect\"}")
+        );
+        assert_eq!(authenticated_edit_line("designllm.edit {\"kind\":\"deselect\"}", nonce), None);
+        assert_eq!(authenticated_edit_line("designllm.edit wrong-nonce {\"kind\":\"deselect\"}", nonce), None);
+        assert_eq!(authenticated_edit_line(&format!("designllm.edit {nonce} [1,2]"), nonce), None);
+        assert_eq!(authenticated_edit_line(&format!("designllm.edit {nonce} {{\"a\":\"x\ny\"}}"), nonce), None);
+        assert!(runtime_script(nonce).contains(nonce));
+        assert!(!runtime_script(nonce).contains("__DLT_EDIT_NONCE__"));
+        let off: serde_json::Value = serde_json::from_str(&state_message_for_mode(&"a".repeat(64), false)).unwrap();
+        assert_eq!(off["mode"], false);
+        assert!(off.get("rev").is_none(), "rev must not be sent while edit mode is off");
+        let on: serde_json::Value = serde_json::from_str(&state_message_for_mode(&"a".repeat(64), true)).unwrap();
+        assert_eq!(on["mode"], true);
+        assert_eq!(on["rev"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn runtime_ignores_synthetic_input_and_page_replaced_builtins() {
+        // A page script can dispatch its own events and replace built-ins; the runtime must act only on the user's input and
+        // read and send only through the built-ins it captured before the page ran.
+        for handler in ["onMove", "onClick", "onDoubleClick", "onKey", "onBlur"] {
+            let start = EDIT_RUNTIME.find(&format!("function {handler}(e) {{")).unwrap_or_else(|| panic!("{handler}"));
+            let first = EDIT_RUNTIME[start..].lines().nth(1).unwrap();
+            assert!(first.contains("if (!e.isTrusted"), "{handler} must refuse synthetic events first: {first}");
+        }
+        for unsafe_use in ["JSON.stringify", ".getAttribute(", ".hasAttribute(", "e.target", "e.key", "e.ctrlKey", "e.shiftKey"] {
+            assert!(!EDIT_RUNTIME.contains(unsafe_use), "{unsafe_use} reads a page-replaceable built-in");
+        }
     }
 
     #[test]

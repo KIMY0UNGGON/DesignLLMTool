@@ -305,21 +305,10 @@ fn label_of(table: &[(&'static str, &'static str)], name: &str) -> &'static str 
 }
 
 /// A1 bounds of `text` (`B2` or `B2:D9`) as ((top, left), (bottom, right)), one-based.
-pub fn range_bounds(text: &str) -> Option<((u32, u32), (u32, u32))> {
-    let mut parts = text.split(':');
-    let first = parse_address(parts.next()?)?;
-    let second = match parts.next() {
-        Some(part) => parse_address(part)?,
-        None => first,
-    };
-    Some(((first.0.min(second.0), first.1.min(second.1)), (first.0.max(second.0), first.1.max(second.1))))
-}
+pub use designllm_workbook_render::a1::parse_area as range_bounds;
 
 /// The A1 text of a one-based rectangle: `B2`, or `B2:D9`.
-pub fn area_text(top: u32, left: u32, bottom: u32, right: u32) -> String {
-    let first = format!("{}{top}", column_name(left));
-    if top == bottom && left == right { first } else { format!("{first}:{}{bottom}", column_name(right)) }
-}
+pub use designllm_workbook_render::a1::area_text;
 
 /// What a rule tests, in words.
 pub fn describe(kind: &WorkbookCfKind) -> String {

@@ -555,6 +555,60 @@ mod tests {
         assert!(!lists[0].contains(&copy_sld));
     }
 
+    /// A slide that another slide links to, or that a custom show lists, is not removed: the reference is preserved as it
+    /// is and would dangle, and the package check would refuse every later save. A slide nothing points at is removed,
+    /// and so is a linked slide together with the slide that links to it.
+    #[test]
+    fn a_slide_still_linked_or_in_a_custom_show_is_refused_removal_and_an_unreferenced_one_is_removed() {
+        let size = designllm_contracts::Size { width: 12_192_000, height: 6_858_000 };
+        let spec = || create::SlideSpec { shapes: String::new(), pictures: vec![] };
+        let base = guard::open_package(&create::build_deck("Deck", size, &[spec(), spec(), spec()]).unwrap()).unwrap();
+        let put = |_: &[u8], _: &str| -> crate::DltResult<designllm_contracts::AssetRef> { Err(crate::DltError::unsupported("no assets")) };
+        let records = |opened: &OpenedDeck| -> Vec<model::PageMap> {
+            opened.pages.iter().map(|p| model::from_value(&p.id, opened.mappings.get(&p.id).unwrap()).unwrap()).collect()
+        };
+        let save_without = |package: &Package, removed: std::ops::Range<usize>| {
+            let opened = open_deck(package, &put).unwrap();
+            let mut pages = opened.pages.clone();
+            pages.drain(removed);
+            write_deck_reporting(package, &pages, &opened.mappings, &Default::default(), &NoAssets).map(|(out, _)| out)
+        };
+        let clean = |out: &Package| opc::verify(out, ns::EXPECTED_TARGET_TYPES).errors;
+        let slides = records(&open_deck(&base, &put).unwrap());
+
+        let out = save_without(&base, 2..3).expect("an unreferenced slide is removed");
+        assert!(clean(&out).is_empty(), "{:?}", clean(&out));
+
+        // Slide 1 jumps to slide 2.
+        let mut linked = base.clone();
+        let rels_part = opc::rels_part_for(&slides[0].part);
+        let mut rels = opc::parse_rels(linked.part(&rels_part).unwrap()).unwrap();
+        rels.push(opc::Relationship {
+            id: writer::next_rel_id(&rels),
+            rel_type: ns::REL_SLIDE.into(),
+            target: writer::relative(&slides[0].part, &slides[1].part),
+            external: false,
+        });
+        linked.set_part(&rels_part, opc::rels_to_xml(&rels)).unwrap();
+        let error = save_without(&linked, 1..2).expect_err("the linked slide stays");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains(&slides[1].part) && error.message.contains(&slides[0].part), "{}", error.message);
+        let out = save_without(&linked, 0..2).expect("the link goes with the slide that holds it");
+        assert!(clean(&out).is_empty(), "{:?}", clean(&out));
+
+        // A custom show lists slide 2.
+        let xml = String::from_utf8(base.part(ns::PRESENTATION_PART).unwrap().to_vec()).unwrap();
+        let at = xml.find("<p:notesSz").unwrap();
+        let at = at + xml[at..].find("/>").unwrap() + 2;
+        let show = format!("<p:custShowLst><p:custShow name=\"Short\" id=\"0\"><p:sldLst><p:sld r:id=\"{}\"/></p:sldLst></p:custShow></p:custShowLst>", slides[1].rel_id);
+        let mut shown = base.clone();
+        shown.set_part(ns::PRESENTATION_PART, format!("{}{show}{}", &xml[..at], &xml[at..]).into_bytes()).unwrap();
+        let error = save_without(&shown, 1..2).expect_err("the slide in the custom show stays");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains("custom show \"Short\""), "{}", error.message);
+        assert!(save_without(&shown, 2..3).is_ok(), "a slide the custom show does not list is removed");
+    }
+
     /// Regression: a rectangle and a text box with the default style, added to a created deck, write and verify
     /// without a semantic mismatch. The read-back style must equal the model style.
     #[test]

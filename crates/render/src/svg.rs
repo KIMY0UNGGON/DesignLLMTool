@@ -15,21 +15,8 @@ use std::fmt::Write as _;
 
 mod font;
 
-pub(crate) fn esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c if (c as u32) < 0x20 && c != '\t' && c != '\n' && c != '\r' => {}
-            c => out.push(c),
-        }
-    }
-    out
-}
+/// Text or attribute value escaped for XML. Characters that XML does not allow are dropped.
+pub(crate) use designllm_contracts::xml_escape::escape_lossy as esc;
 
 fn mm(emu: i64) -> String { format!("{:.4}", emu as f64 / EMU_PER_MM as f64) }
 
@@ -446,5 +433,16 @@ mod fx {
         let fill = fill(defs, ids, diags, style, bounds, node, op);
         let stroke = stroke(diags, style, style.stroke_width, node, op);
         let _ = writeln!(body, "<path data-node-id=\"{}\" d=\"{d}\"{rule}{fill}{stroke}/>", esc(node));
+    }
+}
+
+#[cfg(test)]
+mod esc_tests {
+    use super::esc;
+
+    #[test]
+    fn characters_that_xml_forbids_are_dropped() {
+        assert_eq!(esc("a\u{FFFE}b\u{FFFF}c\u{1}\u{B}d"), "abcd");
+        assert_eq!(esc("\t\n\r \u{FFFD}\u{E000}\u{10FFFF}<&"), "\t\n\r \u{FFFD}\u{E000}\u{10FFFF}&lt;&amp;");
     }
 }

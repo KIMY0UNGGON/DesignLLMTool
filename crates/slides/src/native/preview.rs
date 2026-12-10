@@ -736,41 +736,6 @@ fn themed_chart_xml(package: &designllm_package::Package, chart: &[u8]) -> DltRe
     apply_theme_colours(chart, &theme.colors)
 }
 
-/// A `RRGGBB` colour with DrawingML luminance modifiers applied in HSL: `lumMod` scales the lightness, `lumOff` adds to it.
-/// The result is clamped to 0..=1 lightness and written as uppercase `RRGGBB`.
-fn with_luminance(hex: &str, lum_mod: Option<f64>, lum_off: Option<f64>) -> String {
-    let channel = |i: usize| f64::from(u8::from_str_radix(hex.get(i..i + 2).unwrap_or("00"), 16).unwrap_or(0)) / 255.0;
-    let (r, g, b) = (channel(0), channel(2), channel(4));
-    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
-    let delta = max - min;
-    let lightness = (max + min) / 2.0;
-    let saturation = if delta == 0.0 { 0.0 } else { delta / (1.0 - (2.0 * lightness - 1.0).abs()) };
-    let hue = if delta == 0.0 {
-        0.0
-    } else if max == r {
-        60.0 * (((g - b) / delta) % 6.0)
-    } else if max == g {
-        60.0 * ((b - r) / delta + 2.0)
-    } else {
-        60.0 * ((r - g) / delta + 4.0)
-    };
-    let hue = hue.rem_euclid(360.0);
-    let lightness = (lightness * lum_mod.unwrap_or(1.0) + lum_off.unwrap_or(0.0)).clamp(0.0, 1.0);
-    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
-    let second = chroma * (1.0 - ((hue / 60.0) % 2.0 - 1.0).abs());
-    let offset = lightness - chroma / 2.0;
-    let (r1, g1, b1) = match (hue / 60.0) as u32 {
-        0 => (chroma, second, 0.0),
-        1 => (second, chroma, 0.0),
-        2 => (0.0, chroma, second),
-        3 => (0.0, second, chroma),
-        4 => (second, 0.0, chroma),
-        _ => (chroma, 0.0, second),
-    };
-    let to_byte = |v: f64| ((v + offset) * 255.0).round().clamp(0.0, 255.0) as u8;
-    format!("{:02X}{:02X}{:02X}", to_byte(r1), to_byte(g1), to_byte(b1))
-}
-
 /// Writes theme colours into chart XML. Each `a:schemeClr` that names a theme colour becomes an `a:srgbClr` of that
 /// colour, and keeps its children. A series without `c:spPr` gets the fill of accent `(c:idx % 6) + 1`, as PowerPoint
 /// gives it. XML that does not parse is returned unchanged, so the chart crate reports it as before.
@@ -802,23 +767,26 @@ fn apply_theme_colours(chart: &[u8], colors: &std::collections::BTreeMap<String,
                 continue;
             };
             let range = (node.range().start + offset)..(node.range().end + offset);
-            // The luminance modifiers (`lumMod`, `lumOff`) are applied to the colour here and dropped from the element, so
-            // the chart crate reads the final colour; the other children (such as alpha) are kept.
-            let modifier = |name: &str| {
-                node.children()
-                    .find(|c| c.is_element() && c.tag_name().name() == name)
-                    .and_then(|c| c.attribute("val"))
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .map(|v| v / 100_000.0)
+            // The colour transforms (`lumMod`, `lumOff`, `tint`, `shade`) are applied to the colour here by the one DrawingML
+            // rule (`contracts::color::apply_drawingml_transforms`) and dropped from the element, so the chart crate reads the
+            // final colour; the other children (such as alpha) are kept.
+            let is_transform = |c: &roxmltree::Node| {
+                c.is_element() && designllm_contracts::color::DRAWINGML_TRANSFORMS.contains(&c.tag_name().name())
             };
-            let (lum_mod, lum_off) = (modifier("lumMod"), modifier("lumOff"));
-            let (hex, inner) = if lum_mod.is_some() || lum_off.is_some() {
+            let transforms: Vec<(&str, f64)> = node
+                .children()
+                .filter(is_transform)
+                .filter_map(|c| Some((c.tag_name().name(), c.attribute("val")?.trim().parse::<f64>().ok()?)))
+                .collect();
+            let base = designllm_contracts::color::parse_rgb6(&hex);
+            let (hex, inner) = if let (false, Some(base)) = (transforms.is_empty(), base) {
                 let kept: String = node
                     .children()
-                    .filter(|c| c.is_element() && !matches!(c.tag_name().name(), "lumMod" | "lumOff"))
+                    .filter(|c| c.is_element() && !is_transform(c))
                     .map(|c| std::str::from_utf8(&chart[(c.range().start + offset)..(c.range().end + offset)]).unwrap_or(""))
                     .collect();
-                (with_luminance(&hex, lum_mod, lum_off), kept)
+                let rgb = designllm_contracts::color::apply_drawingml_transforms(base, transforms);
+                (designllm_contracts::color::rgb_to_hex(rgb)[1..].to_owned(), kept)
             } else {
                 let inner = match designllm_package::xml::content_range(chart, &range)? {
                     Some(content) => std::str::from_utf8(&chart[content]).unwrap_or("").to_string(),
@@ -915,11 +883,15 @@ mod chart_colour_tests {
         assert!(out.contains(r#"<a:srgbClr val="800000"><a:alpha val="40000"/></a:srgbClr>"#), "red at half lightness with alpha kept: {out}");
     }
 
+    /// A tint or shade on a theme colour is applied as on a shape (contracts::color), not left for the chart reader, which
+    /// ignores it: the preview and the slide agree.
     #[test]
-    fn luminance_modifiers_follow_hsl() {
-        assert_eq!(with_luminance("FFFFFF", Some(0.5), None), "808080");
-        assert_eq!(with_luminance("000000", None, Some(0.35)), "595959");
-        assert_eq!(with_luminance("FF0000", None, None), "FF0000");
-        assert_eq!(with_luminance("FF0000", Some(0.5), None), "800000");
+    fn a_tint_or_shade_is_applied_as_on_a_shape_and_dropped() {
+        let chart = br#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><c:spPr><a:solidFill><a:schemeClr val="accent1"><a:shade val="50000"/><a:alpha val="40000"/></a:schemeClr></a:solidFill></c:spPr></c:chartSpace>"#;
+        let out = String::from_utf8(apply_theme_colours(chart, &colours(&[("accent1", "4472C4")])).unwrap()).unwrap();
+        let shaded = designllm_contracts::color::apply_drawingml_transforms([0x44, 0x72, 0xC4], [("shade", 50_000.0)]);
+        let hex = &designllm_contracts::color::rgb_to_hex(shaded)[1..];
+        assert!(out.contains(&format!(r#"<a:srgbClr val="{hex}"><a:alpha val="40000"/></a:srgbClr>"#)), "{out}");
+        assert!(!out.contains("shade"), "{out}");
     }
 }

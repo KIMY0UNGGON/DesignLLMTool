@@ -31,6 +31,7 @@ use crate::text::{is_forced_break, LogicalParagraph};
 use crate::text_links::TextLinkSpan;
 use crate::tree::{diag, page_setup_problem};
 use designllm_contracts::*;
+use designllm_render::mul_div_round;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -1429,10 +1430,21 @@ impl<'r> Layouter<'r> {
             self.diag("empty_table", "A table without rows is not shown", Some(t.id.clone()), false);
             return Ok(vec![]);
         }
-        let mut cols: Vec<i64> = t.column_widths.iter().map(|w| (*w).max(1)).collect();
-        let mut problem = t.column_widths.iter().any(|w| *w <= 0);
+        const MAX_TABLE_COLS: usize = 1_024;
+        const MAX_TABLE_ROWS: usize = 100_000;
+        if nrows > MAX_TABLE_ROWS {
+            return Err(DltError::invalid(format!("table has too many rows ({nrows} > {MAX_TABLE_ROWS})")));
+        }
+        let mut cols: Vec<i64> = t.column_widths.iter().take(MAX_TABLE_COLS).map(|w| (*w).max(1)).collect();
+        let mut problem = t.column_widths.iter().any(|w| *w <= 0) || t.column_widths.len() > MAX_TABLE_COLS;
         if cols.is_empty() {
-            let n = t.rows.iter().map(|r| r.iter().map(|c| c.column_span.max(1) as usize).sum::<usize>()).max().unwrap_or(1).max(1);
+            let n = t
+                .rows
+                .iter()
+                .map(|r| r.iter().fold(0usize, |acc, c| acc.saturating_add(c.column_span.max(1) as usize)))
+                .max()
+                .unwrap_or(1)
+                .clamp(1, MAX_TABLE_COLS);
             cols = vec![(width / n as i64).max(1); n];
             problem = true;
         }
@@ -1443,11 +1455,16 @@ impl<'r> Layouter<'r> {
             let mut c = 0usize;
             for cell in row {
                 while c < cols.len() && occupied[r][c] { c += 1; }
-                let cs = cell.column_span.max(1) as usize;
+                let want_cs = cell.column_span.max(1) as usize;
                 let want_rs = cell.row_span.max(1) as usize;
                 let rs = want_rs.min(nrows - r);
-                if cell.column_span == 0 || cell.row_span == 0 || want_rs != rs { problem = true; }
-                while c + cs > cols.len() {
+                if c >= MAX_TABLE_COLS {
+                    problem = true;
+                    break;
+                }
+                let cs = want_cs.min(MAX_TABLE_COLS - c);
+                if cell.column_span == 0 || cell.row_span == 0 || want_rs != rs || want_cs != cs { problem = true; }
+                while c.saturating_add(cs) > cols.len() {
                     problem = true;
                     let w = *cols.last().unwrap_or(&1);
                     cols.push(w);
@@ -1579,13 +1596,13 @@ impl<'r> Layouter<'r> {
             h = w;
         }
         if w > width {
-            h = mul_div(h, width, w).max(1);
+            h = mul_div_round(h, width, w).max(1);
             w = width;
             self.diag("image_scaled_to_fit", "An image wider than the text area is shown scaled to fit", Some(node.id.clone()), false);
         }
         if let Some(max_h) = max_height {
             if h > max_h {
-                w = mul_div(w, max_h, h).max(1);
+                w = mul_div_round(w, max_h, h).max(1);
                 h = max_h;
                 self.diag("image_scaled_to_fit", "An image taller than the page area is shown scaled to fit", Some(node.id.clone()), false);
             }
@@ -1650,18 +1667,9 @@ fn x_at(rs: &RunShape, byte: usize) -> i64 {
             if k == 0 || k >= b.len() { return *cx.last().unwrap_or(&0); }
             let (a0, a1) = (b[k - 1], b[k]);
             let (x0, x1) = (cx[k - 1], cx[k]);
-            x0 + mul_div(x1 - x0, (byte - a0) as i64, (a1 - a0) as i64)
+            x0 + mul_div_round(x1 - x0, (byte - a0) as i64, (a1 - a0) as i64)
         }
     }
-}
-
-fn mul_div(a: i64, b: i64, c: i64) -> i64 {
-    if c == 0 { return 0; }
-    let n = i128::from(a) * i128::from(b);
-    let c = i128::from(c);
-    let q = n / c;
-    let r = n % c;
-    (q + if 2 * r.abs() >= c.abs() { n.signum() * c.signum() } else { 0 }) as i64
 }
 
 fn build_clusters(lp: &LogicalParagraph, p: &Paragraph, runs: &[RunShape], hangul: bool) -> Vec<Cluster> {

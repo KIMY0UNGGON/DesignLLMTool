@@ -5,6 +5,7 @@
 //! `styles.xml` `dxfs`; a data bar also has an `x14` entry in the worksheet `extLst`, linked by a GUID (see [`sync_x14`]).
 //! Excel's formulas for the text and time-period rules are reproduced from the saved XML of Excel 16 (spec-c.md, section 1).
 use super::*;
+use crate::color::hex_of_argb;
 use crate::sheet::document;
 use crate::sqref;
 use designllm_package::xml;
@@ -356,21 +357,8 @@ fn points_of(node: Node) -> Vec<WorkbookCfPoint> {
         .collect()
 }
 
-pub(super) fn hex_of_argb(argb: &str) -> Option<String> {
-    let hex = match argb.len() {
-        8 => &argb[2..],
-        6 => argb,
-        _ => return None,
-    };
-    hex.chars().all(|c| c.is_ascii_hexdigit()).then(|| format!("#{}", hex.to_ascii_uppercase()))
-}
-
 pub(super) fn argb_of_hex(colour: &str) -> DltResult<String> {
-    let hex = colour.strip_prefix('#').unwrap_or(colour);
-    if hex.len() != 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(invalid("colours are #RRGGBB"));
-    }
-    Ok(format!("FF{}", hex.to_ascii_uppercase()))
+    Ok(format!("FF{}", crate::color::rgb_of_hex(colour)?))
 }
 
 fn colour_of(node: Node) -> Option<String> {
@@ -434,13 +422,13 @@ fn read_rule(node: Node, dxfs: &[WorkbookDxf]) -> Option<WorkbookCfRule> {
 // Rule XML
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// Excel's formula text: no leading `=`.
-fn formula_text(formula: &str) -> &str {
-    formula.strip_prefix('=').unwrap_or(formula)
+/// Excel's formula text: no leading `=`, and the `_xlfn.` prefix on newer functions.
+fn formula_text(formula: &str) -> String {
+    crate::xlfn::with_prefixes(formula.strip_prefix('=').unwrap_or(formula))
 }
 
 fn formula_elements(formulas: &[String]) -> DltResult<String> {
-    formulas.iter().map(|f| Ok(format!("<formula>{}</formula>", xml::escape_text(formula_text(f))?))).collect()
+    formulas.iter().map(|f| Ok(format!("<formula>{}</formula>", xml::escape_text(&formula_text(f))?))).collect()
 }
 
 /// The `cfRule` for `rule` at `priority`, anchored at `anchor` (top-left cell of the range; relative references are written against it).
@@ -476,7 +464,7 @@ fn rule_xml(rule: &WorkbookCfRule, priority: u32, anchor: &str, dxf: Option<usiz
         }
         WorkbookCfKind::Expression { formula } => format!(
             r#"<cfRule type="expression"{dxf_attr} priority="{p}"{stop}><formula>{}</formula></cfRule>"#,
-            xml::escape_text(formula_text(formula))?
+            xml::escape_text(&formula_text(formula))?
         ),
         WorkbookCfKind::TopBottom { bottom, percent, rank } => format!(
             r#"<cfRule type="top10"{dxf_attr} priority="{p}"{}{} rank="{rank}"/>"#,

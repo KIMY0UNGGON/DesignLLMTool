@@ -9,6 +9,27 @@ use designllm_contracts::{ArtifactKind, NaturalUnit, EMU_PER_CSS_PX, EMU_PER_INC
 use serde_json::{json, Value};
 
 use crate::catalog::{tools_for, Scope};
+use crate::directions::{self, DesignMode};
+
+/// Topic slug for offline visual direction exploration (`design_guide` topic `directions`).
+pub const DIRECTIONS_TOPIC: &str = "directions";
+
+/// Step-scoped guidance stage for `design_guide` (prevents overloading one turn with explore + build rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideStage {
+    Explore,
+    Build,
+}
+
+impl GuideStage {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "explore" => Some(Self::Explore),
+            "build" => Some(Self::Build),
+            _ => None,
+        }
+    }
+}
 
 /// URI of the frame presets resource (JSON).
 pub const PRESETS_URI: &str = "designllm://presets";
@@ -26,7 +47,7 @@ pub const OPERATION_INTENTS: &[(&str, &[&str])] = &[
             "set_page_setup", "set_table_dimensions", "set_canvas_table_column_widths", "arrange_panels", "set_layout", "set_axis_ticks",
             "put_token", "remove_token", "set_token_mode", "bind_token", "unbind_token",
             "set_variant_style", "set_page_size", "set_node_appearance", "set_node_transform", "set_figure_image_transform",
-            "set_plot_display", "set_canvas_page_guides", "set_canvas_image_crop", "set_theme",
+            "set_plot_display", "set_canvas_page_guides", "set_canvas_image_crop", "set_theme", "edit_office_object",
         ],
     ),
     (
@@ -264,14 +285,15 @@ const MOBILE_SCREEN: Page = Page {
     title: "Mobile screen",
     description: "One phone screen as a canvas artifact, exported as PNG, PDF, SVG or HTML.",
     task: true,
-    tools: &["artifact_create", "artifact_inspect", "changes_validate", "changes_apply", "render_get", "artifact_export"],
+    tools: &["artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "render_get", "artifact_export"],
     steps: &[
+        "Mode: Operate. Prioritize scanability, clarity, and ergonomics over drama: use a Restrained palette (clean neutral surfaces + one functional accent), keep controls at least 44 x 44 px, body text at least 14 px, and show elevation once (a hairline or a soft shadow, never both).",
         "artifact_create with kind canvas and the phone preset size: 390 x 844 px = 3714750 x 8039100 EMU. phone_large (430 x 932 px) is the other common screen size.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build the screen: add_node (content: page_id and node), set_text (content), set_geometry (design: bounds), set_style (design: fill, color, font_size, align), set_layout (design: row or column; absolute is the default).",
         "Use corner_radius and the other Effects fields only if the capability report lists Effects as supported.",
         "changes_validate, then changes_apply with the revision you read. allowed_intents needs content and design.",
-        "render_get the page. Check that text fits, that controls are at least 44 px high, and that text contrast is at least 4.5:1. These are design targets; the engine does not enforce them.",
+        "render_get the page. Check that text fits, that controls are at least 44 px high, and that text contrast meets WCAG 2.1 (4.5:1 body, 3.0:1 large text); artifact_validate reports contrast, clipping, overlap, padding, and margin findings.",
         "artifact_export with format png (or pdf, svg, html). required_editability is the least editability you accept. The result reports the editability and any losses.",
     ],
     examples: &[
@@ -281,7 +303,7 @@ const MOBILE_SCREEN: Page = Page {
         ),
         (
             "changes_apply",
-            r##"{"request_id":"<new UUID>","actor":"agent","workspace_id":"<workspace_id>","artifact_id":"<artifact_id>","base_revision":1,"allowed_intents":["content","design"],"operations":[{"op":"set_text","node_id":"<node_id>","text":"Sign in"},{"op":"set_style","node_ids":["<node_id>"],"patch":{"fill":"#1A73E8"}}]}"##,
+            r##"{"request_id":"<new UUID>","actor":"agent","workspace_id":"<workspace_id>","artifact_id":"<artifact_id>","base_revision":1,"allowed_intents":["content","design"],"operations":[{"op":"set_text","node_id":"<node_id>","text":"Sign in"},{"op":"set_style","node_ids":["<node_id>"],"patch":{"fill":"#2457A7"}}]}"##,
         ),
         (
             "artifact_export",
@@ -295,13 +317,17 @@ const LANDING_PAGE: Page = Page {
     title: "Landing page",
     description: "A desktop-width page with sections, as a canvas artifact, exported as PDF or HTML.",
     task: true,
-    tools: &["artifact_create", "artifact_inspect", "changes_validate", "changes_apply", "render_get", "artifact_export"],
+    tools: &[
+        "design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply",
+        "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "render_get", "artifact_export",
+    ],
     steps: &[
+        "Mode: Persuade. Do not collapse to a plain white minimal report: Committed, Full, or Drenched colour grounds and a bold typographic scale (>= 2.5x headline-to-body ratio) are encouraged while keeping WCAG contrast (>= 4.5:1 body, >= 3.0:1 large text). Without a user palette or reference, call design_guide with topic directions (mode persuade, subject <topic>) and preview 3 distinct hero directions via proposal_create, proposal_preview (page_index 0), and asset_read before applying the user's pick with proposal_apply.",
         "artifact_create with kind canvas and the desktop preset: 1440 x 900 px = 13716000 x 8572500 EMU.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build sections with row and column layouts (set_layout, design), then text and shapes (add_node, set_text, set_geometry, set_style).",
         "changes_validate, then changes_apply with the revision you read. allowed_intents needs content and design.",
-        "render_get each page you need to check.",
+        "Call artifact_validate and render_get each page you need to check.",
         "artifact_export with format pdf or html. Read the editability and losses in the result before you deliver the file.",
     ],
     examples: &[
@@ -321,13 +347,17 @@ const SOCIAL_POST: Page = Page {
     title: "Social post",
     description: "A square, portrait or story frame as a canvas artifact, exported as PNG.",
     task: true,
-    tools: &["artifact_create", "artifact_inspect", "changes_validate", "changes_apply", "render_get", "artifact_export"],
+    tools: &[
+        "design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply",
+        "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "render_get", "artifact_export",
+    ],
     steps: &[
+        "Mode: Persuade. Committed, Full, or Drenched colour grounds and a bold headline scale (>= 2.5x) are encouraged while meeting WCAG contrast. Without a user palette, call design_guide with topic directions (mode persuade, subject <topic>) and preview 3 distinct directions with proposal_create, proposal_preview, and asset_read before proposal_apply.",
         "artifact_create with kind canvas and a social preset: social_square 1080 x 1080 px, social_portrait 1080 x 1350 px, or story 1080 x 1920 px. EMU sizes are in the presets resource.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build the post with add_node, set_text, set_geometry and set_style (fill, color, font_size, align).",
         "changes_validate, then changes_apply. allowed_intents needs content and design.",
-        "render_get and check that no text is cut at the frame edge.",
+        "Call artifact_validate and render_get and check that no text is cut at the frame edge.",
         "artifact_export with format png (or svg).",
     ],
     examples: &[
@@ -347,13 +377,17 @@ const POSTER: Page = Page {
     title: "Poster",
     description: "A print-size canvas artifact measured in millimetres, exported as PDF.",
     task: true,
-    tools: &["artifact_create", "artifact_inspect", "changes_validate", "changes_apply", "render_get", "artifact_export"],
+    tools: &[
+        "design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply",
+        "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "render_get", "artifact_export",
+    ],
     steps: &[
+        "Mode: Persuade. Posters benefit from Committed, Full, or Drenched colour grounds and a dramatic headline scale (>= 2.5x) rather than plain minimal-report neutrality. Without a user palette, call design_guide with topic directions (mode persuade, subject <topic>) and render 3 distinct cover previews via proposal_create, proposal_preview, and asset_read before applying the chosen direction with proposal_apply.",
         "artifact_create with kind canvas and a print preset: a3 297 x 420 mm or a4 210 x 297 mm. The natural unit is mm; the size is stored in EMU.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build the poster with add_node, set_text, set_geometry, set_style and set_layout.",
         "changes_validate, then changes_apply. allowed_intents needs content and design.",
-        "render_get and check the page.",
+        "Call artifact_validate and render_get and check the page.",
         "artifact_export with format pdf and required_editability vector. The result reports the editability and losses.",
     ],
     examples: &[
@@ -470,8 +504,11 @@ const SLIDES_LAYOUTS: Page = Page {
 };
 
 /// One style direction for a deck: colours for the theme and the explicit fills, and the theme fonts.
+/// Each style projects a canonical offline archetype in `crate::directions::ARCHETYPES` (`archetype_id`)
+/// so Canvas and Slides palettes never drift apart.
 pub struct SlideStyle {
     pub id: &'static str,
+    pub archetype_id: &'static str,
     pub name: &'static str,
     /// When the direction fits.
     pub use_for: &'static str,
@@ -498,6 +535,16 @@ impl SlideStyle {
     pub fn dark(&self) -> bool {
         luminance(self.ground) < luminance(self.ink)
     }
+}
+
+/// Relative luminance (WCAG) of `#RRGGBB` via the canonical `design_quality` helper; 0 for anything else.
+fn luminance(color: &str) -> f64 {
+    designllm_quality::rgba(color)
+        .map(|(r, g, b, _)| designllm_quality::relative_luminance_rgb((f64::from(r), f64::from(g), f64::from(b))))
+        .unwrap_or(0.0)
+}
+
+impl SlideStyle {
 
     /// The set_theme patch of this direction: dk1/lt1 the darkest and lightest of ink and ground, dk2 the secondary
     /// colour, lt2 the surface, accent1 the accent and accent2 to accent6 the series.
@@ -520,74 +567,64 @@ impl SlideStyle {
     }
 }
 
-/// Relative luminance (WCAG) of `#RRGGBB`; 0 for anything else.
-fn luminance(color: &str) -> f64 {
-    let Some((r, g, b, _)) = designllm_contracts::design_quality::rgba(color) else { return 0.0 };
-    let channel = |c: u8| {
-        let c = f64::from(c) / 255.0;
-        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
-}
-
-/// WCAG contrast ratio of two `#RRGGBB` colours.
+/// WCAG contrast ratio of two `#RRGGBB` colours (reuses canonical `design_quality::contrast_ratio`, `MCP-05`).
 pub fn contrast_ratio(a: &str, b: &str) -> f64 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    designllm_quality::contrast_ratio(a, b).unwrap_or(1.0)
 }
 
-/// The built-in slide style directions. None uses a stock framework colour, navy or a cream ground (the tests check).
+/// The built-in slide style directions, projected from canonical `directions::ARCHETYPES`.
+/// None uses a stock framework colour, navy or a cream ground (the tests check).
 pub const SLIDE_STYLES: &[SlideStyle] = &[
     SlideStyle {
-        id: "plain-report", name: "Plain report",
+        id: "plain-report", archetype_id: "monolith-paper", name: "Plain report",
         use_for: "business updates, internal reports, decisions; the restrained choice",
         rules: "white ground, near-black text, one deep teal accent for the single value that matters, hairlines instead of boxes, every slide light",
-        ground: "#FFFFFF", ink: "#1C1C1C", muted: "#5E5E5E", hairline: "#D6D6D6", surface: "#F2F2F2", accent: "#2F5D62",
+        ground: "#FFFFFF", ink: "#191919", muted: "#5A5A5A", hairline: "#D6D6D2", surface: "#F3F3F1", accent: "#2F5D62",
         series: ["#B4532A", "#A8741A", "#6B3E5E", "#5B6B3A", "#8A8A8A"],
         heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
     },
     SlideStyle {
-        id: "academic-clean", name: "Academic clean",
+        id: "academic-clean", archetype_id: "academic-okabe", name: "Academic clean",
         use_for: "conference talks, seminars, defenses, grant briefings",
         rules: "white ground, one sans family, colour-blind-safe Okabe-Ito series for every chart, the accent only on the focal series or value, citations at 12 pt in the secondary colour",
-        ground: "#FFFFFF", ink: "#1C1C1C", muted: "#595959", hairline: "#D9D9D9", surface: "#F2F2F2", accent: "#0072B2",
+        ground: "#FFFFFF", ink: "#1C1C1C", muted: "#595959", hairline: "#D4D6D9", surface: "#F3F4F6", accent: "#0072B2",
         series: ["#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9"],
         heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
     },
     SlideStyle {
-        id: "swiss-grid", name: "Swiss grid",
+        id: "swiss-grid", archetype_id: "swiss-signal", name: "Swiss grid",
         use_for: "strategy, product and design reviews; precise and confident",
         rules: "sans only, everything left-aligned to the column grid, large numbers and statements, a single red-orange accent used once per slide, 8 pt square markers instead of dots, no shadows, no boxes around text",
-        ground: "#FFFFFF", ink: "#0A0A0A", muted: "#6E6E6E", hairline: "#DADADA", surface: "#F0F0EE", accent: "#D9401E",
-        series: ["#0A0A0A", "#6E6E6E", "#A8A8A8", "#2F5D62", "#A8741A"],
+        ground: "#FFFFFF", ink: "#0D0D0D", muted: "#595959", hairline: "#D4D4D0", surface: "#F1F1EF", accent: "#B73517",
+        series: ["#0D0D0D", "#6E6E6E", "#A8A8A8", "#2F5D62", "#A8741A"],
         heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
     },
     SlideStyle {
-        id: "signal-block", name: "Signal block",
+        id: "signal-block", archetype_id: "vermilion-zine", name: "Signal block",
         use_for: "pitches, launches, keynotes that must be remembered",
-        rules: "the cover, section dividers and the closing slide are a full-slide accent rectangle with white text of 28 pt or more; content slides are white with near-black text and the accent on one element",
-        ground: "#FFFFFF", ink: "#111111", muted: "#5C5C5C", hairline: "#D4D4D4", surface: "#F1F1F1", accent: "#C8401F",
-        series: ["#111111", "#7A7A7A", "#A8741A", "#2F5D62", "#6B3E5E"],
+        rules: "the cover, section dividers and the closing slide are a full-slide accent rectangle with white text of 28 pt or more; content slides use the newsprint-neutral ground with white surfaces, near-black text and the accent on one element",
+        ground: "#F3F2F0", ink: "#141414", muted: "#575550", hairline: "#CECAC2", surface: "#FFFFFF", accent: "#B83227",
+        series: ["#141414", "#7A7A7A", "#A8741A", "#2F5D62", "#6B3E5E"],
         heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
     },
     SlideStyle {
-        id: "editorial", name: "Editorial",
+        id: "editorial", archetype_id: "plum-monograph", name: "Editorial",
         use_for: "narratives, culture, research for a general audience, public talks",
-        rules: "serif Latin titles over sans body text, a light neutral grey ground, generous margins, pull quotes (L11) and full-width images (L12), a plum accent used sparingly",
-        ground: "#F2F2F0", ink: "#161616", muted: "#5A5A5A", hairline: "#CFCFCB", surface: "#E6E6E2", accent: "#6B3E5E",
+        rules: "serif Latin titles over sans body text, a light neutral ground, generous margins, pull quotes (L11) and full-width images (L12), a plum accent used sparingly",
+        ground: "#FAFAFA", ink: "#1D1720", muted: "#5B5061", hairline: "#D7CED8", surface: "#EFEBF0", accent: "#6B355C",
         series: ["#2F5D62", "#A8741A", "#B4532A", "#5B6B3A", "#8A8A8A"],
         heading_latin: "Georgia", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
     },
     SlideStyle {
-        id: "field-earth", name: "Field and earth",
+        id: "field-earth", archetype_id: "terracotta-atelier", name: "Field and earth",
         use_for: "sustainability, food, public sector and social impact work",
-        rules: "white ground, warm terracotta accent with moss as the second series, photographs of the real subject when the user supplies them, hairlines in warm grey",
-        ground: "#FFFFFF", ink: "#2B2B2B", muted: "#62625C", hairline: "#D8D8D2", surface: "#EFEFEA", accent: "#B4532A",
-        series: ["#5B6B3A", "#A8741A", "#2F5D62", "#6B3E5E", "#8A8A84"],
+        rules: "warm stone ground, terracotta accent with moss as the second series, photographs of the real subject when the user supplies them, hairlines in warm grey",
+        ground: "#F4F3F1", ink: "#241C18", muted: "#5A4E47", hairline: "#CFC4B8", surface: "#E5DED8", accent: "#9C3B1A",
+        series: ["#4A6330", "#A8741A", "#2F5D62", "#6B3E5E", "#8A8A84"],
         heading_latin: "Pretendard", body_latin: "Pretendard", heading_ea: "Pretendard", body_ea: "Pretendard",
     },
     SlideStyle {
-        id: "ink-stage", name: "Ink stage",
+        id: "ink-stage", archetype_id: "slate-nocturne", name: "Ink stage",
         use_for: "talks on a large screen in a dark room; launches and demos",
         rules: "a neutral near-black ground (never navy) drawn as a full-slide rectangle on every slide, off-white text, an ochre accent, series chosen to stay readable on dark",
         ground: "#161616", ink: "#F2F2F0", muted: "#A6A6A6", hairline: "#3A3A3A", surface: "#242424", accent: "#E0A33A",
@@ -713,6 +750,7 @@ const DOCUMENT_EDIT: Page = Page {
         "flow_styles", "artifact_save_state",
     ],
     steps: &[
+        "Mode: Read. Prioritize clear heading hierarchy (>= 1.25x per level), comfortable line lengths, generous margins, and calm neutral typography over decorative styling.",
         "To merge native HWP table cells, artifact_inspect with office_objects=true lists table IDs and zero-based cell coordinates. Use edit_office_object with object_id and edit {action: merge, row, column, row_span, column_span}, or {action: split, row, column} on a merged anchor. Both take content intent. Read the table after a topology change.",
         "For a new document, create the requested native kind with artifact_create if the workspace does not already provide a blank target. For an existing file, artifact_open copies it into the workspace and infers docx, hwpx or hwp from its extension.",
         DOCUMENT_LAYOUT,
@@ -744,7 +782,7 @@ const FIGURE_PRINT: &str = "Size the figure for print rather than a screen, and 
 const FIGURE_NO_EXTRA_TEXT: &str = "Make a paper figure understandable from its layout without auxiliary text. Do not put a title, subtitle, section headers, a source line, or explanatory sentences inside the figure; the caption below the figure in the paper provides the title and explanation. Never write labels such as Overall flow, Inside X, Step 1, Input/Output headers, or Legend when position, grouping, and arrows already show that meaning.";
 
 /// Functional palette for diagrams and categorical palette for data, both away from stock framework colours.
-const FIGURE_PALETTE: &str = "Use colour only to encode function or category, never for decoration. Use these diagram roles with a soft fill, a matching stroke, and dark #1C1C1C text: attention or mixing #FCE3C7 / #C77A2B; feed-forward or MLP #D6E6EF / #4F7CA8; normalization #F6EDB8 / #A8922E; embedding or input encoding #E5DDF0 / #7A5C99; output head or loss #D8EBD9 / #4E8A56; the paper's new component (use once) #F7D9D4 / #B4532A; plain operations and data white / #3A3A3A; frames and guides #BDBDBD. For data series, use the colour-blind-safe Okabe-Ito palette (#E69F00, #56B4E9, #009E73, #F0E442, #0072B2, #D55E00, #CC79A7, #000000), use one sequential ramp for ordered values, draw baselines in grey, and give the proposed method the strongest colour. In a Figure artifact the first series takes the panel's fill (set_style) and later series take the renderer's palette; choosing an output profile (the figure.output_profile GUI command) sets every plot panel to the profile's first colour: Okabe-Ito blue for single_column, one_half_column and double_column, near-black #1C1C1C for high_res_print and presentation_16_9. Never use stock framework colours (COLOR_STOCK_DEFAULT).";
+const FIGURE_PALETTE: &str = "Use colour only to encode function or category, never for decoration. Use these diagram roles with a soft fill, a matching stroke, and dark #1C1C1C text: attention or mixing #FCE3C7 / #C77A2B; feed-forward or MLP #D6E6EF / #4F7CA8; normalization #F6EDB8 / #A8922E; embedding or input encoding #E5DDF0 / #7A5C99; output head or loss #D8EBD9 / #4E8A56; the paper's new component (use once) #F7D9D4 / #B4532A; plain operations and data white / #3A3A3A; frames and guides #BDBDBD. For data series, use the colour-blind-safe Okabe-Ito palette (#E69F00, #56B4E9, #009E73, #F0E442, #0072B2, #D55E00, #CC79A7, #000000), use one sequential ramp for ordered values, draw baselines in grey, and give the proposed method the strongest colour. In a Figure artifact the first series takes the panel's fill (set_style) and later series take the renderer's palette; choosing an output profile (the figure.output_profile GUI command) sets every plot panel to the profile's first colour: Okabe-Ito blue for single_column, one_half_column and double_column, near-black #1C1C1C for high_res_print and presentation_16_9. Never use stock framework colours (opt-in taste advisory COLOR_STOCK_DEFAULT).";
 
 const PAPER_DIAGRAM: Page = Page {
     slug: "paper-diagram",
@@ -813,9 +851,9 @@ const GLOSSARY: Page = Page {
         "Neutral (무채색): a grey with chroma under 5 %. Near-black ink means colours in the range #1C1C1C to #2B2B2B.",
         "Chroma (채도 폭): (max(R, G, B) - min(R, G, B)) / 255, computed from the 0-255 channel values. 0 % is a pure grey.",
         "Navy (남색): a colour with a blue hue between 205 and 250 degrees, HSL lightness at most 32 %, HSL saturation at least 25 %, and a chroma of at least 5 %, for example #0F172A, #1E293B, #111827, or #172033. Never use navy as a surface. Use a near-black neutral instead.",
-        "Stock colour (AI 기본 색): a colour within RGB distance 12 of a framework or assistant default: Tailwind blue, indigo, violet, purple, emerald, green, teal, sky, red, or rose (400 to 900 and 100 steps; not every hue has every step), Bootstrap or Material primaries, Google blue, green, or red, ChatGPT green, Claude orange, or Gemini violet. The lint check reports this as COLOR_STOCK_DEFAULT.",
+        "Stock colour (AI 기본 색): a colour within RGB distance 12 of a framework or assistant default: Tailwind blue, indigo, violet, purple, emerald, green, teal, sky, red, or rose (400 to 900 and 100 steps; not every hue has every step), Bootstrap or Material primaries, Google blue, green, or red, ChatGPT green, Claude orange, or Gemini violet. The opt-in taste lint reports this as COLOR_STOCK_DEFAULT.",
         "RGB distance (RGB 거리): the Euclidean distance between two colours' 0-255 R, G, and B values: sqrt(dR² + dG² + dB²). The maximum is 441.",
-        "Accent (강조색): the single saturated colour of a design, chosen to match the subject. Limit its coverage to at most 10 % of the area and use it only where the reader must look first.",
+        "Accent (강조색): the single saturated colour of a design, chosen to match the subject. Operate/Read default: limit its coverage to at most 10 % of the area and use it only where the reader must look first (Persuade/Experience follow mode guidance for Committed/Full/Drenched grounds when WCAG contrast holds).",
         "Saturated (채도가 높은): a colour with HSL saturation at least 40 % and HSL lightness between 25 % and 75 %.",
         "Soft fill (연한 채움): a light tint with HSL lightness at least 85 % placed behind dark text. Use soft fills to distinguish diagram blocks by their role.",
         "Dark text (진한 글자): text with HSL lightness at most 25 % and a contrast ratio of at least 4.5:1 against the fill behind it.",
@@ -828,11 +866,11 @@ const GLOSSARY: Page = Page {
         "Glow (색 후광): a clearly chromatic shadow with no offset and a blur of 4 px or more around a shape. It decorates rather than shows depth; use a neutral shadow with an offset, or none (SHADOW_GLOW).",
         "Eyebrow (제목 위 꼬리표, kicker): a short label in capitals or with widened letter spacing right above a heading, at most 60 % of its size. Delete it and let the heading carry its own weight (TEXT_EYEBROW).",
         "Section number (장식 번호): zero-padded numbers such as 01, 02, 03 placed before sections. Use them only when the reader needs the order (TEXT_SECTION_NUMBER).",
-        "Symbol icon (기호 아이콘): a check, cross, star, sparkle or arrow glyph (✓ ✗ ★ ✦ →) at the start of a line in place of a drawn icon. Use an icon from the icon set or a path instead (ICON_EMOJI).",
+        "Symbol icon (기호 아이콘): a true Unicode emoji (🚀 ✅ ❌ ✨) used at the start of a line in place of a drawn icon (ICON_EMOJI). Functional monochrome typographic symbols (✓ ✗ →) in tables and lists are allowed.",
         "Hero metric (큰 숫자 지표): a big number with a small label and a row of supporting stats as the main block of a page. Avoid it unless the numbers are the content the reader came for, and never invent the numbers.",
         "Accent bar (가장자리 색 띠, velog식 색 띠): a thin coloured stripe along one edge (top, bottom, left or right) of a card or box. It sits inside the card or box or touches it, and covers at least half of that edge. It is at most 8 px thick, is at least four times as long as it is thick, and uses a clearly chromatic colour. Do not use an accent bar unless the user asks for it. Show emphasis with type size, weight, or position instead. The lint reports it as ACCENT_BAR.",
         "Frame (프레임): a rectangle with an outline stroke (#BDBDBD, 1 px) and no fill that groups blocks; set its corner radius to 6 to 8 px.",
-        "Hero panel (히어로 패널): a large filled rectangle at the top of a page that holds the title, usually dark. Never use one in a figure; avoid it elsewhere unless the user asks.",
+        "Hero panel (히어로 패널): a large filled rectangle at the top of a page that holds the title, usually dark. Never use one in a figure; Operate/Read default avoids it unless the user asks (Persuade/Experience follow mode guidance).",
         "Pill badge (필 배지): a small rectangle with fully rounded ends (corner radius equal to half its height) holding a 1 to 3 word tag. Do not use one.",
         "Drop shadow (그림자): any shadow drawn behind a shape. Figures use no shadows. Elsewhere, a shadow with a blur of 32 px or more at 0.25 opacity or more is heavy (SHADOW_HEAVY).",
         "Big title inside a figure (그림 안의 큰 제목): any text inside a figure that names the whole figure, or any text larger than the block labels. Never draw one; the caption carries the title.",
@@ -1010,13 +1048,14 @@ const CANVAS_COMPONENTS: Page = Page {
     ],
 };
 
-/// Default visual direction for new AI designs without a user-provided style.
-pub const DEFAULT_DESIGN_STYLE: &str = "For a new design or a requested redesign without a specified palette, theme, or visual reference, start from neutrals: near-black ink (#1C1C1C to #2B2B2B, not navy), a white or light neutral grey surface, mid greys for secondary text and hairlines, and clear contrast. Add at most one accent suited to the subject (for example terracotta #B4532A, ochre #A8741A, moss #5B6B3A, deep teal #2F5D62, plum #6B3E5E, or steel #4A5D73) and use it only where the reader must look first. Never use stock framework or assistant colours: Tailwind blue, indigo, violet, emerald, green, teal, or red (#2563EB, #4F46E5, #7C3AED, #10B981, #22C55E, #EF4444 and similar shades), Bootstrap or Material primaries, Google blue, ChatGPT green, Claude orange, Gemini violet, or dark navy surfaces (#0F172A, #1E293B, #111827); the linter reports them as COLOR_STOCK_DEFAULT. Establish hierarchy using typography, spacing, and alignment. Follow the user's palette or visual reference when provided. Preserve the established palette for targeted edits that do not request a restyle.";
+/// Default visual direction for new AI designs without a user-provided style: branches across the four design modes
+/// (`Persuade`, `Operate`, `Read`, `Experience`) rather than collapsing every work to one plain minimal report.
+pub const DEFAULT_DESIGN_STYLE: &str = "Match colour intensity and typographic scale to the artifact's mode (Persuade: Committed/Full/Drenched colour and >= 2.5x hero scale for landing pages, posters and social posts; Operate: Restrained neutral surfaces, >= 44 px targets and clear scanability for mobile/app UI; Read: clear hierarchy, generous margins and objective colour for documents, paper figures and reading-first decks; Experience: visual-led composition with minimal chrome for showcases/portfolios). Call design_guide with topic directions to sample 3 maximally distinct offline visual directions before building. For Operate/Read work without a specified palette, start from neutrals (near-black ink #1C1C1C to #2B2B2B, clean light surface, mid greys for secondary text/hairlines) and one subject-fit accent. Never use stock framework or assistant colours: Tailwind blue, indigo, violet, emerald, green, teal, or red (#2563EB, #4F46E5, #7C3AED, #10B981, #22C55E, #EF4444 and similar shades), Bootstrap or Material primaries, Google blue, ChatGPT green, Claude orange, Gemini violet, or dark navy surfaces (#0F172A, #1E293B, #111827); the opt-in taste linter reports them as COLOR_STOCK_DEFAULT. Follow the user's palette or visual reference when provided, and preserve the established palette on targeted edits.";
 
 const LAYOUT_HIERARCHY: &str = "Let the layout show the structure instead of adding extra words. Build hierarchy using grouping, alignment, spacing, position, and type size. Keep auxiliary labels to a minimum: omit eyebrow or kicker text above titles, section headers that repeat what the layout already shows (Overview, Inputs, Step 1, Inside X), decorative numbering, explanatory sentences under every item, and legends for a single series. Keep only labels that readers need to identify an item, interpret the design, or act. If removing a label loses no information, remove it.";
 
 /// The habits that make generated work read as a default template. Shared by every task prompt and job guidance.
-const ANTI_SLOP: &str = "Avoid generic default patterns: rows of identical rounded cards with soft shadows, cards nested inside cards, a big-number hero metric with a small label and supporting stats, dark navy hero panels, purple or indigo gradients, glass or blur effects, emoji or symbol glyphs (✓ ★ →) used as icons, pill badges, a coloured bar along any one edge of a card or box (the blog-callout look), an eyebrow or kicker label above a heading, decorative section numbers (01, 02, 03), hard offset shadows with no blur, coloured glows, an outline under a wide soft shadow, monospace type as a technical costume for text that is not code or data, Impact or Arial Black as the display face, stripes or grid textures with no map, plan or measuring subject under them, centring all text, a big title inside a figure or diagram, placeholder copy, invented numbers, and filler adjectives. Prefer flat fills, 1 px hairlines, one uniform corner radius (0 to 8 px), aligned edges, and generous whitespace. Show elevation once: an outline or a soft offset shadow, not both. Choose a light or dark page from where and how the work is used, not from its category. The request wins: keep any of these patterns when the user asks for it.";
+const ANTI_SLOP: &str = "Avoid generic default patterns: cards nested inside cards, a big-number hero metric with a small label and supporting stats, purple or indigo gradients, glass or blur effects, emoji used as icons, pill badges, a coloured bar along any one edge of a card or box (the blog-callout look), coloured glows, an outline under a wide soft shadow, monospace type as a technical costume for text that is not code or data, Impact or Arial Black as the display face, stripes or grid textures with no map, plan or measuring subject under them, centring dense multi-paragraph body text, a big title inside a figure or diagram, placeholder copy, invented numbers, and AI cliché wording. For Operate and Read defaults, prefer flat fills, 1 px hairlines, one uniform corner radius (0 to 8 px), aligned edges, and generous whitespace (Persuade and Experience follow their mode guidance for richer colour grounds and expressive scale). Show elevation once: an outline or a soft offset shadow, not both. Choose a light or dark page from where and how the work is used, not from its category. The request wins: keep any of these patterns when the user asks for it.";
 
 const DOCUMENT_LAYOUT: &str = "Keep report text and tables editable. Use native heading hierarchy, consistent margins, table columns and deliberate page breaks to show structure. Render every page and check heading placement, wrapping, table breaks and Korean glyphs before saving.";
 
@@ -1043,26 +1082,47 @@ const DESIGN_QUALITY: Page = Page {
     title: "Design-quality warnings",
     description: "The visual habits that the lint reports as design-quality warnings in artifact_validate for Canvas and slide documents, and how to check a page for them. Warnings only: no edit is refused.",
     task: false,
-    tools: &["artifact_validate", "artifact_inspect", "changes_validate", "changes_apply", "render_get"],
+    tools: &["artifact_validate", "artifact_inspect", "changes_validate", "changes_apply", "render_get", "design_quality_waive", "artifact_export"],
     steps: &[
         "Before you build a Canvas, Slides or Figure page, choose one visual direction and state it: one palette family, three or four text sizes, one alignment logic, and one corner radius for the cards.",
         LAYOUT_HIERARCHY,
         "Use the copy the request gives and real sources. Do not invent figures, testimonials, logos or company names. When a value is unknown, leave a visible gap and say so in your reply.",
-        "The lint reports these patterns, on Canvas and slide documents, on the node they name. ICON_EMOJI: a text node starts with an emoji, or with a check, cross, star, sparkle or arrow glyph (✓ ✗ ★ ✦ →) followed by a space and more text, or is only emoji. TEXT_PLACEHOLDER: lorem ipsum, John Doe, Jane Doe, Acme, TechCorp, 홍길동 or OO회사 remains. TEXT_VAGUE_WORDING: two or more filler words on a page, or one in its title (empower, leverage, unlock, seamless, elevate, revolutionize, cutting-edge, next-generation; 혁신적인, 원활한, 차원이 다른, 새로운 차원).",
+        "The lint reports these patterns, on Canvas and slide documents, on the node they name. ICON_EMOJI: a text node starts with an emoji or is only emoji (functional monochrome symbols ✓ ✗ → in tables and lists are allowed). TEXT_PLACEHOLDER: lorem ipsum, John Doe, Jane Doe, Acme, TechCorp, 홍길동 or OO회사 remains. TEXT_VAGUE_WORDING: two or more AI cliché phrases on a page, or one in its title (seamless, seamlessly, revolutionize, cutting-edge, next-generation, game-changing, world-class; 혁신적인, 원활한, 차원이 다른, 새로운 차원).",
         "FILL_STOCK_GRADIENT: a rectangle or ellipse with at least a quarter of the page in its frame has a gradient whose stops are all purple or indigo (hue 230 to 300 degrees). SHADOW_HEAVY: a shape's shadow blurs 32 px or more and is at least 0.25 opaque (its colour alpha times the node opacity).",
-        "BACKGROUND_CREAM: a large visible rectangle has a warm off-white fill. Avoid cream, beige and ivory backgrounds. TEXT_EXTRA_LABEL: a short, much smaller label near the title repeats title words or is a generic category above it. Keep auxiliary labels minimal; use grouping, alignment, spacing and size to show structure. TITLE_LINE_BREAKS: a short title has an explicit line break and is estimated to fit on one line. Keep titles on one line where width allows, widening the box if needed.",
-        "LAYOUT_REPEATED_CARDS: three or more rectangles of the same size, with a shadow at least 0.02 opaque and a corner radius of 12 to 24 px, sit in one row without overlap. LAYOUT_ALL_CENTERED: four or more text nodes on a page are all centred and one of them is a body paragraph (three or more lines, or 120 characters or more). TEXT_SIZE_SPREAD: a page uses seven or more text node sizes, counted in whole points. The last two rules exclude text inside shapes.",
+        "BACKGROUND_CREAM (opt-in taste advisory): a large visible rectangle has a warm off-white fill. Avoid cream, beige and ivory backgrounds unless intentional. TEXT_EXTRA_LABEL: a short, much smaller label near the title repeats title words or is a generic category above it. Keep auxiliary labels minimal; use grouping, alignment, spacing and size to show structure. TITLE_LINE_BREAKS: a short title has an explicit line break and is estimated to fit on one line. Keep titles on one line where width allows, widening the box if needed.",
+        "LAYOUT_REPEATED_CARDS (opt-in taste advisory): three or more rectangles of the same size, with a shadow at least 0.02 opaque and a corner radius of 12 to 24 px, sit in one row without overlap. LAYOUT_ALL_CENTERED: four or more text nodes (over 6 visual lines total; concise posters/invitations exempt) are all centred and one of them is a body paragraph. TEXT_SIZE_SPREAD: a page uses seven or more text node sizes, counted in whole points. The last two rules exclude text inside shapes.",
         "SLIDE_PLAIN_CLOSING (slide decks only): the text of the last slide is nothing but a closing line (Thank you, 감사합니다, Q&A or 질문).",
-        "SLIDE_TEXT_DENSE (slide decks only): a slide has more than 60 words outside its title (the title is the text with the uniquely largest size, at most two lines), or one text box has 7 or more non-empty lines. Keep about 40 words and 3 to 5 points; move detail to the speaker notes, another slide or the appendix instead of shrinking the type. SLIDE_TOPIC_TITLES (slide decks only): among the slides between the first and the last, at least three titles, and more than half of them, are topic labels of at most three words with no number (Results, 시장 현황). Title each content slide with the one-sentence claim it shows.",
-        "COLOR_STOCK_DEFAULT: a solid shape fill or a text colour within a small distance of a stock framework or assistant default (Tailwind blue, indigo, violet, purple, emerald, green, teal, sky, red or rose; Bootstrap and Material primaries; Google blue, green and red; ChatGPT green; Claude orange; Gemini violet), or a shape of at least 1 % of the page filled with dark navy (blue hue, lightness at most 0.32). Pick colours from a palette chosen for the subject; use near-black neutrals (#1C1C1C) instead of navy.",
-        "ACCENT_BAR: a thin rectangle (at most 8 px thick and at least four times as long) or a line of 3 px or more. It uses a colour with a chroma of at least 15 %, lies along one edge (top, bottom, left or right) of a filled or outlined rectangle, sits just inside that rectangle or touches it, and covers at least half of that edge. This is the coloured stripe of a blog callout. Remove it unless the user asked for it. Show emphasis with type size, weight, or position.",
-        "SHADOW_HARD_OFFSET: a rectangle, ellipse or image has a shadow with no blur, offset 2 px or more and at least 0.25 opaque (the neobrutalist block shadow). SHADOW_GLOW: its shadow has no offset, a blur of 4 px or more, a colour with a chroma of at least 15 % and at least 0.2 opacity (a coloured halo). CARD_GHOST: a rectangle has a solid outline of 2 px or less and a shadow blurred 16 px or more at least 0.02 opaque; new shapes carry a 1 pt grey outline by default, so set stroke_width to 0 on a card that keeps its shadow. CARD_NESTED: a filled rectangle with a shadow lies wholly inside a larger filled, shadowed rectangle drawn before it.",
-        "TEXT_EYEBROW: a text node of at most four words and 32 characters, in capitals (no lower case) or with letter spacing above 0, at most 60 % of the size of a heading below it, overlaps that heading across and ends at most one heading font size above it. TEXT_SECTION_NUMBER: a page has text nodes that read 01, 02 and 03 (a trailing . or ) allowed). Remove them unless the reader needs the order.",
+        "SLIDE_TEXT_DENSE (slide decks only): a slide has more than 60 words (or more than 180 CJK characters) outside its title (the title is the text with the uniquely largest size, at most two lines), or one text box has 7 or more non-empty lines. Keep about 40 words (under 180 CJK chars) and 3 to 5 points; move detail to the speaker notes, another slide or the appendix instead of shrinking the type. SLIDE_TOPIC_TITLES (slide decks only): among the slides between the first and the last, at least three titles, and more than half of them, are topic labels of at most three words with no number (Results, 시장 현황). Title each content slide with the one-sentence claim it shows.",
+        "Perceptual and structural invariants (checked on every Canvas and slide page, regardless of v1.2 fields): CONTRAST_LOW (WCAG 2.1 contrast against the alpha-composited background behind the text is below 4.5:1 for body text or 3.0:1 for large text >= 18 pt or >= 14 pt bold; < 3.0:1 is error severity). GRAY_ON_COLOR (low-chroma mid-tone grey text placed on a chromatic surface with chroma >= 0.15). TYPE_HIERARCHY_FLAT (a page with 3+ text nodes where the largest heading is less than 1.25x the representative body size). TEXT_TINY (text below readable minimum: < 11 px on Canvas UI, < 12 pt on slides). TEXT_CLIPPED (text extends past the page frame or overflows its box). NODE_OVERLAP_TEXT (text collides with another text node or is occluded by a higher z-order opaque node). PADDING_CRAMPED (text inside a visible filled or outlined container sits too close to an inner edge). EDGE_FLUSH (text sits inside the page edge safe margin). WHITESPACE_CROWDED (foreground content covers too much of the page area, leaving under 25% whitespace on slides or 20% on Canvas). TOUCH_TARGET_SMALL (interactive node smaller than 44 x 44 px on mobile screens). OUT_OF_PAGE (node drawn outside the page bounds). CHILD_OUTSIDE_PARENT (child node extends past its parent bounds).",
+        "Severity tiers (in params.severity, sorted error -> warning -> advisory in changes_apply notes): error for objective legibility/layout defects (TEXT_PLACEHOLDER, TEXT_CLIPPED out-of-page/shaped overflow, CONTRAST_LOW < 3.0:1); warning for structural/readability weaknesses (CONTRAST_LOW, NODE_OVERLAP_TEXT, GRAY_ON_COLOR, TYPE_HIERARCHY_FLAT, TEXT_TINY, PADDING_CRAMPED, EDGE_FLUSH, WHITESPACE_CROWDED, SLIDE_TEXT_DENSE, SLIDE_TOPIC_TITLES, SLIDE_PLAIN_CLOSING, TEXT_SIZE_SPREAD, LAYOUT_ALL_CENTERED, TITLE_LINE_BREAKS); advisory for generic AI-pattern hints (ACCENT_BAR, SHADOW_GLOW, CARD_GHOST, CARD_NESTED, SHADOW_HEAVY, FILL_STOCK_GRADIENT, ICON_EMOJI, TEXT_EXTRA_LABEL, TEXT_VAGUE_WORDING). Six taste-only advisories (BACKGROUND_CREAM, COLOR_STOCK_DEFAULT, TEXT_EYEBROW, TEXT_SECTION_NUMBER, SHADOW_HARD_OFFSET, LAYOUT_REPEATED_CARDS) are opt-in and omitted from default lint output to prevent false positives.",
+        "COLOR_STOCK_DEFAULT (opt-in taste advisory): a solid shape fill or a text colour within a small distance of a stock framework or assistant default, or a dark navy surface. Pick colours from a palette chosen for the subject.",
+        "ACCENT_BAR: a thin chromatic rectangle (<= 8 px thick) or line (>= 3 px) along one edge of a card (bottom tab indicators, table header underlines, and progress bars are excluded). Remove card-edge callout stripes unless requested.",
+        "SHADOW_HARD_OFFSET (opt-in taste advisory): a hard zero-blur offset shadow. SHADOW_GLOW: a coloured halo shadow with no offset. CARD_GHOST: a solid outline <= 2 px under a shadow blurred >= 16 px; show elevation once (set stroke_width 0 on shadowed cards). CARD_NESTED: a shadowed card inside another shadowed card.",
+        "TEXT_EYEBROW (opt-in taste advisory): a short upper-case or letter-spaced kicker right above a heading. TEXT_SECTION_NUMBER (opt-in taste advisory): decorative zero-padded section numbers 01, 02, 03.",
         "The warnings do not refuse an edit. Fix them where the request allows, and keep a choice that the request asks for.",
         "Check the result: after the last change, call artifact_validate on the Canvas artifact or the deck. Its diagnostics list each design-quality warning with its node_id. Keep choices explicitly requested by the user and fix the other warnings with changes_validate and changes_apply, then call artifact_validate again. Look at the page with render_get.",
-        "A Canvas gets the warnings only when it uses v1.2 values (a shadow, gradient, corner radius, opacity or another v1.2 field); a Canvas with v1.1 values only gets none. A deck gets them whatever its values. Figure gets none yet, so check its look with render_get against the paper-figure rules.",
+        "Every Canvas and every slide deck gets these checks regardless of whether v1.2 fields are used. Figure, DOCX, HWPX, HWP and WebCode also run format-specific checks in artifact_validate: FIGURE_CONTRAST_LOW (low figure text/series/swatch contrast; axis units and legend separation are enforced directly by the Figure plot/layout engine), SKIPPED_HEADING (DOCX/HWPX/HWP heading level jump such as Heading 1 to Heading 3), DOC_EXCESS_EMPTY_PARAGRAPHS (4+ consecutive empty paragraphs, excluding page breaks), DOC_TABLE_CELL_CROWDED (excessive prose in a narrow table column), and WebCode static checks (TEXT_PLACEHOLDER, TEXT_TINY, CONTRAST_LOW, capped at warning).",
+        "Quantitative metrics, waivers, and export safety: render_get attaches structured quality_metrics (whitespace_ratio, min_contrast_ratio, font_sizes_pt, overlap_count, clipped_count, counts_by_severity) and artifact_validate attaches quality_summary. To suppress an intentional user-requested exception without alert fatigue, call design_quality_waive with action add, artifact_id, rule_code, optional target_id, and reason; once the underlying defect is fixed, UNUSED_WAIVER flags stale waivers for removal. artifact_export attaches export_safety noting any unresolved error-severity defects or missing render_get verification (and blocks when DESIGNLLM_STRICT_EXPORT=1).",
     ],
     examples: &[("artifact_validate", r#"{"artifact_id":"<artifact_id>"}"#)],
+};
+
+const DIRECTIONS_PAGE: Page = Page {
+    slug: "directions",
+    title: "Visual directions and 4-Mode exploration",
+    description: "Four purpose modes (Persuade, Operate, Read, Experience), the offline 21-archetype visual pool, and the 2-stage proposal exploration workflow for Canvas and Slides.",
+    task: false,
+    tools: &["design_guide", "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "artifact_validate", "render_get"],
+    steps: &[
+        "Four modes prevent every design from collapsing into a single plain minimal report: Persuade (landing-page, poster, social-post, pitch) allows Committed/Full/Drenched colour grounds and >= 2.5x typographic scale; Operate (mobile-screen, UI, dashboard) prioritizes Restrained colour, scanability, and >= 44 px controls; Read (document-edit, paper-diagram, paper-figure, reading-first slides) prioritizes hierarchy, line length, margins, and objective colour; Experience (showcase, portfolio, gallery) lets the visual subject lead with minimal chrome.",
+        "Call design_guide with topic directions plus optional mode (persuade, operate, read, experience), subject (topic keywords), and recent (previously used archetype IDs). The bridge deterministically returns 3 maximally distant offline directions (restrained, bold, subject_fit) verified against WCAG contrast and Phase 1 quality invariants.",
+        "Step-scoped guidance: pass stage explore to design_guide with artifact_id while creating initial direction previews, then stage build once a direction is chosen so each turn receives only the rules needed for that phase.",
+        "Canvas exploration (Persuade and Experience modes): without a user brand or visual reference, create 3 real-content hero or cover previews using proposal_create (one per direction, no placeholder labels like Option A), render page 0 of each with proposal_preview and inspect via asset_read, let the user pick or remix, apply the winner with proposal_apply, and build the rest in that single direction. Finish with artifact_validate and render_get.",
+    ],
+    examples: &[
+        ("design_guide", r#"{"topic":"directions","mode":"persuade","subject":"autumn coffee festival poster"}"#),
+        ("design_guide", r#"{"artifact_id":"<artifact_id>","stage":"explore"}"#),
+    ],
 };
 
 const DESIGN_THEME: Page = Page {
@@ -1070,10 +1130,11 @@ const DESIGN_THEME: Page = Page {
     title: "Choose a design theme",
     description: "Find and apply a theme that matches the requested look.",
     task: false,
-    tools: &["design_themes_search", "design_themes_record", "design_themes_apply", "artifact_inspect", "changes_validate", "changes_apply", "proposal_create", "artifact_validate"],
+    tools: &["design_guide", "design_themes_search", "design_themes_record", "design_themes_apply", "artifact_inspect", "changes_validate", "changes_apply", "proposal_create", "artifact_validate"],
     steps: &[
         DEFAULT_DESIGN_STYLE,
         "When the request names or implies a theme or look, call design_themes_search with words from the request. If a returned entry fits, apply it.",
+        "When no saved workspace theme matches—or when working offline—call design_guide with topic directions (passing mode and subject) to get 3 maximally distinct verified local visual directions without requiring external network access.",
         "For a requested look with no matching saved entry, if you can reach https://getdesign.md, browse the catalog and https://getdesign.md/designs/<category>, choose the entry whose one-line description best matches the request, and read its DESIGN.md at https://getdesign.md/<slug>/design-md. Follow its colors, typography, rounded, spacing, components, do's and don'ts.",
         "For a catalog entry, call design_themes_record with its slug as id and tags and a one-line summary in your own words, plus colors, fonts, type scale, radius and spacing. Set recorded_at to the current Unix time in milliseconds.",
         "Inspect the artifact with artifact_inspect. For Canvas or Slides, call design_themes_apply with the saved theme id and the current revision; read its notes. After applying a Canvas theme, use its stored type scale, spacing and radius tokens for new elements. For proposal jobs set dry_run to true and pass the returned change_set, including its operations, to proposal_create. For other kinds, follow the saved design direction when building nodes.",
@@ -1090,18 +1151,21 @@ const DESIGN_THEME: Page = Page {
 pub const PAGES: &[Page] = &[
     INDEX, REFUSALS, INTENTS, DESIGN_SYSTEM, PRESETS, AI_JOBS, COLLABORATION, TEMPLATES, MOBILE_SCREEN, LANDING_PAGE, SOCIAL_POST, POSTER, SLIDES,
     SLIDES_PLANNING, SLIDES_LAYOUTS, SLIDES_STYLES, DOCUMENT_EDIT, WORKBOOK_EDIT,
-    PAPER_DIAGRAM, PAPER_FIGURE, SHAPES_PAGE, WEB_CODE, CANVAS_COMPONENTS, DESIGN_WORKFLOW, DESIGN_QUALITY, DESIGN_THEME, GLOSSARY, GUI,
+    PAPER_DIAGRAM, PAPER_FIGURE, SHAPES_PAGE, WEB_CODE, CANVAS_COMPONENTS, DESIGN_WORKFLOW, DIRECTIONS_PAGE, DESIGN_QUALITY, DESIGN_THEME, GLOSSARY, GUI,
 ];
 
 /// URI of the shape library resource (JSON).
 pub const SHAPES_URI: &str = "designllm://shapes";
 
-/// The design-quality warning codes (contracts `design_quality`), as the guides and the MCP server name them.
+/// The design-quality warning codes (`designllm-quality`), as the guides and the MCP server name them.
 pub const DESIGN_QUALITY_CODES: &[&str] = &[
+    "CONTRAST_LOW", "GRAY_ON_COLOR", "TYPE_HIERARCHY_FLAT", "TEXT_TINY", "TEXT_CLIPPED", "NODE_OVERLAP_TEXT",
+    "PADDING_CRAMPED", "EDGE_FLUSH", "WHITESPACE_CROWDED", "TOUCH_TARGET_SMALL", "OUT_OF_PAGE", "CHILD_OUTSIDE_PARENT",
     "ICON_EMOJI", "TEXT_PLACEHOLDER", "TEXT_VAGUE_WORDING", "FILL_STOCK_GRADIENT", "SHADOW_HEAVY", "LAYOUT_REPEATED_CARDS", "LAYOUT_ALL_CENTERED",
     "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS", "COLOR_STOCK_DEFAULT", "ACCENT_BAR",
     "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
-    "SLIDE_TOPIC_TITLES",
+    "SLIDE_TOPIC_TITLES", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
+    "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED",
 ];
 
 /// English words and phrases that mark a title or a request as a paper figure (an architecture, a pipeline, a method
@@ -1186,16 +1250,18 @@ pub struct Guide {
 pub fn guide_for(kind: ArtifactKind, hint: &str) -> Guide {
     let task = task_page_for(kind, hint);
     let key = guide_key(kind, hint);
+    let mode = directions::mode_for(kind, hint);
     let mut text = String::from(
         "DesignLLMTool design guide. These rules are mandatory for this artifact: apply them to every change, and check the rendered result against them before you finish. The user's explicit instructions take precedence over a rule they contradict.\n\n",
     );
+    text.push_str(&format!("{}\n\n", mode.guidance()));
     text.push_str(&page_body(&DESIGN_WORKFLOW));
     match task {
         Some(page) => {
             text.push_str(&format!("\nTask guide ({}):\n\n", page_uri(page)));
             text.push_str(&page_body(page));
         }
-        None => text.push_str("\nCanvas task guides: mobile-screen, landing-page, social-post, poster; paper-diagram for an architecture, pipeline or method figure. Call design_guide with the topic that fits before building.\n"),
+        None => text.push_str("\nCanvas task guides: mobile-screen (Operate), landing-page / social-post / poster (Persuade), paper-diagram (Read); call design_guide with topic directions for 3 offline visual directions, or pass stage explore/build for step-scoped guidance.\n"),
     }
     if key == FIGURE_DIAGRAM_KEY {
         // A Figure's diagrams draw rectangles, ellipses and formulas only, but the layout, label, colour and review rules hold.
@@ -1213,18 +1279,197 @@ pub fn guide_for(kind: ArtifactKind, hint: &str) -> Guide {
         text.push('\n');
         text.push_str(&page_body(&DESIGN_QUALITY));
     }
-    text.push('\n');
-    text.push_str(&page_body(&GLOSSARY));
+    text.push_str("\nGlossary: call design_guide(topic=\"glossary\") for definitions of all design terms.\n");
     Guide { key, text }
 }
 
-/// The topics `design_guide` answers: every manual page slug, `shapes-json` for the raw recipes and
-/// `paper-diagram-example` for a complete worked figure.
+/// Compact artifact-bound brief attached automatically by `artifact_create`, `artifact_open`,
+/// `artifact_inspect`, `context_read`, `artifact_validate`, and `GUIDE_REQUIRED` refusals.
+/// Keeps auto-injected context under 4 KB while unlocking edits and pointing to on-demand deep pages.
+pub fn compact_guide_for(kind: ArtifactKind, hint: &str) -> Guide {
+    let task = task_page_for(kind, hint);
+    let key = guide_key(kind, hint);
+    let mode = directions::mode_for(kind, hint);
+    let uri = task.map(page_uri).unwrap_or_else(|| format!("{MANUAL_PREFIX}{key}"));
+
+    let mut text = format!(
+        "DesignLLMTool compact guide ({uri}, mode: {}). Follow these rules unless the user's explicit instructions contradict them.\n\n{}\n\nCore rules:\n",
+        mode.as_str(),
+        mode.guidance()
+    );
+
+    match (kind, key) {
+        (ArtifactKind::Slides, _) => {
+            text.push_str(
+                "- Grid & typography: 960 x 540 pt (48 pt margins, 12 cols), action title 28 pt (<= 12 words, claim not topic), body 20 pt, nothing < 12 pt, ~40 words/slide, >= 30% whitespace.\n\
+                 - Rhythm & structure: 1 exhibit per slide, no layout 3x in a row, dark ground only on cover/dividers/closing, non-trivial closing slide (avoid bare 'Thank you'/'Q&A').\n\
+                 - Engine limits: node kinds text/rectangle/ellipse/line/path/image; set fill:\"none\", stroke:\"none\", stroke_width:0 on text boxes (shapes default to white fill + grey outline); charts come from Figure via figure_render_link or rectangles.\n\
+                 - Workflow: call design_guide(artifact_id, stage=\"explore\") for planning + 3 style previews (proposal_create/proposal_preview/asset_read), then stage=\"build\" for L01-L16 coordinates.\n\
+                 - Deep references: topic=\"slides-planning\", \"slides-layouts\", \"slides-styles\", \"slides-example\", \"design-quality\", \"glossary\".\n",
+            );
+        }
+        (ArtifactKind::Canvas, "paper-diagram") => {
+            text.push_str(
+                "- Paper diagram on Canvas (designllm://manual/paper-diagram): use print size (84 mm single column or 175 mm double column), never place a title inside the figure (the manuscript caption carries it).\n\
+                 - Shapes & routing: use typed path shapes from designllm://shapes (circle_plus, circle_times, trapezoid_narrowing_right, cylinder, parallelogram, diamond, cuboid) and orthogonal arrows; wrap repeated blocks in N× repeat frames.\n\
+                 - Palette & typography: neutral/functional fills, near-black ink (#1C1C1C), clean 8-9 pt labels, high WCAG contrast (>= 4.5:1), no overlapping labels or clipped text.\n\
+                 - Deep references: topic=\"paper-diagram\", \"shapes-json\", \"paper-diagram-example\" (full Transformer encoder ChangeSet), \"design-quality\", \"glossary\".\n",
+            );
+        }
+        (ArtifactKind::Canvas, _) => {
+            text.push_str(
+                "- Direction first: for Persuade/Experience work without a user palette, call design_guide(artifact_id, stage=\"explore\") or topic=\"directions\" for 3 offline visual directions and test real-content previews via proposal_create + proposal_preview + asset_read.\n\
+                 - Layout & hierarchy: let grouping, alignment, spacing, and type size explain structure; omit redundant labels, placeholder copy, and stock purple gradients.\n\
+                 - Legibility invariants: WCAG contrast >= 4.5:1 body (>= 3.0:1 large), >= 11 px text, >= 20% whitespace, no clipped or overlapping text, clear heading-to-body scale (>= 1.25x).\n\
+                 - Deep references: stage=\"explore\"/\"build\", topic=\"mobile-screen\"|\"landing-page\"|\"social-post\"|\"poster\"|\"paper-diagram\"|\"design-quality\"|\"glossary\".\n",
+            );
+        }
+        (ArtifactKind::Figure, _) => {
+            text.push_str(
+                "- Data plots: Okabe-Ito colorblind-safe palette, print size (84/175 mm), no title inside the figure, clear axis labels with units for dimensioned quantities, legible legend and contrast.\n",
+            );
+            if key == FIGURE_DIAGRAM_KEY {
+                text.push_str(&format!("- {FIGURE_DIAGRAM_NOTE}\n"));
+            } else {
+                text.push_str("- Diagrams: Figure diagrams allow only rectangles, ellipses, math formulas, and straight center-to-center connectors; draw architectures/elbows/typed shapes on Canvas (topic=\"paper-diagram\").\n");
+            }
+            text.push_str("- Deep references: topic=\"paper-figure\", \"paper-diagram\", \"glossary\".\n");
+        }
+        (ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp, _) => {
+            text.push_str(&format!(
+                "- {DOCUMENT_LAYOUT}\n\
+                 - Edit named styles via set_named_style and add blocks via insert_flow_block; keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping.\n\
+                 - Deep references: topic=\"document-edit\", \"design-system\", \"glossary\".\n"
+            ));
+        }
+        (ArtifactKind::WebCode, _) => {
+            text.push_str(
+                "- Edit project files with replace_web_source (expected_hash) or mapped_web_edit; keep semantic HTML/CSS, accessible contrast (>= 4.5:1), >= 11 px text, and real copy (no placeholders).\n\
+                 - Export only format=\"html\" (inlined single file) or \"zip\" (full project); do not pass page_indices. Save native via artifact_save.\n\
+                 - Deep references: topic=\"web-code\", \"design-quality\", \"glossary\".\n",
+            );
+        }
+        (ArtifactKind::Xlsx | ArtifactKind::Xlsm, _) => {
+            text.push_str(
+                "- Edit cells with set_text using 1-based sheet index and A1 address (e.g. \"1!B2\"); prefix formulas with '='. Use edit_office_object with 1-based sheet object_id (and 0-based row/column indices) for formatting, dimensions, filters, and tables.\n\
+                 - Save native workbook via artifact_save.\n\
+                 - Deep references: topic=\"workbook-edit\", \"glossary\".\n",
+            );
+        }
+    }
+    text.push_str(
+        "- Verification: validate with changes_validate -> changes_apply, fix error/warning diagnostics (or record intentional exceptions via design_quality_waive), and visually inspect with render_get before export/save.\n",
+    );
+    Guide { key, text }
+}
+
+/// Step-scoped guide (`explore` vs `build`) returning both the guide and any picked direction archetype IDs
+/// so the MCP bridge can update `recent_directions` without running direction selection twice (`MCP-03`).
+pub fn guide_for_stage_with_picks(
+    kind: ArtifactKind,
+    hint: &str,
+    mode_override: Option<DesignMode>,
+    stage: GuideStage,
+    recent: &[String],
+) -> (Guide, Vec<String>) {
+    let key = guide_key(kind, hint);
+    let mode = mode_override.unwrap_or_else(|| directions::mode_for(kind, hint));
+    let mut picked_ids = Vec::new();
+    let text = match stage {
+        GuideStage::Explore => {
+            let picked = directions::select_directions(mode, hint, recent);
+            picked_ids.extend(picked.iter().map(|d| d.archetype.id.to_owned()));
+            let mut body = format!(
+                "DesignLLMTool step-scoped guide (stage: explore, mode: {}).\n\n{}\n\n",
+                mode.as_str(),
+                directions::directions_markdown_from(mode, hint, &picked)
+            );
+            if kind == ArtifactKind::Slides {
+                body.push_str(
+                    "Slides explore checklist:\n\
+                     - Set brief (purpose, audience, setting: speaker-led 1-3 pts vs reading-first <= 5 pts, length/timing) and outline a ghost deck of one-sentence action titles (<= 12 words, confirm > 10 slides).\n\
+                     - Pick 3 style directions (from the 7 set_theme presets: plain-report, academic-clean, swiss-grid, signal-block, editorial, field-earth, ink-stage, or user brand/directions above) and preview real-content cover drafts (page_index 0) via proposal_create + proposal_preview + asset_read.\n\
+                     - Apply the user's pick with proposal_apply, then call design_guide(artifact_id, stage=\"build\"). Full refs: topic=\"slides-planning\", \"slides-styles\".\n",
+                );
+            } else {
+                body.push_str(
+                    "Explore stage rules: select a coherent visual direction and test 3 distinct real-content cover/hero previews via proposal_create, proposal_preview (page_index 0), and asset_read. Once the user picks a direction and you apply it with proposal_apply, call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n",
+                );
+            }
+            body
+        }
+        GuideStage::Build => {
+            let mut body = format!(
+                "DesignLLMTool step-scoped guide (stage: build, mode: {}).\n\n{}\n\n",
+                mode.as_str(),
+                mode.guidance()
+            );
+            if kind == ArtifactKind::Slides {
+                body.push_str(
+                    "Slides build checklist (960 x 540 pt grid; 48 pt margins, 12 cols of 50 pt, 24 pt gutters):\n\
+                     - Type scale: action title 28 pt (top band y=40..104), body 20 pt, source/caption 12 pt (never < 12 pt); keep ~40 words/slide, 1 exhibit/slide, >= 30% body whitespace.\n\
+                     - Layouts (L01-L16): L01 Cover, L02 Section divider, L03 Statement, L04 Title and points, L05 Exhibit+takeaway (left chart x=48..542, right takeaway x=566..912), L06 Full exhibit, L07 Two columns, L08 Number strip, L09 Process/timeline, L10 2x2 matrix, L11 Quote, L12 Image+text, L13 Question/claim, L14 Conclusion/ask, L15 Table (text+hairlines), L16 References. Never repeat a layout 3x in a row.\n\
+                     - Engine rules: set fill:\"none\", stroke:\"none\", stroke_width:0 on every text node; charts via figure_render_link or rectangle bars. Full coords: topic=\"slides-layouts\", worked ChangeSet: topic=\"slides-example\".\n\
+                     - Quality checks: CONTRAST_LOW, TEXT_CLIPPED, TEXT_TINY, PADDING_CRAMPED, WHITESPACE_CROWDED, SLIDE_TEXT_DENSE, SLIDE_TOPIC_TITLES, SLIDE_PLAIN_CLOSING. Validate, render_get, then export.\n",
+                );
+            } else {
+                if let Some(page) = task_page_for(kind, hint) {
+                    body.push_str(&page_body(page));
+                    body.push('\n');
+                }
+                if kind == ArtifactKind::Canvas {
+                    body.push_str(
+                        "Canvas build quality checklist (full reference: topic=\"design-quality\"):\n\
+                         - Error/legibility invariants: TEXT_PLACEHOLDER, CONTRAST_LOW (>= 4.5:1 body, >= 3.0:1 large), TEXT_CLIPPED (no box/page overflow), TEXT_TINY (>= 11 px).\n\
+                         - Structure & spacing: NODE_OVERLAP_TEXT, PADDING_CRAMPED (>= 6 px card / 4 px chip), EDGE_FLUSH, WHITESPACE_CROWDED (>= 20% empty), TYPE_HIERARCHY_FLAT (>= 1.25x scale), GRAY_ON_COLOR.\n\
+                         - Elevation & restraint: CARD_GHOST (set stroke_width:0 when keeping shadow), CARD_NESTED, SHADOW_HEAVY, FILL_STOCK_GRADIENT. Use design_quality_waive for intentional exceptions; verify with artifact_validate and render_get.\n",
+                    );
+                }
+            }
+            body
+        }
+    };
+    (Guide { key, text }, picked_ids)
+}
+
+/// Step-scoped guide (`explore` vs `build`) so agents receive only the concise instructions needed
+/// for the current stage rather than loading every rule at once.
+pub fn guide_for_stage(kind: ArtifactKind, hint: &str, mode_override: Option<DesignMode>, stage: GuideStage, recent: &[String]) -> Guide {
+    guide_for_stage_with_picks(kind, hint, mode_override, stage, recent).0
+}
+
+/// Compact index returned by no-arg `design_guide()` (connection smoke test / quick discovery).
+/// Kept well under 3 KB while listing every task and reference topic dynamically.
+pub fn compact_index() -> String {
+    let tasks: Vec<&str> = PAGES.iter().filter(|p| p.task).map(|p| p.slug).collect();
+    let refs: Vec<&str> = PAGES.iter().filter(|p| !p.task && p.slug != "index").map(|p| p.slug).collect();
+    format!(
+        "# DesignLLMTool Guide Index\n\n\
+         Workflow:\n\
+         1. Call `workspace_list` for `workspace_id`, artifacts, and revisions.\n\
+         2. Call `artifact_create` / `artifact_open` / `artifact_inspect` (auto-attaches a compact artifact guide and unlocks edits) or `design_guide(artifact_id, stage=\"explore\"|\"build\")`.\n\
+         3. Apply edits via `changes_validate` -> `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`). Sizes use EMU: 1 px = 9525, 1 mm = 36000, 1 pt = 12700, 1 in = 914400.\n\
+         4. Fix quality warnings (or waive intentional choices with `design_quality_waive`), verify with `render_get`, and deliver with `artifact_export` or `artifact_save`.\n\n\
+         Task topics: {}\n\
+         Reference topics: {}, shapes-json, paper-diagram-example, slides-example\n\
+         Resources: {MANUAL_PREFIX}<topic>, {PRESETS_URI}, {SHAPES_URI}\n",
+        tasks.join(", "),
+        refs.join(", "),
+    )
+}
+
+/// The topics `design_guide` answers: every manual page slug, `directions` for 3 local visual directions,
+/// `shapes-json` for the raw recipes, `paper-diagram-example` and `slides-example`.
 pub fn guide_topic(topic: &str) -> Option<String> {
     match topic {
         "shapes-json" => serde_json::to_string_pretty(&shapes_json()).ok(),
         PAPER_DIAGRAM_EXAMPLE => Some(paper_diagram_example_text()),
         SLIDES_EXAMPLE => Some(slides_example_text()),
+        DIRECTIONS_TOPIC => Some(format!(
+            "{}\n\n{}",
+            page_body(&DIRECTIONS_PAGE),
+            directions::directions_markdown(DesignMode::Persuade, "", &[])
+        )),
         _ => PAGES.iter().find(|page| page.slug == topic).map(page_body),
     }
 }
@@ -1320,11 +1565,20 @@ pub fn shapes_json() -> Value {
     )
 }
 
-/// The app supplies this guidance directly to a managed agent, including clients that do not expose MCP resources. `prompt`
-/// is the user's request: a Canvas request that names a paper figure gets the paper-diagram guide and the shape library.
+/// Compact guidance supplied directly to a managed AI job (`MCP-02`), keeping job startup prompts under ~4 KB
+/// while pointing to on-demand `design_guide(artifact_id, stage="explore"|"build")` and topic pages.
 pub fn job_design_guidance(kind: ArtifactKind, prompt: &str) -> String {
-    let mut guidance = guide_for(kind, prompt).text;
-    guidance.push_str("\nThe job's scope, intent and delivery rules take precedence over workspace-level actions described in the guides.\n");
+    let mut guidance = compact_guide_for(kind, prompt).text;
+    // Jobs skip the GUIDE_REQUIRED gate, so the default style (no stock colours) must ship with the job itself.
+    if matches!(kind, ArtifactKind::Canvas | ArtifactKind::Slides) && !guidance.contains(DEFAULT_DESIGN_STYLE) {
+        guidance.push('\n');
+        guidance.push_str(DEFAULT_DESIGN_STYLE);
+        guidance.push('\n');
+    }
+    guidance.push_str(
+        "- On-demand guidance: call design_guide(artifact_id, stage=\"explore\") for direction previews or stage=\"build\" for full layout/quality checklists.\n\
+         The job's scope, intent and delivery rules take precedence over workspace-level actions described in the guides.\n",
+    );
     guidance
 }
 
@@ -1410,8 +1664,8 @@ pub fn page_body(page: &Page) -> String {
             for style in SLIDE_STYLES {
                 let theme = serde_json::to_string(&style.theme_patch()).unwrap_or_default();
                 out.push_str(&format!(
-                    "   - {}: {}. Use for {}. {}. Ground {}, text {}, secondary {}, hairline {}, surface {}, accent {}, series {}. Heading font {} / {}, body font {} / {}.\n     set_theme patch: {theme}\n",
-                    style.id, style.name, style.use_for, style.rules, style.ground, style.ink, style.muted, style.hairline, style.surface, style.accent,
+                    "   - {} (archetype: {}): {}. Use for {}. {}. Ground {}, text {}, secondary {}, hairline {}, surface {}, accent {}, series {}. Heading font {} / {}, body font {} / {}.\n     set_theme patch: {theme}\n",
+                    style.id, style.archetype_id, style.name, style.use_for, style.rules, style.ground, style.ink, style.muted, style.hairline, style.surface, style.accent,
                     style.series.join(", "), style.heading_latin, style.heading_ea, style.body_latin, style.body_ea,
                 ));
             }
@@ -1513,8 +1767,7 @@ pub fn get_prompt(name: &str, arguments: Option<&Value>) -> Option<Value> {
         text.push('\n');
         text.push_str(&page_body(&DESIGN_WORKFLOW));
     }
-    text.push('\n');
-    text.push_str(&page_body(&GLOSSARY));
+    text.push_str("\nGlossary: read designllm://manual/glossary or call design_guide(topic=\"glossary\") for term definitions.\n");
     if let Some(artifact_id) = arguments.and_then(|a| a.get("artifact_id")).and_then(Value::as_str) {
         text.push_str(&format!("\nTarget artifact: {artifact_id}. Use it wherever the examples show <artifact_id>.\n"));
     }
@@ -1620,8 +1873,8 @@ mod tests {
         }
         for (index, _) in text.match_indices('#') {
             let hex = &text[index..(index + 7).min(text.len())];
-            assert!(designllm_contracts::design_quality::stock_color(hex).is_none(), "the example uses the stock colour {hex}");
-            assert!(!designllm_contracts::design_quality::navy(hex), "the example uses navy {hex}");
+            assert!(designllm_quality::stock_color(hex).is_none(), "the example uses the stock colour {hex}");
+            assert!(!designllm_quality::navy(hex), "the example uses navy {hex}");
         }
         let topic = guide_topic(PAPER_DIAGRAM_EXAMPLE).expect("example topic");
         assert!(topic.contains("3024000") && topic.contains("<page_id>"));
@@ -1663,17 +1916,28 @@ mod tests {
     }
 
     #[test]
-    fn every_guide_and_prompt_carries_the_glossary_of_its_design_words() {
-        let glossary = page_body(&GLOSSARY);
+    fn every_guide_and_prompt_references_on_demand_glossary_without_dumping_it() {
+        let glossary = guide_topic("glossary").expect("glossary topic");
         for term in ["Auxiliary label (보조 레이블", "Navy (남색)", "Stock colour (AI 기본 색)", "Slop or generic look", "Orthogonal routing", "Repeat frame, N×", "Caption (캡션)"] {
             assert!(glossary.contains(term), "the glossary omits {term}");
         }
+        assert!(read_resource("designllm://manual/glossary").is_some());
         for kind in [ArtifactKind::Canvas, ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Docx, ArtifactKind::WebCode] {
-            assert!(guide_for(kind, "").text.contains(&glossary), "{kind:?}");
+            let full = guide_for(kind, "").text;
+            assert!(full.contains("topic=\"glossary\""), "{kind:?} full guide points to glossary");
+            assert!(!full.contains(&glossary), "{kind:?} full guide should not dump 14 KB glossary inline");
+            let compact = compact_guide_for(kind, "").text;
+            assert!(compact.len() <= 4_000, "{kind:?} compact guide exceeded 4 KB: {} bytes", compact.len());
+            assert!(compact.contains("glossary"), "{kind:?} compact guide points to glossary");
         }
+        let paper_compact = compact_guide_for(ArtifactKind::Canvas, "Transformer architecture diagram").text;
+        assert!(paper_compact.len() <= 4_000, "paper-diagram compact guide too large: {} bytes", paper_compact.len());
+        assert!(paper_compact.contains("circle_plus") && paper_compact.contains("paper-diagram"));
         for page in PAGES.iter().filter(|page| page.task) {
             let prompt = get_prompt(&prompt_name(page), None).expect("prompt");
-            assert!(prompt["messages"][0]["content"]["text"].as_str().unwrap().contains(&glossary), "{}", page.slug);
+            let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
+            assert!(text.contains("glossary"), "{}", page.slug);
+            assert!(!text.contains(&glossary), "{} prompt should not dump 14 KB glossary inline", page.slug);
         }
     }
 
@@ -1687,10 +1951,10 @@ mod tests {
         }
         for kind in [ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp] {
             let guidance = job_design_guidance(kind, "");
-            assert!(guidance.contains(LAYOUT_HIERARCHY));
-            assert!(guidance.contains(DEFAULT_DESIGN_STYLE));
+            assert!(guidance.len() <= 4_500, "{kind:?} compact job guidance exceeded budget: {} bytes", guidance.len());
             assert!(guidance.contains(DOCUMENT_LAYOUT));
             assert!(guidance.contains("document-edit"));
+            assert!(guidance.contains("stage=\"explore\""));
         }
         for (kind, guide) in [
             (ArtifactKind::Canvas, "poster"),
@@ -1699,9 +1963,9 @@ mod tests {
             (ArtifactKind::WebCode, "web-code"),
         ] {
             let guidance = job_design_guidance(kind, "");
-            assert!(guidance.contains(LAYOUT_HIERARCHY));
-            assert!(guidance.contains(DEFAULT_DESIGN_STYLE));
+            assert!(guidance.len() <= 4_500, "{kind:?} compact job guidance exceeded budget: {} bytes", guidance.len());
             assert!(guidance.contains(guide));
+            assert!(guidance.contains("stage=\"build\""));
             assert!(!guidance.contains(DOCUMENT_LAYOUT));
         }
     }
@@ -1721,20 +1985,58 @@ mod tests {
     #[test]
     fn the_design_quality_page_names_every_quality_code_and_is_a_reference_page() {
         let body = page_body(&DESIGN_QUALITY);
-        for code in [
-            "ICON_EMOJI", "TEXT_PLACEHOLDER", "TEXT_VAGUE_WORDING", "FILL_STOCK_GRADIENT", "SHADOW_HEAVY", "LAYOUT_REPEATED_CARDS",
-            "LAYOUT_ALL_CENTERED", "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS",
-            "COLOR_STOCK_DEFAULT",
-        ] {
+        for code in DESIGN_QUALITY_CODES {
             assert!(body.contains(code), "the design-quality page omits {code}");
         }
-        assert!(body.contains("changes_apply") && body.contains("v1.2"), "the check procedure and the version gate are stated");
+        assert!(body.contains("changes_apply") && body.contains("regardless of whether v1.2 fields are used"), "the check procedure and unconditional check are stated");
+        assert!(body.contains("error") && body.contains("warning") && body.contains("advisory"));
         for fragment in ["warm off-white fill", "repeats title words", "explicit line break", "cream, beige and ivory backgrounds", "grouping, alignment, spacing and size", "one line where width allows"] {
             assert!(body.contains(fragment), "the design-quality page omits {fragment}");
         }
         assert!(body.contains("Keep choices explicitly requested by the user and fix the other warnings"));
         assert!(!body.contains("Fix them with changes_validate"));
         assert!(!DESIGN_QUALITY.task, "design quality remains a reference page");
+    }
+
+    #[test]
+    fn mobile_screen_example_uses_no_stock_colors() {
+        for (_, arguments) in MOBILE_SCREEN.examples {
+            for (index, _) in arguments.match_indices('#') {
+                let hex = &arguments[index..(index + 7).min(arguments.len())];
+                assert!(designllm_quality::stock_color(hex).is_none(), "mobile-screen example uses stock color {hex}");
+            }
+        }
+    }
+
+    #[test]
+    fn four_mode_guides_branch_by_purpose_and_step_scoped_stages_stay_compact() {
+        let poster = page_body(&POSTER);
+        let landing = page_body(&LANDING_PAGE);
+        let mobile = page_body(&MOBILE_SCREEN);
+        let doc = page_body(&DOCUMENT_EDIT);
+
+        assert!(poster.contains("Mode: Persuade") && poster.contains("Drenched") && poster.contains("2.5x"));
+        assert!(landing.contains("Mode: Persuade") && landing.contains("proposal_preview"));
+        assert!(mobile.contains("Mode: Operate") && mobile.contains("Restrained") && mobile.contains("44 x 44 px"));
+        assert!(doc.contains("Mode: Read") && !doc.contains("Drenched"));
+
+        // Same subject phrase routes differently across artifact kinds and titles.
+        let canvas_poster = guide_for(ArtifactKind::Canvas, "Autumn coffee festival poster").text;
+        let canvas_app = guide_for(ArtifactKind::Canvas, "Autumn coffee mobile app screen").text;
+        let canvas_exp = guide_for(ArtifactKind::Canvas, "Autumn coffee photography showcase").text;
+        let doc_guide = guide_for(ArtifactKind::Docx, "Autumn coffee festival poster").text;
+        assert!(canvas_poster.contains("Mode: Persuade"));
+        assert!(canvas_app.contains("Mode: Operate"));
+        assert!(canvas_exp.contains("Mode: Experience"));
+        assert!(doc_guide.contains("Mode: Read"));
+
+        // Step-scoped explore and build guides are each shorter than the full guide bundle.
+        let full = guide_for(ArtifactKind::Canvas, "Launch landing page").text;
+        let explore = guide_for_stage(ArtifactKind::Canvas, "Launch landing page", None, GuideStage::Explore, &[]).text;
+        let build = guide_for_stage(ArtifactKind::Canvas, "Launch landing page", None, GuideStage::Build, &[]).text;
+        assert!(explore.contains("stage: explore") && explore.contains("proposal_create"));
+        assert!(build.contains("stage: build") && build.contains("CONTRAST_LOW"));
+        assert!(explore.len() < full.len() && build.len() < full.len());
     }
 
     #[test]
@@ -1751,7 +2053,7 @@ mod tests {
         assert!(!guide_for(ArtifactKind::Canvas, "Landing page").text.contains("Layout lock"), "Canvas work does not get the slide layouts");
         let prompt = get_prompt("slides", None).expect("slides prompt");
         assert!(prompt["messages"][0]["content"]["text"].as_str().unwrap().contains(&page_body(&SLIDES_LAYOUTS)));
-        assert!(job_design_guidance(ArtifactKind::Slides, "").contains(SLIDES_GRID));
+        assert!(job_design_guidance(ArtifactKind::Slides, "").contains("960 x 540 pt"));
         for slug in ["slides-planning", "slides-layouts", "slides-styles"] {
             assert!(read_resource(&format!("{MANUAL_PREFIX}{slug}")).is_some(), "{slug} is a resource");
             assert!(guide_topic(slug).is_some(), "{slug} is a guide topic");
@@ -1762,17 +2064,23 @@ mod tests {
     fn the_slide_styles_are_valid_themes_with_readable_own_colours() {
         assert!(SLIDE_STYLES.len() >= 6);
         for style in SLIDE_STYLES {
+            let archetype = directions::ARCHETYPES
+                .iter()
+                .find(|a| a.id == style.archetype_id)
+                .unwrap_or_else(|| panic!("slide style {} references unknown archetype {}", style.id, style.archetype_id));
+            assert_eq!(style.accent, archetype.palette.accent, "{}: accent must match linked archetype {}", style.id, archetype.id);
             let patch: designllm_contracts::ThemePatch = serde_json::from_value(style.theme_patch()).expect("a set_theme patch");
             assert_eq!(patch.colors.len(), 12, "{}: every theme slot", style.id);
             let colours = [style.ground, style.ink, style.muted, style.hairline, style.surface, style.accent].into_iter().chain(style.series);
             for colour in colours {
-                assert!(designllm_contracts::design_quality::rgba(colour).is_some() && colour.len() == 7, "{}: {colour}", style.id);
-                assert!(designllm_contracts::design_quality::stock_color(colour).is_none(), "{}: {colour} is a stock colour", style.id);
-                assert!(!designllm_contracts::design_quality::navy(colour), "{}: {colour} is navy", style.id);
+                assert!(designllm_quality::rgba(colour).is_some() && colour.len() == 7, "{}: {colour}", style.id);
+                assert!(designllm_quality::stock_color(colour).is_none(), "{}: {colour} is a stock colour", style.id);
+                assert!(!designllm_quality::navy(colour), "{}: {colour} is navy", style.id);
             }
             assert!(contrast_ratio(style.ink, style.ground) >= 7.0, "{}: body text contrast", style.id);
             assert!(contrast_ratio(style.muted, style.ground) >= 4.5, "{}: secondary text contrast", style.id);
-            assert!(contrast_ratio(style.accent, style.ground) >= 3.0, "{}: the accent is visible as a large shape or bold text", style.id);
+            assert!(contrast_ratio(style.accent, style.ground) >= 4.5, "{}: accent contrast on ground", style.id);
+            assert!(contrast_ratio(style.accent, style.surface) >= 4.5, "{}: accent contrast on surface", style.id);
         }
         let signal = SLIDE_STYLES.iter().find(|style| style.id == "signal-block").expect("signal-block");
         assert!(contrast_ratio("#FFFFFF", signal.accent) >= 4.5, "white text on the signal accent");
@@ -1801,7 +2109,7 @@ mod tests {
                 }
                 for key in ["fill", "stroke", "color"] {
                     if let Some(colour) = style[key].as_str().filter(|c| c.starts_with('#')) {
-                        assert!(designllm_contracts::design_quality::stock_color(colour).is_none(), "{colour}");
+                        assert!(designllm_quality::stock_color(colour).is_none(), "{colour}");
                     }
                 }
                 for refused in ["vertical_align", "corner_radius", "opacity_milli", "line_height_milli", "letter_spacing", "font_weight", "stroke_dash"] {
@@ -1812,6 +2120,19 @@ mod tests {
         let topic = guide_topic(SLIDES_EXAMPLE).expect("example topic");
         assert!(topic.contains("set_theme") && topic.contains("remove_page") && topic.contains("sample values"));
         assert!(page_body(&SLIDES).contains(SLIDES_EXAMPLE));
+        let pages: Vec<designllm_contracts::Page> = operations
+            .into_iter()
+            .filter_map(|op| match op {
+                designllm_contracts::Operation::InsertPage { page, .. } => Some(page),
+                _ => None,
+            })
+            .collect();
+        let diags = designllm_quality::deck_quality_warnings(&pages);
+        let severe: Vec<_> = diags
+            .iter()
+            .filter(|d| matches!(designllm_quality::severity_of(d), designllm_quality::QualitySeverity::Error | designllm_quality::QualitySeverity::Warning))
+            .collect();
+        assert!(severe.is_empty(), "worked slides example must have 0 error/warning diagnostics: {severe:#?}");
     }
 
     #[test]

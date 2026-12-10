@@ -167,10 +167,6 @@ impl Exact {
         Exact { v: self.v.checked_mul(o.v)?, s: self.s.checked_add(o.s)? }.limited()
     }
 
-    pub fn neg(self) -> Exact {
-        Exact { v: -self.v, s: self.s }
-    }
-
     pub fn abs(self) -> Exact {
         Exact { v: self.v.abs(), s: self.s }
     }

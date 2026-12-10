@@ -103,86 +103,33 @@ impl DesktopApp {
             held_edit_id: None,
             after_action: action.clone(),
         };
-        let video_applying = self.video_insert.as_ref()
-            .filter(|pending| pending.stage == VideoInsertStage::Applying && pending.intent.artifact_id == apply_context.artifact_id)
-            .map(|pending| pending.intent.token.clone());
-        if let Some(token) = video_applying {
-            let own_video = matches!(&action, PendingAction::VideoInsertApply { token: action_token } if action_token == &token);
-            if !own_video {
-                let mut error = DltError::new(ErrorCode::TargetBusy, "a video insertion is being applied to this artifact");
-                error.retryable = true;
-                let mut nodes = operation_target_ids(&apply_context.operations);
-                if nodes.is_empty() { nodes.clone_from(&self.selected_nodes); }
-                error.affected_ids = nodes.clone();
-                if apply_context.user_edit {
-                    let request_id = apply_context.request_id.clone();
-                    self.hold_direct_edit(apply_context, nodes, &error);
-                    if let Some(held) = self.held_edits.iter_mut().find(|held| held.apply.request_id == request_id) {
-                        held.can_retry = false;
-                        held.message = "동영상 노드를 적용 중입니다. 입력은 보존했으며 적용이 끝난 뒤 최신 상태를 확인하세요".into();
-                    }
-                    self.refresh_held_edit_notice();
-                    self.set_error("동영상 노드를 적용하는 동안 다른 변경을 보내지 않았습니다. 입력은 보류 항목에 보존했습니다".into());
-                } else if let Some(run) = self.run_context.as_mut().filter(|run| run.await_rpc_reply) {
+        // A change to an artifact that a video insertion, an image replacement or a crop is applied to waits (busy_guard.rs): a
+        // direct edit is held, an agent's run is refused.
+        if let Some(busy) = self.competing_target(&apply_context.artifact_id, &action) {
+            let mut error = busy.error();
+            error.retryable = true;
+            let mut nodes = operation_target_ids(&apply_context.operations);
+            if nodes.is_empty() { nodes.clone_from(&self.selected_nodes); }
+            error.affected_ids = nodes.clone();
+            if apply_context.user_edit {
+                let (held_message, notice) = busy.held_edit_messages();
+                let request_id = apply_context.request_id.clone();
+                self.hold_direct_edit(apply_context, nodes, &error);
+                if let Some(held) = self.held_edits.iter_mut().find(|held| held.apply.request_id == request_id) {
+                    held.can_retry = false;
+                    held.message = held_message.into();
+                }
+                self.refresh_held_edit_notice();
+                self.set_error(notice.into());
+            } else {
+                if let Some(run) = self.run_context.as_mut().filter(|run| run.await_rpc_reply) {
                     run.enqueue_error = Some(error);
                 }
-                return None;
-            }
-        }
-        let replacement_applying = self.pending_image_replacement.as_ref()
-            .filter(|pending| pending.stage == ImageReplacementStage::Applying && pending.intent.artifact_id == apply_context.artifact_id)
-            .map(|pending| pending.intent.token.clone());
-        if let Some(token) = replacement_applying {
-            let own_replacement = matches!(&action, PendingAction::ImageReplacementApply { token: action_token } if action_token == &token);
-            if !own_replacement {
-                let mut error = DltError::new(ErrorCode::TargetBusy, "an image replacement is being applied to this artifact");
-                error.retryable = true;
-                let mut nodes = operation_target_ids(&apply_context.operations);
-                if nodes.is_empty() { nodes.clone_from(&self.selected_nodes); }
-                error.affected_ids = nodes.clone();
-                if apply_context.user_edit {
-                    let request_id = apply_context.request_id.clone();
-                    self.hold_direct_edit(apply_context, nodes, &error);
-                    if let Some(held) = self.held_edits.iter_mut().find(|held| held.apply.request_id == request_id) {
-                        held.can_retry = false;
-                        held.message = "이미지 교체를 적용 중입니다. 변경을 보존했습니다. 교체가 끝난 뒤 최신 작업물에서 다시 입력하세요".into();
-                    }
-                    self.refresh_held_edit_notice();
-                    self.set_error("이미지 교체 적용 중에는 같은 작업물의 변경을 보내지 않습니다. 입력은 보류 항목에 보존했습니다".into());
-                } else {
-                    if let Some(run) = self.run_context.as_mut().filter(|run| run.await_rpc_reply) {
-                        run.enqueue_error = Some(error);
-                    }
-                    self.set_error("이미지 교체 적용 중에는 같은 작업물의 자동 변경을 보류합니다".into());
+                if let Some(notice) = busy.automatic_change_notice() {
+                    self.set_error(notice.into());
                 }
-                return None;
             }
-        }
-        let crop_applying = self.image_crop_editor.as_ref()
-            .filter(|editor| editor.stage == ImageCropStage::Applying && editor.intent.artifact_id == apply_context.artifact_id)
-            .map(|editor| editor.intent.token.clone());
-        if let Some(token) = crop_applying {
-            let own_crop = matches!(&action, PendingAction::ImageCropApply { token: action_token } if action_token == &token);
-            if !own_crop {
-                let mut error = DltError::new(ErrorCode::TargetBusy, "an image crop is being applied to this artifact");
-                error.retryable = true;
-                let mut nodes = operation_target_ids(&apply_context.operations);
-                if nodes.is_empty() { nodes.clone_from(&self.selected_nodes); }
-                error.affected_ids = nodes.clone();
-                if apply_context.user_edit {
-                    let request_id = apply_context.request_id.clone();
-                    self.hold_direct_edit(apply_context, nodes, &error);
-                    if let Some(held) = self.held_edits.iter_mut().find(|held| held.apply.request_id == request_id) {
-                        held.can_retry = false;
-                        held.message = "이미지 자르기를 적용 중입니다. 변경을 보존했습니다. 끝난 뒤 최신 작업물에서 다시 입력하세요".into();
-                    }
-                    self.refresh_held_edit_notice();
-                    self.set_error("이미지 자르기 적용 중에는 같은 작업물의 변경을 보내지 않습니다. 입력은 보류 항목에 보존했습니다".into());
-                } else if let Some(run) = self.run_context.as_mut().filter(|run| run.await_rpc_reply) {
-                    run.enqueue_error = Some(error);
-                }
-                return None;
-            }
+            return None;
         }
         self.send_apply_context(apply_context, action)
     }

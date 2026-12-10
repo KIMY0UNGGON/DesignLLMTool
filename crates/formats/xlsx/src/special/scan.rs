@@ -46,8 +46,7 @@ pub(super) fn find(body: &str) -> Vec<Call> {
 }
 
 fn name_of(word: &str) -> Option<Name> {
-    let upper = word.to_ascii_uppercase();
-    match upper.strip_prefix("_XLFN.").unwrap_or(upper.as_str()) {
+    match crate::xlfn::bare(word).to_ascii_uppercase().as_str() {
         "AGGREGATE" => Some(Name::Aggregate),
         "DOLLAR" => Some(Name::Dollar),
         _ => None,

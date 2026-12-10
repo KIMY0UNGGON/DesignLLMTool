@@ -221,13 +221,6 @@ pub fn palette_tint(base: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(channel(base.r()), channel(base.g()), channel(base.b()))
 }
 
-fn hex_color(text: &str) -> Option<Color32> {
-    let text = text.trim().strip_prefix('#').unwrap_or(text.trim());
-    if text.len() != 6 || !text.is_ascii() { return None; }
-    let n = u32::from_str_radix(text, 16).ok()?;
-    Some(Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8))
-}
-
 /// Returns `Some(None)` for no colour; the caller stores the last selected colour.
 pub fn colour_split_button(ui: &mut Ui, icon: &str, label: &str, selected: bool, last: Option<Color32>, theme_colours: [Color32; 10]) -> Option<Option<Color32>> {
     colour_split_button_with(ui, icon, label, selected, last, theme_colours, true)
@@ -265,7 +258,7 @@ pub fn colour_split_button_with(ui: &mut Ui, icon: &str, label: &str, selected: 
                 ui.horizontal(|ui| {
                     let input = ui.add(egui::TextEdit::singleline(&mut hex).hint_text("#RRGGBB").desired_width(90.0));
                     let apply = ui.button("OK").clicked() || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                    if apply { if let Some(color) = hex_color(&hex) { result = Some(Some(color)); ui.close(); } }
+                    if apply { if let Some(color) = crate::widgets::parse_hex(&hex) { result = Some(Some(color)); ui.close(); } }
                 });
                 ui.ctx().data_mut(|data| data.insert_temp(hex_id, hex));
             }

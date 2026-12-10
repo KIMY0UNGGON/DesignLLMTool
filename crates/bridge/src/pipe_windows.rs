@@ -190,40 +190,54 @@ impl Pipe {
 
     /// Writes the whole buffer within `timeout`. A timeout can leave a partial frame in the pipe, so the
     /// caller must close the connection after an error.
-    pub fn write_all(&self, mut buf: &[u8], timeout: Duration) -> io::Result<()> {
+    pub fn write_all(&self, buf: &[u8], timeout: Duration) -> io::Result<()> {
+        self.write_all_checked(buf, timeout).map_err(|(err, _)| err)
+    }
+
+    /// Like [`Pipe::write_all`], returning `(error, total_bytes_written)` on failure so callers can distinguish
+    /// a dead connection before any byte was written (`0`) from a partial frame write (`> 0`).
+    pub fn write_all_checked(&self, mut buf: &[u8], timeout: Duration) -> Result<(), (io::Error, usize)> {
         let deadline = Instant::now() + timeout;
+        let mut total_written = 0usize;
         while !buf.is_empty() {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"));
+                return Err((io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"), total_written));
             }
             let chunk = &buf[..buf.len().min(MAX_IO_CHUNK)];
-            let event = Event::new()?;
+            let event = Event::new().map_err(|e| (e, total_written))?;
             let mut ov = overlapped_for(&event);
             let ok = unsafe { WriteFile(self.raw(), chunk.as_ptr(), chunk.len() as u32, null_mut(), &mut ov) };
             if ok == 0 {
                 let code = last_code();
                 if code != ERROR_IO_PENDING {
-                    return Err(os_error(code));
+                    return Err((os_error(code), total_written));
                 }
                 if !wait_event(event.raw(), remaining) {
-                    return match cancel_and_settle(self.raw(), &ov)? {
+                    return match cancel_and_settle(self.raw(), &ov).map_err(|e| (e, total_written))? {
                         Settled::Bytes(n) => {
+                            total_written += n;
                             buf = &buf[n..];
                             continue;
                         }
-                        Settled::Cancelled => {
-                            Err(io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"))
-                        }
-                        Settled::Eof => Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed by peer")),
+                        Settled::Cancelled => Err((
+                            io::Error::new(io::ErrorKind::TimedOut, "pipe write deadline exceeded"),
+                            total_written,
+                        )),
+                        Settled::Eof => Err((
+                            io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed by peer"),
+                            total_written,
+                        )),
                     };
                 }
             }
             let mut written = 0u32;
             if unsafe { GetOverlappedResult(self.raw(), &ov, &mut written, 0) } == 0 {
-                return Err(os_error(last_code()));
+                return Err((os_error(last_code()), total_written));
             }
-            buf = &buf[written as usize..];
+            let n = written as usize;
+            total_written += n;
+            buf = &buf[n..];
         }
         Ok(())
     }
@@ -518,6 +532,48 @@ pub fn connect_client(name: &str, wait: Duration) -> Result<Pipe, ConnectError> 
 /// ERROR_NO_DATA is reported when a previous client is still disconnecting. The host recreates the instance.
 pub fn is_no_data(err: &io::Error) -> bool {
     err.raw_os_error() == Some(ERROR_NO_DATA as i32)
+}
+
+/// Path of the per-host GUI capability token file for `pipe_name` (under the current user's local app data).
+pub fn gui_token_path(pipe_name: &str) -> DltResult<PathBuf> {
+    let base = designllm_contracts::local_path::local_app_data_dir()
+        .map(|dir| dir.join("DesignLLMTool").join("run"))
+        .unwrap_or_else(|| std::env::temp_dir().join("DesignLLMTool-run"));
+    let leaf: String = pipe_name
+        .strip_prefix(PIPE_PREFIX)
+        .unwrap_or(pipe_name)
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    Ok(base.join(format!("{leaf}.gui-token")))
+}
+
+/// Atomically publishes the host's GUI capability token to a per-user file.
+pub fn write_gui_token(pipe_name: &str, token: &str) -> DltResult<PathBuf> {
+    let path = gui_token_path(pipe_name)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot create token dir {}: {e}", parent.display())))?;
+    }
+    designllm_fsx::write_atomic_private(&path, token.as_bytes())
+        .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot publish GUI token {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// Reads the host's GUI capability token file for `pipe_name`.
+pub fn read_gui_token(pipe_name: &str) -> DltResult<String> {
+    let path = gui_token_path(pipe_name)?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot read GUI token {}: {e}", path.display())))?;
+    if bytes.len() > 256 {
+        return Err(DltError::invalid("GUI token file is unexpectedly large"));
+    }
+    let text = String::from_utf8(bytes).map_err(|_| DltError::invalid("GUI token file is not UTF-8"))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(DltError::invalid("GUI token file is empty"));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]

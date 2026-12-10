@@ -258,20 +258,10 @@ fn rich_text(out: &mut String, text: &str, size: u32, bold: bool) {
     ));
 }
 
-/// Escapes the characters that cannot stand in XML text or attribute values.
+/// Escapes text for XML text or attribute values; characters XML cannot hold (a stray control character in a series
+/// name) are dropped, so the chart part always parses.
 fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            other => out.push(other),
-        }
-    }
-    out
+    designllm_contracts::xml_escape::escape_lossy(text)
 }
 
 #[cfg(test)]

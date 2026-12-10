@@ -4,6 +4,7 @@
 pub use designllm_workbook_ui::conditional::*;
 
 
+use super::data_tools::dialog_state::{sheet_arg, with_sheet, SheetDialog};
 use super::*;
 use designllm_contracts::{OfficeEdit, WorkbookCfKind, WorkbookCfRule, WorkbookDataBarOptions};
 use designllm_workbook_render::{IconMark};
@@ -11,7 +12,8 @@ use eframe::egui::{Color32, Id, Stroke};
 use serde_json::{json, Value};
 
 impl DesktopApp {
-    fn cf_context(&self) -> Result<CfContext, String> {
+    /// The sheet a command acts on (its `sheet` argument, else the active sheet), the selection and the sheet's rule count.
+    fn cf_context(&self, args: &Value) -> Result<CfContext, String> {
         if !self.x5g_cells_ready() {
             return Err("셀 편집을 먼저 완료해 주세요".into());
         }
@@ -20,15 +22,17 @@ impl DesktopApp {
         let ArtifactBody::Workbook(sheets) = &self.artifact.as_ref().filter(|a| a.id == active.id && a.revision == active.revision).ok_or("작업물을 아직 읽는 중입니다")?.body else {
             return Err("통합 문서가 아닙니다".into());
         };
-        let ws = sheets.get(grid.sheet).ok_or("시트를 찾을 수 없습니다")?;
+        let sheet = sheet_arg(args, grid.sheet);
+        let ws = sheets.get(sheet).ok_or("시트를 찾을 수 없습니다")?;
         let ((top, left), (bottom, right)) = grid.selection_bounds();
-        Ok(CfContext { sheet: grid.sheet, range: area_text(top, left, bottom, right), rules: ws.conditional_formats.iter().map(|b| b.rules.len()).sum() })
+        Ok(CfContext { sheet, range: area_text(top, left, bottom, right), rules: ws.conditional_formats.iter().map(|b| b.rules.len()).sum() })
     }
 
     /// The conditional-format commands: the two windows open on the selection; the edits send one `EditOfficeObject` each. A range in
-    /// the arguments is the scope; without it the selection is.
+    /// the arguments is the scope; without it the selection is. A `sheet` argument (the sheet the window was opened on) names the
+    /// sheet; without it the active sheet is.
     pub(in crate::app) fn workbook_cf_command(&mut self, id: &str, args: &Value) -> Result<(), String> {
-        let cx = self.cf_context()?;
+        let cx = self.cf_context(args)?;
         let range = match args.get("range").and_then(Value::as_str) {
             Some(text) => {
                 range_bounds(text).ok_or("범위를 읽을 수 없습니다")?;
@@ -39,8 +43,8 @@ impl DesktopApp {
         let priority = || args.get("priority").and_then(Value::as_u64).map(|p| p as u32).ok_or_else(|| "priority가 필요합니다".to_owned());
         let rule = || serde_json::from_value::<WorkbookCfRule>(args.get("rule").cloned().unwrap_or(Value::Null)).map_err(|e| format!("rule: {e}"));
         let mut edits = match id {
-            "workbook.cf_manage" => return self.open_cf_dialog(CfDialog::Manager),
-            "workbook.cf_new" => return self.open_cf_dialog(CfDialog::Rule { draft: CfDraft::new(range), priority: None }),
+            "workbook.cf_manage" => return self.open_cf_dialog(CfDialog::Manager, cx.sheet),
+            "workbook.cf_new" => return self.open_cf_dialog(CfDialog::Rule { draft: CfDraft::new(range), priority: None }, cx.sheet),
             "workbook.cf_add" => {
                 let mut edits = vec![OfficeEdit::AddConditionalFormat { range, rule: rule()? }];
                 let next = cx.rules as u32 + 1;
@@ -75,18 +79,20 @@ impl DesktopApp {
         self.change_needed(operations)
     }
 
-    fn open_cf_dialog(&mut self, dialog: CfDialog) -> Result<(), String> {
+    fn open_cf_dialog(&mut self, dialog: CfDialog, sheet: usize) -> Result<(), String> {
         let active = self.active.as_ref().filter(|a| a.kind.is_workbook()).ok_or("통합 문서가 아닙니다")?.id.clone();
         let grid = self.workbook_grids.get_mut(&active).ok_or("셀을 선택해 주세요")?;
         grid.cf_dialog = Some(dialog);
+        SheetDialog::Conditional.opened(&active, sheet);
         Ok(())
     }
 
-    /// Draws the rule manager or the new-rule dialog of the active workbook and sends what the window asks for.
+    /// Draws the rule manager or the new-rule dialog of the active workbook and sends what the window asks for. Both act on the
+    /// sheet the window was opened on.
     pub(in crate::app) fn draw_cf_dialog(&mut self, ctx: &egui::Context) {
         let Some(active) = self.active.as_ref().filter(|a| a.kind.is_workbook()).map(|a| a.id.clone()) else { return };
         let sheet_index = match self.workbook_grids.get(&active).and_then(|g| g.cf_dialog.as_ref().map(|_| g.sheet)) {
-            Some(index) => index,
+            Some(index) => SheetDialog::Conditional.sheet(&active, index),
             None => return,
         };
         let rules = match self.artifact.as_ref().filter(|a| a.id == active).map(|a| &a.body) {
@@ -207,11 +213,14 @@ impl DesktopApp {
                 }
             }
         }
+        if keep.is_none() {
+            SheetDialog::Conditional.closed(&active);
+        }
         if let Some(grid) = self.workbook_grids.get_mut(&active) {
             grid.cf_dialog = keep;
         }
         for (command, args) in actions {
-            self.invoke_ui(command, args);
+            self.invoke_ui(command, with_sheet(args, sheet_index));
         }
     }
 }

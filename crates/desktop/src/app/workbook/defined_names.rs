@@ -5,6 +5,7 @@ pub use designllm_workbook_ui::defined_names::*;
 
 
 use super::conditional::{area_text, range_bounds};
+use super::data_tools::dialog_state;
 use super::*;
 use designllm_contracts::{OfficeEdit};
 use eframe::egui::{self, Id};
@@ -84,13 +85,22 @@ impl DesktopApp {
         Ok(())
     }
 
-    /// Draws the name windows of the active workbook and sends what they ask for.
+    /// Draws the name windows of the active workbook and sends what they ask for. Nothing is read while no name window is open,
+    /// and the listed names and their values are read once per revision.
     pub(in crate::app) fn draw_name_dialog(&mut self, ctx: &egui::Context) {
         let Some(active) = self.active.as_ref().filter(|a| a.kind.is_workbook()).map(|a| a.id.clone()) else { return };
-        let Some(ArtifactBody::Workbook(sheets)) = self.artifact.as_ref().filter(|a| a.id == active).map(|a| &a.body) else { return };
+        if self.workbook_grids.get(&active).is_none_or(|grid| grid.name_dialog.is_none()) {
+            return;
+        }
+        let Some(artifact) = self.artifact.as_ref().filter(|a| a.id == active) else { return };
+        let ArtifactBody::Workbook(sheets) = &artifact.body else { return };
         let sheet_names: Vec<String> = sheets.iter().map(|ws| ws.name.clone()).collect();
-        let rows = listed_names(&file_names(self.artifact.as_ref()));
-        let values: Vec<String> = rows.iter().map(|row| name_value(&row.refers_to, sheets, row.value.as_deref())).collect();
+        let names = dialog_state::names(&active, artifact.revision, || {
+            let rows = listed_names(&file_names(Some(artifact)));
+            let values = rows.iter().map(|row| name_value(&row.refers_to, sheets, row.value.as_deref())).collect();
+            (rows, values)
+        });
+        let (rows, values) = (&names.0, &names.1);
         let Some(grid) = self.workbook_grids.get_mut(&active) else { return };
         let Some(dialog) = grid.name_dialog.take() else { return };
         let selection = grid.selection_bounds();
@@ -236,6 +246,9 @@ impl DesktopApp {
                     keep = Some(NameDialog::FromSelection { range, flags });
                 }
             }
+        }
+        if keep.is_none() {
+            dialog_state::forget_reads();
         }
         if let Some(grid) = self.workbook_grids.get_mut(&active) {
             grid.name_dialog = keep;

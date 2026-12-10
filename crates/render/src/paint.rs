@@ -2,33 +2,16 @@
 use designllm_contracts::{DltError, DltResult};
 use std::io::Cursor;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rgba { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
+pub use designllm_contracts::color::Rgba;
 
-/// Parse a style color. `Ok(None)` = no paint (none/transparent/empty). `Err(())` = unsupported.
+/// Parse a style color (`designllm_contracts::color::parse_paint`). `Ok(None)` = no paint (none/transparent/empty).
+/// `Err(())` = unsupported.
+#[allow(clippy::result_unit_err)]
 pub fn parse_color(value: &str) -> Result<Option<Rgba>, ()> {
-    let v = value.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") { return Ok(None); }
-    if let Some(hex) = v.strip_prefix('#') {
-        let digit = |s: &str| u8::from_str_radix(s, 16).map_err(|_| ());
-        return match hex.len() {
-            3 => {
-                let c: Vec<u8> = hex.chars().map(|ch| ch.to_digit(16).map(|d| (d * 17) as u8).ok_or(())).collect::<Result<_, _>>()?;
-                Ok(Some(Rgba { r: c[0], g: c[1], b: c[2], a: 255 }))
-            }
-            6 => Ok(Some(Rgba { r: digit(&hex[0..2])?, g: digit(&hex[2..4])?, b: digit(&hex[4..6])?, a: 255 })),
-            8 => Ok(Some(Rgba { r: digit(&hex[0..2])?, g: digit(&hex[2..4])?, b: digit(&hex[4..6])?, a: digit(&hex[6..8])? })),
-            _ => Err(()),
-        };
-    }
-    let named = match v.to_ascii_lowercase().as_str() {
-        "black" => (0, 0, 0), "white" => (255, 255, 255), "red" => (255, 0, 0), "green" => (0, 128, 0),
-        "blue" => (0, 0, 255), "gray" | "grey" => (128, 128, 128), "yellow" => (255, 255, 0), _ => return Err(()),
-    };
-    Ok(Some(Rgba { r: named.0, g: named.1, b: named.2, a: 255 }))
+    designllm_contracts::color::parse_paint(value).ok_or(())
 }
 
-pub fn hex(c: Rgba) -> String { format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b) }
+pub fn hex(c: Rgba) -> String { c.to_hex() }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImageKind { Png, Jpeg, Bmp, Gif, Webp, Other }
@@ -458,23 +441,39 @@ pub(crate) fn crop_decoded_image(mut image: Decoded, crop: designllm_contracts::
 
 struct BmpHeader { width: u32, height: u32, top_down: bool, bpp: u16, compression: u32, offset: usize, header_size: usize, colors_used: u32, masks: Option<[u32; 4]> }
 
-fn le32(b: &[u8], at: usize) -> DltResult<u32> { b.get(at..at + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| DltError::invalid("Truncated BMP")) }
-fn le16(b: &[u8], at: usize) -> DltResult<u16> { b.get(at..at + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| DltError::invalid("Truncated BMP")) }
+fn le32(b: &[u8], at: usize) -> DltResult<u32> {
+    let end = at.checked_add(4).ok_or_else(|| DltError::invalid("BMP offset overflow"))?;
+    b.get(at..end).map(|s| u32::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| DltError::invalid("Truncated BMP"))
+}
+fn le16(b: &[u8], at: usize) -> DltResult<u16> {
+    let end = at.checked_add(2).ok_or_else(|| DltError::invalid("BMP offset overflow"))?;
+    b.get(at..end).map(|s| u16::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| DltError::invalid("Truncated BMP"))
+}
 
 fn bmp_header(b: &[u8]) -> DltResult<BmpHeader> {
+    if b.len() < 26 || &b[0..2] != b"BM" { return Err(DltError::invalid("BMP signature is missing")); }
     let offset = le32(b, 10)? as usize;
     let header_size = le32(b, 14)? as usize;
     let (width, height, bpp, compression, colors_used, top_down) = if header_size == 12 {
-        (le16(b, 18)? as u32, le16(b, 20)? as u32, le16(b, 24)?, 0, 0, false)
+        let w = le16(b, 18)? as u32;
+        let h = le16(b, 20)? as u32;
+        if w == 0 || h == 0 { return Err(DltError::invalid("BMP has an invalid size")); }
+        (w, h, le16(b, 24)?, 0, 0, false)
     } else if header_size >= 40 {
         let w = le32(b, 18)? as i32;
         let h = le32(b, 22)? as i32;
         if w <= 0 || h == 0 { return Err(DltError::invalid("BMP has an invalid size")); }
         (w as u32, h.unsigned_abs(), le16(b, 28)?, le32(b, 30)?, le32(b, 46)?, h < 0)
     } else { return Err(DltError::unsupported(format!("BMP header size {header_size} is not supported"))); };
+    if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        return Err(DltError::unsupported(format!("BMP bit depth {bpp} is not supported")));
+    }
     let masks = if compression == 3 || compression == 6 {
         if header_size >= 52 { Some([le32(b, 54)?, le32(b, 58)?, le32(b, 62)?, if header_size >= 56 { le32(b, 66)? } else { 0 }]) }
-        else { Some([le32(b, 14 + header_size)?, le32(b, 18 + header_size)?, le32(b, 22 + header_size)?, 0]) }
+        else {
+            let base = 14usize.checked_add(header_size).ok_or_else(|| DltError::invalid("BMP header size overflow"))?;
+            Some([le32(b, base)?, le32(b, base + 4)?, le32(b, base + 8)?, 0])
+        }
     } else { None };
     Ok(BmpHeader { width, height, top_down, bpp, compression, offset, header_size, colors_used, masks })
 }
@@ -482,13 +481,20 @@ fn bmp_header(b: &[u8]) -> DltResult<BmpHeader> {
 fn decode_bmp(b: &[u8]) -> DltResult<Decoded> {
     let h = bmp_header(b)?;
     if u64::from(h.width) * u64::from(h.height) > MAX_PIXELS { return Err(DltError::invalid("BMP is too large")); }
-    let palette_entry = if h.header_size == 12 { 3 } else { 4 };
-    let palette_at = 14 + h.header_size + if h.compression == 3 && h.header_size == 40 { 12 } else { 0 };
+    let palette_entry = if h.header_size == 12 { 3usize } else { 4usize };
+    let palette_at = 14usize
+        .checked_add(h.header_size)
+        .and_then(|v| v.checked_add(if h.compression == 3 && h.header_size == 40 { 12 } else { 0 }))
+        .ok_or_else(|| DltError::invalid("BMP palette offset overflow"))?;
     let palette: Vec<[u8; 3]> = if h.bpp <= 8 {
-        let count = if h.colors_used == 0 { 1usize << h.bpp } else { h.colors_used as usize };
+        let max_entries = 1u32 << h.bpp;
+        if h.colors_used > max_entries {
+            return Err(DltError::invalid(format!("BMP palette count {} exceeds maximum {max_entries} for {}-bpp", h.colors_used, h.bpp)));
+        }
+        let count = if h.colors_used == 0 { max_entries as usize } else { h.colors_used as usize };
         (0..count).map(|k| {
-            let at = palette_at + k * palette_entry;
-            b.get(at..at + 3).map(|p| [p[2], p[1], p[0]]).unwrap_or([0, 0, 0])
+            let at = palette_at.saturating_add(k.saturating_mul(palette_entry));
+            at.checked_add(3).and_then(|end| b.get(at..end)).map(|p| [p[2], p[1], p[0]]).unwrap_or([0, 0, 0])
         }).collect()
     } else { vec![] };
     let (w, ht) = (h.width as usize, h.height as usize);
@@ -921,6 +927,24 @@ mod tests {
         let error = decode(&animated).err().expect("animated WebP is explicitly unsupported");
         assert_eq!(error.code, designllm_contracts::ErrorCode::UnsupportedOperation);
         assert!(error.message.contains("Animated WebP"));
+    }
+
+    #[test]
+    fn crafted_bmp_colors_used_and_multibyte_hex_colors_never_oom_or_panic() {
+        // 54-byte BMP with 8-bpp and colors_used = u32::MAX must fail cleanly instead of allocating 12.89 GiB.
+        let mut bmp = vec![0u8; 54];
+        bmp[0..2].copy_from_slice(b"BM");
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[28..30].copy_from_slice(&8u16.to_le_bytes());
+        bmp[46..50].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_bmp(&bmp).is_err());
+
+        // Non-ASCII 6-byte and 8-byte UTF-8 hex strings must return Err(()), never panic on char boundary.
+        assert!(parse_color("#한글").is_err());
+        assert!(parse_color("#😀😀").is_err());
     }
 }
 

@@ -35,6 +35,106 @@ pub(crate) struct WorkTiming {
     pub(crate) finished: Instant,
 }
 
+/// What the window and the worker do with a request, by its method (`method_traits`). An unlisted method has none.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MethodTraits {
+    /// It commits a new revision of the artifact it names: a reply about the artifact waits for it (agent follow), and the
+    /// live view follows the agent's.
+    pub(crate) writes_revision: bool,
+    /// The window keeps its request id until the answer, so a lost answer can be asked again with the same id
+    /// (`require_window_commit_capacity`).
+    pub(crate) window_commit: bool,
+    /// It changes the artifact, so it waits while a video insertion, an image replacement or a crop is applied (busy_guard.rs).
+    pub(crate) competing: bool,
+    /// An agent's UI run waits for its answer, whatever command sent it (others only for certain commands, `DesktopApp::call`).
+    pub(crate) ui_run: bool,
+    /// Its answer is about the shown document, or the job of `job_scoped`: it is dropped once another document is shown.
+    pub(crate) scoped: bool,
+    /// Scoped to the shown document itself, not only to its job: the answer needs the document still shown.
+    pub(crate) require_active: bool,
+    /// A click or the board's view waits on it: it goes before the reads queued ahead of it (`overtakable`), in the order these
+    /// were sent (68f 3-1). None of them changes a revision.
+    pub(crate) interactive: bool,
+    /// A read an interactive request may go before: a page render, a state read. Any other request (a change, a reservation,
+    /// an undo, a save) is a barrier: what was sent after it runs after it, as sent.
+    pub(crate) overtakable: bool,
+}
+
+impl MethodTraits {
+    /// Scoped to the job of the shown document (`job.get`, `job.cancel`, `job.resume`).
+    pub(crate) fn job_scoped(self) -> bool {
+        self.scoped && !self.require_active
+    }
+}
+
+const WRITES: u8 = 1;
+const COMMIT: u8 = 1 << 1;
+const COMPETING: u8 = 1 << 2;
+const UI_RUN: u8 = 1 << 3;
+/// Scoped to the shown document.
+const SHOWN: u8 = 1 << 4;
+/// Scoped to the shown document's job.
+const JOB: u8 = 1 << 5;
+const INTERACTIVE: u8 = 1 << 6;
+const OVERTAKABLE: u8 = 1 << 7;
+/// A change to the shown document: it writes a revision, the window keeps its id, it waits for a busy artifact, a UI run
+/// waits for its answer.
+const CHANGE: u8 = WRITES | COMMIT | COMPETING | UI_RUN | SHOWN;
+
+/// The one table of request methods and their traits.
+const METHOD_TRAITS: &[(&str, u8)] = &[
+    ("changes.apply", CHANGE),
+    ("design_themes.apply", CHANGE),
+    ("history.undo", CHANGE),
+    ("history.redo", CHANGE),
+    ("history.undo_change", CHANGE),
+    ("proposal.apply", CHANGE),
+    ("design_system.publish", CHANGE),
+    ("design_system.set", CHANGE),
+    ("figure.dataset.edit", WRITES | COMMIT | UI_RUN | SHOWN),
+    ("artifact.create", COMMIT),
+    ("job.start", COMMIT | COMPETING | SHOWN),
+    ("job.resume", COMPETING | JOB),
+    ("job.get", JOB),
+    ("job.cancel", JOB),
+    ("design_system.list", UI_RUN),
+    ("context.read", SHOWN | OVERTAKABLE),
+    ("artifact.inspect", SHOWN | OVERTAKABLE),
+    ("render.get", SHOWN | OVERTAKABLE),
+    ("render.hit_test", SHOWN | INTERACTIVE),
+    ("view.transform.set", SHOWN | INTERACTIVE),
+    ("selection.set", SHOWN | INTERACTIVE),
+    ("artifact.save", SHOWN),
+    ("artifact.export", SHOWN),
+    ("targets.reserve", SHOWN),
+    ("targets.list", SHOWN),
+    ("web.materialize", SHOWN),
+    ("asset.import", SHOWN),
+    ("asset.lookup", SHOWN | OVERTAKABLE),
+    ("source.import_csv", SHOWN),
+    ("source.extract_pdf", SHOWN),
+    ("artifact.validate", OVERTAKABLE),
+    ("workspace.list", OVERTAKABLE),
+    ("events.poll", OVERTAKABLE),
+    ("ui.state.publish", OVERTAKABLE),
+];
+
+/// The traits of requests of `method`.
+pub(crate) fn method_traits(method: &str) -> MethodTraits {
+    let flags = METHOD_TRAITS.iter().find(|(name, _)| *name == method).map_or(0, |(_, flags)| *flags);
+    let has = |flag: u8| flags & flag != 0;
+    MethodTraits {
+        writes_revision: has(WRITES),
+        window_commit: has(COMMIT),
+        competing: has(COMPETING),
+        ui_run: has(UI_RUN),
+        scoped: has(SHOWN | JOB),
+        require_active: has(SHOWN),
+        interactive: has(INTERACTIVE),
+        overtakable: has(OVERTAKABLE),
+    }
+}
+
 impl Work {
     #[cfg(test)]
     fn ticket(&self) -> u64 {
@@ -43,22 +143,16 @@ impl Work {
         }
     }
 
-    /// A request a click or the board's view waits on: it goes before the reads queued ahead of it (`overtakable`), in
-    /// the order these were sent (68f 3-1). None of them changes a revision.
+    /// See `MethodTraits::interactive`.
     fn interactive(&self) -> bool {
-        matches!(self, Work::Call { method, .. } if matches!(method.as_str(), "render.hit_test" | "view.transform.set" | "selection.set"))
+        matches!(self, Work::Call { method, .. } if method_traits(method).interactive)
     }
 
-    /// A read an interactive request may go before: a page render, a picture, a state read. Any other request (a change, a
-    /// reservation, an undo, a save) is a barrier: what was sent after it runs after it, as sent.
+    /// See `MethodTraits::overtakable`; a picture read is one too.
     fn overtakable(&self) -> bool {
         match self {
             Work::ReadAsset { .. } => true,
-            Work::Call { method, .. } => matches!(
-                method.as_str(),
-                "render.get" | "context.read" | "artifact.inspect" | "artifact.validate" | "workspace.list" | "events.poll"
-                    | "ui.state.publish" | "asset.lookup"
-            ),
+            Work::Call { method, .. } => method_traits(method).overtakable,
             Work::Home { .. } => false,
         }
     }
@@ -320,6 +414,38 @@ mod tests {
         .into_iter()
         .collect();
         assert_eq!(order_of(queue), [1, 2, 3, 4, 5, 7, 6], "no request goes before a change or a reservation sent ahead of it");
+    }
+
+    /// The table holds exactly the method lists that `DesktopApp::call`, agent follow and this worker each kept before.
+    #[test]
+    fn the_method_table_covers_the_lists_it_replaced() {
+        let with = |trait_of: fn(MethodTraits) -> bool| -> std::collections::BTreeSet<&str> {
+            METHOD_TRAITS.iter().map(|(method, _)| *method).filter(|method| trait_of(method_traits(method))).collect()
+        };
+        let set = |methods: &[&'static str]| methods.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(with(|t| t.window_commit), set(&["artifact.create", "changes.apply", "design_themes.apply", "design_system.publish",
+            "design_system.set", "figure.dataset.edit", "proposal.apply", "history.undo", "history.redo", "history.undo_change", "job.start"]));
+        assert_eq!(with(|t| t.competing), set(&["changes.apply", "design_themes.apply", "history.undo", "history.redo",
+            "history.undo_change", "job.start", "job.resume", "design_system.publish", "design_system.set", "proposal.apply"]));
+        assert_eq!(with(|t| t.ui_run), set(&["changes.apply", "design_themes.apply", "history.undo", "history.redo",
+            "history.undo_change", "proposal.apply", "figure.dataset.edit", "design_system.list", "design_system.publish", "design_system.set"]));
+        assert_eq!(with(|t| t.scoped), set(&["context.read", "artifact.inspect", "render.get", "render.hit_test", "view.transform.set",
+            "selection.set", "changes.apply", "design_themes.apply", "proposal.apply", "history.undo", "history.redo", "history.undo_change",
+            "design_system.publish", "design_system.set", "artifact.save", "artifact.export", "job.start", "job.get", "job.cancel",
+            "job.resume", "targets.reserve", "targets.list", "web.materialize", "figure.dataset.edit", "asset.import", "asset.lookup",
+            "source.import_csv", "source.extract_pdf"]));
+        assert_eq!(with(MethodTraits::job_scoped), set(&["job.get", "job.cancel", "job.resume"]));
+        // Agent follow's list of user writes, and the theme apply it lacked: that writes a revision like the others.
+        assert_eq!(with(|t| t.writes_revision), set(&["changes.apply", "history.undo", "history.redo", "history.undo_change",
+            "figure.dataset.edit", "proposal.apply", "design_system.publish", "design_system.set", "design_themes.apply"]));
+        assert_eq!(with(|t| t.interactive), set(&["render.hit_test", "view.transform.set", "selection.set"]));
+        assert_eq!(with(|t| t.overtakable), set(&["render.get", "context.read", "artifact.inspect", "artifact.validate",
+            "workspace.list", "events.poll", "ui.state.publish", "asset.lookup"]));
+        assert_eq!(method_traits("system.hello"), MethodTraits::default(), "an unlisted method has no trait");
+        let mut names: Vec<_> = METHOD_TRAITS.iter().map(|(method, _)| *method).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), METHOD_TRAITS.len(), "each method is listed once");
     }
 
     #[test]

@@ -829,8 +829,10 @@ impl DesktopApp {
         self.invoke_ui("home.create", json!({ "tile": tile, "prompt": prompt }));
     }
 
-    /// The runner as the home row and the editor's AI tab show it: the runtime, and the model with the effort.
+    /// The runner as the home row and the editor's AI tab show it: the runtime, and the model with the effort. Drawing it keeps
+    /// the sign-in answers it shows checked (`RunnerModels::refresh_auth`).
     pub(super) fn runner_labels(&self) -> (&'static str, String) {
+        self.runner_models.mark_shown();
         let runner = super::runner_models::RUNNERS.iter().find(|(id, _, _)| *id == self.ai_runtime && self.runner_models.available(id));
         runner.map_or_else(
             || ("AI 선택", String::new()),

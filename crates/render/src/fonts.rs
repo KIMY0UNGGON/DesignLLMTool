@@ -143,12 +143,15 @@ pub fn face_family_names(face: &FontFaceRef) -> Vec<String> {
     names
 }
 
-/// Whether a requested family names this face under any of its family names (case-insensitive).
-/// A run whose `fonts_used` has no such face was drawn with a substitute; the substitute to report
-/// is the face's `family`.
+/// Whether a requested family (or comma-separated CSS font stack) names this face under any of its
+/// family names (case-insensitive). A run whose `fonts_used` has no such face was drawn with a
+/// substitute; the substitute to report is the face's `family`.
 pub fn face_matches_family(face: &FontFaceRef, requested: &str) -> bool {
-    let want = requested.trim().to_lowercase();
-    !want.is_empty() && face_family_names(face).iter().any(|n| n.trim().to_lowercase() == want)
+    let names = face_family_names(face);
+    requested.split(',').any(|part| {
+        let want = part.trim().trim_matches(|c| c == '"' || c == '\'').to_lowercase();
+        !want.is_empty() && names.iter().any(|n| n.trim().to_lowercase() == want)
+    })
 }
 
 pub(crate) fn is_default_ignorable(c: char) -> bool {
@@ -174,6 +177,9 @@ fn load_file(path: &Path) -> DltResult<(&'static [u8], String)> {
 /// Requested family resolution result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Candidate { Loaded(usize), System(fontdb::ID) }
+
+/// Most (family, weight, italic) requests whose resolution `FontBook::resolve` keeps.
+const RESOLVE_CACHE_LIMIT: usize = 1024;
 
 pub(crate) struct FontBook {
     db: Option<fontdb::Database>,
@@ -293,9 +299,9 @@ impl FontBook {
         loaded
     }
 
-    fn query(&self, family: &str, weight: u16, italic: bool) -> Option<fontdb::ID> {
+    fn query_family(&self, family: fontdb::Family<'_>, weight: u16, italic: bool) -> Option<fontdb::ID> {
         let db = self.db.as_ref()?;
-        let families = [fontdb::Family::Name(family)];
+        let families = [family];
         let query = fontdb::Query {
             families: &families,
             weight: fontdb::Weight(weight),
@@ -305,19 +311,43 @@ impl FontBook {
         db.query(&query)
     }
 
-    /// Requested family as a candidate (bundled first, then installed), or None.
+    fn query(&self, family: &str, weight: u16, italic: bool) -> Option<fontdb::ID> {
+        // CSS generic keywords resolve to nothing here so the bundled Pretendard chain applies. Mapping them to
+        // fontdb's generics would pick host faces (Arial, Times New Roman), change output per host, and block SVG
+        // export of those runs as unembedded fonts.
+        if matches!(family.to_ascii_lowercase().as_str(), "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui") {
+            return None;
+        }
+        self.query_family(fontdb::Family::Name(family), weight, italic)
+    }
+
+    /// Requested family (or comma-separated CSS stack) as a candidate (bundled first, then installed), or None (`MCP-04`).
     pub fn resolve(&self, family: &str, weight: u16, italic: bool) -> Option<Candidate> {
         let key = (family.to_lowercase(), weight, italic);
         if let Some(hit) = self.resolve_cache.lock().ok()?.get(&key) { return *hit; }
-        let trimmed = family.trim();
-        let result = if trimmed.eq_ignore_ascii_case(BUNDLED_FAMILY) || trimmed.eq_ignore_ascii_case("Pretendard Regular") {
-            Some(Candidate::Loaded(if weight > 500 { self.bold } else { self.regular }))
-        } else if trimmed.eq_ignore_ascii_case("Pretendard Bold") {
-            Some(Candidate::Loaded(self.bold))
-        } else {
-            self.query(trimmed, weight, italic).map(Candidate::System)
-        };
-        if let Ok(mut cache) = self.resolve_cache.lock() { cache.insert(key, result); }
+        let mut result = None;
+        for part in family.split(',') {
+            let trimmed = part.trim().trim_matches(|c| c == '"' || c == '\'');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let candidate = if trimmed.eq_ignore_ascii_case(BUNDLED_FAMILY) || trimmed.eq_ignore_ascii_case("Pretendard Regular") {
+                Some(Candidate::Loaded(if weight > 500 { self.bold } else { self.regular }))
+            } else if trimmed.eq_ignore_ascii_case("Pretendard Bold") {
+                Some(Candidate::Loaded(self.bold))
+            } else {
+                self.query(trimmed, weight, italic).map(Candidate::System)
+            };
+            if candidate.is_some() {
+                result = candidate;
+                break;
+            }
+        }
+        if let Ok(mut cache) = self.resolve_cache.lock() {
+            // Family names come from documents, so the cache is emptied when full instead of growing with each new name.
+            if cache.len() >= RESOLVE_CACHE_LIMIT { cache.clear(); }
+            cache.insert(key, result);
+        }
         result
     }
 
@@ -355,4 +385,20 @@ fn verify_bundled_manifest(font_dir: &Path) -> DltResult<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_resolve_cache_stays_bounded_however_many_families_are_asked_for() {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let book = FontBook::new(&fonts, false).expect("bundled fonts");
+        for n in 0..RESOLVE_CACHE_LIMIT + 10 {
+            assert_eq!(book.resolve(&format!("Missing Family {n}"), 400, false), None);
+        }
+        assert!(book.resolve_cache.lock().unwrap().len() <= RESOLVE_CACHE_LIMIT);
+        assert_eq!(book.resolve("Pretendard", 400, false), Some(Candidate::Loaded(book.regular)), "resolution is unchanged");
+    }
 }

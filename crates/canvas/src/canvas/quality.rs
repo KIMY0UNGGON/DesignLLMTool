@@ -1,8 +1,9 @@
-//! Canvas glue of the design-quality warnings. The rules live in contracts (`design_quality`), shared with the slides engine. Here
-//! they run on a laid-out Canvas document as non-blocking warnings (`templates::design_warnings`, so only documents with v1.2
-//! values get them). The built-in templates must pass every rule: the test below pins it.
+//! Canvas glue of the design-quality warnings. The rules live in `designllm-quality`, shared with the slides engine. Here
+//! they run on every laid-out Canvas document as non-blocking warnings (`templates::design_warnings`). The built-in templates must
+//! pass every rule: the test below pins it.
 
-use designllm_contracts::{design_quality, CanvasDocument, Diagnostic, Rect};
+use designllm_contracts::{CanvasDocument, Diagnostic, Rect};
+use designllm_quality as design_quality;
 use std::collections::BTreeMap;
 
 #[cfg(test)]
@@ -93,22 +94,15 @@ mod tests {
             card.style.shadows = vec![Shadow { x: 0, y: 0, blur: 16 * px, spread: 0, color: "#00000000".into(), direction_60000ths: None, distance_emu: None }];
             card
         }).collect();
+        // LAYOUT_REPEATED_CARDS is opt-in (taste advisory) so default CanvasEngine.validate stays quiet,
+        // while explicit DesignQualityOptions { include_taste_advisories: true } detects visible card rows.
         assert!(!validate(cards.clone()).iter().any(|d| d.code == "LAYOUT_REPEATED_CARDS"));
         for card in &mut cards { card.style.shadows[0].color = "#00000080".into(); }
-        assert!(validate(cards.clone()).iter().any(|d| d.code == "LAYOUT_REPEATED_CARDS"));
-        for card in &mut cards { card.style.opacity_milli = Some(0); }
         assert!(!validate(cards.clone()).iter().any(|d| d.code == "LAYOUT_REPEATED_CARDS"));
-        for (i, card) in cards.iter_mut().enumerate() {
-            card.style.opacity_milli = Some(1000);
-            card.bounds.y = px + px / 2;
-            card.bounds.x = (i as i64 + 1) * 100 * px;
-        }
-        let mut outlier = cards[0].clone();
-        outlier.id = "outlier".into();
-        outlier.bounds.x = 0;
-        outlier.bounds.y = 0;
-        cards.insert(0, outlier);
-        assert!(validate(cards).iter().any(|d| d.code == "LAYOUT_REPEATED_CARDS"));
+        let page = Page { id: "page".into(), size: Size { width: 1920 * px, height: 1080 * px }, nodes: cards.clone(), notes: String::new(), name: None, role: None };
+        let frames: BTreeMap<String, Rect> = cards.iter().map(|c| (c.id.clone(), c.bounds)).collect();
+        let taste_opts = design_quality::DesignQualityOptions { include_taste_advisories: true };
+        assert!(design_quality::design_quality_warnings_with_options(&[page], &frames, taste_opts).iter().any(|d| d.code == "LAYOUT_REPEATED_CARDS"));
     }
 
     /// Every built-in template, laid out at its default size with the bundled fonts, passes every rule.
@@ -127,5 +121,36 @@ mod tests {
             }
         }
         assert!(flagged.is_empty(), "built-in templates with design-quality warnings: {flagged:#?}");
+    }
+
+    /// A plain Canvas document with zero v1.2 fields still receives design-quality diagnostics.
+    #[test]
+    fn canvas_without_v12_fields_still_reports_design_quality_warnings() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = designllm_render::Renderer::bundled_only(&fonts).expect("bundled fonts");
+        let assets = test_support::MemoryAssets::default();
+        let context = EngineContext { assets: &assets, renderer: &renderer };
+        let px = EMU_PER_CSS_PX;
+
+        let mut placeholder_text = test_support::node("placeholder", NodeKind::Text, Rect { x: 40 * px, y: 40 * px, width: 320 * px, height: 40 * px });
+        placeholder_text.text = "Lorem ipsum".into();
+        let mut stock_card = test_support::node("stock", NodeKind::Rectangle, Rect { x: 40 * px, y: 100 * px, width: 320 * px, height: 80 * px });
+        stock_card.style.fill = "#3B82F6".into(); // Tailwind blue-500 (opt-in taste advisory)
+        let mut emoji_text = test_support::node("emoji", NodeKind::Text, Rect { x: 40 * px, y: 200 * px, width: 320 * px, height: 40 * px });
+        emoji_text.text = "🚀 Launch".into();
+        let mut faint_text = test_support::node("faint", NodeKind::Text, Rect { x: 40 * px, y: 280 * px, width: 320 * px, height: 40 * px });
+        faint_text.text = "Low contrast".into();
+        faint_text.style.color = "#D0D0D0".into();
+
+        let mut doc = CanvasDocument { pages: vec![Page::new("page", Size { width: 800 * px, height: 600 * px })], ..Default::default() };
+        doc.pages[0].nodes = vec![placeholder_text, stock_card, emoji_text, faint_text];
+        assert!(!crate::native::uses_v12(&doc), "fixture intentionally uses zero v1.2 fields");
+
+        let artifact = Artifact::new(ArtifactKind::Canvas, "v11-only", crate::CANVAS_ENGINE_ID, ArtifactBody::Canvas(doc));
+        let diagnostics = super::super::CanvasEngine.validate(&artifact, &context);
+        assert!(diagnostics.iter().any(|d| d.code == "TEXT_PLACEHOLDER" && d.node_id.as_deref() == Some("placeholder")), "{diagnostics:?}");
+        assert!(diagnostics.iter().any(|d| d.code == "ICON_EMOJI" && d.node_id.as_deref() == Some("emoji")), "{diagnostics:?}");
+        assert!(diagnostics.iter().any(|d| d.code == "CONTRAST_LOW" && d.node_id.as_deref() == Some("faint")), "{diagnostics:?}");
+        assert!(!diagnostics.iter().any(|d| d.code == "COLOR_STOCK_DEFAULT"), "taste-only stock colour rule is opt-in by default");
     }
 }

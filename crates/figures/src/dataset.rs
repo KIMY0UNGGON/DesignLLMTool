@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use designllm_contracts::{
     CellState, DataCell, DataColumn, DataRow, DataTransform, Dataset, DatasetRef, DltError, DltResult, Diagnostic, ErrorCode,
@@ -114,9 +114,7 @@ fn select_rows_keeps(keep: &BTreeSet<&str>, origins: &BTreeMap<String, usize>, r
     keep.contains(row_id) || is_added_at(origins, row_id, at)
 }
 
-pub fn is_sha256(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+use designllm_contracts::is_sha256_hex as is_sha256;
 
 /// Imports a CSV/TSV source. Every source column is kept. Undeclared columns are `text`.
 pub fn import(id: &str, origin: &str, source: &[u8], declared: &[ColumnDecl]) -> DltResult<Dataset> {
@@ -130,21 +128,24 @@ pub(crate) fn import_table(id: &str, origin: &str, source: &[u8], declared: &[Co
     if !ORIGINS.contains(&origin) {
         return Err(DltError::invalid(format!("dataset origin \"{origin}\" is not one of {ORIGINS:?}")));
     }
+    let header: HashSet<&str> = t.header.iter().map(String::as_str).collect();
+    // The first declaration of a name applies, as a linear search would find it.
+    let mut by_name: HashMap<&str, &ColumnDecl> = HashMap::with_capacity(declared.len());
     for d in declared {
         if !COLUMN_TYPES.contains(&d.data_type.as_str()) {
             return Err(DltError::invalid(format!("column \"{}\" type \"{}\" is not one of {COLUMN_TYPES:?}", d.name, d.data_type)));
         }
-        if !t.header.contains(&d.name) {
+        if !header.contains(d.name.as_str()) {
             return Err(DltError::invalid(format!("declared column \"{}\" is not in the source header", d.name)));
         }
+        by_name.entry(d.name.as_str()).or_insert(d);
     }
     let columns: Vec<DataColumn> = t
         .header
         .iter()
         .map(|name| {
-            let (data_type, unit) = declared
-                .iter()
-                .find(|d| &d.name == name)
+            let (data_type, unit) = by_name
+                .get(name.as_str())
                 .map(|d| (d.data_type.clone(), d.unit.clone()))
                 .unwrap_or_else(|| ("text".to_owned(), None));
             DataColumn { id: name.clone(), name: name.clone(), data_type, unit }
@@ -913,12 +914,14 @@ pub fn reconcile_source(ds: &Dataset, source: &[u8]) -> Vec<Diagnostic> {
             _ => None,
         })
         .collect();
+    let column_ids: HashSet<&str> = ds.columns.iter().map(|c| c.id.as_str()).collect();
+    let preserved = |h: &String| column_ids.contains(h.as_str()) || removed_columns.contains(h);
     // A MIME-selected TSV can contain commas in its headers. Recover its delimiter
     // from the preserved source columns, never from numeric punctuation in cells.
     let parsed = [',', '\t']
         .into_iter()
         .filter_map(|delimiter| table::parse_delimited(source, delimiter).ok())
-        .find(|t| t.header.iter().all(|h| ds.columns.iter().any(|c| &c.id == h) || removed_columns.contains(h)));
+        .find(|t| t.header.iter().all(preserved));
     let t = match parsed.ok_or_else(|| "no delimited source matches the preserved columns".to_owned()) {
         Ok(t) => t,
         Err(e) => {
@@ -927,7 +930,7 @@ pub fn reconcile_source(ds: &Dataset, source: &[u8]) -> Vec<Diagnostic> {
         }
     };
     for h in &t.header {
-        if !ds.columns.iter().any(|c| &c.id == h) && !removed_columns.contains(h) {
+        if !preserved(h) {
             out.push(diag::blocking(code::DATASET_SOURCE_MISMATCH, node, format!("source column \"{h}\" is missing from the dataset")));
         }
     }

@@ -133,6 +133,26 @@ impl StyleTable {
         }
     }
 
+    /// Maps each paragraph `styleId` that represents a heading (via `<w:outlineLvl>` in its style chain
+    /// or its canonical `<w:name>` display name) to its 1-based heading level `1..=6`.
+    pub fn heading_levels(&self) -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        for (id, def) in &self.styles {
+            if !is_paragraph_style(&def.kind) {
+                continue;
+            }
+            let level = self
+                .chain_para(Some(id.as_str()), |p| p.outline_lvl)
+                .and_then(|lvl| (lvl <= 5).then_some(u32::from(lvl) + 1))
+                .or_else(|| designllm_quality::heading_level(Some(def.name.as_str())))
+                .or_else(|| designllm_quality::heading_level(Some(id.as_str())));
+            if let Some(level) = level {
+                out.insert(id.clone(), level);
+            }
+        }
+        out
+    }
+
     fn chain_run<T>(&self, start: Option<&str>, get: impl Fn(&RunProps) -> Option<T>) -> Option<T> {
         let mut id = start.map(str::to_string);
         for _ in 0..MAX_CHAIN {

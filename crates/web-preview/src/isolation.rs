@@ -115,6 +115,16 @@ pub(crate) fn preview_file(folder: &Path, origin: &str, uri: &str) -> Option<Pat
     (resolved.starts_with(folder) && resolved.is_file()).then_some(resolved)
 }
 
+/// Like [`preview_file`], additionally confining a single-file preview to that exact canonical file so sibling files in
+/// its parent directory (e.g. `%TEMP%`) can never be read over the preview origin.
+pub(crate) fn preview_file_scoped(folder: &Path, single_file: Option<&Path>, origin: &str, uri: &str) -> Option<PathBuf> {
+    let resolved = preview_file(folder, origin, uri)?;
+    match single_file {
+        Some(allowed) => (resolved == allowed).then_some(resolved),
+        None => Some(resolved),
+    }
+}
+
 /// Content type of a served file. With `nosniff`, a type the page needs must be named here; anything else is bytes.
 pub(crate) fn content_type(path: &Path) -> &'static str {
     let extension = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
@@ -576,6 +586,29 @@ mod tests {
         ] {
             assert_eq!(found(bad), None, "{bad}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_file_preview_scope_serves_only_that_file_and_refuses_siblings() {
+        let dir = scratch("single-file");
+        let entry = dir.join("index.html");
+        let sibling = dir.join("secret.txt");
+        std::fs::write(&sibling, "secret").unwrap();
+        let entry_canon = std::fs::canonicalize(&entry).unwrap();
+        assert_eq!(
+            preview_file_scoped(&dir, Some(&entry_canon), ORIGIN, "https://designllm-preview.local/index.html"),
+            Some(entry_canon.clone())
+        );
+        assert_eq!(
+            preview_file_scoped(&dir, Some(&entry_canon), ORIGIN, "https://designllm-preview.local/secret.txt"),
+            None,
+            "sibling files in the parent folder must never be served"
+        );
+        assert_eq!(
+            preview_file_scoped(&dir, Some(&entry_canon), ORIGIN, "https://designllm-preview.local/sub/index.html"),
+            None
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

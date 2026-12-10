@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use designllm_contracts::*;
 use crate::{dataset, diag, table};
@@ -43,7 +43,8 @@ fn declarations(header: &[String], columns: &[DataColumn]) -> DltResult<Vec<data
     if !repeated.is_empty() {
         return Err(DltError::invalid(format!("columns declared more than once: {}", repeated.join(", "))));
     }
-    let unknown: Vec<&str> = counts.keys().copied().filter(|name| !header.iter().any(|h| h.as_str() == *name)).collect();
+    let header_names: HashSet<&str> = header.iter().map(String::as_str).collect();
+    let unknown: Vec<&str> = counts.keys().copied().filter(|name| !header_names.contains(name)).collect();
     if !unknown.is_empty() {
         return Err(DltError::invalid(format!("declared columns that the source does not have: {}", unknown.join(", "))));
     }
@@ -51,11 +52,13 @@ fn declarations(header: &[String], columns: &[DataColumn]) -> DltResult<Vec<data
     if !missing.is_empty() {
         return Err(DltError::invalid(format!("source columns without a declaration: {}", missing.join(", "))));
     }
+    // Every name is declared once (checked above), so the map holds each declaration.
+    let by_name: HashMap<&str, &DataColumn> = columns.iter().map(|c| (c.name.as_str(), c)).collect();
     let mut out = Vec::with_capacity(header.len());
     for name in header {
-        let column = columns
-            .iter()
-            .find(|c| c.name == *name)
+        let column = by_name
+            .get(name.as_str())
+            .copied()
             .ok_or_else(|| DltError::new(ErrorCode::Internal, format!("declaration for \"{name}\" disappeared")))?;
         if !dataset::COLUMN_TYPES.contains(&column.data_type.as_str()) {
             return Err(DltError::invalid(format!(

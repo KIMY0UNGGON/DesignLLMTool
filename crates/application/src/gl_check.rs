@@ -167,8 +167,8 @@ fn probe(renderer: Renderer) -> Option<String> {
 
 #[cfg(windows)]
 fn assign(job: &job::JobObject, child: &std::process::Child) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    job.assign(child.as_raw_handle() as _)
+    use std::os::windows::io::AsHandle;
+    job.assign(child.as_handle())
 }
 
 #[cfg(unix)]

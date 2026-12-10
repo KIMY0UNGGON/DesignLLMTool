@@ -8,6 +8,7 @@ description = "Native HWPX engine: package-preserving byte-span edits, verified 
 
 [dependencies]
 designllm-contracts.workspace = true
+designllm-quality.workspace = true
 designllm-package.workspace = true
 designllm-flow.workspace = true
 designllm-hwp.workspace = true

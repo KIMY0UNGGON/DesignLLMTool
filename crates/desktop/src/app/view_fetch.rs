@@ -281,6 +281,15 @@ impl DesktopApp {
         self.active.as_ref().is_some_and(|active| active.id == artifact_id && active.revision == revision)
     }
 
+    /// The revision of `artifact_id` the window shows in step: the work list's entry, the inspected document and the context
+    /// read all name it, at that one revision. None while one of them is missing, about another document or at another revision.
+    pub(super) fn synced_revision(&self, artifact_id: &str) -> Option<u64> {
+        let (active, artifact, context) = (self.active.as_ref()?, self.artifact.as_ref()?, self.context.as_ref()?);
+        (active.id == artifact_id && artifact.id == artifact_id && context.artifact_id == artifact_id
+            && active.revision == artifact.revision && artifact.revision == context.revision)
+            .then_some(context.revision)
+    }
+
     /// Asks the core for the pixels of a rendered image of the open document `artifact_id` (`asset.read`), answered to `action`.
     pub(super) fn send_asset_read(&mut self, asset: AssetRef, artifact_id: String, action: PendingAction) -> DltResult<()> {
         if self.host_lost() {

@@ -7,11 +7,8 @@ use std::collections::HashMap;
 /// Columns past the print range that unwrapped text may run into (see `spill_reach`).
 const SPILL_COLUMNS: u32 = 64;
 
+pub use crate::a1::{column_index, parse_cell, MAX_COLUMN, MAX_ROW};
 pub use designllm_contracts::workbook_metrics::{self as metrics, DEVICE_PT};
-/// Largest column index of a worksheet (`XFD`).
-pub const MAX_COLUMN: u32 = 16_384;
-/// Largest row index of a worksheet.
-pub const MAX_ROW: u32 = 1_048_576;
 
 /// An inclusive, 1-based rectangle of cells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,39 +30,104 @@ impl Span {
     }
 }
 
-/// Column letters to a 1-based index: `A` is 1 and `XFD` is 16384.
-pub fn column_index(letters: &str) -> Option<u32> {
-    if letters.is_empty() {
-        return None;
-    }
-    let mut n: u32 = 0;
-    for ch in letters.chars() {
-        if !ch.is_ascii_alphabetic() {
-            return None;
-        }
-        let digit = u32::from(ch.to_ascii_uppercase()) - u32::from('A') + 1;
-        n = n.checked_mul(26)?.checked_add(digit)?;
-    }
-    (n <= MAX_COLUMN).then_some(n)
-}
-
-/// `B3` to (row 3, column 2). Dollar signs are ignored.
-pub fn parse_cell(address: &str) -> Option<(u32, u32)> {
-    let clean: String = address.chars().filter(|c| *c != '$').collect();
-    let split = clean.find(|c: char| c.is_ascii_digit())?;
-    let (letters, digits) = clean.split_at(split);
-    let row: u32 = digits.parse().ok()?;
-    let col = column_index(letters)?;
-    ((1..=MAX_ROW).contains(&row)).then_some((row, col))
-}
-
 /// An A1 range such as `A1:C4` (a single cell is a 1x1 span; a sheet prefix is dropped). Only the first area of a list is used.
 pub fn parse_range(text: &str) -> Option<Span> {
-    let part = text.rsplit('!').next()?.split(',').next()?.trim();
-    let (a, b) = part.split_once(':').unwrap_or((part, part));
-    let (r0, c0) = parse_cell(a)?;
-    let (r1, c1) = parse_cell(b)?;
-    Some(Span { r0: r0.min(r1), r1: r0.max(r1), c0: c0.min(c1), c1: c0.max(c1) })
+    let part = text.rsplit('!').next()?.split(',').next()?;
+    let ((r0, c0), (r1, c1)) = crate::a1::parse_area(part)?;
+    Some(Span { r0, r1, c0, c1 })
+}
+
+/// Running totals of the sizes along one axis, so the edge of any row or column is one lookup. Indices past the sized ones
+/// take the default size, up to the last index of the sheet.
+pub struct Edges {
+    /// `sums[i]`: the sizes of indices 1 to `i` together (`sums[0]` is 0).
+    sums: Vec<f64>,
+    default: f64,
+    max: u32,
+}
+
+impl Edges {
+    /// `sizes[i]` is the size of index `i`, 1-based (`sizes[0]` is 0).
+    fn new(sizes: &[f64], default: f64, max: u32) -> Edges {
+        let mut total = 0.0;
+        let sums = sizes.iter().map(|size| {
+            total += size;
+            total
+        });
+        Edges { sums: sums.collect(), default, max }
+    }
+
+    /// The sizes of indices 1 to `n` together: the far edge of index `n`, which is the near edge of index `n + 1`. An `n` past
+    /// the sheet counts as its last index.
+    pub fn through(&self, n: u32) -> f64 {
+        let n = n.min(self.max);
+        match self.sums.get(n as usize) {
+            Some(&sum) => sum,
+            None => {
+                let last = self.sums.len().saturating_sub(1);
+                self.sums.get(last).copied().unwrap_or(0.0) + f64::from(n - last as u32) * self.default
+            }
+        }
+    }
+}
+
+/// The merged areas of a sheet, found by cell in logarithmic time. Excel's merged areas do not overlap (Excel repairs a file
+/// where they do), so the areas that span one whole run of rows lie apart in columns. A segment tree over the rows keeps, at
+/// each node, the areas that span the node's rows, by first column; a lookup checks one area per node on the way from the
+/// cell's row to the root.
+pub struct Merges {
+    areas: Vec<Span>,
+    /// Row boundaries, ascending: every first row and every row after a last row. Leaf `i` holds the rows from `rows[i]` up to
+    /// `rows[i + 1]`.
+    rows: Vec<u32>,
+    /// Nodes in heap order (the root is 1, leaf `i` is `rows.len() + i`): indices into `areas`, by first column.
+    nodes: Vec<Vec<u32>>,
+}
+
+impl Merges {
+    fn new(areas: Vec<Span>) -> Merges {
+        let mut rows: Vec<u32> = areas.iter().flat_map(|a| [a.r0, a.r1 + 1]).collect();
+        rows.sort_unstable();
+        rows.dedup();
+        let leaves = rows.len();
+        let leaf = |row: u32| rows.binary_search(&row).unwrap_or_else(|at| at) + leaves;
+        let mut nodes = vec![Vec::new(); 2 * leaves];
+        for (k, area) in areas.iter().enumerate() {
+            let (mut lo, mut hi) = (leaf(area.r0), leaf(area.r1 + 1));
+            while lo < hi {
+                if lo & 1 == 1 {
+                    nodes[lo].push(k as u32);
+                    lo += 1;
+                }
+                if hi & 1 == 1 {
+                    hi -= 1;
+                    nodes[hi].push(k as u32);
+                }
+                lo >>= 1;
+                hi >>= 1;
+            }
+        }
+        for node in &mut nodes {
+            node.sort_unstable_by_key(|&k| areas[k as usize].c0);
+        }
+        Merges { areas, rows, nodes }
+    }
+
+    /// The merged area that holds the cell.
+    pub fn at(&self, row: u32, col: u32) -> Option<Span> {
+        let mut node = self.rows.partition_point(|&start| start <= row).checked_sub(1)? + self.rows.len();
+        while node > 0 {
+            let list = &self.nodes[node];
+            let before = list.partition_point(|&k| self.areas[k as usize].c0 <= col);
+            if let Some(area) = before.checked_sub(1).map(|i| self.areas[list[i] as usize]) {
+                if col <= area.c1 {
+                    return Some(area);
+                }
+            }
+            node >>= 1;
+        }
+        None
+    }
 }
 
 /// Rows of a print-title reference such as `1:2` or `$1:$2`, in order.
@@ -156,13 +218,15 @@ pub fn paper_points(code: u32) -> (f64, f64) {
 pub struct Grid<'a> {
     pub cells: HashMap<(u32, u32), &'a WorkbookCell>,
     /// Merged areas with more than one cell.
-    pub merges: Vec<Span>,
-    /// Index into `merges` for every cell inside a merged area, anchor included.
-    merge_of: HashMap<(u32, u32), usize>,
+    pub merges: Merges,
     /// Column widths in points, indexed by 1-based column (0 when hidden). Covers the print range.
     pub col_pt: Vec<f64>,
     /// Row heights in points, indexed by 1-based row (0 when hidden). Covers the print range.
     pub row_pt: Vec<f64>,
+    /// Left edges of the columns and top edges of the rows on the sheet, in points at 100 %: `col_pt` and `row_pt` added up, with
+    /// the default sizes past them.
+    pub col_edges: Edges,
+    pub row_edges: Edges,
     pub print: Span,
     pub normal_family: String,
     pub normal_pt: f64,
@@ -178,18 +242,6 @@ pub struct Grid<'a> {
     pub drawings: &'a [WorkbookDrawing],
     /// Width of a column that is not in `col_pt` (beyond the print range), in points.
     pub default_col_pt: f64,
-}
-
-/// Column letters of a 1-based column index: 1 is `A`, 27 is `AA`.
-pub fn column_letters(column: u32) -> String {
-    let mut n = column.max(1);
-    let mut out = Vec::new();
-    while n > 0 {
-        let rem = (n - 1) % 26;
-        out.push(char::from(b'A' + rem as u8));
-        n = (n - 1) / 26;
-    }
-    out.iter().rev().collect()
 }
 
 /// The cell values of a sheet as the conditional-format evaluator reads them.
@@ -228,20 +280,17 @@ impl<'a> Grid<'a> {
             .filter_map(|m| parse_range(m))
             .filter(|s| s.r0 < s.r1 || s.c0 < s.c1)
             .collect();
-        let mut merge_of = HashMap::new();
-        for (i, m) in merges.iter().enumerate() {
-            for r in m.r0..=m.r1 {
-                for c in m.c0..=m.c1 {
-                    merge_of.insert((r, c), i);
-                }
-            }
-        }
         // Excel prints from A1 through the last used cell, so empty leading rows and columns print as well (cal_clip,
         // Excel 16: row 1 empty but 16.68 pt tall before the first text).
         // Drawings count too: the cells their two corners sit in are printed, as Excel prints shapes past the cells.
+        let clamp_anchor = |r: u32, c: u32| {
+            let rr = r.saturating_add(1).clamp(1, MAX_ROW);
+            let cc = c.saturating_add(1).clamp(1, MAX_COLUMN);
+            Span { r0: rr, r1: rr, c0: cc, c1: cc }
+        };
         let drawn = sheet.drawings.iter().flat_map(|d| {
-            let from = Span { r0: d.from.row + 1, r1: d.from.row + 1, c0: d.from.col + 1, c1: d.from.col + 1 };
-            let to = d.to.map(|t| Span { r0: t.row + 1, r1: t.row + 1, c0: t.col + 1, c1: t.col + 1 });
+            let from = clamp_anchor(d.from.row, d.from.col);
+            let to = d.to.map(|t| clamp_anchor(t.row, t.col));
             std::iter::once(from).chain(to)
         });
         let used = cells
@@ -250,8 +299,12 @@ impl<'a> Grid<'a> {
             .chain(merges.iter().copied())
             .chain(drawn)
             .reduce(Span::union)
-            .map(|s| Span { r0: 1, c0: 1, ..s });
+            .map(|s| Span { r0: 1, c0: 1, r1: s.r1.clamp(1, MAX_ROW), c1: s.c1.clamp(1, MAX_COLUMN) });
         let mut print = setup.print_area.as_deref().and_then(parse_range).or(used)?;
+        print.r0 = print.r0.clamp(1, MAX_ROW);
+        print.r1 = print.r1.clamp(print.r0, MAX_ROW);
+        print.c0 = print.c0.clamp(1, MAX_COLUMN);
+        print.c1 = print.c1.clamp(print.c0, MAX_COLUMN);
         // A defined print area is fixed; otherwise overflowing text can extend the range (see `spill_reach`).
         let spill = renderer.filter(|_| setup.print_area.is_none());
 
@@ -303,8 +356,9 @@ impl<'a> Grid<'a> {
             heading_pt,
             drawings: &sheet.drawings,
             default_col_pt: default_col,
-            merges,
-            merge_of,
+            merges: Merges::new(merges),
+            col_edges: Edges::new(&col_pt, default_col, MAX_COLUMN),
+            row_edges: Edges::new(&row_pt, default_row, MAX_ROW),
             col_pt,
             row_pt,
             print,
@@ -321,7 +375,7 @@ impl<'a> Grid<'a> {
 
     /// The merged area that contains the cell (the anchor and the covered cells alike).
     pub fn merge_at(&self, row: u32, col: u32) -> Option<Span> {
-        self.merge_of.get(&(row, col)).map(|&i| self.merges[i])
+        self.merges.at(row, col)
     }
 
     /// True for a cell inside a merged area that is not the area's top-left anchor.
@@ -332,5 +386,38 @@ impl<'a> Grid<'a> {
     /// True when the cell shows nothing and is not part of a merge, so text may spill into it.
     pub fn is_blank(&self, row: u32, col: u32) -> bool {
         self.merge_at(row, col).is_none() && self.cell(row, col).is_none_or(|c| c.display.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn span(r0: u32, c0: u32, r1: u32, c1: u32) -> Span {
+        Span { r0, r1, c0, c1 }
+    }
+
+    #[test]
+    fn merges_are_found_from_every_cell_they_cover_and_nowhere_else() {
+        let areas = vec![span(1, 1, 1, 3), span(2, 2, 6, 2), span(4, 4, 5, 9), span(3, 5, 3, 6), span(1, 10, MAX_ROW, MAX_COLUMN)];
+        let index = Merges::new(areas.clone());
+        for row in 1..=12 {
+            for col in 1..=12 {
+                let expected = areas.iter().copied().find(|a| (a.r0..=a.r1).contains(&row) && (a.c0..=a.c1).contains(&col));
+                assert_eq!(index.at(row, col), expected, "({row}, {col})");
+            }
+        }
+        assert_eq!(index.at(MAX_ROW, MAX_COLUMN), Some(span(1, 10, MAX_ROW, MAX_COLUMN)));
+        assert_eq!(Merges::new(Vec::new()).at(1, 1), None);
+    }
+
+    #[test]
+    fn edges_add_up_the_sizes_and_continue_with_the_default_up_to_the_sheet_end() {
+        let edges = Edges::new(&[0.0, 10.0, 0.0, 5.0], 2.0, MAX_COLUMN);
+        assert_eq!((edges.through(0), edges.through(1), edges.through(3)), (0.0, 10.0, 15.0));
+        assert_eq!(edges.through(5), 19.0);
+        let far = edges.through(MAX_COLUMN);
+        assert_eq!(far, 15.0 + f64::from(MAX_COLUMN - 3) * 2.0);
+        assert_eq!(edges.through(u32::MAX), far, "an anchor past the sheet stops at its end");
     }
 }

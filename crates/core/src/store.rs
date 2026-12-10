@@ -1,6 +1,7 @@
 //! SQLite schema v3 and row helpers. The database owns current revision pointers, history,
 //! receipts, jobs, proposals and events; model snapshots and assets are immutable blobs that are
 //! durable before any row references them. WAL + synchronous=FULL, verified at open.
+use crate::blobs::referenced_blobs;
 use crate::errors::{err, integrity, invalid, not_found, sql};
 use designllm_contracts::*;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
@@ -2418,30 +2419,6 @@ pub fn insert_assets(conn: &Connection, refs: &[AssetRef], origin: &str) -> DltR
     Ok(())
 }
 
-pub fn referenced_blobs(conn: &Connection) -> DltResult<HashSet<String>> {
-    let mut referenced = base_referenced_blobs(conn)?;
-    let pin_table: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_backup_blobs'",
-        [], |row| row.get(0),
-    ).map_err(sql)?;
-    if pin_table > 0 {
-        let mut st = conn.prepare("SELECT sha256 FROM schema_backup_blobs").map_err(sql)?;
-        let rows = st.query_map([], |row| row.get::<_, String>(0)).map_err(sql)?;
-        referenced.extend(rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)?);
-    }
-    Ok(referenced)
-}
-
-fn base_referenced_blobs(conn: &Connection) -> DltResult<HashSet<String>> {
-    let mut st = conn.prepare(
-        "SELECT current_snapshot FROM artifacts UNION SELECT base_snapshot FROM artifacts UNION SELECT saved_snapshot FROM artifacts WHERE saved_snapshot IS NOT NULL \
-         UNION SELECT snapshot FROM revisions UNION SELECT before_snapshot FROM undo_log UNION SELECT after_snapshot FROM undo_log \
-         UNION SELECT sha256 FROM assets UNION SELECT sha256 FROM figure_renders",
-    ).map_err(sql)?;
-    let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(sql)?;
-    rows.collect::<rusqlite::Result<HashSet<_>>>().map_err(sql)
-}
-
 #[derive(Debug, Clone)]
 pub struct JobRow {
     pub job_id: String, pub artifact_id: String, pub base_revision: Revision, pub allowed: BTreeSet<Intent>, pub status: JobStatus,
@@ -2492,37 +2469,6 @@ pub fn job_ids_with_status(conn: &Connection, statuses: &[&str]) -> DltResult<Ve
 }
 pub fn attempt_state(conn: &Connection, job_id: &str, attempt_id: &str) -> DltResult<Option<String>> {
     conn.query_row("SELECT state FROM attempts WHERE job_id = ?1 AND attempt_id = ?2", params![job_id, attempt_id], |r| r.get(0)).optional().map_err(sql)
-}
-
-/// Job/attempt check for writes. Called during evaluation and again inside the commit
-/// transaction (the same serialization point as cancel).
-pub fn check_job_write(conn: &Connection, job: &JobRef, artifact_id: &str, allowed: &BTreeSet<Intent>) -> DltResult<JobRow> {
-    let row = job_row(conn, &job.job_id)?;
-    let attempt = attempt_state(conn, &job.job_id, &job.attempt_id)?
-        .ok_or_else(|| not_found(format!("attempt {} of job {} not found", job.attempt_id, job.job_id)))?;
-    if row.status == JobStatus::Canceled || attempt == "canceled" {
-        return Err(err(ErrorCode::Canceled, format!("job {} attempt {} was canceled; late results are rejected", job.job_id, job.attempt_id)));
-    }
-    if attempt != "active" || row.current_attempt != job.attempt_id || !matches!(row.status, JobStatus::Queued | JobStatus::Running | JobStatus::Validating) {
-        return Err(err(ErrorCode::JobNotActive, format!("job {} is {} and attempt {} is {attempt}", job.job_id, status_str(row.status), job.attempt_id)));
-    }
-    if row.artifact_id != artifact_id { return Err(invalid(format!("job {} is bound to artifact {}, not {artifact_id}", job.job_id, row.artifact_id))); }
-    let exceeding: Vec<&Intent> = allowed.iter().filter(|i| !row.allowed.contains(i)).collect();
-    if !exceeding.is_empty() {
-        return Err(err(ErrorCode::ContentLocked, format!("allowed_intents {exceeding:?} exceed the scope of job {}", job.job_id)));
-    }
-    Ok(row)
-}
-
-/// The check of a job's document commit (every revision a job writes goes through `commit_inner` or `commit_group_inner`):
-/// [`check_job_write`], and a job started with `deliver_as: proposal` never commits itself. Its work reaches the document
-/// only through the user's `proposal.apply`, which commits without a job.
-pub fn check_job_commit(conn: &Connection, job: &JobRef, artifact_id: &str, allowed: &BTreeSet<Intent>) -> DltResult<JobRow> {
-    let row = check_job_write(conn, job, artifact_id, allowed)?;
-    if row.request.deliver_as == Some(DeliverAs::Proposal) {
-        return Err(err(ErrorCode::ContentLocked, format!("job {} delivers its work as a proposal; it cannot change the artifact itself, send the change set with proposal.create", job.job_id)));
-    }
-    Ok(row)
 }
 
 #[cfg(test)]

@@ -143,7 +143,7 @@ fn layout_one(ws: &Worksheet) -> Vec<RenderPage> {
 
 #[test]
 fn column_letters_map_to_one_based_indices() {
-    use crate::column_index;
+    use crate::a1::column_index;
     assert_eq!(column_index("A"), Some(1));
     assert_eq!(column_index("Z"), Some(26));
     assert_eq!(column_index("AA"), Some(27));
@@ -732,4 +732,73 @@ fn print_grid_other_fonts_round_to_the_nearest_device_px() {
     // Calibri has no table here, so its exact 41.5 px rounds to 42 px as before.
     let shaped = crate::draw::shape(&ExactArial, "y", &grid_style("Calibri", false)).unwrap();
     assert_eq!(shaped.size.width, 42 * DEVICE_PX);
+}
+
+#[test]
+fn wrapping_stops_at_the_lines_a_cell_shows() {
+    // Every character of the stub is 5 pt wide at 10 pt, so 40 pt holds one of these words.
+    let style = Style { font_size: crate::draw::emu(10.0), ..Style::default() };
+    let wrap = |limit: usize| crate::draw::wrap_lines(&Stub, "alpha beta gamma delta", &style, crate::draw::emu(40.0), limit).unwrap();
+    assert_eq!(wrap(usize::MAX), vec!["alpha", "beta", "gamma", "delta"]);
+    assert_eq!(wrap(2), vec!["alpha", "beta"]);
+}
+
+// References that reach the edge of the sheet print in bounded time and memory.
+
+#[test]
+fn print_titles_past_the_print_range_neither_panic_nor_repeat() {
+    let mut ws = sheet("S");
+    for address in ["A1", "B1", "A2", "B2", "A3", "B3"] {
+        ws.cells.insert(address.into(), text_cell("x"));
+    }
+    let rows = WorkbookPageSetup { print_title_rows: Some("$5:$5".into()), ..WorkbookPageSetup::default() };
+    let columns = WorkbookPageSetup {
+        print_area: Some("A1:B3".into()),
+        print_title_columns: Some("$XFD:$XFD".into()),
+        ..WorkbookPageSetup::default()
+    };
+    for setup in [rows, columns] {
+        assert_eq!(crate::page_breaks(&ws, &setup, &Stub), (Vec::new(), Vec::new()));
+        ws.page_setup = Some(setup);
+        assert_eq!(layout_one(&ws).len(), 1);
+    }
+}
+
+#[test]
+fn a_whole_sheet_print_range_stops_at_the_page_limit_and_its_breaks_are_strips_only() {
+    let mut ws = sheet("S");
+    ws.cells.insert("XFD1048576".into(), text_cell("x"));
+    let setup = WorkbookPageSetup::default();
+    let grid = crate::geometry::Grid::new_measured(&ws, &setup, &Stub).expect("a printable sheet");
+    let plan = crate::paginate::plan(&grid, &setup, 25);
+    assert_eq!(plan.tiles.len(), 25);
+    assert!(plan.truncated, "tens of millions of pages are cut");
+    assert!(plan.tiles.iter().all(|tile| tile.cols == plan.tiles[0].cols), "down, then over");
+    let (rows, cols) = crate::page_breaks(&ws, &setup, &Stub);
+    assert!(rows.len() > 10_000 && cols.len() > 1_000, "{} row and {} column boundaries", rows.len(), cols.len());
+}
+
+#[test]
+fn a_drawing_anchored_past_the_sheet_is_placed_without_walking_to_its_anchor() {
+    use designllm_contracts::WorkbookDrawingKind;
+    let mut ws = sheet("S");
+    ws.cells.insert("A1".into(), text_cell("x"));
+    ws.page_setup = Some(WorkbookPageSetup { print_area: Some("A1:B2".into()), ..WorkbookPageSetup::default() });
+    let kind = WorkbookDrawingKind::Shape {
+        preset: "rect".into(),
+        fill: Some("#FFFF00".into()),
+        line: None,
+        line_width_emu: 0,
+        arrow_end: false,
+        text: Vec::new(),
+        text_size_pt: 11.0,
+        text_color: None,
+        bold: false,
+        align: "ctr".into(),
+        anchor_middle: false,
+    };
+    ws.drawings.push(drawing((u32::MAX - 1, u32::MAX - 1), (u32::MAX, u32::MAX), kind));
+    let pages = layout_one(&ws);
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].primitives.iter().all(|p| drawn_node(p).is_none()), "the shape lies past the printed cells");
 }

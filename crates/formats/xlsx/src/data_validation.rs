@@ -224,7 +224,8 @@ pub(super) fn validation_xml(sqref: &str, rule: &WorkbookValidation) -> DltResul
     attrs.push_str(&format!(r#" sqref="{}""#, xml::escape_attr(sqref)?));
     let mut children = String::new();
     for (index, formula) in formulas.iter().enumerate() {
-        children.push_str(&format!("<formula{}>{}</formula{}>", index + 1, xml::escape_text(formula)?, index + 1));
+        let formula = crate::xlfn::with_prefixes(formula);
+        children.push_str(&format!("<formula{}>{}</formula{}>", index + 1, xml::escape_text(&formula)?, index + 1));
     }
     Ok(if children.is_empty() {
         format!("<dataValidation{attrs}/>")

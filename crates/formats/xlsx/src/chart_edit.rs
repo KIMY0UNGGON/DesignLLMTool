@@ -334,21 +334,12 @@ fn column_letters(mut column: i32) -> String {
     letters.iter().rev().collect()
 }
 
-/// A sheet name as a reference needs it: quoted unless it is a plain name.
-fn quote_sheet(name: &str) -> String {
-    let plain = !name.is_empty() && !name.starts_with(|c: char| c.is_ascii_digit()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if plain {
-        name.to_string()
-    } else {
-        format!("'{}'", name.replace('\'', "''"))
-    }
-}
-
 fn span_ref(sheet_name: &str, c0: i32, r0: i32, c1: i32, r1: i32) -> String {
+    let sheet = crate::tabs::quoted(sheet_name);
     if c0 == c1 && r0 == r1 {
-        return format!("{}!${}${}", quote_sheet(sheet_name), column_letters(c0), r0);
+        return format!("{sheet}!${}${}", column_letters(c0), r0);
     }
-    format!("{}!${}${}:${}${}", quote_sheet(sheet_name), column_letters(c0), r0, column_letters(c1), r1)
+    format!("{sheet}!${}${}:${}${}", column_letters(c0), r0, column_letters(c1), r1)
 }
 
 /// The drawing part of a sheet: its existing one, or a new drawing part linked to the sheet.
@@ -424,16 +415,11 @@ fn relationships(package: &Package, part: &str) -> DltResult<Vec<opc::Relationsh
     opc::parse_rels(package.part(part)?)
 }
 
-fn next_rel_id(rels: &[opc::Relationship]) -> String {
-    let highest = rels.iter().filter_map(|r| r.id.strip_prefix("rId")?.parse::<u32>().ok()).max().unwrap_or(0);
-    format!("rId{}", highest + 1)
-}
-
 /// Adds a relationship to `owner` (a part name) and returns its id.
 fn add_relationship(package: &mut Package, owner: &str, rel_type: &str, target: &str) -> DltResult<String> {
     let rels_part = opc::rels_part_for(owner);
     let mut rels = relationships(package, &rels_part)?;
-    let id = next_rel_id(&rels);
+    let id = opc::next_rel_id(&rels);
     rels.push(opc::Relationship { id: id.clone(), rel_type: rel_type.to_string(), target: target.to_string(), external: false });
     package.set_part(&rels_part, opc::rels_to_xml(&rels))?;
     Ok(id)

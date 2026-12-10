@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use designllm_contracts::figure_rules::{self, REVIEW_STATE_UNREVIEWED};
-use designllm_contracts::{AssetStore, Diagnostic, Evidence, FigureDocument, PanelBody, PdfPageGeometry, Rect, sha256};
+use designllm_contracts::{AssetStore, Diagnostic, Evidence, FigureDocument, PanelBody, PdfPageGeometry, sha256};
 
 use crate::decimal::Dec;
 use crate::diag::{self, code};
@@ -16,8 +16,10 @@ pub const REVIEW_STATES: [&str; 3] = figure_rules::REVIEW_STATES;
 pub const PDF_EVIDENCE_ORIGIN: &str = figure_rules::PAPER_EVIDENCE_ORIGIN;
 
 /// Converts a region measured from the crop box top-left (x right, y down) to PDF user space
-/// (x right, y up). Returns (left, bottom, right, top), following docs/API_V1.md.
-pub fn region_in_pdf_space(geo: &PdfPageGeometry, region: Rect) -> (i64, i64, i64, i64) {
+/// (x right, y up). Returns (left, bottom, right, top), following docs/API_V1.md. Only the tests use it: they pin the
+/// documented conversion.
+#[cfg(test)]
+fn region_in_pdf_space(geo: &PdfPageGeometry, region: designllm_contracts::Rect) -> (i64, i64, i64, i64) {
     let left = geo.crop_box.x_min + region.x;
     let top = geo.crop_box.y_max - region.y;
     let bottom = top - region.height;
@@ -184,7 +186,7 @@ pub fn report_unreviewed_citations(doc: &FigureDocument, d: &mut Vec<Diagnostic>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use designllm_contracts::PdfBox;
+    use designllm_contracts::{PdfBox, Rect};
 
     #[test]
     fn pdf_region_maps_to_user_space_as_the_api_states() {

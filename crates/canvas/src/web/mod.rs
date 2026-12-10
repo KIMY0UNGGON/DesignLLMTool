@@ -594,8 +594,16 @@ impl EngineAdapter for WebEngine {
             Ok(doc) => {
                 let mut diagnostics = validate_project(doc);
                 diagnostics.extend(design_system_reference_notes(artifact));
+                diagnostics.extend(designllm_quality::web_quality_warnings(doc));
                 diagnostics
             }
+            Err(err) => err.diagnostics,
+        }
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, _context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        match web_doc(artifact) {
+            Ok(doc) => validate_project(doc).into_iter().filter(|d| d.blocking).collect(),
             Err(err) => err.diagnostics,
         }
     }

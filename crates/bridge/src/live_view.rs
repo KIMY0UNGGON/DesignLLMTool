@@ -8,10 +8,10 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 pub fn settings_path() -> Option<PathBuf> {
@@ -26,13 +26,52 @@ pub fn env_override() -> Option<bool> {
     }
 }
 
+struct LiveViewCache {
+    path: PathBuf,
+    stamp: Option<(SystemTime, u64)>,
+    enabled: bool,
+}
+
+fn live_view_cache() -> &'static Mutex<Option<LiveViewCache>> {
+    static CACHE: OnceLock<Mutex<Option<LiveViewCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    Some((modified, meta.len()))
+}
+
 pub fn enabled_at(path: Option<&Path>, forced: Option<bool>) -> bool {
-    forced.unwrap_or_else(|| {
-        path.and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["live_view"].as_bool())
-            .unwrap_or(false)
-    })
+    if let Some(value) = forced {
+        return value;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    let stamp = file_stamp(path);
+    {
+        let guard = live_view_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.as_ref() {
+            if entry.path == path && entry.stamp == stamp {
+                return entry.enabled;
+            }
+        }
+    }
+    let parsed = if stamp.is_some() {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    } else {
+        None
+    };
+    let enabled = parsed.as_ref().and_then(|v| v["live_view"].as_bool()).unwrap_or(false);
+    // Cache only a settled answer: a missing file, or one that was read and parsed. A transient read failure or a
+    // half-written file must be retried on the next call even though its timestamp and size have not changed yet.
+    if stamp.is_none() || parsed.is_some() {
+        let mut guard = live_view_cache().lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(LiveViewCache { path: path.to_path_buf(), stamp, enabled });
+    }
+    enabled
 }
 
 pub fn enabled() -> bool {
@@ -133,7 +172,13 @@ fn endpoint(workspace: &Path) -> DltResult<String> {
     // Change only the last component so even the short Unix socket name has its own namespace.
     let path = Path::new(&host);
     let file = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-    Ok(path.with_file_name(format!("L{}", &file[1..])).to_string_lossy().into_owned())
+    let mut chars = file.chars();
+    let _ = chars.next();
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        return Err(crate::DltError::invalid("host pipe name has no file component"));
+    }
+    Ok(path.with_file_name(format!("L{rest}")).to_string_lossy().into_owned())
 }
 
 pub fn publisher(workspace: &Path) -> Option<Sender<Activity>> {
@@ -202,16 +247,22 @@ pub fn listen(workspace: &Path, mut receive: impl FnMut(Activity) -> bool + Send
                 Ok(true) if conn.client_is_current_user().unwrap_or(false) => {
                     let mut decoder = frame::FrameDecoder::new();
                     let mut buf = [0; 16384];
-                    while let Ok(pipe::ReadOutcome::Data(n @ 1..)) = conn.read_some(&mut buf, Duration::from_secs(2)) {
-                        let Ok(frames) = decoder.push(&buf[..n]) else { break };
-                        if let Some(bytes) = frames.first() {
-                            if let Ok(event) = serde_json::from_slice(bytes) {
-                                if !receive(event) {
-                                    return;
+                    loop {
+                        match conn.read_some(&mut buf, Duration::from_secs(2)) {
+                            Ok(pipe::ReadOutcome::Data(0)) => continue,
+                            Ok(pipe::ReadOutcome::Data(n)) => {
+                                let Ok(frames) = decoder.push(&buf[..n]) else { break };
+                                if let Some(bytes) = frames.first() {
+                                    if let Ok(event) = serde_json::from_slice(bytes) {
+                                        if !receive(event) {
+                                            return;
+                                        }
+                                        let _ = conn.write_all(&[1], Duration::from_secs(1));
+                                    }
+                                    break;
                                 }
-                                let _ = conn.write_all(&[1], Duration::from_secs(1));
                             }
-                            break;
+                            _ => break,
                         }
                     }
                 }

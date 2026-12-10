@@ -17,7 +17,7 @@
 //! - Text wraps at spaces and between CJK ideographs and kana. Other graphemes break only when a word cannot fit.
 //!   Hangul and Latin text breaks at spaces only, which is the conservative choice.
 
-use crate::common::{is_ideograph_or_kana, is_space, viewport_px};
+use crate::common::{is_hard_break, is_ideograph_or_kana, is_space, viewport_px};
 use designllm_contracts::{
     json_hash, AlignSelf, CanvasDocument, CanvasTable, Diagnostic, DltError, DltResult, ErrorCode, FontFaceRef, Interaction, Justify, LayoutSpec,
     Node, NodeKind, Point, Primitive, RenderPage, RenderProvider, Rect, SceneLink, ShapedText, Size, SourceRegion, Style, TextListKind,
@@ -504,12 +504,12 @@ fn wrap_paragraph(
     Ok(lines)
 }
 
-/// Hard-line paragraphs of a text, as grapheme index ranges `[start, end)`.
+/// Hard-line paragraphs of a text, as grapheme index ranges `[start, end)`. LF, CRLF and a lone CR each end one.
 fn paragraphs_of(g: &[&str]) -> Vec<(usize, usize)> {
     let mut paragraphs = Vec::new();
     let mut start = 0usize;
     for (i, grapheme) in g.iter().enumerate() {
-        if *grapheme == "\n" || *grapheme == "\r\n" {
+        if is_hard_break(grapheme) {
             paragraphs.push((start, i));
             start = i + 1;
         }
@@ -1472,11 +1472,13 @@ impl<'a, 'b> Painter<'a, 'b> {
             });
         }
         // A grapheme that is not drawn (a space at a wrap point, or a hard break) sits at the right edge of the nearest
-        // line that ends at or before it. That is the line it trails, so hit tests land on the right side.
+        // line that ends at or before it. That is the line it trails, so hit tests land on the right side. Lines are in
+        // text order, so their ends never decrease and a binary search finds that line.
+        debug_assert!(lines.windows(2).all(|pair| pair[0].end <= pair[1].end));
         let all_rects: Vec<Rect> = (0..total)
             .map(|index| match rects[index] {
                 Some(rect) => rect,
-                None => match lines.iter().rev().find(|l| l.end <= index).or(lines.first()) {
+                None => match lines.partition_point(|l| l.end <= index).checked_sub(1).map(|at| &lines[at]).or(lines.first()) {
                     Some(l) => Rect { x: l.right, y: l.top, width: 0, height: l.height },
                     None => Rect { x: frame.x, y: frame.y, width: 0, height: 0 },
                 },
@@ -2201,6 +2203,31 @@ mod tests {
             Primitive::Image { node_id, asset, fit: Some(designllm_contracts::ImageFit::Contain), .. }
                 if node_id == "video" && asset == &poster
         )), "static render uses the automatically extracted poster and preserves its source node ID");
+    }
+
+    #[test]
+    fn a_lone_carriage_return_breaks_the_line_like_lf_and_crlf() {
+        use designllm_contracts::Page;
+        let text = Node {
+            id: "t".into(), kind: NodeKind::Text, bounds: Rect { x: 0, y: 0, width: 100_000, height: 10_000 },
+            text: "ab\rcd\r\nef\ngh".into(), style: Style::default(), asset: None, children: Vec::new(), layout: None,
+            interactions: Vec::new(), variants: BTreeMap::new(), ext: Default::default(),
+        };
+        let document = CanvasDocument { pages: vec![Page { nodes: vec![text], ..Page::new("p", Size::slide()) }], ..Default::default() };
+        let output = layout_pages(&document, &UnitRenderer, None).unwrap();
+        let lines: Vec<&str> = output.pages[0]
+            .primitives
+            .iter()
+            .filter_map(|primitive| match primitive { Primitive::Text { text, .. } => Some(text.as_str()), _ => None })
+            .collect();
+        assert_eq!(lines, vec!["ab", "cd", "ef", "gh"]);
+        let regions: Vec<&SourceRegion> = output.pages[0].source_map.iter().filter(|region| region.node_id == "t").collect();
+        assert_eq!(regions.len(), 4);
+        for (region, end) in regions.iter().zip([3u32, 6, 9, 11]) {
+            assert_eq!(region.logical_range.as_ref().map(|range| range.end), Some(end));
+            // The break that ends a line trails that line: its zero-width rect sits on the line, not on the next one.
+            assert!(region.grapheme_rects.iter().all(|rect| rect.y == region.bounds.y), "{region:?}");
+        }
     }
 
     #[test]

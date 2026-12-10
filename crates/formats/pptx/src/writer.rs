@@ -166,7 +166,8 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
 
     // Remove source slides that the model no longer contains, with their notes.
     let kept: BTreeSet<u32> = planned.iter().filter(|(_, _, s)| s.is_some()).map(|(_, m, _)| m.sld_id).collect();
-    for source in sources.iter().filter(|s| !kept.contains(&s.map.sld_id)) {
+    let removed: Vec<&ReadPage> = sources.iter().filter(|s| !kept.contains(&s.map.sld_id)).collect();
+    for source in &removed {
         remove_slide(&mut out, &mut ct, &mut pres_rels, source)?;
     }
 
@@ -220,6 +221,9 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
         let layout_part = if source.is_none() { wanted.or(layout.as_deref()) } else { wanted };
         write_page(&mut out, &mut ct, input, layout_part, notes_master_part.as_deref(), page, map, *source, fresh, &mut losses)?;
     }
+    if !removed.is_empty() {
+        check_removed_slide_references(&out, &base_pres, &pres_rels, &removed)?;
+    }
 
     let pres_bytes = presentation_xml(&base_pres, &entries, created_notes_master_rid.as_deref(), &joins)?;
     out.set_part(ns::PRESENTATION_PART, pres_bytes)?;
@@ -256,6 +260,49 @@ fn remove_slide(out: &mut Package, ct: &mut ContentTypes, pres_rels: &mut Vec<Re
         ct.remove_override(&part);
     }
     pres_rels.retain(|r| r.id != source.map.rel_id);
+    Ok(())
+}
+
+/// Refuses removing a slide that something kept still points at: a custom show of the presentation (`p:custShowLst`)
+/// or a relationship of another part, such as a hyperlink jump from another slide. Both are preserved as they are, so
+/// the removal would leave them dangling and the package check would refuse every later save. Run on the written
+/// package, with the final presentation relationships `pres_rels` (their part is written last).
+fn check_removed_slide_references(out: &Package, presentation: &[u8], pres_rels: &[Relationship], removed: &[&ReadPage]) -> DltResult<()> {
+    let refused = |slide: &str, by: String| {
+        DltError::unsupported(format!("slide {slide} cannot be removed: {by} still points at it; remove that reference first"))
+    };
+    let parsed = Parsed::new(presentation)?;
+    if let Some(list) = child(parsed.root(), NS_P, "custShowLst") {
+        for show in children(list, NS_P, "custShow") {
+            for rid in show.descendants().filter(|n| xmlx::is_el(*n, NS_P, "sld")).filter_map(|n| n.attribute((NS_R, "id"))) {
+                if let Some(slide) = removed.iter().find(|s| s.map.rel_id == rid) {
+                    return Err(refused(&slide.map.part, format!("the custom show {:?}", show.attribute("name").unwrap_or_default())));
+                }
+            }
+        }
+    }
+    // Each part the removal deleted, with the slide it belonged to.
+    let gone: BTreeMap<&str, &str> = removed
+        .iter()
+        .flat_map(|s| std::iter::once(&s.map.part).chain(s.map.notes_part.as_ref()).map(|part| (part.as_str(), s.map.part.as_str())))
+        .filter(|(part, _)| !out.has_part(part))
+        .collect();
+    for name in out.names() {
+        let Some(owner) = opc::owner_for_rels(&name) else { continue };
+        let read;
+        let rels: &[Relationship] = if name == ns::PRESENTATION_RELS_PART {
+            pres_rels
+        } else {
+            read = opc::parse_rels(out.part(&name)?)?;
+            &read
+        };
+        for rel in rels.iter().filter(|r| !r.external) {
+            let Ok(target) = opc::resolve_target(&owner, &rel.target) else { continue };
+            if let Some(slide) = gone.get(target.as_str()) {
+                return Err(refused(slide, format!("relationship {} of {}", rel.id, if owner.is_empty() { "the package" } else { &owner })));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -480,7 +527,7 @@ fn write_page(
     let slide_xml = reorder_shapes(&slide_xml, &order)?;
 
     // Pictures that the slide no longer references lose their relationship.
-    let referenced = referenced_ids(&slide_xml);
+    let referenced = referenced_ids(&slide_xml)?;
     rels.retain(|r| !(r.rel_type == ns::REL_IMAGE && !referenced.contains(&r.id)));
 
     // Notes.
@@ -912,16 +959,19 @@ fn text_body_splices(xml: &[u8], decls: &str, spans: &ShapeSpans, source: &RichT
         }
         return Ok(out);
     }
-    // The paragraph count changed: rewrite the whole paragraph list in one span.
+    // The paragraph count changed: rewrite the whole paragraph list in one span. A paragraph paired with an equal source
+    // paragraph keeps its bytes.
     let first = spans
         .paragraphs
         .first()
         .ok_or_else(|| DltError::unsupported("a text body without paragraphs cannot gain paragraphs in this release"))?;
     let last = spans.paragraphs.last().expect("a first paragraph implies a last one");
     let mut body = String::new();
-    for (index, tgt_para) in target.paragraphs.iter().enumerate() {
-        let src = source.paragraphs.get(index).zip(spans.paragraphs.get(index));
-        body.push_str(&paragraph_xml(xml, decls, src, tgt_para)?);
+    for (tgt_para, pair) in target.paragraphs.iter().zip(match_paragraphs(&source.paragraphs, &target.paragraphs)) {
+        match pair.and_then(|index| source.paragraphs.get(index).zip(spans.paragraphs.get(index))) {
+            Some((src_para, para_spans)) if src_para == tgt_para => body.push_str(&slice_str(xml, &para_spans.element)?),
+            src => body.push_str(&paragraph_xml(xml, decls, src, tgt_para)?),
+        }
     }
     Ok(vec![pxml::replace_element(&(first.element.start..last.element.end), &body)])
 }
@@ -1015,19 +1065,37 @@ fn slice_str(xml: &[u8], range: &Range<usize>) -> DltResult<String> {
 
 /// Source unit index for each target unit. Equal prefixes and suffixes match. The middle is new.
 pub(crate) fn match_units(source: &[Unit], target: &[Unit]) -> Vec<Option<usize>> {
-    let mut result = vec![None; target.len()];
-    let limit = source.len().min(target.len());
-    let mut prefix = 0;
-    while prefix < limit && same_unit(&source[prefix], &target[prefix]) {
-        result[prefix] = Some(prefix);
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix < limit - prefix && same_unit(&source[source.len() - 1 - suffix], &target[target.len() - 1 - suffix]) {
-        result[target.len() - 1 - suffix] = Some(source.len() - 1 - suffix);
-        suffix += 1;
-    }
-    result
+    align(source, target, same_unit, false)
+}
+
+/// The source paragraph each target paragraph is written from when the paragraph count changes. Paragraphs with the
+/// same text at the start and at the end pair with each other, so inserting or removing a paragraph does not shift the
+/// paragraph properties, run templates and inline elements of the paragraphs after it onto their neighbours. The
+/// changed paragraphs in between pair by position.
+fn match_paragraphs(source: &[Para], target: &[Para]) -> Vec<Option<usize>> {
+    let same_text = |a: &Para, b: &Para| a.units.len() == b.units.len() && a.units.iter().zip(&b.units).all(|(x, y)| same_unit(x, y));
+    align(source, target, same_text, true)
+}
+
+/// The source index paired with each target index. The longest common prefix and then the longest common suffix under
+/// `same` (they never overlap) pair with each other. The changed items in between pair by position while the source
+/// has items there when `pair_middle` is set, and are unpaired otherwise.
+fn align<T>(source: &[T], target: &[T], same: impl Fn(&T, &T) -> bool, pair_middle: bool) -> Vec<Option<usize>> {
+    let (sl, tl) = (source.len(), target.len());
+    let limit = sl.min(tl);
+    let prefix = (0..limit).take_while(|&i| same(&source[i], &target[i])).count();
+    let suffix = (0..limit - prefix).take_while(|&i| same(&source[sl - 1 - i], &target[tl - 1 - i])).count();
+    (0..tl)
+        .map(|t| {
+            if t < prefix {
+                Some(t)
+            } else if t >= tl - suffix {
+                Some(sl - (tl - t))
+            } else {
+                (pair_middle && t < sl - suffix).then_some(t)
+            }
+        })
+        .collect()
 }
 
 fn same_unit(a: &Unit, b: &Unit) -> bool {
@@ -1509,49 +1577,20 @@ pub(crate) fn fill_fragment(fill: &str) -> DltResult<String> {
     solid_fill(fill)
 }
 
-/// Relationship ids referenced by `r:` attributes in a part.
-fn referenced_ids(xml: &[u8]) -> BTreeSet<String> {
-    let text = String::from_utf8_lossy(xml);
-    let mut out = BTreeSet::new();
-    for marker in ["r:embed=\"", "r:id=\"", "r:link=\""] {
-        let mut rest: &str = &text;
-        while let Some(at) = rest.find(marker) {
-            let after = &rest[at + marker.len()..];
-            match after.find('"') {
-                Some(end) => {
-                    out.insert(after[..end].to_string());
-                    rest = &after[end..];
-                }
-                None => break,
-            }
-        }
-    }
-    out
+/// Relationship ids a part references: the values of its attributes in the relationships namespace (`r:embed`,
+/// `r:link`, `r:id`, `r:pict`, ...), whatever prefix and quote style the part writes them with.
+fn referenced_ids(xml: &[u8]) -> DltResult<BTreeSet<String>> {
+    let parsed = Parsed::new(xml)?;
+    Ok(parsed
+        .doc
+        .descendants()
+        .flat_map(|node| node.attributes())
+        .filter(|attribute| attribute.namespace() == Some(NS_R))
+        .map(|attribute| attribute.value().to_string())
+        .collect())
 }
 
-/// Next free `rIdN` in a relationship list.
-pub(crate) fn next_rel_id(rels: &[Relationship]) -> String {
-    let max = rels
-        .iter()
-        .filter_map(|r| r.id.strip_prefix("rId").and_then(|n| n.parse::<u32>().ok()))
-        .max()
-        .unwrap_or(0);
-    format!("rId{}", max + 1)
-}
-
-/// Relative target from one part to another, using `/` separators.
-pub(crate) fn relative(from_part: &str, to_part: &str) -> String {
-    let from: Vec<&str> = from_part.split('/').collect();
-    let from_dir = &from[..from.len() - 1];
-    let to: Vec<&str> = to_part.split('/').collect();
-    let common = from_dir.iter().zip(to.iter()).take_while(|(a, b)| a == b).count();
-    let mut out = String::new();
-    for _ in common..from_dir.len() {
-        out.push_str("../");
-    }
-    out.push_str(&to[common..].join("/"));
-    out
-}
+pub(crate) use designllm_package::opc::{next_rel_id, relative_target as relative};
 
 /// A new slide with an empty shape tree. Shapes are appended to it.
 fn new_slide_skeleton() -> Vec<u8> {
@@ -1893,16 +1932,6 @@ fn root_content_end(parsed: &Parsed<'_>) -> DltResult<usize> {
     Ok(content.end)
 }
 
-/// Relative target helper for callers outside this module.
-pub fn part_relative(from_part: &str, to_part: &str) -> String {
-    relative(from_part, to_part)
-}
-
-/// Next free relationship id helper for callers outside this module.
-pub fn free_rel_id(rels: &[Relationship]) -> String {
-    next_rel_id(rels)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2084,6 +2113,67 @@ mod tests {
         assert!(generated.contains("u=\"sng\"") && generated.contains("strike=\"sngStrike\""), "{generated}");
         let generated_off = generated_rpr(&explicit_off).unwrap();
         assert!(generated_off.contains("u=\"none\"") && generated_off.contains("strike=\"noStrike\""), "{generated_off}");
+    }
+
+    #[test]
+    fn paragraphs_pair_by_their_text_at_both_ends_and_by_position_in_between() {
+        let style = style("Arial");
+        let paras = |texts: &[&str]| -> Vec<Para> { texts.iter().map(|t| target(t, &style)).collect() };
+        // Inserted at the top: the old paragraphs pair with themselves, the new one with none.
+        assert_eq!(match_paragraphs(&paras(&["A", "B"]), &paras(&["N", "A", "B"])), vec![None, Some(0), Some(1)]);
+        // The first removed.
+        assert_eq!(match_paragraphs(&paras(&["A", "B", "C"]), &paras(&["B", "C"])), vec![Some(1), Some(2)]);
+        // Inserted in the middle.
+        assert_eq!(match_paragraphs(&paras(&["A", "B"]), &paras(&["A", "N", "B"])), vec![Some(0), None, Some(1)]);
+        // Split: the changed paragraphs in between pair by position.
+        assert_eq!(match_paragraphs(&paras(&["AB", "C"]), &paras(&["A", "B", "C"])), vec![Some(0), None, Some(1)]);
+        // Units keep their prefix and suffix pairing, with the middle unpaired.
+        let units = |text: &str| target(text, &style).units;
+        assert_eq!(match_units(&units("abc"), &units("aXc")), vec![Some(0), None, Some(2)]);
+    }
+
+    #[test]
+    fn a_paragraph_inserted_at_the_top_leaves_the_source_paragraphs_with_their_own_bytes() {
+        let style = style("Arial");
+        let (first_xml, first, first_spans) = source(&[("One", LINK_RPR)], &style);
+        let (second_xml, second, mut second_spans) = source(&[("Two", PLAIN_RPR)], &style);
+        // The second paragraph follows the first in the text body.
+        let shift = |range: &mut Range<usize>| *range = range.start + first_xml.len()..range.end + first_xml.len();
+        shift(&mut second_spans.element);
+        for unit in &mut second_spans.units {
+            shift(&mut unit.element);
+            if let Some(rpr) = unit.rpr.as_mut() {
+                shift(rpr);
+            }
+        }
+        let xml = format!("{first_xml}{second_xml}");
+        let spans = ShapeSpans {
+            element: 0..xml.len(),
+            xfrm: None,
+            off: None,
+            ext: None,
+            sp_pr: None,
+            fill: None,
+            ln: None,
+            effect_list: None,
+            tx_body: Some(0..xml.len()),
+            paragraphs: vec![first_spans, second_spans],
+        };
+        let source_rich = RichText { paragraphs: vec![first.clone(), second.clone()] };
+        let target_rich = RichText { paragraphs: vec![target("New", &style), first, second] };
+        let splices = text_body_splices(xml.as_bytes(), DECLS, &spans, &source_rich, &target_rich).unwrap();
+        let out = String::from_utf8(pxml::apply(xml.as_bytes(), splices).unwrap()).unwrap();
+        assert!(out.ends_with(&xml), "the source paragraphs keep their bytes: {out}");
+        assert_eq!(out.matches("hlinkClick").count(), 1, "the hyperlink of \"One\" is not carried onto the new paragraph: {out}");
+    }
+
+    #[test]
+    fn relationship_ids_are_read_from_attributes_in_the_relationships_namespace_whatever_the_prefix_or_quotes() {
+        let xml = format!(
+            "<p:sld xmlns:p=\"{NS_P}\" xmlns:a=\"{NS_A}\" xmlns:rel=\"{NS_R}\" xmlns:x=\"urn:other\"><a:blip rel:embed='rId2'/><a:hlinkClick rel:id=\"rId3\"/><a:video x:id=\"rId9\" link=\"rId8\"/></p:sld>"
+        );
+        let found = referenced_ids(xml.as_bytes()).unwrap();
+        assert_eq!(found, ["rId2", "rId3"].into_iter().map(String::from).collect::<BTreeSet<_>>());
     }
 
     #[test]

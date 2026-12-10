@@ -31,10 +31,11 @@ use std::time::{Duration, Instant};
 use designllm_contracts::{DltError, DltResult, ErrorCode};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions, ICoreWebView2WebResourceResponse, ICoreWebView2_18, ICoreWebView2_4, COREWEBVIEW2_PERMISSION_STATE_DENY,
-    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
-    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2Settings3, ICoreWebView2Settings4, ICoreWebView2WebResourceResponse,
+    ICoreWebView2_18, ICoreWebView2_4, COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED, COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+    COREWEBVIEW2_WEB_RESOURCE_CONTEXT_DOCUMENT,
 };
 use webview2_com::{
     take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, CoreWebView2EnvironmentOptions,
@@ -82,6 +83,8 @@ pub(crate) fn request_stop() {
 /// What the caller wants from one session.
 pub(crate) struct SessionOptions<'a> {
     pub folder: &'a Path,
+    /// When set, restrict `WebResourceRequested` to serve ONLY this canonical file (never sibling files in `folder`).
+    pub single_file: Option<&'a Path>,
     pub entry_url: String,
     pub parent: Option<isize>,
     pub board_hash: Option<&'a str>,
@@ -404,14 +407,25 @@ fn memory_stream(bytes: &[u8]) -> windows::core::Result<IStream> {
 /// The response for a request of the preview origin: the file under `folder`, with the preview policy. Anything
 /// else (outside the folder, missing, too large, unreadable) is a 404 that carries the policy too, so no preview
 /// request is ever left to the network.
-fn preview_response(env: &ICoreWebView2Environment, folder: &Path, uri: &str) -> windows::core::Result<ICoreWebView2WebResourceResponse> {
-    let found = isolation::preview_file(folder, PREVIEW_ORIGIN, uri)
+fn preview_response(
+    env: &ICoreWebView2Environment,
+    folder: &Path,
+    single_file: Option<&Path>,
+    inject_source_ids: bool,
+    uri: &str,
+) -> windows::core::Result<ICoreWebView2WebResourceResponse> {
+    let found = isolation::preview_file_scoped(folder, single_file, PREVIEW_ORIGIN, uri)
         .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() <= isolation::MAX_PREVIEW_FILE_BYTES))
         .and_then(|path| {
             std::fs::read(&path).ok().map(|bytes| {
                 let mime = isolation::content_type(&path);
-                // The served copy of an HTML file carries the source ids of its elements (X6). The file on disk does not.
-                (mime, edit::served_bytes(folder, &path, mime, bytes))
+                let served = if inject_source_ids {
+                    // The served copy of an HTML file carries the source ids of its elements (X6). The file on disk does not.
+                    edit::served_bytes(folder, &path, mime, bytes)
+                } else {
+                    bytes
+                };
+                (mime, served)
             })
         });
     let (status, reason, mime, stream) = match found.and_then(|(mime, bytes)| memory_stream(&bytes).ok().map(|stream| (mime, stream))) {
@@ -471,7 +485,12 @@ fn run_inside(
     containment: Option<&Containment>,
 ) -> DltResult<()> {
     let first_root = std::fs::canonicalize(options.folder)?;
-    let mut folder_lock = isolation::hold_folder(&first_root)?;
+    let single_file = options.single_file.map(std::fs::canonicalize).transpose()?;
+    // Only lock a dedicated project/materialized directory without delete sharing; single-file previews never lock `%TEMP%`.
+    let mut folder_lock = match &single_file {
+        Some(file) => std::fs::File::open(file)?,
+        None => isolation::hold_folder(&first_root)?,
+    };
     let served_folder = Rc::new(std::cell::RefCell::new(first_root.clone()));
     let user_w = wide_path(options.user_data);
     let browser_w = options.runtime.fixed_folder.as_deref().map(wide_path);
@@ -577,6 +596,15 @@ fn run_inside(
         let _ = settings.SetIsStatusBarEnabled(false);
         let _ = settings.SetIsZoomControlEnabled(false);
         let _ = settings.SetIsWebMessageEnabled(true);
+        let _ = settings.SetAreHostObjectsAllowed(false);
+        let _ = settings.SetIsBuiltInErrorPageEnabled(false);
+        if let Ok(settings3) = settings.cast::<ICoreWebView2Settings3>() {
+            let _ = settings3.SetAreBrowserAcceleratorKeysEnabled(false);
+        }
+        if let Ok(settings4) = settings.cast::<ICoreWebView2Settings4>() {
+            let _ = settings4.SetIsGeneralAutofillEnabled(false);
+            let _ = settings4.SetIsPasswordAutosaveEnabled(false);
+        }
     }
 
     // Second layer behind the browser arguments (see `isolation::REMOVE_WEBRTC_SCRIPT`). Waited for, so it is in
@@ -604,10 +632,12 @@ fn run_inside(
         }
     }
 
-    // The page runtime of the edit mode (X6). Only board sessions use it, and it does nothing until the desktop turns edit
-    // mode on.
-    if options.board_hash.is_some() {
-        add_document_script(&webview, edit::EDIT_RUNTIME, overall_deadline, options.cancellation.as_deref(), hwnd, parent_hwnd_of(options))?;
+    // The page runtime of the edit mode (X6). Only board sessions use it, bound to a per-session capability nonce so
+    // untrusted page scripts cannot forge edit messages.
+    let mut board = options.board_hash.map(|hash| board::Loads::new(hash, &options.entry_url));
+    if let Some(board) = board.as_ref() {
+        let script = edit::runtime_script(board.nonce());
+        add_document_script(&webview, &script, overall_deadline, options.cancellation.as_deref(), hwnd, parent_hwnd_of(options))?;
     }
 
     // Navigate below starts the first top-level preview navigation. Its ID survives same-document
@@ -717,6 +747,8 @@ fn run_inside(
         let env = environment.clone();
         let served = Rc::clone(&entry_served);
         let served_folder = Rc::clone(&served_folder);
+        let single_file = single_file.clone();
+        let inject_source_ids = options.board_hash.is_some();
         let handler = WebResourceRequestedEventHandler::create(Box::new(move |_sender, args| {
             if let Some(args) = args {
                 let request = unsafe { args.Request()? };
@@ -724,7 +756,7 @@ fn run_inside(
                 unsafe { request.Uri(&mut p)? };
                 let uri = take_pwstr(p);
                 if uri.starts_with(PREVIEW_ORIGIN) {
-                    let response = preview_response(&env, &served_folder.borrow(), &uri)?;
+                    let response = preview_response(&env, &served_folder.borrow(), single_file.as_deref(), inject_source_ids, &uri)?;
                     if served.get().is_none() {
                         let mut context = COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL;
                         unsafe { args.ResourceContext(&mut context)? };
@@ -807,7 +839,6 @@ fn run_inside(
     let deadline = overall_deadline.map_or(page_deadline, |overall| overall.min(page_deadline));
     bounds::sync_bounds(&mut last_size, client_size(hwnd), |rect| unsafe { controller.SetBounds(rect) })
         .map_err(|e| to_dlt(HostError::from(e), ErrorCode::Internal))?;
-    let mut board = options.board_hash.map(|hash| board::Loads::new(hash, &options.entry_url));
     let mut parent_size = (0, 0);
     let mut parent_position = None;
     let mut ready = false;
@@ -845,14 +876,25 @@ fn run_inside(
             }
         }
         while let Ok(message) = msg_rx.try_recv() {
-            // Page edit messages go to the desktop, not to the report (which keeps the readiness message of smoke sessions).
-            if let (Some(line), Some(board)) = (edit::edit_line(&message), board.as_ref()) {
-                board.forward(&line)?;
+            // Page edit messages require both edit mode ON and the per-session capability nonce; any forged or
+            // out-of-mode `designllm.edit ` message is silently dropped.
+            if message.starts_with(edit::EDIT_MESSAGE_PREFIX) {
+                if let Some(board) = board.as_ref() {
+                    if board.is_edit_mode() {
+                        if let Some(line) = edit::authenticated_edit_line(&message, board.nonce()) {
+                            board.forward(&line)?;
+                        }
+                    }
+                }
                 continue;
             }
-            report.messages.push(message.clone());
             if message == READY_MESSAGE {
                 ready = true;
+            }
+            // Only a smoke session (bounded by its deadline) reports the page's messages. A board session runs until it is
+            // closed, and a page that posts in a loop would grow the report without bound.
+            if options.smoke {
+                report.messages.push(message);
             }
         }
         while let Ok(success) = nav_rx.try_recv() {

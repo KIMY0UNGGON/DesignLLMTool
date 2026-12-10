@@ -69,8 +69,9 @@ impl IdMap {
     }
 }
 
-/// How the projection treats image payloads.
-pub enum Assets<'a> { Store(&'a dyn AssetStore), HashOnly }
+/// How the projection treats image payloads: stored, stored once per edit session (an item read from the original
+/// file is inflated and hashed only on its first projection), or only hashed.
+pub enum Assets<'a> { Store(&'a dyn AssetStore), Session(&'a dyn AssetStore, &'a crate::bin_data::Memo), HashOnly }
 
 pub struct Projection { pub document: FlowDocument, pub ids: IdMap, pub diagnostics: Vec<Diagnostic>, pub asset_count: usize }
 
@@ -124,6 +125,10 @@ fn label(c: &Control) -> &'static str {
 }
 
 pub use designllm_flow::line_spacing::hu_to_emu as hu;
+
+/// Converts EMU to HWPUNIT, rounding to nearest with ties away from zero (the inverse of [`hu`]). HWP and HWPX share it.
+/// A value too large to round is truncated.
+pub fn emu_to_hu(emu: i64) -> i64 { quantize(emu, EMU_PER_HWPUNIT).map(|v| v / EMU_PER_HWPUNIT).unwrap_or(emu / EMU_PER_HWPUNIT) }
 
 /// Paragraph margin/spacing/indent: stored doubled; odd values are character-unit based.
 pub fn para_margin_emu(stored: i32) -> (i64, bool) {
@@ -205,6 +210,8 @@ struct Builder<'a> {
     diags: Vec<Diagnostic>,
     seen: BTreeSet<(String, String)>,
     assets: Assets<'a>,
+    /// Bounds the image bytes that the projection inflates (`bin_data`).
+    budget: crate::bin_data::Budget,
     asset_count: usize,
     fresh: bool,
     /// The section being projected has no multi-column definition (see [`project`]).
@@ -443,17 +450,18 @@ impl<'a> Builder<'a> {
                 Ok(FlowBlock::Table(Table { id: tid, column_widths, rows, style }))
             }
             Control::Picture(pic) => {
-                let bin = pic.image_attr.bin_data_id;
-                let content = self.doc.bin_data_content.iter().find(|b| b.id == bin);
-                match content {
+                let content = crate::bin_data::picture_content(self.doc, pic.image_attr.bin_data_id);
+                let asset = match content {
                     Some(b) => {
-                        let bytes = b.data.load();
                         let ext = b.extension.to_ascii_lowercase();
                         let mime = match ext.as_str() { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "bmp" => "image/bmp", "gif" => "image/gif", "wmf" => "image/wmf", "emf" => "image/emf", _ => "application/octet-stream" };
-                        let asset = match &self.assets {
-                            Assets::Store(store) => store.put(&bytes, mime)?,
-                            Assets::HashOnly => AssetRef { sha256: sha256(&bytes), mime: mime.into(), bytes: bytes.len() as u64 },
-                        };
+                        let (store, memo) = match &self.assets { Assets::Store(store) => (Some(*store), None), Assets::Session(store, memo) => (Some(*store), Some(*memo)), Assets::HashOnly => (None, None) };
+                        self.budget.asset(b, mime, store, memo)?
+                    }
+                    None => None,
+                };
+                match asset {
+                    Some(asset) => {
                         self.asset_count += 1;
                         let iid = self.id(LocKind::Image, cpath);
                         if !pic.common.treat_as_char { self.diag("hwp_object_position_approximated", "Floating pictures are shown in text order", Some(&iid), false); }
@@ -462,7 +470,11 @@ impl<'a> Builder<'a> {
                     }
                     None => {
                         let oid = self.id(LocKind::Opaque, cpath);
-                        self.diag("hwp_picture_without_data", "A picture without stored image data is preserved as an object", Some(&oid), false);
+                        if content.is_some() {
+                            self.diag("hwp_picture_data_unreadable", "A picture whose image data cannot be read, or is too large once decompressed, is preserved as an object", Some(&oid), false);
+                        } else {
+                            self.diag("hwp_picture_without_data", "A picture without stored image data is preserved as an object", Some(&oid), false);
+                        }
                         Ok(FlowBlock::Opaque { id: oid, label: label(c).into() })
                     }
                 }
@@ -524,7 +536,7 @@ fn cell_fill(doc: &Document, border_fill_id: u16) -> Option<String> {
 /// Project a native document. `prev` keeps ids of existing nodes; `fresh` assigns path-based
 /// ids for an initial open, otherwise unknown nodes get new ids.
 pub fn project(doc: &Document, prev: Option<&IdMap>, fresh: bool, assets: Assets<'_>) -> DltResult<Projection> {
-    let mut b = Builder { doc, prev, ids: IdMap::default(), diags: Vec::new(), seen: BTreeSet::new(), assets, asset_count: 0, fresh, single_column: false };
+    let mut b = Builder { doc, prev, ids: IdMap::default(), diags: Vec::new(), seen: BTreeSet::new(), assets, budget: crate::bin_data::Budget::new(), asset_count: 0, fresh, single_column: false };
     let mut sections = Vec::new();
     for (s, section) in doc.sections.iter().enumerate() {
         let sid = b.id(LocKind::Section, &[s]);
@@ -553,5 +565,34 @@ mod tests {
         assert_eq!((decorated.underline, decorated.strikethrough), (Some(true), Some(true)));
         let plain = char_style(&doc, 1);
         assert_eq!((plain.underline, plain.strikethrough), (None, None));
+    }
+
+    /// Pictures look up their BinData by 1-based position, as rhwp does, and a deflate bomb is shown as an object
+    /// without being inflated.
+    #[test]
+    fn pictures_use_the_bin_data_position_and_refuse_a_bomb() {
+        use crate::bin_data::tests::{lazy, Bomb};
+        use std::sync::{atomic::AtomicUsize, Arc};
+        let [small, large, bomb] = [3, 5, 10 << 30].map(|len| Arc::new(Bomb { len, reads: AtomicUsize::new(0) }));
+        let mut doc = Document::default();
+        // Storage ids out of position order: picture 1 shows the first item (storage id 2).
+        doc.bin_data_content = vec![lazy(2, &small), lazy(1, &large), lazy(3, &bomb)];
+        let mut section = rhwp::model::document::Section::default();
+        let mut paragraph = RParagraph::default();
+        for id in [1, 2, 3] {
+            let mut pic = rhwp::model::image::Picture::default();
+            pic.image_attr.bin_data_id = id;
+            paragraph.controls.push(Control::Picture(Box::new(pic)));
+        }
+        section.paragraphs.push(paragraph);
+        doc.sections.push(section);
+        let p = project(&doc, None, true, Assets::HashOnly).unwrap();
+        let objects: Vec<Option<u64>> = p.document.sections[0].blocks.iter().filter_map(|b| match b {
+            FlowBlock::Image(n) => Some(n.asset.as_ref().map(|a| a.bytes)),
+            FlowBlock::Opaque { .. } => Some(None),
+            _ => None,
+        }).collect();
+        assert_eq!(objects, [Some(3), Some(5), None]);
+        assert!(p.diagnostics.iter().any(|d| d.code == "hwp_picture_data_unreadable"));
     }
 }

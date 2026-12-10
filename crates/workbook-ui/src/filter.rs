@@ -30,6 +30,8 @@ pub struct FilterMenu {
     expanded: BTreeSet<String>,
     /// Areas of the popup and its submenus as drawn this frame. A press outside them closes the popup.
     rects: Vec<Rect>,
+    /// The column's values, kind, dates and header, read once while the popup or its dialog is open.
+    data: Option<ColumnData>,
 }
 
 /// The submenus of the popup.
@@ -133,22 +135,15 @@ pub struct Funnels<'a> {
     pub zoom: f32,
 }
 
-/// ((top, left), (bottom, right)) of an A1 range, one-based.
+/// ((top, left), (bottom, right)) of an A1 range with both corners (`B2:D9`), one-based.
 pub fn bounds_of(range: &str) -> Option<((u32, u32), (u32, u32))> {
-    let (start, end) = range.split_once(':')?;
-    let (r1, c1) = parse_address(start)?;
-    let (r2, c2) = parse_address(end)?;
-    Some(((r1.min(r2), c1.min(c2)), (r1.max(r2), c1.max(c2))))
+    range.contains(':').then(|| a1::parse_area(range)).flatten()
 }
 
-pub fn area_text(top: u32, left: u32, bottom: u32, right: u32) -> String {
-    format!("{}{}:{}{}", column_name(left), top, column_name(right), bottom)
-}
+/// The A1 text of a range with both corners, also for one cell (`B2:B2`), as an AutoFilter range is written.
+pub use designllm_workbook_render::a1::range_text as area_text;
 
-pub fn inside(bounds: ((u32, u32), (u32, u32)), (row, col): (u32, u32)) -> bool {
-    let ((top, left), (bottom, right)) = bounds;
-    (top..=bottom).contains(&row) && (left..=right).contains(&col)
-}
+pub use super::x5g::inside;
 
 /// The block of filled cells around (`row`, `col`), the region Excel uses when a filter starts from one cell.
 pub fn current_region(ws: &Worksheet, row: u32, col: u32) -> ((u32, u32), (u32, u32)) {
@@ -287,30 +282,22 @@ fn period_rows() -> Vec<Row> {
     quarters.chain(std::iter::once(None)).chain(months).collect()
 }
 
-/// The kind of a data column: date when most of its typed cells are dates, number when some are numbers, else text.
-fn column_kind(ws: &Worksheet, rows: (u32, u32), column: u32) -> Kind {
-    let (mut dates, mut numbers) = (0u32, 0u32);
-    for row in rows.0..=rows.1 {
-        match ws.cells.get(&format!("{}{row}", column_name(column + 1))).and_then(|cell| cell.value_kind.as_deref()) {
-            Some("date") => dates += 1,
-            Some("number") => numbers += 1,
-            _ => {}
-        }
-    }
-    if dates > 0 && dates >= numbers {
-        Kind::Date
-    } else if numbers > 0 {
-        Kind::Number
-    } else {
-        Kind::Text
+/// Days in a month of the Gregorian calendar.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
 }
 
-/// Excel serial of a date typed as `YYYY-MM-DD`, `YYYY.MM.DD` or `YYYY/MM/DD`.
+/// Excel serial of a date typed as `YYYY-MM-DD`, `YYYY.MM.DD` or `YYYY/MM/DD`. A day the month does not have (`2026-02-31`)
+/// is not a date.
 fn date_serial(text: &str) -> Option<f64> {
     let parts: Vec<i64> = text.trim().split(['-', '.', '/']).map(|part| part.trim().parse().ok()).collect::<Option<_>>()?;
     let &[year, month, day] = parts.as_slice() else { return None };
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) { return None; }
     // Days since 1970-01-01 (the civil-calendar algorithm), then the Excel serial of that day.
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -335,20 +322,77 @@ pub fn civil_from_serial(serial: f64) -> (i64, u32, u32) {
     (year_of_era + era * 400 + i64::from(month <= 2), month, day)
 }
 
-/// The ISO date (`YYYY-MM-DD`) of each date cell of a column, keyed by the text the cell displays. The date tree groups by
-/// these dates, because the displayed text can hide the year (`01-01-26` is 2026-01-01).
-fn date_isos(ws: &Worksheet, rows: (u32, u32), column: u32) -> BTreeMap<String, String> {
-    let mut isos = BTreeMap::new();
-    for row in rows.0..=rows.1 {
-        let Some(cell) = ws.cells.get(&format!("{}{row}", column_name(column + 1))) else { continue };
-        if cell.value_kind.as_deref() != Some("date") {
-            continue;
+/// What the popup of one filter column shows, read from the sheet once per (revision, sheet, column, data rows) and kept while
+/// the popup is open, instead of on every frame.
+#[derive(Clone, Debug)]
+struct ColumnData {
+    key: (u64, usize, u32, (u32, u32)),
+    /// Distinct displayed values, numbers first in numeric order, then text.
+    items: Vec<String>,
+    /// `items` lowercased, for the search box.
+    folded: Vec<String>,
+    /// Some data row of the column is blank.
+    blanks: bool,
+    /// Every value of the list, the blank one (`""`) included.
+    all: BTreeSet<String>,
+    kind: Kind,
+    /// The date tree of `items` and the values outside it, for a date column. It groups the values by the date of their cells,
+    /// because the displayed text can hide the year (`01-01-26` is 2026-01-01).
+    tree: Option<(DateTree, Vec<String>)>,
+    /// The header text: the cell in the first row of the AutoFilter range.
+    header: String,
+}
+
+impl ColumnData {
+    /// Reads the data rows `rows` and the header row `top` of the zero-based `column` in one pass. A column is a date column
+    /// when most of its typed cells are dates, a number column when some are numbers, else a text column.
+    fn read(ws: &Worksheet, key: (u64, usize, u32, (u32, u32)), top: u32) -> ColumnData {
+        let (_, _, column, rows) = key;
+        let at = |row: u32| ws.cells.get(&a1::cell_text(row, column + 1));
+        let (mut items, mut blanks, mut dates) = (Vec::new(), false, BTreeMap::new());
+        let (mut date_cells, mut numbers) = (0u32, 0u32);
+        for row in rows.0..=rows.1 {
+            let cell = at(row);
+            match cell.and_then(|cell| cell.value_kind.as_deref()) {
+                Some("date") => date_cells += 1,
+                Some("number") => numbers += 1,
+                _ => {}
+            }
+            let Some(cell) = cell.filter(|cell| !cell.display.is_empty()) else {
+                blanks = true;
+                continue;
+            };
+            items.push(cell.display.clone());
+            if let Some(serial) = cell.numeric_value.filter(|_| cell.value_kind.as_deref() == Some("date")) {
+                let (year, month, day) = civil_from_serial(serial);
+                dates.entry(cell.display.clone()).or_insert_with(|| format!("{year:04}-{month:02}-{day:02}"));
+            }
         }
-        let Some(serial) = cell.numeric_value else { continue };
-        let (year, month, day) = civil_from_serial(serial);
-        isos.entry(cell.display.clone()).or_insert_with(|| format!("{year:04}-{month:02}-{day:02}"));
+        items.sort_by(|a, b| match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(x), Ok(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => a.cmp(b),
+        });
+        items.dedup();
+        let kind = if date_cells > 0 && date_cells >= numbers {
+            Kind::Date
+        } else if numbers > 0 {
+            Kind::Number
+        } else {
+            Kind::Text
+        };
+        ColumnData {
+            key,
+            folded: items.iter().map(|item| item.to_lowercase()).collect(),
+            all: items.iter().cloned().chain(blanks.then(String::new)).collect(),
+            tree: (kind == Kind::Date).then(|| date_tree(&items, &dates)),
+            header: at(top).map_or_else(String::new, |cell| cell.display.clone()),
+            items,
+            blanks,
+            kind,
+        }
     }
-    isos
 }
 
 /// A value of a condition as the engine reads it: a date as its serial number, anything else as typed.
@@ -464,24 +508,6 @@ pub fn date_tree(values: &[String], dates: &BTreeMap<String, String>) -> (DateTr
     (years, others)
 }
 
-/// Distinct displayed values of a data column, numbers first in numeric order, then text. Blank cells are reported apart.
-fn column_values(ws: &Worksheet, rows: (u32, u32), column: u32) -> (Vec<String>, bool) {
-    let mut values = Vec::new();
-    let mut blanks = false;
-    for row in rows.0..=rows.1 {
-        let text = ws.cells.get(&format!("{}{row}", column_name(column + 1))).map_or("", |cell| cell.display.as_str());
-        if text.is_empty() { blanks = true; } else { values.push(text.to_owned()); }
-    }
-    values.sort_by(|a, b| match (a.parse::<f64>(), b.parse::<f64>()) {
-        (Ok(x), Ok(y)) => x.total_cmp(&y).then_with(|| a.cmp(b)),
-        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-        (Err(_), Err(_)) => a.cmp(b),
-    });
-    values.dedup();
-    (values, blanks)
-}
-
 fn sort_command(column: u32, descending: bool) -> (&'static str, Value) {
     ("workbook.filter_sort", json!({ "column": column, "descending": descending }))
 }
@@ -503,7 +529,9 @@ pub fn status_text(ws: &Worksheet) -> Option<String> {
     }
     let ((top, _), (bottom, _)) = bounds_of(&filter.range)?;
     let total = bottom.saturating_sub(top);
-    let shown = (top + 1..=bottom).filter(|row| !ws.hidden_rows.contains(row)).count();
+    // The hidden rows are a sorted set: count those in the data rows instead of testing every row.
+    let hidden = if bottom > top { ws.hidden_rows.range(top + 1..=bottom).count() } else { 0 };
+    let shown = total as usize - hidden;
     Some(if language() == Language::Korean {
         format!("{total}개 중 {shown}개의 레코드가 있습니다.")
     } else {
@@ -521,10 +549,11 @@ pub fn draw_funnels(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut 
     let Some(((top, left), (bottom, right))) = bounds_of(&filter.range) else { return None };
     let mut command = None;
     if let Some(mut menu) = grid.filter_menu.take().filter(|menu| menu.sheet == grid.sheet) {
-        let (items, blanks) = column_values(ws, (top + 1, bottom), menu.column);
-        let kind = column_kind(ws, (top + 1, bottom), menu.column);
-        let dates = date_isos(ws, (top + 1, bottom), menu.column);
-        let header = header_name(ws, top, menu.column);
+        let key = (grid.revision, menu.sheet, menu.column, (top + 1, bottom));
+        let data = match menu.data.take() {
+            Some(data) if data.key == key => data,
+            _ => ColumnData::read(ws, key, top),
+        };
         let existing = filter.columns.iter().find(|f| f.column == menu.column).and_then(|f| f.criteria.clone());
         // Escape closes the popup first; with no popup open, it closes the dialog.
         let escape = ui.input(|i| i.key_pressed(Key::Escape));
@@ -535,7 +564,7 @@ pub fn draw_funnels(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut 
         menu.rects.clear();
         if menu.open {
             let mut close = false;
-            popup(ui, id, &mut menu, &items, blanks, kind, &header, existing.as_ref(), &mut command, &mut close, &dates);
+            popup(ui, id, &mut menu, &data, existing.as_ref(), &mut command, &mut close);
             if close {
                 menu.open = false;
             }
@@ -553,6 +582,7 @@ pub fn draw_funnels(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut 
             menu.open = false;
             menu.dialog = None;
         }
+        menu.data = Some(data);
         if menu.open || menu.dialog.is_some() {
             grid.filter_menu = Some(menu);
         }
@@ -596,11 +626,6 @@ const SUBMENU_WIDTH: f32 = 176.0;
 const ROW_HEIGHT: f32 = 24.0;
 const VALUE_ROW: f32 = 19.0;
 const LIST_HEIGHT: f32 = 248.0;
-
-/// The header text of a filter column: the cell in the first row of the AutoFilter range.
-fn header_name(ws: &Worksheet, top: u32, column: u32) -> String {
-    ws.cells.get(&format!("{}{top}", column_name(column + 1))).map_or_else(String::new, |cell| cell.display.clone())
-}
 
 /// Excel's clear row names the column: `"제품"에서 필터 해제`.
 fn clear_label(header: &str) -> String {
@@ -651,17 +676,16 @@ fn toggle_key(set: &mut BTreeSet<String>, key: &str) {
 }
 
 /// The column popup: the sort, clear and filter rows, the search box, the value list and 확인/취소.
-#[allow(clippy::too_many_arguments)]
-fn popup(ui: &mut Ui, id: &str, menu: &mut FilterMenu, items: &[String], blanks: bool, kind: Kind, header: &str, existing: Option<&FilterCriteria>, command: &mut Option<(&'static str, Value)>, close: &mut bool, dates: &BTreeMap<String, String>) {
+fn popup(ui: &mut Ui, id: &str, menu: &mut FilterMenu, data: &ColumnData, existing: Option<&FilterCriteria>, command: &mut Option<(&'static str, Value)>, close: &mut bool) {
     let column = menu.column;
-    let all: BTreeSet<String> = items.iter().cloned().chain(blanks.then(String::new)).collect();
+    let (kind, header) = (data.kind, data.header.as_str());
     let first_draw = menu.checked.is_none();
-    let mut checked = menu.checked.take().unwrap_or_else(|| initial_checked(existing, &all));
+    let mut checked = menu.checked.take().unwrap_or_else(|| initial_checked(existing, &data.all));
     let mut expanded = std::mem::take(&mut menu.expanded);
-    if first_draw && kind == Kind::Date {
+    if first_draw {
         // Excel opens with every year expanded and the months collapsed.
-        for (year, _) in date_tree(items, dates).0 {
-            expanded.insert(year);
+        for (year, _) in data.tree.iter().flat_map(|(years, _)| years) {
+            expanded.insert(year.clone());
         }
     }
     let blank_label = designllm_desktop_ui::i18n::tr("(필드 값 없음)").into_owned();
@@ -701,14 +725,14 @@ fn popup(ui: &mut Ui, id: &str, menu: &mut FilterMenu, items: &[String], blanks:
                 let glass = Rect::from_center_size(egui::pos2(field.rect.right() - 10.0, field.rect.center().y), egui::vec2(12.0, 12.0));
                 magnifier(ui.painter(), glass, ui.visuals().widgets.inactive.fg_stroke.color);
                 let needle = menu.search.to_lowercase();
-                let shown: Vec<String> = items
+                let blank_shown = data.blanks && (needle.is_empty() || blank_label.to_lowercase().contains(&needle));
+                let shown: Vec<String> = data
+                    .items
                     .iter()
-                    .cloned()
-                    .chain(blanks.then(String::new))
-                    .filter(|value| {
-                        let label = if value.is_empty() { blank_label.as_str() } else { value.as_str() };
-                        needle.is_empty() || label.to_lowercase().contains(&needle)
-                    })
+                    .zip(&data.folded)
+                    .filter(|(_, folded)| needle.is_empty() || folded.contains(&needle))
+                    .map(|(value, _)| value.clone())
+                    .chain(blank_shown.then(String::new))
                     .collect();
                 ui.scope(|ui| {
                     compact(ui);
@@ -722,14 +746,15 @@ fn popup(ui: &mut Ui, id: &str, menu: &mut FilterMenu, items: &[String], blanks:
                         }
                     });
                 });
-                value_list(ui, kind, &shown, &blank_label, needle.is_empty(), &mut checked, &mut expanded, dates);
+                let tree = data.tree.as_ref().filter(|_| needle.is_empty());
+                value_list(ui, &shown, &blank_label, tree, &mut checked, &mut expanded);
                 ui.add_space(4.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.add_sized([74.0, 26.0], egui::Button::new(designllm_desktop_ui::i18n::tr("취소").as_ref())).clicked() {
                         *close = true;
                     }
                     if ui.add_sized([74.0, 26.0], egui::Button::new(designllm_desktop_ui::i18n::tr("확인").as_ref())).clicked() {
-                        *command = Some(values_command(column, &checked, &all));
+                        *command = Some(values_command(column, &checked, &data.all));
                     }
                 });
                 rows
@@ -929,16 +954,14 @@ fn top10_body(ui: &mut Ui, id: &str, column: u32, dialog: &mut Dialog) {
     });
 }
 
-/// The checklist under the search box: the date tree for dates while nothing is searched, else a flat list. Blank cells
-/// come last, labelled (필드 값 없음).
-fn value_list(ui: &mut Ui, kind: Kind, shown: &[String], blank_label: &str, tree: bool, checked: &mut BTreeSet<String>, expanded: &mut BTreeSet<String>, dates: &BTreeMap<String, String>) {
+/// The checklist under the search box: the date tree of a date column (`tree`, while nothing is searched), else a flat list.
+/// Blank cells come last, labelled (필드 값 없음).
+fn value_list(ui: &mut Ui, shown: &[String], blank_label: &str, tree: Option<&(DateTree, Vec<String>)>, checked: &mut BTreeSet<String>, expanded: &mut BTreeSet<String>) {
     let has_blank = shown.iter().any(|value| value.is_empty());
     egui::ScrollArea::vertical().max_height(LIST_HEIGHT).auto_shrink([false, false]).show(ui, |ui| {
         compact(ui);
-        if tree && kind == Kind::Date {
-            let values: Vec<String> = shown.iter().filter(|value| !value.is_empty()).cloned().collect();
-            let (years, others) = date_tree(&values, dates);
-            for (year, months) in &years {
+        if let Some((years, others)) = tree {
+            for (year, months) in years {
                 let days: Vec<String> = months.iter().flat_map(|(_, day_values)| day_values.iter().cloned()).collect();
                 let open = expanded.contains(year);
                 if tree_row(ui, 0.0, open, &year_label(year), &days, checked) {
@@ -958,7 +981,7 @@ fn value_list(ui: &mut Ui, kind: Kind, shown: &[String], blank_label: &str, tree
                     }
                 }
             }
-            for value in &others {
+            for value in others {
                 leaf(ui, 14.0, value, value, checked);
             }
         } else {
@@ -1158,6 +1181,56 @@ mod tests {
         assert_eq!(dialog_criteria(&dialog), None);
         let top = top10_dialog(Kind::Number);
         assert_eq!(dialog_criteria(&top), Some(FilterCriteria::Top10 { top: true, percent: false, value: 10.0 }));
+    }
+
+    #[test]
+    fn typed_dates_must_exist_in_their_month() {
+        assert_eq!(date_serial("2026-01-01"), Some(46_023.0));
+        assert_eq!(date_serial("2024-02-29"), Some(45_351.0), "a leap day");
+        for missing in ["2026-02-31", "2023-02-29", "2100-02-29", "2026-04-31", "2026-13-01", "2026-00-10", "99999999999999-01-01"] {
+            assert_eq!(date_serial(missing), None, "{missing}");
+        }
+    }
+
+    fn worksheet(cells: &[(&str, &str, &str, Option<f64>)], hidden: &[u32], filter: &str) -> Worksheet {
+        let cells: serde_json::Map<String, Value> = cells
+            .iter()
+            .map(|(address, display, kind, value)| {
+                let cell = json!({ "input": display, "display": display, "bold": false, "italic": false, "value_kind": kind, "numeric_value": value });
+                (address.to_string(), cell)
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "name": "S", "visible": true, "rows": 0, "columns": 0, "cells": cells, "merges": [], "column_widths": [],
+            "row_heights": {}, "hidden_rows": hidden,
+            "auto_filter": { "range": filter, "columns": [{ "column": 0, "criteria": { "kind": "values", "values": ["a"], "blanks": false } }] }
+        }))
+        .expect("a worksheet with the fields the test needs")
+    }
+
+    #[test]
+    fn a_column_is_read_once_into_values_kind_dates_and_header() {
+        let ws = worksheet(
+            &[("A1", "Day", "text", None), ("A2", "2026-01-02", "date", Some(46_024.0)), ("A3", "b", "text", None), ("A5", "2026-01-02", "date", Some(46_024.0))],
+            &[],
+            "A1:A5",
+        );
+        let data = ColumnData::read(&ws, (1, 0, 0, (2, 5)), 1);
+        assert_eq!(data.items, strs(&["2026-01-02", "b"]));
+        assert!(data.blanks, "A4 is blank");
+        assert_eq!(data.kind, Kind::Date);
+        assert_eq!(data.header, "Day");
+        assert_eq!(data.all, BTreeSet::from(["2026-01-02".to_owned(), "b".to_owned(), String::new()]));
+        assert_eq!(data.tree.as_ref().map(|(years, _)| years[0].0.as_str()), Some("2026"));
+    }
+
+    #[test]
+    fn the_status_counts_the_hidden_rows_of_the_range_only() {
+        let ws = worksheet(&[("A1", "h", "text", None)], &[0, 3, 4, 2_000_000], "A1:A1048576");
+        let text = status_text(&ws).expect("a criterion is applied");
+        assert!(text.contains("1048573") && text.contains("1048575"), "{text}");
+        let one_row = worksheet(&[("A1", "h", "text", None)], &[], "A1:A1");
+        assert!(status_text(&one_row).expect("a criterion is applied").contains('0'));
     }
 
     #[test]

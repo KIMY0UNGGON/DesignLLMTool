@@ -21,6 +21,29 @@ struct Materialized {
     source_hash: String,
 }
 
+const PLAY_TEMP_DIR_PREFIX: &str = "designllm-play-";
+
+/// The scratch folder of a playback file (`play_canvas`), when `path` is in one.
+fn play_dir_of(path: &Path) -> Option<&Path> {
+    path.parent().filter(|dir| dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(PLAY_TEMP_DIR_PREFIX)))
+}
+
+/// Removes the scratch folder of a playback file that will not be played (a refused export, a host that did not start).
+fn discard_play_files(path: &Path) {
+    if let Some(dir) = play_dir_of(path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Removes the scratch folder of a playback request that ends without playing (it was refused or canceled).
+pub(super) fn discard_pending_play_files(action: &PendingAction) {
+    match action {
+        PendingAction::PlayDryRun { request } => discard_play_files(Path::new(&request.target_path)),
+        PendingAction::PlayExport { path } => discard_play_files(path),
+        _ => {}
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PreviewState {
     artifact: Option<String>,
@@ -49,6 +72,8 @@ pub(super) struct PreviewState {
     page_area: Option<Rect>,
     responses: Option<Receiver<String>>,
     failure: Option<&'static str>,
+    /// Private per-run scratch directory created by `play_canvas()`, deleted when playback stops.
+    play_temp_dir: Option<PathBuf>,
     #[cfg(windows)]
     surface: Option<surface::Surface>,
     /// The host of the web board that was left for another document or the home screen (D2). It stays alive, hidden,
@@ -66,6 +91,8 @@ impl PreviewState {
 struct Parked {
     artifact: String,
     revision: u64,
+    /// The source hash of the frame the parked page shows (`PreviewState::shown`): edit reports name it.
+    shown: Option<String>,
     child: Option<Child>,
     responses: Option<Receiver<String>>,
     surface: Option<surface::Surface>,
@@ -97,6 +124,7 @@ fn restore_parked_web_host(state: &mut PreviewState, child: &mut Option<Child>, 
     state.artifact = Some(artifact.to_owned());
     state.revision = parked.revision;
     state.loaded_revision = parked.revision;
+    state.shown = parked.shown.take();
     state.has_loaded = true;
     state.due = None;
 }
@@ -116,7 +144,9 @@ impl DesktopApp {
         if active.kind != ArtifactKind::Canvas {
             return Err("캔버스만 재생할 수 있습니다".into());
         }
-        let path = std::env::temp_dir().join(format!("designllm-play-{}.html", active.id));
+        let dir = std::env::temp_dir().join(format!("{}{}{}", PLAY_TEMP_DIR_PREFIX, designllm_web_preview::process_tag(), new_id()));
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let path = dir.join("index.html");
         let request = ExportFileRequest {
             request_id: new_id(),
             dry_run: Some(true),
@@ -125,7 +155,13 @@ impl DesktopApp {
             overwrite: true,
             expected_target_hash: None,
         };
-        let params = serde_json::to_value(&request).map_err(|error| error.to_string())?;
+        let params = match serde_json::to_value(&request) {
+            Ok(params) => params,
+            Err(error) => {
+                discard_play_files(&path);
+                return Err(error.to_string());
+            }
+        };
         self.call("artifact.export", params, PendingAction::PlayDryRun { request });
         Ok(())
     }
@@ -152,12 +188,30 @@ impl DesktopApp {
         })
     }
 
+    /// Plays the exported file `path`. Its scratch folder is removed with the playback, or at once when the playback does not
+    /// start.
     pub(super) fn launch_canvas_playback(&mut self, path: &Path) -> DltResult<()> {
-        if self.smoke_output.is_some() || crate::dialogs::preview_refused() { return Ok(()); }
+        if self.smoke_output.is_some() || crate::dialogs::preview_refused() {
+            discard_play_files(path);
+            return Ok(());
+        }
+        match self.start_playback_host(path) {
+            Ok(child) => {
+                self.web_preview_child = Some(child);
+                self.web_preview_state.play_temp_dir = play_dir_of(path).map(Path::to_path_buf);
+                Ok(())
+            }
+            Err(error) => {
+                discard_play_files(path);
+                Err(error)
+            }
+        }
+    }
+
+    fn start_playback_host(&mut self, path: &Path) -> DltResult<Child> {
         let parent = self.parent_hwnd.ok_or_else(|| DltError::new(ErrorCode::Unavailable, "no desktop window"))?;
         self.stop_web_preview_child()?;
-        self.web_preview_child = Some(self.spawn_web_host(path, parent, None)?);
-        Ok(())
+        self.spawn_web_host(path, parent, None)
     }
 
     /// Stops every web host, the parked one included (app exit, playback).
@@ -178,6 +232,9 @@ impl DesktopApp {
             self.web_preview_child = None;
             let _ = std::fs::remove_file(preview_stderr_path());
         }
+        if let Some(dir) = self.web_preview_state.play_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
@@ -187,7 +244,12 @@ impl DesktopApp {
         if let Some(ticket) = self.web_preview_state.ticket.take() { self.pending.remove(&ticket); }
         let canceled: Vec<_> = self.pending.extract_if(|_, p| matches!(p.action,
             PendingAction::PlayDryRun { .. } | PendingAction::PlayExport { .. }))
-            .filter_map(|(_, p)| p.ui_run).collect();
+            .map(|(_, p)| {
+                discard_pending_play_files(&p.action);
+                p.ui_run
+            })
+            .flatten()
+            .collect();
         for run in canceled {
             self.complete_ui_run(&run.run_id, None, Some(DltError::new(ErrorCode::Canceled, "문서를 떠나 재생 요청이 취소되었습니다")));
         }
@@ -228,6 +290,7 @@ impl DesktopApp {
         let parked = Parked {
             artifact: state.artifact.take().unwrap_or_default(),
             revision: state.loaded_revision,
+            shown: state.shown.take(),
             child: self.web_preview_child.take(),
             responses: state.responses.take(),
             surface,

@@ -26,8 +26,7 @@ const UNKNOWN: &str = "#NAME?";
 
 /// Whether this module computes `name` (a function name, with or without the `_xlfn.` prefix).
 pub(crate) fn handles(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    matches!(upper.strip_prefix("_XLFN.").unwrap_or(upper.as_str()), "AGGREGATE" | "DOLLAR")
+    matches!(crate::xlfn::bare(name).to_ascii_uppercase().as_str(), "AGGREGATE" | "DOLLAR")
 }
 
 /// Recomputes the AGGREGATE and DOLLAR cells of `model`, the calculation copy, and leaves it evaluated.

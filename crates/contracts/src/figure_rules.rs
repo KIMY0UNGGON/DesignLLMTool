@@ -52,7 +52,7 @@ pub struct FigureOutputProfile {
 pub const FIGURE_OUTPUT_PROFILE_DISCLAIMER: &str = "사용자 선택 출력 프로필입니다. 특정 학회·저널의 최신 공식 규정을 보장하지 않습니다.";
 /// Okabe-Ito, colour-blind safe (the paper-figure guide names the same colours); the yellow is left out as too light for lines.
 const DEFAULT_PALETTE: [&str; 6] = ["#0072B2", "#D55E00", "#009E73", "#E69F00", "#CC79A7", "#56B4E9"];
-/// Near-black first, then Okabe-Ito, then a neutral grey: no stock framework colours (contracts `design_quality`).
+/// Near-black first, then Okabe-Ito, then a neutral grey: no stock framework colours (`designllm-quality`).
 const PRINT_PALETTE: [&str; 6] = ["#1C1C1C", "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#6B6B6B"];
 pub const FIGURE_OUTPUT_PROFILES: &[FigureOutputProfile] = &[
     FigureOutputProfile { id: "single_column", label: "단일 단 (85 × 65 mm)", width_mm: 85, height_mm: 65, width_emu: 85 * EMU_PER_MM, height_emu: 65 * EMU_PER_MM, font_size_emu: 8 * EMU_PER_PT, stroke_width_emu: EMU_PER_PT * 3 / 4, default_dpi: 300, palette: DEFAULT_PALETTE },
@@ -102,37 +102,11 @@ pub fn series_colors(fill: &str, count: usize) -> Vec<String> {
     out
 }
 
-/// A colour as the renderer reads it (designllm-render `paint::parse_color`): `#RGB`, `#RRGGBB`, `#RRGGBBAA`, its seven colour
-/// names, and an empty value, `none` or `transparent` for no paint (`Some(None)`). `None` when it reads none of these.
-fn painted(color: &str) -> Option<Option<(u8, u8, u8, u8)>> {
-    let v = color.trim();
-    if v.is_empty() || v.eq_ignore_ascii_case("none") || v.eq_ignore_ascii_case("transparent") {
-        return Some(None);
-    }
-    if let Some(hex) = v.strip_prefix('#') {
-        if hex.len() == 3 {
-            let digits: Option<Vec<u8>> = hex.chars().map(|c| c.to_digit(16).map(|d| (d * 17) as u8)).collect();
-            return digits.map(|d| Some((d[0], d[1], d[2], 255)));
-        }
-        return crate::design_quality::rgba(v).map(Some);
-    }
-    let named = match v.to_ascii_lowercase().as_str() {
-        "black" => (0, 0, 0),
-        "white" => (255, 255, 255),
-        "red" => (255, 0, 0),
-        "green" => (0, 128, 0),
-        "blue" => (0, 0, 255),
-        "gray" | "grey" => (128, 128, 128),
-        "yellow" => (255, 255, 0),
-        _ => return None,
-    };
-    Some(Some((named.0, named.1, named.2, 255)))
-}
-
-/// Whether two colours paint the same, read as the renderer reads them: `#F00`, `#ff0000`, `#FF0000FF` and `red` agree.
-/// Text the renderer cannot read is compared as text.
+/// Whether two colours paint the same, read as the renderer reads them (`crate::color::parse_paint`): `#F00`, `#ff0000`,
+/// `#FF0000FF` and `red` agree. Text the renderer cannot read is compared as text.
 pub fn same_colour(a: &str, b: &str) -> bool {
-    match (painted(a), painted(b)) {
+    use crate::color::parse_paint;
+    match (parse_paint(a), parse_paint(b)) {
         (Some(x), Some(y)) => x == y,
         _ => a.trim().eq_ignore_ascii_case(b.trim()),
     }

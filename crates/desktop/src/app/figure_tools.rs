@@ -677,13 +677,11 @@ fn pdf_import_on_its_way(request: &PendingRequest) -> bool {
 
 /// A request whose reply changes the open figure: a change set, an undo or redo, a cell edit, or an image or evidence
 /// commit. Changes are sent against the revision on screen, so a change sent meanwhile is refused against this one, or
-/// this one against it. The set mirrors `artifact_write_has_pending_edits` (ui_channel.rs), which is private there.
+/// this one against it. The methods are those that write a revision (`rpc::method_traits`), as in the save check
+/// (`artifact_write_has_pending_edits`, ui_channel.rs).
 fn figure_change_on_its_way(request: &PendingRequest) -> bool {
     request.apply.is_some()
-        || matches!(
-            request.method.as_str(),
-            "changes.apply" | "history.undo" | "history.redo" | "history.undo_change" | "figure.dataset.edit"
-        )
+        || crate::rpc::method_traits(&request.method).writes_revision
         || matches!(
             request.action,
             PendingAction::Apply

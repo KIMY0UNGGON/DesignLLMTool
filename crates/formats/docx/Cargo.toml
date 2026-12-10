@@ -8,6 +8,7 @@ description = "Native DOCX engine: package-preserving span edits, direct and nam
 
 [dependencies]
 designllm-contracts.workspace = true
+designllm-quality.workspace = true
 designllm-package.workspace = true
 designllm-flow.workspace = true
 designllm-drawingml-chart = { path = "../../drawingml-chart" }

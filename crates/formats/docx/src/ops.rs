@@ -2304,6 +2304,49 @@ mod design_link_readback_tests {
         }
     }
 
+    /// The officeDocument relationship may name any main document part (here `word/document2.xml`). An edit writes that
+    /// part and its own relationships part, a new list goes into a numbering part it relates, and the parts an edit may
+    /// change (the ones the preservation manifest leaves mutable) are named from it.
+    #[test]
+    fn a_main_document_part_with_another_name_is_edited_in_place() {
+        use crate::write::{mutable_parts, DOCUMENT_RELS_PART, MAIN_DOCUMENT_PART};
+        use designllm_contracts::{ParagraphFormat, ParagraphList, TextListKind};
+        let mut package = Package::open(&crate::template::blank_package(None, "Test").unwrap()).unwrap();
+        let body = r#"<w:p><w:r><w:t>One</w:t></w:r></w:p><w:p><w:r><w:t>Two</w:t></w:r></w:p>"#;
+        let xml = format!(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>{body}<w:sectPr><w:pgSz w:w="11906" w:h="16838"/></w:sectPr></w:body></w:document>"#);
+        let rels = package.part(DOCUMENT_RELS_PART).unwrap().to_vec();
+        package.remove_part(MAIN_DOCUMENT_PART).unwrap();
+        package.remove_part(DOCUMENT_RELS_PART).unwrap();
+        package.set_part("word/document2.xml", xml.into_bytes()).unwrap();
+        package.set_part("word/_rels/document2.xml.rels", rels).unwrap();
+        for part in ["_rels/.rels", "[Content_Types].xml"] {
+            let text = String::from_utf8(package.part(part).unwrap().to_vec()).unwrap();
+            package.set_part(part, text.replace("word/document.xml", "word/document2.xml").into_bytes()).unwrap();
+        }
+        let original = package.encode().unwrap();
+        let package = Package::open(&original).unwrap();
+        assert_eq!(
+            mutable_parts(&package, &main_document_part(&package).unwrap()).unwrap(),
+            ["word/document2.xml", "word/_rels/document2.xml.rels", "word/styles.xml", "word/numbering.xml", "[Content_Types].xml"]
+        );
+
+        let (mut state, styles) = read_model(&original);
+        let mut ids = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&state.document, |p| ids.push(p.id.clone()));
+        let bullet = ParagraphFormat { list: Some(ParagraphList { kind: TextListKind::Bullet, level: 0, marker: None }), ..ParagraphFormat::default() };
+        apply_operations(&mut state, &[Operation::SetParagraphFormat { paragraph_id: ids[0].clone(), format: bullet }], &styles, &NoAssets).unwrap();
+        let written = encode_package(&original, &state, &styles, &NoAssets).unwrap();
+        let saved = Package::open(&written).unwrap();
+        assert!(!saved.has_part(MAIN_DOCUMENT_PART) && !saved.has_part(DOCUMENT_RELS_PART), "no part is written under the default names");
+        let saved_rels = read_rels(&saved, "word/document2.xml").unwrap();
+        assert!(saved_rels.iter().any(|r| r.rel_type == crate::write::REL_NUMBERING && r.target == "numbering.xml"));
+        assert!(saved.has_part("word/numbering.xml"));
+        let (read_back, _) = read_model(&written);
+        let mut lists = Vec::new();
+        designllm_flow::tree::for_each_paragraph(&read_back.document, |p| lists.push(p.format.list.clone()));
+        assert_eq!(lists, [Some(ParagraphList { kind: TextListKind::Bullet, level: 0, marker: None }), None]);
+    }
+
     /// Lists and indents set by `SetParagraphFormat` read back as the model: a bullet with a right indent (its default
     /// left and hanging indents apply), a numbered list at level 1 with its own marker, then the list removed. The lists
     /// DesignLLMTool creates are defined in `word/numbering.xml`, which the package relates and types.

@@ -3,7 +3,7 @@
 //! (target/agile/x5/c/x14_truth.json and x14_truth2.json): the attributes and children come in Excel's order, and an x14 data
 //! bar has no `showValue` (the main part carries it).
 #[cfg(test)]
-use super::cond_format::hex_of_argb;
+use crate::color::hex_of_argb;
 use super::cond_format::{argb_of_hex, X14, XM};
 use super::*;
 use designllm_package::xml;

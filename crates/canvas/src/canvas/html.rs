@@ -18,7 +18,7 @@
 
 use super::layout::{absolute_default, effective, list_layout, Align, Eff, Mode, Sizing};
 use super::model;
-use crate::common::{base64_encode, css_px, escape_html, escape_text_with_breaks, percent, script_json};
+use crate::common::{base64_encode, css_px, css_string, escape_html, escape_text_with_breaks, hard_lines, percent, script_json};
 use designllm_contracts::{
     AlignSelf, AssetStore, CanvasDocument, CanvasTableSpan, Diagnostic, DltError, DltResult, ErrorCode, FillRule, Gradient, ImageFit, Interaction,
     Justify, LayoutSpec, Node, NodeKind, Page, PathCommand, PathSpec, Point, Rect, RenderProvider, StrokeCap, StrokeDash, StrokeJoin,
@@ -132,10 +132,6 @@ fn padding_css(pads: [i64; 4]) -> String {
     }
 }
 
-fn css_string(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
 fn font_weight(style: &Style) -> u16 {
     style.font_weight.unwrap_or(if style.bold { 700 } else { 400 })
 }
@@ -153,28 +149,18 @@ fn font_style(italic: bool) -> &'static str {
     if italic { "italic" } else { "normal" }
 }
 
-/// A colour with the opacity (thousandths) multiplied into its alpha. Opacity 1000 or none leaves the colour as written.
+/// A colour with the opacity (thousandths) multiplied into its alpha. Opacity 1000 or none leaves the colour as written,
+/// and so do no paint and text that is not a colour (`contracts::color::parse_paint`): every form the scene draws
+/// translucent (`#RGB` and the CSS names included) is translucent in the HTML too.
 fn paint(color: &str, opacity: Option<u32>) -> String {
     let Some(milli) = opacity.filter(|m| *m < 1000) else {
         return color.to_string();
     };
-    let Some(hex) = color.strip_prefix('#').filter(|h| h.is_ascii() && (h.len() == 6 || h.len() == 8)) else {
+    let Some(Some(c)) = designllm_contracts::color::parse_paint(color) else {
         return color.to_string();
     };
-    let channel = |at: usize| u8::from_str_radix(&hex[at..at + 2], 16).ok();
-    let (Some(r), Some(g), Some(b)) = (channel(0), channel(2), channel(4)) else {
-        return color.to_string();
-    };
-    let base_alpha = if hex.len() == 8 {
-        match channel(6) {
-            Some(a) => a,
-            None => return color.to_string(),
-        }
-    } else {
-        255
-    };
-    let alpha = (u32::from(base_alpha) * milli + 500) / 1000;
-    format!("rgba({r},{g},{b},{:.3})", f64::from(alpha) / 255.0)
+    let alpha = (u32::from(c.a) * milli + 500) / 1000;
+    format!("rgba({},{},{},{:.3})", c.r, c.g, c.b, f64::from(alpha) / 255.0)
 }
 
 /// Fill of a shape: a two-stop linear gradient when one is set, else the fill colour.
@@ -307,8 +293,10 @@ fn style_decls(style: &Style, kind: NodeKind, text: &str, image_fit: Option<Imag
     }
     if has_hangul(text) {
         // Hangul breaks only at spaces in the scene, so the browser must not break inside words either.
-        out.push_str("word-break:keep-all;overflow-wrap:anywhere;");
+        out.push_str("word-break:keep-all;");
     }
+    // The scene breaks a word that does not fit on a line by itself (Latin included) where it overflows.
+    out.push_str("overflow-wrap:anywhere;");
     if let Some(vertical) = style.vertical_align {
         let justify = match vertical {
             designllm_contracts::VerticalAlign::Top => "flex-start",
@@ -923,7 +911,7 @@ impl<'a> Exporter<'a> {
                     Some(kind) => {
                         let list_tag = match kind { TextListKind::Bullet => "ul", TextListKind::Numbered => "ol" };
                         let renderer = self.renderer.ok_or_else(|| DltError::unsupported("HTML list output requires the shared text renderer"))?;
-                        let paragraphs: Vec<&str> = node.text.split('\n').map(|paragraph| paragraph.strip_suffix('\r').unwrap_or(paragraph)).collect();
+                        let paragraphs: Vec<&str> = hard_lines(&node.text).collect();
                         let layout = list_layout(renderer, &node.style, Some(kind), paragraphs.len())?
                             .ok_or_else(|| DltError::invalid("list layout was not produced for a list text node"))?;
                         let marker_width = css_px(layout.marker_column_width);
@@ -1762,10 +1750,25 @@ mod tests {
     }
 
     #[test]
-    fn css_string_escapes_quotes_and_backslashes() {
-        assert_eq!(css_string("A\"B\\C"), "A\\\"B\\\\C");
+    fn a_hostile_font_family_cannot_close_the_style_element() {
+        let family = "X</style><img src=x onerror=alert(1)>";
+        let style = Style { font_family: family.into(), ..Style::default() };
+        assert!(model::validate_style(&style).is_ok(), "the family is an accepted style value");
+        let node = Node {
+            id: "t".into(), kind: NodeKind::Text, bounds: Rect { x: 0, y: 0, width: 100, height: 20 },
+            text: "hi".into(), style, asset: None, children: vec![], layout: None,
+            interactions: vec![], variants: Default::default(), ext: Default::default(),
+        };
+        let document = CanvasDocument {
+            pages: vec![Page { nodes: vec![node], ..Page::new("p", Size::slide()) }],
+            styles: Default::default(),
+            ..Default::default()
+        };
+        let html = String::from_utf8(export_html(&document, None, "hostile", &EmptyAssets, None).unwrap().bytes).unwrap();
+        assert_eq!(html.to_ascii_lowercase().matches("</style").count(), 1, "only the stylesheet's own end tag");
+        assert!(!html.contains("<img"), "{html}");
+        assert!(html.contains("font-family:\"X\\3C /style\\3E \\3C img src=x onerror=alert(1)\\3E \",sans-serif;"));
     }
-
     #[test]
     fn interval_conditions_cover_open_and_closed_ranges() {
         assert_eq!(interval_condition(0, None), None);
@@ -1784,6 +1787,9 @@ mod tests {
         assert_eq!(paint("#112233", Some(500)), "rgba(17,34,51,0.502)");
         assert_eq!(paint("#11223380", Some(500)), "rgba(17,34,51,0.251)");
         assert_eq!(paint("transparent", Some(500)), "transparent");
+        assert_eq!(paint("#123", Some(500)), "rgba(17,34,51,0.502)", "the short form is translucent too");
+        assert_eq!(paint("red", Some(500)), "rgba(255,0,0,0.502)");
+        assert_eq!(paint("#abc€", Some(500)), "#abc€");
     }
 
     #[test]
@@ -1792,6 +1798,8 @@ mod tests {
         assert!(!has_hangul("Hello 中文"));
         let plain = style_decls(&Style::default(), NodeKind::Text, "Hello", None);
         assert!(!plain.contains("keep-all"));
+        // The scene breaks an overlong Latin word too, so every text may wrap anywhere when nothing else fits.
+        assert!(plain.contains("overflow-wrap:anywhere;"), "{plain}");
         let korean = style_decls(&Style::default(), NodeKind::Text, "안녕", None);
         assert!(korean.contains("word-break:keep-all;overflow-wrap:anywhere;"));
     }

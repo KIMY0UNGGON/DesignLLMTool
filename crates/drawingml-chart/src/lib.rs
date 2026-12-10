@@ -8,7 +8,8 @@
 //! Supported: clustered and stacked bar and column charts (`c:barDir` `col` or `bar`), line charts with standard grouping,
 //! and pie and doughnut charts. Any other chart (scatter, area, bubble, radar, 3D, stock, combined, percent-stacked, log axis)
 //! is not parsed: [`parse`] returns `None`.
-//! Colours resolve through the theme's colour scheme with `lumMod` and `lumOff` (HSL). Text sizes and colours come from the
+//! Colours resolve through the theme's colour scheme with `lumMod`, `lumOff`, `tint` and `shade` (the shared DrawingML rule,
+//! `contracts::color::apply_drawingml_transforms`). Text sizes and colours come from the
 //! `txPr` of each element (title, axes, legend, data labels). Data labels show the value for clustered and stacked bars, lines
 //! and pies.
 //! Not drawn: tick marks, smoothed lines, per-point labels (`c:dLbl`), pie explosion, marker shapes other than a circle,
@@ -780,85 +781,26 @@ fn literal_colour(node: Node<'_, '_>) -> Option<String> {
 }
 
 fn normalise_hex(text: &str) -> Option<String> {
-    let digits = text.trim().trim_start_matches('#');
-    (digits.len() == 6 && digits.chars().all(|c| c.is_ascii_hexdigit())).then(|| format!("#{}", digits.to_ascii_uppercase()))
+    designllm_contracts::color::parse_rgb6_lenient(text).map(designllm_contracts::color::rgb_to_hex)
 }
 
-/// The colour of a colour element, with its `lumMod` and `lumOff` modifiers applied in HSL.
+/// The colour of a colour element, with its colour transforms (`lumMod`, `lumOff`, `tint`, `shade`) applied in document
+/// order by the one DrawingML rule shapes use too (`contracts::color::apply_drawingml_transforms`).
 fn colour_of(node: Node<'_, '_>, scheme: &Scheme) -> Option<String> {
+    use designllm_contracts::color::{apply_drawingml_transforms, parse_hex, rgb_to_hex, DRAWINGML_TRANSFORMS};
     let base = match node.tag_name().name() {
         "schemeClr" => scheme.colours.get(node.attribute("val")?)?.clone(),
         _ => literal_colour(node)?,
     };
-    let mut lum_mod = None;
-    let mut lum_off = None;
-    for modifier in elements(node) {
-        let amount = || modifier.attribute("val").and_then(|v| v.trim().parse::<f64>().ok()).map(|v| v / 100_000.0);
-        match modifier.tag_name().name() {
-            "lumMod" => lum_mod = amount(),
-            "lumOff" => lum_off = amount(),
-            _ => {}
-        }
-    }
-    if lum_mod.is_none() && lum_off.is_none() {
+    let transforms: Vec<(&str, f64)> = elements(node)
+        .into_iter()
+        .filter(|modifier| DRAWINGML_TRANSFORMS.contains(&modifier.tag_name().name()))
+        .filter_map(|modifier| Some((modifier.tag_name().name(), modifier.attribute("val")?.trim().parse::<f64>().ok()?)))
+        .collect();
+    if transforms.is_empty() {
         return Some(base);
     }
-    let (r, g, b) = rgb_of(&base)?;
-    let (hue, saturation, lightness) = hsl_of(r, g, b);
-    let lightness = (lightness * lum_mod.unwrap_or(1.0) + lum_off.unwrap_or(0.0)).clamp(0.0, 1.0);
-    let (r, g, b) = rgb_from_hsl(hue, saturation, lightness);
-    Some(hex_of(r, g, b))
-}
-
-fn rgb_of(hex: &str) -> Option<(f64, f64, f64)> {
-    let digits = hex.strip_prefix('#')?;
-    let channel = |range: std::ops::Range<usize>| digits.get(range).and_then(|s| u8::from_str_radix(s, 16).ok()).map(|v| f64::from(v) / 255.0);
-    Some((channel(0..2)?, channel(2..4)?, channel(4..6)?))
-}
-
-fn hex_of(r: f64, g: f64, b: f64) -> String {
-    let byte = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-    format!("#{:02X}{:02X}{:02X}", byte(r), byte(g), byte(b))
-}
-
-fn hsl_of(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let lightness = (max + min) / 2.0;
-    if max == min {
-        return (0.0, 0.0, lightness);
-    }
-    let delta = max - min;
-    let saturation = if lightness > 0.5 { delta / (2.0 - max - min) } else { delta / (max + min) };
-    let hue = if max == r {
-        (g - b) / delta + if g < b { 6.0 } else { 0.0 }
-    } else if max == g {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    };
-    (hue / 6.0, saturation, lightness)
-}
-
-fn rgb_from_hsl(hue: f64, saturation: f64, lightness: f64) -> (f64, f64, f64) {
-    if saturation == 0.0 {
-        return (lightness, lightness, lightness);
-    }
-    let q = if lightness < 0.5 { lightness * (1.0 + saturation) } else { lightness + saturation - lightness * saturation };
-    let p = 2.0 * lightness - q;
-    let channel = |t: f64| {
-        let t = t.rem_euclid(1.0);
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    (channel(hue + 1.0 / 3.0), channel(hue), channel(hue - 1.0 / 3.0))
+    Some(rgb_to_hex(apply_drawingml_transforms(parse_hex(&base)?.rgb(), transforms)))
 }
 
 /// The fill of a shape property node (`c:spPr`, `a:ln`, `c:dPt`'s `c:spPr`): a solid colour, no fill, or not given.
@@ -2202,6 +2144,11 @@ mod tests {
         assert_eq!(grey(text).as_deref(), Some("#595959"), "tx1 at 65% plus 35% is the Office text grey");
         let gridline = r#"<a:schemeClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="tx1"><a:lumMod val="15000"/><a:lumOff val="85000"/></a:schemeClr>"#;
         assert_eq!(grey(gridline).as_deref(), Some("#D9D9D9"));
+        // A shade darkens a chart colour as it darkens a shape (it used to be ignored here, so the two differed).
+        let shaded = r#"<a:srgbClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="4472C4"><a:shade val="50000"/></a:srgbClr>"#;
+        let expected = designllm_contracts::color::apply_drawingml_transforms([0x44, 0x72, 0xC4], [("shade", 50_000.0)]);
+        assert_eq!(grey(shaded), Some(designllm_contracts::color::rgb_to_hex(expected)));
+        assert_ne!(grey(shaded).as_deref(), Some("#4472C4"));
     }
 }
 

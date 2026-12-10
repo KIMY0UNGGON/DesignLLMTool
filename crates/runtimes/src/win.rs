@@ -2,12 +2,12 @@
 //! before the first instruction runs. A grandchild created by the runtime is in the same job, so
 //! terminating the job ends exactly the tree this attempt started. Nothing is found by name or by
 //! scanning all processes.
-
-#![cfg(windows)]
+//!
+//! Compiled on Windows only (`#[cfg(windows)] pub mod win` in the crate root).
 
 use std::ffi::c_void;
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -158,9 +158,10 @@ impl JobObject {
         self.handle.as_raw_handle() as HANDLE
     }
 
-    /// Adds a process to the job. Its children inherit membership.
-    pub fn assign(&self, process: HANDLE) -> io::Result<()> {
-        if unsafe { AssignProcessToJobObject(self.raw(), process) } == 0 {
+    /// Adds a process to the job. Its children inherit membership. The handle is borrowed, so it is open for the call
+    /// (it needs `PROCESS_SET_QUOTA` and `PROCESS_TERMINATE` access).
+    pub fn assign(&self, process: BorrowedHandle<'_>) -> io::Result<()> {
+        if unsafe { AssignProcessToJobObject(self.raw(), process.as_raw_handle() as HANDLE) } == 0 {
             return Err(last_error());
         }
         Ok(())
@@ -217,6 +218,11 @@ impl JobObject {
         let ids_ptr = unsafe { std::ptr::addr_of!((*list).ProcessIdList) } as *const usize;
         let ids = (0..count.min(CAPACITY)).map(|i| unsafe { *ids_ptr.add(i) } as u32).collect();
         Ok(ids)
+    }
+
+    /// True when `pid` is currently a member of this job object.
+    pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
+        Ok(self.process_ids()?.contains(&pid))
     }
 }
 
@@ -303,7 +309,7 @@ fn spawn_suspended(
             return Err(last_error());
         }
         let process = unsafe { OwnedHandle::from_raw_handle(process as RawHandle) };
-        job.assign(process.as_raw_handle() as HANDLE)?;
+        job.assign(process.as_handle())?;
         Ok(job)
     })();
     match attached {
@@ -319,6 +325,20 @@ fn spawn_suspended(
 /// Resumes the threads of a child that [`spawn_suspended_in_job`] started. From this call on, the child runs.
 pub fn resume_child(child: &Child) -> io::Result<()> {
     resume_threads_of(child.id()).map(|_| ())
+}
+
+/// Cross-platform counterpart to `unix::resume_child_in_job`: resumes `child` after its job is registered.
+pub fn resume_child_in_job(child: &Child, _job: &JobObject) -> io::Result<()> {
+    resume_child(child)
+}
+
+/// Checks whether `child` has exited; if so, terminates any remaining processes in `job`.
+pub fn try_wait_and_cleanup(child: &mut Child, job: &JobObject) -> io::Result<Option<std::process::ExitStatus>> {
+    let status = child.try_wait()?;
+    if status.is_some() {
+        let _ = job.terminate(0);
+    }
+    Ok(status)
 }
 
 /// Starts `program` suspended, assigns it to a new job, then resumes it. The child never runs outside

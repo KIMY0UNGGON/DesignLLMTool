@@ -588,14 +588,10 @@ fn set_database_name(pkg: &mut Package, sheet: usize, sheet_name: &str, bounds: 
         (existing, Some(bounds)) => {
             let text = xml::escape_text(&format!("{}!{}", tabs::quoted(sheet_name), absolute(bounds)?))?;
             let fragment = format!(r#"<definedName xmlns="{NS}" name="{DATABASE}" localSheetId="{sheet}" hidden="1">{text}</definedName>"#);
-            match (existing, names) {
-                (Some(node), _) => splices.push(xml::replace_element(&node.range(), &fragment)),
-                (None, Some(list)) => splices.push(xml::insert_child(&bytes, &list.range(), None, &fragment)?),
-                (None, None) => {
-                    let sheets = sheet::child(root, "sheets").ok_or_else(|| invalid("missing sheets"))?;
-                    splices.push(xml::insert_at(sheets.range().end, &format!(r#"<definedNames xmlns="{NS}">{fragment}</definedNames>"#)));
-                }
-            }
+            splices.push(match existing {
+                Some(node) => xml::replace_element(&node.range(), &fragment),
+                None => crate::names::insert_defined_name(&bytes, root, &fragment)?,
+            });
         }
     }
     if splices.is_empty() { return Ok(()); }
@@ -778,4 +774,28 @@ pub(super) fn register_tables(bytes: &[u8], workbook: &mut Workbook) -> DltResul
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first filter of a workbook that links other workbooks adds `definedNames` after `externalReferences`, where
+    /// CT_Workbook puts it (Excel refuses the file otherwise).
+    #[test]
+    fn a_new_filter_name_is_written_after_the_external_references() {
+        let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+        let book = String::from_utf8(pkg.part(BOOK).unwrap().to_vec()).unwrap();
+        let links = r#"</sheets><externalReferences><externalReference xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rId99"/></externalReferences>"#;
+        assert!(book.contains("</sheets>"));
+        pkg.set_part(BOOK, book.replacen("</sheets>", links, 1).into_bytes()).unwrap();
+        set_database_name(&mut pkg, 0, "Sheet1", Some(((1, 1), (3, 2)))).unwrap();
+        let bytes = pkg.part(BOOK).unwrap();
+        let doc = sheet::document(bytes).unwrap();
+        let order: Vec<&str> = doc.root_element().children().filter(Node::is_element).map(|n| n.tag_name().name()).collect();
+        let at = |name: &str| order.iter().position(|n| *n == name).unwrap_or_else(|| panic!("{name} in {order:?}"));
+        assert!(at("sheets") < at("externalReferences") && at("externalReferences") < at("definedNames"), "{order:?}");
+        let name = doc.descendants().find(|n| n.has_tag_name((NS, "definedName"))).unwrap();
+        assert_eq!(name.text(), Some("Sheet1!$A$1:$B$3"));
+    }
 }

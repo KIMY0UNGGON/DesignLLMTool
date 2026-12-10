@@ -220,8 +220,9 @@ fn copied(source: &Source, shift: i64, vertical: bool) -> DltResult<Out> {
 }
 
 /// The content `index` cells from the first source cell of a line (negative above or left of it). `series` makes a single
-/// number step (a merged unit, or one class of a mixed selection); otherwise one number is copied.
-fn content(line: &[Source], kind: AutoFillKind, series: bool, index: i64, vertical: bool) -> DltResult<Out> {
+/// number step (a merged unit, or one class of a mixed selection); otherwise one number is copied. `epoch` is the
+/// workbook's `sheet::date_system_offset`.
+fn content(line: &[Source], kind: AutoFillKind, series: bool, index: i64, vertical: bool, epoch: f64) -> DltResult<Out> {
     let n = line.len() as i64;
     let p = index.rem_euclid(n);
     let shift = index - p;
@@ -235,13 +236,13 @@ fn content(line: &[Source], kind: AutoFillKind, series: bool, index: i64, vertic
         let k = members.iter().position(|&q| q as i64 == p).unwrap_or(0) as i64;
         let group = index.div_euclid(n) * members.len() as i64 + k;
         let sub: Vec<Source> = members.iter().map(|&q| line[q].clone()).collect();
-        return content(&sub, kind, true, group, vertical);
+        return content(&sub, kind, true, group, vertical, epoch);
     }
     if kind == AutoFillKind::Copy || classes.contains(&0) || classes.contains(&3) {
         return copied(&line[p as usize], shift, vertical);
     }
     if classes.contains(&1) {
-        return Ok(numeric(line, kind, series, index));
+        return Ok(numeric(line, kind, series, index, epoch));
     }
     match text(line, index) {
         Some(out) => Ok(out),
@@ -249,7 +250,7 @@ fn content(line: &[Source], kind: AutoFillKind, series: bool, index: i64, vertic
     }
 }
 
-fn numeric(line: &[Source], kind: AutoFillKind, series: bool, index: i64) -> Out {
+fn numeric(line: &[Source], kind: AutoFillKind, series: bool, index: i64, epoch: f64) -> Out {
     let values: Vec<f64> = line.iter().map(|source| match source {
         Source::Number { value, .. } => *value,
         _ => 0.0,
@@ -258,7 +259,9 @@ fn numeric(line: &[Source], kind: AutoFillKind, series: bool, index: i64) -> Out
     let dates = line.iter().all(|source| matches!(source, Source::Number { date: true, .. }));
     let dated = matches!(kind, AutoFillKind::Default | AutoFillKind::Series | AutoFillKind::Days | AutoFillKind::Weekdays | AutoFillKind::Months | AutoFillKind::Years);
     if dates && dated {
-        return Out::Number(date_series(&values, kind, index));
+        // The calendar arithmetic counts days in the 1900 date system.
+        let days: Vec<f64> = values.iter().map(|value| value + epoch).collect();
+        return Out::Number(date_series(&days, kind, index) - epoch);
     }
     if n == 1 && kind == AutoFillKind::Default && !series {
         return Out::Number(values[0]);
@@ -422,6 +425,7 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, source: Bounds, desti
         }
     }
     let model = read_model(&pkg.encode()?)?;
+    let epoch = sheet::date_system_offset(pkg)?;
     let sheet_id = sheet_index as u32;
     let source_at = |pos: Pos| -> DltResult<Source> {
         if let Some(formula) = entries.get(&pos).and_then(|entry| entry.formula.clone()) {
@@ -472,7 +476,7 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, source: Bounds, desti
                 }
                 let index = i64::from((top - src_lo) / unit);
                 let origin_top = src_lo + (index.rem_euclid(count) as i32) * unit;
-                let out = if kind == AutoFillKind::Formats { Out::Empty } else { content(&sources, effective, true, index, vertical)? };
+                let out = if kind == AutoFillKind::Formats { Out::Empty } else { content(&sources, effective, true, index, vertical, epoch)? };
                 for t in 0..unit {
                     let pos = at_pos(line, top + t);
                     let origin = style_of(at_pos(line, origin_top + t));
@@ -492,7 +496,7 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, source: Bounds, desti
             let index = i64::from(at - src_lo);
             let pos = at_pos(line, at);
             let origin = style_of(at_pos(line, src_lo + index.rem_euclid(count) as i32));
-            let out = if kind == AutoFillKind::Formats { Out::Empty } else { content(&sources, effective, false, index, vertical)? };
+            let out = if kind == AutoFillKind::Formats { Out::Empty } else { content(&sources, effective, false, index, vertical, epoch)? };
             updates.insert(pos, fill_cell(kind, &entries, pos, &origin, &out)?);
         }
     }
@@ -560,4 +564,37 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, source: Bounds, desti
     }
     pkg.set_part(&part, xml::apply_checked(&bytes, edits)?)?;
     Ok(BTreeSet::from([format!("{}!{}:{}", sheet_index + 1, address((dr1, dc1)), address((dr2, dc2)))]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Month and weekday series count calendar days in the workbook's own date system. In a 1904 workbook 43860 is
+    /// 2024-01-31 (45322 in the 1900 system), so a month series gives 2024-02-29 and 2024-03-31.
+    #[test]
+    fn date_series_follow_the_1904_date_system() {
+        let fill = |date1904: bool, start: f64, kind: AutoFillKind| -> Vec<f64> {
+            let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+            if date1904 {
+                let book = String::from_utf8(pkg.part("xl/workbook.xml").unwrap().to_vec()).unwrap();
+                let book = if book.contains("<workbookPr") { book.replacen("<workbookPr", r#"<workbookPr date1904="1""#, 1) } else { book.replacen("<sheets>", r#"<workbookPr date1904="1"/><sheets>"#, 1) };
+                pkg.set_part("xl/workbook.xml", book.into_bytes()).unwrap();
+                assert_eq!(sheet::date_system_offset(&pkg).unwrap(), 1462.0);
+            }
+            let part = sheet::parts(&pkg).unwrap().remove(0);
+            let bytes = sheet::set_cell(&pkg, &part, "A1", 1, 1, &start.to_string()).unwrap();
+            pkg.set_part(&part, bytes).unwrap();
+            style::format(&mut pkg, &part, style::target("1!A1").unwrap().1, Some("yyyy-mm-dd"), None).unwrap();
+            apply(&mut pkg, 0, ((1, 1), (1, 1)), ((1, 1), (3, 1)), kind).unwrap();
+            let doc = sheet::document(pkg.part(&part).unwrap()).unwrap();
+            let value = |r: &str| doc.descendants().find(|n| n.attribute("r") == Some(r)).and_then(|c| sheet::child(c, "v")).and_then(|v| v.text()).unwrap().parse().unwrap();
+            vec![value("A2"), value("A3")]
+        };
+        assert_eq!(fill(false, 45322.0, AutoFillKind::Months), [45351.0, 45382.0]);
+        assert_eq!(fill(true, 43860.0, AutoFillKind::Months), [43889.0, 43920.0]);
+        // 2024-02-02 is a Friday: the next weekdays are Monday 5 and Tuesday 6 February.
+        assert_eq!(fill(false, 45324.0, AutoFillKind::Weekdays), [45327.0, 45328.0]);
+        assert_eq!(fill(true, 43862.0, AutoFillKind::Weekdays), [43865.0, 43866.0]);
+    }
 }

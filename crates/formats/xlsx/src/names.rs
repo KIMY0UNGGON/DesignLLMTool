@@ -128,18 +128,22 @@ pub(crate) fn add(package: &mut Package, name: &str, scope: Option<u32>, refers_
     let updated = {
         let bytes = package.part(BOOK)?;
         let book = sheet::document(bytes)?;
-        let root = book.root_element();
-        let edit = match root.children().find(|n| n.is_element() && n.tag_name().name() == "definedNames") {
-            Some(defined) => xml::insert_child(bytes, &defined.range(), None, &text)?,
-            None => {
-                let before = root.children().find(|n| n.is_element() && AFTER_DEFINED.contains(&n.tag_name().name())).map(|n| n.range().start);
-                xml::insert_child(bytes, &root.range(), before, &format!(r#"<definedNames xmlns="{NS}">{text}</definedNames>"#))?
-            }
-        };
-        xml::apply_checked(bytes, vec![edit])?
+        xml::apply_checked(bytes, vec![insert_defined_name(bytes, book.root_element(), &text)?])?
     };
     package.set_part(BOOK, updated)?;
     Ok(())
+}
+
+/// The edit that adds the `definedName` element `fragment` to the workbook part `bytes` (whose root is `root`): at the end
+/// of its `definedNames`, or in a new `definedNames` at its place in the CT_Workbook order.
+pub(crate) fn insert_defined_name(bytes: &[u8], root: roxmltree::Node<'_, '_>, fragment: &str) -> DltResult<xml::Splice> {
+    match root.children().find(|n| n.is_element() && n.tag_name().name() == "definedNames") {
+        Some(defined) => xml::insert_child(bytes, &defined.range(), None, fragment),
+        None => {
+            let before = root.children().find(|n| n.is_element() && AFTER_DEFINED.contains(&n.tag_name().name())).map(|n| n.range().start);
+            xml::insert_child(bytes, &root.range(), before, &format!(r#"<definedNames xmlns="{NS}">{fragment}</definedNames>"#))
+        }
+    }
 }
 
 /// Changes the name `name` in `scope`. A new name is renamed everywhere: in the formulas of every sheet and in the other
@@ -287,20 +291,12 @@ pub(crate) fn name_from_label(label: &str) -> Option<String> {
     valid(&name).ok().map(|_| name)
 }
 
-/// The sheet name as a formula writes it: quoted when it has a space or a character a formula cannot use bare.
-fn sheet_reference(sheet: &str) -> String {
-    if sheet.chars().all(|c| c.is_alphanumeric() || c == '_') && !sheet.is_empty() {
-        sheet.to_owned()
-    } else {
-        format!("'{}'", sheet.replace('\'', "''"))
-    }
-}
 
 /// 선택 영역에서 만들기: one workbook name per label, referring to the cells the label names. `flags` are top row,
 /// left column, bottom row and right column. A name that exists is replaced.
 pub(crate) fn from_selection(package: &mut Package, model: &Model, sheet_index: usize, sheet_name: &str, range: &str, flags: [bool; 4]) -> DltResult<()> {
     let ((r1, c1), (r2, c2)) = sheet::bounds(range)?;
-    let sheet_ref = sheet_reference(sheet_name);
+    let sheet_ref = crate::tabs::quoted(sheet_name);
     // Only text cells are labels: a number, a boolean or an empty cell makes no name.
     let label = |r: i32, c: i32| -> DltResult<Option<String>> {
         Ok(match model.get_cell_value_by_index(sheet_index as u32, r, c).map_err(invalid)? {
@@ -634,7 +630,7 @@ fn bound_formulas(names: &[DefinedName], sheets: &[String]) -> Vec<Option<String
                         match local {
                             Some(sheet) => {
                                 changed = true;
-                                text.push_str(&format!("{}!{raw}", sheet_reference(sheet)));
+                                text.push_str(&format!("{}!{raw}", crate::tabs::quoted(sheet)));
                             }
                             None => text.push_str(&raw),
                         }
@@ -655,14 +651,15 @@ fn bound_formulas(names: &[DefinedName], sheets: &[String]) -> Vec<Option<String
 pub(crate) fn stored_formula(package: &Package, model: &Model<'_>, active: usize, refers_to: &str) -> DltResult<String> {
     let sheet = model.get_worksheets_properties().get(active).map(|p| p.name.clone()).ok_or_else(|| invalid("unknown worksheet"))?;
     let locals: Vec<String> = list(package)?.into_iter().filter(|n| n.scope == Some(active as u32)).map(|n| n.name).collect();
-    Ok(qualify(refers_to, &sheet, &|name| locals.iter().any(|local| local.eq_ignore_ascii_case(name))))
+    let qualified = qualify(refers_to, &sheet, &|name| locals.iter().any(|local| local.eq_ignore_ascii_case(name)));
+    Ok(crate::xlfn::with_prefixes(&qualified))
 }
 
 /// `text` with the sheet qualifier on each reference that has none (see `stored_formula`). `has_local` tells whether the sheet has a
 /// local name of the given name. A reference that is already qualified is copied as written.
 fn qualify(text: &str, sheet: &str, has_local: &dyn Fn(&str) -> bool) -> String {
     let chars: Vec<char> = text.chars().collect();
-    let prefix = format!("{}!", sheet_reference(sheet));
+    let prefix = format!("{}!", crate::tabs::quoted(sheet));
     let mut out = String::new();
     // True right after a cell reference, while only `:` has come since: the cell after the `:` is the end of the same range.
     let mut after_cell = false;

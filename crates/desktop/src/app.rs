@@ -101,6 +101,7 @@ mod figure_close;
 mod figure_r07;
 mod drafts;
 mod apply;
+mod busy_guard;
 mod close_guard;
 mod doc_tree;
 mod drag;
@@ -115,6 +116,7 @@ pub(crate) use host_link::HostStarter;
 mod image_edit;
 mod inline_cell_nav;
 mod inline_text;
+#[cfg(test)] mod inline_text_session_tests;
 mod nudge_keys;
 mod jobs;
 mod messages;
@@ -734,99 +736,47 @@ impl DesktopApp {
             return None;
         }
         ui_test_input::pin_ui_test_request(self.ui_test.as_ref(), method, &mut params);
-        let window_commit = matches!(method, "artifact.create" | "changes.apply" | "design_themes.apply" | "design_system.publish" | "design_system.set"
-            | "figure.dataset.edit" | "proposal.apply" | "history.undo" | "history.redo" | "history.undo_change" | "job.start")
+        let traits = crate::rpc::method_traits(method);
+        let window_commit = traits.window_commit
             .then(|| params.get("request_id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| format!("ticket:{}", self.next_ticket)));
         if window_commit.as_deref().is_some_and(|id| !self.require_window_commit_capacity(id)) { return None; }
-        let mut image_replacement_cancelled = false;
-        let replacement = self.pending_image_replacement.as_ref()
-            .filter(|pending| self.active.as_ref().is_some_and(|active| active.id == pending.intent.artifact_id))
-            .map(|pending| (pending.intent.token.clone(), pending.intent.node_id.clone(), pending.stage));
-        let competing_method = matches!(method,
-            "changes.apply" | "design_themes.apply" | "history.undo" | "history.redo" | "history.undo_change"
-                | "job.start" | "job.resume" | "design_system.publish" | "design_system.set" | "proposal.apply"
-        );
+        let competing_method = traits.competing;
+        // A change to an artifact that a video insertion, an image replacement or a crop is applied to, or a reservation of the
+        // edited node, is not sent (busy_guard.rs). Only the edit's own commit goes.
         let call_artifact_id = params.get("artifact_id").and_then(Value::as_str)
             .or_else(|| self.active.as_ref().map(|active| active.id.as_str()));
-        let video_applying = self.video_insert.as_ref()
-            .filter(|pending| pending.stage == VideoInsertStage::Applying
-                && call_artifact_id == Some(pending.intent.artifact_id.as_str()))
-            .map(|pending| pending.intent.token.clone());
-        if let Some(token) = video_applying.filter(|_| competing_method) {
-            let own_video_apply = method == "changes.apply"
-                && matches!(&action, PendingAction::VideoInsertApply { token: action_token } if action_token == &token);
-            if !own_video_apply {
-                let error = DltError::new(ErrorCode::TargetBusy, "a video insertion is being applied to this artifact");
-                if let Some(run) = self.run_context.as_mut() {
-                    run.mutation_attempted = true;
-                    if run.await_rpc_reply { run.enqueue_error = Some(error); }
-                }
-                self.set_error("동영상 노드를 추가하는 동안 같은 작업물의 다른 변경을 잠시 보류합니다".into());
-                return None;
+        let busy = call_artifact_id.and_then(|artifact_id| self.competing_target(artifact_id, &action))
+            .filter(|busy| competing_method || method == "targets.reserve" && busy.reserved_by(&params));
+        if let Some(busy) = busy {
+            if let Some(run) = self.run_context.as_mut() {
+                run.mutation_attempted = true;
+                if run.await_rpc_reply { run.enqueue_error = Some(busy.error()); }
             }
+            self.set_error(busy.request_refusal().into());
+            return None;
         }
-        if let Some((token, _, stage)) = replacement.filter(|(_, target_node_id, _)| {
-            competing_method || method == "targets.reserve" && params.get("node_ids").and_then(Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(target_node_id.as_str())))
-        }) {
-            let own_replacement_apply = method == "changes.apply"
-                && matches!(&action, PendingAction::ImageReplacementApply { token: action_token } if action_token == &token);
-            match stage {
-                ImageReplacementStage::Importing => {
-                    self.pending_image_replacement = None;
-                    image_replacement_cancelled = true;
-                }
-                ImageReplacementStage::Applying if !own_replacement_apply => {
-                    if let Some(run) = self.run_context.as_mut() {
-                        run.mutation_attempted = true;
-                        if run.await_rpc_reply {
-                            run.enqueue_error = Some(DltError::new(
-                                ErrorCode::TargetBusy,
-                                "an image replacement is being applied to this artifact",
-                            ));
-                        }
-                    }
-                    self.set_error("이미지 교체를 적용하는 동안 같은 작업물의 다른 변경을 잠시 보류합니다".into());
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        let crop_applying = self.image_crop_editor.as_ref()
-            .filter(|editor| editor.stage == ImageCropStage::Applying
-                && self.active.as_ref().is_some_and(|active| active.id == editor.intent.artifact_id))
-            .map(|editor| (editor.intent.token.clone(), editor.intent.node_id.clone()));
-        if let Some((token, _)) = crop_applying.filter(|(_, target_node_id)| {
-            competing_method || method == "targets.reserve" && params.get("node_ids").and_then(Value::as_array)
-                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(target_node_id.as_str())))
-        }) {
-            let own_crop_apply = method == "changes.apply"
-                && matches!(&action, PendingAction::ImageCropApply { token: action_token } if action_token == &token);
-            if !own_crop_apply {
-                if let Some(run) = self.run_context.as_mut() {
-                    run.mutation_attempted = true;
-                    if run.await_rpc_reply {
-                        run.enqueue_error = Some(DltError::new(ErrorCode::TargetBusy, "an image crop is being applied to this artifact"));
-                    }
-                }
-                self.set_error("이미지 자르기를 적용하는 동안 같은 작업물의 다른 변경은 보내지 않습니다".into());
-                return None;
-            }
+        // Another change or a reservation of the node gives up an image replacement still importing its picture.
+        let image_replacement_cancelled = self.pending_image_replacement.as_ref().is_some_and(|pending| {
+            pending.stage == ImageReplacementStage::Importing
+                && self.active.as_ref().is_some_and(|active| active.id == pending.intent.artifact_id)
+                && (competing_method || method == "targets.reserve" && busy_guard::reserves_node(&params, &pending.intent.node_id))
+        });
+        if image_replacement_cancelled {
+            self.pending_image_replacement = None;
         }
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         let ui_run_rpc = self.run_context.as_ref().is_some_and(|run| {
             run.await_rpc_reply
-                && (matches!(method, "changes.apply" | "design_themes.apply" | "history.undo" | "history.redo" | "history.undo_change" | "proposal.apply")
+                && (traits.ui_run
                     || (method == "selection.set"
                         && matches!(run.command_id.as_str(), "select.next" | "select.previous" | "layer.find.next" | "layer.find.previous"))
                     || (method == "artifact.save" && run.command_id == "file.save")
                     || (method == "artifact.export" && matches!(run.command_id.as_str(), "file.export" | "file.export_selection"))
                     || (method == "artifact.open" && run.command_id == "nav.open_file")
                     || (method == "artifact.create" && matches!(run.command_id.as_str(), "home.create" | "home.use_template"))
-                    || method == "figure.dataset.edit" || action.prepares_figure_change()
-                    || (method == "job.cancel" && run.command_id == "ai.cancel")
-                    || matches!(method, "design_system.list" | "design_system.publish" | "design_system.set"))
+                    || action.prepares_figure_change()
+                    || (method == "job.cancel" && run.command_id == "ai.cancel"))
         });
         if ui_run_rpc {
             if let Some(run) = self.run_context.as_mut() {
@@ -858,50 +808,18 @@ impl DesktopApp {
                 if let Some(test) = self.ui_test.as_mut() {
                     test.perf.sent(ticket, method, in_flight);
                 }
-                let scoped = matches!(
-                    method,
-                    "context.read"
-                        | "artifact.inspect"
-                        | "render.get"
-                        | "render.hit_test"
-                        | "view.transform.set"
-                        | "selection.set"
-                        | "changes.apply"
-                        | "design_themes.apply"
-                        | "proposal.apply"
-                        | "history.undo"
-                        | "history.redo"
-                        | "history.undo_change"
-                        | "design_system.publish"
-                        | "design_system.set"
-                        | "artifact.save"
-                        | "artifact.export"
-                        | "job.start"
-                        | "job.get"
-                        | "job.cancel"
-                        | "job.resume"
-                        | "targets.reserve"
-                        | "targets.list"
-                        | "web.materialize"
-                        | "figure.dataset.edit"
-                        | "asset.import"
-                        | "asset.lookup"
-                        | "source.import_csv"
-                        | "source.extract_pdf"
-                );
                 let external_source_read = matches!(&action, PendingAction::DesignSystemSource { .. });
-                let job_scoped = matches!(method, "job.get" | "job.cancel" | "job.resume");
                 let artifact_id = if external_source_read {
                     None
-                } else if job_scoped {
+                } else if traits.job_scoped() {
                     self.job.as_ref().map(|job| job.artifact_id.clone())
-                } else if scoped {
+                } else if traits.scoped {
                     self.active.as_ref().map(|item| item.id.clone())
                 } else {
                     None
                 };
                 // A save and a GUI export carry their own artifact id and revision: they finish when another document is shown.
-                let require_active = scoped && !job_scoped && !external_source_read
+                let require_active = traits.require_active && !external_source_read
                     && !matches!(&action, PendingAction::Save { .. } | PendingAction::ExportDryRun | PendingAction::Export);
                 let ui_run = self.run_context.as_ref().filter(|_| ui_run_rpc).cloned().map(Box::new);
                 if matches!(action, PendingAction::StartJob | PendingAction::FigureAiJob { .. } | PendingAction::FigureAiImport { .. }) {
@@ -1077,6 +995,12 @@ impl eframe::App for DesktopApp {
         if self.text_target.as_ref().is_none_or(|target| !target.editable()) {
             return;
         }
+        // Only the focused editor's caret is a selection: unfocused, the adapter would answer a caret at the end of the
+        // text (or where an earlier edit left it) and collapse the outline's or find's selection to it, and the closed
+        // editor's last layout would take the board's clicks.
+        if !ctx.memory(|memory| memory.has_focus(self.text_editor_id)) {
+            return;
+        }
         let Some(range) = self.text_adapter.raw_input_hook(
             ctx,
             input,
@@ -1096,13 +1020,13 @@ impl eframe::App for DesktopApp {
                 end: range.end,
             }),
         };
-        let already_sent = self.context.as_ref().is_some_and(|context| {
-            context.selection.text_range.as_ref().is_some_and(|current| {
-                current.paragraph_id == paragraph_id.as_str()
-                    && current.start == range.start
-                    && current.end == range.end
-            })
+        let holds_range = |selection: &Selection| selection.text_range.as_ref().is_some_and(|current| {
+            current.paragraph_id == paragraph_id.as_str() && current.start == range.start && current.end == range.end
         });
+        // The host's selection, or the one this window last asked for (`local_selection`) while its answer is on the way: either
+        // way the same range is not sent again on every frame.
+        let already_sent = self.context.as_ref().is_some_and(|context| holds_range(&context.selection))
+            || self.local_selection.as_ref().is_some_and(holds_range);
         if !already_sent {
             self.set_selection(desired);
         }

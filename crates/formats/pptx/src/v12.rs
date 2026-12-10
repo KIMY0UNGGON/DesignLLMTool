@@ -44,15 +44,10 @@ pub fn opacity_of(value: Option<u32>, node_id: &str) -> DltResult<u32> {
 /// `#RRGGBB` or `#RRGGBBAA`: the colour with six digits, and its own alpha (255 when absent).
 fn split_colour(color: &str, node_id: &str) -> DltResult<(String, u32)> {
     let body = color.strip_prefix('#').unwrap_or("");
-    let hex = body.bytes().all(|b| b.is_ascii_hexdigit());
-    match body.len() {
-        6 if hex => Ok((format!("#{body}"), 255)),
-        8 if hex => {
-            let alpha = u32::from_str_radix(&body[6..], 16)
-                .map_err(|_| DltError::invalid(format!("{node_id}: colour {color:?} has a bad alpha")))?;
-            Ok((format!("#{}", &body[..6]), alpha))
-        }
-        _ => Err(DltError::invalid(format!("{node_id}: colour {color:?} must be #RRGGBB or #RRGGBBAA"))),
+    // Six or eight ASCII hex digits once parsed, so the slice is on a character boundary.
+    match designllm_contracts::color::parse_hex_digits(body).filter(|_| matches!(body.len(), 6 | 8)) {
+        Some(parsed) => Ok((format!("#{}", &body[..6]), u32::from(parsed.a))),
+        None => Err(DltError::invalid(format!("{node_id}: colour {color:?} must be #RRGGBB or #RRGGBBAA"))),
     }
 }
 

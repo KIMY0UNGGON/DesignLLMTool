@@ -105,6 +105,10 @@ fn a1(row: i32, column: i32) -> String {
 
 /// Column letters to a one-based column number (`A` is 1, `XFD` is 16384).
 fn column_number(letters: &str) -> Option<i32> {
+    // XFD has three letters; a longer text is no column (and would overflow the sum).
+    if letters.len() > 3 {
+        return None;
+    }
     let mut n = 0i32;
     for c in letters.chars() {
         if !c.is_ascii_alphabetic() {
@@ -634,6 +638,15 @@ mod tests {
         }
         model.evaluate();
         model
+    }
+
+    /// A cell text with more column letters than XFD is refused (it used to overflow the column sum and panic).
+    #[test]
+    fn long_column_letters_are_not_a_cell() {
+        assert_eq!(parse_a1("XFD1048576"), Some((1_048_576, 16_384)));
+        assert_eq!(parse_a1("XFE1"), None);
+        assert_eq!(parse_a1(&format!("{}1", "Z".repeat(40))), None);
+        assert!(step_of(&mut book(&[]), &format!("{}1", "Z".repeat(40)), 0).is_err());
     }
 
     /// A query on a fresh copy of the workbook: `step` overwrites the formula cell of the copy it runs on.

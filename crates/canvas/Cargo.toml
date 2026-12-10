@@ -13,6 +13,7 @@ publish = false
 # localized family name of a face. The flow engine already depends on it for the same reason.
 [dependencies]
 designllm-contracts.workspace = true
+designllm-quality.workspace = true
 designllm-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true

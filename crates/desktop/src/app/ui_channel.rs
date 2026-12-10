@@ -5,7 +5,7 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -444,7 +444,7 @@ impl DesktopApp {
         self.pending.values().any(|pending| {
             pending.artifact_id.as_deref() == Some(artifact_id)
                 && (pending.apply.is_some()
-                    || matches!(pending.method.as_str(), "changes.apply" | "history.undo" | "history.redo" | "history.undo_change" | "figure.dataset.edit" | "proposal.apply")
+                    || crate::rpc::method_traits(&pending.method).writes_revision
                     || matches!(
                         &pending.action,
                         PendingAction::ImageAsset { .. }
@@ -1051,8 +1051,7 @@ impl DesktopApp {
         let Err(error) = result else {
             return;
         };
-        let transport = error.code == ErrorCode::HostNotRunning || (error.code == ErrorCode::Io && error.retryable);
-        if transport && sends < EXPORT_COMPLETION_ATTEMPTS {
+        if transport_failed(error) && sends < EXPORT_COMPLETION_ATTEMPTS {
             self.export_reports_waiting.push((params, sends));
         }
     }
@@ -1106,19 +1105,14 @@ impl DesktopApp {
         let [width, height] = image.size;
         let path: PathBuf = std::env::temp_dir().join(format!("designllm-ui-{run_id}.png"));
         if save_screenshot(&path, image).is_err() {
-            self.complete_ui_run(&run_id, None, Some(DltError::new(ErrorCode::Io, "화면을 PNG로 저장하지 못했습니다")));
+            // A partly written file is not left behind either.
+            self.fail_ui_asset(&run_id, &path, DltError::new(ErrorCode::Io, "화면을 PNG로 저장하지 못했습니다"));
             return;
         }
-        self.call(
-            "asset.import",
-            json!({ "path": path.to_string_lossy(), "mime": "image/png" }),
-            PendingAction::UiAsset {
-                run_id,
-                width: width as u32,
-                height: height as u32,
-                path,
-            },
-        );
+        let action = PendingAction::UiAsset { run_id: run_id.clone(), width: width as u32, height: height as u32, path: path.clone() };
+        if self.call("asset.import", json!({ "path": path.to_string_lossy(), "mime": "image/png" }), action).is_none() {
+            self.fail_ui_asset(&run_id, &path, DltError::new(ErrorCode::Unavailable, "화면 자산을 가져오지 못했습니다"));
+        }
     }
 
     /// The reply of `asset.import` for a screenshot: the run completes with the asset.
@@ -1131,6 +1125,26 @@ impl DesktopApp {
                 None,
             ),
             Err(_) => self.complete_ui_run(&run_id, None, Some(DltError::new(ErrorCode::IntegrityError, "화면 자산을 읽지 못했습니다"))),
+        }
+    }
+
+    /// A screenshot whose import brought no asset (never sent, or refused): its PNG is removed and its run fails with `error`.
+    pub(super) fn fail_ui_asset(&mut self, run_id: &str, path: &Path, error: DltError) {
+        let _ = std::fs::remove_file(path);
+        self.complete_ui_run(run_id, None, Some(error));
+    }
+
+    /// The import of a screenshot answered after the window moved to another document. The capture shows the window as it was
+    /// when the run asked for it, and the asset belongs to the workspace, so the run ends as it would have: with the asset, or
+    /// with the refusal. Either way the PNG is removed. Other requests are left alone.
+    pub(super) fn answer_offscreen_ui_asset(&mut self, action: &PendingAction, result: &Result<crate::rpc::RpcPayload, DltError>) {
+        let PendingAction::UiAsset { run_id, width, height, path } = action else {
+            return;
+        };
+        match result {
+            Ok(crate::rpc::RpcPayload::Json(value)) => self.finish_ui_asset(run_id.clone(), *width, *height, path.clone(), value.clone()),
+            Ok(_) => self.fail_ui_asset(run_id, path, DltError::new(ErrorCode::IntegrityError, "화면 자산을 읽지 못했습니다")),
+            Err(error) => self.fail_ui_asset(run_id, path, error.clone()),
         }
     }
 
@@ -1147,6 +1161,13 @@ impl DesktopApp {
             }
         }
     }
+}
+
+/// Whether a request failed on its way rather than at the host: the host not running, or the pipe's own IO failure (the bridge
+/// marks those retryable; an IO error the host reports about a file is not). The host did not answer, so the same request may
+/// be sent again later.
+pub(super) fn transport_failed(error: &DltError) -> bool {
+    error.code == ErrorCode::HostNotRunning || (error.code == ErrorCode::Io && error.retryable)
 }
 
 fn same_selection(left: &Selection, right: &Selection) -> bool {
@@ -1424,15 +1445,6 @@ mod tests {
         assert_eq!(document.visual_review.map(|review| review.state), Some(designllm_contracts::VisualReviewState::Approved), "the user's undo");
         let redo = agent_history(revision);
         assert!(review_refused(history_refusal(host.workspace().history_preview("history.redo", &redo, None).expect("preview"))), "an agent's redo");
-    }
-
-    /// The review gate's values are the figure engine's (49w; to move to contracts::figure_rules once contracts can change).
-    #[test]
-    fn the_review_gate_names_the_figure_engine_values() {
-        use designllm_bridge::review_gate::{REVIEWED, USER_PROVIDED, VISUAL_REVIEW_ID};
-        assert!(designllm_figures::evidence::REVIEW_STATES.contains(&REVIEWED));
-        assert!(designllm_figures::evidence::REVIEW_STATES.contains(&USER_PROVIDED));
-        assert_eq!(VISUAL_REVIEW_ID, designllm_figures::layout::VISUAL_REVIEW_ID);
     }
 
     #[test]
@@ -2012,6 +2024,37 @@ mod tests {
         replies.send(RpcReply { ticket, result: Err(refused) }).expect("the window listens");
         app.process_replies(&eframe::egui::Context::default());
         assert!(!app.ui.take_agent_commit(ticket), "the refused commit's ticket is gone");
+    }
+
+    /// A screenshot whose import is refused, or answered after the window moved to another document, leaves no PNG behind and
+    /// still ends its run.
+    #[test]
+    fn a_screenshot_import_that_is_refused_or_answered_elsewhere_removes_its_png_and_ends_the_run() {
+        use crate::app::test_support::Harness;
+        use eframe::egui::{Color32, ColorImage};
+        let refused = designllm_contracts::DltError::new(designllm_contracts::ErrorCode::StorageFailure, "disk full");
+        for (moved_on, answer) in [(false, Err(refused.clone())), (true, Err(refused)), (true, Ok(json!({ "sha256": "abc", "mime": "image/png", "bytes": 10 })))] {
+            let mut harness = Harness::new();
+            harness.open_document("canvas", 1);
+            harness.app.ui.token = Some("tok".into());
+            let run_id = format!("shot-{}", new_id());
+            harness.app.ui.screenshot_runs.push_back(run_id.clone());
+            harness.app.finish_screenshot(&ColorImage::filled([4, 3], Color32::WHITE));
+            let sent = harness.sent();
+            let import = sent.iter().find(|item| item.1 == "asset.import").expect("the frame is imported");
+            let png = std::path::PathBuf::from(import.2["path"].as_str().expect("the PNG path"));
+            assert!(png.exists(), "the PNG waits for its import");
+            if moved_on {
+                harness.app.active = None;
+            }
+            let succeeded = answer.is_ok();
+            harness.answer(&sent, "asset.import", answer);
+            assert!(!png.exists(), "the PNG is removed (moved on: {moved_on}, imported: {succeeded})");
+            let done: Vec<_> = harness.sent().into_iter().filter(|item| item.1 == "ui.command.complete").map(|item| item.2).collect();
+            assert_eq!(done.len(), 1, "the run ends: {done:?}");
+            assert_eq!(done[0]["run_id"], run_id.as_str());
+            assert_eq!(done[0]["error"].is_null(), succeeded, "{done:?}");
+        }
     }
 }
 

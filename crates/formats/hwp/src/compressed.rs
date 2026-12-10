@@ -26,10 +26,19 @@ pub(crate) fn compress(plain: &[u8]) -> io::Result<Vec<u8>> {
 
 /// The uncompressed data of a stored stream, and the bytes after its deflate data.
 pub(crate) fn split(raw: &[u8]) -> io::Result<(Vec<u8>, &[u8])> {
+    let limit = crate::inspect::MAX_HWP_STREAM_INFLATED;
     let mut decoder = DeflateDecoder::new(raw);
     let mut plain = Vec::new();
-    decoder.read_to_end(&mut plain)?;
-    let used = decoder.total_in() as usize;
+    decoder.by_ref().take(limit.saturating_add(1)).read_to_end(&mut plain)?;
+    if plain.len() as u64 > limit {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed HWP stream exceeds size limit"));
+    }
+    if plain.len() as u64 >= 1024 * 1024
+        && u128::from(plain.len() as u64) > u128::from((raw.len() as u64).max(1)) * u128::from(crate::inspect::MAX_HWP_RATIO)
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "compressed HWP stream exceeds maximum compression ratio"));
+    }
+    let used = (decoder.total_in() as usize).min(raw.len());
     Ok((plain, &raw[used..]))
 }
 
@@ -38,7 +47,7 @@ pub(crate) fn split(raw: &[u8]) -> io::Result<(Vec<u8>, &[u8])> {
 pub(crate) fn add_trailers(file: Vec<u8>) -> io::Result<Vec<u8>> {
     let mut cfb = cfb::CompoundFile::open(Cursor::new(file))?;
     let mut header = Vec::new();
-    cfb.open_stream("/FileHeader")?.read_to_end(&mut header)?;
+    cfb.open_stream("/FileHeader")?.take(1024).read_to_end(&mut header)?;
     // FileHeader flags (4 bytes at offset 36, little-endian): bit 0 is set for compressed sections.
     if !header.get(36).is_some_and(|flags| flags & 1 != 0) {
         return Ok(cfb.into_inner().into_inner());
@@ -53,7 +62,11 @@ pub(crate) fn add_trailers(file: Vec<u8>) -> io::Result<Vec<u8>> {
         .collect();
     for path in paths {
         let mut raw = Vec::new();
-        cfb.open_stream(&path)?.read_to_end(&mut raw)?;
+        let raw_cap = crate::inspect::MAX_HWP_RAW_TOTAL;
+        cfb.open_stream(&path)?.take(raw_cap.saturating_add(1)).read_to_end(&mut raw)?;
+        if raw.len() as u64 > raw_cap {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HWP stream exceeds raw size limit"));
+        }
         let (plain, rest) = split(&raw)?;
         if !rest.is_empty() {
             continue;

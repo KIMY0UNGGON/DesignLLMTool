@@ -121,23 +121,61 @@ pub(crate) fn sk_stroke(style: &Style, width_px: f32, px_per_emu: f32) -> Stroke
     Stroke { width: width_px, line_cap: sk_cap(style.stroke_cap), line_join: sk_join(style.stroke_join), dash, ..Stroke::default() }
 }
 
+/// Handle length, per unit of radius, of the cubic that draws a quarter circle.
+pub(crate) const KAPPA: f32 = 0.552_284_8;
+
+/// Receiver of path segments. The shape outlines below are written once and drawn into tiny-skia paths (PNG) and PDF
+/// content streams alike.
+pub(crate) trait PathSink {
+    fn move_to(&mut self, x: f32, y: f32);
+    fn line_to(&mut self, x: f32, y: f32);
+    fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32);
+    fn close(&mut self);
+}
+
+impl PathSink for PathBuilder {
+    fn move_to(&mut self, x: f32, y: f32) { PathBuilder::move_to(self, x, y); }
+    fn line_to(&mut self, x: f32, y: f32) { PathBuilder::line_to(self, x, y); }
+    fn cubic_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) { PathBuilder::cubic_to(self, x1, y1, x2, y2, x, y); }
+    fn close(&mut self) { PathBuilder::close(self); }
+}
+
+/// Outline of the rectangle (`x`, `y`, `w`, `h`) with quarter-circle corners of radius `r`. The caller keeps `r` within
+/// half the shorter side.
+pub(crate) fn rounded_rect_outline(s: &mut impl PathSink, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let c = KAPPA * r;
+    s.move_to(x + r, y);
+    s.line_to(x + w - r, y);
+    s.cubic_to(x + w - r + c, y, x + w, y + r - c, x + w, y + r);
+    s.line_to(x + w, y + h - r);
+    s.cubic_to(x + w, y + h - r + c, x + w - r + c, y + h, x + w - r, y + h);
+    s.line_to(x + r, y + h);
+    s.cubic_to(x + r - c, y + h, x, y + h - r + c, x, y + h - r);
+    s.line_to(x, y + r);
+    s.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
+    s.close();
+}
+
+/// Outline of the ellipse inscribed in (`x`, `y`, `w`, `h`): four cubic quarter arcs from the end of the positive x axis.
+pub(crate) fn ellipse_outline(s: &mut impl PathSink, x: f32, y: f32, w: f32, h: f32) {
+    let (rx, ry) = (w / 2.0, h / 2.0);
+    let (cx, cy) = (x + rx, y + ry);
+    let (ox, oy) = (rx * KAPPA, ry * KAPPA);
+    s.move_to(cx + rx, cy);
+    s.cubic_to(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry);
+    s.cubic_to(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
+    s.cubic_to(cx - rx, cy - oy, cx - ox, cy - ry, cx, cy - ry);
+    s.cubic_to(cx + ox, cy - ry, cx + rx, cy - oy, cx + rx, cy);
+    s.close();
+}
+
 /// Rounded rectangle (or rectangle when `r` is 0) path in device units.
 pub(crate) fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
     let (w, h) = (w.max(0.01), h.max(0.01));
     let r = r.clamp(0.0, w.min(h) / 2.0);
     if r <= 0.0 { return Some(PathBuilder::from_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?)); }
-    let c = 0.552_284_8 * r;
     let mut pb = PathBuilder::new();
-    pb.move_to(x + r, y);
-    pb.line_to(x + w - r, y);
-    pb.cubic_to(x + w - r + c, y, x + w, y + r - c, x + w, y + r);
-    pb.line_to(x + w, y + h - r);
-    pb.cubic_to(x + w, y + h - r + c, x + w - r + c, y + h, x + w - r, y + h);
-    pb.line_to(x + r, y + h);
-    pb.cubic_to(x + r - c, y + h, x, y + h - r + c, x, y + h - r);
-    pb.line_to(x, y + r);
-    pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
-    pb.close();
+    rounded_rect_outline(&mut pb, x, y, w, h, r);
     pb.finish()
 }
 
@@ -246,12 +284,40 @@ pub(crate) fn gaussian_blur(data: &mut [u8], w: usize, h: usize, sigma: f64) {
     }
 }
 
-/// A CSS outer shadow as an alpha raster in page pixels: (left, top, width, height, alpha). The shape
-/// (`shape` builds the box path at an offset with an extra outset) is spread, offset and blurred, then
-/// cut out where the box itself is (CSS draws outer shadows outside the border box only). Only what
-/// can reach `visible` (left, top, right, bottom in page pixels) is computed.
-pub(crate) fn shadow_alpha(shadow: &Shadow, k: f32, visible: (f32, f32, f32, f32), shape: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>, alpha: u8) -> Option<(i32, i32, u32, u32, Vec<u8>)> {
-    let sigma = (shadow_sigma(shadow.blur) * f64::from(k)) as f32;
+/// Most pixels a shadow is blurred at. A shadow whose layer is larger is computed at a reduced resolution, so its cost
+/// stays bounded and it is still drawn.
+const MAX_SHADOW_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// A shadow's alpha raster. Its pixel (i, j) covers the `scale` × `scale` page pixels from (x0 + i·scale, y0 + j·scale), so
+/// the raster spans `width · scale` × `height · scale` page pixels. `scale` is 1 unless the shadow was too large to blur
+/// at page resolution.
+#[derive(Debug)]
+pub(crate) struct ShadowRaster {
+    pub x0: i32,
+    pub y0: i32,
+    pub width: u32,
+    pub height: u32,
+    pub scale: u32,
+    pub alpha: Vec<u8>,
+}
+
+/// The smallest whole factor that brings a `w` × `h` layer within `MAX_SHADOW_PIXELS` (1 for a layer within it).
+fn shadow_scale(w: u32, h: u32) -> u32 {
+    let mut scale = 1u32;
+    while u64::from(w.div_ceil(scale)) * u64::from(h.div_ceil(scale)) > MAX_SHADOW_PIXELS {
+        scale += 1;
+    }
+    scale
+}
+
+/// A CSS outer shadow as an alpha raster in page pixels. The shape (`shape` builds the box path at an
+/// offset with an extra outset) is spread, offset and blurred, then cut out where the box itself is (CSS
+/// draws outer shadows outside the border box only). Only what can reach `visible` (left, top, right,
+/// bottom in page pixels) is computed. A layer larger than `MAX_SHADOW_PIXELS` is computed at a reduced
+/// resolution (`ShadowRaster::scale`): the shadow is softer at the box edge but is not dropped.
+pub(crate) fn shadow_alpha(shadow: &Shadow, k: f32, visible: (f32, f32, f32, f32), shape: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>, alpha: u8) -> Option<ShadowRaster> {
+    const MAX_SHADOW_SIGMA: f32 = 128.0;
+    let sigma = ((shadow_sigma(shadow.blur) * f64::from(k)) as f32).clamp(0.0, MAX_SHADOW_SIGMA);
     let spread = shadow.spread as f32 * k;
     let (dx, dy) = (shadow.x as f32 * k, shadow.y as f32 * k);
     let caster = shape(dx, dy, spread)?;
@@ -265,34 +331,55 @@ pub(crate) fn shadow_alpha(shadow: &Shadow, k: f32, visible: (f32, f32, f32, f32
     let (x1, y1) = ((b.right() + pad).min(visible.2 + pad).ceil() as i32, (b.bottom() + pad).min(visible.3 + pad).ceil() as i32);
     if x1 <= x0 || y1 <= y0 { return None; }
     let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+    let scale = shadow_scale(w, h);
+    let (w, h) = (w.div_ceil(scale), h.div_ceil(scale));
     let mut layer = Pixmap::new(w, h)?;
     let mut white = Paint::default();
     white.set_color_rgba8(0, 0, 0, 255);
     white.anti_alias = true;
-    let to_layer = Transform::from_translate(-x0 as f32, -y0 as f32);
+    // Page pixels to layer pixels: the layer origin moves to (0, 0), then the reduction (1 at page resolution).
+    let f = 1.0 / scale as f32;
+    let to_layer = Transform::from_row(f, 0.0, 0.0, f, -x0 as f32 * f, -y0 as f32 * f);
     layer.fill_path(&caster, &white, FillRule::Winding, to_layer, None);
     let mut a: Vec<u8> = layer.pixels().iter().map(|p| p.alpha()).collect();
-    gaussian_blur(&mut a, w as usize, h as usize, f64::from(sigma));
+    gaussian_blur(&mut a, w as usize, h as usize, f64::from(sigma * f));
     let mut hole = Pixmap::new(w, h)?;
     hole.fill_path(&box_path, &white, FillRule::Winding, to_layer, None);
     for (v, p) in a.iter_mut().zip(hole.pixels()) {
         let outside = 255 - u16::from(p.alpha());
         *v = ((u32::from(*v) * u32::from(outside) * u32::from(alpha) + 255 * 255 / 2) / (255 * 255)) as u8;
     }
-    Some((x0, y0, w, h, a))
+    Some(ShadowRaster { x0, y0, width: w, height: h, scale, alpha: a })
 }
 
-/// Source-over a solid colour through an alpha raster placed at (x0, y0).
-pub(crate) fn composite(pm: &mut Pixmap, x0: i32, y0: i32, w: u32, h: u32, alpha: &[u8], c: Rgba) {
+/// Source-over a solid colour through a shadow raster whose origin is the pixmap pixel (x0, y0). A reduced raster is
+/// read back bilinearly, one sample per pixmap pixel.
+pub(crate) fn composite(pm: &mut Pixmap, x0: i32, y0: i32, shadow: &ShadowRaster, c: Rgba) {
+    let (w, h, scale) = (shadow.width, shadow.height, shadow.scale.max(1));
+    let alpha = &shadow.alpha;
+    let at = |i: u32, j: u32| f32::from(alpha[(j * w + i) as usize]);
+    // Sample position of pixmap offset `d` in raster pixels: the two neighbours and the weight of the second.
+    let sample = |d: u32, len: u32| {
+        let u = ((d as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (len - 1) as f32);
+        let i0 = u.floor() as u32;
+        (i0, (i0 + 1).min(len - 1), u - i0 as f32)
+    };
+    let alpha_at = |xx: u32, yy: u32| -> u32 {
+        if scale == 1 { return u32::from(alpha[(yy * w + xx) as usize]); }
+        let ((i0, i1, fx), (j0, j1, fy)) = (sample(xx, w), sample(yy, h));
+        let top = at(i0, j0) + (at(i1, j0) - at(i0, j0)) * fx;
+        let bottom = at(i0, j1) + (at(i1, j1) - at(i0, j1)) * fx;
+        (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u32
+    };
     let (pw, ph) = (pm.width() as i32, pm.height() as i32);
     let data = pm.data_mut();
-    for yy in 0..h as i32 {
+    for yy in 0..(h * scale) as i32 {
         let y = y0 + yy;
         if y < 0 || y >= ph { continue; }
-        for xx in 0..w as i32 {
+        for xx in 0..(w * scale) as i32 {
             let x = x0 + xx;
             if x < 0 || x >= pw { continue; }
-            let a = u32::from(alpha[(yy as u32 * w + xx as u32) as usize]);
+            let a = alpha_at(xx as u32, yy as u32);
             if a == 0 { continue; }
             let i = ((y * pw + x) * 4) as usize;
             let inv = 255 - a;
@@ -302,6 +389,47 @@ pub(crate) fn composite(pm: &mut Pixmap, x0: i32, y0: i32, w: u32, h: u32, alpha
             }
             data[i + 3] = (a + (u32::from(data[i + 3]) * inv + 127) / 255).min(255) as u8;
         }
+    }
+}
+
+#[cfg(test)]
+mod shadow_tests {
+    use super::*;
+
+    /// A `side` px square at (`x`, `y`) as a shadow shape: moved by (dx, dy) and grown by `out` on every side.
+    fn square(x: f32, y: f32, side: f32) -> impl Fn(f32, f32, f32) -> Option<tiny_skia::Path> {
+        move |dx, dy, out| Some(PathBuilder::from_rect(tiny_skia::Rect::from_xywh(x + dx - out, y + dy - out, side + 2.0 * out, side + 2.0 * out)?))
+    }
+
+    #[test]
+    fn a_shadow_larger_than_the_pixel_budget_is_reduced_not_dropped() {
+        // A 4800 px box (k = 1 px per EMU) whose shadow layer is 4814 px square, about 23 million pixels.
+        let shadow = Shadow { x: 10, y: 10, blur: 4, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None };
+        let raster = shadow_alpha(&shadow, 1.0, (0.0, 0.0, 5000.0, 5000.0), &square(100.0, 100.0, 4800.0), 255).expect("the shadow is drawn");
+        assert_eq!(raster.scale, 2);
+        assert!(u64::from(raster.width) * u64::from(raster.height) <= MAX_SHADOW_PIXELS);
+        assert_eq!(raster.alpha.len(), (raster.width * raster.height) as usize);
+        let at = |px: i32, py: i32| raster.alpha[((py - raster.y0) / 2 * raster.width as i32 + (px - raster.x0) / 2) as usize];
+        assert!(at(4905, 2500) > 128, "past the right edge of the box, inside the offset shadow");
+        assert_eq!(at(2500, 2500), 0, "under the box the shadow is cut out");
+        assert!(at(4916, 2500) < 32, "the blur fades past the shadow's edge");
+    }
+
+    #[test]
+    fn a_shadow_within_the_budget_keeps_page_resolution() {
+        let shadow = Shadow { x: 10, y: 10, blur: 4, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None };
+        let raster = shadow_alpha(&shadow, 1.0, (0.0, 0.0, 500.0, 500.0), &square(100.0, 100.0, 200.0), 255).unwrap();
+        assert_eq!((raster.x0, raster.y0, raster.width, raster.height, raster.scale), (103, 103, 214, 214, 1));
+    }
+
+    #[test]
+    fn a_reduced_shadow_is_read_back_bilinearly() {
+        let mut pm = Pixmap::new(4, 1).unwrap();
+        let raster = ShadowRaster { x0: 0, y0: 0, width: 2, height: 1, scale: 2, alpha: vec![0, 255] };
+        composite(&mut pm, 0, 0, &raster, Rgba { r: 0, g: 0, b: 0, a: 255 });
+        let alphas: Vec<u8> = pm.pixels().iter().map(|p| p.alpha()).collect();
+        // Pixel centres fall at -0.25, 0.25, 0.75 and 1.25 raster pixels; the ends clamp to the edge pixels.
+        assert_eq!(alphas, vec![0, 64, 191, 255]);
     }
 }
 

@@ -3,7 +3,12 @@
     Registers DesignLLMTool as an MCP server for the AI coding clients installed on this PC.
 
 .DESCRIPTION
-    Uses release\DesignLLMTool-0.1.3-mcp-win-x64\DesignLLMTool.exe in this repository, checks that it starts, and registers
+    Uses release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe in this repository. The executable is not kept in git:
+    when it is missing, the script downloads DesignLLMTool-0.1.4-mcp-win-x64.zip from the GitHub release v0.1.4 (the folder
+    in DESIGNLLM_RELEASE_URL, or https://github.com/<owner>/<repo>/releases/download/v0.1.4 for the GitHub repository
+    this clone came from), checks it against the release's .sha256 file, refuses an archive with paths outside the package
+    folder, and unpacks it there. A private repository's release is fetched with the GitHub CLI (gh) when it is signed in.
+    It then checks that the executable starts, and registers
     it as the MCP server "designllm" with Claude Code, Codex CLI and AGY when they are installed. An existing "designllm"
     server that runs another package of this clone (release\DesignLLMTool-*-mcp-*\DesignLLMTool.exe or
     target\package\DesignLLMTool-*-mcp-*\DesignLLMTool.exe, such as the previous version after "git pull") with the same
@@ -53,28 +58,122 @@ if ($env:OS -ne "Windows_NT" -or -not [Environment]::Is64BitOperatingSystem) {
 }
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-# The documented package first; any other build under release only when that one is missing.
-$packaged = Join-Path $root "release\DesignLLMTool-0.1.3-mcp-win-x64\DesignLLMTool.exe"
-if (Test-Path -LiteralPath $packaged) {
-    $exePath = $packaged
-} else {
-    $exe = Get-ChildItem -Path (Join-Path $root "release") -Recurse -Filter "DesignLLMTool.exe" -ErrorAction SilentlyContinue |
-        Sort-Object FullName | Select-Object -First 1
-    if (-not $exe) {
-        throw "release\DesignLLMTool-0.1.3-mcp-win-x64\DesignLLMTool.exe was not found. Clone the whole repository: git clone https://github.com/KIMY0UNGGON/DesignLLMTool.git"
-    }
-    $exePath = $exe.FullName
+$packaged = Join-Path $root "release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe"
+$packageDir = Split-Path -Parent $packaged
+$packageName = Split-Path -Leaf $packageDir
+$releaseTag = "v" + ($packageName -replace '^DesignLLMTool-(.+)-mcp-win-x64$', '$1')
+
+# owner/repo of the GitHub repository this clone came from (its "origin" remote), or the public repository.
+function Get-ReleaseRepo {
+    $url = ""
+    try { $url = (& git -C $root remote get-url origin 2>$null | Select-Object -First 1) } catch { $url = "" }
+    $match = [regex]::Match("$url", '^(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$')
+    if ($match.Success) { return $match.Groups[1].Value }
+    return "KIMY0UNGGON/DesignLLMTool"
 }
 
+# Downloads the release package into $packageDir: the .zip and its .sha256 over HTTPS (or with a signed-in gh for a private
+# repository), the SHA-256 check, and a check that every entry lies inside the package folder before anything is unpacked.
+# Returns $true when the executable is in place.
+function Install-ReleasePackage {
+    $repo = Get-ReleaseRepo
+    $releaseUrl = if ($env:DESIGNLLM_RELEASE_URL) { $env:DESIGNLLM_RELEASE_URL.TrimEnd('/') } else { "https://github.com/$repo/releases/download/$releaseTag" }
+    if (-not $releaseUrl.StartsWith("https://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        Write-Warning "refusing non-HTTPS download URL: $releaseUrl"
+        return $false
+    }
+    $zipName = "$packageName.zip"
+    $staging = Join-Path (Join-Path $root "release") (".install-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $staging -Force | Out-Null
+    try {
+        $zip = Join-Path $staging $zipName
+        $sum = "$zip.sha256"
+        $fetched = $false
+        try {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+            Write-Host "Downloading $releaseUrl/$zipName..."
+            $previousProgress = $ProgressPreference
+            $ProgressPreference = "SilentlyContinue"
+            try {
+                Invoke-WebRequest -UseBasicParsing -Uri "$releaseUrl/$zipName" -OutFile $zip
+                Invoke-WebRequest -UseBasicParsing -Uri "$releaseUrl/$zipName.sha256" -OutFile $sum
+            } finally { $ProgressPreference = $previousProgress }
+            $fetched = $true
+        } catch {
+            Write-Warning "could not download $zipName from $releaseUrl ($($_.Exception.Message))."
+        }
+        if (-not $fetched -and -not $env:DESIGNLLM_RELEASE_URL) {
+            $gh = Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($gh) {
+                Write-Host "Trying the GitHub CLI: gh release download $releaseTag -R $repo"
+                # gh writes progress to stderr, which Windows PowerShell would turn into errors under -ErrorAction Stop.
+                $previous = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    $output = & $gh.Source release download $releaseTag -R $repo -p $zipName -p "$zipName.sha256" -D $staging --clobber 2>&1 | ForEach-Object { "$_" }
+                    $code = $LASTEXITCODE
+                } finally { $ErrorActionPreference = $previous }
+                $fetched = ($code -eq 0) -and (Test-Path -LiteralPath $zip) -and (Test-Path -LiteralPath $sum)
+                if (-not $fetched) { Write-Warning ("gh could not download the package: " + (@($output) -join ' ')) }
+            }
+        }
+        if (-not $fetched) { return $false }
+
+        $expected = ((Get-Content -LiteralPath $sum -Raw) -split '\s+' | Where-Object { $_ } | Select-Object -First 1)
+        $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+        if (-not $expected -or -not [string]::Equals($expected, $actual, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Warning "the downloaded package does not match its SHA-256 ($actual, expected $expected)."
+            return $false
+        }
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $unpacked = Join-Path $staging "unpacked"
+        $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            foreach ($entry in $archive.Entries) {
+                $name = $entry.FullName -replace '\\', '/'
+                $parts = @($name -split '/')
+                if (-not $name.StartsWith("$packageName/", [System.StringComparison]::Ordinal) -or ($parts -contains "..") -or ($name -match ':')) {
+                    Write-Warning "the downloaded package holds a path outside $packageName/: $($entry.FullName)"
+                    return $false
+                }
+            }
+        } finally { $archive.Dispose() }
+        [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
+        $source = Join-Path $unpacked $packageName
+        if (-not (Test-Path -LiteralPath (Join-Path $source "DesignLLMTool.exe") -PathType Leaf)) {
+            Write-Warning "the downloaded package has no DesignLLMTool.exe."
+            return $false
+        }
+        New-Item -ItemType Directory -Path $packageDir -Force | Out-Null
+        Copy-Item -Path (Join-Path $source "*") -Destination $packageDir -Recurse -Force
+        return (Test-Path -LiteralPath $packaged -PathType Leaf)
+    } finally {
+        Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+$exePath = $packaged
 $preview = $DryRun -or $Client -eq "print"
+if (-not (Test-Path -LiteralPath $packaged -PathType Leaf)) {
+    if ($preview) {
+        Write-Host "$packaged is not there yet; install.ps1 downloads it from the GitHub release $releaseTag of $(Get-ReleaseRepo)."
+    } elseif (-not (Install-ReleasePackage)) {
+        throw "release\$packageName\DesignLLMTool.exe is missing and the release package could not be downloaded. Download $packageName.zip from https://github.com/$(Get-ReleaseRepo)/releases/tag/$releaseTag, check it against $packageName.zip.sha256, and unpack it into the release folder of this clone, then run this script again."
+    }
+}
+
 if ($preview) {
     Write-Host "Using $exePath"
 } else {
     # The executable is a windowed app: run it with Start-Process so the version check waits and its output is captured.
     $versionFile = Join-Path ([System.IO.Path]::GetTempPath()) ("designllm-version-" + [guid]::NewGuid() + ".txt")
-    $probe = Start-Process -FilePath $exePath -ArgumentList "--version" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $versionFile
-    $version = (Get-Content -LiteralPath $versionFile -ErrorAction SilentlyContinue | Select-Object -First 1)
-    Remove-Item -LiteralPath $versionFile -ErrorAction SilentlyContinue
+    try {
+        $probe = Start-Process -FilePath $exePath -ArgumentList "--version" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $versionFile
+        $version = (Get-Content -LiteralPath $versionFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+    } finally {
+        Remove-Item -LiteralPath $versionFile -ErrorAction SilentlyContinue
+    }
     if ($probe.ExitCode -ne 0 -or -not $version) { throw "DesignLLMTool.exe did not start (exit code $($probe.ExitCode))." }
     Write-Host "Found $version at $exePath"
 }
@@ -333,8 +432,8 @@ if ($Client -ne "print") {
         }
         # cmd.exe expands % and ! and treats & | < > ^ as syntax in what a batch shim (.cmd or .bat) runs and forwards: such a
         # path would be registered wrongly, so this client is left to the JSON configuration printed below.
-        if (($cli -like "*.cmd" -or $cli -like "*.bat") -and (@($cli, $exePath) + $serverArgs | Where-Object { $_ -match '[%!^&|<>"]' })) {
-            Write-Warning "$name runs through a batch shim and a path contains one of % ! ^ & | < > `". It was not registered; add the configuration printed below to its settings instead."
+        if (($cli -like "*.cmd" -or $cli -like "*.bat") -and (@($cli, $exePath) + $serverArgs | Where-Object { $_ -match '[%!^&|<>()"]' })) {
+            Write-Warning "$name runs through a batch shim and a path contains one of % ! ^ & | < > ( ) `". It was not registered; add the configuration printed below to its settings instead."
             if ($name -eq "codex") { $codexToml = $true }
             $failed += $name
             continue
@@ -440,7 +539,7 @@ Write-Host (([ordered]@{ mcpServers = [ordered]@{ $ServerName = $entry } }) | Co
 Write-Host ""
 if ($codexToml) {
     # Codex CLI keeps its servers in TOML (%USERPROFILE%\.codex\config.toml, or config.toml in CODEX_HOME).
-    $toml = { param($text) '"' + ($text -replace '\\', '\\' -replace '"', '\"') + '"' }
+    $toml = { param($text) '"' + ($text -replace '\\', '\\' -replace '"', '\"' -replace "`t", '\t' -replace "`r", '\r' -replace "`n", '\n') + '"' }
     $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
     Write-Host ("Codex CLI: add this to {0}:" -f (Join-Path $codexHome "config.toml"))
     Write-Host ("[mcp_servers.{0}]" -f $ServerName)

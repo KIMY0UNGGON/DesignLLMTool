@@ -130,7 +130,18 @@ fn open_project_window(project: &Path) -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    command.spawn()?;
+    let child = command.spawn()?;
+    // Unix: a closed window stays a zombie until its parent waits for it, and this window may run for long after; a thread of
+    // its own waits. (A Windows process leaves nothing behind once its handle is closed.)
+    #[cfg(unix)]
+    {
+        let mut child = child;
+        let _ = std::thread::Builder::new().name("designllm-project-window".into()).spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    #[cfg(not(unix))]
+    drop(child);
     Ok(())
 }
 

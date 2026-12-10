@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/contracts",
+    "crates/quality",
+    "crates/fsx",
     "crates/core",
     "crates/render",
     "crates/workbook-render",
@@ -31,7 +33,7 @@ exclude = ["third_party"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 rust-version = "1.93.1"
 
@@ -44,6 +46,8 @@ sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 unicode-segmentation = "=1.12.0"
 designllm-contracts = { path = "crates/contracts" }
+designllm-quality = { path = "crates/quality" }
+designllm-fsx = { path = "crates/fsx" }
 designllm-core = { path = "crates/core" }
 designllm-render = { path = "crates/render" }
 designllm-flow = { path = "crates/flow" }
@@ -78,7 +82,8 @@ incremental = true
 
 [profile.release]
 opt-level = 2
+lto = "thin"
+codegen-units = 1
 debug = 0
-strip = "debuginfo"
-codegen-units = 8
+strip = "symbols"
 

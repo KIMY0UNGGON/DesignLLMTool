@@ -30,28 +30,11 @@ struct Located {
     fills: Vec<String>,
 }
 
-fn channel(hex: &str, at: usize) -> Option<f64> {
-    let value = u8::from_str_radix(hex.get(at..at + 2)?, 16).ok()?;
-    let s = f64::from(value) / 255.0;
-    Some(if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) })
-}
-
-fn luminance(color: &str) -> Option<f64> {
-    let hex = color.strip_prefix('#').filter(|hex| hex.is_ascii() && (hex.len() == 6 || hex.len() == 8))?;
-    Some(0.2126 * channel(hex, 0)? + 0.7152 * channel(hex, 2)? + 0.0722 * channel(hex, 4)?)
-}
-
-/// WCAG contrast of two `#RRGGBB` colours (the same formula as the canvas lint).
-pub(super) fn contrast(a: &str, b: &str) -> Option<f64> {
-    let (la, lb) = (luminance(a)?, luminance(b)?);
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    Some((hi + 0.05) / (lo + 0.05))
-}
+// WCAG contrast of two colours, read as the canvas lint reads them (contracts::color), so a fix meets the rule it answers.
+pub(super) use designllm_contracts::color::css_contrast_ratio as contrast;
 
 fn rgb(color: &str) -> Option<(i32, i32, i32)> {
-    let hex = color.strip_prefix('#')?;
-    let part = |at: usize| hex.get(at..at + 2).and_then(|pair| i32::from_str_radix(pair, 16).ok());
-    Some((part(0)?, part(2)?, part(4)?))
+    designllm_contracts::color::parse_css(color).map(|c| (i32::from(c.r), i32::from(c.g), i32::from(c.b)))
 }
 
 /// The candidate nearest to `current` (RGB distance) whose contrast with `background` is at least `min_ratio`.

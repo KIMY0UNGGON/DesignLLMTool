@@ -193,6 +193,32 @@ pub fn rels_to_xml(rels: &[Relationship]) -> Vec<u8> {
     out.into_bytes()
 }
 
+/// Next free `rIdN` for a relationship list: one past the highest number in use, or, when that number does not fit, the
+/// lowest number no id uses (one of `1..=len + 1` is always free). Ids that are not `rId` + digits are left alone.
+pub fn next_rel_id(rels: &[Relationship]) -> String {
+    let used: BTreeSet<u64> = rels.iter().filter_map(|r| r.id.strip_prefix("rId").and_then(|n| n.parse::<u64>().ok())).collect();
+    let next = used
+        .last()
+        .and_then(|max| max.checked_add(1))
+        .or_else(|| (1..).find(|n| !used.contains(n)))
+        .unwrap_or(1);
+    format!("rId{next}")
+}
+
+/// The relationship target that leads from `owner` to the part `target` (both package part names without a leading
+/// slash), using `/` separators: `xl/worksheets/sheet1.xml` to `xl/tables/table1.xml` is `../tables/table1.xml`. The
+/// inverse of [`resolve_target`].
+pub fn relative_target(owner: &str, target: &str) -> String {
+    let owner_dir: Vec<&str> = owner.split('/').collect();
+    let owner_dir = &owner_dir[..owner_dir.len().saturating_sub(1)];
+    let target: Vec<&str> = target.split('/').collect();
+    // The file name of the target never counts as a shared folder.
+    let common = owner_dir.iter().zip(&target[..target.len().saturating_sub(1)]).take_while(|(a, b)| a == b).count();
+    let mut out = "../".repeat(owner_dir.len() - common);
+    out.push_str(&target[common..].join("/"));
+    out
+}
+
 /// Relationship part name for an owner part. The package root owner is the empty string.
 pub fn rels_part_for(owner: &str) -> String {
     if owner.is_empty() {
@@ -480,13 +506,15 @@ fn malformed(message: impl Into<String>) -> DltError {
     error(ErrorCode::InvalidArgument, crate::package::DIAG_MALFORMED, message)
 }
 
-/// Escapes an attribute value for double-quoted output.
+/// `xml::escape_attr` for the infallible writers of this module: a character that XML 1.0 cannot represent is left
+/// out (every other character, C1 controls included, is kept).
 fn escape_attr(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    let representable: std::borrow::Cow<'_, str> = if value.chars().all(crate::xml::is_xml_char) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(value.chars().filter(|ch| crate::xml::is_xml_char(*ch)).collect())
+    };
+    crate::xml::escape_attr(&representable).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -506,6 +534,38 @@ mod tests {
         assert_eq!(REL_EXT_PROPS, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/extended-properties");
         assert_eq!(CT_CORE_PROPS, "application/vnd.openxmlformats-package.core-properties+xml");
         assert_eq!(CT_EXT_PROPS, "application/vnd.openxmlformats-officedocument.extended-properties+xml");
+    }
+
+    /// The writers escape through `xml::escape_attr`: C1 controls (valid XML) are kept, characters XML 1.0 cannot
+    /// represent are left out, and the output parses back to the same value.
+    #[test]
+    fn new_relationship_ids_are_free_and_never_overflow() {
+        let rel = |id: &str| Relationship { id: id.into(), rel_type: "t".into(), target: "x.xml".into(), external: false };
+        assert_eq!(next_rel_id(&[]), "rId1");
+        assert_eq!(next_rel_id(&[rel("rId1"), rel("rId7"), rel("image")]), "rId8");
+        assert_eq!(next_rel_id(&[rel("rId1"), rel(&format!("rId{}", u64::MAX))]), "rId2");
+    }
+
+    #[test]
+    fn relative_targets_resolve_back_to_their_part() {
+        for (owner, target, expected) in [
+            ("xl/worksheets/sheet1.xml", "xl/tables/table1.xml", "../tables/table1.xml"),
+            ("xl/worksheets/sheet2.xml", "xl/worksheets/extra.xml", "extra.xml"),
+            ("ppt/slides/slide1.xml", "ppt/media/image1.png", "../media/image1.png"),
+            ("word/document.xml", "word/media/image1.png", "media/image1.png"),
+            ("", "word/document.xml", "word/document.xml"),
+        ] {
+            assert_eq!(relative_target(owner, target), expected, "{owner} -> {target}");
+            assert_eq!(resolve_target(owner, expected).unwrap(), target);
+        }
+    }
+
+    #[test]
+    fn written_relationships_keep_valid_controls_and_drop_invalid_characters() {
+        let rel = Relationship { id: "rId1".into(), rel_type: "t".into(), target: "a\u{85}b\u{1}&\"\n.xml".into(), external: true };
+        let xml = rels_to_xml(&[rel]);
+        let parsed = parse_rels(&xml).unwrap();
+        assert_eq!(parsed[0].target, "a\u{85}b&\"\n.xml");
     }
 
     #[test]

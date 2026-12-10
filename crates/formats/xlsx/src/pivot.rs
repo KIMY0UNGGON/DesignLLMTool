@@ -74,9 +74,7 @@ fn write_rels(pkg: &mut Package, owner: &str, rels: &[opc::Relationship]) -> Dlt
     pkg.set_part(&path, opc::rels_to_xml(rels))
 }
 
-fn next_rel_id(rels: &[opc::Relationship]) -> String {
-    (1..).map(|n| format!("rId{n}")).find(|id| !rels.iter().any(|r| r.id == *id)).unwrap_or_default()
-}
+use opc::next_rel_id;
 
 /// The smallest index `k` such that `{prefix}{k}{suffix}` is not a part of the package.
 fn next_part(pkg: &Package, prefix: &str, suffix: &str) -> String {

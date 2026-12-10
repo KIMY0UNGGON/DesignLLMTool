@@ -31,7 +31,7 @@ use crate::template::{self, DOCX_MIME};
 use crate::theme;
 use crate::tree;
 use crate::verify;
-use crate::write::{self, MUTABLE_PARTS, REL_STYLES, STYLES_PART};
+use crate::write;
 
 /// Engine identifier stored in `Artifact.engine_id`.
 pub const ENGINE_ID: &str = "designllm-docx";
@@ -88,11 +88,7 @@ pub(crate) fn load_original(assets: &dyn AssetStore, asset: &AssetRef) -> DltRes
 /// (`word/settings.xml` when there is none). A missing settings part means tracking is off.
 fn track_revisions_on(package: &Package, doc_part: &str) -> DltResult<bool> {
     let rels = write::read_rels(package, doc_part)?;
-    let settings_part = rels
-        .iter()
-        .find(|r| r.rel_type == REL_SETTINGS && !r.external)
-        .and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
-        .unwrap_or_else(|| SETTINGS_PART.to_string());
+    let settings_part = write::related_part(&rels, doc_part, REL_SETTINGS).unwrap_or_else(|| SETTINGS_PART.to_string());
     match package.part(&settings_part) {
         Ok(bytes) => settings_track_changes(bytes),
         Err(_) => Ok(false),
@@ -112,23 +108,14 @@ fn settings_track_changes(bytes: &[u8]) -> DltResult<bool> {
 /// none). `None` when the part is missing.
 fn theme_part_bytes(package: &Package, doc_part: &str) -> DltResult<Option<Vec<u8>>> {
     let rels = write::read_rels(package, doc_part)?;
-    let theme_part = rels
-        .iter()
-        .find(|r| r.rel_type == theme::REL_THEME && !r.external)
-        .and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
-        .unwrap_or_else(|| theme::THEME_PART.to_string());
+    let theme_part = write::related_part(&rels, doc_part, theme::REL_THEME).unwrap_or_else(|| theme::THEME_PART.to_string());
     Ok(package.part(&theme_part).ok().map(|b| b.to_vec()))
 }
 
-/// The bytes of the styles part, found through the document's styles relationship (`word/styles.xml` when there is
-/// none). `None` when the part is missing.
+/// The bytes of the styles part, found through the document's styles relationship (`styles.xml` next to the document
+/// part when there is none). `None` when the part is missing.
 fn styles_part_bytes(package: &Package, doc_part: &str) -> DltResult<Option<Vec<u8>>> {
-    let rels = write::read_rels(package, doc_part)?;
-    let styles_part = rels
-        .iter()
-        .find(|r| r.rel_type == REL_STYLES && !r.external)
-        .and_then(|r| opc::resolve_target(doc_part, &r.target).ok())
-        .unwrap_or_else(|| STYLES_PART.to_string());
+    let styles_part = write::styles_part(&write::read_rels(package, doc_part)?, doc_part);
     Ok(package.part(&styles_part).ok().map(|b| b.to_vec()))
 }
 
@@ -392,7 +379,8 @@ fn list_marker_map(artifact: &Artifact, context: &EngineContext<'_>) -> DltResul
     }
     let original = load_original(context.assets, &native.asset)?;
     let package = guard::open_input_package(&original.bytes)?;
-    let numbering_xml = package.part("word/numbering.xml").ok().map(|bytes| bytes.to_vec());
+    let numbering_part = write::numbering_part(&write::read_rels(&package, &original.doc_part)?, &original.doc_part);
+    let numbering_xml = package.part(&numbering_part).ok().map(|bytes| bytes.to_vec());
     let created: Vec<(u32, model::CreatedList)> = created.into_iter().collect();
     let numbering = crate::numbering::effective(numbering_xml.as_deref(), &created)?;
     let mut counters = crate::numbering::Counters::default();
@@ -560,8 +548,8 @@ impl EngineAdapter for DocxEngine {
         }
 
         let mut manifest: PreservationManifest = package.preservation_manifest();
-        for name in MUTABLE_PARTS {
-            if let Some(fingerprint) = manifest.parts.get_mut(name) {
+        for name in write::mutable_parts(&package, &original.doc_part)? {
+            if let Some(fingerprint) = manifest.parts.get_mut(&name) {
                 fingerprint.immutable = false;
             }
         }
@@ -878,6 +866,26 @@ impl EngineAdapter for DocxEngine {
     }
 
     fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        let mut out = self.validate_blocking(artifact, context);
+        let Ok(document) = document_of(artifact) else {
+            return out;
+        };
+        out.extend(artifact.diagnostics.iter().cloned());
+        // Styles that flow.styles leaves out (an unknown w:type) are reported here, without blocking.
+        let mut heading_levels = BTreeMap::new();
+        if let Ok(native) = native_of(artifact) {
+            if let Ok(original) = load_original(context.assets, &native.asset) {
+                heading_levels = original.styles.heading_levels();
+                if let Ok(list) = Self::list_flow_styles(&original.bytes) {
+                    out.extend(list.diagnostics);
+                }
+            }
+        }
+        out.extend(designllm_quality::flow_quality_warnings_with_headings(document, &heading_levels));
+        out
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         let Ok(document) = document_of(artifact) else {
             out.push(diag::blocking(diag::ENCODE_BLOCKED, "the artifact body is not a flow document", None));
@@ -886,15 +894,6 @@ impl EngineAdapter for DocxEngine {
         out.extend(flow::tree::validate_document(document));
         if let Err(error) = model::collect_ids(document) {
             out.push(diag::blocking(diag::ENCODE_BLOCKED, error.message, None));
-        }
-        out.extend(artifact.diagnostics.iter().cloned());
-        // Styles that flow.styles leaves out (an unknown w:type) are reported here, without blocking.
-        if let Ok(native) = native_of(artifact) {
-            if let Ok(original) = load_original(context.assets, &native.asset) {
-                if let Ok(list) = Self::list_flow_styles(&original.bytes) {
-                    out.extend(list.diagnostics);
-                }
-            }
         }
         match self.encode_native(artifact, context) {
             Ok(encoded) => {

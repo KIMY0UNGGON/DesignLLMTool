@@ -14,6 +14,7 @@
 pub mod assets;
 pub mod catalog;
 pub mod client;
+pub mod directions;
 pub mod frame;
 pub mod home;
 pub mod live_view;

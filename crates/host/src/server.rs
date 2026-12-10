@@ -4,12 +4,13 @@
 //! job for the startup or idle grace period. The final check and the closing flag are set under the same
 //! lock that admits clients, so no client can attach between the decision and the exit.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use designllm_bridge::pipe::{self, Pipe};
-use designllm_contracts::{DltError, DltResult, ErrorCode};
+use designllm_contracts::{new_id, DltError, DltResult, ErrorCode};
 use designllm_core::Workspace;
 
 use crate::conn;
@@ -22,6 +23,26 @@ const ACCEPT_SLICE: Duration = Duration::from_millis(200);
 /// How long shutdown waits for connection threads to finish their current frame.
 const CONNECTION_DRAIN: Duration = Duration::from_secs(5);
 
+/// How long the accept loop keeps trying to create the next pipe instance before the host gives up.
+const NEXT_INSTANCE_PATIENCE: Duration = Duration::from_secs(5);
+
+/// Removes the published per-host GUI capability token file when the host exits, if it is still this host's token.
+/// The pipe name is free again before this guard drops, so a host started meanwhile may already have published its own
+/// token at the same path; that file is left alone.
+struct GuiTokenGuard {
+    path: PathBuf,
+    pipe_name: String,
+    token: String,
+}
+
+impl Drop for GuiTokenGuard {
+    fn drop(&mut self) {
+        if pipe::read_gui_token(&self.pipe_name).is_ok_and(|published| published == self.token) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Serves `workspace` until host.stop, an idle exit (managed), or a fatal accept error. Returns Ok after a
 /// normal stop. Active jobs are canceled and their process trees ended before this returns.
 pub(crate) fn serve(workspace: Workspace, mode: HostMode, options: HostOptions) -> DltResult<()> {
@@ -29,7 +50,16 @@ pub(crate) fn serve(workspace: Workspace, mode: HostMode, options: HostOptions) 
     let pipe_name = pipe::pipe_name_for(&root)?;
     // Creating the first instance is the ownership test: a second host for this name gets WORKSPACE_LOCKED.
     let first = pipe::create_server_instance(&pipe_name, true)?;
-    let shared = Arc::new(Shared::new(workspace, pipe_name.clone(), mode, options));
+    let (gui_token, _token_guard) = match options.gui_token.clone() {
+        Some(explicit) => (explicit, None),
+        None => {
+            let generated = format!("{}{}", new_id().replace('-', ""), new_id().replace('-', ""));
+            let path = pipe::write_gui_token(&pipe_name, &generated)?;
+            let guard = GuiTokenGuard { path, pipe_name: pipe_name.clone(), token: generated.clone() };
+            (generated, Some(guard))
+        }
+    };
+    let shared = Arc::new(Shared::new(workspace, pipe_name.clone(), mode, options, gui_token));
 
     jobs::recover(&shared);
     if let Some(hook) = shared.options.on_ready.clone() {
@@ -69,7 +99,7 @@ fn accept_loop(shared: &Arc<Shared>, mut current: Pipe, name: &str) -> DltResult
         match current.wait_for_client(ACCEPT_SLICE) {
             Ok(true) => {
                 // Create the next instance before serving this client, so a new client never sees "not running".
-                let next = pipe::create_server_instance(name, false)?;
+                let next = next_instance(shared, name)?;
                 let client = std::mem::replace(&mut current, next);
                 match client.client_is_current_user() {
                     Ok(true) => {}
@@ -91,9 +121,26 @@ fn accept_loop(shared: &Arc<Shared>, mut current: Pipe, name: &str) -> DltResult
             Ok(false) => {}
             Err(e) if pipe::is_no_data(&e) => {
                 // A previous client is still disconnecting from this instance. Replace the instance.
-                current = pipe::create_server_instance(name, false)?;
+                current = next_instance(shared, name)?;
             }
             Err(e) => return Err(DltError::from(e)),
+        }
+    }
+}
+
+/// The next server instance of `name`. A failed creation (the system briefly out of pipe instances or handles) is
+/// retried with backoff for [`NEXT_INSTANCE_PATIENCE`]: ending the host would drop every connected client with it.
+fn next_instance(shared: &Shared, name: &str) -> DltResult<Pipe> {
+    let started = Instant::now();
+    let mut delay = Duration::from_millis(20);
+    loop {
+        match pipe::create_server_instance(name, false) {
+            Ok(instance) => return Ok(instance),
+            Err(error) if started.elapsed() >= NEXT_INSTANCE_PATIENCE || shared.is_stopping() => return Err(error),
+            Err(_) => {
+                thread::sleep(delay);
+                delay = (delay * 2).min(Duration::from_millis(500));
+            }
         }
     }
 }
@@ -138,8 +185,17 @@ fn idle_exit_due(shared: &Arc<Shared>, idle_since: &mut Option<Instant>) -> bool
         *idle_since = None;
         return false;
     }
+    // Tentatively close admission so no new client can attach while we re-verify that no job was queued in the window.
     life.closing = true;
     drop(life);
+    if shared.jobs.running_count() > 0 || core_has_active_jobs(shared) {
+        let mut life = lock(&shared.life);
+        if !shared.is_stopping() {
+            life.closing = false;
+        }
+        *idle_since = None;
+        return false;
+    }
     shared.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
     true
 }
@@ -147,9 +203,9 @@ fn idle_exit_due(shared: &Arc<Shared>, idle_since: &mut Option<Instant>) -> bool
 /// True when the core lists an active job, or when the active list cannot be read. An unreadable state is
 /// treated as active, so the host does not exit while it may hold work.
 fn core_has_active_jobs(shared: &Arc<Shared>) -> bool {
-    match shared.core_call(|ws| ws.active_jobs()) {
-        Ok(jobs) => !jobs.is_empty(),
-        Err(e) if e.code == ErrorCode::UnsupportedOperation => false,
-        Err(_) => true,
+    match shared.try_core_call(|ws| ws.active_jobs()) {
+        Ok(Ok(jobs)) => !jobs.is_empty(),
+        Ok(Err(e)) if e.code == ErrorCode::UnsupportedOperation => false,
+        Ok(Err(_)) | Err(_) => true,
     }
 }

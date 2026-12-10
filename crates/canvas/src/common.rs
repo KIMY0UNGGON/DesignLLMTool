@@ -71,11 +71,11 @@ pub(crate) fn valid_color(value: &str) -> bool {
     }
 }
 
-/// Converts an EMU value to CSS pixels as an exact decimal with at most six fractional digits, without floats.
-pub(crate) fn css_px(emu: i64) -> String {
-    let scaled = i128::from(emu) * 1_000_000;
-    let denom = i128::from(EMU_PER_CSS_PX);
-    let rounded = if scaled >= 0 { (scaled + denom / 2) / denom } else { -((-scaled + denom / 2) / denom) };
+/// `numerator / denominator` (denominator > 0) as an exact decimal with at most six fractional digits, rounded half away
+/// from zero, without floats.
+fn decimal_text(numerator: i128, denominator: i128) -> String {
+    let scaled = numerator * 1_000_000;
+    let rounded = if scaled >= 0 { (scaled + denominator / 2) / denominator } else { -((-scaled + denominator / 2) / denominator) };
     let sign = if rounded < 0 { "-" } else { "" };
     let abs = rounded.abs();
     let whole = abs / 1_000_000;
@@ -88,24 +88,36 @@ pub(crate) fn css_px(emu: i64) -> String {
     }
 }
 
+/// Converts an EMU value to CSS pixels as an exact decimal with at most six fractional digits, without floats.
+pub(crate) fn css_px(emu: i64) -> String {
+    decimal_text(i128::from(emu), i128::from(EMU_PER_CSS_PX))
+}
+
 /// Percentage text (for absolute children of a box with a known size) with at most six decimals.
 pub(crate) fn percent(part: i64, whole: i64) -> String {
     if whole <= 0 {
         return "0".into();
     }
-    let scaled = i128::from(part) * 100_000_000;
-    let denom = i128::from(whole);
-    let rounded = if scaled >= 0 { (scaled + denom / 2) / denom } else { -((-scaled + denom / 2) / denom) };
-    let sign = if rounded < 0 { "-" } else { "" };
-    let abs = rounded.abs();
-    let whole_part = abs / 1_000_000;
-    let frac = abs % 1_000_000;
-    if frac == 0 {
-        format!("{sign}{whole_part}")
-    } else {
-        let text = format!("{frac:06}");
-        format!("{sign}{whole_part}.{}", text.trim_end_matches('0'))
+    decimal_text(i128::from(part) * 100, i128::from(whole))
+}
+
+/// Characters that a CSS string writes as escapes, with their spellings. `<` and `>` become hex escapes, so the text
+/// cannot end a `<style>` element when the CSS is inlined into HTML. Readers that parse a generated string back accept
+/// exactly these spellings.
+pub(crate) const CSS_STRING_ESCAPES: [(char, &str); 4] = [('\\', "\\\\"), ('"', "\\\""), ('<', "\\3C "), ('>', "\\3E ")];
+
+/// The body of a double-quoted CSS string (the quotes are not included). Besides `CSS_STRING_ESCAPES`, control
+/// characters (a raw newline ends a CSS string) become hex escapes.
+pub(crate) fn css_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for ch in text.chars() {
+        match CSS_STRING_ESCAPES.iter().find(|(raw, _)| *raw == ch) {
+            Some((_, escape)) => out.push_str(escape),
+            None if ch.is_control() => out.push_str(&format!("\\{:X} ", u32::from(ch))),
+            None => out.push(ch),
+        }
     }
+    out
 }
 
 /// Pixels at 96 dpi for a page or viewport width, rounded half up.
@@ -129,9 +141,20 @@ pub(crate) fn escape_html(text: &str) -> String {
     out
 }
 
-/// Escapes text that is placed between tags. Newlines become `<br>` so that layout matches the scene.
+/// Hard line breaks of node text: LF, CRLF and a lone CR, as one break each (the scene layout and the HTML export agree).
+pub(crate) fn is_hard_break(grapheme: &str) -> bool {
+    matches!(grapheme, "\n" | "\r\n" | "\r")
+}
+
+/// The lines of a text between hard breaks (`is_hard_break`).
+pub(crate) fn hard_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split("\r\n").flat_map(|line| line.split(['\n', '\r']))
+}
+
+/// Escapes text that is placed between tags. Each hard break becomes one `<br>` so that layout matches the scene (a raw
+/// CR would become a second break, because HTML parsing turns it into a newline).
 pub(crate) fn escape_text_with_breaks(text: &str) -> String {
-    escape_html(text).replace('\n', "<br>")
+    hard_lines(text).map(escape_html).collect::<Vec<_>>().join("<br>")
 }
 
 /// Escapes a JSON document for embedding in a `<script type="application/json">` block.
@@ -231,5 +254,21 @@ mod tests {
     fn html_escaping_covers_markup_characters() {
         assert_eq!(escape_html("<a href=\"x\">&'"), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;");
         assert_eq!(escape_text_with_breaks("a\nb"), "a<br>b");
+    }
+
+    #[test]
+    fn every_hard_break_spelling_is_one_break() {
+        assert_eq!(escape_text_with_breaks("a\r\nb\rc\nd<"), "a<br>b<br>c<br>d&lt;");
+        assert_eq!(escape_text_with_breaks("a\r"), "a<br>");
+        assert_eq!(hard_lines("\r\r\n").count(), 3);
+        assert_eq!(hard_lines("").collect::<Vec<_>>(), vec![""]);
+        assert!(["\n", "\r\n", "\r"].iter().all(|g| is_hard_break(g)) && !is_hard_break("\t"));
+    }
+
+    #[test]
+    fn css_strings_cannot_close_a_style_element() {
+        assert_eq!(css_string("A\"B\\C"), "A\\\"B\\\\C");
+        assert_eq!(css_string("X</style><img src=x onerror=alert(1)>"), "X\\3C /style\\3E \\3C img src=x onerror=alert(1)\\3E ");
+        assert_eq!(css_string("a\nb\u{0}"), "a\\A b\\0 ");
     }
 }

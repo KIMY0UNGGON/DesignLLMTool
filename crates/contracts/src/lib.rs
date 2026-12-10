@@ -22,9 +22,11 @@ pub mod figure_rules;
 pub mod figure_math;
 pub mod design_policy;
 pub mod design_themes;
-pub mod design_quality;
+// The design-quality rules are the `designllm-quality` crate: a rule change no longer rebuilds every crate.
 pub mod shape_library;
 pub mod base64;
+pub mod color;
+pub mod xml_escape;
 pub mod native_envelope;
 pub mod page_losses;
 pub mod workbook_metrics;
@@ -64,6 +66,9 @@ pub type DltResult<T> = Result<T, DltError>;
 
 pub fn new_id() -> Id { uuid::Uuid::new_v4().to_string() }
 pub fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
+/// Whether `text` is a SHA-256 digest as [`sha256`] writes it and the asset and blob stores name content: 64 lowercase
+/// hex digits. Upper case is refused, so every crate accepts exactly the names the stores accept.
+pub fn is_sha256_hex(text: &str) -> bool { text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
 /// Plain text only. Format adapters must additionally map protected inline atoms.
 pub fn grapheme_to_byte(text: &str, index: u32) -> DltResult<usize> {
     let positions: Vec<usize> = text.grapheme_indices(true).map(|(offset, _)| offset).chain(std::iter::once(text.len())).collect();
@@ -1841,12 +1846,12 @@ pub struct Section { pub id: Id, pub setup: PageSetup, pub blocks: Vec<FlowBlock
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct FlowDocument { pub sections: Vec<Section>, pub styles: BTreeMap<String, Style> }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Evidence { pub id: Id, pub source_hash: String, pub origin: String, pub physical_page_index: Option<u32>, pub region: Option<Rect>, pub pdf_geometry: Option<PdfPageGeometry>, pub text: String, pub review_state: String }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PdfPageGeometry { pub media_box: PdfBox, pub crop_box: PdfBox, pub user_unit: String, pub rotation_degrees: u16, pub printed_page_label: Option<String> }
 /// PDF default user-space, x-right/y-up, with UserUnit applied and converted to EMU.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PdfBox { pub x_min: i64, pub y_min: i64, pub x_max: i64, pub y_max: i64 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SourceCoverage { pub source_hash: String, pub physical_page_indices: Vec<u32> }
@@ -2670,6 +2675,12 @@ pub trait EngineAdapter: Send + Sync {
     fn validate_read_source(&self, _artifact: &Artifact, _context: &EngineContext<'_>) -> DltResult<()> { Ok(()) }
     fn prepare_change(&self, artifact: &Artifact, operations: &[Operation], context: &EngineContext<'_>) -> DltResult<PreparedChange>;
     fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic>;
+    /// Blocking-only validation used when checking whether a change introduces new blocking errors
+    /// relative to the base revision. Engines override this to skip non-blocking design-quality
+    /// warnings and unnecessary full passes.
+    fn validate_blocking(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        self.validate(artifact, context)
+    }
     fn content_digest(&self, artifact: &Artifact) -> DltResult<ContentDigest>;
     fn layout(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<RenderScene>;
     /// P1 (GUI selection outlines, `RenderRequest.include_node_frames`): `layout` plus

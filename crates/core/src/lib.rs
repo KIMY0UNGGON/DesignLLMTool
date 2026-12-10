@@ -921,7 +921,7 @@ fn recover(conn: &mut Connection, blobs: &BlobStore, engines: &[Arc<dyn EngineAd
     report.removed_pending_temps += files::recover_pending(conn, &mut report.recovered_saves)?;
     let scan = blobs.scan()?;
     for temp in &scan.temps { fs::remove_file(temp).map_err(io_store)?; report.removed_temp_blobs += 1; }
-    let referenced = store::referenced_blobs(conn)?;
+    let referenced = crate::blobs::referenced_blobs(conn)?;
     let mut present = std::collections::HashSet::new();
     for hash in scan.blobs {
         if referenced.contains(&hash) { present.insert(hash); }

@@ -50,6 +50,63 @@ pub use designllm_contracts::diag_codes::SLIDES_THEME_KEPT_AS_SET;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SlidesEngine;
 
+impl SlidesEngine {
+    fn validate_inner(&self, artifact: &Artifact, ctx: &EngineContext<'_>, include_quality: bool) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        let state = match state_of(artifact) {
+            Ok(state) => state,
+            Err(e) => {
+                out.push(Diagnostic { code: "SLIDES_STATE".into(), message: e.message, node_id: None, blocking: true, params: Default::default() });
+                return out;
+            }
+        };
+        if let Err(e) = ops::check_model(&state) {
+            out.push(Diagnostic { code: "SLIDES_MODEL".into(), message: e.message, node_id: None, blocking: true, params: Default::default() });
+            return out;
+        }
+        // The change must survive a save and a re-read. Pre-existing findings in the original are reported as-is.
+        match self.encode_native(artifact, ctx) {
+            Ok(encoded) => {
+                out.extend(encoded.diagnostics);
+                let verification = self.verify_saved(artifact, &encoded.bytes, ctx);
+                match verification {
+                    Ok(v) => out.extend(v.diagnostics),
+                    Err(e) => out.push(Diagnostic { code: "PPTX_VERIFY_FAILED".into(), message: e.message, node_id: None, blocking: true, params: Default::default() }),
+                }
+            }
+            Err(e) => out.push(Diagnostic { code: "PPTX_WRITE_FAILED".into(), message: e.message, node_id: None, blocking: true, params: Default::default() }),
+        }
+        if include_quality {
+            // Pass resolved per-page master/layout/theme backgrounds so dark-ground slides compute CONTRAST_LOW accurately.
+            let mut page_bgs = BTreeMap::new();
+            let theme_ground = state.theme.as_ref().and_then(|t| t.colors.get("lt1")).cloned();
+            for page in &state.pages {
+                let mut bg = theme_ground.clone();
+                if let Some(value) = state.mappings.get(&page.id) {
+                    if let Ok(map) = designllm_pptx::model::from_value::<designllm_pptx::model::PageMap>(&page.id, value) {
+                        for item in map.display.iter().filter(|d| d.after.is_none()) {
+                            let n = &item.node;
+                            if n.kind == NodeKind::Rectangle
+                                && n.bounds.width >= page.size.width * 9 / 10
+                                && n.bounds.height >= page.size.height * 9 / 10
+                                && designllm_quality::rgba(&n.style.fill).is_some_and(|(_, _, _, a)| a >= 200)
+                            {
+                                bg = Some(n.style.fill.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(fill) = bg {
+                    page_bgs.insert(page.id.clone(), fill);
+                }
+            }
+            // The design-quality warnings (`designllm-quality`, the rules Canvas pages get): non-blocking, on the deck's pages.
+            out.extend(designllm_quality::deck_quality_warnings_with_backgrounds(&state.pages, &page_bgs));
+        }
+        out
+    }
+}
+
 /// The engine-facing state of a slides artifact, read from its body and native source.
 #[derive(Clone, Debug)]
 pub(crate) struct SlideState {
@@ -388,33 +445,11 @@ impl EngineAdapter for SlidesEngine {
     }
 
     fn validate(&self, artifact: &Artifact, ctx: &EngineContext<'_>) -> Vec<Diagnostic> {
-        let mut out = Vec::new();
-        let state = match state_of(artifact) {
-            Ok(state) => state,
-            Err(e) => {
-                out.push(Diagnostic { code: "SLIDES_STATE".into(), message: e.message, node_id: None, blocking: true, params: Default::default() });
-                return out;
-            }
-        };
-        if let Err(e) = ops::check_model(&state) {
-            out.push(Diagnostic { code: "SLIDES_MODEL".into(), message: e.message, node_id: None, blocking: true, params: Default::default() });
-            return out;
-        }
-        // The change must survive a save and a re-read. Pre-existing findings in the original are reported as-is.
-        match self.encode_native(artifact, ctx) {
-            Ok(encoded) => {
-                out.extend(encoded.diagnostics);
-                let verification = self.verify_saved(artifact, &encoded.bytes, ctx);
-                match verification {
-                    Ok(v) => out.extend(v.diagnostics),
-                    Err(e) => out.push(Diagnostic { code: "PPTX_VERIFY_FAILED".into(), message: e.message, node_id: None, blocking: true, params: Default::default() }),
-                }
-            }
-            Err(e) => out.push(Diagnostic { code: "PPTX_WRITE_FAILED".into(), message: e.message, node_id: None, blocking: true, params: Default::default() }),
-        }
-        // The design-quality warnings (contracts `design_quality`, the rules Canvas pages get): non-blocking, on the deck's pages.
-        out.extend(designllm_contracts::design_quality::deck_quality_warnings(&state.pages));
-        out
+        self.validate_inner(artifact, ctx, true)
+    }
+
+    fn validate_blocking(&self, artifact: &Artifact, ctx: &EngineContext<'_>) -> Vec<Diagnostic> {
+        self.validate_inner(artifact, ctx, false).into_iter().filter(|d| d.blocking).collect()
     }
 
     fn content_digest(&self, artifact: &Artifact) -> DltResult<ContentDigest> {

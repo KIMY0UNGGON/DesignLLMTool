@@ -22,10 +22,51 @@ pub(super) const RUNNERS: [(&str, &str, RuntimeKind); 3] = [
     ("claude", "Claude", RuntimeKind::Claude), ("agy", "AGY", RuntimeKind::Agy), ("codex", "Codex", RuntimeKind::Codex),
 ];
 
+/// The wait between sign-in checks while a runner surface is shown, at first and after a check that changed an answer.
+const AUTH_INTERVAL: Duration = Duration::from_secs(30);
+/// The longest wait: each check that changes nothing doubles the wait up to this.
+const AUTH_MAX_INTERVAL: Duration = Duration::from_secs(8 * 60);
+
+/// The runtimes' sign-in answers. Each check runs one CLI process per runtime, so the window checks once at start (commands
+/// need the answer) and again only while a runner surface (the home row, the editor's AI tab, the runner menu) is drawn,
+/// waiting longer after each check that changes nothing.
 #[derive(Default)]
 struct Authentication {
     refreshed: Option<Instant>,
     signed_in: [Option<bool>; 3],
+    /// The wait before the next check (`AUTH_INTERVAL` to `AUTH_MAX_INTERVAL`).
+    interval: Duration,
+    /// Whether an answer of the running or last check differs from the one before it.
+    changed: bool,
+    /// Whether a runner surface was drawn since the last frame's start.
+    wanted: bool,
+}
+
+impl Authentication {
+    /// Whether a check starts now. The first one always does; later ones wait for a runner surface and for the interval, which
+    /// is doubled when the last check changed nothing. A check that starts resets `changed` and `wanted`.
+    fn start_check(&mut self, now: Instant) -> bool {
+        let wanted = std::mem::take(&mut self.wanted);
+        let due = match self.refreshed {
+            None => true,
+            Some(at) => wanted && now.duration_since(at) >= self.interval,
+        };
+        if !due {
+            return false;
+        }
+        self.interval = match self.refreshed {
+            Some(_) if !self.changed => (self.interval * 2).clamp(AUTH_INTERVAL, AUTH_MAX_INTERVAL),
+            _ => AUTH_INTERVAL,
+        };
+        self.changed = false;
+        self.refreshed = Some(now);
+        true
+    }
+
+    fn answer(&mut self, index: usize, signed_in: bool) {
+        self.changed |= self.signed_in[index] != Some(signed_in);
+        self.signed_in[index] = Some(signed_in);
+    }
 }
 
 #[derive(Default)]
@@ -141,20 +182,25 @@ impl RunnerModels {
         locked(&self.auth).signed_in.iter().any(Option::is_none)
     }
 
+    /// A runner surface is drawn this frame: the next frame's start may check the sign-ins again (`refresh_auth`).
+    pub(super) fn mark_shown(&self) {
+        locked(&self.auth).wanted = true;
+    }
+
+    /// At each frame's start: checks the runtimes' sign-ins when one is due (`Authentication::start_check`).
     pub(super) fn refresh_auth(&self, ctx: &egui::Context) {
         if cfg!(test) { return; }
         let mut auth = locked(&self.auth);
-        if auth.refreshed.is_some_and(|at| at.elapsed() < Duration::from_secs(30)) { return; }
-        auth.refreshed = Some(Instant::now());
+        if !auth.start_check(Instant::now()) { return; }
         for (index, (_, _, kind)) in RUNNERS.into_iter().enumerate() {
             let (worker_auth, ctx) = (Arc::clone(&self.auth), ctx.clone());
             let started = thread::Builder::new().name("runner-login".into()).spawn(move || {
                 let config = designllm_runtimes::detect::RuntimeConfig::from_env();
                 let signed_in = designllm_runtimes::detect::logged_in(kind, &config);
-                locked(&worker_auth).signed_in[index] = Some(signed_in);
+                locked(&worker_auth).answer(index, signed_in);
                 ctx.request_repaint();
             });
-            if started.is_err() { auth.signed_in[index] = Some(false); }
+            if started.is_err() { auth.answer(index, false); }
         }
     }
 
@@ -301,6 +347,40 @@ mod tests {
         assert!(!runners.checking());
         assert!(runners.available("claude"));
         assert!(!runners.available("agy"));
+    }
+
+    #[test]
+    fn sign_ins_are_checked_at_start_then_only_while_shown_and_less_often_while_unchanged() {
+        let mut auth = Authentication::default();
+        let start = Instant::now();
+        assert!(auth.start_check(start), "the first check runs at start, shown or not");
+        auth.answer(0, true);
+        assert!(!auth.start_check(start + Duration::from_secs(600)), "no runner surface is drawn: no check");
+        auth.wanted = true;
+        assert!(!auth.start_check(start + Duration::from_secs(10)), "shown, but the interval has not passed");
+        auth.wanted = true;
+        let second = start + AUTH_INTERVAL;
+        assert!(auth.start_check(second));
+        assert_eq!(auth.interval, AUTH_INTERVAL, "the first check changed an answer");
+        auth.answer(0, true);
+        auth.wanted = true;
+        let third = second + AUTH_INTERVAL;
+        assert!(auth.start_check(third));
+        assert_eq!(auth.interval, AUTH_INTERVAL * 2, "an unchanged answer doubles the wait");
+        auth.wanted = true;
+        assert!(!auth.start_check(third + AUTH_INTERVAL), "the doubled wait has not passed");
+        auth.answer(0, false);
+        auth.wanted = true;
+        assert!(auth.start_check(third + AUTH_INTERVAL * 2));
+        assert_eq!(auth.interval, AUTH_INTERVAL, "a changed answer brings the short wait back");
+        let mut at = third + AUTH_INTERVAL * 2;
+        for _ in 0..10 {
+            at += AUTH_MAX_INTERVAL;
+            auth.changed = false;
+            auth.wanted = true;
+            assert!(auth.start_check(at));
+        }
+        assert_eq!(auth.interval, AUTH_MAX_INTERVAL);
     }
 
     #[test]

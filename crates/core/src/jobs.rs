@@ -2,7 +2,7 @@
 //! core owns status, attempts and the commit-time job checks. All transitions run in IMMEDIATE
 //! transactions on the single owner connection, the same serialization point as commits.
 use crate::errors::{err, integrity, invalid, is_recorded, not_found, sql, ErrExt};
-use crate::pipeline::effective_job;
+use crate::pipeline::{effective_job, Fail};
 use crate::receipts::{change_key, key_for, reject_duplicate_set};
 use crate::store::{self, status_str, StoredResult};
 
@@ -77,6 +77,50 @@ fn proposal_row(conn: &Connection, proposal_id: &str) -> DltResult<ProposalRow> 
     })
 }
 fn status_for(e: &DltError) -> &'static str { if e.code == ErrorCode::RevisionConflict { "conflict" } else { "rejected" } }
+
+/// Job/attempt check for writes. Called during evaluation and again inside the commit
+/// transaction (the same serialization point as cancel).
+pub(crate) fn check_job_write(conn: &Connection, job: &JobRef, artifact_id: &str, allowed: &BTreeSet<Intent>) -> DltResult<store::JobRow> {
+    let row = store::job_row(conn, &job.job_id)?;
+    let attempt = store::attempt_state(conn, &job.job_id, &job.attempt_id)?
+        .ok_or_else(|| not_found(format!("attempt {} of job {} not found", job.attempt_id, job.job_id)))?;
+    if row.status == JobStatus::Canceled || attempt == "canceled" {
+        return Err(err(ErrorCode::Canceled, format!("job {} attempt {} was canceled; late results are rejected", job.job_id, job.attempt_id)));
+    }
+    if attempt != "active" || row.current_attempt != job.attempt_id || !matches!(row.status, JobStatus::Queued | JobStatus::Running | JobStatus::Validating) {
+        return Err(err(ErrorCode::JobNotActive, format!("job {} is {} and attempt {} is {attempt}", job.job_id, status_str(row.status), job.attempt_id)));
+    }
+    if row.artifact_id != artifact_id { return Err(invalid(format!("job {} is bound to artifact {}, not {artifact_id}", job.job_id, row.artifact_id))); }
+    let exceeding: Vec<&Intent> = allowed.iter().filter(|i| !row.allowed.contains(i)).collect();
+    if !exceeding.is_empty() {
+        return Err(err(ErrorCode::ContentLocked, format!("allowed_intents {exceeding:?} exceed the scope of job {}", job.job_id)));
+    }
+    Ok(row)
+}
+
+/// The check of a job's document commit (every revision a job writes goes through `commit_inner` or `commit_group_inner`),
+/// inside the commit transaction of an artifact at `revision`: [`check_job_write`], whose refusal is the request's receipt
+/// (`Fail::New`), and a job started with `deliver_as: proposal` never commits itself. Its work reaches the document only
+/// through the user's `proposal.apply`, which commits without a job. That refusal is not recorded (`Fail::Final`): the job
+/// sends the same change set, request id included, to proposal.create next, as the refusal asks, and a stored refusal under
+/// that request id would answer the proposal with it.
+pub(crate) fn check_job_commit(conn: &Connection, job: &JobRef, artifact_id: &str, allowed: &BTreeSet<Intent>, revision: Revision) -> Result<store::JobRow, Fail> {
+    let row = check_job_write(conn, job, artifact_id, allowed).map_err(|e| Fail::New(e.at(revision)))?;
+    if row.request.deliver_as == Some(DeliverAs::Proposal) {
+        return Err(Fail::Final(err(ErrorCode::ContentLocked, format!("job {} delivers its work as a proposal; it cannot change the artifact itself, send the change set with proposal.create", job.job_id)).at(revision)));
+    }
+    Ok(row)
+}
+
+/// The receipt id of `proposal.apply` of one proposal: a UUID derived from the proposal id. It never meets the request id of
+/// the proposal's change set, which may already hold another receipt (a job's refused `changes.apply` of the same change set).
+fn proposal_apply_request_id(proposal_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("designllm proposal.apply receipt\n{proposal_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid().hyphenated().to_string()
+}
 
 impl Workspace {
     fn validate_figure_refs(&self, refs: &[FigureRevisionRef]) -> DltResult<()> {
@@ -220,7 +264,7 @@ impl Workspace {
             artifacts.insert(row.artifact_id.clone());
         }
         for artifact_id in artifacts {
-            let _ = self.refresh_holds(&artifact_id);
+            self.refresh_holds(&artifact_id);
         }
         Ok(())
     }
@@ -440,21 +484,29 @@ impl Workspace {
         let job_id = audit_job.as_ref().map(|j| j.job_id.clone());
         let mut cs = prop.change_set.clone();
         cs.job_ref = None;
-        let key = key_for("proposal.apply", &cs.request_id, &json!({ "proposal_id": prop.id, "change_set": prop.change_set }))?;
+        let request = json!({ "proposal_id": prop.id, "change_set": prop.change_set });
+        // The receipt has an id of its own, derived from the proposal: the change set's request id may hold the receipt of
+        // another method (a job's refused changes.apply of this change set). The revision still carries the change set's id.
+        let key = key_for("proposal.apply", &proposal_apply_request_id(&prop.id), &request)?;
         // Replays return the stored outcome (before any job-state check, no second event).
         if let Some(found) = store::find_receipt(&self.conn, &key)? { return found; }
+        // A proposal applied by an earlier build has its receipt under the change set's request id.
+        match store::find_receipt(&self.conn, &key_for("proposal.apply", &cs.request_id, &request)?)? {
+            Some(Err(e)) if e.code == ErrorCode::RequestIdMismatch => {}
+            Some(found) => return found,
+            None => {}
+        }
         if let Some(j) = &audit_job {
             let job = store::job_row(&self.conn, &j.job_id)?;
             if job.status == JobStatus::Canceled { return Err(err(ErrorCode::Canceled, format!("proposal {} belongs to canceled job {}", prop.id, j.job_id))); }
         }
-        match self.apply_keyed(&cs, key, None, audit_job) {
-            Ok(result) => {
-                self.set_proposal_status(&prop.id, "applied", None)?;
-                let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-                store::insert_event(&tx, Some(&prop.artifact_id), Some(result.revision), "proposal.applied", &json!({ "proposal_id": prop.id, "request_id": result.request_id, "job_id": job_id }))?;
-                tx.commit().map_err(sql)?;
-                to_value(&result)
-            }
+        match self.apply_keyed_for_proposal(
+            &cs,
+            key,
+            audit_job,
+            crate::pipeline::ProposalApplyCommit { proposal_id: prop.id.clone(), job_id, change_request_id: cs.request_id.clone() },
+        ) {
+            Ok(result) => to_value(&result),
             Err(e) => {
                 if is_recorded(&e.code) { self.set_proposal_status(&prop.id, status_for(&e), Some(&e))?; }
                 Err(e)

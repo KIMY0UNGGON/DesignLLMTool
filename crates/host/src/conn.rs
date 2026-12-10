@@ -104,11 +104,11 @@ pub(crate) fn serve_connection(shared: Arc<Shared>, pipe: Pipe) {
     }
     // The core lists a connection from its hello until its pipe closes.
     if let Some(record) = lock(&conn.reported).take() {
-        shared.core_call(|ws| ws.client_disconnected(&record.connection_id));
+        let _ = shared.try_core_call(|ws| ws.client_disconnected(&record.connection_id));
     }
     // Nothing can reconnect as this connection: its reservations end now instead of after their ttl.
     if let Some(identity) = conn.identity.as_ref().filter(|identity| identity.per_connection()) {
-        shared.core_call(|ws| ws.release_caller_reservations(identity.prefix()));
+        let _ = shared.try_core_call(|ws| ws.release_caller_reservations(identity.prefix()));
     }
     drop(conn);
     shared.release();
@@ -251,6 +251,7 @@ impl LaneContext {
     fn answer(&self, queued: QueuedRequest) -> bool {
         let QueuedRequest { request: req, received } = queued;
         let mut turn = lock(&self.link.turn);
+        let req_id = req.id.clone();
         let method = req.method.clone();
         let job_id = req.params.get("job_id").and_then(Value::as_str).map(str::to_string);
         // job.set_client names this connection's MCP client; the listing shows the name from its success on.
@@ -260,7 +261,7 @@ impl LaneContext {
         let gui = self.gui;
         let caller = self.caller.as_ref();
         let (reads, cancel) = (&self.shared.pdf_reads, &self.cancel);
-        let start = self.shared.core_call(move |ws| {
+        let start = match self.shared.try_core_call(move |ws| {
             // The verified gui connection's file paths are the user's (core `dispatch_start_gui`); others are an agent's, judged
             // by the review gate first. The gate reads within the caller's scope, so its history previews see the same receipts.
             let dispatched = if gui {
@@ -289,7 +290,13 @@ impl LaneContext {
                 Dispatch::OpenPdf { id, open } => Started::OpenPdf { id, open, listed: reads.list(None, cancel) },
                 Dispatch::Render(job) => Started::Render(job),
             }
-        });
+        }) {
+            Ok(started) => started,
+            Err(error) => {
+                let _ = self.link.send(&IpcMessage::Response(RpcResponse::failure(req_id, error)));
+                return false;
+            }
+        };
         let (response, binary) = match start {
             Started::Answered(response) => (response, None),
             Started::Render(job) => {
@@ -301,7 +308,10 @@ impl LaneContext {
                 let stop = || cancel.is_canceled() || self.shared.is_stopping();
                 let drawn = draw(&job, &self.shared.rasters, stop);
                 turn = lock(&self.link.turn);
-                self.shared.core_call(|ws| ws.finish_render(job, drawn))
+                match self.shared.try_core_call(|ws| ws.finish_render(job, drawn)) {
+                    Ok(pair) => pair,
+                    Err(error) => (RpcResponse::failure(req_id.clone(), error), None),
+                }
             }
             Started::ReadPdf(read, listed) => {
                 // The reader runs without the core lock and without the turn: other connections are served, and events
@@ -311,7 +321,11 @@ impl LaneContext {
                     .run(|| read.run(cancel))
                     .unwrap_or_else(|| Err(DltError::new(ErrorCode::Canceled, "the PDF read was canceled before it ran")));
                 turn = lock(&self.link.turn);
-                (self.shared.core_call(|ws| ws.finish_pdf_read(read, reading)), None)
+                let resp = match self.shared.try_core_call(|ws| ws.finish_pdf_read(read, reading)) {
+                    Ok(resp) => resp,
+                    Err(error) => RpcResponse::failure(req_id.clone(), error),
+                };
+                (resp, None)
             }
             Started::OpenPdf { id, open, listed } => {
                 drop(turn);
@@ -323,7 +337,7 @@ impl LaneContext {
                     Err(error)
                 });
                 turn = lock(&self.link.turn);
-                let result = self.shared.core_call(|ws| ws.finish_pdf_open(open, converted, cancel));
+                let result = self.shared.try_core_call(|ws| ws.finish_pdf_open(open, converted, cancel)).and_then(|r| r);
                 let response = match result {
                     Ok(value) => RpcResponse::success(id, value),
                     Err(error) => RpcResponse::failure(id, error),
@@ -375,8 +389,9 @@ fn count_down(waiting: &AtomicUsize) {
 
 /// Tells the core about a connection: after its hello, and again when it learns the client's name.
 fn report(shared: &Shared, reported: &Mutex<Option<ClientConnection>>, record: ClientConnection) {
-    shared.core_call(|ws| ws.client_connected(record.clone()));
-    *lock(reported) = Some(record);
+    if shared.try_core_call(|ws| ws.client_connected(record.clone())).is_ok() {
+        *lock(reported) = Some(record);
+    }
 }
 
 /// Draws a render job outside the core. A job that draws nothing (its pixels are held, `RenderJob::draw_pixels` is None) takes no
@@ -529,7 +544,7 @@ impl Connection {
             },
         };
         if self.write_response(response).is_err() {
-            return Flow::Close;
+            return if matches!(flow, Flow::Stop) { Flow::Stop } else { Flow::Close };
         }
         flow
     }
@@ -614,6 +629,8 @@ impl Connection {
                     let message = "host.stop is not available to bridge connections";
                     return Routed::Answered(self.forbidden(&id, message), Flow::Continue);
                 }
+                // Initiate shutdown immediately so a failed response write cannot leave a zombie host running (`BUG-02`).
+                self.shared.begin_shutdown();
                 let canceled = jobs::stop_all(&self.shared);
                 self.shared.pdf_reads.cancel_all();
                 let result = json!({ "stopped": true, "canceled_jobs": canceled });
@@ -685,13 +702,21 @@ impl Connection {
             }
         };
         if role == Role::Gui {
-            if let Err(error) =
-                gui_identity::verify_gui_client(&self.link.pipe, &self.shared.jobs, &self.shared.options.gui_executables)
-            {
+            let provided_token = req.params.get("gui_token").and_then(Value::as_str);
+            if let Err(error) = gui_identity::verify_gui_client(
+                &self.link.pipe,
+                &self.shared.jobs,
+                &self.shared.options.gui_executables,
+                &self.shared.gui_token,
+                provided_token,
+            ) {
                 return (protocol::response_err(&id, error), Flow::Close);
             }
         }
-        let result = self.hello_result(role, binding.as_ref());
+        let result = match self.hello_result(role, binding.as_ref()) {
+            Ok(result) => result,
+            Err(error) => return (protocol::response_err(&id, error), Flow::Close),
+        };
         self.role = Some(role);
         self.binding = binding;
         self.identity = match role {
@@ -714,7 +739,7 @@ impl Connection {
     /// A bound connection must name the job's current attempt. A canceled attempt still binds: the core
     /// refuses its late writes with CANCELED, which is the rule under test.
     fn verify_binding(&self, job: &JobRef) -> Result<(), DltError> {
-        let current = self.shared.core_call(|ws| ws.job(&job.job_id))?;
+        let current = self.shared.try_core_call(|ws| ws.job(&job.job_id))??;
         if current.attempt_id != job.attempt_id {
             return Err(protocol::error(
                 ErrorCode::JobNotActive,
@@ -725,9 +750,9 @@ impl Connection {
         Ok(())
     }
 
-    fn hello_result(&self, role: Role, binding: Option<&JobRef>) -> Value {
-        let (workspace_id, kinds) = self.shared.core_call(|ws| (ws.id().to_string(), ws.registered_kinds()));
-        json!({
+    fn hello_result(&self, role: Role, binding: Option<&JobRef>) -> Result<Value, DltError> {
+        let (workspace_id, kinds) = self.shared.try_core_call(|ws| (ws.id().to_string(), ws.registered_kinds()))?;
+        Ok(json!({
             "workspace_id": workspace_id,
             "protocol_version": PROTOCOL_VERSION,
             "schema_version": SCHEMA_VERSION,
@@ -738,7 +763,7 @@ impl Connection {
                 "accepted_role": role.name(),
                 "job_ref": binding.map(|j| protocol::job_ref_value(&j.job_id, &j.attempt_id)),
             },
-        })
+        }))
     }
 
     fn heartbeat(&self) -> Value {
@@ -751,7 +776,7 @@ impl Connection {
     }
 
     fn status(&self) -> Value {
-        let active = self.shared.core_call(|ws| ws.active_jobs()).ok();
+        let active = self.shared.try_core_call(|ws| ws.active_jobs()).ok().and_then(Result::ok);
         json!({
             "pid": self.shared.pid,
             "mode": mode_name(self.shared.mode),
@@ -816,7 +841,7 @@ impl Connection {
 
 /// Methods that only the desktop app's connection may call (docs/UI_CHANNEL.md). The core answers them to any
 /// unbound connection, so the host decides by role.
-const GUI_ONLY_METHODS: &[&str] = &["ui.state.publish", "ui.command.complete", "render.pixels"];
+const GUI_ONLY_METHODS: &[&str] = &["ui.state.publish", "ui.command.complete", "render.pixels", "render.chart"];
 
 /// The refusal for a request only the gui role may make, or None when the request may proceed. `events.poll` is
 /// open to every connection, except a poll of a view (`view_id` or `view_token` given).
@@ -914,3 +939,17 @@ mod exposure_tests;
 #[cfg(test)]
 #[path = "conn_draw_tests.rs"]
 mod draw_tests;
+
+#[cfg(test)]
+mod phase1_gui_only_tests {
+    use super::*;
+
+    #[test]
+    fn render_chart_is_restricted_to_unbound_gui_connections() {
+        let req = core_request("render.chart", json!({ "artifact_id": "a", "expected_revision": 0, "sheet": 0, "drawing": 0 }));
+        assert!(gui_only_refusal(Role::Gui, false, &req).is_none());
+        assert!(gui_only_refusal(Role::Bridge, false, &req).is_some());
+        assert!(gui_only_refusal(Role::Bridge, true, &req).is_some());
+        assert!(gui_only_refusal(Role::Cli, false, &req).is_some());
+    }
+}

@@ -12,10 +12,9 @@ pub(crate) const HEADER_BYTES: usize = 1 << 20;
 pub(crate) fn image_size(b: &[u8]) -> Option<(u32, u32)> {
     let le16 = |i: usize| -> Option<u32> { Some(u32::from(u16::from_le_bytes([*b.get(i)?, *b.get(i + 1)?]))) };
     let le24 = |i: usize| -> Option<u32> { Some(u32::from(*b.get(i)?) | u32::from(*b.get(i + 1)?) << 8 | u32::from(*b.get(i + 2)?) << 16) };
-    let be32 = |i: usize| -> Option<u32> { Some(u32::from_be_bytes([*b.get(i)?, *b.get(i + 1)?, *b.get(i + 2)?, *b.get(i + 3)?])) };
     let size = if b.starts_with(&designllm_contracts::media_header::PNG_SIGNATURE) {
-        if b.get(12..16)? != b"IHDR" { return None; }
-        (be32(16)?, be32(20)?)
+        // The engines' rule (contracts media_header, decision D2): an IHDR chunk of length 13 right after the signature.
+        return designllm_contracts::media_header::png_size(b);
     } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
         (le16(6)?, le16(8)?)
     } else if b.starts_with(&[0xFF, 0xD8]) {
@@ -235,6 +234,25 @@ mod tests {
         let mut extended = b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0".to_vec();
         extended.extend_from_slice(&[0x1F, 0x03, 0x00, 0x57, 0x02, 0x00]);
         assert_eq!(image_size(&extended), Some((800, 600)));
+    }
+
+    /// asset.import reports no size for a PNG the engines refuse (contracts `media_header::png_size`): the IHDR chunk must
+    /// follow the signature with the length 13.
+    #[test]
+    fn a_png_whose_ihdr_length_is_not_13_has_no_size() {
+        let png = |length: u8| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0".to_vec();
+            bytes.push(length);
+            bytes.extend_from_slice(b"IHDR");
+            bytes.extend_from_slice(&640u32.to_be_bytes());
+            bytes.extend_from_slice(&480u32.to_be_bytes());
+            bytes
+        };
+        assert_eq!(image_size(&png(13)), Some((640, 480)));
+        for length in [0, 12, 14, 255] {
+            assert_eq!(image_size(&png(length)), None, "IHDR length {length}");
+            assert_eq!(image_size(&png(length)), designllm_contracts::media_header::png_size(&png(length)));
+        }
     }
 
     #[test]

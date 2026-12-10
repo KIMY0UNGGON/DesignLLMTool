@@ -289,25 +289,12 @@ impl DesktopApp {
         let Some(poster_asset) = pending.poster_asset.clone() else { return };
         let Some(apply) = pending.apply.clone() else { return };
         let retried = pending.resolution_retry_sent;
-        let Some((active, artifact, context)) = self
-            .active
-            .as_ref()
-            .zip(self.artifact.as_ref())
-            .zip(self.context.as_ref())
-            .map(|((active, artifact), context)| (active, artifact, context))
-        else {
-            return;
-        };
-        if active.id != intent.artifact_id
-            || artifact.id != intent.artifact_id
-            || context.artifact_id != intent.artifact_id
-            || active.revision != artifact.revision
-            || artifact.revision != context.revision
-        {
-            return;
-        }
+        let Some(revision) = self.synced_revision(&intent.artifact_id) else { return };
+        let Some(artifact) = self.artifact.as_ref() else { return };
+        // From here on the latest state of the artifact is read. Each outcome but a resend is final: the window does not send
+        // the insertion again (that could add a second node), so an insertion it cannot confirm is given up with a notice.
         let ArtifactBody::Canvas(document) = &artifact.body else {
-            self.set_video_uncertain_message("최신 작업물이 Canvas가 아니므로 동영상 추가 결과를 확정하지 못했습니다".into());
+            self.give_up_uncertain_video_insert("최신 작업물이 Canvas가 아니므로 동영상 추가 결과를 확정하지 못했습니다");
             return;
         };
         let found = document
@@ -323,24 +310,24 @@ impl DesktopApp {
                 self.video_insert = None;
                 self.notices.info("동영상 노드가 이미 추가된 것을 확인했습니다", super::Instant::now());
             } else {
-                self.set_video_uncertain_message("같은 노드 ID에 다른 내용이 있어 자동 재전송하지 않습니다. 최신 작업물을 확인하세요".into());
+                self.give_up_uncertain_video_insert("같은 노드 ID에 다른 내용이 있어 자동 재전송하지 않습니다. 최신 작업물을 확인하세요");
             }
             return;
         }
         if document.pages.iter().any(|page| find_node_in_page(&page.nodes, &node_id).is_some()) {
-            self.set_video_uncertain_message("동영상 노드 ID가 다른 페이지에 있어 자동 재전송하지 않습니다. 최신 작업물을 확인하세요".into());
+            self.give_up_uncertain_video_insert("동영상 노드 ID가 다른 페이지에 있어 자동 재전송하지 않습니다. 최신 작업물을 확인하세요");
             return;
         }
-        if artifact.revision != intent.expected_revision {
-            self.set_video_uncertain_message("작업물 revision이 바뀌어 자동 재전송하지 않습니다. 최신 작업물을 확인하세요".into());
+        if revision != intent.expected_revision {
+            self.give_up_uncertain_video_insert("작업물 revision이 바뀌어 자동 재전송하지 않습니다. 최신 작업물을 확인하세요");
             return;
         }
         if !self.video_insert_intent_is_current(&intent) {
-            self.set_video_uncertain_message("선택 또는 페이지가 바뀌어 자동 재전송하지 않습니다. 추가 결과를 직접 확인하세요".into());
+            self.give_up_uncertain_video_insert("선택 또는 페이지가 바뀌어 자동 재전송하지 않습니다. 추가 결과를 직접 확인하세요");
             return;
         }
         if retried {
-            self.set_video_uncertain_message("같은 요청으로 한 번 더 결과를 확인했지만 확정하지 못했습니다. 중복 방지를 위해 재전송하지 않습니다".into());
+            self.give_up_uncertain_video_insert("같은 요청으로 한 번 더 결과를 확인했지만 확정하지 못했습니다. 중복 방지를 위해 재전송하지 않습니다");
             return;
         }
         if let Some(pending) = self.video_insert.as_mut() {
@@ -356,7 +343,7 @@ impl DesktopApp {
                 video.apply = Some(apply);
             }
         } else {
-            self.set_video_uncertain_message("같은 요청을 다시 보내지 못했습니다. 자동 중복 방지는 유지하며 최신 상태를 확인하세요".into());
+            self.give_up_uncertain_video_insert("같은 요청을 다시 보내지 못했습니다. 자동 중복 방지는 유지하며 최신 상태를 확인하세요");
         }
     }
 
@@ -365,6 +352,15 @@ impl DesktopApp {
             pending.stage = VideoInsertStage::OutcomeUncertain;
             pending.message = Some(message);
         }
+    }
+
+    /// Ends an insertion whose outcome nothing can settle any more: its temporary poster is removed, the editor, Cancel and
+    /// the close guard no longer wait for it, and `message` (a warning) says what to check in the artifact.
+    fn give_up_uncertain_video_insert(&mut self, message: &str) {
+        let Some(token) = self.video_insert.as_ref().map(|pending| pending.intent.token.clone()) else { return };
+        self.cleanup_video_poster_temp(&token);
+        self.video_insert = None;
+        self.notices.warning(message.to_owned(), super::Instant::now());
     }
 
     pub(super) fn video_insert_intent(&self, at: Option<super::toolbox::AddAt>) -> Result<VideoInsertIntent, String> {
@@ -919,9 +915,7 @@ pub(super) fn video_alt_from_path(path: &std::path::Path) -> String {
     if alt.is_empty() { "동영상".into() } else { alt.to_owned() }
 }
 
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
+use designllm_contracts::is_sha256_hex as valid_sha256;
 
 fn source_asset_matches(asset: &AssetRef, source: &designllm_web_preview::VideoSourceInfo) -> bool {
     asset.sha256 == source.sha256
@@ -944,6 +938,8 @@ const VIDEO_POSTER_TEMP_PREFIX: &str = "designllm-video-poster-";
 pub(crate) fn remove_orphaned_video_poster_temp() {
     remove_orphaned_video_posters();
     designllm_web_preview::remove_orphaned_video_poster_work();
+    designllm_web_preview::remove_orphaned_temp_dirs("designllm-play-");
+    designllm_web_preview::remove_orphaned_preview_sessions();
 }
 
 pub(super) fn remove_orphaned_video_posters() -> usize {
@@ -1029,4 +1025,52 @@ fn find_node_in_page<'a>(nodes: &'a [Node], node_id: &str) -> Option<&'a Node> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod uncertain_outcome_tests {
+    use super::*;
+    use super::super::{state::ApplyContext, test_support::{context, summary, Harness}, Screen};
+    use designllm_contracts::{Artifact, CanvasDocument, Page, Selection, Size};
+
+    /// An insertion whose outcome is unknown, that the window can neither confirm nor send again (the canvas moved on to
+    /// another revision without the node), ends with a notice instead of holding Cancel, the close guard and agent follow
+    /// for the rest of the session.
+    #[test]
+    fn an_unconfirmable_uncertain_insertion_is_given_up_with_a_notice() {
+        let mut harness = Harness::new();
+        let app = &mut harness.app;
+        let page = Page::new("page-1", Size::slide());
+        let mut artifact = Artifact::new(ArtifactKind::Canvas, "video", "canvas.v1", ArtifactBody::Canvas(CanvasDocument { pages: vec![page], ..Default::default() }));
+        artifact.id = "a1".into();
+        artifact.revision = 2;
+        let view_id = app.view_id.clone();
+        app.screen = Screen::Editor;
+        app.active = Some(serde_json::from_value(summary("a1", "canvas", 2)).expect("a summary"));
+        app.context = Some(serde_json::from_value(context("a1", &view_id, 2)).expect("a context"));
+        app.artifact = Some(artifact);
+        let asset = |hash: &str| AssetRef { sha256: hash.repeat(64), mime: "image/png".into(), bytes: 1 };
+        let token = "uncertain-video".to_owned();
+        let apply = ApplyContext {
+            request_id: "request".into(), workspace_id: "w1".into(), artifact_id: "a1".into(), base_revision: 1, operations: Vec::new(),
+            allowed_intents: [Intent::Content].into(), actor: "desktop".into(), user_edit: true, retryable: true, held_edit_id: None,
+            after_action: PendingAction::VideoInsertApply { token: token.clone() },
+        };
+        app.video_insert = Some(PendingVideoInsert {
+            intent: VideoInsertIntent {
+                token, artifact_id: "a1".into(), expected_revision: 1, page_index: 0, page_id: "page-1".into(), center: None,
+                view_id, expected_selection: Selection::default(), selection_generation: 0,
+            },
+            source_path: "movie.mp4".into(), stage: VideoInsertStage::OutcomeUncertain, source_info: None,
+            source_asset: Some(asset("a")), poster: None, poster_asset: Some(asset("b")), poster_temp_path: None, worker_cancel: None,
+            cancel_requested: false, node_id: "video-node".into(), apply: Some(apply), resolution_retry_sent: false, message: None,
+        });
+
+        app.reconcile_video_insert_after_refresh();
+
+        assert!(app.video_insert.is_none(), "nothing can settle the insertion any more");
+        let notice = app.notices.current(super::super::Instant::now()).map(|notice| notice.text.clone());
+        assert!(notice.as_deref().is_some_and(|text| text.contains("revision")), "the notice says what to check: {notice:?}");
+        assert!(harness.sent().iter().all(|(_, method, _)| method != "changes.apply"), "the insertion is not sent again");
+    }
 }

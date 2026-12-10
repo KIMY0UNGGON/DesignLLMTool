@@ -32,15 +32,10 @@ const DIR_TURN: i64 = 21_600_000;
 
 /// `#RRGGBB` or `#RRGGBBAA` as its upper-case six digits and its alpha (255 when absent). `None` for any other text.
 pub fn parse_colour(colour: &str) -> Option<(String, u8)> {
-    let body = colour.strip_prefix('#')?;
-    if !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    match body.len() {
-        6 => Some((body.to_ascii_uppercase(), 255)),
-        8 => Some((body[..6].to_ascii_uppercase(), u8::from_str_radix(&body[6..], 16).ok()?)),
-        _ => None,
-    }
+    let body = colour.strip_prefix('#').filter(|body| matches!(body.len(), 6 | 8))?;
+    // Six or eight ASCII hex digits once parsed, so the slice is on a character boundary.
+    let parsed = designllm_contracts::color::parse_hex_digits(body)?;
+    Some((body[..6].to_ascii_uppercase(), parsed.a))
 }
 
 /// The shadow with its colour in the stored form: upper case, and without an alpha of 255. Its offset is in the form the

@@ -9,7 +9,7 @@
 //! does not map leaves only its own code without text. The names are not checked against the glyphs of the program, because its
 //! charstrings are encrypted and not read.
 
-use super::{is_delimiter, tokenize, Budget, Token};
+use super::{is_delimiter, tokenize, ParseBudget, Token};
 use crate::content::Meters;
 use crate::error::PResult;
 use crate::glyph_names;
@@ -28,14 +28,7 @@ pub(crate) fn read_builtin_encoding(program: &[u8], meters: Meters<'_>) -> PResu
     let Some(cleartext) = cleartext(program) else {
         return Ok(None);
     };
-    let mut budget = Budget::new(meters);
-    match parse_encoding(cleartext, &mut budget) {
-        Some(names) => Ok(Some(names)),
-        None => match budget.refused.take() {
-            Some(refusal) => Err(refusal),
-            None => Ok(None),
-        },
-    }
+    ParseBudget::run(meters, |budget| parse_encoding(cleartext, budget).ok_or(())).map(Result::ok)
 }
 
 /// The bytes before the first `eexec` operator, or None when there is none, or when they are over the limit.
@@ -80,7 +73,7 @@ fn regular_end(data: &[u8], i: usize) -> usize {
 }
 
 /// The glyph names of the encoding in the cleartext. None when there is none, or when it is not one of the accepted forms.
-fn parse_encoding(cleartext: &[u8], budget: &mut Budget<'_>) -> Option<Vec<String>> {
+fn parse_encoding(cleartext: &[u8], budget: &mut ParseBudget<'_>) -> Option<Vec<String>> {
     let tokens = tokenize(cleartext, budget).ok()?;
     let word = |i: usize, w: &str| matches!(tokens.get(i), Some(Token::Keyword(k)) if k == w);
     // The program names its encoding once. A second /Encoding is not chosen between, so it refuses the program.

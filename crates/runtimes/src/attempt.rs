@@ -16,7 +16,7 @@ use crate::audit::{ModelCheck, RunAudit};
 use crate::detect::{RuntimeInfo, RuntimeKind};
 use crate::invocation::{build, LaunchSpec};
 use crate::progress::ProgressBuffer;
-use crate::job::{resume_child, spawn_suspended_in_job_with_env, JobObject};
+use crate::job::{resume_child_in_job, spawn_suspended_in_job_with_env, try_wait_and_cleanup, JobObject};
 
 /// Poll interval for the exit check.
 const EXIT_POLL: Duration = Duration::from_millis(25);
@@ -65,6 +65,11 @@ impl JobWatch {
     pub fn process_ids(&self) -> DltResult<Vec<u32>> {
         self.job.process_ids().map_err(|e| DltError::new(ErrorCode::Io, format!("cannot query the job: {e}")))
     }
+
+    /// True when `pid` belongs to this attempt's job (or descends from it on Unix).
+    pub fn contains_pid(&self, pid: u32) -> DltResult<bool> {
+        self.job.contains_pid(pid).map_err(|e| DltError::new(ErrorCode::Io, format!("cannot query the job: {e}")))
+    }
 }
 
 /// Validates the spec, builds the invocation, and starts the runtime inside a new job object.
@@ -109,7 +114,7 @@ pub fn start_with_transcript_watched(
     };
     let job = Arc::new(job);
     on_assigned(JobWatch { job: Arc::clone(&job) });
-    if let Err(e) = resume_child(&child) {
+    if let Err(e) = resume_child_in_job(&child, &job) {
         let _ = job.terminate(1);
         let _ = child.kill();
         let _ = child.wait();
@@ -310,12 +315,11 @@ impl Attempt {
         loop {
             let status = {
                 let mut child = lock(&self.inner.child);
-                child.try_wait()?
+                try_wait_and_cleanup(&mut child, &self.inner.job)?
             };
             if let Some(status) = status {
                 let code = status.code().unwrap_or(-1);
                 *lock(&self.inner.exit_code) = Some(code);
-                let _ = self.inner.job.terminate(0);
                 self.join_readers(READER_JOIN);
                 return Ok(WaitOutcome::Exited(code));
             }

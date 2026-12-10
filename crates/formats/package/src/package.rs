@@ -118,9 +118,22 @@ impl Package {
             return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package exceeds the input size limit"));
         }
         let source: Arc<[u8]> = Arc::from(bytes);
-        let scanned = scan_central_directory(bytes)?.records.len();
+        let directory = scan_central_directory(bytes)?;
+        let scanned = directory.records.len();
         if scanned > limits.max_entries {
             return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package has too many entries"));
+        }
+        // Reject overlapping local entry spans upfront during open (prevents shared-stream ZIP bombs).
+        {
+            let mut spans: Vec<Range<usize>> = Vec::with_capacity(directory.records.len());
+            for (idx, record) in directory.records.iter().enumerate() {
+                let name = format!("entry[{idx}]");
+                spans.push(entry_span(bytes, &directory, record, &name)?);
+            }
+            spans.sort_unstable_by_key(|span| span.start);
+            if spans.windows(2).any(|pair| pair[0].end > pair[1].start) {
+                return Err(error(ErrorCode::InvalidArgument, DIAG_MALFORMED, "entries overlap in the source archive"));
+            }
         }
         let mut entries = Vec::new();
         {
@@ -164,6 +177,11 @@ impl Package {
                 total = total.saturating_add(declared);
                 if total > limits.max_total_bytes {
                     return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package exceeds the total uncompressed size limit"));
+                }
+                if total >= limits.ratio_check_min_bytes
+                    && u128::from(total) > u128::from((bytes.len() as u64).max(1)) * u128::from(limits.max_compression_ratio)
+                {
+                    return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package has a suspicious aggregate compression ratio"));
                 }
                 if declared >= limits.ratio_check_min_bytes
                     && u128::from(declared) > u128::from(compressed) * u128::from(limits.max_compression_ratio)
@@ -223,17 +241,26 @@ impl Package {
     /// by ASCII case is rejected. Directory names (ending in `/`) are not accepted here.
     pub fn set_part(&mut self, name: &str, bytes: Vec<u8>) -> DltResult<()> {
         validate_name(name, false)?;
-        if bytes.len() as u64 > Limits::default().max_entry_bytes {
+        let limits = Limits::default();
+        if bytes.len() as u64 > limits.max_entry_bytes {
             return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, format!("part {name:?} exceeds the per-entry size limit")));
         }
+        let current_total: u64 = self.entries.iter().map(|e| e.data.len() as u64).sum();
         if let Some(&position) = self.index.get(name) {
             let entry = &mut self.entries[position];
             if entry.data == bytes {
                 return Ok(());
             }
+            let next_total = current_total.saturating_sub(entry.data.len() as u64).saturating_add(bytes.len() as u64);
+            if next_total > limits.max_total_bytes {
+                return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package exceeds the total uncompressed size limit"));
+            }
             entry.data = bytes;
             entry.modified = true;
             return Ok(());
+        }
+        if current_total.saturating_add(bytes.len() as u64) > limits.max_total_bytes {
+            return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package exceeds the total uncompressed size limit"));
         }
         if self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
             return Err(error(

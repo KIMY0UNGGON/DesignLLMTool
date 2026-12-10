@@ -78,12 +78,22 @@ ARCHIVE_URL="$RELEASE_URL/$PACKAGE_NAME.tar.gz"
 PREVIEW=0
 if [ "$DRY_RUN" = 1 ] || [ "$CLIENT" = "print" ]; then PREVIEW=1; fi
 
-# Saves the file at URL $1 to path $2, with curl or else wget.
+# Saves the file at URL $1 to path $2, with curl or else wget. Enforces HTTPS (or file:// for local test fixtures).
 fetch() {
+    case "$1" in
+        https://*|file://*) ;;
+        *)
+            warn "refusing non-HTTPS download URL: $1"
+            return 1
+            ;;
+    esac
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --retry 2 -o "$2" "$1"
+        curl -fsSL --proto '=https,file' --tlsv1.2 --retry 2 -o "$2" "$1"
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -O "$2" "$1"
+        case "$1" in
+            https://*) wget --https-only -q -O "$2" "$1" ;;
+            file://*) cp "${1#file://}" "$2" ;;
+        esac
     else
         warn "neither curl nor wget is installed, so the package cannot be downloaded."
         return 1
@@ -104,34 +114,41 @@ download_package() {
     local tmp archive expected actual
     mkdir -p "$ROOT/release" || die "cannot create $ROOT/release"
     tmp="$(mktemp -d "$ROOT/release/.install.XXXXXXXX")" || die "cannot stage the download under $ROOT/release"
+    # An interrupt ends the install (130) instead of falling through to a source build.
+    trap 'rm -rf "${tmp:-}"' EXIT
+    trap 'rm -rf "${tmp:-}"; exit 130' INT TERM
     archive="$tmp/$PACKAGE_NAME.tar.gz"
     echo "Downloading $ARCHIVE_URL..."
     if ! fetch "$ARCHIVE_URL" "$archive" || ! fetch "$ARCHIVE_URL.sha256" "$archive.sha256"; then
         warn "could not download the package for $OS-$ARCH from $RELEASE_URL."
-        rm -rf "$tmp"; return 1
+        rm -rf "$tmp"; trap - EXIT INT TERM; return 1
     fi
     expected="$(cut -d ' ' -f 1 < "$archive.sha256" | tr 'A-F' 'a-f')"
     actual="$(sha256_of "$archive")"
     if [ -z "$expected" ] || [ "$expected" != "$actual" ]; then
         warn "the downloaded package does not match its SHA-256 ($actual, expected $expected)."
-        rm -rf "$tmp"; return 1
+        rm -rf "$tmp"; trap - EXIT INT TERM; return 1
     fi
-    # Every entry must lie inside the package folder.
-    if ! tar -tzf "$archive" > "$tmp/entries" \
-        || awk -v top="$PACKAGE_NAME/" 'index($0, top) != 1 || index($0, "/../") || $0 ~ /\/\.\.$/ { bad = 1 } END { exit !bad }' "$tmp/entries"; then
-        warn "the downloaded package holds files outside $PACKAGE_NAME/."
-        rm -rf "$tmp"; return 1
+    # Reject symlinks, hardlinks, devices, FIFOs, and any entry outside the package folder. Each awk exits 0 only when
+    # every line is acceptable, so the archive is refused when a listing fails or a check does not pass.
+    if ! tar -tvzf "$archive" > "$tmp/listing" \
+        || ! awk 'substr($1, 1, 1) != "-" && substr($1, 1, 1) != "d" { bad = 1 } END { exit bad }' "$tmp/listing" \
+        || ! tar -tzf "$archive" > "$tmp/entries" \
+        || ! awk -v top="$PACKAGE_NAME/" 'index($0, top) != 1 || index($0, "/../") || $0 ~ /\/\.\.$/ { bad = 1 } END { exit bad }' "$tmp/entries"; then
+        warn "the downloaded package holds links, special files, or paths outside $PACKAGE_NAME/."
+        rm -rf "$tmp"; trap - EXIT INT TERM; return 1
     fi
     if ! tar -xzf "$archive" -C "$tmp" || [ ! -f "$tmp/$PACKAGE_NAME/DesignLLMTool" ] || [ ! -x "$tmp/$PACKAGE_NAME/DesignLLMTool" ]; then
         warn "the downloaded package could not be unpacked."
-        rm -rf "$tmp"; return 1
+        rm -rf "$tmp"; trap - EXIT INT TERM; return 1
     fi
     # Move into the parent on the same filesystem. An existing nonempty package is preserved.
     if ! mv "$tmp/$PACKAGE_NAME" "$ROOT/release/" || [ ! -f "$PACKAGED" ] || [ ! -x "$PACKAGED" ]; then
-        rm -rf "$tmp"
+        rm -rf "$tmp"; trap - EXIT INT TERM
         die "cannot publish $PACKAGE_NAME under $ROOT/release; check the existing destination and its permissions"
     fi
     rm -rf "$tmp"
+    trap - EXIT INT TERM
     echo "Unpacked $PACKAGE_NAME into release/."
 }
 
@@ -148,14 +165,18 @@ build_package() {
     fi
     echo "Building DesignLLMTool $VERSION for $OS-$ARCH (this takes several minutes the first time)..."
     (cd "$ROOT" && cargo "${toolchain[@]}" build --release -p designllm-application)
-    rm -rf "$LOCAL_PACKAGE"
-    mkdir -p "$LOCAL_PACKAGE/assets"
-    cp "$ROOT/target/release/DesignLLMTool" "$LOCAL_PACKAGE/DesignLLMTool"
-    cp -R "$ROOT/assets/fonts" "$LOCAL_PACKAGE/assets/fonts"
+    local staged="$LOCAL_PACKAGE.tmp.$$"
+    rm -rf "$staged"
+    mkdir -p "$staged/assets"
+    cp "$ROOT/target/release/DesignLLMTool" "$staged/DesignLLMTool"
+    cp -R "$ROOT/assets/fonts" "$staged/assets/fonts"
     local notices="$ROOT/release/DesignLLMTool-$VERSION-mcp-win-x64"
     for file in THIRD_PARTY_LICENSES.txt THIRD_PARTY_NOTICES.txt; do
-        if [ -f "$notices/$file" ]; then cp "$notices/$file" "$LOCAL_PACKAGE/$file"; fi
+        if [ -f "$ROOT/$file" ]; then cp "$ROOT/$file" "$staged/$file"
+        elif [ -f "$notices/$file" ]; then cp "$notices/$file" "$staged/$file"; fi
     done
+    rm -rf "$LOCAL_PACKAGE"
+    mv "$staged" "$LOCAL_PACKAGE"
 }
 
 if [ "$FORCE_BUILD" = 0 ] && [ -f "$PACKAGED" ] && [ -x "$PACKAGED" ]; then
@@ -482,6 +503,9 @@ fi
 json_string() {
     local text="${1//\\/\\\\}"
     text="${text//\"/\\\"}"
+    text="${text//$'\t'/\\t}"
+    text="${text//$'\r'/\\r}"
+    text="${text//$'\n'/\\n}"
     printf '"%s"' "$text"
 }
 JSON_ARGS=""

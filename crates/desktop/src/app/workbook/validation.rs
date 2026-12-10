@@ -5,6 +5,7 @@ pub use designllm_workbook_ui::validation::*;
 
 
 use super::conditional::{area_text, range_bounds};
+use super::data_tools::dialog_state::{sheet_arg, with_sheet, SheetDialog};
 use super::*;
 use designllm_contracts::{OfficeEdit, WorkbookValidation};
 use eframe::egui::{Align2, Color32, Id};
@@ -12,14 +13,15 @@ use serde_json::{json, Value};
 
 impl DesktopApp {
     /// The data-validation commands: the dialog opens on the selection (or on the rule of its active cell); the edits send one
-    /// `EditOfficeObject` each. A range in the arguments is the scope; without it the selection is.
+    /// `EditOfficeObject` each. A range in the arguments is the scope; without it the selection is. A `sheet` argument (the sheet the
+    /// dialog was opened on) names the sheet; without it the active sheet is.
     pub(in crate::app) fn workbook_dv_command(&mut self, id: &str, args: &Value) -> Result<(), String> {
         if !self.x5g_cells_ready() {
             return Err("셀 편집을 먼저 완료해 주세요".into());
         }
         let active = self.active.as_ref().filter(|a| a.kind.is_workbook()).ok_or("통합 문서가 아닙니다")?.id.clone();
         let grid = self.workbook_grids.get(&active).ok_or("셀을 선택해 주세요")?;
-        let sheet_index = grid.sheet;
+        let sheet_index = sheet_arg(args, grid.sheet);
         let ((top, left), (bottom, right)) = grid.selection_bounds();
         let (row, col) = (grid.row, grid.col);
         let selection = area_text(top, left, bottom, right);
@@ -42,6 +44,7 @@ impl DesktopApp {
                 };
                 let grid = self.workbook_grids.get_mut(&active).ok_or("셀을 선택해 주세요")?;
                 grid.dv_dialog = Some(draft);
+                SheetDialog::Validation.opened(&active, sheet_index);
                 return Ok(());
             }
             "workbook.dv_circles" => {
@@ -63,6 +66,7 @@ impl DesktopApp {
     pub(in crate::app) fn draw_dv_dialog(&mut self, ctx: &egui::Context) {
         let Some(active) = self.active.as_ref().filter(|a| a.kind.is_workbook()).map(|a| a.id.clone()) else { return };
         let Some(grid) = self.workbook_grids.get_mut(&active) else { return };
+        let sheet = SheetDialog::Validation.sheet(&active, grid.sheet);
         let Some(mut draft) = grid.dv_dialog.take() else { return };
         let mut open = true;
         let mut submit = false;
@@ -108,13 +112,15 @@ impl DesktopApp {
             actions.push(("workbook.dv_clear", json!({"range": draft.range.trim()})));
         }
         let keep = open && !submit && !clear;
-        if let Some(grid) = self.workbook_grids.get_mut(&active) {
-            if keep {
+        if keep {
+            if let Some(grid) = self.workbook_grids.get_mut(&active) {
                 grid.dv_dialog = Some(draft);
             }
+        } else {
+            SheetDialog::Validation.closed(&active);
         }
         for (command, args) in actions {
-            self.invoke_ui(command, args);
+            self.invoke_ui(command, with_sheet(args, sheet));
         }
     }
 }

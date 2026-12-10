@@ -54,7 +54,7 @@ impl DesktopApp {
             return Err("이미지 맞춤이나 대체 텍스트 변경이 끝난 뒤 교체하세요".into());
         }
         let asset = node.asset.as_ref().ok_or("이미지 원본 자산을 확인할 수 없습니다")?;
-        if asset.sha256.len() != 64 || !asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !designllm_contracts::is_sha256_hex(&asset.sha256) {
             return Err("현재 이미지 자산의 SHA-256을 확인할 수 없습니다".into());
         }
         if self.pending.values().any(|pending| matches!(&pending.action, PendingAction::HitTest { .. })) {
@@ -126,14 +126,12 @@ impl DesktopApp {
         })
     }
 
-    /// Whether a request that moves the document's revision is on its way. A proposal's apply commits its change set like
-    /// `changes.apply` does, so it is one too (as in the save check, `artifact_write_has_pending_edits`).
+    /// Whether a request that moves the document's revision is on its way: one that writes a revision itself, or a job
+    /// start or resume, whose agent will (`rpc::method_traits`).
     pub(super) fn artifact_revision_change_pending(&self, artifact_id: &str) -> bool {
         self.pending.values().any(|pending| {
-            pending.artifact_id.as_deref() == Some(artifact_id)
-                && matches!(pending.method.as_str(),
-                    "changes.apply" | "proposal.apply" | "history.undo" | "history.redo" | "history.undo_change"
-                        | "design_system.publish" | "design_system.set" | "job.start" | "job.resume" | "figure.dataset.edit")
+            let traits = crate::rpc::method_traits(&pending.method);
+            pending.artifact_id.as_deref() == Some(artifact_id) && (traits.writes_revision || traits.competing)
         })
     }
 
@@ -232,7 +230,7 @@ impl DesktopApp {
             && dimensions.and_then(|image| image.get("height_px")).and_then(Value::as_u64).is_some_and(|height| height > 0);
         let valid_dimensions = reported_dimensions || asset.mime == "image/bmp";
         if !matches!(asset.mime.as_str(), "image/png" | "image/jpeg" | "image/bmp") || !valid_dimensions || asset.bytes == 0
-            || asset.sha256.len() != 64 || !asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !designllm_contracts::is_sha256_hex(&asset.sha256)
         {
             self.pending_image_replacement = None;
             self.set_error("PNG, JPEG 또는 BMP 이미지를 확인할 수 없습니다. 원본 이미지는 유지했으며 자산은 사용되지 않은 채 남을 수 있습니다".into());

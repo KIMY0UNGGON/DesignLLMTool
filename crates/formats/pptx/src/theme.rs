@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use designllm_contracts::color::parse_rgb6 as parse_hex;
 use designllm_contracts::{DltError, DltResult, Style, ThemePatch, THEME_COLOR_SLOTS};
 use designllm_package::opc;
 use designllm_package::xml::{self as pxml, Splice};
@@ -184,49 +185,23 @@ impl Theme {
                 }
             }
         };
-        let Some(mut rgb) = base_hex.and_then(|h| parse_hex(&h)) else {
+        let Some(rgb) = base_hex.and_then(|h| parse_hex(&h)) else {
             return Resolved { hex: None, notes };
         };
-        for (modifier, value) in &spec.modifiers {
+        // The one DrawingML rule (`contracts::color::apply_drawingml_transforms`), shared with charts and slide previews.
+        let rgb = designllm_contracts::color::apply_drawingml_transforms(
+            rgb,
+            spec.modifiers.iter().map(|(modifier, value)| (modifier.as_str(), *value as f64)),
+        );
+        for (modifier, _) in &spec.modifiers {
             match modifier.as_str() {
-                "lumMod" | "lumOff" => {
-                    let (h, s, l) = rgb_to_hsl(rgb);
-                    let l2 = match modifier.as_str() {
-                        "lumMod" => l * (*value as f64) / 100_000.0,
-                        _ => l + (*value as f64) / 100_000.0,
-                    };
-                    rgb = hsl_to_rgb(h, s, l2.clamp(0.0, 1.0));
-                }
-                "tint" => {
-                    // Mixed with white in linear light, as Office does: a tint of t keeps t of the light and adds 1 - t.
-                    let t = (*value as f64 / 100_000.0).clamp(0.0, 1.0);
-                    rgb = rgb.map(|c| from_linear(to_linear(c) * t + (1.0 - t)));
-                    notes.push("color_tint_approximated".to_string());
-                }
-                "shade" => {
-                    // Scaled in linear light, as Office does. A plain sRGB multiply is darker than Office's result.
-                    let s = (*value as f64 / 100_000.0).clamp(0.0, 1.0);
-                    rgb = rgb.map(|c| from_linear(to_linear(c) * s));
-                    notes.push("color_shade_approximated".to_string());
-                }
+                "lumMod" | "lumOff" => {}
+                "tint" | "shade" => notes.push(format!("color_{modifier}_approximated")),
                 other => notes.push(format!("color_modifier_{other}_ignored")),
             }
         }
-        Resolved { hex: Some(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])), notes }
+        Resolved { hex: Some(designllm_contracts::color::rgb_to_hex(rgb)), notes }
     }
-}
-
-/// sRGB channel to linear light, 0 to 1.
-fn to_linear(channel: u8) -> f64 {
-    let c = f64::from(channel) / 255.0;
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-}
-
-/// Linear light, 0 to 1, to an sRGB channel.
-fn from_linear(light: f64) -> u8 {
-    let light = light.clamp(0.0, 1.0);
-    let c = if light <= 0.003_130_8 { 12.92 * light } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 };
-    (c * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// Parses a colour element (`srgbClr`, `schemeClr`, `sysClr`) and its modifier children.
@@ -327,76 +302,9 @@ mod gradient_tests {
     }
 }
 
-fn parse_hex(hex: &str) -> Option<[u8; 3]> {
-    if hex.len() != 6 {
-        return None;
-    }
-    let v = u32::from_str_radix(hex, 16).ok()?;
-    Some([((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8])
-}
-
-fn rgb_to_hsl(rgb: [u8; 3]) -> (f64, f64, f64) {
-    let r = f64::from(rgb[0]) / 255.0;
-    let g = f64::from(rgb[1]) / 255.0;
-    let b = f64::from(rgb[2]) / 255.0;
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    if (max - min).abs() < f64::EPSILON {
-        return (0.0, 0.0, l);
-    }
-    let d = max - min;
-    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
-    let h = if (max - r).abs() < f64::EPSILON {
-        (g - b) / d + if g < b { 6.0 } else { 0.0 }
-    } else if (max - g).abs() < f64::EPSILON {
-        (b - r) / d + 2.0
-    } else {
-        (r - g) / d + 4.0
-    };
-    (h / 6.0, s, l)
-}
-
-fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [u8; 3] {
-    if s == 0.0 {
-        let v = (l * 255.0).round() as u8;
-        return [v, v, v];
-    }
-    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
-    let p = 2.0 * l - q;
-    let hue = |t: f64| {
-        let mut t = t;
-        if t < 0.0 {
-            t += 1.0;
-        }
-        if t > 1.0 {
-            t -= 1.0;
-        }
-        if t < 1.0 / 6.0 {
-            p + (q - p) * 6.0 * t
-        } else if t < 0.5 {
-            q
-        } else if t < 2.0 / 3.0 {
-            p + (q - p) * (2.0 / 3.0 - t) * 6.0
-        } else {
-            p
-        }
-    };
-    [
-        (hue(h + 1.0 / 3.0) * 255.0).round() as u8,
-        (hue(h) * 255.0).round() as u8,
-        (hue(h - 1.0 / 3.0) * 255.0).round() as u8,
-    ]
-}
-
 /// Normalizes a `#RRGGBB` or `RRGGBB` string to `#RRGGBB`. Returns `None` for other input.
 pub fn normalize_hex(value: &str) -> Option<String> {
-    let trimmed = value.trim().trim_start_matches('#');
-    if trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        Some(format!("#{}", trimmed.to_ascii_uppercase()))
-    } else {
-        None
-    }
+    designllm_contracts::color::parse_rgb6_lenient(value).map(designllm_contracts::color::rgb_to_hex)
 }
 
 /// Font face used when neither the run nor the theme names one.
@@ -628,16 +536,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hex_and_hsl_round_trip_is_close() {
-        let rgb = [0x31, 0x5A, 0x7D];
-        let (h, s, l) = rgb_to_hsl(rgb);
-        let back = hsl_to_rgb(h, s, l);
-        for (a, b) in rgb.iter().zip(back.iter()) {
-            assert!((i32::from(*a) - i32::from(*b)).abs() <= 1, "{rgb:?} vs {back:?}");
-        }
-    }
-
-    #[test]
     fn normalize_hex_accepts_only_six_digits() {
         assert_eq!(normalize_hex("17365d").as_deref(), Some("#17365D"));
         assert_eq!(normalize_hex("#17365D").as_deref(), Some("#17365D"));
@@ -689,6 +587,11 @@ mod tests {
         );
         assert_eq!(accent.hex.as_deref(), Some("#315A7D"));
         assert_eq!(accent.notes, vec!["color_modifier_alpha_ignored".to_string()]);
+        let tinted = theme.resolve(
+            &ColorSpec { base: ColorBase::Scheme("accent1".into()), modifiers: vec![("tint".into(), 50_000), ("satMod".into(), 1)] },
+            &context,
+        );
+        assert_eq!(tinted.notes, vec!["color_tint_approximated".to_string(), "color_modifier_satMod_ignored".to_string()]);
         let unknown = theme.resolve(&ColorSpec { base: ColorBase::Scheme("accent9".into()), modifiers: vec![] }, &context);
         assert_eq!(unknown.hex, None);
     }

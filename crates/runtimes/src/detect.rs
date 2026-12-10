@@ -553,13 +553,38 @@ fn detect_mock(config: &RuntimeConfig) -> DltResult<RuntimeInfo> {
     })
 }
 
+/// Rejects script/batch shims (`.cmd`, `.bat`, `.ps1`, `.vbs`) whose quoting rules permit argument injection,
+/// and on Unix verifies that the target file actually has an executable mode bit.
+fn is_runnable_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(OsStr::to_str) {
+        if matches!(ext.to_ascii_lowercase().as_str(), "cmd" | "bat" | "ps1" | "vbs" | "js") {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 /// Explicit path first, then PATH ([`search_path`]). Returns the program and its environment changes.
 fn resolve(kind: RuntimeKind, explicit: Option<&Path>) -> DltResult<(PathBuf, Vec<EnvChange>)> {
     if let Some(path) = explicit {
-        return if path.is_file() {
+        return if is_runnable_executable(path) {
             Ok((path.to_path_buf(), Vec::new()))
         } else {
-            Err(DltError::unsupported(format!("{} is not a file: {}", kind.wire_name(), path.display())))
+            Err(DltError::unsupported(format!("{} is not a runnable native executable (shims such as .cmd/.bat/.ps1 are refused): {}", kind.wire_name(), path.display())))
         };
     }
     let exe = kind.exe_name().ok_or_else(|| DltError::unsupported("no executable for this runtime"))?;
@@ -574,10 +599,10 @@ fn not_found(kind: RuntimeKind, exe: &str) -> DltError {
     ))
 }
 
-/// Finds `name` on PATH. Only real files count; shims (.cmd/.ps1) are not searched.
+/// Finds `name` on PATH. Only real native executables count; shims (.cmd/.ps1) are not searched.
 pub fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    let found = path_dirs(&path).map(|dir| dir.join(name)).find(|candidate| candidate.is_file());
+    let found = path_dirs(&path).map(|dir| dir.join(name)).find(|candidate| is_runnable_executable(candidate));
     found
 }
 
@@ -594,7 +619,7 @@ fn search_path(kind: RuntimeKind, path: &OsStr) -> Option<(PathBuf, Vec<EnvChang
     let exe = kind.exe_name()?;
     path_dirs(path).find_map(|dir| {
         let candidate = dir.join(exe);
-        if candidate.is_file() {
+        if is_runnable_executable(&candidate) {
             Some((candidate, Vec::new()))
         } else if kind == RuntimeKind::Codex {
             npm::codex_native(&dir)
@@ -644,6 +669,8 @@ fn run_capture_streams(
         use std::os::windows::process::CommandExt;
         command.creation_flags(crate::win::CREATE_NO_WINDOW);
     }
+    #[cfg(unix)]
+    crate::unix::own_process_group(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| DltError::unsupported(format!("cannot run {}: {e}", program.display())))?;
@@ -656,8 +683,14 @@ fn run_capture_streams(
         match child.try_wait()? {
             Some(status) => break status,
             None if Instant::now() >= deadline => {
+                #[cfg(unix)]
+                unsafe {
+                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+                }
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = out_reader.join();
+                let _ = err_reader.join();
                 return Err(DltError::new(
                     ErrorCode::Io,
                     format!("{} did not finish within {} s", program.display(), timeout.as_secs()),
@@ -671,11 +704,13 @@ fn run_capture_streams(
     Ok((status.code().unwrap_or(-1), out, err))
 }
 
+const MAX_DETECT_OUTPUT_BYTES: u64 = 2 * 1024 * 1024;
+
 fn read_all<R: Read>(stream: Option<R>) -> String {
     let mut text = String::new();
-    if let Some(mut s) = stream {
+    if let Some(s) = stream {
         let mut bytes = Vec::new();
-        let _ = s.read_to_end(&mut bytes);
+        let _ = s.take(MAX_DETECT_OUTPUT_BYTES).read_to_end(&mut bytes);
         text.push_str(&String::from_utf8_lossy(&bytes));
     }
     text
@@ -943,6 +978,11 @@ mod tests {
         let root = TempDir::new("unix-path");
         let claude = root.join("bin").join("claude");
         write(&claude, "claude");
+        {
+            // PATH search only accepts files with an execute bit (is_runnable_executable).
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = env::join_paths([root.join("empty").as_path(), root.join("bin").as_path()]).unwrap();
         assert_eq!(search_path(RuntimeKind::Claude, &path), Some((claude, Vec::new())), "a direct install gets no env");
         assert_eq!(search_path(RuntimeKind::Codex, &path), None);

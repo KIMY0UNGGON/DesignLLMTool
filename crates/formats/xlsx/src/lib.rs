@@ -47,6 +47,7 @@ mod data_validation;
 mod sqref;
 mod special;
 mod validation_check;
+mod xlfn;
 mod cell_styles;
 mod cell_styles_builtin;
 mod table_create;
@@ -571,7 +572,11 @@ impl EngineAdapter for WorkbookEngine {
         from_bytes(req.kind, &bytes, ctx.assets.put(&bytes, mime(req.kind))?, &req.title, "created")
     }
     fn open(&self, input: &OpenInput, ctx: &EngineContext<'_>) -> DltResult<Artifact> {
-        from_bytes(input.kind, &ctx.assets.read(&input.asset)?, input.asset.clone(), &input.title, "imported")
+        let bytes = ctx.assets.read(&input.asset)?;
+        if designllm_contracts::sha256(&bytes) != input.asset.sha256 {
+            return Err(DltError::new(ErrorCode::IntegrityError, "workbook asset digest does not match"));
+        }
+        from_bytes(input.kind, &bytes, input.asset.clone(), &input.title, "imported")
     }
     fn office_objects(&self, a: &Artifact, ctx: &EngineContext<'_>) -> DltResult<Vec<OfficeObject>> {
         macros::list(&Package::open(&ctx.assets.read(&native(a)?.asset)?)?)

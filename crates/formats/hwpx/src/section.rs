@@ -302,6 +302,10 @@ fn label_of(node: XNode<'_, '_>) -> String {
     }
 }
 
+const MAX_TABLE_COLS: u32 = 1_024;
+const MAX_TABLE_ROWS: usize = 100_000;
+const MAX_TABLE_NESTING: u8 = 32;
+
 struct Parser<'x, 'h> {
     xml: &'x Xml<'x>,
     header: &'h PHeader,
@@ -309,6 +313,7 @@ struct Parser<'x, 'h> {
     part: String,
     opaque: Vec<OpaqueRec>,
     approximate_lines: usize,
+    table_depth: u8,
 }
 
 impl<'x, 'h> Parser<'x, 'h> {
@@ -622,25 +627,50 @@ impl<'x, 'h> Parser<'x, 'h> {
 
     /// Returns `None` when the grid cannot be resolved to column widths.
     fn parse_table(&mut self, tbl: XNode<'x, 'x>, host_key: &str) -> Result<Option<PTable>, String> {
+        if self.table_depth >= MAX_TABLE_NESTING {
+            return Ok(None);
+        }
+        self.table_depth += 1;
+        let result = self.parse_table_inner(tbl, host_key);
+        self.table_depth -= 1;
+        result
+    }
+
+    fn parse_table_inner(&mut self, tbl: XNode<'x, 'x>, host_key: &str) -> Result<Option<PTable>, String> {
         let xml = self.xml;
         let key = xml.key(tbl).ok_or("table without anchor")?.to_string();
         let declared_cols = xml.attr_u32(tbl, "colCnt");
+        if declared_cols.is_some_and(|c| c > MAX_TABLE_COLS) {
+            return Ok(None);
+        }
         let sz_key = child_el(tbl, NS_HP, "sz").and_then(|s| xml.key(s).map(str::to_string));
         let height_hu = child_el(tbl, NS_HP, "sz").and_then(|s| xml.attr_i64(s, "height")).unwrap_or(0);
         let mut rows: Vec<Vec<PCell>> = Vec::new();
         let mut row_keys: Vec<String> = Vec::new();
         let mut max_cols = 0u32;
         for tr in child_els(tbl, NS_HP, "tr") {
+            if rows.len() >= MAX_TABLE_ROWS {
+                return Ok(None);
+            }
             let mut row = Vec::new();
             for tc in child_els(tr, NS_HP, "tc") {
                 let cell = self.parse_cell(tc)?;
-                max_cols = max_cols.max(cell.col + cell.col_span);
+                let Some(end_col) = cell.col.checked_add(cell.col_span) else {
+                    return Ok(None);
+                };
+                if end_col > MAX_TABLE_COLS {
+                    return Ok(None);
+                }
+                max_cols = max_cols.max(end_col);
                 row.push(cell);
             }
             row_keys.push(xml.key(tr).ok_or("row without anchor")?.to_string());
             rows.push(row);
         }
         let col_count = declared_cols.unwrap_or(max_cols);
+        if col_count == 0 || col_count > MAX_TABLE_COLS {
+            return Ok(None);
+        }
         let mut widths: Vec<Option<i64>> = vec![None; col_count as usize];
         for cell in rows.iter().flatten() {
             let idx = cell.col as usize;
@@ -872,7 +902,7 @@ pub fn parse_section<'x>(xml: &'x Xml<'x>, part: &str, header: &PHeader, bins: &
     if !is_el(root, NS_HS, "sec") {
         return Err(format!("{part}: root is not hs:sec"));
     }
-    let mut parser = Parser { xml, header, bins, part: part.to_string(), opaque: Vec::new(), approximate_lines: 0 };
+    let mut parser = Parser { xml, header, bins, part: part.to_string(), opaque: Vec::new(), approximate_lines: 0, table_depth: 0 };
     let mut blocks = Vec::new();
     let mut seen_first_p = false;
     for child in root.children() {

@@ -7,9 +7,11 @@
 //! `data.remove_row` and `data.remove_column`. `정렬` (`Sort`) and `단위 변환` (`UnitScale`) in the bar and header menu
 //! emit `figure.dataset.edit` transforms against the current figure revision and dataset version.
 
-use designllm_contracts::{CellState, DataColumn, DataTransform, Dataset, PanelBody};
-use eframe::egui::{self, Align2, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use designllm_contracts::{Artifact, ArtifactBody, CellState, DataColumn, DataTransform, Dataset, PanelBody};
+use eframe::egui::{self, Align2, CornerRadius, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use serde_json::json;
+use std::ops::Range;
+use std::sync::Arc;
 
 use super::{figure_tools, DatasetCellEdit, DesktopApp};
 use crate::{icons, theme, widgets};
@@ -41,20 +43,47 @@ pub(super) struct UnitScaleDraft {
 }
 
 impl DesktopApp {
-    /// The dataset the selected chart panel plots, when a chart panel (or something in it) is selected.
-    pub(super) fn sheet_dataset(&self) -> Option<Dataset> {
-        let figure = self.figure_document()?;
-        let selected = self.selected_nodes.first().cloned().or_else(|| self.selected_node.clone())?;
-        let panel = figure_tools::owning_panel(&figure, &selected)?;
+    /// The dataset the selected chart panel plots, when a chart panel (or something in it) is selected, borrowed from the open
+    /// figure.
+    fn sheet_dataset_ref(&self) -> Option<&Dataset> {
+        let Some(Artifact { body: ArtifactBody::Figure(figure), .. }) = &self.artifact else {
+            return None;
+        };
+        let selected = self.selected_nodes.first().or(self.selected_node.as_ref())?;
+        let panel = figure_tools::owning_panel(figure, selected)?;
         let PanelBody::Plot(plot) = &panel.body else {
             return None;
         };
-        figure.datasets.iter().find(|dataset| dataset.id == plot.dataset_ref.dataset_id).cloned()
+        figure.datasets.iter().find(|dataset| dataset.id == plot.dataset_ref.dataset_id)
+    }
+
+    /// A copy of the dataset the selected chart panel plots (`sheet_dataset_ref`).
+    pub(super) fn sheet_dataset(&self) -> Option<Dataset> {
+        self.sheet_dataset_ref().cloned()
+    }
+
+    /// The sheet's dataset for drawing. It is shared between frames and copied once per revision of the figure, so a frame does
+    /// not copy the table.
+    fn shared_sheet_dataset(&self, ctx: &egui::Context) -> Option<Arc<Dataset>> {
+        type Shared = (String, u64, String, String, Arc<Dataset>);
+        let dataset = self.sheet_dataset_ref()?;
+        let (artifact, revision) = self.artifact.as_ref().map(|a| (a.id.as_str(), a.revision))?;
+        let id = egui::Id::new("sheet-dataset");
+        let same = |(cached_artifact, cached_revision, dataset_id, version_hash, _): &Shared| {
+            cached_artifact == artifact && *cached_revision == revision && *dataset_id == dataset.id && *version_hash == dataset.version_hash
+        };
+        if let Some((.., shared)) = ctx.data(|data| data.get_temp::<Shared>(id)).filter(same) {
+            return Some(shared);
+        }
+        let shared = Arc::new(dataset.clone());
+        let entry: Shared = (artifact.to_owned(), revision, dataset.id.clone(), dataset.version_hash.clone(), Arc::clone(&shared));
+        ctx.data_mut(|data| data.insert_temp(id, entry));
+        Some(shared)
     }
 
     /// The board's share of `area` when the sheet shows: the board on top, the sheet under it.
     pub(super) fn split_for_sheet(&self, ctx: &egui::Context, area: Rect) -> (Rect, Option<Rect>) {
-        if self.view_ref().sheet_hidden || self.sheet_dataset().is_none() {
+        if self.view_ref().sheet_hidden || self.sheet_dataset_ref().is_none() {
             return (area, None);
         }
         let height: f32 = ctx.data(|data| data.get_temp(egui::Id::new("sheet-height"))).unwrap_or(SHEET_DEFAULT);
@@ -66,7 +95,7 @@ impl DesktopApp {
 
     /// Draws the sheet in `rect`.
     pub(super) fn draw_data_sheet(&mut self, ui: &mut Ui, palette: &theme::Palette, rect: Rect) {
-        let Some(dataset) = self.sheet_dataset() else {
+        let Some(dataset) = self.shared_sheet_dataset(ui.ctx()) else {
             return;
         };
         let painter = ui.painter().clone();
@@ -292,11 +321,16 @@ impl DesktopApp {
         let mut remove: Option<(&str, serde_json::Value)> = None;
         let mut sort_action: Option<(String, bool)> = None;
         let mut scale_for_column: Option<String> = None;
+        // Only the rows and columns in the scroll area's view are drawn and take input: a long table costs what one screen
+        // costs. The grid keeps its full size, so the scroll bars still span the whole table.
+        let view = ui.clip_rect();
+        let shown_columns = visible_span(view.x_range(), area.left() + ROW_NUMBER, COLUMN, columns);
+        let shown_rows = visible_span(view.y_range(), area.top() + HEADER, ROW, dataset.rows.len());
         // Header row and row numbers on `surface-2`.
         let header = cell_rect(None, None);
         painter.rect_filled(header, CornerRadius::ZERO, palette.surface_2);
         painter.rect_stroke(header, CornerRadius::ZERO, line, StrokeKind::Inside);
-        for (index, column) in dataset.columns.iter().enumerate() {
+        for (index, column) in dataset.columns.iter().enumerate().take(shown_columns.end).skip(shown_columns.start) {
             let rect = cell_rect(Some(index), None);
             painter.rect_filled(rect, CornerRadius::ZERO, palette.surface_2);
             painter.rect_stroke(rect, CornerRadius::ZERO, line, StrokeKind::Inside);
@@ -334,7 +368,7 @@ impl DesktopApp {
         let editing = self.dataset_edit.clone();
         let mut start_edit = None;
         let mut commit = None;
-        for (row_index, row) in dataset.rows.iter().enumerate() {
+        for (row_index, row) in dataset.rows.iter().enumerate().take(shown_rows.end).skip(shown_rows.start) {
             let number = cell_rect(None, Some(row_index));
             painter.rect_filled(number, CornerRadius::ZERO, palette.surface_2);
             painter.rect_stroke(number, CornerRadius::ZERO, line, StrokeKind::Inside);
@@ -345,7 +379,7 @@ impl DesktopApp {
                     ui.close();
                 }
             });
-            for (column_index, column) in dataset.columns.iter().enumerate() {
+            for (column_index, column) in dataset.columns.iter().enumerate().take(shown_columns.end).skip(shown_columns.start) {
                 let rect = cell_rect(Some(column_index), Some(row_index));
                 let cell = row.cells.get(&column.id);
                 let numeric = is_numeric_column(column);
@@ -672,6 +706,14 @@ impl DesktopApp {
     }
 }
 
+/// The lines of a grid (rows or columns, `count` of them, each `size` long, the first at `start`) that `view` shows.
+fn visible_span(view: Rangef, start: f32, size: f32, count: usize) -> Range<usize> {
+    let line = |at: f32| ((at - start) / size).max(0.0);
+    let first = line(view.min).floor() as usize;
+    let end = line(view.max).ceil() as usize;
+    first.min(count)..end.min(count)
+}
+
 fn is_numeric_column(column: &DataColumn) -> bool {
     matches!(column.data_type.as_str(), "numeric" | "count")
 }
@@ -758,3 +800,20 @@ fn paint_hatch(painter: &egui::Painter, rect: Rect, palette: &theme::Palette) {
 #[cfg(test)]
 #[path = "data_sheet_transform_tests.rs"]
 mod data_sheet_transform_tests;
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_lines_in_view_are_drawn() {
+        // Rows start under the 32 px header: a 100 px view at the top shows rows 0 to 2.
+        assert_eq!(visible_span(Rangef::new(0.0, 100.0), HEADER, ROW, 10_000), 0..3);
+        // Scrolled to row 1000: the view starts inside row 1000 and ends inside row 1003.
+        let top = HEADER + ROW * 1000.0 + 5.0;
+        assert_eq!(visible_span(Rangef::new(top, top + 3.0 * ROW), HEADER, ROW, 10_000), 1000..1004);
+        // A short table, or a view past its end, shows what there is.
+        assert_eq!(visible_span(Rangef::new(0.0, 1000.0), HEADER, ROW, 4), 0..4);
+        assert_eq!(visible_span(Rangef::new(5000.0, 6000.0), HEADER, ROW, 4), 4..4);
+    }
+}

@@ -254,6 +254,24 @@ fn worksheet_view_reads_default_dimensions_and_hidden_rows_and_columns() {
     assert_eq!(sheet.row_heights["4"], 27.0);
 }
 
+/// A formula typed with a function added after Excel 2007 is stored with Excel's `_xlfn.` prefix (Excel shows #NAME?
+/// without it), and the engine still reads and computes it.
+#[test]
+fn written_future_functions_carry_the_xlfn_prefix() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    for (address, row, column, value) in [("A1", 1, 1, "1"), ("A2", 2, 1, "2"), ("B1", 1, 2, "10"), ("B2", 2, 2, "20"), ("C1", 1, 3, "=XLOOKUP(2,A1:A2,B1:B2)+SUM(A1)")] {
+        let updated = sheet::set_cell(&pkg, &part, address, row, column, value).unwrap();
+        pkg.set_part(&part, updated).unwrap();
+    }
+    let text = String::from_utf8(pkg.part(&part).unwrap().to_vec()).unwrap();
+    assert!(text.contains(">_xlfn.XLOOKUP(2,A1:A2,B1:B2)+SUM(A1)</f>"), "{text}");
+    let mut model = read_model(&pkg.encode().unwrap()).unwrap();
+    model.evaluate();
+    assert_eq!(model.get_cell_formula(0, 1, 3).unwrap().as_deref(), Some("=XLOOKUP(2,A1:A2,B1:B2)+SUM(A1)"));
+    assert_eq!(model.get_formatted_cell_value(0, 1, 3).unwrap(), "21");
+}
+
 #[test]
 fn worksheet_view_classifies_values_and_normal_font() {
     let mut pkg = Package::open(&blank().unwrap()).unwrap();

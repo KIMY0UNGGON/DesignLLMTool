@@ -298,46 +298,41 @@ fn flow_find_neighbor(
         collect_flow_paragraphs(&section.blocks, &mut paragraphs);
     }
     let paragraph = |id: &str| paragraphs.iter().copied().find(|paragraph| paragraph.id == id);
-    let last_range = |logical: &LogicalParagraph| {
-        logical_match_range_before(logical, &search.query, logical.graphemes.len().saturating_add(1) as u32)
+    // The first (forward) or last (backward) occurrence in match `index`'s paragraph; `None` when the paragraph is gone or
+    // no longer holds the query (the document changed since the search), so the walk below moves on to the next match.
+    let edge_of = |index: usize| {
+        let hit = &matches[index];
+        let logical = LogicalParagraph::new(paragraph(&hit.paragraph_id)?);
+        let (start, end) = if forward {
+            logical_match_range(&logical, &search.query)
+        } else {
+            logical_match_range_before(&logical, &search.query, logical.graphemes.len().saturating_add(1) as u32)
+        }?;
+        Some((index, TextRange { paragraph_id: hit.paragraph_id.clone(), start, end }))
     };
+    let count = matches.len();
+    // Match `origin` moved `step` places in the search direction, wrapping around.
+    let index_at = |origin: usize, step: usize| if forward { (origin + step) % count } else { (origin + count - step % count) % count };
 
     let current = cursor.filter(|cursor| cursor.generation == search.generation)
         .filter(|cursor| matches.get(cursor.match_index).is_some_and(|hit| hit.paragraph_id == cursor.range.paragraph_id));
     let Some(current) = current else {
-        let index = if forward { 0 } else { matches.len() - 1 };
-        let hit = &matches[index];
-        let logical = LogicalParagraph::new(paragraph(&hit.paragraph_id)?);
-        let range = if forward {
-            logical_match_range(&logical, &search.query)
-        } else {
-            last_range(&logical)
-        }?;
-        return Some((index, TextRange { paragraph_id: hit.paragraph_id.clone(), start: range.0, end: range.1 }));
+        // No cursor: the first match (forward) or the last one (backward), skipping stale matches.
+        let origin = if forward { 0 } else { count - 1 };
+        return (0..count).find_map(|step| edge_of(index_at(origin, step)));
     };
 
-    let current_logical = LogicalParagraph::new(paragraph(&current.range.paragraph_id)?);
-    let local = if forward {
-        logical_match_range_from(&current_logical, &search.query, current.range.start.saturating_add(1))
-    } else {
-        logical_match_range_before(&current_logical, &search.query, current.range.start)
-    };
+    let local = paragraph(&current.range.paragraph_id).map(LogicalParagraph::new).and_then(|logical| {
+        if forward {
+            logical_match_range_from(&logical, &search.query, current.range.start.saturating_add(1))
+        } else {
+            logical_match_range_before(&logical, &search.query, current.range.start)
+        }
+    });
     if let Some((start, end)) = local {
         return Some((current.match_index, TextRange { paragraph_id: current.range.paragraph_id.clone(), start, end }));
     }
-
-    for step in 1..=matches.len() {
-        let index = if forward {
-            (current.match_index + step) % matches.len()
-        } else {
-            (current.match_index + matches.len() - (step % matches.len())) % matches.len()
-        };
-        let hit = &matches[index];
-        let logical = LogicalParagraph::new(paragraph(&hit.paragraph_id)?);
-        let range = if forward { logical_match_range(&logical, &search.query) } else { last_range(&logical) }?;
-        return Some((index, TextRange { paragraph_id: hit.paragraph_id.clone(), start: range.0, end: range.1 }));
-    }
-    None
+    (1..=count).find_map(|step| edge_of(index_at(current.match_index, step)))
 }
 
 fn page_contains_flow_range(page: &RenderPage, target: &TextRange) -> bool {
@@ -1659,6 +1654,31 @@ mod layer_find_tests {
         });
         assert_eq!(logical_match_range_from(&overlapping, "aa", 0), Some((0, 2)));
         assert_eq!(logical_match_range_from(&overlapping, "aa", 1), Some((1, 3)), "overlapping matches keep distinct ranges");
+    }
+
+    /// Next and previous skip a match whose paragraph was removed or no longer holds the query, instead of stopping.
+    #[test]
+    fn flow_find_next_and_previous_skip_stale_matches() {
+        use designllm_contracts::{FlowDocument, Paragraph, ParagraphFormat, Section, TextRun};
+
+        let paragraph = |id: &str, text: &str| {
+            FlowBlock::Paragraph(Paragraph { id: id.into(), runs: vec![TextRun::new(format!("{id}-run"), text)], style_ref: None, format: ParagraphFormat::default() })
+        };
+        let document = |blocks| FlowDocument { sections: vec![Section { id: "s".into(), setup: Default::default(), blocks }], styles: Default::default() };
+        let searched = document(vec![paragraph("p1", "cat"), paragraph("p2", "cat"), paragraph("p3", "cat"), paragraph("p4", "cat")]);
+        let search = FlowFindSearch { artifact_id: "a".into(), revision: 1, query: "cat".into(), generation: 7, matches: flow_find_matches(&searched, "cat") };
+        // p2 is deleted and p3 no longer holds the query.
+        let changed = document(vec![paragraph("p1", "cat"), paragraph("p3", "dog"), paragraph("p4", "cat")]);
+        let at = |index: usize| FlowFindCursor { generation: 7, match_index: index, range: search.matches[index].range.clone() };
+        let found = |cursor: Option<&FlowFindCursor>, forward| flow_find_neighbor(&search, &changed, cursor, forward).map(|(index, range)| (index, range.paragraph_id));
+
+        assert_eq!(found(Some(&at(0)), true), Some((3, "p4".into())), "next skips the deleted and the changed paragraph");
+        assert_eq!(found(Some(&at(3)), false), Some((0, "p1".into())), "previous skips them too");
+        let stale_first = document(vec![paragraph("p3", "dog"), paragraph("p4", "cat")]);
+        assert_eq!(flow_find_neighbor(&search, &stale_first, None, true).map(|(index, _)| index), Some(3), "the first live match without a cursor");
+        assert_eq!(found(Some(&at(1)), true), Some((3, "p4".into())), "a cursor on a deleted paragraph moves on");
+        let gone = document(vec![paragraph("p1", "dog")]);
+        assert!(flow_find_neighbor(&search, &gone, Some(&at(0)), true).is_none(), "no live match is left");
     }
 
     #[test]

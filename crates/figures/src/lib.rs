@@ -8,20 +8,20 @@
 //! Data is never repaired: source text is kept, missing values stay gaps, ambiguous and malformed cells
 //! block, and every difference from the source asset must be explained by a recorded transform.
 
-pub mod axis;
-pub mod dataset;
-pub mod decimal;
-pub mod diag;
-pub mod digest;
-pub mod engine;
-pub mod evidence;
-pub mod image;
-pub mod layout;
-pub mod native;
-pub mod ops;
-pub mod plot;
-pub mod table;
-pub mod validate;
+pub(crate) mod axis;
+pub(crate) mod dataset;
+pub(crate) mod decimal;
+pub(crate) mod diag;
+pub(crate) mod digest;
+pub(crate) mod engine;
+pub(crate) mod evidence;
+pub(crate) mod image;
+pub(crate) mod layout;
+pub(crate) mod native;
+pub(crate) mod ops;
+pub(crate) mod plot;
+pub(crate) mod table;
+pub(crate) mod validate;
 mod guard;
 mod math;
 mod service;

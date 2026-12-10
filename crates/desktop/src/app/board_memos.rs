@@ -1105,14 +1105,7 @@ impl DesktopApp {
     }
 
     pub(super) fn fail_board_memo_change(&mut self, token: &str, error: &designllm_contracts::DltError) {
-        let uncertain = matches!(
-            &error.code,
-            &designllm_contracts::ErrorCode::Io
-                | &designllm_contracts::ErrorCode::Internal
-                | &designllm_contracts::ErrorCode::HostNotRunning
-                | &designllm_contracts::ErrorCode::Unavailable
-                | &designllm_contracts::ErrorCode::StorageFailure
-        );
+        let uncertain = super::messages::change_result_unknown(error);
         let mut refresh_current = false;
         if let Some(mutation) = self.board_memo_mutation.as_mut().filter(|mutation| mutation.token == token) {
             mutation.pending = false;

@@ -35,8 +35,9 @@ fn records<'a>(root: Node<'a, 'a>, group: &str) -> Vec<Node<'a, 'a>> {
     child(root, group).map(|g| g.children().filter(Node::is_element).collect()).unwrap_or_default()
 }
 
-fn escape(text: &str) -> String {
-    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+/// ` name="value"` for each attribute, the values escaped.
+fn attrs_xml(attrs: &[(String, String)]) -> DltResult<String> {
+    attrs.iter().map(|(k, v)| Ok(format!(" {k}=\"{}\"", xml::escape_attr(v)?))).collect()
 }
 
 fn attr_list(node: Node) -> Vec<(String, String)> {
@@ -65,13 +66,9 @@ fn children_of(styles: &[u8], node: Node) -> String {
     node.children().filter(Node::is_element).map(|c| String::from_utf8_lossy(&styles[c.range()]).into_owned()).collect()
 }
 
-fn xf_element(attrs: &[(String, String)], children: &str) -> String {
-    let attrs: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", escape(v))).collect();
-    if children.is_empty() {
-        format!("<xf{attrs}/>")
-    } else {
-        format!("<xf{attrs}>{children}</xf>")
-    }
+fn xf_element(attrs: &[(String, String)], children: &str) -> DltResult<String> {
+    let attrs = attrs_xml(attrs)?;
+    Ok(if children.is_empty() { format!("<xf{attrs}/>") } else { format!("<xf{attrs}>{children}</xf>") })
 }
 
 /// The border record of a cell with no border.
@@ -147,20 +144,11 @@ fn split_alignment(children: &str) -> DltResult<(Vec<(String, String)>, String)>
     Ok((attrs, other))
 }
 
-fn alignment_element(attrs: &[(String, String)]) -> String {
+fn alignment_element(attrs: &[(String, String)]) -> DltResult<String> {
     if attrs.is_empty() {
-        return String::new();
+        return Ok(String::new());
     }
-    let attrs: String = attrs.iter().map(|(k, v)| format!(" {k}=\"{}\"", escape(v))).collect();
-    format!("<alignment{attrs}/>")
-}
-
-fn hex6(value: &str) -> DltResult<String> {
-    let v = value.trim_start_matches('#');
-    if v.len() != 6 || !v.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(invalid("colour must be #RRGGBB"));
-    }
-    Ok(v.to_uppercase())
+    Ok(format!("<alignment{}/>", attrs_xml(attrs)?))
 }
 
 fn checked_name(name: &str) -> DltResult<&str> {
@@ -313,7 +301,7 @@ fn num_fmt(styles: &mut Vec<u8>, id: u32, code: Option<&str>) -> DltResult<u32> 
         return Ok(found);
     }
     ensure_group(styles, "numFmts")?;
-    append(styles, "numFmts", &format!("<numFmt numFmtId=\"{next}\" formatCode=\"{}\"/>", escape(code)))?;
+    append(styles, "numFmts", &format!("<numFmt numFmtId=\"{next}\" formatCode=\"{}\"/>", xml::escape_attr(code)?))?;
     Ok(next)
 }
 
@@ -373,7 +361,7 @@ fn insert_cell_style(styles: &mut Vec<u8>, name: &str, xf: usize, builtin: Optio
         parent.children().filter(Node::is_element).find(|n| n.attribute("name").unwrap_or("") > name).map(|n| n.range().start)
     };
     let builtin = builtin.map(|id| format!(" builtinId=\"{id}\"")).unwrap_or_default();
-    let entry = format!("<cellStyle name=\"{}\" xfId=\"{xf}\"{builtin}/>", escape(name));
+    let entry = format!("<cellStyle name=\"{}\" xfId=\"{xf}\"{builtin}/>", xml::escape_attr(name)?);
     add_child(styles, "cellStyles", before, &entry)
 }
 
@@ -446,7 +434,7 @@ fn combine_xf(styles: &mut Vec<u8>, old: usize, style_xf: usize) -> DltResult<us
             ("borderId".to_string(), ids[3].to_string()),
             ("xfId".to_string(), style_xf.to_string()),
         ];
-        xf_element(&attrs, &format!("{}{}", alignment_element(&align), other))
+        xf_element(&attrs, &format!("{}{}", alignment_element(&align)?, other))?
     };
     intern(styles, "cellXfs", &fragment)
 }
@@ -474,7 +462,7 @@ fn patch_style(styles: &mut Vec<u8>, xf: usize, patch: &WorkbookStylePatch) -> D
         ids[2] = if fill == "none" {
             0
         } else {
-            let fragment = format!("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{}\"/><bgColor indexed=\"64\"/></patternFill></fill>", hex6(fill)?);
+            let fragment = format!("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF{}\"/><bgColor indexed=\"64\"/></patternFill></fill>", crate::color::rgb_of_hex(fill)?);
             intern(styles, "fills", &fragment)? as u32
         };
     }
@@ -492,14 +480,14 @@ fn patch_style(styles: &mut Vec<u8>, xf: usize, patch: &WorkbookStylePatch) -> D
         set_attr(&mut align, "wrapText", if wrap { Some("1".to_string()) } else { None });
     }
     if let Some(colour) = &patch.border_color {
-        let fragment = if colour == "none" { EMPTY_BORDER.to_string() } else { box_border(&hex6(colour)?) };
+        let fragment = if colour == "none" { EMPTY_BORDER.to_string() } else { box_border(&crate::color::rgb_of_hex(colour)?) };
         ids[3] = intern(styles, "borders", &fragment)? as u32;
     }
     if patch.locked.is_some() || patch.hidden.is_some() {
         let (locked, hidden) = protection_of(&other)?;
         other = format!("{}{}", without_protection(&other)?, protection_element(patch.locked.unwrap_or(locked), patch.hidden.unwrap_or(hidden)));
     }
-    let new_children = format!("{}{}", alignment_element(&align), other);
+    let new_children = format!("{}{}", alignment_element(&align)?, other);
 
     let mut attrs = old_attrs;
     for (name, value) in ["numFmtId", "fontId", "fillId", "borderId"].into_iter().zip(ids) {
@@ -519,7 +507,7 @@ fn patch_style(styles: &mut Vec<u8>, xf: usize, patch: &WorkbookStylePatch) -> D
         let d = doc(styles)?;
         records(d.root_element(), "cellStyleXfs").get(xf).map(|n| n.range()).ok_or_else(|| invalid("missing cell style record"))?
     };
-    let mut splices = vec![xml::Splice { range: record_range, replacement: xf_element(&attrs, &new_children).into_bytes() }];
+    let mut splices = vec![xml::Splice { range: record_range, replacement: xf_element(&attrs, &new_children)?.into_bytes() }];
     {
         let d = doc(styles)?;
         for cell in records(d.root_element(), "cellXfs") {
@@ -546,8 +534,8 @@ fn patch_style(styles: &mut Vec<u8>, xf: usize, patch: &WorkbookStylePatch) -> D
             for (name, value) in ["numFmtId", "fontId", "fillId", "borderId"].into_iter().zip(new_ids) {
                 set_attr(&mut cell_attrs, name, Some(value.to_string()));
             }
-            let children = format!("{}{}", alignment_element(&new_align), new_other);
-            splices.push(xml::Splice { range: cell.range(), replacement: xf_element(&cell_attrs, &children).into_bytes() });
+            let children = format!("{}{}", alignment_element(&new_align)?, new_other);
+            splices.push(xml::Splice { range: cell.range(), replacement: xf_element(&cell_attrs, &children)?.into_bytes() });
         }
     }
     commit(styles, splices)
@@ -585,7 +573,7 @@ fn font_fields(current: &str, patch: &WorkbookStylePatch) -> DltResult<String> {
         name = v.clone();
     }
     if let Some(v) = &patch.font_color {
-        color = if v == "automatic" { "<color theme=\"1\"/>".to_string() } else { format!("<color rgb=\"FF{}\"/>", hex6(v)?) };
+        color = if v == "automatic" { "<color theme=\"1\"/>".to_string() } else { format!("<color rgb=\"FF{}\"/>", crate::color::rgb_of_hex(v)?) };
     }
     if color.is_empty() {
         color = "<color theme=\"1\"/>".to_string();
@@ -594,7 +582,7 @@ fn font_fields(current: &str, patch: &WorkbookStylePatch) -> DltResult<String> {
         "<font>{}{}<sz val=\"{size}\"/>{color}<name val=\"{}\"/>{extra}</font>",
         if bold { "<b/>" } else { "" },
         if italic { "<i/>" } else { "" },
-        escape(&name)
+        xml::escape_attr(&name)?
     ))
 }
 
@@ -618,7 +606,7 @@ pub(crate) fn add(pkg: &mut Package, name: &str, patch: &WorkbookStylePatch) -> 
             ("fillId".to_string(), fill.to_string()),
             ("borderId".to_string(), border.to_string()),
         ];
-        xf_element(&attrs, &children_of(&styles, record))
+        xf_element(&attrs, &children_of(&styles, record))?
     };
     let xf = append(&mut styles, "cellStyleXfs", &normal)?;
     insert_cell_style(&mut styles, name, xf, None)?;
@@ -686,7 +674,7 @@ pub(crate) fn delete(pkg: &mut Package, name: &str) -> DltResult<()> {
                 ("xfId".to_string(), "0".to_string()),
             ],
             &children_of(&styles, normal_record),
-        );
+        )?;
         let mut cell_splices = Vec::new();
         for cell in records(root, "cellXfs") {
             if cell.attribute("xfId").and_then(|v| v.parse::<usize>().ok()) == Some(xf) {
@@ -729,7 +717,7 @@ pub(crate) fn rename(pkg: &mut Package, name: &str, new_name: &str) -> DltResult
     if find_style(&styles, new_name)?.is_some() || builtin_named(new_name).is_some() {
         return Err(invalid(format!("cell style already exists: {new_name}")));
     }
-    let edit = xml::set_attribute(&styles, &entry.range, "name", &escape(new_name))?;
+    let edit = xml::set_attribute(&styles, &entry.range, "name", new_name)?;
     commit(&mut styles, vec![edit])?;
     pkg.set_part(STYLES, styles)
 }
@@ -769,58 +757,19 @@ impl Theme {
     }
 }
 
-/// Applies Excel's tint to an `RRGGBB` colour (HLS luminance change) and returns `#RRGGBB`.
+/// Applies Excel's tint (`color::excel_tint`) to an `RRGGBB` colour and returns `#RRGGBB`. Text that is not six hex
+/// digits is returned as written, upper-cased.
 fn tint_colour(hex: &str, tint: f64) -> String {
-    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).unwrap_or(0) as f64 / 255.0;
-    let (r, g, b) = (channel(0), channel(2), channel(4));
-    if tint == 0.0 {
-        return format!("#{}", hex.to_uppercase());
+    match designllm_contracts::color::parse_rgb6(hex) {
+        Some(rgb) => designllm_contracts::color::rgb_to_hex(crate::color::excel_tint(rgb, tint)),
+        None => format!("#{}", hex.to_uppercase()),
     }
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = (max + min) / 2.0;
-    let d = max - min;
-    let (h, s) = if d.abs() < 1e-12 {
-        (0.0, 0.0)
-    } else {
-        let s = if l <= 0.5 { d / (max + min) } else { d / (2.0 - max - min) };
-        let h = if max == r {
-            (g - b) / d + if g < b { 6.0 } else { 0.0 }
-        } else if max == g {
-            (b - r) / d + 2.0
-        } else {
-            (r - g) / d + 4.0
-        };
-        (h / 6.0, s)
-    };
-    let l = if tint < 0.0 { l * (1.0 + tint) } else { l * (1.0 - tint) + tint }.clamp(0.0, 1.0);
-    let (r, g, b) = if s == 0.0 {
-        (l, l, l)
-    } else {
-        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
-        let p = 2.0 * l - q;
-        let f = |t: f64| {
-            let t = if t < 0.0 { t + 1.0 } else if t > 1.0 { t - 1.0 } else { t };
-            if t < 1.0 / 6.0 {
-                p + (q - p) * 6.0 * t
-            } else if t < 0.5 {
-                q
-            } else if t < 2.0 / 3.0 {
-                p + (q - p) * (2.0 / 3.0 - t) * 6.0
-            } else {
-                p
-            }
-        };
-        (f(h + 1.0 / 3.0), f(h), f(h - 1.0 / 3.0))
-    };
-    let to = |v: f64| (v * 255.0).round().clamp(0.0, 255.0) as u8;
-    format!("#{:02X}{:02X}{:02X}", to(r), to(g), to(b))
 }
 
 /// `#RRGGBB` of a colour element (`rgb`, or `theme` with `tint`). Automatic colours and indexed colours give None.
 fn color_of(node: Node, theme: &Theme) -> Option<String> {
     if let Some(rgb) = node.attribute("rgb") {
-        return rgb.get(rgb.len().checked_sub(6)?..).map(|h| format!("#{}", h.to_uppercase()));
+        return crate::color::hex_of_argb(rgb);
     }
     let index: usize = node.attribute("theme")?.parse().ok()?;
     let tint = node.attribute("tint").and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
@@ -1108,6 +1057,17 @@ mod tests {
         let part = first_sheet(&pkg);
         apply(&mut pkg, &part, ((1, 1), (1, 1)), "제목 1").expect("apply");
         assert!(rename(&mut pkg, "제목 1", "다른").is_err());
+    }
+
+    /// A renamed style keeps `&` as one character: the attribute is escaped once.
+    #[test]
+    fn renaming_to_a_name_with_an_ampersand_escapes_it_once() {
+        let mut pkg = workbook();
+        add(&mut pkg, "사용자", &WorkbookStylePatch::default()).expect("add");
+        rename(&mut pkg, "사용자", "R&D").expect("rename");
+        assert!(list(&pkg).iter().any(|s| s.name == "R&D"));
+        let text = styles_text(&pkg);
+        assert!(text.contains("name=\"R&amp;D\"") && !text.contains("&amp;amp;"), "{text}");
     }
 
     /// The bytes of `pkg` written out and read back: the engine opens them, and the styles are read from them.

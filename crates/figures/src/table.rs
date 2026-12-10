@@ -1,6 +1,11 @@
 //! Delimited text reader (CSV/TSV) for figure datasets. Every cell is kept as its raw source text.
 //! Structural problems are errors. Cell meaning is decided later by `dataset`.
 
+use std::collections::HashSet;
+
+/// Most columns a source may have (the column count of a worksheet). Wider headers are refused, not truncated.
+pub const MAX_COLUMNS: usize = 16_384;
+
 /// One data record with its 1-based physical line number in the source.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {
@@ -41,11 +46,15 @@ fn parse_inner(bytes: &[u8], explicit: Option<char>) -> Result<Table, String> {
     let &(first_line, first) = lines.first().ok_or_else(|| "source has no header line".to_owned())?;
     let delimiter = explicit.unwrap_or_else(|| if first.contains('\t') && !first.contains(',') { '\t' } else { ',' });
     let header = split_record(first, delimiter, first_line)?;
+    if header.len() > MAX_COLUMNS {
+        return Err(format!("line {first_line}: the header has {} columns; at most {MAX_COLUMNS} are supported", header.len()));
+    }
+    let mut seen = HashSet::with_capacity(header.len());
     for (i, name) in header.iter().enumerate() {
         if name.trim().is_empty() {
             return Err(format!("line {first_line}: header column {} is empty", i + 1));
         }
-        if header[..i].contains(name) {
+        if !seen.insert(name.as_str()) {
             return Err(format!("line {first_line}: duplicate header \"{name}\""));
         }
     }
@@ -131,6 +140,17 @@ mod tests {
         assert!(parse("a,a\n1,2\n".as_bytes()).unwrap_err().contains("duplicate header"));
         assert!(parse("a,b\n\"1,2\n".as_bytes()).unwrap_err().contains("unterminated"));
         assert!(parse(&[0xff, 0xfe, 0x61][..]).unwrap_err().contains("not UTF-8"));
+    }
+
+    #[test]
+    fn wide_headers_are_checked_in_one_pass_and_capped() {
+        let names = |count: usize| (0..count).map(|i| format!("c{i}")).collect::<Vec<_>>().join(",");
+        let widest = parse(format!("{}\n", names(MAX_COLUMNS)).as_bytes()).unwrap();
+        assert_eq!(widest.header.len(), MAX_COLUMNS);
+        let late_repeat = parse(format!("{},c0\n", names(MAX_COLUMNS - 1)).as_bytes()).unwrap_err();
+        assert!(late_repeat.contains("duplicate header \"c0\""), "{late_repeat}");
+        let too_wide = parse(format!("{}\n", names(MAX_COLUMNS + 1)).as_bytes()).unwrap_err();
+        assert!(too_wide.contains("at most 16384"), "{too_wide}");
     }
 
     #[test]

@@ -33,18 +33,13 @@ fn row_height(grid: &Grid, row: u32) -> f64 {
     grid.row_pt.get(row as usize).copied().unwrap_or(grid.default_row_pt)
 }
 
-/// Left edge, in points from the sheet's A1, of the column with the 0-based index `column`.
-fn col_left(grid: &Grid, column: u32) -> f64 {
-    (1..=column).map(|c| col_width(grid, c)).sum()
-}
-
-/// Top edge, in points from the sheet's A1, of the row with the 0-based index `row`.
-fn row_top(grid: &Grid, row: u32) -> f64 {
-    (1..=row).map(|r| row_height(grid, r)).sum()
-}
-
+/// The point of an anchor, in points from the sheet's A1. Its 0-based column and row are the 1-based ones before it, so their
+/// left and top edges are the edges through the columns and rows before them.
 fn anchor_point(grid: &Grid, anchor: WorkbookAnchor) -> (f64, f64) {
-    (col_left(grid, anchor.col) + anchor.col_off as f64 / EMU_PT, row_top(grid, anchor.row) + anchor.row_off as f64 / EMU_PT)
+    (
+        grid.col_edges.through(anchor.col) + anchor.col_off as f64 / EMU_PT,
+        grid.row_edges.through(anchor.row) + anchor.row_off as f64 / EMU_PT,
+    )
 }
 
 /// The object's rectangle on the sheet in points: (left, top, right, bottom).
@@ -59,9 +54,9 @@ pub(crate) fn object_rect(grid: &Grid, drawing: &WorkbookDrawing) -> (f64, f64, 
 
 /// The rectangle of a page's tile on the sheet in points: (left, top, right, bottom). Tile indices are 1-based.
 fn tile_rect(grid: &Grid, tile: &Tile) -> (f64, f64, f64, f64) {
-    let left = tile.cols.first().map_or(0.0, |&c| col_left(grid, c - 1));
+    let left = tile.cols.first().map_or(0.0, |&c| grid.col_edges.through(c - 1));
     let width: f64 = tile.cols.iter().map(|&c| col_width(grid, c)).sum();
-    let top = tile.rows.first().map_or(0.0, |&r| row_top(grid, r - 1));
+    let top = tile.rows.first().map_or(0.0, |&r| grid.row_edges.through(r - 1));
     let height: f64 = tile.rows.iter().map(|&r| row_height(grid, r)).sum();
     (left, top, left + width, top + height)
 }
@@ -271,7 +266,7 @@ fn push_text(
         if paragraph.is_empty() {
             rows.push(String::new());
         } else {
-            rows.extend(wrap_lines(renderer, paragraph, &style, emu(hi - lo))?);
+            rows.extend(wrap_lines(renderer, paragraph, &style, emu(hi - lo), usize::MAX)?);
         }
     }
     // Every line takes the font's line box, as in a cell.

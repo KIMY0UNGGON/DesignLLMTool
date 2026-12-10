@@ -306,9 +306,9 @@ fn parse_part(word: &str) -> Option<Part> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let col = letters.to_ascii_uppercase().bytes().fold(0u32, |acc, b| acc * 26 + u32::from(b - b'A' + 1));
+    let col = designllm_workbook_render::a1::column_index(letters)?;
     let row: u32 = digits.parse().ok()?;
-    ((1..=16_384).contains(&col) && (1..=1_048_576).contains(&row)).then_some(Part { col_abs, col, row_abs, row })
+    (1..=designllm_workbook_render::a1::MAX_ROW).contains(&row).then_some(Part { col_abs, col, row_abs, row })
 }
 
 /// The sheet a reference names when `text` ends with `Sheet1!` or `'My sheet'!`.
@@ -488,13 +488,13 @@ pub fn set_indicator_choice(choice: Option<Color32>) {
 
 /// The chosen colour as the window settings keep it: empty for 자동, else `#RRGGBB`.
 pub fn indicator_setting() -> String {
-    indicator_choice().map_or_else(String::new, |colour| format!("#{:02X}{:02X}{:02X}", colour.r(), colour.g(), colour.b()))
+    indicator_choice().map_or_else(String::new, |colour| designllm_workbook_render::color::rgb_text([colour.r(), colour.g(), colour.b()]))
 }
 
 /// Sets the colour from the text `indicator_setting` wrote; anything else is 자동.
 pub fn load_indicator_setting(text: &str) {
-    let choice = text.strip_prefix('#').filter(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|hex| u32::from_str_radix(hex, 16).ok());
-    set_indicator_choice(choice.map(colour_of));
+    let choice = text.strip_prefix('#').and_then(designllm_workbook_render::color::parse_rgb);
+    set_indicator_choice(choice.map(|[r, g, b]| Color32::from_rgb(r, g, b)));
 }
 
 /// What a smart tag menu item does. Each is an item Excel 16 shows that the engine can carry out (see `menu_entries`).

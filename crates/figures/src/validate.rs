@@ -61,11 +61,6 @@ pub fn full(doc: &FigureDocument, figure_id: &str, assets: &dyn AssetStore, rend
     Ok(Full { diagnostics: d, built })
 }
 
-/// Blocking and informational diagnostics only (no layout result).
-pub fn run(doc: &FigureDocument, figure_id: &str, assets: &dyn AssetStore, renderer: &dyn RenderProvider) -> DltResult<Vec<Diagnostic>> {
-    Ok(full(doc, figure_id, assets, renderer)?.diagnostics)
-}
-
 /// Blocking findings that a change adds to the document `before`, judged per dataset id against the version it replaces
 /// (see `dataset::change_findings`). A dataset that the change leaves as it was adds nothing. The base of each version is the
 /// document before the change, so a change must carry one version per lineage (`check_put_datasets`).

@@ -22,6 +22,23 @@ pub fn remove_orphaned_temp_files(prefix: &str, suffix: &str) -> usize {
     remove_orphans(&root, prefix, suffix, Kind::File)
 }
 
+/// Removes direct subdirectories of the system temporary folder named `<prefix>p<pid>-<uuid>` whose process has ended.
+pub fn remove_orphaned_temp_dirs(prefix: &str) -> usize {
+    let Ok(root) = std::fs::canonicalize(std::env::temp_dir()).map(crate::clean_windows_path) else { return 0 };
+    if crate::network_path(&root) {
+        return 0;
+    }
+    remove_orphans(&root, prefix, "", Kind::Dir)
+}
+
+/// Removes ephemeral per-session WebView2 profile folders left behind by ended preview processes.
+pub fn remove_orphaned_preview_sessions() -> usize {
+    crate::poster_user_data_root(false).map_or(0, |root| {
+        let sessions = root.join("sessions");
+        if real_dir(&sessions) { remove_orphans(&sessions, "", "", Kind::Dir) } else { 0 }
+    })
+}
+
 /// Removes the per-call poster folders (the video copy, the page, the WebView2 profile) that a forced exit left in the
 /// WebView2 user-data folder, checked as poster work checks it (absolute, local, canonical). Returns how many were removed.
 pub fn remove_orphaned_video_poster_work() -> usize {

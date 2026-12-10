@@ -117,25 +117,10 @@ fn document(page_id: &str, width: i64, height: i64, nodes: Vec<Node>) -> CanvasD
     }
 }
 
-/// The content icons the templates place: the project's own 24 × 24 line icons, each one path.
-const ICONS: &[(&str, &str)] = &[
-    ("check", include_str!("../../../../design/icons/content/check.svg")),
-    ("chart", include_str!("../../../../design/icons/content/chart.svg")),
-    ("chevron-right", include_str!("../../../../design/icons/content/chevron-right.svg")),
-    ("heart", include_str!("../../../../design/icons/content/heart.svg")),
-    ("home", include_str!("../../../../design/icons/content/home.svg")),
-    ("info", include_str!("../../../../design/icons/content/info.svg")),
-    ("lock", include_str!("../../../../design/icons/content/lock.svg")),
-    ("map-pin", include_str!("../../../../design/icons/content/map-pin.svg")),
-    ("phone", include_str!("../../../../design/icons/content/phone.svg")),
-    ("search", include_str!("../../../../design/icons/content/search.svg")),
-    ("user", include_str!("../../../../design/icons/content/user.svg")),
-];
-
 /// A content icon as a Path node, `size` EMU square. The path is the icon's own path data on its 24 grid. The stroke is the
 /// icon's 1.5 on 24, so it scales with the icon (`size / 16`).
 fn icon(id: &str, name: &str, color: &str, size: i64) -> Node {
-    let svg = ICONS.iter().find(|(icon_name, _)| *icon_name == name).map(|(_, svg)| *svg).expect("a template icon");
+    let svg = designllm_render::content_icons::source(name).expect("a template icon");
     let start = svg.find(" d=\"").expect("the icon path") + 4;
     let end = start + svg[start..].find('"').expect("the end of the icon path");
     let path = PathSpec::from_svg(&svg[start..end], at(0, 0, 24_000, 24_000)).expect("a valid icon path");
@@ -1101,24 +1086,8 @@ pub(crate) fn build(template: &str, size: Size) -> Option<CanvasDocument> {
     })
 }
 
-/// Linear value (0..=1) of one 8-bit sRGB channel.
-fn channel(v: u8) -> f64 {
-    let s = f64::from(v) / 255.0;
-    if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
-}
-
-/// Relative luminance of `#RRGGBB` or `#RRGGBBAA` (alpha ignored). None for anything else.
-fn luminance(color: &str) -> Option<f64> {
-    let (r, g, b, _) = designllm_contracts::design_quality::rgba(color)?;
-    Some(0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b))
-}
-
-/// WCAG contrast ratio of two colours, or None when one is not `#RRGGBB`.
-pub(crate) fn contrast(a: &str, b: &str) -> Option<f64> {
-    let (la, lb) = (luminance(a)?, luminance(b)?);
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    Some((hi + 0.05) / (lo + 0.05))
-}
+/// WCAG contrast ratio of two colours (alpha ignored), or None when one is not a colour.
+pub(crate) use designllm_quality::contrast_ratio as contrast;
 
 fn diagnostic(code: &str, message: String, node_id: &str) -> Diagnostic {
     Diagnostic { code: code.into(), message, node_id: Some(node_id.into()), blocking: true, params: Default::default() }
@@ -1150,48 +1119,57 @@ fn contains(outer: Rect, inner: Rect) -> bool {
 /// document passes. The codes are `CONTRAST_LOW`, `TOUCH_TARGET_SMALL`, `TEXT_CLIPPED`, `OUT_OF_PAGE`, `CHILD_OUTSIDE_PARENT`
 /// and `LOCKED_NODE`.
 pub(crate) fn lint(doc: &CanvasDocument, scene: &RenderScene, frames: &BTreeMap<String, Rect>) -> Vec<Diagnostic> {
+    lint_inner(doc, scene, frames, true)
+}
+
+fn lint_inner(doc: &CanvasDocument, scene: &RenderScene, frames: &BTreeMap<String, Rect>, include_template_only: bool) -> Vec<Diagnostic> {
     let mut out = Vec::new();
-    let page_background = "#FFFFFF";
-    for page in &scene.pages {
-        // The shape each node was drawn with, and the text lines in draw order.
-        let mut shapes: Vec<(&str, Rect, Vec<String>)> = Vec::new();
-        for primitive in &page.primitives {
-            match primitive {
-                Primitive::Shape { node_id, bounds, style, .. } => shapes.push((node_id, *bounds, painted_colours(style))),
-                Primitive::Text { node_id, bounds, .. } => {
-                    let Some(color) = find_color(doc, node_id) else {
-                        continue;
-                    };
-                    let (cx, cy) = (bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
-                    // The last shape drawn under the line's centre is what the text sits on. A gradient counts every stop.
-                    let background: Vec<String> = shapes
-                        .iter()
-                        .rev()
-                        .find(|(_, r, fills)| {
-                            !fills.iter().any(|f| f.as_str() == "transparent") && cx >= r.x && cx < r.x + r.width && cy >= r.y && cy < r.y + r.height
-                        })
-                        .map_or_else(|| vec![page_background.to_string()], |(_, _, fills)| fills.clone());
-                    // The lowest contrast over those colours is the one the text must meet.
-                    let worst = background
-                        .iter()
-                        .filter_map(|bg| contrast(color, bg).map(|ratio| (ratio, bg.as_str())))
-                        .min_by(|a, b| a.0.total_cmp(&b.0));
-                    if let Some((ratio, bg)) = worst.filter(|(ratio, _)| *ratio < CONTRAST_MIN) {
-                        out.push(diagnostic(
-                            "CONTRAST_LOW",
-                            format!("text colour {color} on {bg} is {ratio:.2}:1; at least {CONTRAST_MIN:.1}:1 is needed"),
-                            node_id,
-                        )
-                        .with_param("ratio", (ratio * 10.0).round() / 10.0)
-                        .with_param("min", CONTRAST_MIN));
+    let flat_doc = designllm_contracts_flatten(doc);
+    if include_template_only {
+        let page_background = "#FFFFFF";
+        let color_by_id: std::collections::HashMap<&str, &str> =
+            flat_doc.iter().map(|n| (n.id.as_str(), n.style.color.as_str())).collect();
+        for page in &scene.pages {
+            // The shape each node was drawn with, and the text lines in draw order.
+            let mut shapes: Vec<(&str, Rect, Vec<String>)> = Vec::new();
+            for primitive in &page.primitives {
+                match primitive {
+                    Primitive::Shape { node_id, bounds, style, .. } => shapes.push((node_id, *bounds, painted_colours(style))),
+                    Primitive::Text { node_id, bounds, .. } => {
+                        let Some(&color) = color_by_id.get(node_id.as_str()) else {
+                            continue;
+                        };
+                        let (cx, cy) = (bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+                        // The last shape drawn under the line's centre is what the text sits on. A gradient counts every stop.
+                        let background: Vec<String> = shapes
+                            .iter()
+                            .rev()
+                            .find(|(_, r, fills)| {
+                                !fills.iter().any(|f| f.as_str() == "transparent") && cx >= r.x && cx < r.x + r.width && cy >= r.y && cy < r.y + r.height
+                            })
+                            .map_or_else(|| vec![page_background.to_string()], |(_, _, fills)| fills.clone());
+                        // The lowest contrast over those colours is the one the text must meet.
+                        let worst = background
+                            .iter()
+                            .filter_map(|bg| contrast(color, bg).map(|ratio| (ratio, bg.as_str())))
+                            .min_by(|a, b| a.0.total_cmp(&b.0));
+                        if let Some((ratio, bg)) = worst.filter(|(ratio, _)| *ratio < CONTRAST_MIN) {
+                            out.push(diagnostic(
+                                "CONTRAST_LOW",
+                                format!("text colour {color} on {bg} is {ratio:.2}:1; at least {CONTRAST_MIN:.1}:1 is needed"),
+                                node_id,
+                            )
+                            .with_param("ratio", (ratio * 10.0).round() / 10.0)
+                            .with_param("min", CONTRAST_MIN));
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
     }
-    for node in designllm_contracts_flatten(doc) {
-        if node.ext.locked == Some(true) {
+    for &node in &flat_doc {
+        if include_template_only && node.ext.locked == Some(true) {
             out.push(diagnostic("LOCKED_NODE", format!("node {} is locked; templates must stay editable", node.id), &node.id));
         }
         // Interactive nodes: named as a button or a tab, or carrying an interaction.
@@ -1239,7 +1217,7 @@ pub(crate) fn lint(doc: &CanvasDocument, scene: &RenderScene, frames: &BTreeMap<
             }
         }
     }
-    for node in designllm_contracts_flatten(doc) {
+    for &node in &flat_doc {
         let Some(outer) = frames.get(&node.id) else {
             continue;
         };
@@ -1263,12 +1241,16 @@ pub(crate) fn lint(doc: &CanvasDocument, scene: &RenderScene, frames: &BTreeMap<
 }
 
 /// The template rules as warnings on a user's document, after layout. They are non-blocking, so an edit is never refused by them.
-/// `LOCKED_NODE` is not a design rule and is left out. The design-quality rules (`quality.rs`) follow them.
+/// `LOCKED_NODE` is not a design rule and is left out; `CONTRAST_LOW` is emitted by `design_quality` with alpha compositing and
+/// WCAG large-text thresholds. The design-quality rules (`quality.rs`) follow them.
 pub(crate) fn design_warnings(doc: &CanvasDocument, scene: &RenderScene, frames: &BTreeMap<String, Rect>) -> Vec<Diagnostic> {
-    let mut out: Vec<Diagnostic> = lint(doc, scene, frames)
+    let mut out: Vec<Diagnostic> = lint_inner(doc, scene, frames, false)
         .into_iter()
-        .filter(|finding| finding.code != "LOCKED_NODE")
-        .map(|finding| Diagnostic { blocking: false, ..finding })
+        .map(|mut finding| {
+            finding.blocking = false;
+            let severity = designllm_quality::default_severity(&finding.code, &finding.params);
+            finding.with_param("severity", severity.as_str())
+        })
         .collect();
     out.extend(super::quality::warnings(doc, frames));
     out
@@ -1287,10 +1269,6 @@ fn flatten_nodes(nodes: &[Node]) -> Vec<&Node> {
     out
 }
 
-fn find_color<'a>(doc: &'a CanvasDocument, id: &str) -> Option<&'a str> {
-    designllm_contracts_flatten(doc).into_iter().find(|n| n.id == id).map(|n| n.style.color.as_str())
-}
-
 fn scene_bounds(scene: &RenderScene, id: &str) -> Option<Rect> {
     scene.pages.iter().flat_map(|page| page.primitives.iter()).find_map(|primitive| match primitive {
         Primitive::Shape { node_id, bounds, .. } if node_id == id => Some(*bounds),
@@ -1304,7 +1282,20 @@ mod tests {
 
     #[test]
     fn every_template_icon_is_one_path_on_the_24_grid() {
-        for (name, _) in ICONS {
+        const TEMPLATE_ICONS: &[&str] = &[
+            "check",
+            "chart",
+            "chevron-right",
+            "heart",
+            "home",
+            "info",
+            "lock",
+            "map-pin",
+            "phone",
+            "search",
+            "user",
+        ];
+        for name in TEMPLATE_ICONS {
             let node = icon("probe", name, "#000000", px(24));
             let path = node.ext.path.expect("a path");
             assert_eq!(path.view_box, at(0, 0, 24_000, 24_000), "{name}");
@@ -1320,7 +1311,9 @@ mod tests {
         assert!(contrast("#FFFFFF", "#2563EB").expect("ratio") >= CONTRAST_MIN);
         // Light grey on white fails.
         assert!(contrast("#CCCCCC", "#FFFFFF").expect("ratio") < CONTRAST_MIN);
-        assert_eq!(contrast("red", "#FFFFFF"), None);
+        // The names the renderer paints are colours too (contracts::color); other text is none.
+        assert!((contrast("red", "#FFFFFF").expect("ratio") - 4.0).abs() < 0.01);
+        assert_eq!(contrast("teal", "#FFFFFF"), None);
     }
 
     #[test]

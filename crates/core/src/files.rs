@@ -139,6 +139,92 @@ mod path_tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    #[test]
+    fn gui_dispatch_panic_restores_agent_path_guard() {
+        struct PanickingEngine;
+        impl EngineAdapter for PanickingEngine {
+            fn id(&self) -> &'static str { "panicking-test-engine" }
+            fn kinds(&self) -> Vec<ArtifactKind> { vec![ArtifactKind::Canvas] }
+            fn capabilities(&self, _artifact: &Artifact) -> CapabilityReport { std::collections::BTreeMap::new() }
+            fn supported_persisted_features(&self) -> std::collections::BTreeSet<String> { std::collections::BTreeSet::new() }
+            fn persisted_features(&self, _artifact: &Artifact) -> DltResult<std::collections::BTreeSet<String>> { Ok(std::collections::BTreeSet::new()) }
+            fn create(&self, _req: &CreateRequest, _ctx: &EngineContext<'_>) -> DltResult<Artifact> {
+                panic!("simulated GUI dispatch panic");
+            }
+            fn open(&self, _input: &OpenInput, _ctx: &EngineContext<'_>) -> DltResult<Artifact> {
+                Err(invalid("unused"))
+            }
+            fn inspect(&self, _artifact: &Artifact, _node_ids: &[Id]) -> DltResult<Value> {
+                Err(invalid("unused"))
+            }
+            fn validate(&self, _artifact: &Artifact, _ctx: &EngineContext<'_>) -> Vec<Diagnostic> { Vec::new() }
+            fn content_digest(&self, _artifact: &Artifact) -> DltResult<ContentDigest> {
+                Ok(ContentDigest { content: String::new(), data: String::new() })
+            }
+            fn prepare_change(&self, _artifact: &Artifact, _ops: &[Operation], _ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
+                Err(invalid("unused"))
+            }
+            fn layout(&self, _artifact: &Artifact, _ctx: &EngineContext<'_>) -> DltResult<RenderScene> {
+                Err(invalid("unused"))
+            }
+            fn encode_native(&self, _artifact: &Artifact, _ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
+                Err(invalid("unused"))
+            }
+            fn verify_saved(&self, _artifact: &Artifact, _bytes: &[u8], _ctx: &EngineContext<'_>) -> DltResult<PreservationVerification> {
+                Ok(PreservationVerification::default())
+            }
+            fn export(&self, _artifact: &Artifact, _req: &ExportRequest, _ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
+                Err(invalid("unused"))
+            }
+            fn snapshot(&self, _artifact: &Artifact) -> DltResult<Vec<u8>> { Err(invalid("unused")) }
+            fn restore(&self, _bytes: &[u8]) -> DltResult<Artifact> { Err(invalid("unused")) }
+        }
+        struct DummyRenderer;
+        impl RenderProvider for DummyRenderer {
+            fn shape_text(&self, _text: &str, _style: &Style) -> DltResult<ShapedText> { Err(invalid("unused")) }
+            fn encode(&self, _scene: &RenderScene, _format: &str, _profile: &RenderProfile, _assets: &dyn AssetStore) -> DltResult<EncodedOutput> {
+                Err(invalid("unused"))
+            }
+            fn font_catalog_fingerprint(&self) -> String { "dummy".into() }
+            fn available_fonts(&self) -> Vec<String> { Vec::new() }
+            fn hit_test(&self, _page: &RenderPage, _point: Point) -> DltResult<Option<HitTestResult>> { Ok(None) }
+            fn caret_rect(&self, _page: &RenderPage, _position: &TextPosition) -> DltResult<Rect> {
+                Ok(Rect { x: 0, y: 0, width: 1, height: 1 })
+            }
+            fn selection_rects(&self, _page: &RenderPage, _range: &TextRange) -> DltResult<Vec<Rect>> { Ok(Vec::new()) }
+        }
+        let dir = std::env::temp_dir().join(format!("dlt-sec04-{}", new_id()));
+        let mut ws = Workspace::open(&dir, vec![std::sync::Arc::new(PanickingEngine)], std::sync::Arc::new(DummyRenderer)).unwrap();
+        assert!(ws.agent_paths());
+        let create_req = RpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            id: "1".into(),
+            method: "artifact.create".into(),
+            params: serde_json::to_value(CreateArtifactRequest {
+                request_id: new_id(),
+                actor: "gui".into(),
+                options: CreateRequest { kind: ArtifactKind::Canvas, title: "boom".into(), size: None, template: None },
+            })
+            .unwrap(),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ws.dispatch_start_gui(create_req);
+        }));
+        assert!(panicked.is_err());
+        assert!(ws.agent_paths(), "PathCaller must reset to Agent even after a panic inside dispatch_start_gui");
+        let import_req = RpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            id: "2".into(),
+            method: "asset.import".into(),
+            params: json!({ "path": r"\\server\share\leak.png" }),
+        };
+        let resp = ws.dispatch(import_req);
+        let err = resp.error.expect("UNC path must be rejected after GUI panic");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        drop(ws);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[cfg(windows)]
     #[test]
     fn checked_paths_allow_write_through_rename_and_an_open_writer() {
@@ -791,10 +877,15 @@ impl Workspace {
     /// paths of artifact.open, asset.import, artifact.save and artifact.export are the user's ([`PathCaller::Gui`]),
     /// unless the window marks the request with [`local_path::AGENT_PATH_PARAM`] (an agent's ui.command.run).
     pub fn dispatch_start_gui(&mut self, request: RpcRequest) -> crate::Dispatch {
+        struct PathCallerGuard<'a>(&'a mut Workspace);
+        impl Drop for PathCallerGuard<'_> {
+            fn drop(&mut self) {
+                self.0.path_caller = PathCaller::Agent;
+            }
+        }
         self.path_caller = PathCaller::Gui;
-        let dispatched = self.dispatch_start(request, None);
-        self.path_caller = PathCaller::Agent;
-        dispatched
+        let guard = PathCallerGuard(self);
+        guard.0.dispatch_start(request, None)
     }
 
     /// Whether the request being dispatched gets the agent path rules.

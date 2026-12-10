@@ -31,18 +31,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1973cfbc1a2daf9cf550e74e1f088c28e7f7d8c1e1418fb6c9dc5184b7e84c99"
 dependencies = [
  "crypto-common 0.2.2",
- "inout 0.2.6",
-]
-
-[[package]]
-name = "aes"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b169f7a6d4742236a0a00c541b845991d0ac43e546831af1249753ab4c3aa3a0"
-dependencies = [
- "cfg-if",
- "cipher 0.4.4",
- "cpufeatures 0.2.17",
+ "inout",
 ]
 
 [[package]]
@@ -51,7 +40,7 @@ version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
  "cpubits",
  "cpufeatures 0.3.1",
 ]
@@ -330,15 +319,6 @@ dependencies = [
 
 [[package]]
 name = "block-padding"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a8894febbff9f758034a5b8e12d87918f56dfc64a8e1fe757d65e29041538d93"
-dependencies = [
- "generic-array",
-]
-
-[[package]]
-name = "block-padding"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
@@ -470,20 +450,11 @@ dependencies = [
 
 [[package]]
 name = "cbc"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "26b52a9543ae338f279b96b0b9fed9c8093744685043739079ce85cd58f289a6"
-dependencies = [
- "cipher 0.4.4",
-]
-
-[[package]]
-name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
 ]
 
 [[package]]
@@ -548,7 +519,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
 dependencies = [
  "cfg-if",
- "cipher 0.5.2",
+ "cipher",
  "cpufeatures 0.3.1",
  "rand_core",
 ]
@@ -561,7 +532,7 @@ checksum = "9b89e1c441e926b9c82a8d023f6e1b7ae0adcfaa7d621814e4d60789bac751cb"
 dependencies = [
  "aead",
  "chacha20",
- "cipher 0.5.2",
+ "cipher",
  "poly1305",
 ]
 
@@ -590,23 +561,13 @@ dependencies = [
 
 [[package]]
 name = "cipher"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "773f3b9af64447d2ce9850330c473515014aa235e6a783b02db81ff39e4a3dad"
-dependencies = [
- "crypto-common 0.1.7",
- "inout 0.1.4",
-]
-
-[[package]]
-name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e8cf2a2c93cd704877c0858356ed03480ff301ee950b43f1cbe4573b088bfa6c"
 dependencies = [
  "block-buffer 0.12.1",
  "crypto-common 0.2.2",
- "inout 0.2.6",
+ "inout",
 ]
 
 [[package]]
@@ -914,12 +875,12 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "916a94e407b54f9034d71dd748234cd1e516ced6284009906ae246f177eafe5a"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
 ]
 
 [[package]]
 name = "designllm-application"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-bridge",
  "designllm-canvas",
@@ -928,6 +889,7 @@ dependencies = [
  "designllm-desktop",
  "designllm-docx",
  "designllm-figures",
+ "designllm-fsx",
  "designllm-host",
  "designllm-hwp",
  "designllm-hwpx",
@@ -949,10 +911,12 @@ dependencies = [
 
 [[package]]
 name = "designllm-bridge"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "designllm-contracts",
+ "designllm-fsx",
+ "designllm-quality",
  "libc",
  "schemars",
  "serde",
@@ -962,9 +926,10 @@ dependencies = [
 
 [[package]]
 name = "designllm-canvas"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
+ "designllm-quality",
  "designllm-render",
  "designllm-web-preview",
  "flate2",
@@ -975,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-contracts"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "schemars",
  "serde",
@@ -988,10 +953,11 @@ dependencies = [
 
 [[package]]
 name = "designllm-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-figures",
+ "designllm-fsx",
  "designllm-package",
  "designllm-slides",
  "designllm-workbook-render",
@@ -1008,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-desktop"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "designllm-bridge",
@@ -1019,6 +985,7 @@ dependencies = [
  "designllm-docx",
  "designllm-figures",
  "designllm-flow",
+ "designllm-fsx",
  "designllm-host",
  "designllm-hwp",
  "designllm-hwpx",
@@ -1033,7 +1000,6 @@ dependencies = [
  "eframe",
  "fontdb",
  "image",
- "ironcalc",
  "libc",
  "raw-window-handle",
  "serde",
@@ -1046,7 +1012,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-desktop-ui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-render",
@@ -1058,13 +1024,14 @@ dependencies = [
 
 [[package]]
 name = "designllm-docx"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-core",
  "designllm-drawingml-chart",
  "designllm-flow",
  "designllm-package",
+ "designllm-quality",
  "designllm-render",
  "roxmltree 0.21.2",
  "serde",
@@ -1075,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-drawingml-chart"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "roxmltree 0.21.2",
@@ -1083,19 +1050,20 @@ dependencies = [
 
 [[package]]
 name = "designllm-figures"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
+ "designllm-quality",
  "designllm-render",
  "designllm-sources",
- "lopdf 0.47.0",
+ "lopdf",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "designllm-flow"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-render",
@@ -1105,10 +1073,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "designllm-host"
-version = "0.1.3"
+name = "designllm-fsx"
+version = "0.1.4"
 dependencies = [
- "base64 0.22.1",
+ "libc",
+]
+
+[[package]]
+name = "designllm-host"
+version = "0.1.4"
+dependencies = [
  "designllm-bridge",
  "designllm-contracts",
  "designllm-core",
@@ -1120,11 +1094,12 @@ dependencies = [
 
 [[package]]
 name = "designllm-hwp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cfb 0.15.0",
  "designllm-contracts",
  "designllm-flow",
+ "designllm-quality",
  "designllm-render",
  "flate2",
  "rhwp",
@@ -1135,12 +1110,13 @@ dependencies = [
 
 [[package]]
 name = "designllm-hwpx"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-flow",
  "designllm-hwp",
  "designllm-package",
+ "designllm-quality",
  "designllm-render",
  "roxmltree 0.21.2",
  "serde",
@@ -1151,7 +1127,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-integration-tests"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cfb 0.15.0",
  "designllm-application",
@@ -1172,7 +1148,7 @@ dependencies = [
  "designllm-sources",
  "designllm-web-preview",
  "flate2",
- "lopdf 0.47.0",
+ "lopdf",
  "roxmltree 0.21.2",
  "rusqlite",
  "serde",
@@ -1182,7 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-package"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "roxmltree 0.21.2",
@@ -1191,7 +1167,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-pptx"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-package",
@@ -1202,14 +1178,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "designllm-quality"
+version = "0.1.4"
+dependencies = [
+ "designllm-contracts",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "designllm-render"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "flate2",
  "fontdb",
  "image",
- "lopdf 0.47.0",
+ "lopdf",
  "pdf-writer",
  "png 0.18.1",
  "resvg 0.47.0",
@@ -1227,7 +1213,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-runtimes"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-bridge",
  "designllm-contracts",
@@ -1239,37 +1225,38 @@ dependencies = [
 
 [[package]]
 name = "designllm-slides"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-drawingml-chart",
  "designllm-package",
  "designllm-pptx",
+ "designllm-quality",
  "designllm-render",
  "designllm-xlsx",
- "resvg 0.45.1",
+ "resvg 0.47.0",
  "rhwp-ooxml-chart",
  "roxmltree 0.21.2",
  "serde",
  "serde_json",
- "tiny-skia 0.11.4",
+ "tiny-skia 0.12.0",
  "unicode-segmentation",
 ]
 
 [[package]]
 name = "designllm-sources"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "flate2",
- "lopdf 0.42.0",
+ "lopdf",
  "serde_json",
  "ttf-parser",
 ]
 
 [[package]]
 name = "designllm-web-preview"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "designllm-canvas",
@@ -1283,7 +1270,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-workbook-parity"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-render",
@@ -1294,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-workbook-render"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-drawingml-chart",
@@ -1305,7 +1292,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-workbook-ui"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "designllm-contracts",
  "designllm-desktop-ui",
@@ -1319,7 +1306,7 @@ dependencies = [
 
 [[package]]
 name = "designllm-xlsx"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "designllm-contracts",
@@ -1421,20 +1408,11 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecb"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a8bfa975b1aec2145850fcaa1c6fe269a16578c44705a532ae3edc92b8881c7"
-dependencies = [
- "cipher 0.4.4",
-]
-
-[[package]]
-name = "ecb"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "26f2a8b3e564eba0877223dc343703ad0385794e882e6d13f3a4dd5c6b1f41ac"
 dependencies = [
- "cipher 0.5.2",
+ "cipher",
 ]
 
 [[package]]
@@ -2339,21 +2317,11 @@ dependencies = [
 
 [[package]]
 name = "inout"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "879f10e63c20629ecabbb64a8010319738c66a5cd0c29b02d63d272b03751d01"
-dependencies = [
- "block-padding 0.3.3",
- "generic-array",
-]
-
-[[package]]
-name = "inout"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
- "block-padding 0.4.2",
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -2621,49 +2589,22 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lopdf"
-version = "0.42.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25aab26d99567469098e64a02f42679f8965c6401263eefa31d8f2dcc37a221c"
-dependencies = [
- "aes 0.8.4",
- "bitflags 2.13.2",
- "cbc 0.1.2",
- "ecb 0.1.2",
- "encoding_rs",
- "flate2",
- "getrandom 0.4.3",
- "indexmap",
- "itoa",
- "log",
- "md-5 0.10.6",
- "nom 8.0.0",
- "rand",
- "rangemap",
- "sha2 0.10.9",
- "stringprep",
- "thiserror 2.0.21",
- "ttf-parser",
- "weezl 0.1.12",
-]
-
-[[package]]
-name = "lopdf"
 version = "0.47.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6ad532ff9262dd4bfd6e085400cbb39959d48cb8d08518b01b68f77bdf6feca"
 dependencies = [
- "aes 0.9.4",
+ "aes",
  "bitflags 2.13.2",
  "brotli-decompressor 5.0.3",
- "cbc 0.2.1",
- "ecb 0.2.1",
+ "cbc",
+ "ecb",
  "encoding_rs",
  "flate2",
  "getrandom 0.4.3",
  "indexmap",
  "itoa",
  "log",
- "md-5 0.11.0",
+ "md-5",
  "nom 8.0.0",
  "rand",
  "rangemap",
@@ -2680,16 +2621,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "62bb907fe88d54d8d9ce32a3cceab4218ed2f6b7d35617cafe9adf84e43919cb"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "md-5"
-version = "0.10.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d89e7ee0cfbedfc4da3340218492196241d89eefb6dab27de5df917a6d2e78cf"
-dependencies = [
- "cfg-if",
- "digest 0.10.7",
 ]
 
 [[package]]
@@ -3784,16 +3715,16 @@ version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a1e228d3bf78bf79dfa4fd305d03d7a8abd917687e98ae87e733d7d6a014ce36"
 dependencies = [
- "aes 0.9.4",
+ "aes",
  "argon2",
  "base64 0.23.1",
  "blake3",
  "byteorder",
- "cbc 0.2.1",
+ "cbc",
  "cfb 0.15.0",
  "chacha20poly1305",
  "chrono",
- "cipher 0.5.2",
+ "cipher",
  "codepage",
  "crc32fast",
  "des",
@@ -3877,9 +3808,9 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c83ab2ebe4fb177da61ebd73ce1c36ff226e244417ed80b3e78341fe3c63c676"
 dependencies = [
- "aes 0.9.4",
+ "aes",
  "base64 0.23.1",
- "cbc 0.2.1",
+ "cbc",
  "crc32fast",
  "des",
  "flate2",
