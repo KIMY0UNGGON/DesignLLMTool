@@ -280,9 +280,7 @@ fn launch_and_wait(shared: &std::sync::Arc<Shared>, job: &JobRef) -> Result<(), 
         None => std::env::current_exe()
             .map_err(|e| DltError::new(ErrorCode::Io, format!("cannot locate the application executable: {e}")))?,
     };
-    // The artifact's title and the request choose the guide together: "increase the spacing" on an architecture Canvas still
-    // gets the paper-diagram guide.
-    let design_guidance = designllm_bridge::manual::job_design_guidance(artifact_kind, &format!("{title}\n{}", request.prompt));
+    let design_guidance = job_guidance(artifact_kind, &title, &request.prompt);
     let spec = LaunchSpec {
         job: job.clone(),
         artifact_kind,
@@ -369,6 +367,13 @@ fn settle(attempt: &Attempt, outcome: WaitOutcome, shared: &std::sync::Arc<Share
     }
 }
 
+/// The design guidance in a job's prompt. The artifact's title and the request choose the guide together: "increase the
+/// spacing" on an architecture Canvas still gets the paper-diagram guide. A purpose the request states outright (a reading
+/// handout of a deck titled only "발표 자료") decides the mode over the title.
+fn job_guidance(kind: ArtifactKind, title: &str, prompt: &str) -> String {
+    designllm_bridge::manual::job_design_guidance_for(kind, title, prompt)
+}
+
 /// `<root>/logs/jobs/<job>/<attempt>.jsonl`. The ids come from the core; anything other than letters, digits, `-` and
 /// `_` is refused, so a transcript path cannot leave its folder.
 fn transcript_path(root: &std::path::Path, job: &JobRef) -> Result<std::path::PathBuf, DltError> {
@@ -400,5 +405,32 @@ mod tests {
     #[test]
     fn kill_job_on_an_unknown_job_is_a_no_op() {
         JobSupervisor::new().kill_job("missing");
+    }
+
+    #[test]
+    fn a_purpose_stated_in_the_request_sets_the_job_mode() {
+        let mode = |title: &str, prompt: &str| {
+            let text = job_guidance(ArtifactKind::Slides, title, prompt);
+            let mode = ["persuade", "read"].into_iter().find(|m| text.contains(&format!("mode: {m})"))).unwrap_or("?");
+            // Every design_guide call the prompt suggests carries the same mode, so the job's connection answers in it.
+            let calls = text.matches("design_guide(artifact_id").count();
+            assert!(calls >= 2 && calls == text.matches(&format!("design_guide(artifact_id, mode=\"{mode}\"")).count(), "{text}");
+            mode.to_owned()
+        };
+        // Generic title, reading purpose only in the request.
+        assert_eq!(mode("발표 자료", "발표 후 배포할 읽기용 자료로 만들어 줘"), "read");
+        // Reading purpose only in the title; the request names no purpose.
+        assert_eq!(mode("읽기용 학회 연구 결과 발표 자료", "슬라이드 3장 추가해 줘"), "read");
+        assert_eq!(mode("읽기용 학회 연구 결과 발표 자료", "발표 자료 3장 더"), "read", "a generic 발표 in the request keeps the title's purpose");
+        // A reading purpose in the request overrides the title; incidental pitch words do not, but turning reading down for a
+        // pitch does.
+        assert_eq!(mode("Series A pitch", "turn it into a handout for investors"), "read");
+        assert_eq!(mode("Handout: Q3 research", "add a launch timeline slide"), "read");
+        assert_eq!(mode("읽기용 연구 자료", "읽기용 말고 투자 피치로 바꿔 줘"), "persuade");
+        // No purpose anywhere keeps the generic default.
+        assert_eq!(mode("발표 자료", "제목 글꼴 키워 줘"), "persuade");
+        assert_eq!(mode("Quarterly results", "tighten spacing"), "read");
+        // The guide itself still comes from the title and the request together.
+        assert!(job_guidance(ArtifactKind::Canvas, "Transformer architecture", "increase the spacing").contains("paper-diagram"));
     }
 }

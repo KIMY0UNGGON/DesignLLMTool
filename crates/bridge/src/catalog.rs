@@ -46,6 +46,9 @@ pub enum Post {
     None,
     /// `render.get`: the `preview` asset (PNG) is fetched, verified, and returned as image content.
     RenderPreview,
+    /// `proposal.preview`: the nested `preview.preview` PNG of the candidate is returned as image content with a short text
+    /// summary. Unlike `RenderPreview` it never marks the artifact's revision as rendered (the strict export gate).
+    ProposalPreview,
     /// `asset.read`: the whole asset is fetched in chunks, verified by hash, and returned as image or text content.
     AssetContent,
     /// `ui.screenshot`: the run is awaited, then its stored PNG is returned as image content.
@@ -649,9 +652,9 @@ fn schema_change_set_compact() -> Value {
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert(
             "operations".into(),
+            // The tool descriptions say these items take the changes_apply operation schema.
             json!({
                 "type": "array",
-                "description": "Uses the exact same ChangeSet/operations schema as changes_apply.",
                 "items": {
                     "type": "object",
                     "required": ["op"],
@@ -999,7 +1002,7 @@ pub fn catalog() -> Vec<ToolSpec> {
     vec![
         t("design_guide", GUIDE_METHOD, "Design guide", "Returns the mandatory design guide: with artifact_id, the compact guide for that artifact (mode, core rules, and pointers; pass stage='explore' or 'build', or topic='design-quality'/'glossary', for the full task guide, checks and glossary); with topic, one manual page (paper-diagram, paper-figure, glossary, shapes, shapes-json ...); with both, the artifact guide followed by that page; with neither, the index and the shared workflow. Call it with the artifact_id before the first change to an artifact: the artifact-bound guide (from this tool, an artifact_create, artifact_open or artifact_inspect result, or a GUIDE_REQUIRED refusal) unlocks changes on this connection to that artifact and to every artifact that takes the same guide (for example every deck); a topic page alone is reference reading and unlocks nothing. The first change to an artifact whose guide this connection has not received is refused with GUIDE_REQUIRED and the guide.", READ, Post::Guide, schema_design_guide),
         t("workspace_list", "workspace.list", "List artifacts", "Lists the artifacts in the open workspace with revision and dirty state. A workspace-scoped response may also include workspace_notices (Diagnostic entries) about migration, backup, or recovery; job-bound responses may omit this workspace-level field.", READ, Post::None, schema_workspace_list),
-        t("artifact_create", "artifact.create", "Create artifact", "Creates a new artifact. Repeating the same request_id returns the stored receipt. Size is in EMU; the frame presets are in the designllm://presets resource.", CHANGE, Post::None, schema_create),
+        t("artifact_create", "artifact.create", "Create artifact", "Creates a new artifact. Repeating the same request_id returns the stored receipt.", CHANGE, Post::None, schema_create),
         t("artifact_open", "artifact.open", "Open file copy", "Imports a supported file as an artifact. Omit kind to infer Office files or native .designllm files. PDF opens as an editable DOCX copy using Microsoft Word on Windows. Recognized tables remain editable, and conversion may change the layout. The original file is not modified.", CHANGE, Post::None, schema_open),
         t("artifact_inspect", "artifact.inspect", "Inspect artifact", "Returns the public view of an artifact, or the requested node ids.", READ, Post::None, schema_inspect),
         t("artifact_validate", "artifact.validate", "Validate artifact", "Returns diagnostics for the current revision and capabilities: the persisted Feature map plus optional string-keyed runtime capability_extensions such as lists and design_tokens. Use the live extension report to discover Canvas support. Does not change the artifact.", READ, Post::None, schema_artifact_id),
@@ -1007,7 +1010,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("artifact_save", "artifact.save", "Save to file", "Writes the artifact in its native format: .designllm for Canvas, Figure and WebCode, .pptx for Slides, and the document extension for documents. Use artifact_export for other formats. In a project opened with --project, omit target_path to save in the project's artifacts folder and update that artifact's managed file on later saves. External changes and collisions are refused. For an explicit target_path, replacing a file requires overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_save),
         t("artifact_export", "artifact.export", "Export file", "Exports PDF, SVG, PNG, PPTX, or HTML and reports editability and losses. A WebCode artifact exports only html (the entry page with its local files inlined) or zip (every project file in one archive), and refuses page_indices. page_indices selects pages by 0-based index for PDF, PNG, and SVG; PPTX, DOCX, HWPX, and HWP exports write the whole file and refuse page_indices with UNSUPPORTED_OPERATION. PNG and SVG write one file per page, so they export exactly one page: pass page_indices when the artifact has several. An engine refuses a format it does not write with UNSUPPORTED_OPERATION. Replaces a file only with overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_export),
         t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules without modifying the artifact. Uses the exact same ChangeSet/operations schema as changes_apply. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set_compact),
-        t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, set_interactions replaces the node's complete interaction list in supplied order; an empty list clears it. The existing set_interaction operation still replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged.", CHANGE, Post::None, schema_change_set),
+        t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction, after the same checks changes_validate runs; an ordinary edit needs no prior changes_validate. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, an empty set_interactions list clears the node's interactions, and set_interaction replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged.", CHANGE, Post::None, schema_change_set),
         t("design_system_list", "design_system.list", "List design systems", "Lists published Canvas design systems by artifact_id, title, and current revision. It returns no token values and is workspace-scoped; job-bound connections cannot enumerate workspace systems.", READ, Post::None, schema_no_params),
         t("design_themes_search", "design_themes.search", "Search design themes", "Ranks themes by the count of distinct query words found in tags or summary, then newest recorded_at and id. An empty query lists recent entries.", READ, Post::None, schema_design_themes_search),
         t("design_themes_record", "design_themes.record", "Record design theme", "Stores or updates one workspace design theme. The oldest entries are removed when the limit is reached.", CHANGE, Post::None, schema_design_themes_record),
@@ -1017,7 +1020,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("history_undo", "history.undo", "Undo", "Reverts the last committed transaction of the artifact.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_history),
         t("history_redo", "history.redo", "Redo", "Re-applies the transaction most recently undone.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_history),
         t("history_undo_change", "history.undo_change", "Undo change", "Takes back one committed change batch, named by change_id (the request_id of that change), even when later changes exist, if no later change still in effect changed the same ids. Repeating the same request_id returns the stored receipt.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_history_undo_change),
-        t("render_get", "render.get", "Render page", "Renders one page of an artifact at the given revision. The PNG preview is returned as image content.", READ, Post::RenderPreview, schema_render_request),
+        t("render_get", "render.get", "Render page", "Renders one page of an artifact at the given revision. The PNG preview is returned as image content. WebCode, XLSX and XLSM have no pages and are refused with UNSUPPORTED_OPERATION.", READ, Post::RenderPreview, schema_render_request),
         t("render_hit_test", "render.hit_test", "Hit test", "Maps a point in a render snapshot to a node and a text position.", READ, Post::None, schema_render_query),
         t("render_caret_rect", "render.caret_rect", "Caret rectangle", "Returns the caret rectangle for a text position in a render snapshot.", READ, Post::None, schema_render_query),
         t("render_selection_rects", "render.selection_rects", "Selection rectangles", "Returns the rectangles covering a text range in a render snapshot.", READ, Post::None, schema_render_query),
@@ -1045,7 +1048,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("job_resume", "job.resume", "Resume job", "Starts a new attempt for a failed or conflicted job.", AGENT_START, Post::None, schema_job_id_only),
         t("proposal_create", "proposal.create", "Create proposal", "Stores a change draft for preview and later apply. Uses the exact same ChangeSet/operations schema as changes_apply. Its fields and operations are checked against the target engine's capability report when validated or applied; artifact_validate reports that support. Unsupported values are refused with UNSUPPORTED_OPERATION.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_proposal_create),
         t("proposal_get", "proposal.get", "Get proposal", "Returns a stored proposal with its base revision and diagnostics.", READ, Post::None, schema_proposal_id),
-        t("proposal_preview", "proposal.preview", "Preview proposal", "Renders a stored proposal without changing the artifact.", READ, Post::None, schema_proposal_preview),
+        t("proposal_preview", "proposal.preview", "Preview proposal", "Renders a stored proposal without changing the artifact. The PNG preview is returned as image content.", READ, Post::ProposalPreview, schema_proposal_preview),
         t("proposal_apply", "proposal.apply", "Apply proposal", "Applies a stored proposal through the normal change-set checks, including engine capability and shared design-system group checks.", CHANGE, Post::None, schema_proposal_apply),
         t("events_poll", "events.poll", "Poll events", "Returns the events after a sequence number. resync_required means re-read the context.", READ, Post::None, schema_events_poll),
         t("ui_state_read", "ui.state.read", "Read GUI state", "Reads what the live GUI view shows: screen, artifact, revision, page, selection, zoom, viewport, panels, tool and detail, with its state_seq and age. Omit view_id for the most recently published live view. UNAVAILABLE means no live GUI view (the app is not open, or its view has expired).", READ, Post::None, schema_ui_view),
@@ -1145,12 +1148,203 @@ fn cached_tools() -> &'static HashMap<&'static str, CachedTool> {
     })
 }
 
+/// The form of an input schema sent in `tools/list` (bug 19). Every step keeps what a schema-driven client needs to write a
+/// valid request (property names, `type`, `required`, `enum`, nullable, nested arrays, `$ref` targets) and drops only what
+/// does not constrain or explain a value:
+/// - `definitions` becomes `$defs` (the MCP 2025-11-25 default dialect is JSON Schema 2020-12) and every `$ref` follows it;
+///   each tool's `$ref`s resolve inside its own `inputSchema`, since clients see every tool on its own;
+/// - `title` (the Rust type name) and the root `description` (repeated by the tool description) are dropped;
+/// - a `default` next to a `$ref` (`allOf` of one `$ref`) is dropped only when the referenced type's own field defaults
+///   make exactly that value (`Node.style`); any other default (`RenderProfile` dpi 144, `Paragraph.format`, collapsed
+///   workbook sub-objects) is the only statement of the value and stays;
+/// - an `allOf` of one schema with nothing beside it becomes that schema; an empty `required` list is dropped;
+/// - a string-enum definition used once is written in place; integral `minimum`/`maximum` lose their `.0`.
+fn wire_schema(mut schema: Value) -> Value {
+    if let Value::Object(root) = &mut schema {
+        root.remove("title");
+        root.remove("description");
+        if let Some(defs) = root.remove("definitions") {
+            root.insert("$defs".into(), defs);
+        }
+    }
+    inline_single_use_enums(&mut schema);
+    drop_implied_defaults(&mut schema);
+    tidy_wire(&mut schema);
+    schema
+}
+
+/// The definition name of a `$ref` (before or after the rename to `$defs`).
+fn ref_name(reference: &str) -> Option<&str> {
+    reference.strip_prefix(DEFS_REF).or_else(|| reference.strip_prefix(WIRE_DEFS_REF))
+}
+
+/// The definition a schema stands for: its own `$ref`, or the one `$ref` of a single-entry `allOf`.
+fn referenced_definition<'a>(map: &Map<String, Value>, defs: &'a Map<String, Value>) -> Option<&'a Value> {
+    let reference = match map.get("allOf").and_then(Value::as_array) {
+        Some(all) if all.len() == 1 => all[0].get("$ref"),
+        Some(_) => None,
+        None => map.get("$ref"),
+    };
+    defs.get(ref_name(reference?.as_str()?)?)
+}
+
+/// Whether the `default` beside a `$ref` repeats what the referenced type's own field defaults make: an object whose every
+/// field with a default is present with that value and no other field. Such a default says nothing the definition does not.
+fn default_is_implied(map: &Map<String, Value>, defs: &Map<String, Value>) -> bool {
+    let (Some(Value::Object(default)), Some(def)) = (map.get("default"), referenced_definition(map, defs)) else {
+        return false;
+    };
+    let implied: Map<String, Value> = def
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(field, schema)| schema.get("default").map(|value| (field.clone(), value.clone())))
+        .collect();
+    !implied.is_empty() && &implied == default
+}
+
+/// Drops each `default` beside a `$ref` that [`default_is_implied`].
+fn drop_implied_defaults(schema: &mut Value) {
+    fn walk(value: &mut Value, defs: &Map<String, Value>) {
+        match value {
+            Value::Object(map) => {
+                if default_is_implied(map, defs) {
+                    map.remove("default");
+                }
+                for_each_subschema(map, |v| walk(v, defs));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| walk(item, defs)),
+            _ => {}
+        }
+    }
+    let defs = schema.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
+    walk(schema, &defs);
+}
+
+const DEFS_REF: &str = "#/definitions/";
+const WIRE_DEFS_REF: &str = "#/$defs/";
+
+/// Keys whose value is a map of name -> schema, not a schema.
+fn is_schema_map(key: &str) -> bool {
+    matches!(key, "properties" | "patternProperties" | "$defs" | "definitions")
+}
+
+/// Keys whose value is data (or a list of names), never a schema.
+fn is_data(key: &str) -> bool {
+    matches!(key, "enum" | "const" | "default" | "examples" | "required")
+}
+
+fn for_each_subschema(map: &mut Map<String, Value>, mut f: impl FnMut(&mut Value)) {
+    for (key, value) in map.iter_mut() {
+        if is_schema_map(key) {
+            if let Value::Object(entries) = value {
+                entries.values_mut().for_each(&mut f);
+            }
+        } else if !is_data(key) {
+            f(value);
+        }
+    }
+}
+
+fn tidy_wire(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(target)) = map.get_mut("$ref") {
+                if let Some(name) = target.strip_prefix(DEFS_REF) {
+                    *target = format!("{WIRE_DEFS_REF}{name}");
+                }
+            }
+            map.remove("title");
+            if map.get("required").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+                map.remove("required");
+            }
+            for key in ["minimum", "maximum"] {
+                if let Some(Value::Number(n)) = map.get(key) {
+                    if let Some(f) = n.as_f64().filter(|f| n.is_f64() && f.fract() == 0.0 && f.abs() < 9.0e15) {
+                        map.insert(key.into(), json!(f as i64));
+                    }
+                }
+            }
+            for_each_subschema(map, tidy_wire);
+            if map.len() == 1 {
+                if let Some(Value::Array(all)) = map.get("allOf") {
+                    if all.len() == 1 {
+                        *value = all[0].clone();
+                    }
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(tidy_wire),
+        _ => {}
+    }
+}
+
+/// Writes in place each definition that is a bare string enum (`{"enum": [..], "type": "string"}`) referenced exactly once,
+/// by a `{"$ref": ..}` with nothing beside it. A definition whose only reference has sibling keys stays, so that reference
+/// still resolves. A reference costs about as much as such a definition, and the type name adds
+/// nothing the values do not say.
+fn is_bare_enum(def: &Value) -> bool {
+    def.as_object().is_some_and(|m| {
+        m.len() == 2 && m.get("type") == Some(&json!("string")) && m.get("enum").and_then(Value::as_array).is_some_and(|e| e.iter().all(Value::is_string))
+    })
+}
+
+fn inline_single_use_enums(schema: &mut Value) {
+    /// (all references, bare references) per definition.
+    fn count_refs(value: &Value, counts: &mut HashMap<String, (usize, usize)>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(name) = map.get("$ref").and_then(Value::as_str).and_then(ref_name) {
+                    let entry = counts.entry(name.to_owned()).or_default();
+                    entry.0 += 1;
+                    entry.1 += usize::from(map.len() == 1);
+                }
+                for (key, value) in map {
+                    if is_schema_map(key) {
+                        value.as_object().into_iter().flat_map(Map::values).for_each(|entry| count_refs(entry, counts));
+                    } else if !is_data(key) {
+                        count_refs(value, counts);
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|item| count_refs(item, counts)),
+            _ => {}
+        }
+    }
+    fn replace(value: &mut Value, inline: &HashMap<String, Value>) {
+        if let Value::Object(map) = value {
+            if map.len() == 1 {
+                if let Some(def) = map.get("$ref").and_then(Value::as_str).and_then(ref_name).and_then(|n| inline.get(n)) {
+                    *value = def.clone();
+                    return;
+                }
+            }
+            for_each_subschema(map, |v| replace(v, inline));
+        } else if let Value::Array(items) = value {
+            items.iter_mut().for_each(|item| replace(item, inline));
+        }
+    }
+    let mut counts = HashMap::new();
+    count_refs(schema, &mut counts);
+    let Some(defs) = schema.get_mut("$defs").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let names: Vec<String> = defs.iter().filter(|(name, def)| counts.get(*name) == Some(&(1, 1)) && is_bare_enum(def)).map(|(name, _)| name.clone()).collect();
+    let inline: HashMap<String, Value> = names.iter().filter_map(|name| defs.remove(name).map(|def| (name.clone(), def))).collect();
+    let no_defs_left = defs.is_empty();
+    if let (true, Some(root)) = (no_defs_left, schema.as_object_mut()) {
+        root.remove("$defs");
+    }
+    replace(schema, &inline);
+}
+
 fn build_mcp_entry(tool: &ToolSpec, input_schema: Value) -> Value {
     json!({
         "name": tool.name,
         "title": tool.title,
         "description": tool.description,
-        "inputSchema": input_schema,
+        "inputSchema": wire_schema(input_schema),
         "annotations": {
             "title": tool.title,
             "readOnlyHint": tool.hints.read_only,
@@ -1589,40 +1783,140 @@ mod tests {
             .map(|t| (t.name, serde_json::to_string(&t.to_mcp()).expect("serialize tool").len()))
             .collect();
         sizes.sort_by(|a, b| b.1.cmp(&a.1));
-        let apply = schema_change_set();
-        let mut def_sizes: Vec<(String, usize)> = apply["definitions"]
+        let apply = find(&tools_for(Scope::Workspace), "changes_apply").expect("changes_apply").to_mcp();
+        let apply_bytes = serde_json::to_string(&apply).expect("serialize changes_apply").len();
+        let mut def_sizes: Vec<(String, usize)> = apply["inputSchema"]["$defs"]
             .as_object()
             .unwrap()
             .iter()
             .map(|(k, v)| (k.clone(), serde_json::to_string(v).unwrap().len()))
             .collect();
         def_sizes.sort_by(|a, b| b.1.cmp(&a.1));
-        let tools: Vec<Value> = tools_for(Scope::Workspace)
-            .iter()
-            .map(|t| {
-                let mut m = t.to_mcp();
-                m["inputSchema"]["properties"]["background"] = json!({"type":"boolean","description":"Run headless."});
-                m
-            })
-            .collect();
+        let tools: Vec<Value> = tools_for(Scope::Workspace).iter().map(|t| t.to_mcp_with_background(true)).collect();
         let total_bytes = serde_json::to_string(&json!({"jsonrpc":"2.0","id":2,"result":{"tools":tools}}))
             .expect("serialize tools/list")
             .len();
-        // Budget allows strict JSON Schema (`type` and nullable `null` preserved on all definitions + full DataTransform
-        // variants in `figure_dataset_edit`). The reply a client actually gets is bounded in
-        // `mcp::tests::tools_list_reply_sizes_stay_within_budget`.
-        assert!(
-            total_bytes < 145_000,
-            "live tools/list payload exceeded compact budget: {total_bytes} bytes; top tools: {:?}; top defs in changes_apply: {:?}",
-            &sizes[..5.min(sizes.len())],
-            &def_sizes[..15.min(def_sizes.len())]
+        eprintln!(
+            "tools/list (all tools, with background): {total_bytes} bytes; changes_apply {apply_bytes}; top tools: {:?}; top changes_apply $defs: {:?}",
+            &sizes[..8.min(sizes.len())],
+            &def_sizes[..12.min(def_sizes.len())]
         );
+        // Bug 19 (bugs/mcp-tool-list-size.md): measured 2026-12-11 after the wire form (`wire_schema`), with ~2 % margin, so
+        // growth is a deliberate change. Before: 145,000 here. The reply a client actually gets is bounded in
+        // `mcp::tests::tools_list_reply_sizes_stay_within_budget`.
+        assert!(total_bytes < 135_500, "live tools/list payload exceeded compact budget: {total_bytes} bytes; top tools: {:?}", &sizes[..5.min(sizes.len())]);
+        assert!(apply_bytes < 71_000, "changes_apply grew to {apply_bytes} bytes; top $defs: {:?}", &def_sizes[..15.min(def_sizes.len())]);
         let dataset_schema = schema_dataset_edit();
         let dataset_bytes = serde_json::to_string(&dataset_schema).expect("serialize dataset schema").len();
         assert!(
             dataset_bytes < 4_000,
             "figure_dataset_edit schema leaked unused definitions: {dataset_bytes} bytes"
         );
+    }
+
+    /// Bug 19 review: a default beside a `$ref` stays unless the referenced type's own field defaults make it.
+    #[test]
+    fn wire_form_keeps_the_defaults_only_the_reference_states() {
+        let tools = tools_for(Scope::Workspace);
+        let schema = |name: &str| find(&tools, name).expect("tool").to_mcp()["inputSchema"].clone();
+        let render = schema("render_get");
+        assert_eq!(render["properties"]["profile"]["default"], json!({"dpi": 144, "transparent": false}), "{render}");
+        let export = schema("artifact_export");
+        assert_eq!(export["$defs"]["ExportRequest"]["properties"]["profile"]["default"]["dpi"], 144);
+        let apply = schema("changes_apply");
+        let format = &apply["$defs"]["Paragraph"]["properties"]["format"];
+        assert_eq!(format["default"]["space_after"], 76200, "{format}");
+        assert_eq!(format["allOf"][0]["$ref"], "#/$defs/ParagraphFormat");
+        // Node.style's default object is exactly Style's field defaults, so only the reference is sent.
+        assert_eq!(apply["$defs"]["Node"]["properties"]["style"], json!({"$ref": "#/$defs/Style"}));
+        assert_eq!(apply["$defs"]["Style"]["properties"]["font_size"]["default"], 152400, "the field defaults stay on Style");
+    }
+
+    /// Bug 19 review: a single-use enum whose only reference has sibling keys keeps its definition, so the reference resolves.
+    #[test]
+    fn inlining_keeps_a_definition_whose_only_reference_has_sibling_keys() {
+        let wire = wire_schema(json!({
+            "type": "object",
+            "definitions": {
+                "Mode": { "type": "string", "enum": ["a", "b"] },
+                "Kind": { "type": "string", "enum": ["x", "y"] },
+            },
+            "properties": {
+                "mode": { "$ref": "#/definitions/Mode", "description": "with a sibling" },
+                "kind": { "$ref": "#/definitions/Kind" },
+            },
+        }));
+        assert_eq!(wire["properties"]["mode"]["$ref"], "#/$defs/Mode");
+        assert_eq!(wire["$defs"]["Mode"]["enum"], json!(["a", "b"]));
+        assert_eq!(wire["properties"]["kind"], json!({ "type": "string", "enum": ["x", "y"] }));
+        assert!(wire["$defs"].get("Kind").is_none());
+    }
+
+    /// Bug 19 review: each wire step is checked on every listed schema, so reverting one step fails here even when the size
+    /// caps (a ~2 % margin) would not notice.
+    #[test]
+    fn every_listed_schema_is_in_wire_form() {
+        fn walk(value: &Value, defs: &Map<String, Value>, refs: &mut HashMap<String, (usize, usize)>, at: &str) {
+            match value {
+                Value::Object(map) => {
+                    assert!(!map.contains_key("title"), "{at}: title keyword");
+                    assert!(!map.contains_key("definitions"), "{at}: definitions");
+                    if let Some(reference) = map.get("$ref").and_then(Value::as_str) {
+                        assert!(reference.starts_with(WIRE_DEFS_REF), "{at}: {reference}");
+                        let entry = refs.entry(reference[WIRE_DEFS_REF.len()..].to_owned()).or_default();
+                        entry.0 += 1;
+                        entry.1 += usize::from(map.len() == 1);
+                    }
+                    if map.contains_key("default") && referenced_definition(map, defs).is_some() {
+                        assert!(!default_is_implied(map, defs), "{at}: a default the definition already makes");
+                    }
+                    let lone_all_of = map.len() == 1 && map.get("allOf").and_then(Value::as_array).is_some_and(|all| all.len() == 1);
+                    assert!(!lone_all_of, "{at}: single-entry allOf");
+                    assert!(!map.get("required").and_then(Value::as_array).is_some_and(Vec::is_empty), "{at}: empty required");
+                    for key in ["minimum", "maximum"] {
+                        assert!(!map.get(key).is_some_and(|n| n.is_f64() && n.as_f64().is_some_and(|f| f.fract() == 0.0)), "{at}: {key} with .0");
+                    }
+                    for (key, sub) in map {
+                        if is_schema_map(key) {
+                            for (name, entry) in sub.as_object().into_iter().flatten() {
+                                walk(entry, defs, refs, &format!("{at}/{key}/{name}"));
+                            }
+                        } else if !is_data(key) {
+                            walk(sub, defs, refs, &format!("{at}/{key}"));
+                        }
+                    }
+                }
+                Value::Array(items) => items.iter().enumerate().for_each(|(i, item)| walk(item, defs, refs, &format!("{at}/{i}"))),
+                _ => {}
+            }
+        }
+        for scope in [Scope::Workspace, Scope::JobBound] {
+            for tool in tools_for(scope) {
+                let schema = tool.to_mcp_with_background(true)["inputSchema"].clone();
+                assert!(schema.get("description").is_none(), "{}: root description", tool.name);
+                let defs = schema.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
+                let mut refs = HashMap::new();
+                walk(&schema, &defs, &mut refs, tool.name);
+                for (name, def) in &defs {
+                    assert!(
+                        !(is_bare_enum(def) && refs.get(name) == Some(&(1, 1))),
+                        "{}: single-use enum definition {name} was not written in place",
+                        tool.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// Bug 19 measurement aid: `DESIGNLLM_TOOLS_LIST_DUMP=<file> cargo test -p designllm-bridge dump_tools_list -- --ignored`
+    /// writes every workspace tool entry (with the `background` startup property, as a `--mcp` client sees it) as
+    /// `{"tools":[...]}`, so the result object can be measured outside Rust (bytes, o200k tokens).
+    #[test]
+    #[ignore]
+    fn dump_tools_list() {
+        let Ok(path) = std::env::var("DESIGNLLM_TOOLS_LIST_DUMP") else { return };
+        let tools: Vec<Value> = tools_for(Scope::Workspace).iter().map(|t| t.to_mcp_with_background(true)).collect();
+        std::fs::write(path, serde_json::to_string(&json!({ "tools": tools })).expect("serialize")).expect("write dump");
     }
 
     #[test]

@@ -501,3 +501,65 @@ fn a_workspace_without_the_relation_is_backfilled_on_open() {
     ws.conn.execute("DELETE FROM design_system_refs WHERE snapshot = (SELECT current_snapshot FROM artifacts WHERE artifact_id = ?1)", params![consumer]).unwrap();
     assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()]);
 }
+
+/// Bug 13: the guides send an ordinary edit once with changes.apply, without a changes.validate first. That is safe because
+/// changes.apply runs the same checks itself, at the moment it commits: a correct edit commits once, a repeat of the same request
+/// answers its receipt, and a stale base, a missing intent or one bad operation among several is refused as a whole with the
+/// stored text and revision kept. changes.validate and proposal.create never write.
+#[test]
+fn changes_apply_alone_checks_and_commits_atomically_and_validate_or_proposal_never_write() {
+    let (_root, mut ws, _) = open("apply-alone");
+    let wid = ws.id().to_owned();
+    let artifact = create(&mut ws, "draft");
+    let revision = |ws: &Workspace| store::artifact_row(&ws.conn, &artifact).unwrap().current_revision;
+    let title = json!({ "op": "set_text", "node_id": "page", "text": "Apply by 18 December" });
+
+    // A correct edit with no prior validation commits once.
+    let changes = change_set(&wid, &artifact, 0, "content", title.clone());
+    let applied = call(&mut ws, "changes.apply", changes.clone()).expect("an ordinary edit applies without changes.validate");
+    assert_eq!((applied["revision"].as_u64(), revision(&ws)), (Some(1), 1));
+    assert_eq!(current(&ws, &artifact).title, "Apply by 18 December");
+
+    // The same request (arguments and request id) after a timeout answers the stored receipt; nothing commits again.
+    assert_eq!(call(&mut ws, "changes.apply", changes.clone()).unwrap(), applied);
+    assert_eq!(revision(&ws), 1);
+    // The same request id with other arguments is not a retry and is refused.
+    let mut reused = change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Reused id" }));
+    reused["request_id"] = changes["request_id"].clone();
+    assert_eq!(call(&mut ws, "changes.apply", reused).unwrap_err().code, ErrorCode::RequestIdMismatch);
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (1, "Apply by 18 December"));
+
+    // A stale base revision under a new request id is a REVISION_CONFLICT; the stored text stays.
+    let stale = change_set(&wid, &artifact, 0, "content", json!({ "op": "set_text", "node_id": "page", "text": "Stale" }));
+    assert_eq!(call(&mut ws, "changes.apply", stale).unwrap_err().code, ErrorCode::RevisionConflict);
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (1, "Apply by 18 December"));
+
+    // An operation whose intent is not allowed refuses the whole change set.
+    let no_intent = change_set(&wid, &artifact, 1, "design", json!({ "op": "set_text", "node_id": "page", "text": "Wrong intent" }));
+    assert_eq!(call(&mut ws, "changes.apply", no_intent).unwrap_err().code, ErrorCode::ContentLocked);
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (1, "Apply by 18 December"));
+
+    // One bad operation after a good one: neither is applied (no partial state).
+    let mut mixed = change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Partial" }));
+    mixed["operations"].as_array_mut().unwrap().push(json!({ "op": "remove_node", "node_id": "page" }));
+    assert_eq!(call(&mut ws, "changes.apply", mixed).unwrap_err().code, ErrorCode::UnsupportedOperation, "the test engine refuses remove_node");
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (1, "Apply by 18 December"));
+
+    // A dry check writes nothing and answers the revision it checked.
+    let checked = change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Checked" }));
+    let validated = call(&mut ws, "changes.validate", checked.clone()).expect("a dry check of a correct edit passes");
+    assert_eq!(validated["revision"].as_u64(), Some(1));
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (1, "Apply by 18 December"));
+
+    // An edit committed between that check and its apply: the apply checks again and refuses the now stale change set.
+    let other = change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Other writer" }));
+    call(&mut ws, "changes.apply", other).unwrap();
+    assert_eq!(call(&mut ws, "changes.apply", checked).unwrap_err().code, ErrorCode::RevisionConflict, "a passed changes.validate is not a pass at commit time");
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (2, "Other writer"));
+
+    // A proposal is validated and stored, not applied.
+    let proposed = change_set(&wid, &artifact, 2, "content", json!({ "op": "set_text", "node_id": "page", "text": "Proposed" }));
+    let proposal = call(&mut ws, "proposal.create", json!({ "change_set": proposed })).unwrap();
+    assert_eq!(proposal["status"], "validated");
+    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (2, "Other writer"));
+}

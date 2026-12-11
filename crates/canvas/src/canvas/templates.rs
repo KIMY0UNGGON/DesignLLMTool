@@ -809,89 +809,86 @@ fn mobile_app(width: i64, height: i64) -> CanvasDocument {
 }
 
 /// Landing page, 1440 × 1600 CSS px. It has a fixed size.
+///
+/// It starts from the content every landing page has: a title, a lead and a body area for the user's own content, and a footer
+/// for contact. Nothing in it depends on what the page is for (bug 20): no menu, button or link without a destination, and no
+/// feature cards or icons. Sections, cards and buttons with a real `OpenUrl` go into `body` (a column) when the user's content
+/// has them. Files saved from the older template keep their nodes (crates/canvas/tests/fixtures/templates-5389522).
+///
+/// The HTML export scales the page to the screen width but keeps type sizes. So the sections have a small inset that widens at
+/// `WIDE_PX` (a breakpoint), and each text limits its width with `max_width` instead of a wide fixed side padding: on a phone a
+/// text wraps at the screen width less the inset, not after a few characters.
 fn landing_page() -> CanvasDocument {
-    let nav_links = group(
-        "nav.links",
-        at(0, 0, 1, 1),
-        LayoutSpec { mode: "row".into(), gap: px(32), align: "center".into(), width_mode: "hug".into(), height_mode: "hug".into(), ..Default::default() },
-        ["기능", "요금", "문의"]
-            .into_iter()
-            .enumerate()
-            .map(|(i, label)| leaf(&format!("nav.link-{}", i + 1), NodeKind::Text, at(0, 0, 1, 1), text_style(px(16), "#374151", false, "left"), label, size_spec("hug", "hug")))
-            .collect(),
-    );
+    const WIDE_PX: u32 = 1024;
+    // The inset and gap from `WIDE_PX` on; the narrow ones are the base layout.
+    let wide = |padding: i64, gap: i64| designllm_contracts::Breakpoint { min_width_css_px: WIDE_PX, padding: Some(px(padding)), gap: Some(px(gap)), ..Default::default() };
+    // As wide as the text, up to `width`: the scene and the HTML (`fit-content` with `max-width`) wrap it at the same width.
+    let measured = |width: i64| Some(LayoutSpec { width_mode: "hug".into(), height_mode: "hug".into(), max_width: Some(px(width)), ..Default::default() });
     let hero = container(
         "hero",
-        px_rect(0, 72, 1440, 720),
+        px_rect(0, 0, 1440, 560),
         graded("#F6F6F5", "#ECECE9", 135_000),
-        LayoutSpec { mode: "column".into(), gap: px(24), justify: Some(designllm_contracts::Justify::Center), align: "center".into(), ..Default::default() },
+        LayoutSpec {
+            mode: "column".into(),
+            gap: px(12),
+            padding: px(24),
+            align: "start".into(),
+            // From the top on a narrow screen, so the title stays on the page; at the foot of the hero on a wide one.
+            breakpoints: vec![designllm_contracts::Breakpoint { justify: Some(designllm_contracts::Justify::End), ..wide(64, 24) }],
+            ..Default::default()
+        },
         vec![
-            leaf("hero.title", NodeKind::Text, px_rect(0, 0, 1200, 72), Style { letter_spacing: Some(-PX), ..text_style(px(56), "#1C1C1C", true, "center") }, "[핵심 가치 제안]", None),
-            leaf("hero.sub", NodeKind::Text, px_rect(0, 0, 1000, 32), text_style(px(22), "#374151", false, "center"), "[짧은 설명 문장]", None),
-            named(
-                container(
-                    "hero.cta",
-                    px_rect(0, 0, 240, 56),
-                    rounded(plain("#1C1C1C"), px(12)),
-                    LayoutSpec { mode: "row".into(), justify: Some(designllm_contracts::Justify::Center), align: "center".into(), ..Default::default() },
-                    vec![leaf("hero.cta.label", NodeKind::Text, at(0, 0, 1, 1), text_style(px(18), "#FFFFFF", true, "center"), "[시작하기]", size_spec("hug", "hug"))],
-                ),
-                "button",
+            leaf(
+                "hero.title",
+                NodeKind::Text,
+                at(0, 0, 1, 1),
+                Style { letter_spacing: Some(-PX), line_height_milli: Some(1200), ..text_style(px(56), "#1C1C1C", true, "left") },
+                "[핵심 메시지]",
+                measured(960),
+            ),
+            leaf(
+                "hero.sub",
+                NodeKind::Text,
+                at(0, 0, 1, 1),
+                Style { line_height_milli: Some(1500), ..text_style(px(22), "#374151", false, "left") },
+                "[짧은 설명 문장]",
+                measured(800),
             ),
         ],
     );
-    let features: Vec<Node> = [("첫 번째 기능", "[기능 설명 문장 1]"), ("두 번째 기능", "[기능 설명 문장 2]"), ("세 번째 기능", "[기능 설명 문장 3]")]
-        .into_iter()
-        .enumerate()
-        .map(|(i, (title, body))| {
-            let n = i + 1;
-            let glyph = ["check", "chart", "lock"][i];
-            container(
-                &format!("feature-{n}"),
-                px_rect(0, 0, 1, 328),
-                // One elevation cue: the hairline and the tint, no shadow under the outline (CARD_GHOST).
-                bordered("#F8FAFC", "#E2E8F0"),
-                LayoutSpec { mode: "column".into(), gap: px(16), padding_sides: Some([px(32); 4]), align: "start".into(), width_mode: "fill".into(), ..Default::default() },
-                vec![
-                    container(
-                        &format!("feature-{n}.badge"),
-                        px_rect(0, 0, 56, 56),
-                        rounded(plain("#EFEFED"), px(28)),
-                        LayoutSpec { mode: "row".into(), justify: Some(designllm_contracts::Justify::Center), align: "center".into(), ..Default::default() },
-                        vec![icon(&format!("feature-{n}.icon"), glyph, "#1C1C1C", px(28))],
-                    ),
-                    leaf(&format!("feature-{n}.title"), NodeKind::Text, px_rect(0, 0, 1, 36), text_style(px(24), "#1C1C1C", true, "left"), title, size_spec("fill", "fixed")),
-                    leaf(&format!("feature-{n}.body"), NodeKind::Text, px_rect(0, 0, 1, 96), Style { line_height_milli: Some(1500), ..text_style(px(16), "#374151", false, "left") }, body, size_spec("fill", "fixed")),
-                ],
-            )
-        })
-        .collect();
-    let features_row = container(
-        "features",
-        px_rect(0, 792, 1440, 520),
+    // A paragraph keeps a reading measure (720 px); what the user adds stacks in the column.
+    let body = container(
+        "body",
+        px_rect(0, 560, 1440, 880),
         plain("#FFFFFF"),
-        LayoutSpec { mode: "row".into(), gap: px(32), justify: Some(designllm_contracts::Justify::SpaceEvenly), align: "center".into(), padding_sides: Some([px(96), px(160), px(96), px(160)]), ..Default::default() },
-        features,
+        LayoutSpec { mode: "column".into(), gap: px(16), padding: px(24), align: "start".into(), breakpoints: vec![wide(64, 32)], ..Default::default() },
+        vec![leaf(
+            "body.text",
+            NodeKind::Text,
+            at(0, 0, 1, 1),
+            Style { line_height_milli: Some(1600), ..text_style(px(18), "#374151", false, "left") },
+            "[짧은 설명]",
+            measured(720),
+        )],
     );
+    // No vertical inset on a narrow screen, where the band is about one line tall.
     let footer = container(
         "footer",
-        px_rect(0, 1312, 1440, 288),
+        px_rect(0, 1440, 1440, 160),
         plain("#1C1C1C"),
-        LayoutSpec { mode: "row".into(), justify: Some(designllm_contracts::Justify::Center), align: "center".into(), ..Default::default() },
-        vec![leaf("footer.text", NodeKind::Text, at(0, 0, 1, 1), text_style(px(16), "#FFFFFF", false, "center"), "[회사명] · [연락처]", size_spec("hug", "hug"))],
-    );
-    let nav = container(
-        "nav",
-        px_rect(0, 0, 1440, 72),
-        bordered("#FFFFFF", "#E5E7EB"),
-        LayoutSpec { mode: "row".into(), justify: Some(designllm_contracts::Justify::SpaceBetween), align: "center".into(), padding_sides: Some([0, px(48), 0, px(48)]), ..Default::default() },
-        vec![
-            leaf("nav.brand", NodeKind::Text, at(0, 0, 1, 1), text_style(px(20), "#1C1C1C", true, "left"), "[브랜드]", size_spec("hug", "hug")),
-            nav_links,
-        ],
+        LayoutSpec { mode: "row".into(), align: "center".into(), padding_sides: Some([0, px(24), 0, px(24)]), breakpoints: vec![wide(64, 0)], ..Default::default() },
+        // Centred in the band on its own: the HTML export starts a hugging child at the top unless the child names its alignment.
+        vec![leaf(
+            "footer.text",
+            NodeKind::Text,
+            at(0, 0, 1, 1),
+            text_style(px(16), "#FFFFFF", false, "left"),
+            "[연락처]",
+            measured(720).map(|spec| LayoutSpec { align_self: Some(designllm_contracts::AlignSelf::Center), ..spec }),
+        )],
     );
     let page_bg = leaf("page-bg", NodeKind::Rectangle, px_rect(0, 0, 1440, 1600), plain("#FFFFFF"), "", None);
-    document("landing-page", px(1440), px(1600), vec![page_bg, nav, hero, features_row, footer])
+    document("landing-page", px(1440), px(1600), vec![page_bg, hero, body, footer])
 }
 
 /// Social post at `width` × `height` EMU: the background fills the page, the headline stacks from the top and the handle sits at
@@ -1277,19 +1274,20 @@ fn scene_bounds(scene: &RenderScene, id: &str) -> Option<Rect> {
 }
 
 #[cfg(test)]
+#[path = "templates_landing_tests.rs"]
+mod landing_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_template_icon_is_one_path_on_the_24_grid() {
         const TEMPLATE_ICONS: &[&str] = &[
-            "check",
-            "chart",
             "chevron-right",
             "heart",
             "home",
             "info",
-            "lock",
             "map-pin",
             "phone",
             "search",

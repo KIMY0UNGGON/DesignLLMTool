@@ -71,7 +71,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 - When working on a `Slides` artifact, the artifact-bound guide and the `slides` MCP prompt include three pages after `slides`: `slides-planning`, `slides-layouts`, and `slides-styles` (each also readable alone with `design_guide` using the same topic name), following the work order: plan, choose a style, build from named layouts, review.
 - `slides-planning`: define a brief (purpose, audience, setting, length) with density matched to setting (speaker-led: 1 to 3 points per slide with narration in speaker notes; reading-first: up to 5 points); choose Pyramid (Minto: one-sentence governing thought, situation-complication-question-answer, 3 or 4 mutually exclusive groups), Academic (talk architecture with a timing table, for example 10 minutes is 8 to 10 slides), or Narrative; draft a ghost-deck outline of one-sentence action titles (about 12 words at most) before building and confirm it with the user when the deck has more than 10 slides; keep one exhibit per slide, about 40 words per slide, a 12 pt source line, and no invented numbers.
 - `slides-layouts`: use a 960 × 540 pt grid (48 pt margins, 12 columns of 50 pt with 24 pt gutters), a type scale (action title 28 pt, body 20 pt, nothing under 12 pt), and 16 named layouts `L01` to `L16` in pt coordinates (such as cover, section divider, exhibit with takeaway, two columns, number strip, process, 2×2 matrix, table drawn with text and hairlines, and references); follow rhythm rules (no layout three times in a row, at least 5 layouts for decks of 8 or more slides, dark ground only on the cover, dividers, and closing slide, and at least 30 % of the body area left empty).
-- `slides-styles`: choose from 7 style presets with `set_theme` patches—`plain-report`, `academic-clean` (Okabe-Ito series), `swiss-grid`, `signal-block`, `editorial`, `field-earth`, and `ink-stage` (dark)—or replace them with user brand or reference colours; offer three directions (restrained, bolder, subject-fit) via `proposal_create` (`set_theme` and an `insert_page` cover at index 0), `proposal_preview` (`page_index` 0), and `asset_read` (`preview.preview.sha256`), then apply the user's choice with `proposal_apply`.
+- `slides-styles`: choose from 7 style presets with `set_theme` patches—`plain-report`, `academic-clean` (Okabe-Ito series), `swiss-grid`, `signal-block`, `editorial`, `field-earth`, and `ink-stage` (dark)—or replace them with user brand or reference colours; offer three directions (restrained, bolder, and subject-fit or contrasting) via `proposal_create` (`set_theme` and an `insert_page` cover at index 0) and `proposal_preview` (`page_index` 0; it returns the preview image), then apply the user's choice with `proposal_apply`.
 - The `slides` guide specifies engine limits: supported node kinds are `text`, `rectangle`, `ellipse`, `line`, `path`, and `image`; text boxes need `fill` `"none"`, `stroke` `"none"`, and `stroke_width` 0 because new shapes default to a white fill and a grey outline; charts come from a `Figure` through `figure_render_link` placed as an image node, or are drawn with rectangles.
 - `design_guide` topic `slides-example` returns a three-slide deck (cover, a bar-chart result slide, a conclusion) in the `plain-report` style as operations for one `changes_apply` (one `set_theme` and three `insert_page`), with sample numbers that show the form only.
 - Sources: these pages restate in their own words practices from the open-source presentation skills academic-pptx-skill (MIT), minto (MIT), frontend-slides (MIT), high-quality-slides (MIT), anti-ai-slop (MIT), and guizang-ppt-skill (AGPL-3.0; layout ideas only, no text or code copied).
@@ -79,7 +79,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 ### Design-quality rules
 
 - Layout explains structure and auxiliary labels are omitted. Any coloured bar along one edge of a card or box (top, bottom, left, or right) is reported as `ACCENT_BAR` unless requested.
-- Stock framework and assistant colours (Tailwind blue/indigo/emerald/red, Bootstrap, Material, Google blue, ChatGPT green, Claude orange, Gemini violet, dark navy surfaces) are reported by `COLOR_STOCK_DEFAULT`. Built-in `Canvas` templates use no stock framework colours, and the built-in landing page template's feature cards have no shadow under their outline.
+- Stock framework and assistant colours (Tailwind blue/indigo/emerald/red, Bootstrap, Material, Google blue, ChatGPT green, Claude orange, Gemini violet, dark navy surfaces) are reported by `COLOR_STOCK_DEFAULT`. Built-in `Canvas` templates use no stock framework colours, and the built-in landing page template has no cards or shadows.
 - `ICON_EMOJI` now also reports a check, cross, star, sparkle, or arrow glyph (`✓ ✗ ★ ✦ →`) followed by a space and text, used in place of an icon.
 - Additional non-blocking warnings: `SHADOW_HARD_OFFSET` (a shadow with no blur cast 2 px or more away, at least 0.25 opaque: the neobrutalist block shadow), `SHADOW_GLOW` (a coloured shadow with no offset, a coloured halo), `CARD_GHOST` (an outline of 2 px or less under a shadow blurred 16 px or more; show elevation once—new shapes carry a 1 pt grey outline by default, so set `stroke_width` to 0 on a card that keeps its shadow), `CARD_NESTED` (a shadowed card inside a larger shadowed card), `TEXT_EYEBROW` (a short capitals or letter-spaced label right above a heading), and `TEXT_SECTION_NUMBER` (decorative `01`, `02`, `03` on one page).
 - Slide decks add two non-blocking warnings: `SLIDE_TEXT_DENSE` when a slide has more than 60 words outside its title or a text box of 7 or more lines, and `SLIDE_TOPIC_TITLES` when among the slides between the first and the last there are 3 or more titles of at most 3 words with no digit that make up more than half of the titles (titles should state the claim).
@@ -122,7 +122,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-   `install.ps1` uses `release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe`. When it is missing, the script downloads `DesignLLMTool-0.1.4-mcp-win-x64.zip` from the GitHub release `v0.1.4` of the repository the clone came from (`DESIGNLLM_RELEASE_URL` overrides the download folder; a private repository is fetched with a signed-in `gh`), checks it against its `.sha256` file, refuses paths outside the package folder, and unpacks it there. It then verifies that it starts, and registers the MCP server `designllm` with every installed client among `Claude Code`, `Codex CLI`, and `AGY`. It exits with code `1` when a requested registration fails.
+   `install.ps1` uses `release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe`. When it is missing, the script downloads `DesignLLMTool-0.1.5-mcp-win-x64.zip` from the GitHub release `v0.1.5` of the repository the clone came from (`DESIGNLLM_RELEASE_URL` overrides the download folder; a private repository is fetched with a signed-in `gh`), checks it against its `.sha256` file, refuses paths outside the package folder, and unpacks it there. It then verifies that it starts, and registers the MCP server `designllm` with every installed client among `Claude Code`, `Codex CLI`, and `AGY`. It exits with code `1` when a requested registration fails.
 
    macOS and Linux (`install.sh`):
 
@@ -130,7 +130,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
    ./install.sh
    ```
 
-   `install.sh` works without Rust: when `release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool` (`<os>` is `macos` or `linux`; `<arch>` is `x64` or `arm64`) is not in the clone, it downloads `DesignLLMTool-0.1.4-mcp-<os>-<arch>.tar.gz` from the GitHub release [`v0.1.4`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.4) (with `curl`, or `wget`), checks it against `DesignLLMTool-0.1.4-mcp-<os>-<arch>.tar.gz.sha256`, refuses an archive with files outside the package folder, and unpacks it into `release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/` (ignored by git; later runs reuse it without downloading; `DESIGNLLM_RELEASE_URL` replaces the download folder, defaulting to `https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>` where `<version>` is the version in `Cargo.toml`). Only when the download fails (no network, no release for that version, checksum mismatch), or with `--build`, `install.sh` builds from source with Rust `1.93.1` (through `rustup` when present, otherwise `cargo` on `PATH`) into `target/package/DesignLLMTool-0.1.4-mcp-<os>-<arch>/`; with `--client print`, a failed download prints the build hint instead of building. It verifies that it starts and registers the MCP server `designllm` with every installed client among `Claude Code`, `Codex CLI`, and `AGY`, exiting with code `1` when a requested registration fails. On Linux without `DISPLAY` or `WAYLAND_DISPLAY`, it warns to use `--background`.
+   `install.sh` works without Rust: when `release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool` (`<os>` is `macos` or `linux`; `<arch>` is `x64` or `arm64`) is not in the clone, it downloads `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz` from the GitHub release [`v0.1.5`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.5) (with `curl`, or `wget`), checks it against `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz.sha256`, refuses an archive with files outside the package folder, and unpacks it into `release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/` (ignored by git; later runs reuse it without downloading; `DESIGNLLM_RELEASE_URL` replaces the download folder, defaulting to `https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>` where `<version>` is the version in `Cargo.toml`). Only when the download fails (no network, no release for that version, checksum mismatch), or with `--build`, `install.sh` builds from source with Rust `1.93.1` (through `rustup` when present, otherwise `cargo` on `PATH`) into `target/package/DesignLLMTool-0.1.5-mcp-<os>-<arch>/`; with `--client print`, a failed download prints the build hint instead of building. It verifies that it starts and registers the MCP server `designllm` with every installed client among `Claude Code`, `Codex CLI`, and `AGY`, exiting with code `1` when a requested registration fails. On Linux without `DISPLAY` or `WAYLAND_DISPLAY`, it warns to use `--background`.
 
 3. Restart your AI client and ask it to call the `design_guide` tool.
 
@@ -153,7 +153,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 | `-Client claude\|codex\|gemini\|agy\|print` | `--client auto\|claude\|codex\|gemini\|agy\|print` | Register one client, or only print the configuration. |
 | `-Background` | `--background` | Tools run without opening the window. |
 | `-DryRun` | `--dry-run` | Print the commands without running or changing anything (`--dry-run` downloads nothing). |
-| — | `--build` | Build from source into `target/package/DesignLLMTool-0.1.4-mcp-<os>-<arch>/` instead of downloading or reusing a packaged binary under `release/`. |
+| — | `--build` | Build from source into `target/package/DesignLLMTool-0.1.5-mcp-<os>-<arch>/` instead of downloading or reusing a packaged binary under `release/`. |
 
 ### Client configuration overview
 
@@ -187,19 +187,19 @@ Replace `<repo>` with the clone folder path.
 Claude Code:
 
 ```powershell
-claude mcp add --scope user designllm -- "<repo>\release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe" --mcp
+claude mcp add --scope user designllm -- "<repo>\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 Codex CLI (type `codex.cmd` in PowerShell, because PowerShell drops the bare `--` when it runs `codex.ps1`):
 
 ```powershell
-codex.cmd mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe" --mcp
+codex.cmd mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 AGY:
 
 ```powershell
-agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe" --mcp
+agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 `Gemini CLI` (`%USERPROFILE%\.gemini\settings.json`), `Claude Desktop`, and `Cursor` (`mcpServers` JSON):
@@ -208,7 +208,7 @@ agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.4-mcp-win-x64\DesignL
 {
   "mcpServers": {
     "designllm": {
-      "command": "<repo>\\release\\DesignLLMTool-0.1.4-mcp-win-x64\\DesignLLMTool.exe",
+      "command": "<repo>\\release\\DesignLLMTool-0.1.5-mcp-win-x64\\DesignLLMTool.exe",
       "args": ["--mcp"]
     }
   }
@@ -222,7 +222,7 @@ VS Code (`.vscode/mcp.json`):
   "servers": {
     "designllm": {
       "type": "stdio",
-      "command": "<repo>\\release\\DesignLLMTool-0.1.4-mcp-win-x64\\DesignLLMTool.exe",
+      "command": "<repo>\\release\\DesignLLMTool-0.1.5-mcp-win-x64\\DesignLLMTool.exe",
       "args": ["--mcp"]
     }
   }
@@ -231,16 +231,16 @@ VS Code (`.vscode/mcp.json`):
 
 **macOS and Linux** (`<os>` is `macos` or `linux`; `<arch>` is `x64` or `arm64`):
 
-The paths below use `<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool` (the folder `install.sh` downloads into); a source build is at `<repo>/target/package/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool`.
+The paths below use `<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool` (the folder `install.sh` downloads into); a source build is at `<repo>/target/package/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool`.
 
-Manual install without `install.sh`: download `DesignLLMTool-0.1.4-mcp-<os>-<arch>.tar.gz` and `DesignLLMTool-0.1.4-mcp-<os>-<arch>.tar.gz.sha256` from the GitHub release [`v0.1.4`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.4), verify the checksum (`shasum -a 256 -c DesignLLMTool-0.1.4-mcp-<os>-<arch>.tar.gz.sha256`), unpack it (`tar -xzf DesignLLMTool-0.1.4-mcp-<os>-<arch>.tar.gz`), and register `<folder>/DesignLLMTool --mcp` with the client. The archive holds `DesignLLMTool-0.1.4-mcp-<os>-<arch>/` with `DesignLLMTool`, `assets/fonts`, `THIRD_PARTY_LICENSES.txt`, and `THIRD_PARTY_NOTICES.txt`; keep the unpacked folder together because the executable needs `assets/fonts` next to it. On macOS, if downloaded in a web browser, run `xattr -d com.apple.quarantine DesignLLMTool` before starting it.
+Manual install without `install.sh`: download `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz` and `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz.sha256` from the GitHub release [`v0.1.5`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.5), verify the checksum (`shasum -a 256 -c DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz.sha256`), unpack it (`tar -xzf DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz`), and register `<folder>/DesignLLMTool --mcp` with the client. The archive holds `DesignLLMTool-0.1.5-mcp-<os>-<arch>/` with `DesignLLMTool`, `assets/fonts`, `THIRD_PARTY_LICENSES.txt`, and `THIRD_PARTY_NOTICES.txt`; keep the unpacked folder together because the executable needs `assets/fonts` next to it. On macOS, if downloaded in a web browser, run `xattr -d com.apple.quarantine DesignLLMTool` before starting it.
 
 Claude Code, Codex CLI (no `codex.cmd` needed), and AGY:
 
 ```bash
-claude mcp add --scope user designllm -- "<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool" --mcp
-codex mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool" --mcp
-agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool" --mcp
+claude mcp add --scope user designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool" --mcp
+codex mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool" --mcp
+agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool" --mcp
 ```
 
 `Gemini CLI` (`~/.gemini/settings.json`), `Claude Desktop`, and `Cursor` (`mcpServers` JSON):
@@ -249,7 +249,7 @@ agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/Des
 {
   "mcpServers": {
     "designllm": {
-      "command": "<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool",
+      "command": "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool",
       "args": ["--mcp"]
     }
   }
@@ -263,7 +263,7 @@ VS Code (`.vscode/mcp.json`):
   "servers": {
     "designllm": {
       "type": "stdio",
-      "command": "<repo>/release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool",
+      "command": "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool",
       "args": ["--mcp"]
     }
   }
@@ -303,15 +303,15 @@ Run the app directly or pass a project folder to use the app without AI:
 Windows:
 
 ```powershell
-.\release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe
-.\release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe --project "<existing folder>"
+.\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe
+.\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe --project "<existing folder>"
 ```
 
 macOS and Linux (for a source build, replace `release` with `target/package`):
 
 ```bash
-./release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool
-./release/DesignLLMTool-0.1.4-mcp-<os>-<arch>/DesignLLMTool --project "<existing folder>"
+./release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool
+./release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool --project "<existing folder>"
 ```
 
 - **Switch interface language**: On the home screen, open the workspace menu (workspace name at the top left) and choose `한국어` or `English`. The setting applies immediately and is saved in `.gui\settings.json` in the workspace.
@@ -325,10 +325,10 @@ cargo +1.93.1 build --release -p designllm-application
 cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-quality -p designllm-canvas -p designllm-runtimes
 ```
 
-The release build outputs `target\release\DesignLLMTool.exe` on Windows (copy it over `release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe` to update the packaged build) and `target/release/DesignLLMTool` on macOS and Linux, which needs `assets/fonts` next to the executable (`install.sh --build`, or `install.sh` when the download fails, lays out `target/package/DesignLLMTool-0.1.4-mcp-<os>-<arch>/`).
+The release build outputs `target\release\DesignLLMTool.exe` on Windows (copy it over `release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe` to update the packaged build) and `target/release/DesignLLMTool` on macOS and Linux, which needs `assets/fonts` next to the executable (`install.sh --build`, or `install.sh` when the download fails, lays out `target/package/DesignLLMTool-0.1.5-mcp-<os>-<arch>/`).
 
 The GitHub Actions workflow (`.github/workflows/build.yml`) builds and tests on Windows, macOS (`arm64` and `x64`), and Linux (`x64` and `arm64`), uploads `DesignLLMTool-<version>-mcp-<platform>.tar.gz` packages as workflow artifacts, writes the `.sha256` file, and attaches both files to the GitHub release when a `v*` tag is pushed. Workflow `.github/workflows/install-check.yml` (run by hand, or when a release is published) installs from a fresh clone on macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) with `cargo` and `rustup` removed from `PATH`, checks that `install.sh` unpacked the release package and built nothing, and runs an MCP session against it with `DESIGNLLM_NO_UPDATE_CHECK=1`.
 
 ## Licences
 
-Third-party licences and notices are in `release\DesignLLMTool-0.1.4-mcp-win-x64\THIRD_PARTY_LICENSES.txt` and `release\DesignLLMTool-0.1.4-mcp-win-x64\THIRD_PARTY_NOTICES.txt`. The Pretendard font is under the SIL Open Font License (`assets\fonts\OFL-Pretendard.txt`).
+Third-party licences and notices are in `release\DesignLLMTool-0.1.5-mcp-win-x64\THIRD_PARTY_LICENSES.txt` and `release\DesignLLMTool-0.1.5-mcp-win-x64\THIRD_PARTY_NOTICES.txt`. The Pretendard font is under the SIL Open Font License (`assets\fonts\OFL-Pretendard.txt`).

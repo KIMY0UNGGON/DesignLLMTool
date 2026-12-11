@@ -271,6 +271,176 @@ const FILLER_PHRASES: &[&str] = &["혁신적인", "원활한", "차원이 다른
 const PLACEHOLDER_WORDS: &[&str] = &["lorem ipsum", "john doe", "jane doe", "acme", "techcorp"];
 const PLACEHOLDER_PHRASES: &[&str] = &["홍길동", "oo회사"];
 
+/// The bracketed fields the built-in Canvas templates insert for the author to replace (`designllm-canvas` templates.rs), as
+/// written there. A field counts only as a whole piece of a text: the whole text, or a piece between separators
+/// (`FIELD_SEPARATORS`) outside brackets. So `[회사명] · [연락처]` edited to `새봄 · [연락처]` still names `[연락처]`, while a
+/// bracketed label before its value (`[장소] 성수동 새봄홀`, `[이메일] hello@saebom.kr`) or a field named in a sentence
+/// (`입력란의 [이름]을 적으세요`) is ordinary text. Whitespace, zero-width characters, NFD Hangul, the bracket forms `［］【】〔〕`,
+/// dash variants and case do not matter.
+/// Entries stay after a template stops using them: files saved from the older template still hold them
+/// (crates/canvas/tests/fixtures/templates-5389522). Left out on purpose: the login input hints `[이메일 주소]` and
+/// `[비밀번호]`, which a finished login screen shows in its empty fields.
+pub const TEMPLATE_FIELDS: &[&str] = &[
+    // landing_page
+    "[브랜드]", "[핵심 가치 제안]", "[짧은 설명 문장]", "[기능 설명 문장 1]", "[기능 설명 문장 2]", "[기능 설명 문장 3]", "[회사명]", "[연락처]",
+    // resume
+    "[이름]", "[직무 / 전문 분야]", "[이메일]", "[전화번호]", "[포트폴리오 주소]", "[경력과 강점을 두세 문장으로 요약하세요]", "[직무]",
+    "[YYYY.MM – YYYY.MM]", "[담당 업무와 성과를 작성하세요]", "[학교명]", "[전공]", "[졸업 연도]", "[선택 사항: 관련 과정 또는 학업 성과]",
+    "[관련 기술과 도구를 구분 기호로 입력하세요]", "[자격명 또는 수상명]", "[연도]",
+    // login
+    "[서비스 이름]", "[서비스 안내 문구]", "[계정 만들기 안내]",
+    // dashboard
+    "[사용자 이름]", "[수치]", "[기간 또는 설명]", "[차트 영역]", "[활동 항목 1]", "[활동 항목 2]", "[활동 항목 3]", "[날짜]",
+    // invitation
+    "[행사명]", "[초대 문구를 작성하세요]", "[시간]", "[장소]", "[주소]", "[주최자]", "[회신 방법]", "[회신 기한]",
+    // banner
+    "[배너 제목]", "[브랜드 이름]", "[짧은 설명]",
+    // mobile_app
+    "[앱 이름]", "[할 일 제목]", "[항목 1]", "[항목 2]", "[항목 3]",
+    // social_post
+    "[캠페인 제목]", "[부제]", "[계정 이름]",
+    // poster_a3
+    "[이벤트 이름]", "[핵심 메시지]", "[주최]", "[문의 번호]",
+];
+
+/// Template texts that hold a field inside a sentence. They count only as the whole text, as the template writes it.
+pub const TEMPLATE_PHRASES: &[&str] = &["안녕하세요, [이름]님"];
+
+/// Template button labels. They count only as the whole text, an arrow or punctuation around it aside (`[시작하기] →`): inside a
+/// sentence (`[확인]을 누르세요`) a bracketed button name is ordinary Korean manual style.
+pub const TEMPLATE_LABELS: &[&str] = &["[시작하기]", "[계속하기]", "[확인]", "[행동]"];
+
+/// What separates the pieces of a text outside brackets, as the templates join fields (`[날짜] · [시간]`). A `(` right after a
+/// closing bracket starts a piece too, so `[연락처](mailto:…)` and `[회사명](주)` still name the field.
+const FIELD_SEPARATORS: &[char] = &['·', '•', '|', '/', ',', ';', '–', '—', '―', '\n', '\r', '\u{2028}', '\u{2029}'];
+
+/// Composes conjoining Hangul jamo into syllables (the Hangul part of NFC), so a pasted NFD `[회사명]` is the same field.
+fn compose_hangul(text: &str) -> String {
+    let mut out: Vec<char> = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let u = c as u32;
+        if let Some(last) = out.last_mut() {
+            let l = *last as u32;
+            if (0x1100..=0x1112).contains(&l) && (0x1161..=0x1175).contains(&u) {
+                *last = char::from_u32(0xAC00 + ((l - 0x1100) * 21 + (u - 0x1161)) * 28).unwrap_or(*last);
+                continue;
+            }
+            if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00) % 28 == 0 && (0x11A8..=0x11C2).contains(&u) {
+                *last = char::from_u32(l + (u - 0x11A7)).unwrap_or(*last);
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
+}
+
+/// The text with Hangul composed and every bracket form written `[` `]`.
+fn fold_brackets(text: &str) -> String {
+    compose_hangul(text)
+        .chars()
+        .map(|c| match c {
+            '［' | '【' | '〔' => '[',
+            '］' | '】' | '〕' => ']',
+            other => other,
+        })
+        .collect()
+}
+
+/// The comparison form of a bracket's inside: no whitespace or zero-width characters, one dash, lower case.
+fn field_key(inside: &str) -> String {
+    inside
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'))
+        .map(|c| match c {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{FF0D}' => '-',
+            other => other,
+        })
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The key of a piece that is exactly one bracket (`[x]`, or doubled `[[x]]`) with nothing around it.
+fn token_key(piece: &str) -> Option<String> {
+    let mut piece = piece.trim();
+    loop {
+        let inner = piece.strip_prefix('[')?.strip_suffix(']')?.trim();
+        if inner.starts_with('[') && inner.ends_with(']') {
+            piece = inner;
+            continue;
+        }
+        if inner.contains(['[', ']']) {
+            return None;
+        }
+        let key = field_key(inner);
+        return (!key.is_empty()).then_some(key);
+    }
+}
+
+/// The pieces of a folded text: split at `FIELD_SEPARATORS` outside brackets, and before a `(` that follows a closing bracket.
+fn field_pieces(folded: &str) -> Vec<String> {
+    let mut pieces = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut closed = false;
+    for c in folded.chars() {
+        let after_bracket = std::mem::take(&mut closed);
+        match c {
+            '[' => {
+                depth += 1;
+                current.push(c);
+            }
+            ']' => {
+                depth = depth.saturating_sub(1);
+                current.push(c);
+                closed = depth == 0;
+            }
+            '(' if after_bracket => {
+                pieces.push(std::mem::take(&mut current));
+                current.push(c);
+            }
+            c if depth == 0 && FIELD_SEPARATORS.contains(&c) => pieces.push(std::mem::take(&mut current)),
+            c => current.push(c),
+        }
+    }
+    pieces.push(current);
+    pieces
+}
+
+fn entry_key(entry: &str) -> String {
+    token_key(entry).unwrap_or_default()
+}
+
+/// The template fields left in `text`, as the template writes them (`TEMPLATE_FIELDS`, `TEMPLATE_PHRASES`' fields or
+/// `TEMPLATE_LABELS`), in order. Linear in the length of `text`.
+pub fn template_fields(text: &str) -> Vec<String> {
+    static KEYS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let keys = KEYS.get_or_init(|| TEMPLATE_FIELDS.iter().map(|entry| entry_key(entry)).collect());
+    if !text.contains(['[', '［', '【', '〔']) {
+        return Vec::new();
+    }
+    let folded = fold_brackets(text);
+    let whole = field_key(&folded);
+    if let Some(phrase) = TEMPLATE_PHRASES.iter().find(|phrase| field_key(phrase) == whole) {
+        return field_pieces(phrase)
+            .iter()
+            .flat_map(|piece| piece.split_inclusive(']'))
+            .filter_map(|part| part.find('[').map(|start| &part[start..]))
+            .filter(|token| TEMPLATE_FIELDS.contains(token))
+            .map(str::to_owned)
+            .collect();
+    }
+    let core = folded.trim_matches(|c: char| !c.is_alphanumeric() && c != '[' && c != ']');
+    if let Some(label) = token_key(core).and_then(|key| TEMPLATE_LABELS.iter().find(|label| entry_key(label) == key)) {
+        return vec![(*label).to_owned()];
+    }
+    field_pieces(&folded)
+        .iter()
+        .filter_map(|piece| token_key(piece))
+        .filter_map(|key| keys.iter().position(|known| *known == key).map(|index| TEMPLATE_FIELDS[index].to_owned()))
+        .collect()
+}
+
 /// WCAG 2.1 contrast ratio of two style colours (alpha ignored); the luminance and contrast of RGB triples.
 pub use designllm_contracts::color::{contrast_ratio_rgb, css_contrast_ratio as contrast_ratio, relative_luminance_rgb};
 
@@ -624,11 +794,29 @@ fn node_warnings(
     let above = &nodes[index + 1..];
     let eff_op = flat[index].effective_opacity;
     let mut out = Vec::new();
+    // Template fields are a Canvas finding: the templates are Canvas templates, and a deck or manual names buttons in brackets.
+    // Faint text counts too (every node `flat` keeps is painted, and HTML keeps even near-invisible text). A component page is
+    // a source that default exports leave out.
+    let fields = if surface == PageSurface::Canvas
+        && page.role != Some(designllm_contracts::PageRole::Component)
+        && matches!(node.kind, NodeKind::Text | NodeKind::Rectangle | NodeKind::Ellipse)
+    {
+        template_fields(&node.text)
+    } else {
+        Vec::new()
+    };
+    let holds_fields = !fields.is_empty();
+    if holds_fields {
+        out.push(
+            warning(TEXT_PLACEHOLDER, &node.id, format!("text {} still holds template fields to fill in or delete: {}", node.id, fields.join(", ")))
+                .with_param("fields", fields),
+        );
+    }
     if live_text_flat(&flat[index]) {
         if emoji_as_icon(&node.text) {
             out.push(warning(ICON_EMOJI, &node.id, format!("text {} starts with an emoji or is only emoji, so it reads as an icon", node.id)));
         }
-        if placeholder(&node.text) {
+        if !holds_fields && placeholder(&node.text) {
             out.push(warning(TEXT_PLACEHOLDER, &node.id, format!("text {} is placeholder copy", node.id)));
         }
         if let Some(diag) = contrast_and_gray_warnings(node, index, flat, frames, surface, page_bg, eff_op) {
@@ -3482,6 +3670,105 @@ mod tests {
         for copy in ["홍길동전", "홍길동전은 소설", "김홍길동", "OO회사원", "홍길동123"] {
             assert!(!placeholder(copy), "{copy}");
         }
+    }
+
+    /// Bug 10: the bracketed fields of the Canvas templates, compared one bracket at a time.
+    #[test]
+    fn template_fields_are_found_per_bracket_and_ordinary_brackets_pass() {
+        assert_eq!(template_fields("[회사명] · [연락처]"), ["[회사명]", "[연락처]"]);
+        assert_eq!(template_fields("새봄 · [연락처]"), ["[연락처]"], "a partial edit keeps the field left");
+        assert!(template_fields("새봄 · hello@saebom.kr").is_empty());
+        assert_eq!(template_fields("안녕하세요, [이름]님"), ["[이름]"], "the mobile greeting phrase");
+        assert!(template_fields("안녕하세요, 민수님").is_empty());
+        assert_eq!(template_fields("[날짜] , [시간]"), ["[날짜]", "[시간]"]);
+        assert_eq!(template_fields("[활동 항목 1] | 3일 전"), ["[활동 항목 1]"]);
+        // Spacing, line breaks, zero-width characters, bracket forms, NFD Hangul, dash variants and case are the same field.
+        let nfd_company = "[\u{1112}\u{116C}\u{1109}\u{1161}\u{1106}\u{1167}\u{11BC}]";
+        for copy in ["[ 회사명 ]", "[회사 명]", "［회사명］", "【회사명】", "〔회사명〕", "[회사\n명]", "[\u{200B}회사명]", "\t[회사명]\n", nfd_company] {
+            assert_eq!(template_fields(copy), ["[회사명]"], "{copy:?}");
+        }
+        for copy in ["[YYYY.MM - YYYY.MM]", "[yyyy.mm—yyyy.mm]", "[YYYY.MM – YYYY.MM]"] {
+            assert_eq!(template_fields(copy).len(), 1, "{copy:?}");
+        }
+        assert_eq!(template_fields("[[회사명]]"), ["[회사명]"], "a doubled bracket still holds the field");
+        // A parenthesis right after a field does not hide it: Canvas draws a Markdown link literally.
+        for copy in ["[회사명](주)", "[연락처](mailto:hi@saebom.kr)", "[회사명]( 주 )"] {
+            assert_eq!(template_fields(copy).len(), 1, "{copy:?}");
+        }
+        // A field counts only as a whole piece. Bracketed labels before a value and fields named in a sentence are text.
+        for copy in [
+            "[일시] 12월 20일 [장소] 코엑스 3층",
+            "[장소] 성수동 새봄홀",
+            "[주최] 새봄재단",
+            "[이메일] hello@saebom.kr",
+            "입력란의 [이름]을 적으세요",
+            "[날짜]와 [시간]을 정해 주세요",
+            "[연락처] 02-123-4567 · [주소] 서울",
+        ] {
+            assert!(template_fields(copy).is_empty(), "{copy:?}");
+        }
+        // Ordinary brackets: references, units, tags, unclosed or empty brackets, a filled name, other words.
+        for copy in ["효과가 확인되었다 [1]", "무게 [kg]", "[Beta] 출시", "[소개](https://saebom.kr)", "[회사명", "회사명]", "새봄", "[새봄] 소식", "[]", "[ ]", "[연락처 안내]", "[회사명은 새봄]", "[회사명] [연락처]"] {
+            assert!(template_fields(copy).is_empty(), "{copy:?}");
+        }
+        // The login input hints are shown by a finished screen and are not fields.
+        assert!(template_fields("[이메일 주소]").is_empty() && template_fields("[비밀번호]").is_empty());
+        // Button labels count only as a whole text, an arrow or punctuation aside: in a sentence a bracketed button name is manual style.
+        for copy in ["[시작하기]", " [ 시작하기 ] ", "[시작하기] →", "[시작하기]!", "→ [시작하기]"] {
+            assert_eq!(template_fields(copy), ["[시작하기]"], "{copy:?}");
+        }
+        assert!(template_fields("[확인]을 누르세요").is_empty());
+        assert!(template_fields("[시작하기] 버튼으로 계속합니다").is_empty());
+    }
+
+    /// A pathological 200,000-byte text is checked in linear time.
+    #[test]
+    fn template_fields_stay_linear_on_long_text() {
+        let long = "[(".repeat(50_000) + &"[회사명](".repeat(10_000);
+        assert!(long.len() >= 200_000);
+        let started = std::time::Instant::now();
+        let _ = template_fields(&long);
+        let _ = template_fields(&"]".repeat(200_000));
+        let _ = template_fields(&"[".repeat(200_000));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn template_fields_are_one_canvas_placeholder_error_per_node() {
+        let frames = BTreeMap::new();
+        let found = design_quality_warnings(&pages(vec![text("footer", "[회사명] · [연락처]", 12, "left")]), &frames);
+        let placeholders: Vec<&Diagnostic> = found.iter().filter(|d| d.code == TEXT_PLACEHOLDER).collect();
+        assert_eq!(placeholders.len(), 1, "{found:?}");
+        assert_eq!(placeholders[0].node_id.as_deref(), Some("footer"));
+        assert_eq!(severity_of(placeholders[0]), QualitySeverity::Error);
+        assert_eq!(placeholders[0].params.get("fields"), Some(&serde_json::json!(["[회사명]", "[연락처]"])));
+        // A field and a known placeholder word in one text are still one finding.
+        let both = design_quality_warnings(&pages(vec![text("a", "[이름] 홍길동", 12, "left")]), &frames);
+        assert_eq!(both.iter().filter(|d| d.code == TEXT_PLACEHOLDER).count(), 1, "{both:?}");
+        // A copy of a template node under another id is flagged on its own id.
+        let copies = design_quality_warnings(&pages(vec![text("a", "[회사명]", 12, "left"), text("a-copy", "[회사명]", 12, "left")]), &frames);
+        let ids: Vec<_> = copies.iter().filter(|d| d.code == TEXT_PLACEHOLDER).filter_map(|d| d.node_id.as_deref()).collect();
+        assert_eq!(ids, ["a", "a-copy"]);
+        // Faint text is still printed; hidden text is not.
+        let mut faint = text("faint", "[회사명]", 12, "left");
+        faint.style.opacity_milli = Some(200);
+        let mut hidden = text("hidden", "[회사명]", 12, "left");
+        hidden.ext.hidden = Some(true);
+        let ids: Vec<String> =
+            design_quality_warnings(&pages(vec![faint, hidden]), &frames).into_iter().filter(|d| d.code == TEXT_PLACEHOLDER).filter_map(|d| d.node_id).collect();
+        assert_eq!(ids, ["faint"]);
+        // Text on a shape counts; a group's text is not drawn.
+        let mut shape = text("shape", "[연락처]", 12, "left");
+        shape.kind = NodeKind::Rectangle;
+        assert!(codes(&pages(vec![shape.clone()]), &frames).contains(&TEXT_PLACEHOLDER.to_owned()));
+        shape.kind = NodeKind::Group;
+        assert!(!codes(&pages(vec![shape]), &frames).contains(&TEXT_PLACEHOLDER.to_owned()));
+        // A component page is a source left out of exports.
+        let mut component = pages(vec![text("master", "[회사명]", 12, "left")]);
+        component[0].role = Some(designllm_contracts::PageRole::Component);
+        assert!(!codes(&component, &frames).contains(&TEXT_PLACEHOLDER.to_owned()));
+        // Decks keep the old rule: a deck may name a field in brackets on purpose.
+        assert!(!deck_quality_warnings(&pages(vec![text("a", "[회사명]", 12, "left")])).iter().any(|d| d.code == TEXT_PLACEHOLDER));
     }
 
     #[test]

@@ -701,6 +701,31 @@ impl<'a, 'b> Painter<'a, 'b> {
         Ok(w)
     }
 
+    /// The widths `place_flow` gives the children of a row whose content box is `inner_w` wide: a fixed or hugging child keeps
+    /// its own width, and the children that fill the width share what is left after them and the gaps.
+    fn row_widths(&self, kids: &[&Node], inner_w: i64, gap: i64) -> DltResult<Vec<i64>> {
+        let mut widths = Vec::with_capacity(kids.len());
+        let mut fills = Vec::with_capacity(kids.len());
+        for child in kids {
+            let fill = sizing_of(child, true) == Sizing::Fill;
+            widths.push(if fill { 0 } else { self.node_size(child, Some((inner_w, 0)), None)?.0 });
+            fills.push(fill);
+        }
+        let fill_count = fills.iter().filter(|fill| **fill).count() as i64;
+        if fill_count > 0 {
+            let fixed = widths.iter().try_fold(0i64, |sum, w| sum.checked_add(*w)).ok_or_else(|| DltError::invalid("flow fixed child sizes overflow EMU"))?;
+            let gaps = gap.checked_mul(kids.len() as i64 - 1).ok_or_else(|| DltError::invalid("flow gaps overflow EMU"))?;
+            let remaining = inner_w.checked_sub(fixed).and_then(|value| value.checked_sub(gaps)).ok_or_else(|| DltError::invalid("flow remaining space overflows EMU"))?.max(0);
+            let share = remaining / fill_count;
+            for (w, fill) in widths.iter_mut().zip(&fills) {
+                if *fill {
+                    *w = share;
+                }
+            }
+        }
+        Ok(widths)
+    }
+
     /// Content height of a node for `hug`, given its resolved border-box width.
     fn content_height(&self, node: &Node, eff: &Eff, width: i64, pad_h: i64) -> DltResult<i64> {
         let text = has_text(node);
@@ -718,8 +743,16 @@ impl<'a, 'b> Painter<'a, 'b> {
                     }
                 }
                 Mode::Row => {
-                    for child in &kids {
-                        let (_, ch) = self.node_size(child, None, None)?;
+                    // Each child is measured at the width the arrangement gives it (`place_flow`): a child that fills the
+                    // width takes its share of the content width, so wrapped text is as tall as it is drawn. A child that
+                    // fills the height has no height of its own in a hugging row and keeps its stored one.
+                    let widths = self.row_widths(&kids, (width - pad_h).max(0), eff.gap)?;
+                    for (child, w) in kids.iter().zip(widths) {
+                        let ch = if sizing_of(child, false) == Sizing::Fill {
+                            self.node_size(child, None, Some(w))?.1
+                        } else {
+                            self.node_size(child, Some((w, 0)), Some(w))?.1
+                        };
                         h = h.max(ch);
                     }
                 }

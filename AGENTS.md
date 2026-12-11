@@ -23,12 +23,12 @@ Quick start:
 1. Call `workspace_list` for `workspace_id`, artifacts, and revisions.
 2. Call `artifact_create`, `artifact_open`, `artifact_inspect`, `context_read`, or `artifact_validate`: the first introduction attaches a compact guide and unlocks edits for that guide key (otherwise the first edit returns `GUIDE_REQUIRED` with the guide).
 3. Call `design_guide` for deep rules on demand:
-   - `design_guide(artifact_id, stage="explore")` — 4-Mode framing, 3 offline visual directions, and proposal previews (`proposal_create`, `proposal_preview`, `asset_read`, `proposal_apply`).
+   - `design_guide(artifact_id, stage="explore")` — 4-Mode framing, 3 offline visual directions, and proposal previews (`proposal_create`, `proposal_preview` with the image inline, `proposal_apply`).
    - `design_guide(artifact_id, stage="build")` — implementation and quality checklist.
    - `design_guide(topic=...)` — reference pages (`directions`, `paper-diagram`, `paper-diagram-example`, `paper-figure`, `slides`, `slides-planning`, `slides-layouts`, `slides-styles`, `slides-example`, `shapes`, `shapes-json`, `document-edit`, `workbook-edit`, `web-code`, `design-quality`, `glossary`; topic-only calls do not unlock edits).
    - User instructions always override built-in defaults.
-4. Edit via `changes_validate` -> `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; reuse `request_id` after timeouts).
-5. Fix diagnostics, inspect with `render_get` (`quality_metrics`), and deliver via `artifact_export` (`PDF`/`SVG`/`PNG`/`PPTX`/`HTML`/`ZIP`) or `artifact_save`.
+4. Edit via `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; reuse `request_id` after timeouts); call `changes_validate` first only for a dry check, and `proposal_create` when the change needs approval before writing.
+5. Fix diagnostics, inspect with `render_get` (`quality_metrics`; WebCode, XLSX and XLSM have no pages, so check their source or cells), and deliver via `artifact_export` (`PDF`/`SVG`/`PNG`/`PPTX`/`HTML`/`ZIP`) or `artifact_save`.
 
 ### 4-Mode Design System & Quality Governance
 - **Four Modes**: `Persuade` (landing pages, posters, social posts, pitch decks — bold color/scale >= 2.5x), `Operate` (mobile/app UI, dashboards — neutral ground, >= 44 px targets, scanability), `Read` (DOCX/HWPX/HWP, paper figures, paper diagrams, reading-first decks — legibility, margins, objective color), and `Experience` (portfolios/showcases — subject-led, minimal chrome).
@@ -55,7 +55,7 @@ cargo +1.93.1 build --release -p designllm-application
 cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-quality -p designllm-canvas -p designllm-runtimes
 ```
 
-- Release binary: `target\release\DesignLLMTool.exe` (Windows; copy to `release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe`) or `target/release/DesignLLMTool` (macOS/Linux; requires `assets/fonts` alongside it).
+- Release binary: `target\release\DesignLLMTool.exe` (Windows; copy to `release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe`) or `target/release/DesignLLMTool` (macOS/Linux; requires `assets/fonts` alongside it).
 - Platform-specific code lives behind `cfg(windows)` with Unix counterparts (`pipe_unix.rs` in `designllm-bridge`, `unix.rs` in `designllm-runtimes`).
 - CI workflows: `.github/workflows/build.yml` (cross-platform build/test/release) and `.github/workflows/install-check.yml` (no-Rust install & MCP smoke test).
-- Third-party licenses: `release\DesignLLMTool-0.1.4-mcp-win-x64\THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`, and `assets\fonts\OFL-Pretendard.txt`.
+- Third-party licenses: `release\DesignLLMTool-0.1.5-mcp-win-x64\THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`, and `assets\fonts\OFL-Pretendard.txt`.

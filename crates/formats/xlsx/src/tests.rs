@@ -2647,3 +2647,43 @@ fn opening_a_workbook_lists_its_defined_names_for_the_desktop() {
     assert!(names.contains(&("TaxRate", None, false)), "a workbook name and a sheet name can share a name");
     assert!(names.contains(&("세율", None, false)));
 }
+
+/// A range id given to artifact.inspect lists its cells with their values (bug 12 review): a cell range in row order, whole
+/// columns or rows up to the used range, at most 1,000 cells with `truncated` beyond. A single cell id keeps its answer.
+#[test]
+fn inspect_expands_a_range_into_its_cells_up_to_the_used_range_and_a_cap() {
+    let assets = TestAssets::default();
+    let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+    let blank = WorkbookEngine.create(&CreateRequest { kind: ArtifactKind::Xlsx, title: "Test".into(), size: None, template: None }, &ctx).unwrap();
+    let ops = [("1!A1", "Region"), ("1!B1", "Sales"), ("1!A2", "North"), ("1!B2", "12"), ("1!C3", "=B2*2")]
+        .map(|(id, text)| Operation::SetText { node_id: id.into(), text: text.into() });
+    let artifact = WorkbookEngine.prepare_change(&blank, &ops, &ctx).unwrap().artifact;
+    let addresses = |answer: &Value| -> Vec<String> {
+        answer["cells"].as_array().unwrap().iter().map(|cell| cell["address"].as_str().unwrap().to_owned()).collect()
+    };
+
+    let small = WorkbookEngine.inspect(&artifact, &["1!A1:B2".into()]).unwrap()[0].clone();
+    assert_eq!((small["range"].as_str(), small["truncated"].as_bool()), (Some("A1:B2"), Some(false)));
+    assert_eq!(addresses(&small), ["A1", "B1", "A2", "B2"]);
+    assert_eq!(small["cells"][0]["cell"]["input"], "Region");
+    assert_eq!(small["cells"][3]["cell"]["display"], "12");
+
+    // Whole columns stop at the used range (3 rows here); an empty cell is listed with a null cell.
+    let columns = WorkbookEngine.inspect(&artifact, &["1!B:C".into()]).unwrap()[0].clone();
+    assert_eq!(addresses(&columns), ["B1", "C1", "B2", "C2", "B3", "C3"]);
+    assert!(columns["cells"][1]["cell"].is_null());
+    assert_eq!(columns["cells"][5]["cell"]["display"], "24");
+    let rows = WorkbookEngine.inspect(&artifact, &["1!2:3".into()]).unwrap()[0].clone();
+    assert_eq!(addresses(&rows), ["A2", "B2", "C2", "A3", "B3", "C3"]);
+
+    // A range larger than the cap answers its first 1,000 cells and says it was cut.
+    let large = WorkbookEngine.inspect(&artifact, &["1!A1:J200".into()]).unwrap()[0].clone();
+    assert_eq!((large["cells"].as_array().unwrap().len(), large["truncated"].as_bool()), (1_000, Some(true)));
+    assert_eq!(large["cells"][999]["address"], "J100");
+
+    // Unchanged: a single cell, a reversed or mixed range is refused.
+    assert_eq!(WorkbookEngine.inspect(&artifact, &["1!B2".into()]).unwrap()[0]["cell"]["input"], "12");
+    assert!(WorkbookEngine.inspect(&artifact, &["1!B2:A1".into()]).is_err());
+    assert!(WorkbookEngine.inspect(&artifact, &["1!A:3".into()]).is_err());
+    assert!(WorkbookEngine.inspect(&artifact, &["2!A1:B2".into()]).is_err(), "unknown sheet");
+}

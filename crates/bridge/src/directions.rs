@@ -73,6 +73,298 @@ fn matches_keyword(lower: &str, keyword: &str) -> bool {
     })
 }
 
+/// Korean particles that may follow a style tag or a cue inside one eojeol (`커피를`, `읽기용으로`).
+const KO_PARTICLES: &[&str] = &["에서", "으로", "은", "는", "이", "가", "을", "를", "의", "에", "와", "과", "로", "도", "만", "용", "및", "등"];
+/// Nouns that may follow a Korean deck cue inside one eojeol (`발표자료`, `배포용문서`), each optionally with a particle.
+const KO_DECK_NOUNS: &[&str] = &["슬라이드", "자료", "문서", "버전", "용", "회", "문", "본", "집", "안", "자", "덱"];
+
+/// Whether `rest` (the rest of an eojeol) is empty or one particle from [`KO_PARTICLES`].
+fn ko_particle_only(rest: &str) -> bool {
+    rest.is_empty() || KO_PARTICLES.contains(&rest)
+}
+
+/// Whether `rest` is an optional deck noun followed by an optional particle (`자료를`, `용으로`, ``).
+fn ko_deck_suffix(rest: &str) -> bool {
+    ko_particle_only(rest) || KO_DECK_NOUNS.iter().any(|noun| rest.strip_prefix(noun).is_some_and(ko_particle_only))
+}
+
+/// The rest of the eojeol after byte `end`, or `None` when it runs past `limit` chars (no Korean ending is that long).
+fn eojeol_rest(text: &str, end: usize, limit: usize) -> Option<&str> {
+    let tail = &text[end..];
+    for (count, (index, c)) in tail.char_indices().enumerate() {
+        if !c.is_alphanumeric() {
+            return Some(&tail[..index]);
+        }
+        if count >= limit {
+            return None;
+        }
+    }
+    Some(tail)
+}
+
+fn at_word_start(text: &str, start: usize) -> bool {
+    !text[..start].chars().next_back().is_some_and(char::is_alphanumeric)
+}
+
+/// An ASCII keyword on word boundaries; any char that is not an ASCII letter or digit is a boundary, so `handout용` and
+/// `pre-read용` count while `happy` holds no `app`.
+fn ascii_word_at(text: &str, start: usize, end: usize) -> bool {
+    !text[..start].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric())
+        && !text[end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// Whether a style tag occurs in the subject. An English tag needs whole words (non-ASCII is a boundary); a Korean tag
+/// must be a whole eojeol, alone or with one particle (`커피`, `커피를`), so `카페인` holds no `카페` and `장인어른` no `장인`.
+fn tag_matches(subject_lower: &str, tag: &str) -> bool {
+    subject_lower.match_indices(tag).any(|(start, _)| {
+        let end = start + tag.len();
+        if tag.is_ascii() {
+            ascii_word_at(subject_lower, start, end)
+        } else {
+            at_word_start(subject_lower, start) && eojeol_rest(subject_lower, end, 8).is_some_and(ko_particle_only)
+        }
+    })
+}
+
+/// How a Korean deck cue may sit inside its eojeol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KoFit {
+    /// A deck noun or particle must follow (`소개서를`, `배포용 자료`): `소개서비스` and `배포용량` do not count.
+    Strict,
+    /// As [`KoFit::Strict`], or the eojeol starts with the cue (`발표회`, `발표하는`): `개발표준` does not count.
+    Loose,
+}
+
+/// One deck purpose cue: its spellings (Korean spaced variants listed explicitly) and how it sits in a word.
+struct Cue {
+    spellings: &'static [&'static str],
+    fit: KoFit,
+}
+
+const fn cue(spellings: &'static [&'static str], fit: KoFit) -> Cue {
+    Cue { spellings, fit }
+}
+
+/// Stated reading or distribution purposes of a deck.
+const SLIDES_READING: &[Cue] = &[
+    cue(&["handout", "handouts", "hand-out", "leave-behind", "leave behind", "pre-read", "preread", "read-ahead"], KoFit::Strict),
+    cue(&["reading-first", "reading first", "for reading", "reading deck", "reading version", "reading copy", "self-read"], KoFit::Strict),
+    cue(&["for distribution", "to be read", "printout", "print-out"], KoFit::Strict),
+    cue(&["읽기용", "읽기 용", "배포용", "배포 용", "읽기자료", "읽기중심", "읽기 중심", "배포자료", "배포할 자료", "배포할자료"], KoFit::Strict),
+    cue(&["읽을 자료", "유인물", "핸드아웃", "열람용", "사전배포", "사전 배포"], KoFit::Strict),
+];
+/// Explicit persuasive deck purposes (a pitch, keynote or launch), as opposed to a generic presentation.
+const SLIDES_PITCH: &[Cue] = &[
+    cue(&["pitch", "keynote", "launch", "피치", "론칭"], KoFit::Loose),
+    cue(&["소개서", "제안서"], KoFit::Strict),
+];
+/// A deck that is presented: persuasive unless a stated purpose says otherwise.
+const SLIDES_TALK: &[Cue] = &[cue(&["발표"], KoFit::Loose)];
+
+/// Clause separators: a cue's negation, deferral and the reading-qualifies-the-pitch rule stay inside one clause.
+fn clause_break(c: char) -> bool {
+    matches!(c, '\n' | ',' | ';' | '.' | '!' | '?' | '(' | ')' | '[' | ']' | ':' | '|' | '/' | '+' | '·' | '—' | '–')
+}
+
+/// Characters skipped between a cue and the word after it, as in `배포용 (X)` or `handout: no`.
+fn after_gap(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | ':' | '-' | '=' | '—' | '–')
+}
+
+/// The last `limit` chars of `text`, so look-backs stay bounded on long input.
+fn last_chars(text: &str, limit: usize) -> &str {
+    match text.char_indices().rev().nth(limit) {
+        Some((index, c)) => &text[index + c.len_utf8()..],
+        None => text,
+    }
+}
+
+/// The first `limit` chars of `text`.
+fn first_chars(text: &str, limit: usize) -> &str {
+    match text.char_indices().nth(limit) {
+        Some((index, _)) => &text[..index],
+        None => text,
+    }
+}
+
+/// Whether the words after a cue negate it or put it off (`읽기용 아님`, `읽기용은 따로`, `유인물 없이`, `배포용 X`,
+/// `handout: no`, `a pre-read separately`). `handouts x 30` counts the handouts and negates nothing.
+fn cancelled_after(rest: &str) -> bool {
+    let rest = first_chars(rest, 24);
+    let mut rest = rest.trim_start_matches(after_gap);
+    if let Some(particle) = KO_PARTICLES.iter().find(|p| rest.starts_with(**p)) {
+        rest = rest[particle.len()..].trim_start_matches(after_gap);
+    }
+    const KO: &[&str] = &["아님", "아닌", "아니", "말고", "제외", "금지", "불가", "없음", "없이", "따로", "별도", "첨부", "나중", "✗", "✘", "❌"];
+    if KO.iter().any(|word| rest.starts_with(word)) {
+        return true;
+    }
+    if let Some(after_x) = rest.strip_prefix('x') {
+        let next = after_x.trim_start().chars().next();
+        if !after_x.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) && !next.is_some_and(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    let clause = rest.split(clause_break).next().unwrap_or("");
+    // Within the next few words of the clause: `읽기용 자료는 별도로`, `읽기용으로 만들지 마`.
+    let window = first_chars(clause, 12);
+    if ["지마", "지 마", "지말", "지 말", "따로", "별도", "첨부", "나중", "없이", "말고"].iter().any(|word| window.contains(word)) {
+        return true;
+    }
+    let words: Vec<&str> = clause.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).take(3).collect();
+    // `handout: no`, `handout not needed`; but `pitch: not for reading` negates the reading, not the pitch.
+    let negated = match words.as_slice() {
+        ["no" | "none" | "excluded", ..] => true,
+        ["not"] => true,
+        ["not", next, ..] => matches!(*next, "needed" | "required" | "included" | "wanted"),
+        _ => false,
+    };
+    negated || words.iter().any(|w| matches!(*w, "separately" | "separate" | "later" | "attached"))
+}
+
+/// Whether the words before a cue, within its clause, negate it or put it off (`not for distribution`,
+/// `don't turn it into a handout`, `no handouts`, `non-handout`, `별도 배포용 자료`).
+fn cancelled_before(before: &str) -> bool {
+    let window = last_chars(before, 40);
+    let clause = window.rsplit(clause_break).next().unwrap_or("");
+    if clause.split_whitespace().next_back().is_some_and(|word| matches!(word, "따로" | "별도" | "별도로" | "별도의")) {
+        return true;
+    }
+    const NEGATIONS: &[&str] = &[
+        "not", "no", "non", "never", "without", "dont", "don't", "won't", "isn't", "doesn't", "didn't", "don’t", "won’t", "isn’t",
+        "doesn’t", "didn’t",
+    ];
+    // The last negation word negates this cue only when no other cue stands between them (`non-handout launch deck`
+    // negates the handout, not the launch).
+    let Some((at, word)) = clause
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\'' || c == '’'))
+        .filter(|w| NEGATIONS.contains(w))
+        .last()
+        .map(|w| (w.as_ptr() as usize - clause.as_ptr() as usize, w))
+    else {
+        return false;
+    };
+    let between = &clause[at + word.len()..];
+    ![SLIDES_READING, SLIDES_PITCH, SLIDES_TALK]
+        .iter()
+        .flat_map(|cues| cues.iter())
+        .flat_map(|cue| cue.spellings.iter())
+        .any(|spelling| between.contains(spelling))
+}
+
+/// Byte offsets where a new clause starts, for [`clause_of`].
+fn clause_starts(text: &str) -> Vec<usize> {
+    text.char_indices().filter(|(_, c)| clause_break(*c)).map(|(i, c)| i + c.len_utf8()).collect()
+}
+
+fn clause_of(starts: &[usize], position: usize) -> usize {
+    starts.partition_point(|start| *start <= position)
+}
+
+/// The byte spans of the affirmed (neither negated nor put off) mentions of `cues` in `text`, in text order.
+fn affirmed_spans(text: &str, cues: &[Cue]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for cue in cues {
+        for spelling in cue.spellings {
+            for (start, _) in text.match_indices(spelling) {
+                let end = start + spelling.len();
+                let fits = if spelling.is_ascii() {
+                    ascii_word_at(text, start, end)
+                } else {
+                    match eojeol_rest(text, end, 12) {
+                        Some(rest) => ko_deck_suffix(rest) || (cue.fit == KoFit::Loose && at_word_start(text, start)),
+                        None => cue.fit == KoFit::Loose && at_word_start(text, start),
+                    }
+                };
+                if fits && !cancelled_before(&text[..start]) && !cancelled_after(&text[end..]) {
+                    spans.push((start, end));
+                }
+            }
+        }
+    }
+    spans.sort_unstable();
+    spans
+}
+
+/// Whether the words between a pitch cue and a reading cue join two things (`keynote with a handout`) rather than
+/// name one deliverable (`investor pitch handout`).
+fn joins_two_things(gap: &str) -> bool {
+    let gap = gap.trim();
+    ["와", "과", "하고", "랑"].iter().any(|particle| gap.starts_with(particle))
+        || gap.split_whitespace().any(|word| matches!(word, "with" | "and" | "or" | "plus" | "&" | "및" | "또는" | "그리고"))
+}
+
+/// What a deck's text says about its purpose.
+struct SlidesCues {
+    text: String,
+    starts: Vec<usize>,
+    reading: Vec<(usize, usize)>,
+    pitch: Vec<(usize, usize)>,
+    talk: bool,
+}
+
+impl SlidesCues {
+    fn of(hint: &str) -> Self {
+        let text = hint.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+        let starts = clause_starts(&text);
+        let reading = affirmed_spans(&text, SLIDES_READING);
+        let pitch = affirmed_spans(&text, SLIDES_PITCH);
+        let talk = !affirmed_spans(&text, SLIDES_TALK).is_empty();
+        Self { text, starts, reading, pitch, talk }
+    }
+
+    /// Whether a reading cue names the same deliverable as an adjacent pitch cue in its clause (`investor pitch handout`).
+    fn reading_qualifies_pitch(&self) -> bool {
+        self.reading.iter().any(|&(r_start, r_end)| {
+            let next = self.pitch.partition_point(|&(p_start, _)| p_start < r_start);
+            let neighbours = [next.checked_sub(1).map(|i| self.pitch[i]), self.pitch.get(next).copied()];
+            neighbours.into_iter().flatten().any(|(p_start, p_end)| {
+                if clause_of(&self.starts, p_start) != clause_of(&self.starts, r_start) {
+                    return false;
+                }
+                let (gap_start, gap_end) = if p_start < r_start { (p_end, r_start) } else { (r_end, p_start) };
+                gap_start <= gap_end && !joins_two_things(&self.text[gap_start..gap_end])
+            })
+        })
+    }
+
+    /// A stated reading purpose decides the mode when no pitch is named, or when it names the same deliverable as the
+    /// pitch. A reading cue elsewhere than the pitch is ambiguous and decides nothing.
+    fn reading_decides(&self) -> bool {
+        !self.reading.is_empty() && (self.pitch.is_empty() || self.reading_qualifies_pitch())
+    }
+
+    fn mode(&self) -> DesignMode {
+        if self.reading_decides() {
+            DesignMode::Read
+        } else if !self.pitch.is_empty() || self.talk {
+            DesignMode::Persuade
+        } else {
+            DesignMode::Read
+        }
+    }
+}
+
+/// The mode of a managed job's deck. A reading purpose the request states decides it; a request that turns a reading
+/// purpose down and names a pitch (`읽기용 말고 투자 피치로`) switches to Persuade; otherwise a reading purpose in the title
+/// wins over pitch words in the request; otherwise the title and the request are read together.
+pub fn mode_for_request(kind: ArtifactKind, title: &str, request: &str) -> DesignMode {
+    if kind == ArtifactKind::Slides {
+        let asked = SlidesCues::of(request);
+        if asked.reading_decides() {
+            return DesignMode::Read;
+        }
+        let declines_reading = SLIDES_READING.iter().flat_map(|cue| cue.spellings).any(|spelling| asked.text.contains(spelling));
+        if declines_reading && !asked.pitch.is_empty() {
+            return DesignMode::Persuade;
+        }
+        if SlidesCues::of(title).reading_decides() {
+            return DesignMode::Read;
+        }
+    }
+    mode_for(kind, &format!("{title}\n{request}"))
+}
+
 /// Infer the best-fit design mode from artifact kind and title/prompt hint.
 pub fn mode_for(kind: ArtifactKind, hint: &str) -> DesignMode {
     let lower = hint.to_lowercase();
@@ -81,13 +373,7 @@ pub fn mode_for(kind: ArtifactKind, hint: &str) -> DesignMode {
         ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Figure | ArtifactKind::Xlsx | ArtifactKind::Xlsm => {
             DesignMode::Read
         }
-        ArtifactKind::Slides => {
-            if has_any(&["pitch", "keynote", "launch", "발표", "피치", "론칭", "소개서", "제안서"]) {
-                DesignMode::Persuade
-            } else {
-                DesignMode::Read
-            }
-        }
+        ArtifactKind::Slides => SlidesCues::of(hint).mode(),
         ArtifactKind::WebCode => {
             if has_any(&["dashboard", "admin", "app", "settings", "form", "login", "대시보드", "관리자", "앱", "로그인"]) {
                 DesignMode::Operate
@@ -757,11 +1043,52 @@ pub const ARCHETYPES: &[VisualArchetype] = &[
     },
 ];
 
-/// One selected direction with its diversity role (`restrained`, `bold`, or `subject_fit`).
+/// One selected direction with its diversity role: `restrained`, `bold`, and for the third slot `subject_fit` when its
+/// style tags match the subject or `alternative` when none do.
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectedDirection {
     pub role: &'static str,
+    /// Whether any of the archetype's style tags occurs in the subject.
+    pub subject_match: bool,
+    /// The archetype's style tags found in the subject (the evidence for `subject_match`).
+    pub matched_tags: Vec<&'static str>,
     pub archetype: &'static VisualArchetype,
+    /// Whether a subject was given at all (an empty subject matches nothing and says nothing about fit).
+    #[serde(skip)]
+    subject_given: bool,
+}
+
+impl SelectedDirection {
+    fn new(role: &'static str, archetype: &'static VisualArchetype, subject_lower: &str) -> Self {
+        let matched_tags = matched_tags(archetype, subject_lower);
+        Self { role, subject_match: !matched_tags.is_empty(), matched_tags, archetype, subject_given: !subject_lower.is_empty() }
+    }
+
+    /// One line on why this direction is in the set, shared by the markdown and the JSON payload. It speaks only of this
+    /// direction's own colour and tags, so no two reasons in one answer contradict each other.
+    pub fn reason(&self) -> String {
+        let strategy = match self.archetype.color_strategy {
+            ColorStrategy::Restrained => "restrained",
+            ColorStrategy::Committed => "committed",
+            ColorStrategy::Full => "full",
+            ColorStrategy::Drenched => "drenched",
+        };
+        let ground = match self.archetype.polarity {
+            Polarity::Light => "light",
+            Polarity::Dark => "dark",
+            Polarity::SaturatedGround => "saturated",
+        };
+        let colour = format!("{strategy} colour on a {ground} ground");
+        let tags = format!("Its style tags match the subject: {}.", self.matched_tags.join(", "));
+        let own_tags = if self.subject_match { format!(" {tags}") } else { String::new() };
+        match self.role {
+            "restrained" => format!("Restrained pick: {colour}.{own_tags}"),
+            "bold" => format!("Bold pick, chosen for contrast with the first: {colour}.{own_tags}"),
+            "subject_fit" => format!("Subject pick: {colour}. {tags}"),
+            _ if self.subject_given => format!("Contrast pick: {colour}. Its style tags do not match the subject; offered as a contrast to the other two."),
+            _ => format!("Contrast pick: {colour}. No subject was given; offered as a contrast to the other two."),
+        }
+    }
 }
 
 /// Deterministic FNV-1a 64-bit hash so identical inputs always select the same 3 directions offline.
@@ -817,22 +1144,23 @@ pub fn archetype_distance(a: &VisualArchetype, b: &VisualArchetype) -> f64 {
     score
 }
 
-fn subject_affinity(archetype: &VisualArchetype, subject_lower: &str) -> usize {
+fn matched_tags(archetype: &VisualArchetype, subject_lower: &str) -> Vec<&'static str> {
     if subject_lower.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    archetype
-        .tags
-        .iter()
-        .filter(|tag| matches_keyword(subject_lower, tag))
-        .count()
+    archetype.tags.iter().copied().filter(|tag| tag_matches(subject_lower, tag)).collect()
 }
 
-/// Selects 3 maximally distinct directions (`restrained`, `bold`, `subject_fit`) deterministically from the
+fn subject_affinity(archetype: &VisualArchetype, subject_lower: &str) -> usize {
+    matched_tags(archetype, subject_lower).len()
+}
+
+/// Selects 3 maximally distinct directions (`restrained`, `bold`, then `subject_fit` or `alternative`) deterministically from the
 /// local archetype pool, preferring archetypes that match `mode` and avoiding IDs in `recent`.
 pub fn select_directions(mode: DesignMode, subject: &str, recent: &[String]) -> Vec<SelectedDirection> {
     let recent_set: BTreeSet<&str> = recent.iter().map(String::as_str).collect();
-    let subject_lower = subject.trim().to_lowercase();
+    // A subject is a few keywords; matching stays bounded when a whole document is passed as the subject.
+    let subject_lower = first_chars(subject.trim(), 1000).to_lowercase();
     let seed = fnv1a(&format!("{}|{}", mode.as_str(), subject_lower));
 
     let mode_pool: Vec<&VisualArchetype> = ARCHETYPES.iter().filter(|a| a.modes.contains(&mode)).collect();
@@ -943,10 +1271,13 @@ pub fn select_directions(mode: DesignMode, subject: &str, recent: &[String]) -> 
         (slot2, slot3)
     };
 
+    // The third slot is a subject fit only when the archetype actually chosen matches the subject. A match elsewhere in
+    // the pool (for example the archetype already picked as `restrained`) or a place in `recent` is no evidence.
+    let third_role = if subject_affinity(slot3, &subject_lower) > 0 { "subject_fit" } else { "alternative" };
     vec![
-        SelectedDirection { role: "restrained", archetype: slot1 },
-        SelectedDirection { role: "bold", archetype: slot2 },
-        SelectedDirection { role: "subject_fit", archetype: slot3 },
+        SelectedDirection::new("restrained", slot1, &subject_lower),
+        SelectedDirection::new("bold", slot2, &subject_lower),
+        SelectedDirection::new(third_role, slot3, &subject_lower),
     ]
 }
 
@@ -957,7 +1288,18 @@ pub fn directions_json_from(mode: DesignMode, subject: &str, picked: &[SelectedD
         "mode_guidance": mode.guidance(),
         "subject": subject,
         "prefers_exploration": mode.prefers_exploration(),
-        "directions": picked,
+        "directions": picked
+            .iter()
+            .map(|item| {
+                json!({
+                    "role": item.role,
+                    "subject_match": item.subject_match,
+                    "matched_tags": item.matched_tags,
+                    "reason": item.reason(),
+                    "archetype": item.archetype,
+                })
+            })
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -981,11 +1323,12 @@ pub fn directions_markdown_from(mode: DesignMode, subject: &str, picked: &[Selec
         let a = item.archetype;
         let p = a.palette;
         out.push_str(&format!(
-            "{}. **{}** (`{}` — role: `{}`)\n   - Strategy: `{:?}` · Polarity: `{:?}` · Temperature: `{:?}` · Typography: `{:?}` ({} / {}, headline scale {:.2}x) · Elevation: `{:?}` · Rhythm: `{:?}` · Radius: {} px\n   - Palette: ground `{}`, surface `{}`, ink `{}`, muted `{}`, accent `{}`, on_accent `{}`, hairline `{}`\n   - Direction: {}\n",
+            "{}. **{}** (`{}` — role: `{}`)\n   - Why: {}\n   - Strategy: `{:?}` · Polarity: `{:?}` · Temperature: `{:?}` · Typography: `{:?}` ({} / {}, headline scale {:.2}x) · Elevation: `{:?}` · Rhythm: `{:?}` · Radius: {} px\n   - Palette: ground `{}`, surface `{}`, ink `{}`, muted `{}`, accent `{}`, on_accent `{}`, hairline `{}`\n   - Direction: {}\n",
             idx + 1,
             a.name,
             a.id,
             item.role,
+            item.reason(),
             a.color_strategy,
             a.polarity,
             a.temperature,
@@ -1008,7 +1351,7 @@ pub fn directions_markdown_from(mode: DesignMode, subject: &str, picked: &[Selec
     }
     if mode.prefers_exploration() {
         out.push_str(
-            "\nNext step (Explore stage): create 3 real-content hero/cover previews using `proposal_create` (one per direction, no placeholder labels like \"Option A\"), render each with `proposal_preview` (`page_index: 0`) + `asset_read`, let the user choose or remix one, and apply the winning proposal with `proposal_apply` before building the rest of the artifact.\n",
+            "\nNext step (Explore stage): create 3 real-content hero/cover previews using `proposal_create` (one per direction, no placeholder labels like \"Option A\"), render each with `proposal_preview` (`page_index: 0`; the image comes back in the same result), let the user choose or remix one, and apply the winning proposal with `proposal_apply` before building the rest of the artifact.\n",
         );
     } else {
         out.push_str(
@@ -1265,5 +1608,276 @@ mod tests {
 
         // Read mode includes at least one Dark archetype (for dim-room lectures/presentations).
         assert!(ARCHETYPES.iter().any(|a| a.modes.contains(&DesignMode::Read) && a.polarity == Polarity::Dark));
+
+        // Slides: a stated reading or distribution purpose beats a generic 발표; a pitch stays Persuade; a negated or
+        // deferred reading cue alone changes nothing (the pre-fix result stands).
+        use DesignMode::{Persuade as P, Read as R};
+        let table: &[(&str, DesignMode)] = &[
+            // Stated reading purpose.
+            ("읽기용 학회 연구 결과 발표 자료", R),
+            ("읽기 용 학회 발표 자료", R),
+            ("발표 후 배포할 읽기용 자료", R),
+            ("발표 유인물", R),
+            ("연구 발표 (배포용)", R),
+            ("Conference talk handout", R),
+            ("handout for investors", R),
+            ("Board pre-read", R),
+            ("handout용 학회 발표 자료", R),
+            ("pre-read용 발표 자료", R),
+            ("handouts x 30, 학회 발표", R),
+            ("Handout: Q3 research", R),
+            ("읽기 용이한 연구 요약", R),
+            // Reading cue qualifying the pitch in the same clause.
+            ("INVESTOR PITCH HANDOUT", R),
+            ("Pitch deck handout", R),
+            // Pitch negated, reading stated.
+            ("피치 아님, 읽기용", R),
+            ("Not a pitch: for reading", R),
+            // Pitch and reading in different clauses, or joined by "with": ambiguous, the pitch (pre-fix result) stands.
+            ("Keynote, reading-first version", P),
+            ("keynote with a handout", P),
+            ("Series A pitch + reading list", P),
+            ("Reading list for the launch event", P),
+            ("투자자 대상 신제품 피치", P),
+            ("Investor pitch deck", P),
+            ("신제품 론칭 발표", P),
+            ("회사 소개서", P),
+            // Negated or deferred reading cue with a pitch or 발표: Persuade from those.
+            ("읽기용 아님, 투자 피치", P),
+            ("읽기용이 아닌 발표 자료", P),
+            ("읽기용 말고 발표용", P),
+            ("읽기용으로 만들지 말고 발표용", P),
+            ("읽기용은 따로 만들고 이건 무대 발표용", P),
+            ("유인물 없이 발표", P),
+            ("발표용 (배포 X)", P),
+            ("발표용 (배포용 X)", P),
+            ("학회 발표, 배포용 아님", P),
+            ("사전 배포 금지 발표 자료", P),
+            ("no handouts, live keynote", P),
+            ("non-handout launch deck", P),
+            ("Pitch deck — not for reading", P),
+            ("handout: no, keynote", P),
+            ("do not make it a handout, keynote", P),
+            ("We'll send a pre-read separately, keynote", P),
+            ("Pitch: not for reading", P),
+            ("읽기용 자료는 별도로 만들고 발표용", P),
+            ("별도 배포용 자료, 학회 발표", P),
+            ("handout and keynote", P),
+            ("keynote handout", R),
+            // Negated or deferred reading cue alone: no pitch, no 발표, so the pre-fix Read stands.
+            ("CONFIDENTIAL, not for distribution", R),
+            ("대외비 · 외부 배포용 아님", R),
+            ("사전 배포 금지", R),
+            ("handout: no", R),
+            ("don't turn it into a handout", R),
+            ("do not make it a handout", R),
+            ("유인물 없이", R),
+            ("We'll send a pre-read separately", R),
+            ("보도자료 배포자료 첨부 예정", R),
+            ("not a handout", R),
+            ("읽기용으로 만들지 마", R),
+            ("피치 아님", R),
+            ("발표용 아님", R),
+            // No stated purpose: the pre-fix rule (발표 means Persuade, otherwise Read).
+            ("연구 결과 발표", P),
+            ("학회 발표 자료", P),
+            ("학회발표 자료", P),
+            ("발표회 안내", P),
+            ("학회 발표 배포 자료", P),
+            ("연구 결과", R),
+            ("학회 연구 결과", R),
+            ("Quarterly business review", R),
+            ("배포 일정 정리", R),
+            ("Deployment plan", R),
+            // Cues are not found across word boundaries or inside other words.
+            ("개발표준 정리", R),
+            ("회사 소개 서비스", R),
+            ("제안 서비스 정리", R),
+            ("출발 표", R),
+            ("앱 배포 용량 점검", R),
+            ("앱 배포 용량 점검 발표", P),
+        ];
+        for (hint, expected) in table {
+            assert_eq!(mode_for(ArtifactKind::Slides, hint), *expected, "{hint}");
+        }
+        // The Slides cues do not reach other kinds.
+        assert_eq!(mode_for(ArtifactKind::Canvas, "읽기용 론칭 포스터"), DesignMode::Persuade);
+        assert_eq!(mode_for(ArtifactKind::Docx, "투자 피치"), DesignMode::Read);
+
+        // A managed job: a reading purpose in the request overrides the title, and so does a request that turns reading down
+        // for a pitch; other pitch words in the request are read together with the title, whose reading purpose wins.
+        let job: &[(&str, &str, DesignMode)] = &[
+            ("발표 자료", "발표 후 배포할 읽기용 자료", R),
+            ("읽기용 발표 자료", "발표 슬라이드 2장 추가", R),
+            ("읽기용 발표 자료", "읽기용 말고 피치로", P),
+            ("읽기용 연구 자료", "읽기용 말고 투자 피치로 바꿔 줘", P),
+            ("Handout: Q3 research", "not a handout anymore, make it an investor pitch", P),
+            ("Handout: Q3 research", "add a launch timeline slide", R),
+            ("발표 자료", "글꼴 키우기", P),
+            ("Investor pitch", "add a launch timeline slide", P),
+            ("Investor pitch", "make it a handout for investors", R),
+            ("발표 자료", "배포용 아님", P),
+        ];
+        for (title, request, expected) in job {
+            assert_eq!(mode_for_request(ArtifactKind::Slides, title, request), *expected, "{title} / {request}");
+        }
+        assert_eq!(mode_for_request(ArtifactKind::Canvas, "Transformer architecture", "읽기용"), DesignMode::Read);
+    }
+
+    #[test]
+    fn slides_mode_and_tag_matching_stay_fast_on_long_input() {
+        let sized = |unit: &str| unit.repeat(200_000 / unit.len() + 1);
+        let inputs = [
+            sized("읽기용 아님 "),
+            sized("not a handout, "),
+            sized("do not make it a handout "),
+            sized("발표"),
+            sized("a"),
+            sized("x "),
+            sized("pitch handout "),
+            sized("배포 용"),
+            sized("handouts x 30 "),
+        ];
+        let timed = |label: &str, input: &str, run: &dyn Fn()| {
+            let started = std::time::Instant::now();
+            run();
+            let elapsed = started.elapsed();
+            assert!(elapsed < std::time::Duration::from_secs(1), "{label}: {} bytes took {elapsed:?}", input.len());
+        };
+        for input in &inputs {
+            assert!(input.len() >= 200_000);
+            timed("mode_for", input, &|| {
+                mode_for(ArtifactKind::Slides, input);
+            });
+            timed("mode_for_request", input, &|| {
+                mode_for_request(ArtifactKind::Slides, "발표 자료", input);
+            });
+            timed("select_directions", input, &|| {
+                select_directions(DesignMode::Read, input, &[]);
+            });
+        }
+    }
+
+    /// The third direction is a subject fit only when the archetype actually chosen for it matches the subject, and the
+    /// JSON payload and the markdown say the same thing.
+    fn assert_third_slot_consistent(mode: DesignMode, subject: &str, recent: &[String]) -> Vec<SelectedDirection> {
+        let picked = select_directions(mode, subject, recent);
+        let lower = subject.trim().to_lowercase();
+        let ids: BTreeSet<&str> = picked.iter().map(|d| d.archetype.id).collect();
+        assert_eq!(ids.len(), 3, "{mode:?} {subject:?}: three distinct archetypes");
+        assert!(picked.iter().all(|d| d.archetype.modes.contains(&mode)), "{mode:?} {subject:?}: every pick fits the mode");
+        let third = &picked[2];
+        let matched = subject_affinity(third.archetype, &lower) > 0;
+        assert_eq!(third.role, if matched { "subject_fit" } else { "alternative" }, "{mode:?} {subject:?} {}", third.archetype.id);
+        for item in &picked {
+            assert_eq!(item.subject_match, subject_affinity(item.archetype, &lower) > 0, "{subject:?} {}", item.archetype.id);
+            assert_eq!(item.subject_match, !item.matched_tags.is_empty());
+        }
+        let json = directions_json_from(mode, subject, &picked);
+        let markdown = directions_markdown_from(mode, subject, &picked);
+        for (index, item) in picked.iter().enumerate() {
+            let entry = &json["directions"][index];
+            assert_eq!(entry["role"], item.role);
+            assert_eq!(entry["subject_match"], item.subject_match);
+            assert_eq!(entry["archetype"]["id"], item.archetype.id);
+            assert_eq!(entry["reason"], item.reason());
+            assert!(markdown.contains(&format!("(`{}` — role: `{}`)\n   - Why: {}\n", item.archetype.id, item.role, item.reason())), "{markdown}");
+        }
+        assert_eq!(markdown.contains("subject_fit"), matched, "{subject:?}: {markdown}");
+        // Each reason speaks only of its own direction, so no two reasons contradict each other.
+        for item in &picked {
+            let reason = item.reason();
+            let claimed: Vec<&str> = reason
+                .split_once("Its style tags match the subject: ")
+                .map(|(_, tags)| tags.trim_end_matches('.').split(", ").collect())
+                .unwrap_or_default();
+            assert_eq!(claimed, item.matched_tags, "{subject:?}: {reason}");
+            assert_eq!(reason.contains("do not match the subject"), item.role == "alternative" && !lower.is_empty(), "{reason}");
+            assert_eq!(reason.starts_with("Contrast pick"), item.role == "alternative", "{reason}");
+            for word in ["No style tag matched", "Quietest", "Boldest", "of the three", "also match"] {
+                assert!(!reason.contains(word), "{reason}");
+            }
+        }
+        picked
+    }
+
+    #[test]
+    fn the_third_direction_is_a_subject_fit_only_when_it_matches_the_subject() {
+        let none: Vec<String> = Vec::new();
+        // No tag matches: described as a general alternative in JSON and markdown alike.
+        let birds = assert_third_slot_consistent(DesignMode::Read, "조류 충돌 예방", &none);
+        assert_eq!(birds[2].role, "alternative");
+        assert!(!birds[2].subject_match);
+        assert_eq!(assert_third_slot_consistent(DesignMode::Read, "", &none)[2].role, "alternative");
+        assert_eq!(assert_third_slot_consistent(DesignMode::Persuade, "   ", &none)[2].role, "alternative");
+        // A matching subject: espresso-craft matches on two tags.
+        let coffee = assert_third_slot_consistent(DesignMode::Persuade, "artisan coffee roastery", &none);
+        assert_eq!((coffee[2].archetype.id, coffee[2].role), ("espresso-craft", "subject_fit"));
+        assert_eq!(coffee[2].matched_tags, ["coffee", "roastery", "artisan"]);
+        // Korean tags match a whole eojeol, alone or with one particle; English tags need whole words.
+        assert_eq!(assert_third_slot_consistent(DesignMode::Persuade, "커피 로스터리", &none)[2].role, "subject_fit");
+        assert_eq!(assert_third_slot_consistent(DesignMode::Persuade, "커피를 볶는 집", &none)[2].role, "subject_fit");
+        assert_eq!(assert_third_slot_consistent(DesignMode::Persuade, "커피숍 오픈", &none)[2].role, "alternative");
+        assert_eq!(assert_third_slot_consistent(DesignMode::Persuade, "coffeehouses", &none)[2].role, "alternative");
+        assert_eq!(assert_third_slot_consistent(DesignMode::Persuade, "COFFEE", &none)[2].role, "subject_fit");
+        let tag_of = |id: &str| ARCHETYPES.iter().find(|a| a.id == id).expect(id);
+        for (id, subject, count) in [
+            ("terracotta-atelier", "카페인 줄이기", 0),
+            ("terracotta-atelier", "카페에서 만나요", 1),
+            ("espresso-craft", "장인어른 생신", 0),
+            ("espresso-craft", "장인의 커피", 2),
+            ("slate-workbench", "관리비 고지서", 0),
+            ("slate-workbench", "업무 관리", 2),
+            ("vermilion-zine", "Wall Street", 1),
+            ("vermilion-zine", "streetwear", 0),
+            ("espresso-craft", "coffee용 포스터", 1),
+        ] {
+            assert_eq!(subject_affinity(tag_of(id), &subject.to_lowercase()), count, "{id} / {subject}");
+        }
+        // A subject that matches only archetypes outside the mode does not make the third slot a fit.
+        assert_eq!(assert_third_slot_consistent(DesignMode::Read, "coffee roastery", &none)[2].role, "alternative");
+        assert_eq!(assert_third_slot_consistent(DesignMode::Operate, "wine gala invitation", &none)[2].role, "alternative");
+        // `recent` is history, not evidence: a matching archetype in recent still matches, an unmatched subject stays unmatched.
+        let coffee_recent = assert_third_slot_consistent(DesignMode::Persuade, "coffee", &["espresso-craft".to_owned()]);
+        assert_eq!((coffee_recent[2].archetype.id, coffee_recent[2].role), ("espresso-craft", "subject_fit"));
+        let read_ids: Vec<String> = ARCHETYPES.iter().filter(|a| a.modes.contains(&DesignMode::Read)).map(|a| a.id.to_owned()).collect();
+        assert_eq!(assert_third_slot_consistent(DesignMode::Read, "조류 충돌 예방", &read_ids)[2].role, "alternative");
+
+        // The only matching archetype of the mode already took slot 1: the third slot is not a fit.
+        let mut cases = 0;
+        for mode in [DesignMode::Persuade, DesignMode::Operate, DesignMode::Read, DesignMode::Experience] {
+            let pool: Vec<&VisualArchetype> = ARCHETYPES.iter().filter(|a| a.modes.contains(&mode)).collect();
+            let restrained: Vec<&VisualArchetype> = pool
+                .iter()
+                .copied()
+                .filter(|a| matches!(a.color_strategy, ColorStrategy::Restrained | ColorStrategy::Committed) && a.polarity == Polarity::Light)
+                .collect();
+            for only in &restrained {
+                for tag in only.tags {
+                    if pool.iter().filter(|a| subject_affinity(a, tag) > 0).count() != 1 {
+                        continue;
+                    }
+                    let recent: Vec<String> = restrained.iter().filter(|a| a.id != only.id).map(|a| a.id.to_owned()).collect();
+                    let picked = assert_third_slot_consistent(mode, tag, &recent);
+                    assert_eq!(picked[0].archetype.id, only.id, "{mode:?} {tag}");
+                    assert!(picked[0].subject_match, "{mode:?} {tag}");
+                    assert_eq!(picked[2].role, "alternative", "{mode:?} {tag}");
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases >= 4, "expected slot-1-only matches to exercise, found {cases}");
+
+        // Every tag of every archetype, in every mode, with and without history: role, flag, JSON and markdown agree.
+        for mode in [DesignMode::Persuade, DesignMode::Operate, DesignMode::Read, DesignMode::Experience] {
+            for archetype in ARCHETYPES {
+                for tag in archetype.tags {
+                    let first = assert_third_slot_consistent(mode, tag, &none);
+                    let recent: Vec<String> = first.iter().map(|d| d.archetype.id.to_owned()).collect();
+                    assert_third_slot_consistent(mode, tag, &recent);
+                    assert_third_slot_consistent(mode, &format!("{tag} 행사 포스터"), &none);
+                }
+            }
+        }
     }
 }

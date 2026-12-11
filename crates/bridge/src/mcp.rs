@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use crate::assets::{base64_encode, fetch_asset};
 use crate::catalog::{find, tools_for, Post, Scope, ToolSpec};
 use crate::client::{Client, ClientRole};
+use crate::directions::DesignMode;
 use crate::manual;
 use crate::update_notice::UpdateSlot;
 
@@ -169,28 +170,62 @@ const INTRODUCING_METHODS: &[&str] = &["artifact.create", "artifact.open", "arti
 /// Design-quality warnings attached after an apply, at most this many.
 const QUALITY_NOTE_LIMIT: usize = 20;
 
-/// Which guides this connection has delivered, which are on their way to the client, and what it knows of each artifact.
+/// One part of an artifact's guide that a response delivers. The shared rules of a guide key unlock changes to every
+/// artifact taking that key; the mode part is the guidance of one design mode within that key, so a poster and a dashboard
+/// (both `canvas`) share the rules but each mode's guidance reaches the agent once (bug 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuidePart {
+    Shared(&'static str),
+    Mode(&'static str, DesignMode),
+}
+
+/// Which guide parts this connection has delivered, which are on their way to the client, and what it knows of each artifact.
 #[derive(Default)]
 struct GuideState {
-    /// Guides whose response reached the client (or an in-process caller).
-    delivered: BTreeSet<&'static str>,
-    /// Guides put into a response that has not been written yet: changes for them are held until it is.
-    pending: BTreeSet<&'static str>,
-    /// Guides whose response is actively being written out (waited on per-key without holding `guides` across I/O, `BUG-11`).
-    writing: BTreeSet<&'static str>,
+    /// Parts whose response reached the client (or an in-process caller).
+    delivered: BTreeSet<GuidePart>,
+    /// Parts put into a response that has not been written yet: changes for a pending shared part are held until it is.
+    pending: BTreeSet<GuidePart>,
+    /// Parts whose response is actively being written out (waited on per part without holding `guides` across I/O, `BUG-11`).
+    writing: BTreeSet<GuidePart>,
     artifacts: BTreeMap<String, (ArtifactKind, String)>,
 }
 
-/// What a guide check found for one artifact.
-enum Claim {
-    /// The client has the guide.
+/// Where the shared rules of an artifact's guide are for this connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Shared {
+    /// The client has them: changes pass.
     Delivered,
-    /// Another response of this connection carries it and has not been written yet.
+    /// Another response of this connection carries them and has not been written yet.
     Pending,
-    /// This call delivers it: the text goes into its response.
-    Claimed(&'static str, String),
+    /// This call delivers them, in [`Claim::carried`].
+    Claimed,
 }
 
+/// What a guide check found for one artifact: the state of its shared rules, and the text this response carries with the
+/// parts it delivers (`None`: nothing new for this response).
+struct Claim {
+    shared: Shared,
+    carried: Option<(Vec<GuidePart>, String)>,
+}
+
+/// What the guide gate decided for one call.
+enum Gate {
+    /// The call runs; with a mode difference (and the parts it delivers) to add to its result.
+    Pass(Option<(Vec<GuidePart>, String)>),
+    /// The call is answered with this refusal and never reaches the core.
+    Refuse(Value),
+}
+
+/// How the guide text names one artifact: its title and id, or whichever is known.
+fn artifact_label(title: &str, artifact_id: Option<&str>) -> String {
+    match (title.trim(), artifact_id) {
+        ("", Some(id)) => id.to_string(),
+        (title, Some(id)) => format!("\"{title}\" ({id})"),
+        ("", None) => "this artifact".to_string(),
+        (title, None) => format!("\"{title}\""),
+    }
+}
 
 /// Records the id, kind and title of one artifact summary.
 fn learn_summary(guides: &mut GuideState, item: &Value) {
@@ -389,68 +424,80 @@ impl McpServer {
         }
     }
 
-    /// The guide state of an artifact for this connection. The key is checked first, so a delivered guide costs no text.
-    /// `force` claims the guide again even when it was delivered (an explicit `design_guide` request).
-    /// When `compact` is true (automatic injection on `artifact_create`/`open`/`inspect`/`validate` and `GUIDE_REQUIRED`),
-    /// returns the <= 4 KB compact brief instead of dumping the full reference bundle.
-    fn claim(&self, kind: ArtifactKind, title: &str, force: bool, compact: bool) -> Claim {
+    /// The compact guide (<= 4 KB) of an artifact in design `mode`, as far as this connection still needs it. The shared rules
+    /// of its guide key and the guidance of `mode` within that key are tracked apart: the first artifact of a key gets the
+    /// whole compact guide, a later one in a new mode only that mode's difference, and one in a seen mode nothing (bug 16).
+    /// A delivered part costs no text. An `explicit` request (`design_guide(artifact_id)`) claims the whole compact guide again.
+    /// `artifact` names the artifact in a mode difference, so the agent does not apply that mode to other artifacts.
+    fn claim(&self, kind: ArtifactKind, title: &str, artifact: &str, mode: DesignMode, explicit: bool) -> Claim {
         let key = manual::guide_key(kind, title);
-        {
+        let (shared_part, mode_part) = (GuidePart::Shared(key), GuidePart::Mode(key, mode));
+        let (shared, parts) = {
             let mut guides = lock(&self.guides);
-            while !force && guides.writing.contains(key) {
+            while !explicit && (guides.writing.contains(&shared_part) || guides.writing.contains(&mode_part)) {
                 guides = self.guides_cv.wait(guides).unwrap_or_else(PoisonError::into_inner);
             }
-            if !force {
-                if guides.delivered.contains(key) {
-                    return Claim::Delivered;
-                }
-                if guides.pending.contains(key) {
-                    return Claim::Pending;
-                }
-            }
-            guides.pending.insert(key);
-        }
-        let guide = if compact { manual::compact_guide_for(kind, title) } else { manual::guide_for(kind, title) };
-        Claim::Claimed(key, guide.text)
+            let shared = if explicit || !(guides.delivered.contains(&shared_part) || guides.pending.contains(&shared_part)) {
+                Shared::Claimed
+            } else if guides.delivered.contains(&shared_part) {
+                Shared::Delivered
+            } else {
+                Shared::Pending
+            };
+            let mode_known = guides.delivered.contains(&mode_part) || guides.pending.contains(&mode_part);
+            let parts = match shared {
+                Shared::Claimed => vec![shared_part, mode_part],
+                _ if mode_known => Vec::new(),
+                _ => vec![mode_part],
+            };
+            guides.pending.extend(parts.iter().copied());
+            (shared, parts)
+        };
+        let carried = match (&shared, parts.is_empty()) {
+            (_, true) => None,
+            (Shared::Claimed, false) => Some((parts, manual::compact_guide_with_mode(kind, title, mode).text)),
+            (_, false) => Some((parts, manual::compact_mode_difference(kind, title, mode, artifact))),
+        };
+        Claim { shared, carried }
     }
 
-    /// Marks the guides a response carried as delivered, once that response is written. Called by the stdio loop after the
-    /// write, and by [`McpServer::execute`] for in-process callers.
-    pub fn acknowledge(&self, keys: &[&'static str]) {
-        if keys.is_empty() {
+    /// Marks the guide parts a response carried as delivered, once that response is written. Called by the stdio loop after
+    /// the write, and by [`McpServer::execute`] for in-process callers.
+    pub fn acknowledge(&self, parts: &[GuidePart]) {
+        if parts.is_empty() {
             return;
         }
         let mut guides = lock(&self.guides);
-        for key in keys {
-            guides.pending.remove(key);
-            guides.writing.remove(key);
-            guides.delivered.insert(key);
+        for part in parts {
+            guides.pending.remove(part);
+            guides.writing.remove(part);
+            guides.delivered.insert(*part);
         }
         drop(guides);
         self.guides_cv.notify_all();
     }
 
-    /// Forgets guides whose response could not be written: the next change for them delivers the guide again.
-    pub fn release(&self, keys: &[&'static str]) {
+    /// Forgets guide parts whose response could not be written: the next change or introduction delivers them again.
+    pub fn release(&self, parts: &[GuidePart]) {
         let mut guides = lock(&self.guides);
-        for key in keys {
-            guides.pending.remove(key);
-            guides.writing.remove(key);
+        for part in parts {
+            guides.pending.remove(part);
+            guides.writing.remove(part);
         }
         drop(guides);
         self.guides_cv.notify_all();
     }
 
     /// Writes a response that carries `keys` and records them as delivered once done without holding the global
-    /// `guides` mutex across blocking I/O (`BUG-11`). Changes targeting the same guide key wait on `guides_cv` while
-    /// unrelated guide keys and artifact lookups remain unblocked.
-    pub fn write_delivering(&self, keys: &[&'static str], write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    /// `guides` mutex across blocking I/O (`BUG-11`). Changes targeting the same guide part wait on `guides_cv` while
+    /// unrelated guide parts and artifact lookups remain unblocked.
+    pub fn write_delivering(&self, keys: &[GuidePart], write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
         if keys.is_empty() {
             return write();
         }
         struct WritingGuard<'a> {
             server: &'a McpServer,
-            keys: &'a [&'static str],
+            keys: &'a [GuidePart],
             settled: bool,
         }
         impl Drop for WritingGuard<'_> {
@@ -462,9 +509,7 @@ impl McpServer {
         }
         {
             let mut guides = lock(&self.guides);
-            for key in keys {
-                guides.writing.insert(key);
-            }
+            guides.writing.extend(keys.iter().copied());
         }
         let mut guard = WritingGuard { server: self, keys, settled: false };
         let written = write();
@@ -474,7 +519,7 @@ impl McpServer {
                 guides.writing.remove(key);
                 guides.pending.remove(key);
                 if written.is_ok() {
-                    guides.delivered.insert(key);
+                    guides.delivered.insert(*key);
                 }
             }
         }
@@ -508,26 +553,41 @@ impl McpServer {
 
     /// GUIDE_REQUIRED for the first change to an artifact whose guide this connection has not delivered. The refusal carries
     /// the guide and nothing reaches the core, so the same call can be sent again unchanged. A change sent while another
-    /// response is carrying the guide is held too, with a short note. A failed artifact lookup refuses the change.
-    fn guide_refusal(&self, call: &PendingCall, delivered: &mut Vec<&'static str>) -> DltResult<Option<Value>> {
+    /// response is carrying the guide is held too, with a short note (and this artifact's mode difference when that response
+    /// is for another mode). Only the shared rules gate a change: a delivered guide key passes every artifact that takes it,
+    /// and a passing change to an artifact in a mode this connection has not delivered carries that mode's difference in its
+    /// result instead of being refused (a refusal would make the agent send the whole change set again).
+    /// A failed artifact lookup refuses the change.
+    fn guide_gate_check(&self, call: &PendingCall, delivered: &mut Vec<GuidePart>) -> DltResult<Gate> {
         if !self.guide_gate || !GUIDED_METHODS.contains(&call.tool.method) {
-            return Ok(None);
+            return Ok(Gate::Pass(None));
         }
-        let Some(artifact_id) = self.guided_target(call).map_err(lookup_failed)? else { return Ok(None) };
-        let Some((kind, title)) = self.artifact_info(&artifact_id).map_err(lookup_failed)? else { return Ok(None) };
-        let text = match self.claim(kind, &title, false, true) {
-            Claim::Delivered => return Ok(None),
-            Claim::Pending => format!(
-                "{GUIDE_REQUIRED}: nothing was applied. The design guide for {artifact_id} is in another response of this connection that you have not received yet. Read it, then send this call again."
-            ),
-            Claim::Claimed(key, guide) => {
-                delivered.push(key);
+        let Some(artifact_id) = self.guided_target(call).map_err(lookup_failed)? else { return Ok(Gate::Pass(None)) };
+        let Some((kind, title)) = self.artifact_info(&artifact_id).map_err(lookup_failed)? else { return Ok(Gate::Pass(None)) };
+        let label = artifact_label(&title, Some(&artifact_id));
+        let Claim { shared, carried } = self.claim(kind, &title, &label, crate::directions::mode_for(kind, &title), false);
+        let text = match (shared, carried) {
+            (Shared::Delivered, carried) => return Ok(Gate::Pass(carried)),
+            (Shared::Pending, carried) => {
+                let mut text = format!(
+                    "{GUIDE_REQUIRED}: nothing was applied. The design guide for {artifact_id} is in another response of this connection that you have not received yet. Read it, then send this call again."
+                );
+                if let Some((parts, difference)) = carried {
+                    delivered.extend(parts);
+                    text.push_str("\n\nThat response is for another design mode. This artifact's mode:\n\n");
+                    text.push_str(&difference);
+                }
+                text
+            }
+            (Shared::Claimed, carried) => {
+                let (parts, guide) = carried.expect("a claimed guide carries its text");
+                delivered.extend(parts);
                 format!(
                     "{GUIDE_REQUIRED}: nothing was applied. This is the first change to {artifact_id} on this connection, and its design guide had not been read. Read the guide below, plan the design by it, then send the call again (the same request_id is fine: the core never saw this call).\n\n{guide}"
                 )
             }
         };
-        Ok(Some(json!({
+        Ok(Gate::Refuse(json!({
             "content": [{ "type": "text", "text": text }],
             "structuredContent": { "code": GUIDE_REQUIRED, "message": "read the design guide, then send the call again", "artifact_id": artifact_id },
             "isError": true,
@@ -535,8 +595,9 @@ impl McpServer {
     }
 
     /// After a call: learn artifact kinds from its answer, and add the artifact's guide to the content the first time an
-    /// artifact of that guide is introduced. Lookup failures only leave the guide out: this call changed nothing.
-    fn guide_content(&self, call: &PendingCall, value: &Value, delivered: &mut Vec<&'static str>) -> Option<Value> {
+    /// artifact of that guide is introduced, or only its mode's guidance the first time an artifact of that guide comes in a
+    /// new design mode. Lookup failures only leave the guide out: this call changed nothing.
+    fn guide_content(&self, call: &PendingCall, value: &Value, delivered: &mut Vec<GuidePart>) -> Option<Value> {
         if !self.guide_gate {
             return None;
         }
@@ -563,9 +624,15 @@ impl McpServer {
                         (kind, call.arguments.get("title").and_then(Value::as_str).unwrap_or_default().to_string())
                     }
                 };
-                let Claim::Claimed(key, guide) = self.claim(kind, &title, false, true) else { return None };
-                delivered.push(key);
-                Some(json!({ "type": "text", "text": format!("Design guide for this artifact (compact; mandatory before the first change):\n\n{guide}") }))
+                let label = artifact_label(&title, artifact_id.as_deref());
+                let Claim { shared, carried } = self.claim(kind, &title, &label, crate::directions::mode_for(kind, &title), false);
+                let (parts, guide) = carried?;
+                delivered.extend(parts);
+                let lead = match shared {
+                    Shared::Claimed => "Design guide for this artifact (compact; mandatory before the first change)",
+                    Shared::Delivered | Shared::Pending => "Design mode of this artifact (mandatory before the first change)",
+                };
+                Some(json!({ "type": "text", "text": format!("{lead}:\n\n{guide}") }))
             }
             _ => None,
         }
@@ -581,7 +648,10 @@ impl McpServer {
         // token change also reports warnings of the artifacts that use it, each naming its artifact in `params.artifact_id`.
         let target = call.arguments.get("artifact_id").and_then(Value::as_str);
         let mut seen = BTreeSet::new();
-        let mut entries: Vec<(designllm_quality::QualitySeverity, String)> = receipt
+        // Template fields left empty (`TEXT_PLACEHOLDER` with `params.fields`, bug 10) are summed up in one line outside the
+        // fix list and the limit: only the user's content fills them, and the export gate is what blocks.
+        let mut empty_fields: BTreeSet<String> = BTreeSet::new();
+        let mut entries: Vec<(designllm_quality::QualitySeverity, String, Option<String>)> = receipt
             .get("diagnostics")
             .and_then(Value::as_array)?
             .iter()
@@ -602,23 +672,115 @@ impl McpServer {
                     .and_then(designllm_quality::QualitySeverity::parse)
                     .unwrap_or_else(|| designllm_quality::default_severity(code, &params));
                 let sev_label = severity.as_str();
-                let line = match d.pointer("/params/artifact_id").and_then(Value::as_str).filter(|owner| Some(*owner) != target) {
-                    Some(owner) => format!("- [{sev_label}] {code} on {node} in artifact {owner}: {message}"),
-                    None => format!("- [{sev_label}] {code} on {node}: {message}"),
+                if code == designllm_quality::TEXT_PLACEHOLDER && params.contains_key("fields") {
+                    match d.pointer("/params/artifact_id").and_then(Value::as_str).filter(|owner| Some(*owner) != target) {
+                        Some(owner) => empty_fields.insert(format!("{node} (artifact {owner})")),
+                        None => empty_fields.insert(node.to_owned()),
+                    };
+                    return None;
+                }
+                // The node of a warning in the changed artifact, for the page split below; a warning of another artifact
+                // (shared token) or without a node has no page here and stays in the fix list.
+                let (line, own_node) = match d.pointer("/params/artifact_id").and_then(Value::as_str).filter(|owner| Some(*owner) != target) {
+                    Some(owner) => (format!("- [{sev_label}] {code} on {node} in artifact {owner}: {message}"), None),
+                    None => (format!("- [{sev_label}] {code} on {node}: {message}"), d.get("node_id").and_then(Value::as_str).map(str::to_owned)),
                 };
-                seen.insert(line.clone()).then_some((severity, line))
+                seen.insert(line.clone()).then_some((severity, line, own_node))
             })
             .collect();
-        if entries.is_empty() {
+        if entries.is_empty() && empty_fields.is_empty() {
             return None;
         }
-        entries.sort_by_key(|(severity, _)| *severity);
-        let warnings: Vec<String> = entries.into_iter().take(QUALITY_NOTE_LIMIT).map(|(_, line)| line).collect();
+        // Bug 14 review: a change fixes the warnings of the pages it touched. Warnings on other pages (a typo fixed on slide 3
+        // of a 20-slide deck) are summed up in one line to report, not listed to rework. Errors stay listed: they block export.
+        let untouched = target.map_or_else(BTreeMap::new, |artifact_id| self.untouched_pages(artifact_id, receipt, &entries));
+        let mut elsewhere = 0usize;
+        let mut elsewhere_pages: BTreeSet<usize> = BTreeSet::new();
+        entries.retain(|(severity, _, node)| {
+            match node.as_deref().and_then(|node| untouched.get(node)) {
+                Some(page) if *severity != designllm_quality::QualitySeverity::Error => {
+                    elsewhere += 1;
+                    elsewhere_pages.insert(*page);
+                    false
+                }
+                _ => true,
+            }
+        });
+        entries.sort_by_key(|(severity, _, _)| *severity);
+        let warnings: Vec<String> = entries.into_iter().take(QUALITY_NOTE_LIMIT).map(|(_, line, _)| line).collect();
         let revision = receipt.get("revision").map_or_else(String::new, |revision| format!(" (revision {revision})"));
-        Some(json!({ "type": "text", "text": format!(
-            "Design-quality warnings after this change{revision} (ordered error -> warning -> advisory; fix each one the user did not explicitly ask for, then apply again):\n{}",
-            warnings.join("\n")
-        ) }))
+        let mut parts = Vec::new();
+        if !warnings.is_empty() {
+            parts.push(format!(
+                "Design-quality warnings after this change{revision} (ordered error -> warning -> advisory; fix each one the user did not explicitly ask for, then apply again):\n{}",
+                warnings.join("\n")
+            ));
+        }
+        if elsewhere > 0 {
+            let pages: Vec<String> = elsewhere_pages.iter().map(|page| page.to_string()).collect();
+            parts.push(format!(
+                "{elsewhere} design-quality warning(s) on pages this change did not touch (page_index {}): report them, do not rework them unless the user asks.",
+                pages.join(", ")
+            ));
+        }
+        if !empty_fields.is_empty() {
+            parts.push(format!(
+                "{} template field node(s) still empty{revision}: {}. Fill them with the user's content or delete them before export; do not invent content.",
+                empty_fields.len(),
+                empty_fields.into_iter().collect::<Vec<_>>().join(", ")
+            ));
+        }
+        Some(json!({ "type": "text", "text": parts.join("\n") }))
+    }
+
+    /// The page index of each warned node of `artifact_id` that lies on a page the change did not touch (bug 14 review).
+    /// Empty, so every warning stays in the fix list, when the receipt names no changed ids, when no warned node lies outside
+    /// them, when the artifact is not a Canvas or deck, when the committed revision cannot be read, or when a changed id is on
+    /// no page (a theme or token change reaches every page).
+    fn untouched_pages(
+        &self,
+        artifact_id: &str,
+        receipt: &Value,
+        entries: &[(designllm_quality::QualitySeverity, String, Option<String>)],
+    ) -> BTreeMap<String, usize> {
+        let changed: BTreeSet<&str> = receipt.get("changed_ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+        let outside = entries.iter().filter_map(|(_, _, node)| node.as_deref()).any(|node| !changed.contains(node));
+        if changed.is_empty() || !outside {
+            return BTreeMap::new();
+        }
+        if !matches!(self.artifact_info(artifact_id), Ok(Some((ArtifactKind::Slides | ArtifactKind::Canvas, _)))) {
+            return BTreeMap::new();
+        }
+        let mut params = json!({ "artifact_id": artifact_id });
+        if let Some(revision) = receipt.get("revision").filter(|revision| revision.is_u64()) {
+            params["revision"] = revision.clone();
+        }
+        let Ok(view) = self.backend.call("artifact.inspect", params) else { return BTreeMap::new() };
+        let Some(pages) = view.pointer("/body/document/pages").and_then(Value::as_array) else { return BTreeMap::new() };
+        fn walk(nodes: &[Value], page: usize, out: &mut BTreeMap<String, usize>) {
+            for node in nodes {
+                if let Some(id) = node.get("id").and_then(Value::as_str) {
+                    out.insert(id.to_owned(), page);
+                }
+                walk(node.get("children").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), page, out);
+            }
+        }
+        let mut page_of = BTreeMap::new();
+        for (index, page) in pages.iter().enumerate() {
+            if let Some(id) = page.get("id").and_then(Value::as_str) {
+                page_of.insert(id.to_owned(), index);
+            }
+            walk(page.get("nodes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), index, &mut page_of);
+        }
+        let mut touched = BTreeSet::new();
+        for id in &changed {
+            match page_of.get(*id) {
+                Some(page) => touched.insert(*page),
+                None => return BTreeMap::new(),
+            };
+        }
+        page_of.retain(|_, page| !touched.contains(page));
+        page_of
     }
 
     /// Parses one line and routes it.
@@ -780,7 +942,7 @@ impl McpServer {
                     "title": "DesignLLMTool",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect with render_get before export.",
+                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect pages with render_get before export (WebCode, XLSX and XLSM have no pages: check their source or cells).",
             }),
         ))
     }
@@ -840,7 +1002,7 @@ impl McpServer {
 
     /// [`McpServer::execute`] without marking the guides delivered: the caller does so with [`McpServer::acknowledge`]
     /// once the result has been written to the client.
-    pub fn execute_unacknowledged(&self, call: &PendingCall) -> (Value, Vec<&'static str>) {
+    pub fn execute_unacknowledged(&self, call: &PendingCall) -> (Value, Vec<GuidePart>) {
         let _permit = self.permits.acquire();
         let mut delivered = Vec::new();
         // A panic in one call becomes that call's error result: the client still gets its reply, the worker thread stays
@@ -881,7 +1043,7 @@ impl McpServer {
     /// page by `topic`, or the index with the shared workflow. Answered here from the built-in manual.
     /// Only the artifact-bound answer unlocks changes, to that artifact and to every artifact that takes the same guide (the
     /// guide key: same text): a topic page alone is reference reading.
-    fn run_guide(&self, call: &PendingCall, delivered: &mut Vec<&'static str>) -> DltResult<Value> {
+    fn run_guide(&self, call: &PendingCall, delivered: &mut Vec<GuidePart>) -> DltResult<Value> {
         let topic = text_argument(&call.arguments, "topic")?;
         let mode_arg = text_argument(&call.arguments, "mode")?;
         let parsed_mode = match mode_arg {
@@ -953,10 +1115,15 @@ impl McpServer {
             record_recent_ids(&picked_ids);
 
             if let (Some(id), Some((kind, title))) = (artifact_id, artifact_info) {
-                let Claim::Claimed(key, mut text) = self.claim(kind, &title, true, true) else { unreachable!("a forced claim always claims") };
-                delivered.push(key);
+                // The guide text names the same mode as the directions and `structuredContent.mode`.
+                let Claim { carried: Some((parts, mut text)), .. } = self.claim(kind, &title, "", mode, true) else {
+                    unreachable!("an explicit claim always carries the guide")
+                };
+                let key = manual::guide_key(kind, &title);
+                delivered.extend(parts);
                 text.push_str("\n\n");
-                text.push_str(&dir_text);
+                // A deck gets its own next step instead of "three previews, then build the rest" (bug 14 review).
+                text.push_str(&manual::slides_directions(kind, mode, dir_text));
                 let mut structured = payload;
                 structured["artifact_id"] = json!(id);
                 structured["guide"] = json!(key);
@@ -986,26 +1153,30 @@ impl McpServer {
             let (kind, title) = self
                 .artifact_info(artifact_id)?
                 .ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("artifact {artifact_id} is not in this workspace")))?;
-            let (key, mut text) = if let Some(stage) = parsed_stage {
-                let key = manual::guide_key(kind, &title);
-                {
-                    lock(&self.guides).pending.insert(key);
-                }
+            // An explicit `mode` sets the guide text's mode too, so the text and `structuredContent.mode` agree.
+            let mode = parsed_mode.unwrap_or_else(|| crate::directions::mode_for(kind, &title));
+            let key = manual::guide_key(kind, &title);
+            let mut text = if let Some(stage) = parsed_stage {
+                // A stage guide states the mode's guidance and unlocks the key like the compact guide.
+                let parts = [GuidePart::Shared(key), GuidePart::Mode(key, mode)];
+                lock(&self.guides).pending.extend(parts);
+                delivered.extend(parts);
                 let recent = merged_recent(&explicit_recent);
                 let (guide, picked_ids) = manual::guide_for_stage_with_picks(kind, &title, parsed_mode, stage, &recent);
                 record_recent_ids(&picked_ids);
-                (guide.key, guide.text)
+                guide.text
             } else {
                 // Default `design_guide(artifact_id)` returns the compact guide + stage/topic pointers (`MCP-02`).
-                let Claim::Claimed(key, text) = self.claim(kind, &title, true, true) else { unreachable!("a forced claim always claims") };
-                (key, text)
+                let Claim { carried: Some((parts, text)), .. } = self.claim(kind, &title, "", mode, true) else {
+                    unreachable!("an explicit claim always carries the guide")
+                };
+                delivered.extend(parts);
+                text
             };
-            delivered.push(key);
             if let Some(extra) = topic_text {
                 text.push_str("\n\n");
                 text.push_str(&extra);
             }
-            let mode = parsed_mode.unwrap_or_else(|| crate::directions::mode_for(kind, &title));
             let mut structured = json!({ "artifact_id": artifact_id, "guide": key, "mode": mode.as_str(), "topic": topic });
             if let Some(stage) = stage_arg {
                 structured["stage"] = json!(stage);
@@ -1308,12 +1479,35 @@ impl McpServer {
         (rendered, render_required, rendered_pages, error_codes, warnings)
     }
 
-    fn run(&self, call: &PendingCall, delivered: &mut Vec<&'static str>) -> DltResult<Value> {
+    fn run(&self, call: &PendingCall, delivered: &mut Vec<GuidePart>) -> DltResult<Value> {
         // An operation hidden from MCP sessions is refused before the core is asked (operation_exposure).
         if let Some(refusal) = crate::operation_exposure::refusal(call.tool.method, &call.arguments) { return Err(refusal); }
         // The host refuses this too (non-gui connections); kept because a server over an in-process backend has no host.
         if let Some(refusal) = crate::review_gate::agent_refusal(call.tool.method, &call.arguments) { return Err(refusal); }
-        if let Some(refusal) = self.guide_refusal(call, delivered)? { return Ok(refusal); }
+        let difference = match self.guide_gate_check(call, delivered)? {
+            Gate::Refuse(refusal) => return Ok(refusal),
+            Gate::Pass(difference) => difference,
+        };
+        let Some((parts, difference)) = difference else { return self.run_passed(call, delivered) };
+        // Listed before the call runs, so a panic releases the claimed mode part with the rest.
+        delivered.extend(parts.iter().copied());
+        // The answer, a success or a failure, carries the mode difference the gate claimed for it.
+        let mut result = self.run_passed(call, delivered).unwrap_or_else(|error| tool_failure(&error));
+        match result.get_mut("content").and_then(Value::as_array_mut) {
+            Some(content) => content.push(json!({
+                "type": "text",
+                "text": format!("Design mode of this artifact (new on this connection; check this change against it and follow it in the next ones):\n\n{difference}"),
+            })),
+            None => {
+                self.release(&parts);
+                delivered.retain(|part| !parts.contains(part));
+            }
+        }
+        Ok(result)
+    }
+
+    /// [`McpServer::run`] once the guide gate let the call through.
+    fn run_passed(&self, call: &PendingCall, delivered: &mut Vec<GuidePart>) -> DltResult<Value> {
         match call.tool.post {
             Post::Guide => self.run_guide(call, delivered),
             Post::Waive => self.run_waive(call),
@@ -1464,13 +1658,30 @@ impl McpServer {
                         }
                     }
                 }
-                let content = inline_preview(self.backend.as_ref(), &value, "preview", "render preview")?;
+                let (content, image_error) = inline_preview(self.backend.as_ref(), &value, "preview", "render preview")?;
+                note_image_error(&mut value, image_error);
                 let summary = summary_of(&value, RENDER_SUMMARY_KEYS);
                 Ok(tool_success_with_summary(value, summary, content))
             }
+            Post::ProposalPreview => {
+                // The candidate of an unapplied proposal: its image is shown, but `rendered_revisions` is left alone, so a
+                // proposal rendered on the current revision never satisfies the strict export gate for the real artifact.
+                // The core has already rendered (and may have just marked the proposal `conflict`), so an image that cannot be
+                // read is reported in `image_error` beside the status instead of failing the call.
+                let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
+                let snapshot = value.get("preview").cloned().unwrap_or(Value::Null);
+                let (content, image_error) = match inline_preview(self.backend.as_ref(), &snapshot, "preview", "proposal preview") {
+                    Ok(inlined) => inlined,
+                    Err(error) => (Vec::new(), Some(image_error_of(&error))),
+                };
+                note_image_error(&mut value, image_error);
+                let summary = proposal_preview_summary(&value);
+                Ok(tool_success_with_summary(value, summary, content))
+            }
             Post::TemplatePreview => {
-                let value = self.backend.call(call.tool.method, call.arguments.clone())?;
-                let content = inline_preview(self.backend.as_ref(), &value, "asset", "template preview")?;
+                let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
+                let (content, image_error) = inline_preview(self.backend.as_ref(), &value, "asset", "template preview")?;
+                note_image_error(&mut value, image_error);
                 let summary = summary_of(&value, TEMPLATE_SUMMARY_KEYS);
                 Ok(tool_success_with_summary(value, summary, content))
             }
@@ -1502,9 +1713,9 @@ impl McpServer {
 }
 
 /// Text summary keys of a `render.get` snapshot: its id is what the other `render_*` queries take.
-const RENDER_SUMMARY_KEYS: &[&str] = &["id", "artifact_id", "revision", "preview", "quality_metrics"];
+const RENDER_SUMMARY_KEYS: &[&str] = &["id", "artifact_id", "revision", "preview", "quality_metrics", "image_error"];
 /// Text summary keys of a template preview.
-const TEMPLATE_SUMMARY_KEYS: &[&str] = &["kind", "template", "preset", "dpi", "asset", "page_size"];
+const TEMPLATE_SUMMARY_KEYS: &[&str] = &["kind", "template", "preset", "dpi", "asset", "page_size", "image_error"];
 
 /// The fields of `value` named in `keys` (those present), as the text block of a tool result.
 fn summary_of(value: &Value, keys: &[&str]) -> Value {
@@ -1513,13 +1724,82 @@ fn summary_of(value: &Value, keys: &[&str]) -> Value {
     Value::Object(summary)
 }
 
+/// Text summary of a `proposal.preview` result, a subset of `structuredContent` with the same paths: the proposal id and
+/// status, and of the `preview` snapshot only the artifact, the base revision it was rendered on, and the image reference
+/// (`preview.preview.sha256` for `asset_read`). The change set and the scene stay in `structuredContent` only.
+fn proposal_preview_summary(value: &Value) -> Value {
+    let top = |key: &str| value.get(key).cloned().unwrap_or(Value::Null);
+    let snapshot = value.get("preview").filter(|s| !s.is_null()).map(|snapshot| {
+        let field = |key: &str| snapshot.get(key).cloned().unwrap_or(Value::Null);
+        json!({ "artifact_id": field("artifact_id"), "revision": field("revision"), "preview": field("preview") })
+    });
+    let mut summary = json!({ "id": top("id"), "status": top("status"), "preview": snapshot });
+    if let Some(error) = value.get("image_error") {
+        summary["image_error"] = error.clone();
+    }
+    summary
+}
+
+/// Largest side, in pixels, of a preview image returned inline: model APIs refuse much larger images (a 1200 dpi landing page
+/// is about 18,000 px wide).
+const INLINE_IMAGE_MAX_SIDE: u32 = 8_000;
+/// `image_error` code of a preview left out because of its byte size or pixel size.
+const IMAGE_TOO_LARGE: &str = "IMAGE_TOO_LARGE";
+
 /// The image asset that `value[field]` references, fetched and returned as an inline image block (none when the field
-/// is absent or null, or the type is not an inline image type).
-fn inline_preview(backend: &dyn ToolBackend, value: &Value, field: &str, what: &str) -> DltResult<Vec<Value>> {
-    let Some(asset) = value.get(field).filter(|a| !a.is_null()) else { return Ok(Vec::new()) };
+/// is absent or null, or the type is not an inline image type). A preview over the inline byte limit or over
+/// [`INLINE_IMAGE_MAX_SIDE`] pixels on a side is not inlined: the second value is the `image_error` note for the result,
+/// and the reference stays for `asset_read`. A missing hash, a missing or corrupted asset is an error.
+fn inline_preview(backend: &dyn ToolBackend, value: &Value, field: &str, what: &str) -> DltResult<(Vec<Value>, Option<Value>)> {
+    let Some(asset) = value.get(field).filter(|a| !a.is_null()) else { return Ok((Vec::new(), None)) };
     let sha = asset.get("sha256").and_then(Value::as_str).ok_or_else(|| DltError::invalid(format!("{what} has no sha256")))?;
-    let fetched = fetch_asset(backend, sha, INLINE_IMAGE_LIMIT)?;
-    Ok(image_block(&fetched.bytes, &fetched.mime).into_iter().collect())
+    let too_many_bytes = |bytes: u64| {
+        let message = format!(
+            "the {what} image is {bytes} bytes, over the inline limit of {INLINE_IMAGE_LIMIT} bytes (asset_read has the same limit); request a lower profile.dpi"
+        );
+        Ok((Vec::new(), Some(json!({ "code": IMAGE_TOO_LARGE, "message": message }))))
+    };
+    if let Some(bytes) = asset.get("bytes").and_then(Value::as_u64).filter(|bytes| *bytes > INLINE_IMAGE_LIMIT) {
+        return too_many_bytes(bytes);
+    }
+    let fetched = match fetch_asset(backend, sha, INLINE_IMAGE_LIMIT) {
+        Ok(fetched) => fetched,
+        // The reference understated the size: the store's own size is over the limit.
+        Err(error) if error.code == ErrorCode::InvalidArgument && error.message.contains("inline limit") => {
+            return too_many_bytes(asset.get("bytes").and_then(Value::as_u64).unwrap_or(INLINE_IMAGE_LIMIT + 1));
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some((width, height)) = png_size(&fetched.bytes).filter(|(w, h)| *w > INLINE_IMAGE_MAX_SIDE || *h > INLINE_IMAGE_MAX_SIDE) {
+        let message = format!(
+            "the {what} image is {width}×{height} px, over the inline limit of {INLINE_IMAGE_MAX_SIDE} px per side; request a lower profile.dpi"
+        );
+        return Ok((Vec::new(), Some(json!({ "code": IMAGE_TOO_LARGE, "message": message }))));
+    }
+    Ok((image_block(&fetched.bytes, &fetched.mime).into_iter().collect(), None))
+}
+
+/// Width and height from a PNG's IHDR chunk (None for anything that is not a PNG).
+fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.len() < 24 || !bytes.starts_with(SIGNATURE) || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let be = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+    Some((be(16), be(20)))
+}
+
+/// An image read failure as an `image_error` note: the error's code and message.
+fn image_error_of(error: &DltError) -> Value {
+    let code = serde_json::to_value(&error.code).unwrap_or(Value::Null);
+    json!({ "code": code, "message": error.message })
+}
+
+/// Writes `image_error` into an object result (a preview that was not inlined), so structured clients see it too.
+fn note_image_error(value: &mut Value, image_error: Option<Value>) {
+    if let (Some(error), Some(object)) = (image_error, value.as_object_mut()) {
+        object.insert("image_error".to_owned(), error);
+    }
 }
 
 /// A GUI run is pending while it is queued or delivered.
@@ -1711,7 +1991,7 @@ pub fn serve_stdio<R: BufRead, W: Write + Send + 'static>(mut input: R, output: 
                 let Ok(call) = next else { break };
                 let (result, delivered) = server.execute_unacknowledged(&call);
                 // A guide counts as delivered once its response is on its way to the client; until then, changes for
-                // that artifact on other workers are held (`Claim::Pending`).
+                // that artifact on other workers are held (`Shared::Pending`).
                 let _ = server.write_delivering(&delivered, || {
                     write_message(&out, &json!({ "jsonrpc": "2.0", "id": call.id, "result": result }))
                 });
@@ -1812,7 +2092,9 @@ mod tests {
             self.calls.lock().unwrap().push((method.to_string(), params.clone()));
             if method == "asset.read" {
                 let sha = params["sha256"].as_str().unwrap();
-                let (_, bytes) = self.assets.iter().find(|(h, _)| h == sha).expect("asset present");
+                let Some((_, bytes)) = self.assets.iter().find(|(h, _)| h == sha) else {
+                    return Err(DltError::new(ErrorCode::NotFound, format!("asset {sha} is not in the store")));
+                };
                 let offset = params["offset"].as_u64().unwrap() as usize;
                 let max = (params["max_bytes"].as_u64().unwrap() as usize).min(ASSET_CHUNK_BYTES as usize);
                 let end = (offset + max).min(bytes.len());
@@ -2049,6 +2331,268 @@ mod tests {
         assert_eq!(result["structuredContent"]["revision"], 3);
     }
 
+    /// A `proposal.preview` answer of proposal `p1` for canvas `a1`: its change set and scene carry markers that must never
+    /// reach the text block. `image` is the snapshot's `preview` asset reference.
+    fn proposal_answer(status: &str, base_revision: u64, image: Value) -> Value {
+        json!({
+            "id": "p1",
+            "status": status,
+            "change_set": {"request_id":"00000000-0000-4000-8000-000000000009","actor":"agent","workspace_id":"w","artifact_id":"a1",
+                "base_revision": base_revision, "allowed_intents":["content"],
+                "operations":[{"op":"set_text","node_id":"hero.title","text":"OPERATION_MARKER"}]},
+            "preview": {
+                "id": "snap-1", "artifact_id": "a1", "revision": base_revision,
+                "profile": {"dpi":72,"zoom_milli":1000,"quality":"draft"},
+                "scene": {"pages":[{"page_index":0,"nodes":[{"id":"hero.title","text":"SCENE_MARKER"}]}],
+                    "metadata":{"proposal_id":"p1","candidate":true,"base_revision":base_revision}},
+                "preview": image,
+                "preview_transform": null,
+            },
+        })
+    }
+
+    fn png_ref(bytes: &[u8]) -> Value {
+        json!({"sha256": sha256(bytes), "mime": "image/png", "bytes": bytes.len()})
+    }
+
+    /// The text blocks of a tool result, joined.
+    fn text_of(result: &Value) -> String {
+        result["content"].as_array().unwrap().iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap()).collect()
+    }
+
+    /// No change set, scene, or image body in the text a text-only client reads.
+    fn assert_no_bulk_text(result: &Value, png: &[u8]) {
+        let text = text_of(result);
+        for marker in ["operations", "OPERATION_MARKER", "scene", "SCENE_MARKER", "change_set"] {
+            assert!(!text.contains(marker), "text block leaks {marker}: {text}");
+        }
+        assert!(png.is_empty() || !text.contains(&base64_encode(png)), "text block carries the PNG body: {text}");
+    }
+
+    /// `bugs/proposal-preview-text-size.md`: one call returns the candidate image and a short status; the text block has no
+    /// change set, scene, or PNG body, and structured clients still get the whole proposal.
+    #[test]
+    fn proposal_preview_returns_the_candidate_image_and_a_short_status() {
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 7, 7, 7];
+        let answer = proposal_answer("validated", 3, png_ref(&png));
+        let fake = Fake { assets: vec![(sha256(&png), png.clone())], ..Default::default() };
+        fake.answers.lock().unwrap().push_back(Ok(answer.clone()));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1","page_index":0}));
+        assert_eq!(result["isError"], false, "{result}");
+        let content = result["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "summary and image only: {result}");
+        let summary: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary, json!({"id":"p1","status":"validated","preview":{"artifact_id":"a1","revision":3,"preview":png_ref(&png)}}));
+        assert_eq!(summary.pointer("/preview/preview"), result["structuredContent"].pointer("/preview/preview"), "one path for both");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["mimeType"], "image/png");
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(content[1]["data"].as_str().unwrap()).unwrap(), png);
+        assert_no_bulk_text(&result, &png);
+        assert_eq!(result["structuredContent"], answer, "structured clients still read the change set and the scene");
+        let reads: Vec<Value> = fake.calls.lock().unwrap().iter().filter(|(m, _)| m == "asset.read").map(|(_, p)| p["sha256"].clone()).collect();
+        assert!(!reads.is_empty() && reads.iter().all(|sha| *sha == json!(sha256(&png))), "{reads:?}");
+    }
+
+    /// A proposal whose artifact moved on is answered with its `conflict` status and the image of its own base revision.
+    #[test]
+    fn proposal_preview_of_a_stale_proposal_reports_conflict_with_the_image() {
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 9];
+        let fake = Fake { assets: vec![(sha256(&png), png.clone())], ..Default::default() };
+        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("conflict", 2, png_ref(&png))));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1"}));
+        assert_eq!(result["isError"], false, "{result}");
+        let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["status"], "conflict");
+        assert_eq!(summary["preview"]["revision"], 2);
+        assert!(result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"));
+        assert_no_bulk_text(&result, &png);
+    }
+
+    /// A page with no raster preview (or an answer without a snapshot) is a summary without an image, not an error.
+    #[test]
+    fn proposal_preview_without_an_image_returns_only_the_summary() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, Value::Null)));
+        let mut no_snapshot = proposal_answer("validated", 3, Value::Null);
+        no_snapshot["preview"] = Value::Null;
+        fake.answers.lock().unwrap().push_back(Ok(no_snapshot));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        for _ in 0..2 {
+            let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1"}));
+            assert_eq!(result["isError"], false, "{result}");
+            assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
+            let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["id"], "p1");
+            assert!(summary.pointer("/preview/preview").is_none_or(Value::is_null), "{summary}");
+            assert!(summary.get("image_error").is_none(), "{summary}");
+            assert_no_bulk_text(&result, &[]);
+        }
+        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "asset.read"));
+    }
+
+    /// The core has rendered, so an image that cannot be inlined (missing hash, asset evicted, corrupted bytes, too many
+    /// bytes declared or found) is an `image_error` beside the proposal status, not a failed call. A core refusal (unknown
+    /// proposal, page out of range) stays an error. No text, success or error, carries the change set or the scene.
+    #[test]
+    fn proposal_preview_image_failures_keep_the_status_and_core_failures_are_errors() {
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1];
+        let other: Vec<u8> = vec![0x89, b'P', b'N', b'G', 2];
+        let huge = vec![0u8; INLINE_IMAGE_LIMIT as usize + 1];
+        let understated = json!({"sha256": sha256(&huge), "mime": "image/png", "bytes": 5});
+        let image_cases: Vec<(&str, Vec<(String, Vec<u8>)>, Value, &str, &str)> = vec![
+            ("missing hash", vec![], json!({"mime":"image/png","bytes":5}), "INVALID_ARGUMENT", "has no sha256"),
+            ("evicted", vec![], png_ref(&png), "NOT_FOUND", "not in the store"),
+            // The store answers bytes that do not hash to the reference.
+            ("corrupted", vec![(sha256(&png), other.clone())], png_ref(&png), "INTEGRITY_ERROR", "sha256"),
+            ("oversized", vec![(sha256(&huge), huge.clone())], png_ref(&huge), IMAGE_TOO_LARGE, "request a lower profile.dpi"),
+            ("understated size", vec![(sha256(&huge), huge.clone())], understated, IMAGE_TOO_LARGE, "request a lower profile.dpi"),
+        ];
+        for (name, assets, image, code, message) in image_cases {
+            let fake = Fake { assets, ..Default::default() };
+            fake.answers.lock().unwrap().push_back(Ok(proposal_answer("conflict", 2, image.clone())));
+            let (_fake, s) = server_with(fake, Scope::Workspace);
+            ready(&s);
+            let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1","page_index":0}));
+            assert_eq!(result["isError"], false, "{name}: {result}");
+            assert!(!result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{name}: {result}");
+            let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["status"], "conflict", "{name}: the status survives");
+            assert_eq!(summary["preview"]["preview"], image, "{name}: the reference stays");
+            assert_eq!(summary["image_error"]["code"], code, "{name}: {summary}");
+            assert!(summary["image_error"]["message"].as_str().unwrap().contains(message), "{name}: {summary}");
+            assert_eq!(result["structuredContent"]["image_error"], summary["image_error"], "{name}");
+            if code == IMAGE_TOO_LARGE {
+                assert!(!summary["image_error"]["message"].as_str().unwrap().contains("read it"), "{name}: asset_read is no remedy");
+            }
+            assert_no_bulk_text(&result, &png);
+        }
+        let core_cases: Vec<(&str, DltError, &str)> = vec![
+            ("unknown proposal", DltError::new(ErrorCode::NotFound, "proposal p9 not found"), "NOT_FOUND: proposal p9 not found"),
+            ("page out of range", DltError::invalid("page 9 is out of range"), "INVALID_ARGUMENT: page 9 is out of range"),
+        ];
+        for (name, error, expected) in core_cases {
+            let fake = Fake::default();
+            fake.answers.lock().unwrap().push_back(Err(error));
+            let (_fake, s) = server_with(fake, Scope::Workspace);
+            ready(&s);
+            let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p9","page_index":9}));
+            assert_eq!(result["isError"], true, "{name}: {result}");
+            assert!(text_of(&result).contains(expected), "{name}: {result}");
+            assert_no_bulk_text(&result, &png);
+        }
+    }
+
+    /// A PNG of `width` x `height` px as far as its header says (signature and IHDR; the rest is filler).
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 1, 2, 3, 4]);
+        bytes
+    }
+
+    /// An image over 8,000 px on a side is not inlined by render_get or proposal_preview: the result says its size and
+    /// asks for a lower dpi, and keeps the reference. 8,000 px itself is inlined.
+    #[test]
+    fn previews_over_the_pixel_limit_are_not_inlined() {
+        let wide = png_header(18_000, 20_000);
+        let edge = png_header(INLINE_IMAGE_MAX_SIDE, INLINE_IMAGE_MAX_SIDE);
+        let assets = vec![(sha256(&wide), wide.clone()), (sha256(&edge), edge.clone())];
+        let fake = Fake { assets, ..Default::default() };
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision": 3, "preview": png_ref(&wide)})));
+        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, png_ref(&wide))));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision": 3, "preview": png_ref(&edge)})));
+        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, png_ref(&edge))));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let render = json!({"artifact_id":"a","expected_revision":3});
+        let proposal = json!({"proposal_id":"p1"});
+        for (tool, args) in [("render_get", &render), ("proposal_preview", &proposal)] {
+            let result = run_tool(&s, tool, args.clone());
+            assert_eq!(result["isError"], false, "{tool}: {result}");
+            assert!(!result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{tool}: {result}");
+            let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(summary["image_error"]["code"], IMAGE_TOO_LARGE, "{tool}: {summary}");
+            let message = summary["image_error"]["message"].as_str().unwrap();
+            assert!(message.contains("18000×20000 px") && message.contains("request a lower profile.dpi"), "{tool}: {message}");
+            assert_eq!(result["structuredContent"]["image_error"], summary["image_error"]);
+            let reference = summary.get("preview").and_then(|p| p.get("preview").or(Some(p))).unwrap();
+            assert_eq!(reference["sha256"], json!(sha256(&wide)), "{tool}: the reference stays");
+        }
+        for (tool, args) in [("render_get", &render), ("proposal_preview", &proposal)] {
+            let result = run_tool(&s, tool, args.clone());
+            assert!(result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{tool}: {result}");
+            assert!(result["structuredContent"].get("image_error").is_none(), "{tool}: {result}");
+        }
+    }
+
+    /// render_get over the byte limit: the result (already counted as rendered, as before) names the size and asks for a
+    /// lower dpi instead of an INVALID_ARGUMENT that blames valid arguments. A missing asset is still an error.
+    #[test]
+    fn render_get_over_the_byte_limit_says_so_and_a_missing_asset_is_an_error() {
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 4];
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision": 3, "preview": {"sha256": "e".repeat(64), "mime": "image/png", "bytes": INLINE_IMAGE_LIMIT + 1}})));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision": 3, "preview": png_ref(&png)})));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let render = json!({"artifact_id":"a","expected_revision":3});
+        let big = run_tool(&s, "render_get", render.clone());
+        assert_eq!(big["isError"], false, "{big}");
+        assert_eq!(big["structuredContent"]["image_error"]["code"], IMAGE_TOO_LARGE);
+        assert!(text_of(&big).contains("request a lower profile.dpi"), "{big}");
+        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "asset.read"), "a declared oversize is not read");
+        let missing = run_tool(&s, "render_get", render);
+        assert_eq!(missing["isError"], true, "{missing}");
+        assert!(text_of(&missing).starts_with("NOT_FOUND"), "{missing}");
+    }
+
+    /// Previewing an unapplied proposal rendered on the current revision is not a render of the artifact: strict export of
+    /// the original still needs render_get, on the connection that previewed and on another one that only previewed. After
+    /// the proposal is applied, the new revision needs its own render_get too.
+    #[test]
+    fn proposal_preview_never_counts_as_rendering_the_artifact_for_strict_export() {
+        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 3];
+        let fake = Arc::new(Fake { assets: vec![(sha256(&png), png.clone())], ..Default::default() });
+        let dir = waiver_dir("strict-proposal-preview");
+        let a = strict_connection(&fake, &dir).without_guide_gate();
+        let b = strict_connection(&fake, &dir);
+        for server in [&a, &b] {
+            fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, png_ref(&png))));
+            let previewed = run_tool(server, "proposal_preview", json!({"proposal_id":"p1","page_index":0}));
+            assert_eq!(previewed["isError"], false, "{previewed}");
+            fake.answers.lock().unwrap().push_back(validated(3, false));
+            let blocked = export_a1(server, 3, "req-after-preview");
+            assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{blocked}");
+            assert_eq!(blocked["structuredContent"]["rendered"], false);
+            assert_eq!(blocked["structuredContent"]["rendered_pages"], json!([]));
+        }
+        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "artifact.export"), "nothing was exported");
+
+        // Preview, apply, export: revision 4 is the applied proposal, and only its own render_get unlocks the export.
+        fake.answers.lock().unwrap().push_back(Ok(json!({"artifact_id":"a1","revision":4,"diagnostics":[]})));
+        let applied = run_tool(&a, "proposal_apply", json!({"proposal_id":"p1"}));
+        assert_eq!(applied["isError"], false, "{applied}");
+        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("applied", 3, png_ref(&png))));
+        assert_eq!(run_tool(&a, "proposal_preview", json!({"proposal_id":"p1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(validated(4, false));
+        let blocked = export_a1(&a, 4, "req-after-apply");
+        assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{blocked}");
+        assert_eq!(blocked["structuredContent"]["rendered"], false);
+
+        render_revision(&a, &fake, 4);
+        fake.answers.lock().unwrap().push_back(validated(4, false));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"d".repeat(64)})));
+        let exported = export_a1(&a, 4, "req-rendered");
+        assert_eq!(exported["isError"], false, "{exported}");
+        assert_eq!(exported["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
+    }
+
     #[test]
     fn parse_errors_and_unknown_methods_have_jsonrpc_codes() {
         let (_f, s) = server_with(Fake::default(), Scope::Workspace);
@@ -2218,6 +2762,93 @@ mod tests {
         assert!(idx_err < idx_warn && idx_err_contrast < idx_warn && idx_warn < idx_adv, "unexpected order: {note}");
     }
 
+    /// A two-page body as `artifact.inspect` answers it.
+    fn two_page_body(kind: &str) -> DltResult<Value> {
+        Ok(json!({"id":"a1","body":{"type":kind,"document":{"pages":[
+            {"id":"p1","nodes":[{"id":"p1.title"},{"id":"p1.group","children":[{"id":"p1.body"}]}]},
+            {"id":"p2","nodes":[{"id":"p2.title"},{"id":"p2.chart"}]}
+        ]}}}))
+    }
+
+    #[test]
+    fn quality_note_lists_the_changed_pages_and_sums_up_the_others() {
+        // Bug 14 review: a typo fixed on page 1 of a deck is not followed by a request to rework page 2.
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("slides", "Deck"));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision":3,"changed_ids":["p1.title"],"diagnostics":[
+            {"code":"TEXT_TINY","message":"tiny body","node_id":"p1.body","blocking":false,"params":{"severity":"warning"}},
+            {"code":"SLIDE_TOPIC_TITLES","message":"topic titles","node_id":"p2.title","blocking":false,"params":{"severity":"warning"}},
+            {"code":"SLIDE_TEXT_DENSE","message":"dense","node_id":"p2","blocking":false,"params":{"severity":"warning"}},
+            {"code":"CONTRAST_LOW","message":"low contrast","node_id":"p2.chart","blocking":false,"params":{"severity":"error"}},
+            {"code":"SLIDE_PLAIN_CLOSING","message":"closing","blocking":false,"params":{"severity":"warning"}}
+        ]})));
+        fake.answers.lock().unwrap().push_back(two_page_body("slides"));
+        let applied = run_tool(&s, "changes_apply", change_set("a1"));
+        let note = applied["content"][1]["text"].as_str().expect("quality note");
+        let (fix, rest) = note.split_once("on pages this change did not touch").expect("a summary of the other pages");
+        assert!(fix.contains("TEXT_TINY on p1.body"), "the changed page's warning is to fix: {note}");
+        assert!(fix.contains("[error] CONTRAST_LOW on p2.chart"), "an error blocks export, so it stays listed: {note}");
+        assert!(fix.contains("SLIDE_PLAIN_CLOSING on -"), "a warning without a node stays listed: {note}");
+        assert!(!note.contains("SLIDE_TOPIC_TITLES") && !note.contains("SLIDE_TEXT_DENSE"), "an untouched page's warnings are not listed: {note}");
+        assert!(fix.trim_end().ends_with("2 design-quality warning(s)"), "{note}");
+        assert!(rest.contains("(page_index 1): report them, do not rework them unless the user asks"), "{note}");
+        assert_eq!(methods(&fake), ["workspace.list", "changes.apply", "artifact.inspect"]);
+        assert_eq!(fake.calls.lock().unwrap()[2].1, json!({"artifact_id":"a1","revision":3}), "the committed revision is read");
+    }
+
+    #[test]
+    fn quality_note_keeps_every_warning_when_the_pages_are_unknown_or_all_touched() {
+        let receipt = |changed: Value| Ok(json!({"revision":3,"changed_ids":changed,"diagnostics":[
+            {"code":"TEXT_TINY","message":"tiny","node_id":"p1.body","blocking":false,"params":{"severity":"warning"}},
+            {"code":"SLIDE_TOPIC_TITLES","message":"topic titles","node_id":"p2.title","blocking":false,"params":{"severity":"warning"}}
+        ]}));
+        // A Canvas whose one page holds the change and the warnings.
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("canvas", "Poster"));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(receipt(json!(["p1.title"])));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"body":{"type":"canvas","document":{"pages":[
+            {"id":"p1","nodes":[{"id":"p1.title"},{"id":"p1.body"},{"id":"p2.title"}]}
+        ]}}})));
+        let note = run_tool(&s, "changes_apply", change_set("a1"))["content"][1]["text"].as_str().unwrap().to_owned();
+        assert!(note.contains("TEXT_TINY on p1.body") && note.contains("SLIDE_TOPIC_TITLES on p2.title") && !note.contains("did not touch"), "{note}");
+
+        // A changed id on no page (a theme change reaches every page), a failed read, and a change on both pages.
+        for (changed, inspect) in [
+            (json!(["theme"]), two_page_body("slides")),
+            (json!(["p1.title"]), Err(DltError::new(ErrorCode::NotFound, "gone"))),
+            (json!(["p1.title", "p2.chart"]), two_page_body("slides")),
+        ] {
+            let fake = Fake::default();
+            fake.answers.lock().unwrap().push_back(listing("slides", "Deck"));
+            let (fake, s) = server_with(fake, Scope::Workspace);
+            ready(&s);
+            assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+            fake.answers.lock().unwrap().push_back(receipt(changed.clone()));
+            fake.answers.lock().unwrap().push_back(inspect);
+            let note = run_tool(&s, "changes_apply", change_set("a1"))["content"][1]["text"].as_str().unwrap().to_owned();
+            assert!(note.contains("TEXT_TINY on p1.body") && note.contains("SLIDE_TOPIC_TITLES on p2.title") && !note.contains("did not touch"), "{changed}: {note}");
+        }
+
+        // No changed ids in the receipt: nothing to compare, no read.
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("slides", "Deck"));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision":3,"diagnostics":[
+            {"code":"SLIDE_TOPIC_TITLES","message":"topic titles","node_id":"p2.title","blocking":false,"params":{"severity":"warning"}}
+        ]})));
+        let note = run_tool(&s, "changes_apply", change_set("a1"))["content"][1]["text"].as_str().unwrap().to_owned();
+        assert!(note.contains("SLIDE_TOPIC_TITLES on p2.title"), "{note}");
+        assert_eq!(methods(&fake), ["workspace.list", "changes.apply"]);
+    }
+
     #[test]
     fn design_guide_directions_returns_three_distinct_offline_picks_and_rotates_history() {
         let fake = Fake::default();
@@ -2253,6 +2884,88 @@ mod tests {
         assert_eq!(explore["structuredContent"]["stage"], "explore");
         assert_eq!(explore["structuredContent"]["mode"], "persuade");
         assert_eq!(run_tool(&s, "changes_apply", change_set("a1"))["isError"], false, "step-scoped artifact guide unlocks changes");
+    }
+
+    #[test]
+    fn design_guide_text_and_structured_mode_agree_for_a_reading_deck_and_an_explicit_mode() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("slides", "읽기용 학회 연구 결과 발표 자료"));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let text_of = |value: &Value| -> String {
+            value["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
+        };
+        let mut calls = vec![
+            (json!({"artifact_id":"a1"}), "read"),
+            (json!({"artifact_id":"a1","stage":"explore"}), "read"),
+            (json!({"artifact_id":"a1","stage":"build"}), "read"),
+            (json!({"artifact_id":"a1","topic":"directions"}), "read"),
+        ];
+        for stage in [None, Some("explore"), Some("build")] {
+            for explicit in ["persuade", "experience"] {
+                let mut args = json!({"artifact_id":"a1","mode":explicit});
+                if let Some(stage) = stage {
+                    args["stage"] = json!(stage);
+                }
+                calls.push((args, explicit));
+            }
+        }
+        calls.push((json!({"artifact_id":"a1","topic":"directions","mode":"persuade"}), "persuade"));
+        for (args, expected) in calls {
+            let answer = run_tool(&s, "design_guide", args.clone());
+            assert_eq!(answer["isError"], false, "{args}: {answer}");
+            assert_eq!(answer["structuredContent"]["mode"], expected, "{args}");
+            let text = text_of(&answer);
+            assert!(text.contains(&format!("mode: {expected}")) || text.contains(&format!("mode `{expected}`")), "{args}: {text}");
+            for other in ["persuade", "operate", "read", "experience"].into_iter().filter(|m| *m != expected) {
+                assert!(!text.contains(&format!("mode: {other}")) && !text.contains(&format!("mode `{other}`")), "{args} names {other}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn design_guide_directions_describe_an_unmatched_third_direction_as_a_general_alternative() {
+        let (_fake, s) = server_with(Fake::default(), Scope::Workspace);
+        ready(&s);
+        for (mode, subject, matched) in [("read", "조류 충돌 예방", false), ("read", "", false), ("persuade", "artisan coffee roastery", true)] {
+            let answer = run_tool(&s, "design_guide", json!({"topic":"directions","mode":mode,"subject":subject,"recent":[]}));
+            let third = &answer["structuredContent"]["directions"][2];
+            assert_eq!(third["subject_match"], matched, "{subject}: {third}");
+            assert_eq!(third["role"], if matched { "subject_fit" } else { "alternative" }, "{subject}");
+            let text: String = answer["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
+            assert_eq!(text.contains("subject_fit"), matched, "{subject}: {text}");
+            assert_eq!(text.contains("Contrast pick"), !matched, "{subject}: {text}");
+            assert_eq!(third["reason"].as_str().is_some_and(|r| text.contains(r)), true, "{subject}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_job_prompt_and_every_design_guide_answer_on_the_job_connection_name_the_same_mode() {
+        let title = "발표 자료";
+        let prompt = manual::job_design_guidance_for(ArtifactKind::Slides, title, "발표 후 배포할 읽기용 자료로 만들어 줘");
+        assert!(prompt.contains("mode: read)"), "{prompt}");
+        let calls = prompt.matches("design_guide(artifact_id").count();
+        assert!(calls >= 2 && calls == prompt.matches("design_guide(artifact_id, mode=\"read\"").count(), "{prompt}");
+
+        let (fake, s) = server_with(Fake::default(), Scope::JobBound);
+        ready(&s);
+        fake.answers.lock().unwrap().push_back(listing("slides", title));
+        let text_of = |value: &Value| -> String {
+            value["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n")
+        };
+        for args in [
+            json!({"artifact_id":"a1","mode":"read"}),
+            json!({"artifact_id":"a1","mode":"read","stage":"explore"}),
+            json!({"artifact_id":"a1","mode":"read","stage":"build"}),
+            json!({"artifact_id":"a1","mode":"read","topic":"directions"}),
+        ] {
+            let answer = run_tool(&s, "design_guide", args.clone());
+            assert_eq!(answer["isError"], false, "{args}: {answer}");
+            assert_eq!(answer["structuredContent"]["mode"], "read", "{args}");
+            let text = text_of(&answer);
+            assert!(text.contains("mode: read") || text.contains("mode `read`"), "{args}: {text}");
+            assert!(!text.contains("mode: persuade") && !text.contains("mode `persuade`"), "{args}: {text}");
+        }
     }
 
     #[test]
@@ -2388,7 +3101,8 @@ mod tests {
         // The first change claims the guide; its response is not written yet.
         let (first, delivered) = s.execute_unacknowledged(&route("changes_apply", change_set("a1")));
         assert_eq!(first["structuredContent"]["code"], GUIDE_REQUIRED);
-        assert_eq!(delivered, ["slides"]);
+        let mode = crate::directions::mode_for(ArtifactKind::Slides, "Deck");
+        assert_eq!(delivered, [GuidePart::Shared("slides"), GuidePart::Mode("slides", mode)]);
         let (second, none) = s.execute_unacknowledged(&route("changes_apply", change_set("a1")));
         assert_eq!(second["structuredContent"]["code"], GUIDE_REQUIRED, "a parallel change is held too");
         assert!(second["content"][0]["text"].as_str().unwrap().contains("another response"), "{second}");
@@ -2493,6 +3207,219 @@ mod tests {
         writer.join().unwrap().unwrap();
         let reply = second.join().unwrap();
         assert_eq!(reply["isError"], false, "the write recorded the guide before the waiting change looked: {reply}");
+    }
+
+    const POSTER: &str = "Launch poster";
+    const DASHBOARD: &str = "Analytics dashboard";
+    /// Words only the Operate guidance carries, and only the Persuade guidance.
+    const OPERATE_RULE: &str = "44 x 44 px";
+    const PERSUADE_RULE: &str = "preview 3 distinct directions";
+
+    fn create_call(server: &McpServer, fake: &Fake, id: &str, kind: &str, title: &str) -> PendingCall {
+        fake.answers.lock().unwrap().push_back(Ok(json!({"id":id,"kind":kind,"title":title,"revision":0,"engine_id":"e","dirty":false})));
+        let Routed::Call(call) = server.route(json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"artifact_create","arguments":
+            {"request_id":"00000000-0000-4000-8000-000000000003","actor":"agent","kind":kind,"title":title,"size":{"width":12192000,"height":6858000}}}}))
+        else { panic!("artifact_create is a valid call") };
+        call
+    }
+
+    fn create(server: &McpServer, fake: &Fake, id: &str, kind: &str, title: &str) -> Value {
+        server.execute(&create_call(server, fake, id, kind, title))
+    }
+
+    /// The guide text a result adds after the core's own answer (its first block).
+    fn guide_text(result: &Value) -> String {
+        result["content"].as_array().unwrap().iter().skip(1).filter_map(|b| b["text"].as_str()).collect()
+    }
+
+    #[test]
+    fn a_new_design_mode_of_a_delivered_guide_brings_only_that_modes_guidance_once() {
+        let (fake, s) = server_with(Fake::default(), Scope::Workspace);
+        ready(&s);
+        let poster = guide_text(&create(&s, &fake, "a1", "canvas", POSTER));
+        assert!(poster.contains("mode: persuade") && poster.contains("Core rules:") && poster.contains(PERSUADE_RULE), "{poster}");
+
+        let dashboard = guide_text(&create(&s, &fake, "a2", "canvas", DASHBOARD));
+        assert!(dashboard.contains("mode: operate") && dashboard.contains(OPERATE_RULE) && dashboard.contains("scanability"), "{dashboard}");
+        assert!(!dashboard.contains("Core rules:") && !dashboard.contains("- Edits:"), "the shared rules are not sent again: {dashboard}");
+        assert!(!dashboard.contains("mode: persuade") && !dashboard.contains(PERSUADE_RULE), "{dashboard}");
+        assert!(dashboard.contains("for \"Analytics dashboard\" (a2); other artifacts keep their own mode"), "names the artifact: {dashboard}");
+        assert!(!dashboard.contains("delivered earlier"), "{dashboard}");
+        let full = manual::compact_guide_with_mode(ArtifactKind::Canvas, DASHBOARD, DesignMode::Operate).text;
+        println!("bug 16: dashboard after poster adds {} bytes (whole compact guide {} bytes)", dashboard.len(), full.len());
+        assert!(dashboard.len() * 3 < full.len() * 2, "{} of {} bytes", dashboard.len(), full.len());
+
+        let again = create(&s, &fake, "a3", "canvas", DASHBOARD);
+        assert_eq!(again["content"].as_array().unwrap().len(), 1, "a seen mode adds nothing: {again}");
+        for id in ["a1", "a2", "a3"] {
+            assert_eq!(run_tool(&s, "changes_apply", change_set(id))["isError"], false, "{id}: the canvas guide unlocks every canvas");
+        }
+
+        // The other order on a new connection: the dashboard gets the whole guide, the poster only the Persuade part.
+        let (fake, s) = server_with(Fake::default(), Scope::Workspace);
+        ready(&s);
+        let dashboard = guide_text(&create(&s, &fake, "a1", "canvas", DASHBOARD));
+        assert!(dashboard.contains("Core rules:") && dashboard.contains(OPERATE_RULE), "{dashboard}");
+        let poster = guide_text(&create(&s, &fake, "a2", "canvas", POSTER));
+        assert!(poster.contains("mode: persuade") && poster.contains(PERSUADE_RULE) && !poster.contains("Core rules:"), "{poster}");
+        assert!(!poster.contains(OPERATE_RULE), "{poster}");
+        println!("bug 16: poster after dashboard adds {} bytes", poster.len());
+        assert_eq!(create(&s, &fake, "a3", "canvas", POSTER)["content"].as_array().unwrap().len(), 1);
+
+        // A paper diagram takes another guide: neither Canvas mode above unlocks it, and its first introduction is whole.
+        let diagram = create(&s, &fake, "a4", "canvas", "Transformer architecture");
+        assert!(guide_text(&diagram).contains("paper-diagram") && guide_text(&diagram).contains("Core rules:"), "{diagram}");
+    }
+
+    #[test]
+    fn a_poster_guide_does_not_unlock_a_paper_diagram_and_a_topic_unlocks_nothing() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"workspace_id":"w","artifacts":[
+            {"id":"a1","kind":"canvas","title":POSTER,"revision":1,"engine_id":"e","dirty":false},
+            {"id":"a2","kind":"canvas","title":DASHBOARD,"revision":1,"engine_id":"e","dirty":false},
+            {"id":"a3","kind":"canvas","title":"Transformer architecture","revision":1,"engine_id":"e","dirty":false}]})));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"topic":"poster"}))["isError"], false);
+        assert_eq!(run_tool(&s, "changes_apply", change_set("a1"))["structuredContent"]["code"], GUIDE_REQUIRED, "a topic page unlocks nothing");
+        assert_eq!(run_tool(&s, "changes_apply", change_set("a1"))["isError"], false, "the refusal delivered the guide");
+        let dashboard = run_tool(&s, "changes_apply", change_set("a2"));
+        assert_eq!(dashboard["isError"], false, "a dashboard takes the same canvas guide: {dashboard}");
+        assert_eq!(text_of(&dashboard).matches(OPERATE_RULE).count(), 1, "and its result carries the Operate guidance: {dashboard}");
+        let diagram = run_tool(&s, "changes_apply", change_set("a3"));
+        assert_eq!(diagram["structuredContent"]["code"], GUIDE_REQUIRED, "{diagram}");
+        assert!(text_of(&diagram).contains("paper-diagram") && text_of(&diagram).contains("Core rules:"), "{diagram}");
+
+        // An explicit request still returns the whole compact guide, in a seen or a new mode.
+        for (id, mode) in [("a1", "persuade"), ("a2", "operate")] {
+            let explicit = run_tool(&s, "design_guide", json!({"artifact_id":id}));
+            let text = text_of(&explicit);
+            assert_eq!(explicit["structuredContent"]["mode"], mode);
+            assert!(text.contains("Core rules:") && text.contains(&format!("mode: {mode}")) && text.contains("- Edits:"), "{id}: {text}");
+        }
+    }
+
+    /// The adversarial review's case: a poster introduced, then a change sent straight to a dashboard. The change is not
+    /// refused (that would make the agent send the change set again); its result carries the Operate guidance once.
+    #[test]
+    fn a_change_to_an_artifact_in_an_undelivered_mode_passes_and_carries_that_mode_once() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"ok":true})));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"workspace_id":"w","artifacts":[
+            {"id":"a1","kind":"canvas","title":POSTER,"revision":1,"engine_id":"e","dirty":false},
+            {"id":"a2","kind":"canvas","title":DASHBOARD,"revision":1,"engine_id":"e","dirty":false},
+            {"id":"a3","kind":"canvas","title":"Photography portfolio showcase","revision":1,"engine_id":"e","dirty":false}]})));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let poster = run_tool(&s, "artifact_inspect", json!({"artifact_id":"a1"}));
+        assert!(guide_text(&poster).contains("Core rules:") && guide_text(&poster).contains("mode: persuade"), "{poster}");
+
+        let applied = run_tool(&s, "changes_apply", change_set("a2"));
+        assert_eq!(applied["isError"], false, "{applied}");
+        let text = text_of(&applied);
+        assert_eq!(text.matches(OPERATE_RULE).count(), 1, "{text}");
+        assert!(text.contains("mode: operate") && text.contains("\"Analytics dashboard\" (a2)") && !text.contains("Core rules:"), "{text}");
+        let again = run_tool(&s, "changes_apply", change_set("a2"));
+        assert_eq!(again["content"].as_array().unwrap().len(), 1, "a delivered mode adds nothing: {again}");
+
+        // A failed call still answers, so it carries the difference too and the next call does not repeat it.
+        fake.answers.lock().unwrap().push_back(Err(DltError::new(ErrorCode::HostNotRunning, "the host is not running")));
+        let failed = run_tool(&s, "changes_validate", change_set("a3"));
+        assert_eq!(failed["isError"], true, "{failed}");
+        assert!(text_of(&failed).contains("mode: experience"), "{failed}");
+        let validated = run_tool(&s, "changes_validate", change_set("a3"));
+        assert_eq!((validated["isError"].clone(), validated["content"].as_array().unwrap().len()), (json!(false), 1), "{validated}");
+        assert_eq!(methods(&fake), ["artifact.inspect", "workspace.list", "changes.apply", "changes.apply", "changes.validate", "changes.validate"]);
+    }
+
+    /// A stage guide unlocks its key without the compact guide's shared rules, so a later mode difference does not claim
+    /// they were delivered: it says where they come from.
+    #[test]
+    fn a_mode_difference_after_a_stage_guide_points_to_the_shared_rules() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"workspace_id":"w","artifacts":[
+            {"id":"a1","kind":"canvas","title":POSTER,"revision":1,"engine_id":"e","dirty":false},
+            {"id":"a2","kind":"canvas","title":DASHBOARD,"revision":1,"engine_id":"e","dirty":false}]})));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1","stage":"build"}))["isError"], false);
+        let applied = run_tool(&s, "changes_apply", change_set("a2"));
+        let text = text_of(&applied);
+        assert!(text.contains(OPERATE_RULE) && text.contains("design_guide(artifact_id) repeats them"), "{text}");
+        assert!(!text.contains("delivered earlier"), "{text}");
+    }
+
+    #[test]
+    fn a_mode_difference_on_its_way_is_not_repeated_and_one_that_could_not_be_written_is_sent_again() {
+        let (fake, s) = server_with(Fake::default(), Scope::Workspace);
+        ready(&s);
+        create(&s, &fake, "a1", "canvas", POSTER);
+        let (first, parts) = s.execute_unacknowledged(&create_call(&s, &fake, "a2", "canvas", DASHBOARD));
+        assert_eq!(parts, [GuidePart::Mode("canvas", DesignMode::Operate)], "only the mode part: {first}");
+        assert!(guide_text(&first).contains(OPERATE_RULE));
+        let (meanwhile, none) = s.execute_unacknowledged(&create_call(&s, &fake, "a3", "canvas", DASHBOARD));
+        assert!(none.is_empty() && meanwhile["content"].as_array().unwrap().len() == 1, "on its way in another response: {meanwhile}");
+        let passed = run_tool(&s, "changes_apply", change_set("a3"));
+        assert_eq!(passed["isError"], false, "the shared rules unlock the change meanwhile");
+        assert_eq!(passed["content"].as_array().unwrap().len(), 1, "the mode part is on its way in another response: {passed}");
+
+        let failed = s.write_delivering(&parts, || Err(io::Error::new(io::ErrorKind::BrokenPipe, "gone")));
+        assert!(failed.is_err());
+        let resent = run_tool(&s, "artifact_inspect", json!({"artifact_id":"a3"}));
+        assert!(guide_text(&resent).contains(OPERATE_RULE) && !guide_text(&resent).contains("Core rules:"), "sent again, still only the mode: {resent}");
+        assert_eq!(run_tool(&s, "artifact_inspect", json!({"artifact_id":"a2"}))["content"].as_array().unwrap().len(), 1, "delivered by the in-process call");
+    }
+
+    #[test]
+    fn an_introduction_waits_while_its_mode_difference_is_being_written_and_then_adds_nothing() {
+        let (fake, s) = server_with(Fake::default(), Scope::Workspace);
+        let (fake, s) = (fake, Arc::new(s));
+        ready(&s);
+        create(&s, &fake, "a1", "canvas", POSTER);
+        let (_first, parts) = s.execute_unacknowledged(&create_call(&s, &fake, "a2", "canvas", DASHBOARD));
+        let (writing_tx, writing_rx) = std::sync::mpsc::channel::<()>();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel::<()>();
+        let writer = {
+            let s = Arc::clone(&s);
+            thread::spawn(move || s.write_delivering(&parts, || { writing_tx.send(()).unwrap(); finish_rx.recv().unwrap(); Ok(()) }))
+        };
+        writing_rx.recv().unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let second = {
+            let (s, done) = (Arc::clone(&s), Arc::clone(&done));
+            thread::spawn(move || { let reply = run_tool(&s, "artifact_inspect", json!({"artifact_id":"a2"})); done.store(true, Ordering::SeqCst); reply })
+        };
+        thread::sleep(Duration::from_millis(150));
+        assert!(!done.load(Ordering::SeqCst), "the introduction waits for the mode part's write");
+        finish_tx.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        let reply = second.join().unwrap();
+        assert_eq!(reply["content"].as_array().unwrap().len(), 1, "written, so not repeated: {reply}");
+    }
+
+    #[test]
+    fn a_change_held_for_a_guide_on_its_way_in_another_mode_carries_its_own_mode() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"workspace_id":"w","artifacts":[
+            {"id":"a1","kind":"canvas","title":POSTER,"revision":1,"engine_id":"e","dirty":false},
+            {"id":"a2","kind":"canvas","title":DASHBOARD,"revision":1,"engine_id":"e","dirty":false}]})));
+        let (_fake, s) = server_with(fake, Scope::Workspace);
+        ready(&s);
+        let route = |arguments: Value| match s.route(json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"changes_apply","arguments":arguments}})) {
+            Routed::Call(call) => call,
+            other => panic!("{other:?}"),
+        };
+        let (_poster, whole) = s.execute_unacknowledged(&route(change_set("a1")));
+        assert_eq!(whole, [GuidePart::Shared("canvas"), GuidePart::Mode("canvas", DesignMode::Persuade)]);
+        let (held, mode) = s.execute_unacknowledged(&route(change_set("a2")));
+        assert_eq!(held["structuredContent"]["code"], GUIDE_REQUIRED);
+        assert!(text_of(&held).contains("another response") && text_of(&held).contains(OPERATE_RULE), "{held}");
+        assert!(!text_of(&held).contains("delivered earlier"), "the held note does not contradict itself: {held}");
+        assert_eq!(mode, [GuidePart::Mode("canvas", DesignMode::Operate)]);
+        s.acknowledge(&whole);
+        s.acknowledge(&mode);
+        assert_eq!(run_tool(&s, "changes_apply", change_set("a2"))["isError"], false);
+        assert_eq!(run_tool(&s, "artifact_inspect", json!({"artifact_id":"a2"}))["content"].as_array().unwrap().len(), 1, "the operate part was delivered with the hold");
     }
 
     fn update_info() -> crate::update_notice::UpdateInfo {
@@ -2694,7 +3621,7 @@ mod tests {
     }
 
     /// The `tools/list` reply a client gets by default (compact) and with every tool, as sent on the wire.
-    /// Measured 2026-12-10 (`MCP-02`); the bounds keep a ~5 % margin so growth is a deliberate change.
+    /// Measured 2026-12-11 after bug 19 (compact 122,919, all 129,690; before 127,998 and 135,002); ~2 % margin so growth is deliberate.
     #[test]
     fn tools_list_reply_sizes_stay_within_budget() {
         let fake: Arc<dyn ToolBackend> = Arc::new(Fake::default());
@@ -2711,8 +3638,8 @@ mod tests {
         assert!(compact < COMPACT_TOOLS_LIST_BUDGET, "compact tools/list grew to {compact} bytes");
         assert!(full < FULL_TOOLS_LIST_BUDGET, "full tools/list grew to {full} bytes");
     }
-    const COMPACT_TOOLS_LIST_BUDGET: usize = 134_000;
-    const FULL_TOOLS_LIST_BUDGET: usize = 142_000;
+    const COMPACT_TOOLS_LIST_BUDGET: usize = 125_000;
+    const FULL_TOOLS_LIST_BUDGET: usize = 132_000;
 
     #[test]
     fn template_preview_text_summary_keeps_template_fields() {

@@ -16,6 +16,15 @@ schemars.workspace = true
 # Pinned: decoding asset.read chunks (RFC 4648 standard alphabet). MIT OR Apache-2.0, MSRV 1.48.
 base64 = "=0.22.1"
 
+[dev-dependencies]
+# tests/template_placeholders.rs: MCP calls through a real workspace with the Canvas engine and the bundled fonts.
+designllm-core.workspace = true
+designllm-canvas.workspace = true
+designllm-render.workspace = true
+# tests/tool_schema_requests.rs (bug 19): requests written from the listed schema, applied to a Slides deck and a workbook.
+designllm-slides.workspace = true
+designllm-xlsx.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 # Pinned: Win32 named pipes (overlapped I/O, current-user DACL, client identity). MIT OR Apache-2.0, MSRV 1.71.
 windows-sys = { version = "=0.61.2", features = [

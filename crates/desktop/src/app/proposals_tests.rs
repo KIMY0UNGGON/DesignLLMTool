@@ -537,3 +537,37 @@ fn a_document_keeps_its_own_rows_and_the_other_documents_rows_stay() {
     }
     assert_eq!(h.app.proposal_rows(), 65, "the document's oldest row made room; the other document's row stayed");
 }
+
+/// `bugs/proposal-preview-text-size.md` on the real core: a title proposal on a landing page previewed by the MCP tool comes
+/// back as a short text and the image in one result, while `structuredContent` keeps the whole snapshot.
+#[test]
+fn a_proposal_preview_by_the_tool_is_a_short_text_and_the_image() {
+    let mut host = Host::start();
+    let created = host
+        .call("artifact.create", json!({ "request_id": new_id(), "actor": "desktop", "kind": "canvas", "title": "신청 기한", "size": null, "template": "landing_page" }))
+        .expect("a landing page");
+    let canvas = created["id"].as_str().expect("the artifact id").to_owned();
+    let revision = host.artifact(&canvas).revision;
+    let workspace = host.workspace_id.clone();
+    let operations = vec![Operation::SetText { node_id: "hero.title".into(), text: "12월 20일까지 신청하세요".into() }];
+    let change = change_set_arguments(&workspace, &canvas, revision, &[Intent::Content], operations);
+    let proposal = host.call("proposal.create", json!({ "change_set": change })).expect("the proposal is stored");
+
+    let backend = HostBackend::new(host);
+    let mcp = Mcp::connect(backend.clone());
+    let result = mcp.call_result("proposal_preview", json!({ "proposal_id": proposal["id"], "page_index": 0 }));
+    assert_eq!(result["isError"], false, "{result}");
+    let content = result["content"].as_array().expect("content");
+    let texts: Vec<&str> = content.iter().filter(|b| b["type"] == "text").filter_map(|b| b["text"].as_str()).collect();
+    let text_bytes: usize = texts.iter().map(|t| t.len()).sum();
+    assert!(text_bytes < 1024, "the text is a short summary, not the scene ({text_bytes} bytes): {texts:?}");
+    assert!(texts.iter().all(|t| !t.contains("operations") && !t.contains("scene")), "{texts:?}");
+    assert!(content.iter().any(|b| b["type"] == "image" && b["mimeType"] == "image/png"), "the image is in the same result");
+    let structured = &result["structuredContent"];
+    let reference = structured.pointer("/preview/preview/sha256").expect("structuredContent.preview.preview");
+    assert!(structured.pointer("/preview/scene").is_some(), "structured clients still read the scene");
+    let summary: Value = serde_json::from_str(texts[0]).expect("a JSON summary");
+    assert_eq!(summary.pointer("/preview/preview/sha256"), Some(reference), "the summary uses the same path");
+    assert_eq!(summary["status"], "validated");
+    assert_eq!(backend.with(|host| host.artifact(&canvas).revision), revision, "the preview changes nothing");
+}

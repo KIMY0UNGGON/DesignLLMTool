@@ -550,6 +550,46 @@ fn sheets(artifact: &Artifact) -> DltResult<&[Worksheet]> {
     }
 }
 
+/// Most cells one range id of `artifact.inspect` lists; the rest are left out and the answer says `truncated`.
+const INSPECT_RANGE_CELLS: usize = 1_000;
+
+/// The cells of `range` (`A1:B2`, whole columns `A:C` or whole rows `2:5`) in row order, each with its address and its cell
+/// (null when empty), at most [`INSPECT_RANGE_CELLS`]. Whole columns and rows stop at the sheet's used range.
+fn range_cells(worksheet: &Worksheet, range: &str) -> DltResult<(Vec<Value>, bool)> {
+    let (lo, hi) = range.split_once(':').ok_or_else(|| invalid("use a range such as A1:B2"))?;
+    let used = (worksheet.rows as i32, worksheet.columns as i32);
+    let columns_only = |end: &str| !end.is_empty() && end.bytes().all(|b| b.is_ascii_uppercase());
+    let rows_only = |end: &str| !end.is_empty() && end.bytes().all(|b| b.is_ascii_digit());
+    if columns_only(lo) != columns_only(hi) || rows_only(lo) != rows_only(hi) {
+        return Err(invalid("both ends of a range are cells, whole columns or whole rows"));
+    }
+    let corner = |end: &str, last: bool| -> DltResult<(i32, i32)> {
+        if columns_only(end) {
+            return Ok((if last { used.0 } else { 1 }, sheet::coordinate(&format!("{end}1"))?.1));
+        }
+        if rows_only(end) {
+            return Ok((sheet::coordinate(&format!("A{end}"))?.0, if last { used.1 } else { 1 }));
+        }
+        sheet::coordinate(end)
+    };
+    let ((r0, c0), (r1, c1)) = (corner(lo, false)?, corner(hi, true)?);
+    let reversed = if columns_only(lo) { c0 > c1 } else if rows_only(lo) { r0 > r1 } else { r0 > r1 || c0 > c1 };
+    if reversed {
+        return Err(invalid("range endpoints are reversed"));
+    }
+    let mut cells = Vec::new();
+    for row in r0..=r1 {
+        for column in c0..=c1 {
+            if cells.len() == INSPECT_RANGE_CELLS {
+                return Ok((cells, true));
+            }
+            let address = format!("{}{row}", sqref::column_letters(column));
+            cells.push(json!({"address": address, "cell": worksheet.cells.get(&address)}));
+        }
+    }
+    Ok((cells, false))
+}
+
 fn native(artifact: &Artifact) -> DltResult<&NativeSource> {
     artifact.native.as_ref().ok_or_else(|| invalid("missing native workbook"))
 }
@@ -613,9 +653,11 @@ impl EngineAdapter for WorkbookEngine {
         let mut out = Vec::new();
         for id in ids {
             if id.contains(':') {
-                let (index, _) = style::target(id)?;
+                let (sheet_number, range) = id.split_once('!').ok_or_else(|| invalid("use a cell or range such as 1!A1:B2"))?;
+                let index = sheet_number.parse::<usize>().ok().and_then(|s| s.checked_sub(1)).ok_or_else(|| invalid("invalid sheet number"))?;
                 let worksheet = sheets.get(index).ok_or_else(|| invalid("unknown sheet"))?;
-                out.push(json!({"id":id, "sheet":worksheet.name, "range":id.split_once('!').unwrap().1}));
+                let (cells, truncated) = range_cells(worksheet, range)?;
+                out.push(json!({"id":id, "sheet":worksheet.name, "range":range, "cells":cells, "truncated":truncated}));
                 continue;
             }
             let (sheet, address, _, _) = sheet::target(id)?;
