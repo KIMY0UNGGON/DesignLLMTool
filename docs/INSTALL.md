@@ -44,6 +44,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
    Notes:
    - The installer updates earlier executables from this clone when arguments match and preserves entries from other clones or custom settings (`AGY` is checked in `~/.gemini/config/mcp_config.json`).
    - On Windows, paths with `cmd.exe` metacharacters cannot be registered via a batch shim; the installer prints manual config including `[mcp_servers.designllm]` TOML for Codex CLI (`%USERPROFILE%\.codex\config.toml` or `$CODEX_HOME/config.toml`).
+   - Codex CLI: the installer also adds `default_tools_approval_mode = "approve"` to the `[mcp_servers.designllm]` table in that `config.toml` (see [Codex CLI tool approval](#codex-cli-tool-approval)). A mode already set there is kept, and an update carries it over.
    - On macOS, `install.sh` downloads via `curl`/`wget` (no quarantine flag); browser downloads require `xattr -d com.apple.quarantine DesignLLMTool`.
 
 ## Manual Registration
@@ -77,6 +78,31 @@ agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/Des
 ```
 
 - **Manual tarball install (macOS / Linux)**: download `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz` and `.sha256` from the GitHub release, verify with `shasum -a 256 -c ...`, unpack with `tar -xzf ...`, keep `assets/fonts` next to `DesignLLMTool`, and register `<folder>/DesignLLMTool --mcp`.
+
+### Codex CLI tool approval
+
+Codex CLI asks for approval before each call of an MCP tool that is not marked `readOnlyHint: true`, or `destructiveHint: false` together with `openWorldHint: false`. `codex exec` cannot ask, so the call is refused and never reaches the server (with `approval_policy = "never"`: `MCP tool call requires approval, but approval policy is never`). In DesignLLMTool this applies to `artifact_save`, `artifact_export` (they write files), `job_start`, `job_resume` (they start an external agent) and `ui_command_run`. The other tools run without approval.
+
+`default_tools_approval_mode = "approve"` in the server's own table lets all of its tools run without approval. The global `approval_policy` and other servers are unchanged. `codex mcp add` cannot set this key, and it drops the key when it rewrites the entry, so after a manual `codex mcp add` add the line yourself:
+
+```toml
+[mcp_servers.designllm]
+default_tools_approval_mode = "approve"
+```
+
+Or pass it for one run: `codex exec -c 'mcp_servers.designllm.default_tools_approval_mode="approve"' ...`. `"writes"` asks before every tool that is not marked read-only. `"prompt"` asks before every tool. A single tool can be set with `[mcp_servers.designllm.tools.<tool>]` `approval_mode = "..."`. `approve` also lets these tools write files outside the Codex sandbox: the server runs outside it, even under `-s read-only`.
+
+The installer adds the line whenever the table has no mode, so deleting it is undone by the next install. To opt out, set `default_tools_approval_mode = "auto"` (Codex's default), `"writes"` or `"prompt"`: the installer keeps a mode that is set. It edits `config.toml` in place, so a symbolic or hard link to it stays intact; `codex mcp add` itself replaces the file, which breaks a hard link.
+
+## Full change schema (opt-in)
+
+By default `tools/list` gives `changes_apply` with the Canvas and Slides operations in full and the other operations (DOCX/HWPX/HWP, workbook, Figure, WebCode, components and more) by name only; the agent calls `operation_schema(ops)` for their fields. A client that cannot follow that lookup, or that drops fields its listed schema does not declare, can get every operation in full instead (about 139 KB instead of 76 KB per `tools/list`) by starting the server with `DESIGNLLM_FULL_CHANGE_SCHEMA=1`, for example in the `env` object of a Gemini CLI `mcpServers` entry:
+
+```json
+"designllm": { "command": "<path>\\DesignLLMTool.exe", "args": ["--mcp"], "env": { "DESIGNLLM_FULL_CHANGE_SCHEMA": "1" } }
+```
+
+The setting applies to the whole server process; restart the client after changing it.
 
 ## Verify & Update
 

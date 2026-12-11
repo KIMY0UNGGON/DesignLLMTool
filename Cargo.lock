@@ -917,6 +917,7 @@ dependencies = [
  "designllm-canvas",
  "designllm-contracts",
  "designllm-core",
+ "designllm-docx",
  "designllm-fsx",
  "designllm-quality",
  "designllm-render",

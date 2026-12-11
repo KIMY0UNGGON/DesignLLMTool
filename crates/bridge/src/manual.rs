@@ -114,7 +114,7 @@ const REFUSALS: Page = Page {
     title: "Refusals and capabilities",
     description: "How an engine refuses a value it does not support, and how to find out what it supports.",
     task: false,
-    tools: &["artifact_validate", "changes_validate", "changes_apply"],
+    tools: &["artifact_validate", "changes_validate", "changes_apply", "operation_schema"],
     steps: &[
         "An engine refuses a field or operation it does not support with UNSUPPORTED_OPERATION. The message names each refused item. Each one also has a blocking diagnostic, whose code depends on the engine: UNSUPPORTED_FIELD for a field and OPERATION_UNSUPPORTED for an operation on a Canvas, UNSUPPORTED_FIELD and UNSUPPORTED_OPERATION on a Figure, UNSUPPORTED_V12 on a deck; other engines use their own codes. Read the code from the diagnostic instead of assuming one.",
         "A refused change set is not applied, so the revision does not change. Send the corrected change set with a new request_id: the same request_id returns the stored refusal.",
@@ -125,7 +125,7 @@ const REFUSALS: Page = Page {
         "Canvas text lists are reported separately as the string-keyed capability_extensions.lists in artifact.validate and context.read. It is a live support report and is not part of the persisted Artifact.capabilities map.",
         "Canvas components are reported separately as capability_extensions.components. This build supports local component pages and same-document instances with text/style overrides, source refresh and detach; nested and cross-workspace component references are refused.",
         "A non-empty clear in a style patch is refused unless the engine supports clearing that field.",
-        "Page names, the new operations (set_page_size, move_node, set_z_order, set_node_appearance, set_node_info, set_node_list, set_interactions, rename_page) and the new interactions (open_url, back) follow the same rule.",
+        "Page names, the new operations (set_page_size, move_node, set_z_order, set_node_appearance, set_node_info, set_node_list, set_interactions, rename_page) and the new interactions (open_url, back) follow the same rule. operation_schema gives the fields of the operations changes_apply lists by name only.",
         "On Canvas, set_interactions replaces the node's complete interaction list in the supplied order; an empty list clears it. The existing set_interaction operation still replaces the list with one action.",
         "When OpenUrl is combined with other interactions, Canvas HTML playback executes it in the saved action order. The isolated WebView2 renderer blocks external navigation and new windows.",
         "Give each OpenUrl link an alternative text or visible label. Path and Image links may use the layer name as a fallback. A Group link does not use its layer name or guess from child text, which can be hidden, duplicated or unrelated. Without its own alternative text or visible text, HTML export reports the non-blocking HTML_LINK_ACCESSIBLE_NAME_MISSING diagnostic.",
@@ -139,8 +139,9 @@ const INTENTS: Page = Page {
     title: "Intents",
     description: "Which intent each operation needs in allowed_intents.",
     task: false,
-    tools: &["changes_apply"],
+    tools: &["changes_apply", "operation_schema"],
     steps: &[
+        "changes_apply lists the common Canvas and Slides operations with their fields and the others by name only; call operation_schema(ops=[...]) for the fields of those before sending one.",
         "edit_office_object takes design intent for cell_format, cell_indent, cell_underline, column_width and row_height; data intent for chart_value; and content intent for table_text, merge, split and run_macro.",
         "Table edits that write cells also need content intent: create_table with header true, resize_table, rename_table, set_table_calculated_column, set_table_totals_row, set_table_total, convert_table_to_range, set_table_header_row, and set_table_filter_button with visible true. The workbook-edit page gives each table action's intents.",
         "For a workbook, edit_office_object with design intent takes insert_chart (data: the A1 range whose first row names the series and first column holds the categories when they are text; place: the A1 range to draw the chart over; chart_type: column_clustered, column_stacked, bar_clustered, bar_stacked, line, area, area_stacked, pie, doughnut or scatter), edit_chart (index, spec: the chart spec fields), set_chart_data (index, data: an A1 range), set_drawing_anchor (index, from, to) and delete_drawing (index). index is the drawing's zero-based position among the sheet's drawings.",
@@ -165,14 +166,14 @@ const DESIGN_SYSTEM: Page = Page {
     description: "Publish a Canvas artifact's local tokens. Canvas consumers bind shared tokens; a WebCode consumer links and gets the same values in design-tokens.css; a DOCX or HWPX consumer applies them to its named styles.",
     task: false,
     tools: &[
-        "artifact_validate", "design_system_list", "design_system_publish", "design_system_set", "changes_apply",
+        "artifact_validate", "design_system_list", "design_system_publish", "design_system_set", "changes_apply", "operation_schema",
         "history_undo", "history_redo", "history_undo_change",
     ],
     steps: &[
         "Check artifact_validate for capability_extensions.design_tokens on a Canvas artifact. Canvas publishes shared token systems; Canvas, WebCode, DOCX and HWPX consumers link to them; other engines refuse these methods or fields.",
         "Call design_system.list to find published Canvas systems. It returns artifact_id, title and current revision, not token values; it is workspace-scoped and unavailable to job-bound connections.",
         "Create local token definitions on the publisher with changes_apply (PutToken), then call design_system_publish with publish=true, the current expected_revision, and allowed_intents [design]. A publisher cannot consume another system.",
-        "On each Canvas consumer, call design_system_set with the publisher artifact_id and the expected_system_revision returned by design_system.list. Core rechecks this revision inside the commit transaction; a stale choice is REVISION_CONFLICT. Bind its node with changes_apply (BindToken, token.source=shared). The reference pins the publisher revision; Canvas resolves the active Light or Dark value. On a WebCode consumer, call design_system_set the same way with allowed_intents [design, content] and no BindToken: Core adds the stylesheet link to the entry file and writes design-tokens.css, so the link changes content too.",
+        "On each Canvas consumer, call design_system_set with the publisher artifact_id and the expected_system_revision returned by design_system.list. Core rechecks this revision inside the commit transaction; a stale choice is REVISION_CONFLICT. Bind its node with changes_apply (BindToken, token.source=shared; its fields come from operation_schema(ops=[\"bind_token\"])). The reference pins the publisher revision; Canvas resolves the active Light or Dark value. On a WebCode consumer, call design_system_set the same way with allowed_intents [design, content] and no BindToken: Core adds the stylesheet link to the entry file and writes design-tokens.css, so the link changes content too.",
         "On a DOCX or HWPX consumer, call design_system_set the same way with allowed_intents [design]; it needs direct_formatting keep or clear. Each published token named `<style name>.color`, `.font_family` or `.font_size` sets that named style (light value). keep leaves the document's direct formatting as it is; clear removes it from the text that uses those styles (DOCX only; HWPX refuses clear). A spacing or radius token, any other name, or a value the style cannot take refuses the whole link; a style the document lacks is reported and skipped. Publisher updates reach linked documents with keep. Canvas and WebCode take no direct_formatting (keep is accepted, clear is refused).",
         "Change a published token definition through changes_apply on the publisher. Core updates the publisher and all current consumers in one atomic group. Each consumer keeps its own Light/Dark mode. A lock, reservation, revision conflict, invalid binding, or unsupported engine refuses the entire group.",
         "When a group is committed, ChangeResult has group={group_id,members:[{artifact_id,revision,changed_ids}]}. The ordinary fields still identify the publisher result. Without propagation, group is omitted.",
@@ -324,7 +325,7 @@ const LANDING_PAGE: Page = Page {
     steps: &[
         "Mode: Persuade. Do not collapse to a plain white minimal report: Committed, Full, or Drenched colour grounds and a bold typographic scale (>= 2.5x headline-to-body ratio) are encouraged while keeping WCAG contrast (>= 4.5:1 body, >= 3.0:1 large text). Without a user palette or reference, call design_guide with topic directions (mode persuade, subject <topic>) and preview 3 distinct hero directions via proposal_create and proposal_preview (page_index 0) before applying the user's pick with proposal_apply.",
         "artifact_create with kind canvas and template landing_page (1440 x 1600 px, a fixed size). Without the template, give the desktop preset size: 1440 x 900 px = 13716000 x 8572500 EMU.",
-        "The template landing_page starts with only hero.title, hero.sub, body.text (in the column body) and footer.text. Fill them with the user's facts, or delete a field together with its section (footer, hero) when there is nothing to put there. Add menus, buttons, feature cards or prices only when the user's content has them, give every button or link a real destination, for example {\"op\":\"set_interaction\",\"node_id\":\"<button id>\",\"interaction\":{\"action\":\"open_url\",\"url\":\"https://<user-address>\"}}, and never invent links, prices or features to make the page look complete. When the content is short, shorten the page with set_page_size and move body and footer up (and resize page-bg) with set_geometry instead of adding content.",
+        "The template landing_page starts with only hero.title, hero.sub, body.text (in the column body) and footer.text. Fill them with the user's facts, or delete a field together with its section (footer, hero) when there is nothing to put there. Add menus, buttons, feature cards or prices only when the user's content has them, give every button or link a real destination, for example {\"op\":\"set_interaction\",\"node_id\":\"<button id>\",\"interaction\":{\"action\":\"open_url\",\"url\":\"https://<user-address>\"}}, and never invent links, prices or features to make the page look complete. When the content is short, shorten the page with {\"op\":\"set_page_size\",\"page_id\":\"<page id>\",\"size\":{\"width\":13716000,\"height\":<EMU>}} and move body and footer up (and resize page-bg) with set_geometry instead of adding content.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build sections with row and column layouts (set_layout, design), then text and shapes (add_node, set_text, set_geometry, set_style).",
         "changes_apply with the revision you read. allowed_intents needs content and design.",
@@ -415,13 +416,13 @@ const SLIDES: Page = Page {
     title: "Slides",
     description: "A slide deck as a slides artifact, exported as PPTX.",
     task: true,
-    tools: &["design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "render_get", "artifact_export", "figure_render_link", "proposal_create", "proposal_preview", "proposal_apply", "design_themes_search", "design_themes_apply", "artifact_open"],
+    tools: &["design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "operation_schema", "render_get", "artifact_export", "figure_render_link", "proposal_create", "proposal_preview", "proposal_apply", "design_themes_search", "design_themes_apply", "artifact_open"],
     steps: &[
         SLIDES_EXISTING_DECK,
         SLIDES_EXISTING_LOOK,
         SLIDES_NEW_DECK,
         SLIDES_USER_LOOK,
-        "For an imported PPTX, artifact_inspect with office_objects=true identifies original tables and chart fields. Use edit_office_object on the returned object_id. Table actions table_text (row, column, text), merge (row, column, row_span, column_span) and split (row, column) use content intent. Chart action chart_value takes the returned series, field, index and a replacement value with data intent. Indices are zero-based. Save as PPTX to keep native objects.",
+        "For an imported PPTX, artifact_inspect with office_objects=true identifies original tables and chart fields. Use edit_office_object on the returned object_id; its fields come from operation_schema(ops=[\"edit_office_object\"]). Table actions table_text (row, column, text), merge (row, column, row_span, column_span) and split (row, column) use content intent. Chart action chart_value takes the returned series, field, index and a replacement value with data intent. Indices are zero-based. Save as PPTX to keep native objects.",
         "artifact_create with kind slides and size slide_16_9: 12192000 x 6858000 EMU (960 x 540 pt).",
         "artifact_inspect the artifact to get its page ids and revision.",
         "Slide node kinds are text, rectangle, ellipse, line, path and image; groups and tables are refused. Slide styles take font_family, font_size, color, fill, stroke, stroke_width, bold, italic and align, plus stroke_start and stroke_end on lines and one shadow on a rectangle or ellipse. vertical_align, line_height_milli, letter_spacing, font_weight, stroke_dash, underline, corner_radius, opacity_milli and gradient are refused with UNSUPPORTED_OPERATION, so text sits at the top of its box: place each text box where its first line belongs. A new text, rectangle or ellipse node without a style gets a white fill and a 1 pt blue-grey outline, so give every text box fill \"none\", stroke \"none\" and stroke_width 0, and give every shape its fill and stroke explicitly. Colours are #RRGGBB or \"none\".",
@@ -733,8 +734,9 @@ fn slides_example_text() -> String {
 
 const WORKBOOK_EDIT: Page = Page {
     slug: "workbook-edit", title: "Edit a workbook", description: "Edit cells in an XLSX workbook and keep its formatting.", task: true,
-    tools: &["artifact_create", "artifact_open", "artifact_inspect", "changes_validate", "changes_apply", "artifact_validate", "artifact_save"],
+    tools: &["artifact_create", "artifact_open", "artifact_inspect", "operation_schema", "changes_validate", "changes_apply", "artifact_validate", "artifact_save"],
     steps: &[
+        "changes_apply lists edit_office_object by name only: call operation_schema(ops=[\"edit_office_object\"]) once for its actions and fields before the first one.",
         "Check an edit with artifact_validate and by reading the edited cells back with artifact_inspect (node_ids such as 1!B3). A workbook has no page layout, so render_get is refused with UNSUPPORTED_OPERATION. To check the saved file, open the saved copy and read the same cells; save an XLSM workbook as .xlsm.",
         "For an XLSM workbook, artifact_inspect with office_objects=true lists public no-argument Subs in standard VBA modules. Use edit_office_object with the module object_id and edit {action: run_macro, procedure, sheet} (zero-based worksheet; content intent). The in-process VBA interpreter supports workbook ranges, cell values, formulas and local VBA control flow. Save as XLSM to retain the native VBA project. Opening alone does not execute a macro.",
         "Create kind xlsx or open a .xlsx file. Inspect the workbook for sheet names, cell inputs and displayed results.",
@@ -759,11 +761,12 @@ const DOCUMENT_EDIT: Page = Page {
     description: "Create or edit an editable Word or Hangul document and save it in its native format.",
     task: true,
     tools: &[
-        "artifact_create", "artifact_open", "artifact_inspect", "changes_validate", "changes_apply", "render_get", "artifact_save", "artifact_export",
+        "artifact_create", "artifact_open", "artifact_inspect", "operation_schema", "changes_validate", "changes_apply", "render_get", "artifact_save", "artifact_export",
         "flow_styles", "artifact_save_state",
     ],
     steps: &[
         "Mode: Read. Prioritize clear heading hierarchy (>= 1.25x per level), comfortable line lengths, generous margins, and calm neutral typography over decorative styling.",
+        "changes_apply lists insert_flow_block, set_named_style, set_paragraph_format, set_table_dimensions, set_page_setup and edit_office_object by name only: call operation_schema(ops=[...]) for the fields of those you send first.",
         "To merge native HWP table cells, artifact_inspect with office_objects=true lists table IDs and zero-based cell coordinates. Use edit_office_object with object_id and edit {action: merge, row, column, row_span, column_span}, or {action: split, row, column} on a merged anchor. Both take content intent. Read the table after a topology change.",
         "For a new document, create the requested native kind with artifact_create if the workspace does not already provide a blank target. For an existing file, artifact_open copies it into the workspace and infers docx, hwpx or hwp from its extension.",
         DOCUMENT_LAYOUT,
@@ -937,7 +940,7 @@ const PAPER_FIGURE: Page = Page {
     description: "A data figure for a paper: a dataset from CSV, panels with plots, evidence from a PDF, at print size and without auxiliary text. Architecture and pipeline diagrams use the paper-diagram page.",
     task: true,
     tools: &["artifact_validate",
-        "design_guide", "asset_import", "source_import_csv", "source_extract_pdf", "artifact_create", "changes_validate", "changes_apply",
+        "design_guide", "asset_import", "source_import_csv", "source_extract_pdf", "artifact_create", "operation_schema", "changes_validate", "changes_apply",
         "figure_dataset_edit", "figure_render_link", "render_get", "artifact_export",
     ],
     steps: &[
@@ -950,7 +953,7 @@ const PAPER_FIGURE: Page = Page {
         "asset_import each file (the CSV and the PDF). It returns sha256, mime and bytes.",
         "source_import_csv with the CSV sha256 and optional columns: name, data_type (category, numeric, count or text) and unit. Columns that are not declared are text. The result is a dataset with its version_hash.",
         "source_extract_pdf with the PDF sha256 returns evidence (page, region and text) for the pages you name (0-based), or for every page when pages is empty; a document over 4096 pages needs a page list. Check document_complete: it is true only when read_pages covers every page of the document. After a request for some pages it is false, so say which pages were read (read_pages) and do not describe the rest of the PDF as read. page_reports lists non-blocking diagnostics for content that was not interpreted, such as images. Use it for the figure's evidence.",
-        "artifact_create with kind figure. Then add the data: put_dataset (data), add_panel (content), set_plot (data: panel_id and plot), set_axis_label (content), set_axis_ticks (design), set_caption (content), put_evidence (content).",
+        "artifact_create with kind figure. Then add the data: put_dataset (data), add_panel (content), set_plot (data: panel_id and plot), set_axis_label (content), set_axis_ticks (design), set_caption (content), put_evidence (content). changes_apply lists the Figure operations by name only: call operation_schema(ops=[...]) for the fields of those you send first.",
         "Only the user approves a review: put_evidence with review_state reviewed (or user_provided on paper_evidence), and set_figure_visual_review that approves or clears the review, are refused with CONTENT_LOCKED (REVIEW_USER_ONLY), and so are history_undo, history_redo and history_undo_change that would restore or take away such a state. Keep evidence unreviewed and a review pending or needs_revision.",
         "Diagrams: connect_diagram and add_diagram_node (content). A diagram node can reference evidence_ids. arrange_panels (design) and set_panel_label (content) place the panels.",
         "Check the capability report (artifact_validate) for Effects before you use gradients or shadows in a figure.",
@@ -1016,11 +1019,11 @@ const WEB_CODE: Page = Page {
     title: "Web code",
     description: "A web project kept as an artifact. Open it to see the page directly on the desktop board on Windows with WebView2.",
     task: true,
-    tools: &["artifact_create", "web_materialize", "artifact_inspect", "changes_validate", "changes_apply", "artifact_validate", "artifact_save", "artifact_export"],
+    tools: &["artifact_create", "web_materialize", "artifact_inspect", "changes_validate", "changes_apply", "operation_schema", "artifact_validate", "artifact_save", "artifact_export"],
     steps: &[
         "artifact_create with kind web_code and a title.",
         "web_materialize writes the source files to a project folder in the workspace and returns the entry path. That folder is a copy. The artifact is the source: do not edit the folder directly.",
-        "Change files with replace_web_source (content: path with / separators and no .. segments, expected_hash of the current file) or mapped_web_edit (content: mapping_id and property from the artifact).",
+        "Change files with replace_web_source (content: path with / separators and no .. segments, expected_hash of the current file) or mapped_web_edit (content: mapping_id and property from the artifact). Their fields come from operation_schema(ops=[\"replace_web_source\", \"mapped_web_edit\"]).",
         "changes_apply. allowed_intents needs content.",
         "The open web board reloads committed changes automatically. To update a separate source copy, call web_materialize with the new revision. Without WebView2, export HTML or ZIP.",
         "artifact_validate for the diagnostics of the current revision. Check edited text in the source (artifact_inspect with node_ids set to file paths) or in the exported HTML. A web project has no pages, so render_get is refused with UNSUPPORTED_OPERATION; for a visual check use the desktop web board.",
@@ -1045,9 +1048,9 @@ const CANVAS_COMPONENTS: Page = Page {
     title: "Canvas components",
     description: "Mark a Canvas page as a local component source, materialize instances, update overrides, and detach safely.",
     task: false,
-    tools: &["artifact_inspect", "changes_validate", "changes_apply", "history_undo"],
+    tools: &["artifact_inspect", "changes_validate", "changes_apply", "operation_schema", "history_undo"],
     steps: &[
-        "A component source is a Canvas page in the same artifact. Use set_page_role with role=component, then instantiate_component with the target page, source page id, a new instance_id and bounds in EMU.",
+        "A component source is a Canvas page in the same artifact. Use set_page_role with role=component, then instantiate_component with the target page, source page id, a new instance_id and bounds in EMU. Their fields, and detach_instance's, come from operation_schema(ops=[\"set_page_role\", \"instantiate_component\", \"detach_instance\"]).",
         "The instance is a normal Group whose children have deterministic ids instance_id::source_node_id. Child bounds stay relative to their parent; moving the Group does not shift child coordinates.",
         "Text and style edits on an instance child create local overrides. Later source edits refresh unoverridden fields; detach_instance keeps the current materialized nodes and removes the source link.",
         "Other operations on a materialized child, nested component instances, and component references across artifacts are refused. Source or token updates that would change a locked instance or child are refused atomically.",
@@ -1423,25 +1426,26 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
             } else {
                 text.push_str("- Diagrams: Figure diagrams allow only rectangles, ellipses, math formulas, and straight center-to-center connectors; draw architectures/elbows/typed shapes on Canvas (topic=\"paper-diagram\").\n");
             }
+            text.push_str("- changes_apply lists Figure operations by name only: call operation_schema(ops=[...]) for their fields first.\n");
             text.push_str("- Deep references: topic=\"paper-figure\", \"paper-diagram\", \"glossary\".\n");
         }
         (ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp, _) => {
             text.push_str(&format!(
                 "- {DOCUMENT_LAYOUT}\n\
-                 - Edit named styles via set_named_style and add blocks via insert_flow_block; keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping.\n\
+                 - Edit named styles via set_named_style and add blocks via insert_flow_block (fields: operation_schema(ops=[\"set_named_style\", \"insert_flow_block\"])); keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping.\n\
                  - Deep references: topic=\"document-edit\", \"design-system\", \"glossary\".\n"
             ));
         }
         (ArtifactKind::WebCode, _) => {
             text.push_str(
-                "- Edit project files with replace_web_source (expected_hash) or mapped_web_edit; keep semantic HTML/CSS, accessible contrast (>= 4.5:1), >= 11 px text, and real copy (no placeholders).\n\
+                "- Edit project files with replace_web_source (expected_hash) or mapped_web_edit (fields: operation_schema(ops=[\"replace_web_source\", \"mapped_web_edit\"])); keep semantic HTML/CSS, accessible contrast (>= 4.5:1), >= 11 px text, and real copy (no placeholders).\n\
                  - Export only format=\"html\" (inlined single file) or \"zip\" (full project); do not pass page_indices. Save native via artifact_save.\n\
                  - Deep references: topic=\"web-code\", \"design-quality\", \"glossary\".\n",
             );
         }
         (ArtifactKind::Xlsx | ArtifactKind::Xlsm, _) => {
             text.push_str(
-                "- Edit cells with set_text using 1-based sheet index and A1 address (e.g. \"1!B2\"); prefix formulas with '='. Use edit_office_object with 1-based sheet object_id (and 0-based row/column indices) for formatting, dimensions, filters, and tables.\n\
+                "- Edit cells with set_text using 1-based sheet index and A1 address (e.g. \"1!B2\"); prefix formulas with '='. Use edit_office_object with 1-based sheet object_id (and 0-based row/column indices) for formatting, dimensions, filters, and tables (fields: operation_schema(ops=[\"edit_office_object\"])).\n\
                  - Save native workbook via artifact_save.\n\
                  - Deep references: topic=\"workbook-edit\", \"glossary\".\n",
             );
@@ -1977,6 +1981,76 @@ pub fn get_prompt(name: &str, arguments: Option<&Value>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The name-only operations `text` names without saying where their fields are: neither `operation_schema` nor the
+    /// operation's own JSON (`"op":"<op>"`) is in it.
+    pub(crate) fn unexplained_name_only_operations(text: &str) -> Vec<&'static str> {
+        let lower = text.to_lowercase();
+        if lower.contains("operation_schema") {
+            return Vec::new();
+        }
+        crate::catalog::name_only_operations()
+            .into_iter()
+            .filter(|op| has_word(&lower, op) && !text.contains(&format!("\"op\":\"{op}\"")) && !text.contains(&format!("\\\"op\\\":\\\"{op}\\\"")))
+            .collect()
+    }
+
+    /// Bug 19, fix 2 review: every guide, topic page, stage guide, prompt and job guidance that names an operation changes_apply
+    /// lists by name only also says how to get its fields, across kinds, titles and modes.
+    #[test]
+    fn every_text_that_names_a_name_only_operation_says_where_its_fields_are() {
+        let kinds = [
+            ArtifactKind::Canvas, ArtifactKind::WebCode, ArtifactKind::Slides, ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp,
+            ArtifactKind::Figure, ArtifactKind::Xlsx, ArtifactKind::Xlsm,
+        ];
+        let hints = [
+            "", "Landing page", "Event poster", "Instagram social post", "Dashboard", "Mobile app screen", "Portfolio showcase",
+            "Transformer architecture diagram", "Pipeline overview", "Accuracy plot", "Quarterly pitch deck", "Research seminar slides",
+            "발표 후 배포할 읽기용 자료", "Meeting minutes", "Budget",
+        ];
+        let modes = [DesignMode::Persuade, DesignMode::Operate, DesignMode::Read, DesignMode::Experience];
+        let mut texts: Vec<(String, String)> = Vec::new();
+        for page in PAGES {
+            texts.push((format!("page {}", page.slug), page_body(page)));
+        }
+        for topic in ["shapes-json", PAPER_DIAGRAM_EXAMPLE, SLIDES_EXAMPLE, DIRECTIONS_TOPIC] {
+            texts.push((format!("topic {topic}"), guide_topic(topic).expect("a topic")));
+        }
+        texts.push(("index".into(), compact_index()));
+        for prompt in prompts_result()["prompts"].as_array().expect("prompts") {
+            let name = prompt["name"].as_str().expect("a name");
+            texts.push((format!("prompt {name}"), get_prompt(name, None).expect("the prompt").to_string()));
+        }
+        for kind in kinds {
+            for hint in hints {
+                texts.push((format!("guide {kind:?} {hint:?}"), guide_for(kind, hint).text));
+                texts.push((format!("compact {kind:?} {hint:?}"), compact_guide_for(kind, hint).text));
+                texts.push((format!("job {kind:?} {hint:?}"), job_design_guidance_for(kind, hint, hint)));
+                for stage in [GuideStage::Explore, GuideStage::Build] {
+                    texts.push((format!("stage {stage:?} {kind:?} {hint:?}"), guide_for_stage(kind, hint, None, stage, &[]).text));
+                }
+                for mode in modes {
+                    texts.push((format!("compact {kind:?} {hint:?} {mode:?}"), compact_guide_with_mode(kind, hint, mode).text));
+                    texts.push((format!("difference {kind:?} {hint:?} {mode:?}"), compact_mode_difference(kind, hint, mode, "a1")));
+                    for stage in [GuideStage::Explore, GuideStage::Build] {
+                        texts.push((format!("stage {stage:?} {kind:?} {hint:?} {mode:?}"), guide_for_stage(kind, hint, Some(mode), stage, &[]).text));
+                    }
+                }
+            }
+        }
+        let mut failures: Vec<String> = Vec::new();
+        for (what, text) in &texts {
+            let missing = unexplained_name_only_operations(text);
+            if !missing.is_empty() && !failures.iter().any(|f| f.ends_with(&format!("{missing:?}")) && f.starts_with(what.split(' ').next().unwrap_or(""))) {
+                failures.push(format!("{what}: {missing:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "texts that name a name-only operation without operation_schema:\n{}", failures.join("\n"));
+        // The check itself catches a bare name.
+        assert_eq!(unexplained_name_only_operations("shorten the page with set_page_size"), ["set_page_size"]);
+        assert!(unexplained_name_only_operations("{\"op\":\"set_page_size\",\"page_id\":\"p\"}").is_empty());
+        assert!(unexplained_name_only_operations("set_text and set_style only").is_empty(), "listed operations need no lookup");
+    }
 
     #[test]
     fn natural_sizes_are_whole_when_they_are_and_decimal_otherwise() {

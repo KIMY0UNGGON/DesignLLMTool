@@ -21,7 +21,9 @@
     registration it reads the entry back and counts it only when its command is this copy's executable. For Gemini CLI
     and other clients (Claude Desktop, Cursor, VS Code) it prints the configuration to paste. A client behind a batch
     shim with a cmd.exe character in a path is not registered and is left to that configuration (for Codex CLI, a
-    config.toml entry).
+    config.toml entry). For Codex CLI it also adds default_tools_approval_mode = "approve" to the designllm table of its
+    config.toml, so that the tools that write files run without a per-call approval (also in codex exec); a mode that is
+    already set is kept.
 
     Windows 10/11 x64 only.
 
@@ -378,13 +380,16 @@ function Test-PlainEntry([string]$name, $registration, $own) {
         $first = "${ServerName}:"
         $known = '^(  (Scope|Status|Issue|Command|Args): .*|  Type: stdio|  Environment:|To remove this server, run: .*)$'
     } elseif ($name -eq "codex") {
-        # `codex mcp get`: "env: KEY=*****", "cwd: <folder>", "startup_timeout_sec: ..." and the like when they are set.
+        # `codex mcp get`: "env: KEY=*****", "cwd: <folder>", "startup_timeout_sec: ..." and the like when they are set. It
+        # does not show every key (per-tool settings, for one), so the table in config.toml is read as well. The approval
+        # mode is carried over.
         $first = $ServerName
-        $known = '^(  (command|args|remove): .*|  enabled: true|  transport: stdio|  cwd: -|  env: -)$'
+        $known = '^(  (command|args|remove): .*|  enabled: true|  transport: stdio|  cwd: -|  env: -|  ' + $CodexApprovalKey + ': (auto|prompt|writes|approve))$'
     }
     if ($known) {
         if ($lines.Count -lt 2 -or -not [string]::Equals($lines[0], $first, [System.StringComparison]::Ordinal)) { return $false }
-        return (@($lines | Select-Object -Skip 1 | Where-Object { $_ -cnotmatch $known }).Count -eq 0)
+        if (@($lines | Select-Object -Skip 1 | Where-Object { $_ -cnotmatch $known }).Count -ne 0) { return $false }
+        return ($name -ne "codex" -or (Test-PlainCodexTable))
     }
     # AGY lists no environment variables or other settings, so the entry is read from the file where AGY keeps its
     # servers, %USERPROFILE%\.gemini\config\mcp_config.json: an enabled entry with only "command", "args" and
@@ -427,6 +432,213 @@ function Restore-Previous([string]$name, [string]$cli, $steps, [string]$previous
     return "lost"
 }
 
+# Codex CLI asks before each call of an MCP tool that is not marked read-only (readOnlyHint) or both non-destructive and
+# closed-world; `codex exec`, which cannot ask, refuses the call (measured with approval_policy "never").
+# default_tools_approval_mode = "approve" in the server's own table lets this server's tools run without that question;
+# the approval policy and other servers are not touched. `codex mcp add` cannot write that key and drops it (and every
+# [mcp_servers.designllm.*] table) when it rewrites an entry, so this script adds the line to config.toml itself, in
+# CODEX_HOME or %USERPROFILE%\.codex.
+$CodexApprovalKey = "default_tools_approval_mode"
+$CodexApprovalMode = "approve"
+$codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
+$codexConfig = Join-Path $codexHome "config.toml"
+$codexTablePath = @("mcp_servers", $ServerName)
+
+# The text of a TOML basic string ("...") without its quotes, decoded, or $null when it holds an escape this script does not
+# decode (such a key part then stands for any name).
+function ConvertFrom-TomlBasic([string]$text) {
+    if ($text -cmatch '\\(?![btnfr"\\]|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8})') { return $null }
+    try { return (ConvertFrom-TomlEscapes $text) } catch { return $null }
+}
+function ConvertFrom-TomlEscapes([string]$text) {
+    return [regex]::Replace($text, '\\(u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|.)', {
+        param($m)
+        $code = $m.Groups[1].Value
+        switch -CaseSensitive ($code) {
+            "b" { return [string][char]8 }
+            "t" { return "`t" }
+            "n" { return "`n" }
+            "f" { return [string][char]12 }
+            "r" { return "`r" }
+            default {
+                if ($code.Length -gt 1) { return [char]::ConvertFromUtf32([Convert]::ToInt32($code.Substring(1), 16)) }
+                return $code
+            }
+        }
+    })
+}
+
+# The TOML key at the start of $text: dotted parts that are bare, "basic" or 'literal', decoded as Codex reads them. Returns
+# the parts and the text after the key, or $null when $text does not start with a key.
+function Read-TomlKey([string]$text) {
+    $parts = New-Object System.Collections.Generic.List[object]
+    $rest = $text
+    while ($true) {
+        $rest = $rest.TrimStart(" `t")
+        if ($rest -cmatch '^[A-Za-z0-9_-]+') { $token = $Matches[0]; $parts.Add($token) }
+        elseif ($rest -cmatch '^"((?:[^"\\]|\\.)*)"') { $token = $Matches[0]; $parts.Add((ConvertFrom-TomlBasic $Matches[1])) }
+        elseif ($rest -cmatch "^'([^']*)'") { $token = $Matches[0]; $parts.Add($Matches[1]) }
+        else { return $null }
+        $rest = $rest.Substring($token.Length).TrimStart(" `t")
+        if ($rest.StartsWith(".")) { $rest = $rest.Substring(1); continue }
+        return [pscustomobject]@{ Parts = $parts.ToArray(); Rest = $rest }
+    }
+}
+
+# Whether key parts name the designllm table or something inside it ($null parts match any name). A path of one part,
+# mcp_servers itself, counts only for a key: `mcp_servers = { ... }`.
+function Test-CodexMention([object[]]$parts, [bool]$isKey) {
+    if ($parts.Count -eq 0 -or ($parts.Count -lt 2 -and -not $isKey)) { return $false }
+    for ($i = 0; $i -lt [Math]::Min(2, $parts.Count); $i++) {
+        if ($null -ne $parts[$i] -and -not [string]::Equals($parts[$i], $codexTablePath[$i], [System.StringComparison]::Ordinal)) { return $false }
+    }
+    return $true
+}
+
+# The designllm table of Codex's config.toml, read line by line as Codex reads its keys (bare, "basic" or 'literal' parts):
+# $null unless the file is UTF-8 and has exactly one [mcp_servers.designllm] header. Keys are the keys of that table's own
+# lines, Mode and Command their values when they are plain strings. Other is true when the table or anything inside it is
+# named anywhere else: a sub-table such as [mcp_servers.designllm.tools.<tool>] (per-tool approvals, which `codex mcp get`
+# does not show), a dotted key, an inline table, or a header this script cannot read. Text inside multi-line strings is
+# read as lines too.
+function Read-CodexTable {
+    if (-not (Test-Path -LiteralPath $codexConfig -PathType Leaf)) { return $null }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($codexConfig)
+        $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        $offset = if ($bom) { 3 } else { 0 }
+        $text = (New-Object System.Text.UTF8Encoding($false, $true)).GetString($bytes, $offset, $bytes.Length - $offset)
+    } catch { return $null }
+    $lines = [regex]::Split($text, '(?<=\n)')
+    $header = -1; $other = $false; $inTable = $false; $current = @()
+    $keys = New-Object System.Collections.Generic.List[string]; $mode = ""; $command = ""
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $line = $lines[$i].TrimEnd([char[]]"`r`n").TrimStart(" `t")
+        if ($line -ceq "" -or $line.StartsWith("#")) { continue }
+        if ($line.StartsWith("[")) {
+            $array = $line.StartsWith("[[")
+            $close = if ($array) { "]]" } else { "]" }
+            $key = Read-TomlKey $line.Substring($close.Length)
+            $inTable = $false
+            if (-not $key -or -not $key.Rest.StartsWith($close) -or $key.Rest.Substring($close.Length) -cnotmatch '^[ \t]*(#.*)?$') {
+                # A header this script cannot read: whatever follows may belong to the designllm table.
+                $other = $true; $current = @($null); continue
+            }
+            $current = $key.Parts
+            if (-not $array -and $current.Count -eq 2 -and $null -ne $current[0] -and $null -ne $current[1] -and (Test-CodexMention $current $false)) {
+                if ($header -ge 0) { return $null }
+                $header = $i; $inTable = $true
+            } elseif (Test-CodexMention $(if ($array) { @($current) + @($null) } else { $current }) $false) {
+                # [mcp_servers.designllm.<...>] or [[mcp_servers...]]: a sub-table, or a second form of the table.
+                $other = $true
+            }
+            continue
+        }
+        $key = Read-TomlKey $line
+        if (-not $key -or -not $key.Rest.StartsWith("=")) { continue }
+        if ($inTable) {
+            $name = if ($null -eq $key.Parts[0]) { "?" } else { [string]$key.Parts[0] }
+            $keys.Add($name)
+            if ($key.Parts.Count -eq 1) {
+                $value = $key.Rest.Substring(1).Trim(" `t")
+                $string = [regex]::Match($value, '^(?:''([^'']*)''|"((?:[^"\\]|\\.)*)")[ \t]*(?:#.*)?$')
+                if ($string.Success) {
+                    $plain = if ($string.Groups[1].Success) { $string.Groups[1].Value } else { ConvertFrom-TomlBasic $string.Groups[2].Value }
+                    if ($name -ceq $CodexApprovalKey) { $mode = $plain } elseif ($name -ceq "command") { $command = $plain }
+                }
+            }
+        } elseif (Test-CodexMention (@($current) + @($key.Parts)) $true) {
+            $other = $true
+        }
+    }
+    if ($header -lt 0) { return $null }
+    return [pscustomobject]@{ Bytes = $bytes; Bom = $bom; Text = $text; Lines = $lines; Header = $header; Keys = $keys.ToArray(); Other = $other; Mode = $mode; Command = $command }
+}
+
+# Whether Codex's designllm table holds nothing but what this script writes (command, args and the approval mode), with no
+# sub-table: `codex mcp add` drops every other key and sub-table when it replaces the entry.
+function Test-PlainCodexTable {
+    $table = Read-CodexTable
+    if (-not $table -or $table.Other) { return $false }
+    return (@($table.Keys | Where-Object { @("command", "args", $CodexApprovalKey) -cnotcontains $_ }).Count -eq 0)
+}
+
+# The approval mode `codex mcp get` reports for the entry ($registration from Get-Registration), or "".
+function Get-CodexApprovalMode($registration) {
+    $match = [regex]::Match($registration.Text, '(?m)^\s*' + $CodexApprovalKey + ':\s*(\S+)\s*$')
+    if ($match.Success) { return $match.Groups[1].Value }
+    return ""
+}
+
+# Writes $bytes into config.toml in place, so that a symbolic link keeps pointing at it and a hard link keeps sharing it.
+function Write-CodexConfig([byte[]]$bytes) {
+    try { [System.IO.File]::WriteAllBytes($codexConfig, $bytes); return $true } catch { return $false }
+}
+
+# Adds `default_tools_approval_mode = "$mode"` to the designllm table of an entry that runs $command, unless the entry
+# already has a mode. A copy of the file is kept next to it until the end. Reads the entry back through `codex mcp get`,
+# and puts the file back as it was when the entry does not show that mode or no longer runs $command. Returns "set",
+# "present" (the entry has a mode, left as it is), "manual" (the table could not be found or written; the file is as it
+# was), "restored" (the line was taken out again) or "lost" (the file could not be put back; the copy is in
+# $script:codexBackup).
+$script:codexBackup = ""
+function Set-CodexApproval([string]$cli, [string]$command, [string]$mode) {
+    $script:codexBackup = ""
+    $current = Get-Registration "codex" $cli $ServerName
+    if ((Get-CodexApprovalMode $current) -ne "") { return "present" }
+    $table = Read-CodexTable
+    if (-not $table -or $table.Other -or @($table.Keys) -ccontains $CodexApprovalKey) { return "manual" }
+    $newline = if ($table.Text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.AddRange([string[]]$table.Lines)
+    $line = "$CodexApprovalKey = `"$mode`""
+    if ($lines[$table.Header].EndsWith("`n")) { $line += $newline } else { $lines[$table.Header] += $newline }
+    $lines.Insert($table.Header + 1, $line)
+    $body = (New-Object System.Text.UTF8Encoding($false)).GetBytes(-join $lines)
+    $written = if ($table.Bom) { [byte[]](@(0xEF, 0xBB, 0xBF) + $body) } else { $body }
+    $backup = "$codexConfig.designllm-backup-" + [guid]::NewGuid().ToString("N")
+    try { [System.IO.File]::WriteAllBytes($backup, $table.Bytes) } catch { Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue; return "manual" }
+    $same = { param($expected) $now = $null; try { $now = [System.IO.File]::ReadAllBytes($codexConfig) } catch { }; $null -ne $now -and [Convert]::ToBase64String($now) -ceq [Convert]::ToBase64String($expected) }
+    if (-not (Write-CodexConfig $written)) {
+        # A write that failed before it changed anything leaves the file as it was.
+        if ((& $same $table.Bytes) -or ((Write-CodexConfig $table.Bytes) -and (& $same $table.Bytes))) { Remove-Item -LiteralPath $backup -Force; return "manual" }
+        $script:codexBackup = $backup; return "lost"
+    }
+    $after = Get-Registration "codex" $cli $ServerName
+    if ((Test-RunsCommand $after $command) -and (Get-CodexApprovalMode $after) -ceq $mode) { Remove-Item -LiteralPath $backup -Force; return "set" }
+    # Put the file back only while it holds exactly what this script wrote.
+    if ((& $same $written) -and (Write-CodexConfig $table.Bytes) -and (& $same $table.Bytes)) { Remove-Item -LiteralPath $backup -Force; return "restored" }
+    $script:codexBackup = $backup
+    return "lost"
+}
+
+# Reports what Set-CodexApproval did ($result) for $mode. $carried: the mode was the entry's own before `codex mcp add`
+# dropped it, so anything but "set" means the update took it away. Returns $true when the entry has its mode.
+function Write-CodexApprovalReport([string]$result, [string]$mode, [bool]$carried) {
+    $line = "$CodexApprovalKey = `"$mode`""
+    $where = "under [mcp_servers.$ServerName] in $codexConfig"
+    $backup = if ($script:codexBackup) { " A copy of the file from before this script changed it is $($script:codexBackup)." } else { "" }
+    switch ($result) {
+        "set" {
+            if ($carried) { Write-Host "codex: set $line for '$ServerName' in $codexConfig again, as the entry had it." }
+            else { Write-Host "codex: set $line for '$ServerName' in $codexConfig, so its tools run without a per-call approval (in codex exec as well)." }
+            return $true
+        }
+        "present" { return $true }
+    }
+    $why = switch ($result) {
+        "manual" { "there is no single [mcp_servers.$ServerName] table it can read there, or the file could not be written; this script did not change the file" }
+        "restored" { "codex did not report the line after it was written, so this script put the file back as it was" }
+        default { "codex did not report the line after it was written, and this script could not put the file back: check the table, which may hold the line.$backup" }
+    }
+    if ($carried) {
+        Write-Warning "codex: updating '$ServerName' to this copy removed its $line (codex mcp add drops it), and this script could not write it again: $why. To restore it, add the line $line $where."
+    } else {
+        Write-Warning "codex: could not set the tool approval of '$ServerName': $why. Codex asks before each call of a tool that writes a file (artifact_save, artifact_export), and codex exec refuses such calls. To allow them, add the line $line $where, or start codex exec with -c 'mcp_servers.$ServerName.$CodexApprovalKey=`"$mode`"'."
+    }
+    return $false
+}
+
 # Prefix + executable + arguments adds the server. InPlace: `mcp add` replaces an entry of the same name (Codex CLI, and AGY
 # "add or update"), so an update needs no removal first; Claude Code refuses a name it already has.
 $registrations = [ordered]@{
@@ -462,7 +674,7 @@ if ($Client -ne "print") {
             $failed += $name
             continue
         }
-        $replace = $false
+        $replace = $false; $previousMode = ""
         if (-not $DryRun) {
             $current = Get-Registration $name $cli $ServerName
             if ($current.State -eq "failed") {
@@ -476,6 +688,15 @@ if ($Client -ne "print") {
                 # this script cannot restore, and it may come from a project's settings rather than the user's.
                 if (Test-RunsThisCopy $current) {
                     Write-Host "$name already has a '$ServerName' server that runs this copy; kept as it is."
+                    # An entry this script wrote before it set the approval mode gets it now.
+                    if ($name -eq "codex" -and (Get-CodexApprovalMode $current) -eq "") {
+                        $own = Get-OwnPackageEntry $current
+                        if ($own -and (Test-PlainEntry $name $current $own)) {
+                            [void](Write-CodexApprovalReport (Set-CodexApproval $cli $exePath $CodexApprovalMode) $CodexApprovalMode $false)
+                        } else {
+                            Write-Host "codex: its '$ServerName' entry has other settings, so its tool approval was not changed. To let its tools run without a per-call approval, add the line $CodexApprovalKey = `"$CodexApprovalMode`" under [mcp_servers.$ServerName] in $codexConfig."
+                        }
+                    }
                     $kept += $name
                     continue
                 }
@@ -498,12 +719,14 @@ if ($Client -ne "print") {
                     continue
                 }
                 if (-not (Test-PlainEntry $name $current $own)) {
-                    Write-Host "$name has a '$ServerName' server that runs $($own.Exe) with settings besides its command and arguments (such as environment variables, a timeout or a disabled state), which this script cannot carry over; kept as it is. To update it, change its command to $exePath where it is defined in the $name settings."
+                    Write-Host "$name has a '$ServerName' server that runs $($own.Exe) with other settings besides its command and arguments, which this script cannot carry over; kept as it is. To update it, change its command to $exePath where it is defined in the $name settings."
                     $kept += $name
                     continue
                 }
                 $replace = $true
                 $previous = $own.Exe
+                # `codex mcp add` drops the approval mode: it is written again after the update, and after a restore.
+                $previousMode = if ($name -eq "codex") { Get-CodexApprovalMode $current } else { "" }
                 Write-Host "$name has a '$ServerName' server that runs $previous; replacing it with this copy."
                 # Claude Code's entry is removed first, and put back below when this copy is not registered.
                 if (-not $steps.InPlace -and -not (Invoke-Cli $cli $steps.Remove)) {
@@ -532,7 +755,10 @@ if ($Client -ne "print") {
                 $byHand = "Register this copy by hand: $(Format-Command $cli $steps.Add)"
                 switch (Restore-Previous $name $cli $steps $previous $current) {
                     "unchanged" { Write-Warning "$name did not register this copy; its '$ServerName' server still runs $previous. $byHand" }
-                    "restored" { Write-Warning "$name did not register this copy, so its previous '$ServerName' server, which runs $previous, was registered again. $byHand" }
+                    "restored" {
+                        Write-Warning "$name did not register this copy, so its previous '$ServerName' server, which runs $previous, was registered again. $byHand"
+                        if ($previousMode) { [void](Write-CodexApprovalReport (Set-CodexApproval $cli $previous $previousMode) $previousMode $true) }
+                    }
                     "foreign" { Write-Warning "$name did not register this copy and now has a '$ServerName' server that this script did not write; kept as it is. The previous one ran $previous. Check its settings, then run install.ps1 again." }
                     "unknown" { Write-Warning "$name did not register this copy and did not report clearly which '$ServerName' server it has now, so nothing more was changed. Check with: $(Format-Command $cli @('mcp', 'list')). $byHand, or put back the previous one: $(Format-Command $cli $restore)" }
                     default { Write-Warning "$name did not register this copy, and its previous '$ServerName' server, which ran $previous, could not be registered again. $byHand, or put back the previous one: $(Format-Command $cli $restore)" }
@@ -541,6 +767,25 @@ if ($Client -ne "print") {
                 continue
             }
         } elseif ($added -and -not $DryRun) { $added = Test-RunsThisCopy (Get-Registration $name $cli $ServerName) }
+        if ($added -and $name -eq "codex") {
+            if ($DryRun) {
+                # Read from config.toml without running Codex: an entry of this copy that has a mode is left as it is, and
+                # an entry that is replaced gets its own mode again.
+                $table = Read-CodexTable
+                if (-not ($table -and $table.Mode -and [string]::Equals($table.Command, $exePath, [System.StringComparison]::OrdinalIgnoreCase))) {
+                    $mode = if ($table -and $table.Mode) { $table.Mode } else { $CodexApprovalMode }
+                    Write-Host "> add $CodexApprovalKey = `"$mode`" under [mcp_servers.$ServerName] in $codexConfig"
+                }
+            } else {
+                $carried = [bool]($replace -and $previousMode)
+                $mode = if ($carried) { $previousMode } else { $CodexApprovalMode }
+                # An update that takes the entry's own mode away is a failed update.
+                if (-not (Write-CodexApprovalReport (Set-CodexApproval $cli $exePath $mode) $mode $carried) -and $carried) {
+                    $failed += $name
+                    continue
+                }
+            }
+        }
         if ($added) {
             if ($replace) { $updated += $name } else { $done += $name }
             # The clients print arguments joined by spaces, so a project path with a space cannot be told from two
@@ -564,11 +809,11 @@ Write-Host ""
 if ($codexToml) {
     # Codex CLI keeps its servers in TOML (%USERPROFILE%\.codex\config.toml, or config.toml in CODEX_HOME).
     $toml = { param($text) '"' + ($text -replace '\\', '\\' -replace '"', '\"' -replace "`t", '\t' -replace "`r", '\r' -replace "`n", '\n') + '"' }
-    $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE ".codex" }
-    Write-Host ("Codex CLI: add this to {0}:" -f (Join-Path $codexHome "config.toml"))
+    Write-Host ("Codex CLI: add this to {0}:" -f $codexConfig)
     Write-Host ("[mcp_servers.{0}]" -f $ServerName)
     Write-Host ("command = " + (& $toml $exePath))
     Write-Host ("args = [" + (($serverArgs | ForEach-Object { & $toml $_ }) -join ", ") + "]")
+    Write-Host ("{0} = `"{1}`"" -f $CodexApprovalKey, $CodexApprovalMode)
     Write-Host ""
 }
 Write-Host "VS Code: add this to .vscode\mcp.json (servers):"

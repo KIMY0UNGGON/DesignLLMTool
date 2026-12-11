@@ -21,9 +21,11 @@ base64 = "=0.22.1"
 designllm-core.workspace = true
 designllm-canvas.workspace = true
 designllm-render.workspace = true
-# tests/tool_schema_requests.rs (bug 19): requests written from the listed schema, applied to a Slides deck and a workbook.
+# tests/tool_schema_requests.rs (bug 19): requests written from the listed schema or the operation_schema answer, applied to a
+# Slides deck, a workbook and a DOCX document.
 designllm-slides.workspace = true
 designllm-xlsx.workspace = true
+designllm-docx.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Pinned: Win32 named pipes (overlapped I/O, current-user DACL, client identity). MIT OR Apache-2.0, MSRV 1.71.

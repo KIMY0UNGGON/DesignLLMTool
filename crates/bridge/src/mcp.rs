@@ -298,6 +298,9 @@ pub struct McpServer {
     strict_export: bool,
     /// When true (the default; off with `DESIGNLLM_MCP_ALL_TOOLS=1` or `DESIGNLLM_MCP_COMPACT=0`), hides low-level GUI-only tools from `tools/list`.
     compact_tools: bool,
+    /// When true (`DESIGNLLM_FULL_CHANGE_SCHEMA=1` or `.with_full_change_schema(true)`), `tools/list` gives `changes_apply` with
+    /// every operation whole, for clients that cannot use `operation_schema` (bug 19). Off by default.
+    full_change_schema: bool,
     /// A newer release found by the background update check (`--mcp` workspace connections only).
     update: Option<UpdateSlot>,
     /// Whether this connection has told the agent about it: once per connection.
@@ -335,6 +338,7 @@ impl McpServer {
             rendered_revisions: Mutex::new(BTreeMap::new()),
             last_diagnostics: Mutex::new(BTreeMap::new()),
             strict_export: std::env::var("DESIGNLLM_STRICT_EXPORT").ok().as_deref() == Some("1"),
+            full_change_schema: std::env::var("DESIGNLLM_FULL_CHANGE_SCHEMA").ok().as_deref() == Some("1"),
             compact_tools: match (
                 std::env::var("DESIGNLLM_MCP_ALL_TOOLS").ok().as_deref(),
                 std::env::var("DESIGNLLM_MCP_COMPACT").ok().as_deref(),
@@ -358,6 +362,12 @@ impl McpServer {
     /// Enables or disables blocking `artifact_export` on unresolved error diagnostics or unrendered revisions.
     pub fn with_strict_export(mut self, strict: bool) -> Self {
         self.strict_export = strict;
+        self
+    }
+
+    /// Lists `changes_apply` with every operation whole (`true`) or with most operations by name only (`false`, the default).
+    pub fn with_full_change_schema(mut self, full: bool) -> Self {
+        self.full_change_schema = full;
         self
     }
 
@@ -854,7 +864,7 @@ impl McpServer {
                     .tools
                     .iter()
                     .filter(|tool| !self.compact_tools || !GUI_INTERNAL_TOOLS.contains(&tool.name))
-                    .map(|tool| tool.to_mcp_with_background(with_bg))
+                    .map(|tool| tool.to_mcp_listing(with_bg, self.full_change_schema))
                     .collect();
                 Routed::Reply(result_reply(id, json!({ "tools": tools })))
             }
@@ -987,11 +997,11 @@ impl McpServer {
     }
 
     /// Whether running `call` requires contacting the host (and therefore auto-starting the desktop app/host).
-    /// Local bridge-only tools (`design_quality_waive`, and `design_guide` when no uncached `artifact_id` lookup is needed)
+    /// Local bridge-only tools (`design_quality_waive`, `operation_schema`, and `design_guide` when no uncached `artifact_id` lookup is needed)
     /// return `false` so reading manuals/directions or managing waivers never forces a GUI/host launch.
     fn needs_host(&self, call: &PendingCall) -> bool {
         match call.tool.post {
-            Post::Waive => false,
+            Post::Waive | Post::OperationSchema => false,
             Post::Guide => match call.arguments.get("artifact_id").and_then(Value::as_str) {
                 None => false,
                 Some(id) => !lock(&self.guides).artifacts.contains_key(id),
@@ -1020,6 +1030,7 @@ impl McpServer {
                 tool_failure(&DltError::new(ErrorCode::Internal, format!("{} failed with an internal error", call.tool.name)))
             }
         };
+        self.add_lookup_hint(call, &mut result);
         self.attach_update_notice(&mut result);
         if let Some(root) = self.live_workspace.as_ref().filter(|_| crate::live_view::enabled()) {
             if let Some(tx) = self.live.get_or_init(|| crate::live_view::publisher(root)) {
@@ -1030,6 +1041,50 @@ impl McpServer {
             }
         }
         (result, delivered)
+    }
+
+    /// After an INVALID_ARGUMENT refusal of a change set, names each operation of it that `tools/list` gives by name only, so
+    /// an agent that guessed its fields looks them up (bug 19). Whether the request_id may be reused depends on where the
+    /// core refused: a parse refusal stores nothing for it, a later INVALID_ARGUMENT is a stored receipt (`is_recorded`).
+    fn add_lookup_hint(&self, call: &PendingCall, result: &mut Value) {
+        if self.full_change_schema || result["isError"] != json!(true) || result["structuredContent"]["code"] != json!("INVALID_ARGUMENT") {
+            return;
+        }
+        let operations = match call.tool.method {
+            "changes.apply" | "changes.validate" => call.arguments.get("operations"),
+            "proposal.create" => call.arguments.pointer("/change_set/operations"),
+            _ => return,
+        };
+        let name_only = crate::catalog::name_only_operations();
+        let lines: Vec<String> = operations
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(index, operation)| {
+                let op = operation.get("op").and_then(Value::as_str)?;
+                name_only.contains(&op).then(|| {
+                    format!("operations[{index}] ({op}): its fields are not in the listed schema; call operation_schema(ops=[\"{op}\"]) and send the corrected change set.")
+                })
+            })
+            .take(QUALITY_NOTE_LIMIT)
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        // core strict.rs: both refusals come from parsing the request, before its request_id is keyed or any receipt is stored.
+        let parse_refusal = result["structuredContent"]["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("invalid params") || message.contains("are not part of the request model"));
+        let reuse = match (call.tool.method, parse_refusal) {
+            ("changes.validate", _) => "",
+            (_, true) => " The core refused the request's shape before storing anything, so the corrected change set may reuse this request_id.",
+            (_, false) => " Send the corrected change set with a new request_id.",
+        };
+        let text = format!("{}{reuse}", lines.join("\n"));
+        if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+            content.push(json!({ "type": "text", "text": text }));
+        }
     }
 
     fn prepare_call(&self, background: bool) -> DltResult<()> {
@@ -1511,6 +1566,9 @@ impl McpServer {
         match call.tool.post {
             Post::Guide => self.run_guide(call, delivered),
             Post::Waive => self.run_waive(call),
+            // Text only: the answer is read by the model, and a copy in structuredContent would double it on the wire (bug 19).
+            Post::OperationSchema => crate::catalog::operation_schema(&call.arguments)
+                .map(|answer| json!({ "content": [{ "type": "text", "text": answer.to_string() }], "isError": false })),
             Post::None => {
                 // Optional strict export safety gate before calling backend (`dry_run: true` stays unblocked, `BUG-11`).
                 let is_dry_run = call.arguments.get("dry_run").and_then(Value::as_bool) == Some(true);
@@ -3524,6 +3582,27 @@ mod tests {
         let waive = run_tool(&server, "design_quality_waive", json!({"action":"list","artifact_id":"a1"}));
         assert_eq!(waive["isError"], false);
 
+        // operation_schema answers from the catalog: no host, one text block, no structured copy (bug 19 review).
+        let schema = run_tool(&server, "operation_schema", json!({"ops":["set_page_size"]}));
+        assert_eq!(schema["isError"], false, "{schema}");
+        assert!(schema.get("structuredContent").is_none(), "the answer is text only: {schema}");
+        assert_eq!(schema["content"].as_array().map(Vec::len), Some(1));
+        let answer: Value = serde_json::from_str(schema["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(answer["operations"]["set_page_size"].is_object() && answer["$defs"]["Size"].is_object(), "{answer}");
+        let refused = run_tool(&server, "operation_schema", json!({"ops":["column_width"]}));
+        assert_eq!(refused["isError"], true);
+        assert_eq!(refused["structuredContent"]["code"], "INVALID_ARGUMENT");
+        // Oversized input (bug 19 review, fix 5): too many names, or a long name, is refused without echoing it whole.
+        let long = format!("set_{}", "x".repeat(5_000));
+        for ops in [json!([long.clone()]), json!(vec!["set_text"; 73])] {
+            let refused = run_tool(&server, "operation_schema", json!({ "ops": ops }));
+            assert_eq!(refused["isError"], true, "{refused}");
+            assert_eq!(refused["structuredContent"]["code"], "INVALID_ARGUMENT", "{refused}");
+            assert!(refused.to_string().len() < 4_000, "the refusal stays short: {} bytes", refused.to_string().len());
+            assert!(!refused.to_string().contains(&long[..200]), "the long name is not echoed whole");
+        }
+        assert_eq!(backend.calls.lock().unwrap().len(), 0, "no backend call for a local tool");
+
         assert_eq!(*lock(&starts), 0, "local-only tools must not invoke host startup");
 
         // Caching artifact_id via workspace_list allows design_guide(artifact_id) without another startup.
@@ -3621,7 +3700,8 @@ mod tests {
     }
 
     /// The `tools/list` reply a client gets by default (compact) and with every tool, as sent on the wire.
-    /// Measured 2026-12-11 after bug 19 (compact 122,919, all 129,690; before 127,998 and 135,002); ~2 % margin so growth is deliberate.
+    /// Measured 2026-12-11 after bug 19 fix 2 (compact 76,060, all 82,831; after fix 1 122,919 and 129,690; before 127,998 and
+    /// 135,002); ~2 % margin so growth is deliberate.
     #[test]
     fn tools_list_reply_sizes_stay_within_budget() {
         let fake: Arc<dyn ToolBackend> = Arc::new(Fake::default());
@@ -3638,8 +3718,97 @@ mod tests {
         assert!(compact < COMPACT_TOOLS_LIST_BUDGET, "compact tools/list grew to {compact} bytes");
         assert!(full < FULL_TOOLS_LIST_BUDGET, "full tools/list grew to {full} bytes");
     }
-    const COMPACT_TOOLS_LIST_BUDGET: usize = 125_000;
-    const FULL_TOOLS_LIST_BUDGET: usize = 132_000;
+    const COMPACT_TOOLS_LIST_BUDGET: usize = 77_600;
+    const FULL_TOOLS_LIST_BUDGET: usize = 84_500;
+
+    /// `DESIGNLLM_FULL_CHANGE_SCHEMA=1` lists every changes_apply operation whole; the default names most of them only.
+    #[test]
+    fn the_full_change_schema_mode_lists_every_operation_with_its_fields() {
+        let fake: Arc<dyn ToolBackend> = Arc::new(Fake::default());
+        let apply = |full: bool| -> (Value, usize) {
+            let s = McpServer::new(fake.clone(), Scope::Workspace).with_full_change_schema(full);
+            ready(&s);
+            let listing = reply(&s, json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+            let size = serde_json::to_string(&listing).expect("serialize").len();
+            let apply = listing["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "changes_apply").expect("changes_apply").clone();
+            (apply["inputSchema"].clone(), size)
+        };
+        let exposed = crate::catalog::exposed_operation_tags().len();
+        let ((listed, listed_size), (full, full_size)) = (apply(false), apply(true));
+        let variants = |schema: &Value| schema["$defs"]["Operation"]["oneOf"].as_array().expect("Operation variants").clone();
+        let name_only: Vec<Value> = variants(&listed).into_iter().filter(|v| v["properties"]["op"].get("enum").is_some_and(|e| e.as_array().unwrap().len() > 1)).collect();
+        assert_eq!(name_only.len(), 1, "the default lists one name-only variant");
+        assert_eq!(variants(&full).len(), exposed, "the full mode lists every exposed operation as its own variant");
+        for variant in variants(&full) {
+            assert_eq!(variant["properties"]["op"]["enum"].as_array().map(Vec::len), Some(1), "{variant}");
+            let op = variant["properties"]["op"]["enum"][0].as_str().unwrap();
+            let answer = crate::catalog::operation_schema(&json!({ "ops": [op] })).unwrap();
+            let looked_up = &answer["operations"][op];
+            // The same fields and requirements; wire_schema may inline a small $ref in one answer and not the other.
+            let fields = |v: &Value| v["properties"].as_object().map(|p| p.keys().cloned().collect::<Vec<_>>());
+            assert_eq!(fields(&variant), fields(looked_up), "{op}: the full listing gives the operation_schema variant's fields");
+            assert_eq!(variant.get("required"), looked_up.get("required"), "{op}");
+            assert_eq!(variant.get("additionalProperties"), looked_up.get("additionalProperties"), "{op}");
+        }
+        assert!(full["$defs"]["OfficeEdit"].is_object() && listed["$defs"].get("OfficeEdit").is_none());
+        assert!(!full.to_string().contains("call operation_schema(ops) first"), "the full listing does not send the agent to look fields up");
+        eprintln!("tools/list bytes: default {listed_size}, full change schema {full_size}");
+        assert!(full_size < FULL_CHANGE_SCHEMA_LIST_BUDGET, "tools/list with the full change schema grew to {full_size} bytes");
+    }
+    /// Measured 2026-12-11 (bug 19 review): 138,724 bytes, the compact list with every operation whole and OfficeEdit in
+    /// full (before fix 2 the default was 122,919 with OfficeEdit collapsed); ~2 % margin.
+    const FULL_CHANGE_SCHEMA_LIST_BUDGET: usize = 141_500;
+
+    /// Bug 19 review, fix 1: an INVALID_ARGUMENT refusal of a change set names its name-only operations with the lookup.
+    #[test]
+    fn a_refused_change_set_names_its_name_only_operations_and_the_lookup() {
+        let refuse = |tool: &str, message: &str, full: bool| -> Value {
+            let fake = Fake::default();
+            fake.answers.lock().unwrap().push_back(Err(DltError::invalid(message)));
+            let (_fake, s) = server_with(fake, Scope::Workspace);
+            let s = s.without_guide_gate().with_full_change_schema(full);
+            ready(&s);
+            let mut set = change_set("a1");
+            set["operations"] = json!([
+                {"op":"set_text","node_id":"t","text":"x"},
+                {"op":"set_page_size","page_id":"p","width":10},
+                {"op":"edit_office_object","object_id":"1","action":"column_width"}
+            ]);
+            let arguments = if tool == "proposal_create" { json!({"change_set": set}) } else { set };
+            run_tool(&s, tool, arguments)
+        };
+        let texts = |result: &Value| -> Vec<String> {
+            result["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str().map(str::to_owned)).collect()
+        };
+        let parse = refuse("changes_apply", "invalid params: missing field `size`", false);
+        assert_eq!(parse["isError"], true);
+        let hint = texts(&parse).pop().unwrap();
+        assert!(hint.contains("operations[1] (set_page_size): its fields are not in the listed schema; call operation_schema(ops=[\"set_page_size\"])"), "{hint}");
+        assert!(hint.contains("operations[2] (edit_office_object)"), "{hint}");
+        assert!(!hint.contains("set_text"), "a listed operation needs no lookup: {hint}");
+        assert!(hint.contains("may reuse this request_id"), "{hint}");
+        assert_eq!(parse["structuredContent"]["code"], "INVALID_ARGUMENT", "the refusal itself is unchanged");
+
+        let unknown_key = refuse("proposal_create", "1 key(s) are not part of the request model and would be dropped; nothing was done: /change_set/operations/1/width", false);
+        assert!(texts(&unknown_key).pop().unwrap().contains("may reuse this request_id"));
+
+        let stored = refuse("changes_apply", "page p has no node t", false);
+        let hint = texts(&stored).pop().unwrap();
+        assert!(hint.contains("operations[1] (set_page_size)") && hint.contains("new request_id"), "a stored refusal keeps its request_id: {hint}");
+
+        let dry = texts(&refuse("changes_validate", "invalid params: missing field `size`", false)).pop().unwrap();
+        assert!(dry.contains("operation_schema") && !dry.contains("request_id"), "a dry run stores nothing: {dry}");
+
+        assert_eq!(texts(&refuse("changes_apply", "invalid params: missing field `size`", true)).len(), 1, "the full listing already has the fields");
+        let other = Fake::default();
+        other.answers.lock().unwrap().push_back(Err(DltError::new(ErrorCode::RevisionConflict, "stale")));
+        let (_other, s) = server_with(other, Scope::Workspace);
+        let s = s.without_guide_gate();
+        ready(&s);
+        let mut set = change_set("a1");
+        set["operations"] = json!([{"op":"set_page_size","page_id":"p"}]);
+        assert_eq!(texts(&run_tool(&s, "changes_apply", set)).len(), 1, "only INVALID_ARGUMENT gets the hint");
+    }
 
     #[test]
     fn template_preview_text_summary_keeps_template_fields() {

@@ -325,14 +325,50 @@ mod tests {
         assert_eq!(intents, exposed, "the manual's intents table lists the exposed operations");
     }
 
+    /// Bug 19, fix 2: `changes_apply` lists edit_office_object by name only; its actions come from `operation_schema`.
     #[test]
     fn workbook_dimensions_are_exposed_in_change_schemas() {
-        let schema = tool_schema("changes_apply");
-        let edits = schema["definitions"]["OfficeEdit"]["oneOf"].as_array().unwrap();
+        let answer = crate::catalog::operation_schema(&json!({ "ops": ["edit_office_object"] })).expect("edit_office_object");
+        let edits = answer["$defs"]["OfficeEdit"]["oneOf"].as_array().unwrap();
         for action in ["column_width", "row_height", "cell_format", "cell_indent", "cell_underline", "freeze_panes", "insert_rows", "delete_rows", "insert_columns", "delete_columns", "insert_cells", "delete_cells", "set_auto_filter", "apply_filter", "clear_filter", "reapply_filter", "set_sheet_view", "set_window_split", "paint_formats", "apply_cell_style", "add_cell_style", "edit_cell_style", "delete_cell_style", "rename_cell_style", "create_table", "resize_table", "set_table_style", "set_table_totals_row", "set_table_total", "rename_table", "convert_table_to_range", "replace_text", "set_table_header_row", "set_table_filter_button", "set_table_calculated_column"] {
             assert!(edits.iter().any(|edit| edit["properties"]["action"]["enum"].as_array().is_some_and(|tags| tags.iter().any(|tag| tag == action))), "changes_apply is missing {action}");
         }
         assert!(schema_tags(&tool_schema("changes_validate")).contains("edit_office_object"));
+        assert!(schema_tags(&tool_schema("changes_apply")).contains("edit_office_object"), "the full schema behind the checks keeps it");
+    }
+
+    /// Bug 19, fix 2: a hidden operation is neither in the name-only variant of the listed `changes_apply` nor answered by
+    /// `operation_schema`, on either kind of connection.
+    #[test]
+    fn a_hidden_operation_is_not_listed_by_name_or_looked_up() {
+        let _hide = Hide::new(&["set_plot"]);
+        let apply = tools_for(Scope::Workspace).into_iter().find(|tool| tool.name == "changes_apply").expect("changes_apply");
+        let listed = crate::catalog::build_mcp_entry(&apply, (apply.schema)());
+        let names: Vec<&str> = listed["inputSchema"]["$defs"]["Operation"]["oneOf"]
+            .as_array()
+            .expect("Operation oneOf")
+            .iter()
+            .flat_map(|option| option["properties"]["op"]["enum"].as_array().into_iter().flatten())
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(!names.contains(&"set_plot") && names.contains(&"put_dataset"), "{names:?}");
+        assert_eq!(names.len(), OPERATIONS.len() - 1);
+        let error = crate::catalog::operation_schema(&json!({ "ops": ["set_plot"] })).expect_err("a hidden operation is refused");
+        assert_eq!(error.code, designllm_contracts::ErrorCode::InvalidArgument);
+        let valid: Vec<&str> = error.message.split("valid names: ").nth(1).unwrap_or_default().split(", ").collect();
+        assert!(!valid.contains(&"set_plot") && valid.contains(&"put_dataset"), "{}", error.message);
+        for scope in [Scope::Workspace, Scope::JobBound] {
+            let (recorder, server) = session(scope);
+            let result = call(&server, "operation_schema", &json!({ "ops": ["set_plot"] }));
+            assert_eq!(result["isError"], true, "{scope:?}: {result}");
+            assert_eq!(result["structuredContent"]["code"], "INVALID_ARGUMENT");
+            let found = call(&server, "operation_schema", &json!({ "ops": ["put_dataset"] }));
+            assert_eq!(found["isError"], false, "{scope:?}: {found}");
+            assert!(found.get("structuredContent").is_none(), "the answer is text only: {found}");
+            let text: Value = serde_json::from_str(found["content"][0]["text"].as_str().expect("text")).expect("JSON text");
+            assert!(text["operations"]["put_dataset"].is_object(), "{text}");
+            assert!(recorder.calls.lock().unwrap().is_empty(), "{scope:?}: the bridge answers without the core");
+        }
     }
 
     #[test]

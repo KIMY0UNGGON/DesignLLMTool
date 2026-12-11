@@ -59,6 +59,8 @@ pub enum Post {
     Guide,
     /// `quality.waive`: explicit per-artifact/node design-quality waiver registry managed by the bridge.
     Waive,
+    /// `operation.schema`: answered by the bridge from the change set schema ([`operation_schema`]), never sent to the core.
+    OperationSchema,
 }
 
 /// One MCP tool.
@@ -136,8 +138,9 @@ fn strip_schema_noise(value: &mut Value, is_root: bool) {
 /// Further compacts `definitions` inside the large `changes_apply` schema without dropping any
 /// field name, enum tag, nullable allowance, `"type"`, or `$ref` target (`BUG-10`):
 /// - removes redundant `"additionalProperties": false` and unsigned `"minimum": 0.0` on nested types;
-/// - collapses deep `OfficeEdit` `$ref` sub-schemas into typed placeholders referencing `workbook-edit`.
-fn compact_change_definitions(schema: &mut Value) {
+/// - with `collapse_office`, collapses deep `OfficeEdit` `$ref` sub-schemas into typed placeholders referencing
+///   `workbook-edit`. `operation_schema` answers without it, so its `edit_office_object` names every sub-field (bug 19).
+fn compact_change_definitions(schema: &mut Value, collapse_office: bool) {
     fn walk(value: &mut Value) {
         match value {
             Value::Object(map) => {
@@ -172,6 +175,9 @@ fn compact_change_definitions(schema: &mut Value) {
     };
     for def in defs.values_mut() {
         walk(def);
+    }
+    if !collapse_office {
+        return;
     }
     // Snapshot the JSON kind of each definition so collapsing `OfficeEdit` `$ref`s preserves valid JSON types
     // (string enums stay `"string"`, object types stay `"object"`, etc.) instead of emitting `{}` (`BUG-10`).
@@ -631,12 +637,186 @@ fn schema_change_set() -> Value {
     remove_hidden_operations(&mut schema);
     prune_unused_definitions(&mut schema);
     trim_definition_descriptions(&mut schema);
-    compact_change_definitions(&mut schema);
+    compact_change_definitions(&mut schema, true);
     annotate_v12(&mut schema);
     schema
 }
 
-fn exposed_operation_tags() -> Vec<Value> {
+/// `changes_apply` with every exposed operation whole and `OfficeEdit` in full, as `operation_schema` gives them: the
+/// `tools/list` form with `DESIGNLLM_FULL_CHANGE_SCHEMA=1`, for clients that cannot look operations up (bug 19 review).
+fn schema_change_set_full() -> Value {
+    let mut schema = schema_of::<ChangeSet>();
+    remove_hidden_operations(&mut schema);
+    prune_unused_definitions(&mut schema);
+    trim_definition_descriptions(&mut schema);
+    compact_change_definitions(&mut schema, false);
+    annotate_v12(&mut schema);
+    schema
+}
+
+/// Operations whose whole variant `changes_apply` keeps in `tools/list` (bug 19, fix 2): the Canvas and Slides edits an
+/// ordinary request needs. Every other exposed operation is listed by name in one variant `{"op": enum}`, and
+/// `operation_schema` returns its fields. The full schema (`(tool.schema)()`) keeps every variant; only the listed form
+/// changes.
+const LISTED_OPERATIONS: &[&str] = &[
+    "set_text", "replace_text", "set_style", "set_text_style_range", "set_geometry", "add_node", "remove_node", "move_node",
+    "set_z_order", "set_interaction", "set_interactions", "put_token", "set_theme", "set_layout", "insert_page", "duplicate_page",
+    "remove_page", "reorder_pages", "set_page_notes",
+];
+/// The exposed operations `changes_apply` lists by name only (every exposed one outside [`LISTED_OPERATIONS`]).
+pub fn name_only_operations() -> Vec<&'static str> {
+    crate::operation_exposure::OPERATIONS
+        .iter()
+        .map(|(tag, _)| *tag)
+        .filter(|tag| !crate::operation_exposure::is_hidden(tag) && !LISTED_OPERATIONS.contains(tag))
+        .collect()
+}
+
+/// Longest operation name `operation_schema` reads; the longest tag is 30 characters.
+const MAX_OPERATION_NAME: usize = 64;
+
+/// Appended to the listed `Operation` description.
+const OPERATION_SCHEMA_NOTE: &str = "Fields of the other operations: call operation_schema(ops) first.";
+
+/// The `changes_apply` schema as `tools/list` sends it, before [`wire_schema`]: the variants of [`LISTED_OPERATIONS`] in
+/// full, then one variant whose `op` enum names every other exposed operation, without `additionalProperties: false` (the
+/// definitions have none, see [`compact_change_definitions`]), so their fields pass the listed schema. Definitions only those
+/// operations used are dropped.
+fn listed_change_set(mut schema: Value) -> Value {
+    let Some(operation) = schema.pointer_mut("/definitions/Operation") else {
+        return schema;
+    };
+    let Some(Value::Array(options)) = operation.as_object_mut().and_then(|map| map.remove("oneOf")) else {
+        return schema;
+    };
+    let (kept, moved): (Vec<Value>, Vec<Value>) =
+        options.into_iter().partition(|option| variant_names(option).iter().any(|name| LISTED_OPERATIONS.contains(name)));
+    let mut names: Vec<Value> = Vec::new();
+    for option in &moved {
+        names.extend(variant_names(option).into_iter().map(|name| Value::String(name.to_owned())));
+    }
+    let mut options = kept;
+    if !names.is_empty() {
+        options.push(json!({ "type": "object", "properties": { "op": { "type": "string", "enum": names } }, "required": ["op"] }));
+    }
+    operation["oneOf"] = Value::Array(options);
+    append_note(operation, OPERATION_SCHEMA_NOTE);
+    prune_unused_definitions(&mut schema);
+    schema
+}
+
+/// Every operation in full, as `operation_schema` answers from it: [`schema_change_set`] without the `OfficeEdit` collapse
+/// (internal form). Built once, with the hidden operations too: [`operation_schema`] checks exposure on each call, so the
+/// cache does not depend on when it was built.
+fn operation_detail() -> &'static Value {
+    static DETAIL: OnceLock<Value> = OnceLock::new();
+    DETAIL.get_or_init(|| {
+        let mut schema = schema_of::<ChangeSet>();
+        prune_unused_definitions(&mut schema);
+        trim_definition_descriptions(&mut schema);
+        compact_change_definitions(&mut schema, false);
+        annotate_v12(&mut schema);
+        schema
+    })
+}
+
+/// `operation_schema`: for each requested operation its whole `Operation` variant, and every definition those variants
+/// reach, in the wire form of `tools/list` (`$ref`s point to `#/$defs/...` of this answer). Unknown and hidden operations
+/// are refused with INVALID_ARGUMENT naming the valid ones. `edit_office_object` comes with `OfficeEdit` in full (every
+/// workbook sub-object's fields), not the collapsed form `changes_apply` had in `tools/list`, so a request can be written
+/// from this answer alone.
+pub fn operation_schema(arguments: &Value) -> Result<Value, designllm_contracts::DltError> {
+    let exposed: Vec<String> = exposed_operation_tags().into_iter().filter_map(|tag| tag.as_str().map(str::to_owned)).collect();
+    let requested = arguments
+        .get("ops")
+        .and_then(Value::as_array)
+        .filter(|ops| !ops.is_empty())
+        .ok_or_else(|| designllm_contracts::DltError::invalid("ops must be a non-empty list of operation names"))?;
+    if requested.len() > exposed.len() {
+        return Err(designllm_contracts::DltError::invalid(format!(
+            "ops lists {} names; at most {} operations exist",
+            requested.len(),
+            exposed.len()
+        )));
+    }
+    let mut names: Vec<&str> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    for item in requested {
+        match item.as_str() {
+            Some(name) if exposed.iter().any(|tag| tag == name) => {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            Some(name) => unknown.push(shortened(name)),
+            None => unknown.push(shortened(&item.to_string())),
+        }
+    }
+    if !unknown.is_empty() {
+        let mut error = designllm_contracts::DltError::invalid(format!(
+            "unknown or hidden operation {}; valid names: {}",
+            unknown.join(", "),
+            exposed.join(", ")
+        ));
+        error.affected_ids = unknown;
+        return Err(error);
+    }
+    Ok(operation_variants(operation_detail(), &names))
+}
+
+/// `text` cut to [`MAX_OPERATION_NAME`] characters (with `…`), so a refusal never echoes an oversized argument.
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(MAX_OPERATION_NAME) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// The answer of [`operation_schema`] for `names` (each an exposed tag) from the internal-form `detail`.
+fn operation_variants(detail: &Value, names: &[&str]) -> Value {
+    let empty = Map::new();
+    let defs = detail.get("definitions").and_then(Value::as_object).unwrap_or(&empty);
+    let mut options: Vec<Value> = defs
+        .get("Operation")
+        .and_then(|operation| operation.get("oneOf"))
+        .and_then(Value::as_array)
+        .map(|options| {
+            names
+                .iter()
+                .filter_map(|name| options.iter().find(|option| variant_names(option).contains(name)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    for option in &mut options {
+        let gated = variant_names(option)
+            .first()
+            .and_then(|name| V12_VARIANTS.iter().find(|(definition, variant, _)| *definition == "Operation" && variant == name))
+            .map(|(_, _, note)| *note);
+        if let Some(note) = gated {
+            append_note(option, note);
+        }
+    }
+    // The variants with every definition they reach, as one schema, so `wire_schema` applies the same steps as to a tool.
+    let mut schema = json!({ "oneOf": options, "definitions": defs.clone() });
+    prune_unused_definitions(&mut schema);
+    let mut wire = wire_schema(schema);
+    let mut operations = Map::new();
+    if let Some(Value::Array(options)) = wire.as_object_mut().and_then(|root| root.remove("oneOf")) {
+        for option in options {
+            if let Some(name) = variant_names(&option).first().map(|name| (*name).to_owned()) {
+                operations.insert(name, option);
+            }
+        }
+    }
+    let mut answer = json!({ "operations": operations });
+    if let Some(defs) = wire.get_mut("$defs").map(Value::take) {
+        answer["$defs"] = defs;
+    }
+    answer
+}
+
+pub(crate) fn exposed_operation_tags() -> Vec<Value> {
     crate::operation_exposure::OPERATIONS
         .iter()
         .filter(|(tag, _)| !crate::operation_exposure::is_hidden(tag))
@@ -778,6 +958,21 @@ fn schema_design_quality_waive() -> Value {
             "reason": { "type": "string", "description": "Why this exception is intentional (required for add)." },
         }),
         &["action", "artifact_id"],
+        false,
+    )
+}
+fn schema_operation_schema() -> Value {
+    object(
+        json!({
+            "ops": {
+                "type": "array",
+                "items": { "type": "string", "maxLength": MAX_OPERATION_NAME },
+                "minItems": 1,
+                "maxItems": exposed_operation_tags().len(),
+                "description": "op names from changes_apply's Operation.",
+            },
+        }),
+        &["ops"],
         false,
     )
 }
@@ -993,8 +1188,10 @@ fn entry(
 pub const GUIDE_METHOD: &str = "manual.guide";
 /// Method of the `design_quality_waive` tool. The bridge manages explicit quality waivers locally.
 pub const WAIVE_METHOD: &str = "quality.waive";
-/// Methods the bridge answers itself.
-pub const LOCAL_METHODS: &[&str] = &[GUIDE_METHOD, WAIVE_METHOD];
+/// Method of the `operation_schema` tool. The bridge answers it from the change set schema.
+pub const OPERATION_SCHEMA_METHOD: &str = "operation.schema";
+/// Methods the bridge answers itself. Job-bound connections list them too.
+pub const LOCAL_METHODS: &[&str] = &[GUIDE_METHOD, WAIVE_METHOD, OPERATION_SCHEMA_METHOD];
 
 /// The full catalog. Names are `[a-z_]` only, which every model API accepts as a tool name.
 pub fn catalog() -> Vec<ToolSpec> {
@@ -1009,8 +1206,9 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("artifact_save_state", "artifact.save_state", "Save state", "Returns the workspace revision, the last native-saved revision, the target hash, and whether the file changed outside the workspace.", READ, Post::None, schema_artifact_id),
         t("artifact_save", "artifact.save", "Save to file", "Writes the artifact in its native format: .designllm for Canvas, Figure and WebCode, .pptx for Slides, and the document extension for documents. Use artifact_export for other formats. In a project opened with --project, omit target_path to save in the project's artifacts folder and update that artifact's managed file on later saves. External changes and collisions are refused. For an explicit target_path, replacing a file requires overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_save),
         t("artifact_export", "artifact.export", "Export file", "Exports PDF, SVG, PNG, PPTX, or HTML and reports editability and losses. A WebCode artifact exports only html (the entry page with its local files inlined) or zip (every project file in one archive), and refuses page_indices. page_indices selects pages by 0-based index for PDF, PNG, and SVG; PPTX, DOCX, HWPX, and HWP exports write the whole file and refuse page_indices with UNSUPPORTED_OPERATION. PNG and SVG write one file per page, so they export exactly one page: pass page_indices when the artifact has several. An engine refuses a format it does not write with UNSUPPORTED_OPERATION. Replaces a file only with overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_export),
-        t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules without modifying the artifact. Uses the exact same ChangeSet/operations schema as changes_apply. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set_compact),
-        t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction, after the same checks changes_validate runs; an ordinary edit needs no prior changes_validate. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, an empty set_interactions list clears the node's interactions, and set_interaction replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged.", CHANGE, Post::None, schema_change_set),
+        t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules without modifying the artifact. Uses the exact same ChangeSet/operations schema as changes_apply; operation_schema gives the fields of operations changes_apply lists by name only. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set_compact),
+        t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction, after the same checks changes_validate runs; an ordinary edit needs no prior changes_validate. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, an empty set_interactions list clears the node's interactions, and set_interaction replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged. Operations listed by name only: call operation_schema(ops) for their fields first.", CHANGE, Post::None, schema_change_set),
+        t("operation_schema", OPERATION_SCHEMA_METHOD, "Operation schema", "Returns the JSON Schema of the named changes_apply operations: their fields under operations, the types they reference under $defs. changes_apply lists most operations by name only; call this before sending one. Unknown names are refused with INVALID_ARGUMENT.", READ, Post::OperationSchema, schema_operation_schema),
         t("design_system_list", "design_system.list", "List design systems", "Lists published Canvas design systems by artifact_id, title, and current revision. It returns no token values and is workspace-scoped; job-bound connections cannot enumerate workspace systems.", READ, Post::None, schema_no_params),
         t("design_themes_search", "design_themes.search", "Search design themes", "Ranks themes by the count of distinct query words found in tags or summary, then newest recorded_at and id. An empty query lists recent entries.", READ, Post::None, schema_design_themes_search),
         t("design_themes_record", "design_themes.record", "Record design theme", "Stores or updates one workspace design theme. The oldest entries are removed when the limit is reached.", CHANGE, Post::None, schema_design_themes_record),
@@ -1046,7 +1244,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("job_get", "job.get", "Get job", "Returns the state of a job and its current attempt.", READ, Post::None, schema_job_id_only),
         t("job_cancel", "job.cancel", "Cancel job", "Cancels a job. If attempt_id is supplied, it must still be the current attempt or the cancellation is refused with JOB_NOT_ACTIVE; omitting it preserves job-id-only behavior. Changes committed before cancellation remain, and later changes from the canceled attempt are refused.", CHANGE, Post::None, schema_job_cancel),
         t("job_resume", "job.resume", "Resume job", "Starts a new attempt for a failed or conflicted job.", AGENT_START, Post::None, schema_job_id_only),
-        t("proposal_create", "proposal.create", "Create proposal", "Stores a change draft for preview and later apply. Uses the exact same ChangeSet/operations schema as changes_apply. Its fields and operations are checked against the target engine's capability report when validated or applied; artifact_validate reports that support. Unsupported values are refused with UNSUPPORTED_OPERATION.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_proposal_create),
+        t("proposal_create", "proposal.create", "Create proposal", "Stores a change draft for preview and later apply. Uses the exact same ChangeSet/operations schema as changes_apply; operation_schema gives the fields of operations changes_apply lists by name only. Its fields and operations are checked against the target engine's capability report when validated or applied; artifact_validate reports that support. Unsupported values are refused with UNSUPPORTED_OPERATION.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_proposal_create),
         t("proposal_get", "proposal.get", "Get proposal", "Returns a stored proposal with its base revision and diagnostics.", READ, Post::None, schema_proposal_id),
         t("proposal_preview", "proposal.preview", "Preview proposal", "Renders a stored proposal without changing the artifact. The PNG preview is returned as image content.", READ, Post::ProposalPreview, schema_proposal_preview),
         t("proposal_apply", "proposal.apply", "Apply proposal", "Applies a stored proposal through the normal change-set checks, including engine capability and shared design-system group checks.", CHANGE, Post::None, schema_proposal_apply),
@@ -1127,7 +1325,14 @@ impl ArgRules {
 struct CachedTool {
     mcp_plain: Value,
     mcp_with_bg: Value,
+    /// `changes_apply` with every operation whole (`DESIGNLLM_FULL_CHANGE_SCHEMA=1`), without and with `background`.
+    full: Option<(Value, Value)>,
     rules: ArgRules,
+}
+
+fn with_background(mut entry: Value) -> Value {
+    entry["inputSchema"]["properties"]["background"] = json!({ "type": "boolean", "description": "Run headless." });
+    entry
 }
 
 fn cached_tools() -> &'static HashMap<&'static str, CachedTool> {
@@ -1137,12 +1342,13 @@ fn cached_tools() -> &'static HashMap<&'static str, CachedTool> {
         for tool in catalog() {
             let schema = (tool.schema)();
             let rules = ArgRules::from_schema(&schema);
-            let mcp_plain = build_mcp_entry(&tool, schema);
-            let mut mcp_with_bg = mcp_plain.clone();
-            mcp_with_bg["inputSchema"]["properties"]["background"] = json!({
-                "type": "boolean", "description": "Run headless."
+            let full = (tool.method == "changes.apply").then(|| {
+                let entry = build_mcp_entry_with(&tool, schema.clone(), true);
+                (entry.clone(), with_background(entry))
             });
-            map.insert(tool.name, CachedTool { mcp_plain, mcp_with_bg, rules });
+            let mcp_plain = build_mcp_entry(&tool, schema);
+            let mcp_with_bg = with_background(mcp_plain.clone());
+            map.insert(tool.name, CachedTool { mcp_plain, mcp_with_bg, full, rules });
         }
         map
     })
@@ -1339,7 +1545,19 @@ fn inline_single_use_enums(schema: &mut Value) {
     replace(schema, &inline);
 }
 
-fn build_mcp_entry(tool: &ToolSpec, input_schema: Value) -> Value {
+/// The `tools/list` entry of `tool` with `input_schema`: `changes_apply` first gets its listed form ([`listed_change_set`]),
+/// then every schema the [`wire_schema`] form.
+pub(crate) fn build_mcp_entry(tool: &ToolSpec, input_schema: Value) -> Value {
+    build_mcp_entry_with(tool, input_schema, false)
+}
+
+/// [`build_mcp_entry`]; `full_change_schema` keeps every `changes_apply` operation whole.
+fn build_mcp_entry_with(tool: &ToolSpec, input_schema: Value, full_change_schema: bool) -> Value {
+    let input_schema = match (tool.method == "changes.apply", full_change_schema) {
+        (true, false) => listed_change_set(input_schema),
+        (true, true) => schema_change_set_full(),
+        (false, _) => input_schema,
+    };
     json!({
         "name": tool.name,
         "title": tool.title,
@@ -1363,16 +1581,20 @@ impl ToolSpec {
 
     /// `tools/list` entry for this tool, optionally including the `background` startup parameter (`MCP-01`).
     pub fn to_mcp_with_background(&self, include_background: bool) -> Value {
+        self.to_mcp_listing(include_background, false)
+    }
+
+    /// `tools/list` entry; with `full_change_schema` (`DESIGNLLM_FULL_CHANGE_SCHEMA=1`), `changes_apply` lists every operation
+    /// whole instead of naming most of them only (bug 19, fix 2 fallback for clients that cannot look operations up).
+    pub fn to_mcp_listing(&self, include_background: bool, full_change_schema: bool) -> Value {
         if let Some(entry) = cached_tools().get(self.name) {
+            if let (true, Some((plain, with_bg))) = (full_change_schema, &entry.full) {
+                return if include_background { with_bg.clone() } else { plain.clone() };
+            }
             return if include_background { entry.mcp_with_bg.clone() } else { entry.mcp_plain.clone() };
         }
-        let mut entry = build_mcp_entry(self, (self.schema)());
-        if include_background {
-            entry["inputSchema"]["properties"]["background"] = json!({
-                "type": "boolean", "description": "Run headless."
-            });
-        }
-        entry
+        let entry = build_mcp_entry_with(self, (self.schema)(), full_change_schema);
+        if include_background { with_background(entry) } else { entry }
     }
 }
 
@@ -1715,7 +1937,7 @@ mod tests {
             names,
             [
                 "design_guide", "workspace_list", "artifact_create", "artifact_open", "artifact_inspect", "artifact_validate",
-                "artifact_save_state", "artifact_save", "artifact_export", "changes_validate", "changes_apply",
+                "artifact_save_state", "artifact_save", "artifact_export", "changes_validate", "changes_apply", "operation_schema",
                 "design_system_list", "design_themes_search", "design_themes_record", "design_themes_apply", "design_system_publish", "design_system_set",
                 "history_undo", "history_redo", "history_undo_change", "render_get", "render_hit_test", "render_caret_rect",
                 "render_selection_rects", "asset_import", "asset_read", "asset_lookup", "selection_set",
@@ -1773,8 +1995,15 @@ mod tests {
         for tool in ["changes_validate", "proposal_create"] {
             let spec = find(&tools_for(Scope::Workspace), tool).expect("tool");
             assert!(spec.description.contains("changes_apply"), "{tool} should reference changes_apply schema");
+            assert!(spec.description.contains("operation_schema"), "{tool} should say where the fields of a listed-by-name operation are");
         }
     }
+
+    /// Bug 19, fix 2: all 58 tools with `background` in a JSON-RPC reply (86,423 measured), `changes_apply` (22,133) and the
+    /// `operation_schema(["edit_office_object"])` answer (33,980), each with ~2 %.
+    const TOTAL_CAP: usize = 88_000;
+    const APPLY_CAP: usize = 22_600;
+    const OFFICE_CAP: usize = 34_700;
 
     #[test]
     fn tools_list_payload_and_dataset_edit_schema_stay_compact() {
@@ -1801,11 +2030,16 @@ mod tests {
             &sizes[..8.min(sizes.len())],
             &def_sizes[..12.min(def_sizes.len())]
         );
-        // Bug 19 (bugs/mcp-tool-list-size.md): measured 2026-12-11 after the wire form (`wire_schema`), with ~2 % margin, so
-        // growth is a deliberate change. Before: 145,000 here. The reply a client actually gets is bounded in
-        // `mcp::tests::tools_list_reply_sizes_stay_within_budget`.
-        assert!(total_bytes < 135_500, "live tools/list payload exceeded compact budget: {total_bytes} bytes; top tools: {:?}", &sizes[..5.min(sizes.len())]);
-        assert!(apply_bytes < 71_000, "changes_apply grew to {apply_bytes} bytes; top $defs: {:?}", &def_sizes[..15.min(def_sizes.len())]);
+        let office = serde_json::to_string(&operation_schema(&json!({ "ops": ["edit_office_object"] })).expect("edit_office_object"))
+            .expect("serialize")
+            .len();
+        eprintln!("operation_schema([edit_office_object]) answer text: {office} bytes");
+        // Bug 19 (bugs/mcp-tool-list-size.md): measured 2026-12-11 after fix 2 (`listed_change_set`, `operation_schema`), with
+        // a small margin, so growth is a deliberate change. Before fix 2: 135,500 and 71,000 here. The reply a client actually
+        // gets is bounded in `mcp::tests::tools_list_reply_sizes_stay_within_budget`.
+        assert!(total_bytes < TOTAL_CAP, "live tools/list payload exceeded compact budget: {total_bytes} bytes; top tools: {:?}", &sizes[..5.min(sizes.len())]);
+        assert!(apply_bytes < APPLY_CAP, "changes_apply grew to {apply_bytes} bytes; top $defs: {:?}", &def_sizes[..15.min(def_sizes.len())]);
+        assert!(office < OFFICE_CAP, "operation_schema([edit_office_object]) grew to {office} bytes");
         let dataset_schema = schema_dataset_edit();
         let dataset_bytes = serde_json::to_string(&dataset_schema).expect("serialize dataset schema").len();
         assert!(
@@ -1824,7 +2058,9 @@ mod tests {
         let export = schema("artifact_export");
         assert_eq!(export["$defs"]["ExportRequest"]["properties"]["profile"]["default"]["dpi"], 144);
         let apply = schema("changes_apply");
-        let format = &apply["$defs"]["Paragraph"]["properties"]["format"];
+        // Paragraph comes with insert_flow_block, which operation_schema answers (fix 2).
+        let flow = operation_schema(&json!({ "ops": ["insert_flow_block"] })).expect("insert_flow_block");
+        let format = &flow["$defs"]["Paragraph"]["properties"]["format"];
         assert_eq!(format["default"]["space_after"], 76200, "{format}");
         assert_eq!(format["allOf"][0]["$ref"], "#/$defs/ParagraphFormat");
         // Node.style's default object is exactly Style's field defaults, so only the reference is sent.
@@ -1852,10 +2088,8 @@ mod tests {
         assert!(wire["$defs"].get("Kind").is_none());
     }
 
-    /// Bug 19 review: each wire step is checked on every listed schema, so reverting one step fails here even when the size
-    /// caps (a ~2 % margin) would not notice.
-    #[test]
-    fn every_listed_schema_is_in_wire_form() {
+    /// Asserts every wire step (see [`wire_schema`]) on `schema`, a root with its own `$defs`.
+    fn assert_wire_form(schema: &Value, name: &str) {
         fn walk(value: &Value, defs: &Map<String, Value>, refs: &mut HashMap<String, (usize, usize)>, at: &str) {
             match value {
                 Value::Object(map) => {
@@ -1890,33 +2124,119 @@ mod tests {
                 _ => {}
             }
         }
+        let defs = schema.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut refs = HashMap::new();
+        walk(schema, &defs, &mut refs, name);
+        for (def_name, def) in &defs {
+            assert!(!(is_bare_enum(def) && refs.get(def_name) == Some(&(1, 1))), "{name}: single-use enum definition {def_name} was not written in place");
+        }
+        let used: BTreeSet<&String> = refs.keys().collect();
+        let defined: BTreeSet<&String> = defs.keys().collect();
+        assert_eq!(used, defined, "{name}: every $ref resolves in its own $defs and every definition is used");
+    }
+
+    /// The `operation_schema` answer for `ops` as one schema (its operations as `oneOf`, with its `$defs`).
+    fn answer_as_schema(answer: &Value) -> Value {
+        let options: Vec<Value> = answer["operations"].as_object().expect("operations").values().cloned().collect();
+        let mut schema = json!({ "oneOf": options });
+        if let Some(defs) = answer.get("$defs") {
+            schema["$defs"] = defs.clone();
+        }
+        schema
+    }
+
+    /// Bug 19 review: each wire step is checked on every listed schema and on every `operation_schema` answer, so reverting
+    /// one step fails here even when the size caps would not notice.
+    #[test]
+    fn every_listed_schema_is_in_wire_form() {
         for scope in [Scope::Workspace, Scope::JobBound] {
             for tool in tools_for(scope) {
                 let schema = tool.to_mcp_with_background(true)["inputSchema"].clone();
                 assert!(schema.get("description").is_none(), "{}: root description", tool.name);
-                let defs = schema.get("$defs").and_then(Value::as_object).cloned().unwrap_or_default();
-                let mut refs = HashMap::new();
-                walk(&schema, &defs, &mut refs, tool.name);
-                for (name, def) in &defs {
-                    assert!(
-                        !(is_bare_enum(def) && refs.get(name) == Some(&(1, 1))),
-                        "{}: single-use enum definition {name} was not written in place",
-                        tool.name
-                    );
-                }
+                assert_wire_form(&schema, tool.name);
             }
         }
+        for tag in exposed_operation_tags() {
+            let tag = tag.as_str().expect("a tag");
+            let answer = operation_schema(&json!({ "ops": [tag] })).expect("an exposed operation");
+            assert_eq!(answer["operations"].as_object().map(|ops| ops.keys().cloned().collect::<Vec<_>>()), Some(vec![tag.to_owned()]));
+            assert_wire_form(&answer_as_schema(&answer), &format!("operation_schema({tag})"));
+        }
+        let several = operation_schema(&json!({ "ops": ["edit_office_object", "insert_flow_block", "set_plot", "set_plot"] })).expect("three operations");
+        assert_eq!(several["operations"].as_object().map(|ops| ops.len()), Some(3), "a repeated name is answered once");
+        assert_wire_form(&answer_as_schema(&several), "operation_schema(three)");
+    }
+
+    /// Bug 19, fix 2: `changes_apply` in `tools/list` keeps [`LISTED_OPERATIONS`] whole and names every other exposed
+    /// operation in one variant; together they are exactly the exposed operations.
+    #[test]
+    fn the_listed_operations_and_the_name_only_variant_are_the_exposed_operations() {
+        let exposed: BTreeSet<String> = exposed_operation_tags().into_iter().filter_map(|tag| tag.as_str().map(str::to_owned)).collect();
+        let apply = find(&tools_for(Scope::Workspace), "changes_apply").expect("changes_apply").to_mcp()["inputSchema"].clone();
+        let operation = &apply["$defs"]["Operation"];
+        assert!(operation["description"].as_str().is_some_and(|text| text.ends_with(OPERATION_SCHEMA_NOTE)), "{}", operation["description"]);
+        let options = operation["oneOf"].as_array().expect("Operation oneOf");
+        assert_eq!(options.len(), LISTED_OPERATIONS.len() + 1, "the listed variants and one name-only variant");
+        let mut whole: Vec<String> = Vec::new();
+        let mut by_name: Vec<String> = Vec::new();
+        for option in options {
+            let names: Vec<String> = variant_names(option).into_iter().map(str::to_owned).collect();
+            if names.len() == 1 && LISTED_OPERATIONS.contains(&names[0].as_str()) {
+                assert!(option["properties"].as_object().is_some_and(|p| p.len() > 1), "{} keeps its fields: {option}", names[0]);
+                whole.extend(names);
+            } else {
+                assert_eq!(option, &json!({ "type": "object", "properties": { "op": { "type": "string", "enum": names } }, "required": ["op"] }), "the name-only variant");
+                assert!(option.get("additionalProperties").is_none(), "the fields of a name-only operation pass the listed schema");
+                by_name.extend(names);
+            }
+        }
+        assert_eq!(whole.iter().cloned().collect::<BTreeSet<_>>(), LISTED_OPERATIONS.iter().map(|op| (*op).to_owned()).collect::<BTreeSet<_>>());
+        let all: Vec<String> = whole.iter().chain(&by_name).cloned().collect();
+        assert_eq!(all.len(), exposed.len(), "no operation twice");
+        assert_eq!(all.into_iter().collect::<BTreeSet<_>>(), exposed, "exactly the exposed operations");
+        assert!(by_name.iter().all(|tag| !crate::operation_exposure::is_hidden(tag)), "no hidden operation in the name-only enum");
+        // The full schema behind the argument checks keeps every variant.
+        let full = schema_change_set();
+        assert_eq!(full["definitions"]["Operation"]["oneOf"].as_array().map(Vec::len), Some(exposed.len()));
+    }
+
+    #[test]
+    fn operation_schema_refuses_unknown_names_and_lists_the_valid_ones() {
+        for arguments in [json!({ "ops": ["set_txet"] }), json!({ "ops": ["set_text", "no_such_operation"] }), json!({ "ops": [] }), json!({ "ops": "set_text" }), json!({ "ops": [7] })] {
+            let error = operation_schema(&arguments).expect_err("refused");
+            assert_eq!(error.code, designllm_contracts::ErrorCode::InvalidArgument, "{arguments}");
+        }
+        let error = operation_schema(&json!({ "ops": ["set_text", "set_txet"] })).expect_err("refused");
+        assert_eq!(error.affected_ids, ["set_txet"]);
+        for tag in exposed_operation_tags() {
+            assert!(error.message.contains(tag.as_str().expect("a tag")), "the refusal lists {tag}");
+        }
+        let tool = find(&tools_for(Scope::Workspace), "operation_schema").expect("operation_schema");
+        assert!(tool.hints.read_only && tool.hints.idempotent && !tool.hints.destructive && !tool.hints.open_world);
+        assert!(find(&tools_for(Scope::JobBound), "operation_schema").is_some(), "job agents look operations up too");
+        assert!(validate_arguments(&(tool.schema)(), &json!({ "ops": ["set_text"] })).is_ok());
+        assert!(validate_arguments(&(tool.schema)(), &json!({ "ops": ["set_text"], "extra": 1 })).is_err());
     }
 
     /// Bug 19 measurement aid: `DESIGNLLM_TOOLS_LIST_DUMP=<file> cargo test -p designllm-bridge dump_tools_list -- --ignored`
     /// writes every workspace tool entry (with the `background` startup property, as a `--mcp` client sees it) as
-    /// `{"tools":[...]}`, so the result object can be measured outside Rust (bytes, o200k tokens).
+    /// `{"tools":[...]}`, so the result object can be measured outside Rust (bytes, o200k tokens). `<file>.ops.json` holds
+    /// the `operation_schema` answer (`structuredContent`) for each exposed operation alone, `<file>.job.json` the job-bound
+    /// list (no `background`).
     #[test]
     #[ignore]
     fn dump_tools_list() {
         let Ok(path) = std::env::var("DESIGNLLM_TOOLS_LIST_DUMP") else { return };
         let tools: Vec<Value> = tools_for(Scope::Workspace).iter().map(|t| t.to_mcp_with_background(true)).collect();
-        std::fs::write(path, serde_json::to_string(&json!({ "tools": tools })).expect("serialize")).expect("write dump");
+        std::fs::write(&path, serde_json::to_string(&json!({ "tools": tools })).expect("serialize")).expect("write dump");
+        let answers: Map<String, Value> = exposed_operation_tags()
+            .into_iter()
+            .filter_map(|tag| tag.as_str().map(str::to_owned))
+            .map(|tag| (tag.clone(), operation_schema(&json!({ "ops": [tag] })).expect("an exposed operation")))
+            .collect();
+        std::fs::write(format!("{path}.ops.json"), serde_json::to_string(&answers).expect("serialize")).expect("write dump");
+        let job: Vec<Value> = tools_for(Scope::JobBound).iter().map(ToolSpec::to_mcp).collect();
+        std::fs::write(format!("{path}.job.json"), serde_json::to_string(&json!({ "tools": job })).expect("serialize")).expect("write dump");
     }
 
     #[test]

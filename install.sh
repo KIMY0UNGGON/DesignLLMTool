@@ -15,7 +15,9 @@
 # update reaches the clients. Any other existing registration is never removed or changed: to register this copy, change
 # or remove that entry where it is defined (user or project settings), then run the script again. After each registration
 # it reads the entry back and counts it only when its command is this copy's executable. For Gemini CLI and other clients
-# (Claude Desktop, Cursor, VS Code) it prints the configuration to paste.
+# (Claude Desktop, Cursor, VS Code) it prints the configuration to paste. For Codex CLI it also adds
+# default_tools_approval_mode = "approve" to the designllm table of its config.toml, so that the tools that write files run
+# without a per-call approval (also in codex exec); a mode that is already set is kept.
 #
 # Options:
 #   --project DIR   Existing folder. The workspace is kept in DIR/.designllm and saved files go to DIR/artifacts. Without
@@ -51,7 +53,7 @@ while [ $# -gt 0 ]; do
         --background) BACKGROUND=1; shift ;;
         --build) FORCE_BUILD=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
-        -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
 done
@@ -342,8 +344,10 @@ entry_is_plain() {
     case "$name" in
         # `claude mcp get`: two-space fields, with environment variables as four-space KEY=value lines under "Environment:".
         claude) first="$SERVER_NAME:"; known='^(  (Scope|Status|Issue|Command|Args): .*|  Type: stdio|  Environment:|To remove this server, run: .*)$' ;;
-        # `codex mcp get`: "env: KEY=*****", "cwd: <folder>", "startup_timeout_sec: ..." and the like when they are set.
-        codex) first="$SERVER_NAME"; known='^(  (command|args|remove): .*|  enabled: true|  transport: stdio|  cwd: -|  env: -)$' ;;
+        # `codex mcp get`: "env: KEY=*****", "cwd: <folder>", "startup_timeout_sec: ..." and the like when they are set. It
+        # does not show every key (per-tool settings, for one), so the table in config.toml is read as well. The approval
+        # mode is carried over.
+        codex) first="$SERVER_NAME"; known="^(  (command|args|remove): .*|  enabled: true|  transport: stdio|  cwd: -|  env: -|  $CODEX_APPROVAL_KEY: (auto|prompt|writes|approve))\$" ;;
         *) agy_entry_is_plain; return ;;
     esac
     while IFS= read -r line; do
@@ -352,7 +356,8 @@ entry_is_plain() {
         if [ "$count" = 0 ]; then [ "$line" = "$first" ] || return 1; else [[ "$line" =~ $known ]] || return 1; fi
         count=$((count + 1))
     done <<< "$REGISTRATION_TEXT"
-    [ "$count" -ge 2 ]
+    [ "$count" -ge 2 ] || return 1
+    [ "$name" != codex ] || codex_table_is_plain
 }
 
 # AGY lists no environment variables or other settings, so the entry is read from the file where AGY keeps its servers,
@@ -397,6 +402,198 @@ restore_previous() {
     if runs_command "$previous"; then RESULT=restored; else RESULT=lost; fi
 }
 
+# Codex CLI asks before each call of an MCP tool that is not marked read-only (readOnlyHint) or both non-destructive and
+# closed-world; `codex exec`, which cannot ask, refuses the call (measured with approval_policy "never").
+# default_tools_approval_mode = "approve" in the server's own table lets this server's tools run without that question;
+# the approval policy and other servers are not touched. `codex mcp add` cannot write that key and drops it (and every
+# [mcp_servers.designllm.*] table) when it rewrites an entry, so this script adds the line to config.toml itself, in
+# CODEX_HOME or ~/.codex.
+CODEX_APPROVAL_KEY="default_tools_approval_mode"
+CODEX_APPROVAL_MODE="approve"
+CODEX_CONFIG="${CODEX_HOME:-$HOME/.codex}/config.toml"
+UTF8_BOM=$'\xef\xbb\xbf'
+
+# Reads config.toml line by line as Codex reads its keys: dotted parts that are bare, "basic" (escapes decoded; a \u or \U
+# escape beyond ASCII, or an unknown one, stands for any name) or 'literal'. Prints "HEADER <line>" for each
+# [mcp_servers.designllm] header, "KEY <name>" for each key of that table's own lines, "MODE <value>" and "COMMAND <value>"
+# for those keys' plain string values, and "OTHER" for each other place that names the table or anything inside it: a
+# sub-table such as [mcp_servers.designllm.tools.<tool>] (per-tool approvals, which `codex mcp get` does not show), a dotted
+# key, an inline table, or a header this script cannot read. Text inside multi-line strings is read as lines too.
+CODEX_TOML_AWK='
+function hexval(h,   i, v, c) {
+    v = 0
+    for (i = 1; i <= length(h); i++) { c = index("0123456789abcdef", tolower(substr(h, i, 1))); if (!c) return -1; v = v * 16 + c - 1 }
+    return v
+}
+function decode_basic(t,   out, i, n, c, h, w, v) {
+    out = ""; n = length(t)
+    for (i = 1; i <= n; i++) {
+        c = substr(t, i, 1)
+        if (c != "\\") { out = out c; continue }
+        i++; c = substr(t, i, 1)
+        if (c == "b") out = out "\b"; else if (c == "t") out = out "\t"; else if (c == "n") out = out "\n"
+        else if (c == "f") out = out "\f"; else if (c == "r") out = out "\r"; else if (c == "\"") out = out "\""
+        else if (c == "\\") out = out "\\"
+        else if (c == "u" || c == "U") {
+            w = (c == "u") ? 4 : 8; h = substr(t, i + 1, w); v = hexval(h)
+            if (length(h) != w || v < 1 || v > 127) return UNK
+            out = out sprintf("%c", v); i += w
+        } else return UNK
+    }
+    return out
+}
+function read_key(s,   tok) {
+    KN = 0
+    while (1) {
+        sub(/^[ \t]+/, "", s)
+        if (match(s, /^[A-Za-z0-9_-]+/)) { tok = substr(s, 1, RLENGTH); KP[++KN] = tok }
+        else if (match(s, /^"([^"\\]|\\.)*"/)) { tok = substr(s, 1, RLENGTH); KP[++KN] = decode_basic(substr(tok, 2, length(tok) - 2)) }
+        else if (match(s, "^" Q "[^" Q "]*" Q)) { tok = substr(s, 1, RLENGTH); KP[++KN] = substr(tok, 2, length(tok) - 2) }
+        else return 0
+        s = substr(s, length(tok) + 1); sub(/^[ \t]+/, "", s)
+        if (substr(s, 1, 1) == ".") { s = substr(s, 2); continue }
+        KREST = s; return 1
+    }
+}
+function mention(n, is_key,   i) {
+    if (n == 0 || (n < 2 && !is_key)) return 0
+    for (i = 1; i <= n && i <= 2; i++) if (FP[i] != UNK && FP[i] != WANT[i]) return 0
+    return 1
+}
+function plain_value(v,   tok, rest) {
+    sub(/^[ \t]+/, "", v)
+    if (match(v, "^" Q "[^" Q "]*" Q)) { tok = substr(v, 1, RLENGTH); rest = substr(v, RLENGTH + 1); v = substr(tok, 2, length(tok) - 2) }
+    else if (match(v, /^"([^"\\]|\\.)*"/)) { tok = substr(v, 1, RLENGTH); rest = substr(v, RLENGTH + 1); v = decode_basic(substr(tok, 2, length(tok) - 2)) }
+    else return ""
+    if (rest !~ /^[ \t]*(#.*)?$/ || v == UNK) return ""
+    return v
+}
+BEGIN { UNK = "\001"; WANT[1] = "mcp_servers"; WANT[2] = name; CN = 0; in_table = 0 }
+{
+    line = $0; sub(/^[ \t]+/, "", line)
+    if (line == "" || substr(line, 1, 1) == "#") next
+    if (substr(line, 1, 1) == "[") {
+        array = (substr(line, 1, 2) == "[[")
+        cl = array ? "]]" : "]"
+        in_table = 0
+        if (!read_key(substr(line, length(cl) + 1)) || substr(KREST, 1, length(cl)) != cl || substr(KREST, length(cl) + 1) !~ /^[ \t]*(#.*)?$/) {
+            print "OTHER"; CN = 1; CP[1] = UNK; next
+        }
+        CN = KN; for (i = 1; i <= KN; i++) { CP[i] = KP[i]; FP[i] = KP[i] }
+        if (!array && CN == 2 && CP[1] != UNK && CP[2] != UNK && mention(2, 0)) { print "HEADER " NR; in_table = 1 }
+        else { n = CN; if (array) FP[++n] = UNK; if (mention(n, 0)) print "OTHER" }
+        next
+    }
+    if (!read_key(line) || substr(KREST, 1, 1) != "=") next
+    if (in_table) {
+        print "KEY " (KP[1] == UNK ? "?" : KP[1])
+        if (KN == 1 && (KP[1] == key || KP[1] == "command")) {
+            v = plain_value(substr(KREST, 2))
+            if (v != "") print (KP[1] == key ? "MODE " : "COMMAND ") v
+        }
+        next
+    }
+    n = 0; for (i = 1; i <= CN; i++) FP[++n] = CP[i]; for (i = 1; i <= KN; i++) FP[++n] = KP[i]
+    if (mention(n, 1)) print "OTHER"
+}'
+
+# Reads the designllm table of Codex's config.toml (without a byte order mark or CR characters). Fails unless the file has
+# exactly one [mcp_servers.designllm] header; sets CODEX_TABLE_LINE to its line number, CODEX_TABLE_KEYS to the keys of the
+# table's own lines (one per line), CODEX_TABLE_MODE and CODEX_TABLE_COMMAND to those values, and CODEX_TABLE_OTHER to 1
+# when the table is named anywhere else in the file.
+CODEX_TABLE_LINE=""; CODEX_TABLE_KEYS=""; CODEX_TABLE_MODE=""; CODEX_TABLE_COMMAND=""; CODEX_TABLE_OTHER=0
+codex_table() {
+    local text out headers
+    CODEX_TABLE_LINE=""; CODEX_TABLE_KEYS=""; CODEX_TABLE_MODE=""; CODEX_TABLE_COMMAND=""; CODEX_TABLE_OTHER=0
+    [ -f "$CODEX_CONFIG" ] || return 1
+    text="$(tr -d '\r' < "$CODEX_CONFIG")" || return 1
+    text="${text#"$UTF8_BOM"}"
+    out="$(printf '%s\n' "$text" | awk -v name="$SERVER_NAME" -v key="$CODEX_APPROVAL_KEY" -v Q="'" "$CODEX_TOML_AWK")" || return 1
+    headers="$(printf '%s\n' "$out" | sed -n 's/^HEADER //p')"
+    [ -n "$headers" ] && [ "$(printf '%s\n' "$headers" | wc -l | tr -d ' ')" = 1 ] || return 1
+    CODEX_TABLE_LINE="$headers"
+    if printf '%s\n' "$out" | grep -qx OTHER; then CODEX_TABLE_OTHER=1; fi
+    CODEX_TABLE_KEYS="$(printf '%s\n' "$out" | sed -n 's/^KEY //p')"
+    CODEX_TABLE_MODE="$(printf '%s\n' "$out" | sed -n 's/^MODE //p' | head -n 1)"
+    CODEX_TABLE_COMMAND="$(printf '%s\n' "$out" | sed -n 's/^COMMAND //p' | head -n 1)"
+}
+
+# Whether Codex's designllm table holds nothing but what this script writes (command, args and the approval mode), with no
+# sub-table: `codex mcp add` drops every other key and sub-table when it replaces the entry.
+codex_table_is_plain() {
+    local key
+    codex_table || return 1
+    [ "$CODEX_TABLE_OTHER" = 0 ] || return 1
+    while IFS= read -r key; do
+        case "$key" in ""|command|args|"$CODEX_APPROVAL_KEY") ;; *) return 1 ;; esac
+    done <<< "$CODEX_TABLE_KEYS"
+}
+
+# The approval mode `codex mcp get` reports in REGISTRATION_TEXT, or nothing.
+codex_approval_mode() {
+    printf '%s\n' "$REGISTRATION_TEXT" | tr -d '\r' | sed -n "s/^[[:space:]]*$CODEX_APPROVAL_KEY:[[:space:]]*\([^[:space:]]*\)[[:space:]]*\$/\1/p" | head -n 1
+}
+
+# Adds `default_tools_approval_mode = "MODE"` ($3) to the designllm table of an entry that runs command $2, unless the entry
+# already has a mode. The file is written in place, so that a symbolic link keeps pointing at it and a hard link keeps
+# sharing it, and a copy of it is kept next to it until the end. Reads the entry back through `codex mcp get`, and puts the
+# file back as it was when the entry does not show that mode or no longer runs that command. Sets RESULT to set, present
+# (the entry has a mode, left as it is), manual (the table could not be found or written; the file is as it was), restored
+# (the line was taken out again) or lost (the file could not be put back; the copy is in CODEX_BACKUP).
+CODEX_BACKUP=""
+set_codex_approval() {
+    local cli="$1" command="$2" mode="$3" key backup temporary
+    RESULT=manual; CODEX_BACKUP=""
+    registration_state codex "$cli"
+    if [ -n "$(codex_approval_mode)" ]; then RESULT=present; return; fi
+    codex_table || return 0
+    [ "$CODEX_TABLE_OTHER" = 0 ] || return 0
+    while IFS= read -r key; do [ "$key" != "$CODEX_APPROVAL_KEY" ] || return 0; done <<< "$CODEX_TABLE_KEYS"
+    # BINMODE=3 keeps CR characters on Windows (Git Bash); other awks ignore it.
+    backup="$CODEX_CONFIG.designllm-backup.$$"; temporary="$CODEX_CONFIG.designllm.$$"
+    if ! cp "$CODEX_CONFIG" "$backup" 2>/dev/null \
+        || ! awk -v BINMODE=3 -v n="$CODEX_TABLE_LINE" -v line="$CODEX_APPROVAL_KEY = \"$mode\"" '{ print } NR == n { print line (/\r$/ ? "\r" : "") }' "$CODEX_CONFIG" > "$temporary" 2>/dev/null; then
+        rm -f "$backup" "$temporary"; return 0
+    fi
+    if ! (cat "$temporary" > "$CODEX_CONFIG") 2>/dev/null; then
+        rm -f "$temporary"
+        # A write that failed before it changed anything leaves the file as it was.
+        if cmp -s "$CODEX_CONFIG" "$backup" || { (cat "$backup" > "$CODEX_CONFIG") 2>/dev/null && cmp -s "$CODEX_CONFIG" "$backup"; }; then rm -f "$backup"; return 0; fi
+        CODEX_BACKUP="$backup"; RESULT=lost; return 0
+    fi
+    registration_state codex "$cli"
+    if runs_command "$command" && [ "$(codex_approval_mode)" = "$mode" ]; then rm -f "$backup" "$temporary"; RESULT=set; return; fi
+    # Put the file back only while it holds exactly what this script wrote.
+    if cmp -s "$CODEX_CONFIG" "$temporary" && (cat "$backup" > "$CODEX_CONFIG") 2>/dev/null && cmp -s "$CODEX_CONFIG" "$backup"; then
+        rm -f "$backup" "$temporary"; RESULT=restored; return
+    fi
+    rm -f "$temporary"; CODEX_BACKUP="$backup"; RESULT=lost
+}
+
+# Reports RESULT of set_codex_approval for mode $1. $2 = 1: the mode was the entry's own before `codex mcp add` dropped it,
+# so anything but set means the update took it away. Fails unless the entry has its mode.
+report_codex_approval() {
+    local mode="$1" carried="$2" line where why backup=""
+    line="$CODEX_APPROVAL_KEY = \"$mode\""; where="under [mcp_servers.$SERVER_NAME] in $CODEX_CONFIG"
+    if [ -n "$CODEX_BACKUP" ]; then backup=" A copy of the file from before this script changed it is $CODEX_BACKUP."; fi
+    case "$RESULT" in
+        set)
+            if [ "$carried" = 1 ]; then echo "codex: set $line for '$SERVER_NAME' in $CODEX_CONFIG again, as the entry had it."
+            else echo "codex: set $line for '$SERVER_NAME' in $CODEX_CONFIG, so its tools run without a per-call approval (in codex exec as well)."; fi
+            return 0 ;;
+        present) return 0 ;;
+        manual) why="there is no single [mcp_servers.$SERVER_NAME] table it can read there, or the file could not be written; this script did not change the file" ;;
+        restored) why="codex did not report the line after it was written, so this script put the file back as it was" ;;
+        *) why="codex did not report the line after it was written, and this script could not put the file back: check the table, which may hold the line.$backup" ;;
+    esac
+    if [ "$carried" = 1 ]; then
+        warn "codex: updating '$SERVER_NAME' to this copy removed its $line (codex mcp add drops it), and this script could not write it again: $why. To restore it, add the line $line $where."
+    else
+        warn "codex: could not set the tool approval of '$SERVER_NAME': $why. Codex asks before each call of a tool that writes a file (artifact_save, artifact_export), and codex exec refuses such calls. To allow them, add the line $line $where, or start codex exec with -c 'mcp_servers.$SERVER_NAME.$CODEX_APPROVAL_KEY=\"$mode\"'."
+    fi
+    return 1
+}
+
 DONE=(); UPDATED=(); KEPT=(); FAILED=(); MANUAL=()
 if [ "$CLIENT" != "print" ]; then
     if [ "$CLIENT" = "auto" ]; then TARGETS=(claude codex gemini agy); else TARGETS=("$CLIENT"); fi
@@ -420,7 +617,7 @@ if [ "$CLIENT" != "print" ]; then
             *) PREFIX=(mcp add "$SERVER_NAME" --); REMOVE=(mcp remove "$SERVER_NAME"); IN_PLACE=1 ;;
         esac
         ADD=("${PREFIX[@]}" "$EXE" "${SERVER_ARGS[@]}")
-        replace=0
+        replace=0; previous_mode=""
         if [ "$DRY_RUN" = 0 ]; then
             registration_state "$name" "$cli"
             if [ "$STATE" = "failed" ]; then
@@ -430,6 +627,14 @@ if [ "$CLIENT" != "print" ]; then
             if [ "$STATE" = "present" ]; then
                 if runs_this_copy; then
                     echo "$name already has a '$SERVER_NAME' server that runs this copy; kept as it is."
+                    # An entry this script wrote before it set the approval mode gets it now.
+                    if [ "$name" = codex ] && [ -z "$(codex_approval_mode)" ]; then
+                        if runs_own_package && entry_is_plain "$name"; then
+                            set_codex_approval "$cli" "$EXE" "$CODEX_APPROVAL_MODE"; report_codex_approval "$CODEX_APPROVAL_MODE" 0 || true
+                        else
+                            echo "codex: its '$SERVER_NAME' entry has other settings, so its tool approval was not changed. To let its tools run without a per-call approval, add the line $CODEX_APPROVAL_KEY = \"$CODEX_APPROVAL_MODE\" under [mcp_servers.$SERVER_NAME] in $CODEX_CONFIG."
+                        fi
+                    fi
                     KEPT+=("$name"); continue
                 fi
                 if ! runs_own_package; then
@@ -447,11 +652,13 @@ if [ "$CLIENT" != "print" ]; then
                     KEPT+=("$name"); continue
                 fi
                 if ! entry_is_plain "$name"; then
-                    echo "$name has a '$SERVER_NAME' server that runs $OWN_EXE with settings besides its command and arguments (such as environment variables, a timeout or a disabled state), which this script cannot carry over; kept as it is. To update it, change its command to $EXE where it is defined in the $name settings."
+                    echo "$name has a '$SERVER_NAME' server that runs $OWN_EXE with other settings besides its command and arguments, which this script cannot carry over; kept as it is. To update it, change its command to $EXE where it is defined in the $name settings."
                     KEPT+=("$name"); continue
                 fi
                 replace=1
                 previous="$OWN_EXE"
+                # `codex mcp add` drops the approval mode: it is written again after the update, and after a restore.
+                if [ "$name" = codex ]; then previous_mode="$(codex_approval_mode)"; fi
                 RESTORE=("${PREFIX[@]}" "$previous" "${SERVER_ARGS[@]}")
                 echo "$name has a '$SERVER_NAME' server that runs $previous; replacing it with this copy."
                 # Claude Code's entry is removed first, and put back below when this copy is not registered.
@@ -473,13 +680,30 @@ if [ "$CLIENT" != "print" ]; then
             fi
         fi
         echo "> $(show_command "$cli" "${ADD[@]}")"
-        if [ "$DRY_RUN" = 1 ]; then DONE+=("$name"); continue; fi
+        if [ "$DRY_RUN" = 1 ]; then
+            # Read from config.toml without running Codex: an entry of this copy that has a mode is left as it is, and an
+            # entry that is replaced gets its own mode again.
+            if [ "$name" = codex ]; then
+                codex_table || true
+                if [ -z "$CODEX_TABLE_MODE" ] || [ "$CODEX_TABLE_COMMAND" != "$EXE" ]; then
+                    echo "> add $CODEX_APPROVAL_KEY = \"${CODEX_TABLE_MODE:-$CODEX_APPROVAL_MODE}\" under [mcp_servers.$SERVER_NAME] in $CODEX_CONFIG"
+                fi
+            fi
+            DONE+=("$name"); continue
+        fi
         added=0
         if "$cli" "${ADD[@]}"; then added=1; fi
         if [ "$added" = 1 ] || [ "$replace" = 1 ]; then
             # Read the entry back: a client can report success without having saved it.
             registration_state "$name" "$cli"
             if runs_this_copy; then added=1; else added=0; fi
+        fi
+        if [ "$added" = 1 ] && [ "$name" = codex ]; then
+            carried=0; mode="$CODEX_APPROVAL_MODE"
+            if [ -n "$previous_mode" ]; then carried=1; mode="$previous_mode"; fi
+            set_codex_approval "$cli" "$EXE" "$mode"
+            # An update that takes the entry's own mode away is a failed update.
+            if ! report_codex_approval "$mode" "$carried" && [ "$carried" = 1 ]; then FAILED+=("$name"); continue; fi
         fi
         if [ "$added" = 1 ] && [ "$replace" = 1 ]; then
             UPDATED+=("$name")
@@ -490,7 +714,9 @@ if [ "$CLIENT" != "print" ]; then
             restore_previous "$name" "$cli" "$previous"
             case "$RESULT" in
                 unchanged) warn "$name did not register this copy; its '$SERVER_NAME' server still runs $previous. $by_hand" ;;
-                restored) warn "$name did not register this copy, so its previous '$SERVER_NAME' server, which runs $previous, was registered again. $by_hand" ;;
+                restored)
+                    warn "$name did not register this copy, so its previous '$SERVER_NAME' server, which runs $previous, was registered again. $by_hand"
+                    if [ -n "$previous_mode" ]; then set_codex_approval "$cli" "$previous" "$previous_mode"; report_codex_approval "$previous_mode" 1 || true; fi ;;
                 foreign) warn "$name did not register this copy and now has a '$SERVER_NAME' server that this script did not write; kept as it is. The previous one ran $previous. Check its settings, then run install.sh again." ;;
                 unknown) warn "$name did not register this copy and did not report clearly which '$SERVER_NAME' server it has now, so nothing more was changed. Check with: $(show_command "$cli" mcp list). $by_hand, or put back the previous one: $(show_command "$cli" "${RESTORE[@]}")" ;;
                 *) warn "$name did not register this copy, and its previous '$SERVER_NAME' server, which ran $previous, could not be registered again. $by_hand, or put back the previous one: $(show_command "$cli" "${RESTORE[@]}")" ;;
