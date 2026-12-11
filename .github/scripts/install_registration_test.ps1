@@ -249,3 +249,5 @@ try {
 }
 if ($script:failures -gt 0) { Write-Host "$($script:failures) check(s) failed"; exit 1 }
 Write-Host "all checks passed"
+# The last case runs install.ps1 to a deliberate failure; GitHub Actions ends a powershell step with $LASTEXITCODE.
+exit 0
