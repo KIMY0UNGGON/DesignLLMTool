@@ -1,12 +1,15 @@
 # Installs DesignLLMTool on macOS and Linux the way a person does from a fresh clone: install.sh downloads the release
 # package for the platform (no Rust build), and an MCP session runs against the installed executable.
-# Run it by hand after a release is published (Actions > install-check > Run workflow, or `gh workflow run install-check`).
+# It runs after the tag build of a release has attached the packages (a `release: published` trigger fired before the
+# packages existed and every download returned 404), or by hand (Actions > install-check > Run workflow, or
+# `gh workflow run install-check`).
 name: install-check
 
 on:
   workflow_dispatch:
-  release:
-    types: [published]
+  workflow_run:
+    workflows: [build]
+    types: [completed]
 
 permissions:
   contents: read
@@ -21,9 +24,16 @@ jobs:
           - { runner: ubuntu-22.04-arm, platform: linux-arm64 }
           - { runner: macos-15, platform: macos-arm64 }
           - { runner: macos-15-intel, platform: macos-x64 }
+    # Only a successful build of a pushed `v*` tag, which attached the packages to its release.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
+      startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Install from the release
         shell: bash
