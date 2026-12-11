@@ -98,6 +98,7 @@ CREATE TABLE pending_saves (
 
 /// Tables added after schema v1 without a version change: created on every open when missing.
 /// Builds that do not know them leave them alone, and a missing row means "not reported".
+/// `jobs_by_status` keeps the active-job list (`active_jobs_by_artifact`) off the finished history.
 const SCHEMA_V1_ADDITIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS job_clients (
     job_id TEXT NOT NULL, attempt_id TEXT NOT NULL, client_name TEXT NOT NULL, client_version TEXT,
@@ -112,6 +113,11 @@ CREATE TABLE IF NOT EXISTS job_created_ids (
 CREATE TABLE IF NOT EXISTS design_themes (
     id TEXT PRIMARY KEY, recorded_at INTEGER NOT NULL, entry_json TEXT NOT NULL
 ) STRICT;
+CREATE TABLE IF NOT EXISTS design_system_refs (
+    snapshot TEXT PRIMARY KEY, system_id TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS design_system_refs_by_system ON design_system_refs(system_id) WHERE system_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status);
 "#;
 
 /// Store-v2 backup metadata. Blob rows keep every hash needed by a retained schema backup alive.
@@ -500,6 +506,36 @@ pub fn artifact_times(conn: &Connection) -> DltResult<std::collections::HashMap<
     let mut st = conn.prepare("SELECT artifact_id, modified_at_ms FROM artifact_times").map_err(sql)?;
     let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))).map_err(sql)?;
     rows.map(|r| r.map(|(id, ms)| (id, ms.max(0) as u64))).collect::<rusqlite::Result<_>>().map_err(sql)
+}
+
+/// `design_system_refs`: the design system (`Artifact::design_system.artifact_id`, NULL for none) a snapshot references.
+/// A snapshot is content-addressed, so its row never goes stale; an artifact consumes the system its `current_snapshot`'s
+/// row names, through set, unset, undo and redo alike. The transaction that makes a snapshot current records its row; a
+/// current snapshot without one (a workspace from an older build, or edited by one) is recorded from the snapshot itself.
+pub fn record_design_system_ref(conn: &Connection, snapshot: &str, system_id: Option<&str>) -> DltResult<()> {
+    conn.execute("INSERT OR IGNORE INTO design_system_refs(snapshot, system_id) VALUES (?1, ?2)", params![snapshot, system_id]).map_err(sql)?;
+    Ok(())
+}
+pub fn design_system_ref_recorded(conn: &Connection, snapshot: &str) -> DltResult<bool> {
+    conn.query_row("SELECT 1 FROM design_system_refs WHERE snapshot = ?1", params![snapshot], |_| Ok(())).optional().map_err(sql).map(|found| found.is_some())
+}
+/// (engine id, snapshot) of each current snapshot that has no `design_system_refs` row.
+pub fn unrecorded_design_system_refs(conn: &Connection) -> DltResult<Vec<(String, String)>> {
+    let mut st = conn.prepare(
+        "SELECT a.engine_id, a.current_snapshot FROM artifacts a LEFT JOIN design_system_refs d ON d.snapshot = a.current_snapshot \
+         WHERE d.snapshot IS NULL ORDER BY a.created_seq, a.artifact_id",
+    ).map_err(sql)?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(sql)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
+}
+/// Ids of the artifacts whose current snapshot references `system_id`, in `artifact_rows` order.
+pub fn design_system_consumer_ids(conn: &Connection, system_id: &str) -> DltResult<Vec<String>> {
+    let mut st = conn.prepare(
+        "SELECT a.artifact_id FROM artifacts a JOIN design_system_refs d ON d.snapshot = a.current_snapshot \
+         WHERE d.system_id = ?1 AND a.artifact_id != ?1 ORDER BY a.created_seq, a.artifact_id",
+    ).map_err(sql)?;
+    let rows = st.query_map(params![system_id], |r| r.get::<_, String>(0)).map_err(sql)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(sql)
 }
 
 #[cfg(test)]
@@ -1180,6 +1216,55 @@ pub(crate) fn protected_backup_marker_matches(
     Ok(true)
 }
 
+/// File-system metadata of one path, read without opening its contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    is_file: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    /// Device, inode and status-change time: a rename or copy over the path changes them even when
+    /// size and modification time were preserved.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+/// Metadata of a backup file and its `-wal`, `-shm` and `-journal` sidecars, for list-facing caches
+/// only. `None` when any of them cannot be read, so the caller checks again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BackupFileStamp(Vec<Option<FileStamp>>);
+
+pub(crate) fn backup_file_stamp(root: &Path, relative_path: &str) -> Option<BackupFileStamp> {
+    let path = root.join(relative_path);
+    let paths = [path.clone(), backup_sidecar_path(&path, "-wal"), backup_sidecar_path(&path, "-shm"), backup_sidecar_path(&path, "-journal")];
+    let mut stamps = Vec::with_capacity(paths.len());
+    for path in &paths {
+        stamps.push(match fs::symlink_metadata(path) {
+            Ok(metadata) => Some(FileStamp {
+                is_file: metadata.is_file(),
+                len: metadata.len(),
+                modified: metadata.modified().ok(),
+                created: metadata.created().ok(),
+                #[cfg(unix)]
+                identity: {
+                    use std::os::unix::fs::MetadataExt;
+                    (metadata.dev(), metadata.ino(), metadata.ctime(), metadata.ctime_nsec())
+                },
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return None,
+        });
+    }
+    Some(BackupFileStamp(stamps))
+}
+
+#[cfg(test)]
+thread_local! { static FULL_FILE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+/// Whole-file SHA-256 computations by `file_sha256` on this thread.
+#[cfg(test)]
+pub(crate) fn full_file_hashes() -> usize { FULL_FILE_HASHES.with(std::cell::Cell::get) }
+
 struct SqliteReadSnapshot {
     root: PathBuf,
     database_path: PathBuf,
@@ -1682,6 +1767,8 @@ pub(crate) fn mark_backup_restore_stage_ready(stage: &BackupRestoreStage) -> Dlt
 }
 
 fn file_sha256(path: &Path) -> DltResult<String> {
+    #[cfg(test)]
+    FULL_FILE_HASHES.with(|count| count.set(count.get() + 1));
     fs::File::open(path).and_then(crate::fsx::hash_file).map_err(crate::errors::io_store)
 }
 
@@ -2210,6 +2297,20 @@ fn mark_registered_backup_ready(conn: &mut Connection, backup_id: &str) -> DltRe
     tx.commit().map_err(sql)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MigrationWarningKind {
+    /// A registered migration's recovery-count marker is gone, so its earlier recovery counts are unknown.
+    RecoveryCountMarkerMissing,
+}
+
+/// What a migration warning means, recorded beside its English `message` in `RecoveryReport::migration_warnings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MigrationWarningFacts {
+    pub(crate) kind: MigrationWarningKind,
+    pub(crate) counts_known: bool,
+    pub(crate) message: String,
+}
+
 fn add_manifest_recovery_to_report(report: &mut crate::RecoveryReport, manifest: &Store1StageManifest) {
     report.removed_pending_temps += manifest.removed_pending_temps;
     report.recovered_saves += manifest.recovered_saves;
@@ -2228,8 +2329,13 @@ fn finalize_registered_backups(root: &Path, conn: &mut Connection, report: &mut 
         let manifest = validate_stage_manifest(&stage_path, &record)?;
         if include_recovery_report {
             if let Some(manifest) = &manifest { add_manifest_recovery_to_report(report, manifest); }
-            else {
-                report.migration_warnings.push(format!("registered migration {} has no recovery-count marker; previous recovery counts may already have been acknowledged", record.backup_id));
+            // A ready migration's counts were reported by the open that made it ready, or by the next
+            // open while its marker remained; `acknowledge_migration_recovery` then removed the marker.
+            // Only a migration still publishing lost its marker before any open returned its counts.
+            else if record.state == "publishing" {
+                let message = format!("registered migration {} has no recovery-count marker; previous recovery counts may already have been acknowledged", record.backup_id);
+                report.migration_warning_facts.push(MigrationWarningFacts { kind: MigrationWarningKind::RecoveryCountMarkerMissing, counts_known: false, message: message.clone() });
+                report.migration_warnings.push(message);
             }
         }
         match record.state.as_str() {
@@ -2467,6 +2573,25 @@ pub fn job_ids_with_status(conn: &Connection, statuses: &[&str]) -> DltResult<Ve
     for row in rows { let (id, s) = row.map_err(sql)?; if statuses.contains(&s.as_str()) { out.push(id); } }
     Ok(out)
 }
+/// `workspace.list`: queued, running and validating jobs by artifact, oldest first, with the
+/// current attempt's client. One statement whatever the job count; `artifact` limits it to one document.
+pub fn active_jobs_by_artifact(conn: &Connection, artifact: Option<&str>) -> DltResult<BTreeMap<String, Vec<ActiveJob>>> {
+    let mut st = conn.prepare(ACTIVE_JOBS_SQL).map_err(sql)?;
+    let rows = st.query_map(params![artifact], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?)))
+        .map_err(sql)?;
+    let mut out: BTreeMap<String, Vec<ActiveJob>> = BTreeMap::new();
+    for row in rows {
+        let (artifact_id, job_id, status, runtime, client_name) = row.map_err(sql)?;
+        out.entry(artifact_id).or_default().push(ActiveJob { job_id, runtime, client_name, state: parse_status(&status)? });
+    }
+    Ok(out)
+}
+const ACTIVE_JOBS_SQL: &str = "SELECT j.artifact_id, j.job_id, j.status, json_extract(j.request_json, '$.runtime'), c.client_name FROM jobs j \
+    LEFT JOIN job_clients c ON c.job_id = j.job_id AND c.attempt_id = j.current_attempt \
+    WHERE j.status IN ('queued', 'running', 'validating') AND (?1 IS NULL OR j.artifact_id = ?1) ORDER BY j.rowid";
+#[cfg(test)]
+#[path = "store_active_jobs_tests.rs"]
+mod active_jobs_tests;
 pub fn attempt_state(conn: &Connection, job_id: &str, attempt_id: &str) -> DltResult<Option<String>> {
     conn.query_row("SELECT state FROM attempts WHERE job_id = ?1 AND attempt_id = ?2", params![job_id, attempt_id], |r| r.get(0)).optional().map_err(sql)
 }
@@ -2867,6 +2992,158 @@ mod store2_migration_draft_tests {
             params![SCHEMA_VERSION.to_string(), new_id(), crate::receipts::REQUEST_HASH_ALG],
         ).expect("empty v1 metadata");
         tx.commit().expect("commit empty v1 schema");
+    }
+
+    struct NoRenderer;
+    impl RenderProvider for NoRenderer {
+        fn shape_text(&self, _text: &str, _style: &Style) -> DltResult<ShapedText> { Err(invalid("unused")) }
+        fn encode(&self, _scene: &RenderScene, _format: &str, _profile: &RenderProfile, _assets: &dyn AssetStore) -> DltResult<EncodedOutput> { Err(invalid("unused")) }
+        fn font_catalog_fingerprint(&self) -> String { "none".into() }
+        fn available_fonts(&self) -> Vec<String> { Vec::new() }
+        fn hit_test(&self, _page: &RenderPage, _point: Point) -> DltResult<Option<HitTestResult>> { Ok(None) }
+        fn caret_rect(&self, _page: &RenderPage, _position: &TextPosition) -> DltResult<Rect> { Ok(Rect { x: 0, y: 0, width: 1, height: 1 }) }
+        fn selection_rects(&self, _page: &RenderPage, _range: &TextRange) -> DltResult<Vec<Rect>> { Ok(Vec::new()) }
+    }
+
+    fn open_workspace(root: &Path) -> crate::Workspace {
+        crate::Workspace::open(root, Vec::new(), Arc::new(NoRenderer)).expect("open workspace")
+    }
+
+    fn listed_notices(workspace: &crate::Workspace) -> Vec<Diagnostic> {
+        let listed = workspace.list(None).expect("workspace.list");
+        listed.get("workspace_notices").map(|notices| serde_json::from_value(notices.clone()).expect("notice diagnostics")).unwrap_or_default()
+    }
+
+    fn unprotected_backup_warning(notices: &[Diagnostic]) -> bool {
+        notices.iter().any(|notice| notice.code == "store_recovery_warning" && notice.params.contains_key("backup_path"))
+    }
+
+    #[test]
+    fn reopening_a_normally_migrated_workspace_lists_no_recovery_warnings() {
+        let root = TempRoot::new("count-marker-reopen");
+        seed_empty_store1(&root.0);
+        // The first open migrates, reports the counts and then removes the acknowledged count marker.
+        let first = open_workspace(&root.0);
+        assert!(first.recovery.migration_warnings.is_empty(), "{:?}", first.recovery.migration_warnings);
+        drop(first);
+        for _ in 0..2 {
+            let workspace = open_workspace(&root.0);
+            assert!(workspace.recovery.migration_warnings.is_empty(), "{:?}", workspace.recovery.migration_warnings);
+            assert!(workspace.recovery.migration_warning_facts.is_empty());
+            let notices = listed_notices(&workspace);
+            let codes: Vec<&str> = notices.iter().map(|notice| notice.code.as_str()).collect();
+            assert_eq!(codes, ["store_migrated"], "{notices:?}");
+        }
+    }
+
+    #[test]
+    fn count_marker_lost_before_any_open_reported_it_reaches_workspace_list_as_counts_unknown() {
+        let root = TempRoot::new("count-marker-lost");
+        seed_empty_store1(&root.0);
+        let mut conn = open_connection(root.0.join(DB_FILE)).expect("open store1 db");
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;").expect("configure db");
+        let mut stage = reserve_store_backup_stage(&root.0, new_id(), 1).expect("reserve stage");
+        write_stage_manifest(&stage, "complete", 0, 0).expect("record recovery counts");
+        let backup = backup_store(&root.0, &conn, &mut stage).expect("write candidate");
+        migrate_store_to3(&mut conn, &backup, None, None).expect("register store3 backup");
+        crate::fsx::rename_durable(&backup.stage.candidate_path, &root.0.join(&backup.stage.final_relative_path), false).expect("publish rename");
+        fs::remove_file(&backup.stage.owner_path).expect("lose the count marker");
+        drop(conn); // The migrating open stopped before marking the backup ready, so no open returned its counts.
+
+        let workspace = open_workspace(&root.0);
+        assert!(workspace.recovery.migration_warning_facts.iter().any(|facts| facts.kind == MigrationWarningKind::RecoveryCountMarkerMissing && !facts.counts_known));
+
+        let notices = listed_notices(&workspace);
+        let unknown = notices.iter().find(|notice| notice.code == "store_recovery_warning" && notice.params.get("counts_known") == Some(&Value::Bool(false)))
+            .unwrap_or_else(|| panic!("dedicated counts-unknown notice: {notices:?}"));
+        assert_eq!(unknown.message, "이전 저장 복구의 처리 건수를 확인할 수 없습니다.");
+        assert!(!notices.iter().any(|notice| notice.message == "작업공간 복구 중 확인이 필요한 상태를 발견했습니다."), "no generic warning: {notices:?}");
+
+        let mut reworded = workspace.recovery.clone();
+        for (index, facts) in reworded.migration_warning_facts.iter_mut().enumerate() {
+            let text = format!("reworded warning {index}");
+            for warning in reworded.migration_warnings.iter_mut().filter(|warning| **warning == facts.message) { *warning = text.clone(); }
+            facts.message = text;
+        }
+        let renotices = crate::routes::workspace_notices(&workspace.conn, &workspace.root, &reworded, &workspace.backup_notices).expect("reworded notices");
+        assert_eq!(serde_json::to_value(&renotices).unwrap(), serde_json::to_value(&notices).unwrap(), "English wording does not decide the notice");
+        drop(workspace);
+
+        // That open reported the unknown counts; the next one has nothing more to report.
+        let reopened = open_workspace(&root.0);
+        assert!(reopened.recovery.migration_warnings.is_empty(), "{:?}", reopened.recovery.migration_warnings);
+        let codes: Vec<String> = listed_notices(&reopened).into_iter().map(|notice| notice.code).collect();
+        assert_eq!(codes, ["store_migrated"]);
+    }
+
+    #[test]
+    fn workspace_list_reuses_backup_protection_notice_until_the_backup_changes() {
+        let root = TempRoot::new("list-backup-notice");
+        seed_empty_store1(&root.0);
+        let workspace = open_workspace(&root.0);
+        let backup_path = root.0.join(workspace.conn.query_row("SELECT path FROM schema_backups WHERE state='ready'", [], |row| row.get::<_, String>(0)).expect("registered backup"));
+
+        let before_first = full_file_hashes();
+        let first = listed_notices(&workspace);
+        let after_first = full_file_hashes();
+        assert!(after_first > before_first, "the first list reads the backup");
+        assert!(first.iter().any(|notice| notice.code == "store_migrated"));
+        assert!(!unprotected_backup_warning(&first), "the new backup carries its protection marker: {first:?}");
+        for _ in 0..3 { assert_eq!(listed_notices(&workspace).len(), first.len()); }
+        assert_eq!(full_file_hashes(), after_first, "an unchanged backup is not hashed again");
+
+        // Replace the backup with a database that has no protection marker.
+        let other = TempRoot::new("list-backup-unprotected");
+        seed_empty_store1(&other.0);
+        fs::copy(other.0.join(DB_FILE), &backup_path).expect("replace backup");
+        let replaced = listed_notices(&workspace);
+        assert!(full_file_hashes() > after_first, "a replaced backup is read again");
+        assert!(unprotected_backup_warning(&replaced), "the replaced backup is reported unprotected: {replaced:?}");
+        let after_replace = full_file_hashes();
+        assert!(unprotected_backup_warning(&listed_notices(&workspace)));
+        assert_eq!(full_file_hashes(), after_replace);
+
+        // A journal sidecar beside the backup is a change too.
+        let journal = backup_sidecar_path(&backup_path, "-journal");
+        fs::write(&journal, b"").expect("journal sidecar");
+        listed_notices(&workspace);
+        assert!(full_file_hashes() > after_replace, "a new journal sidecar makes the list read the backup again");
+        fs::remove_file(&journal).expect("remove journal sidecar");
+
+        fs::remove_file(&backup_path).expect("remove backup");
+        let hashes = full_file_hashes();
+        let removed = listed_notices(&workspace);
+        assert_eq!(full_file_hashes(), hashes, "a missing backup is not opened");
+        assert!(removed.iter().any(|notice| notice.code == "store_backup_missing"), "{removed:?}");
+        assert!(!removed.iter().any(|notice| notice.code == "store_migrated"));
+        assert!(!unprotected_backup_warning(&removed));
+    }
+
+    #[test]
+    fn restore_verifies_a_backup_that_workspace_list_already_reported_protected() {
+        let root = TempRoot::new("restore-after-list");
+        seed_empty_store1(&root.0);
+        let workspace = open_workspace(&root.0);
+        let (backup_id, backup_rel): (String, String) = workspace.conn.query_row("SELECT backup_id, path FROM schema_backups WHERE state='ready'", [], |row| Ok((row.get(0)?, row.get(1)?))).expect("registered backup");
+        let backup_path = root.0.join(backup_rel);
+        assert!(!unprotected_backup_warning(&listed_notices(&workspace)));
+        drop(workspace);
+
+        let destinations = TempRoot::new("restore-after-list-out");
+        let restored = crate::Workspace::restore_backup_to_new_folder(&root.0, &backup_id, &destinations.0.join("good"), Vec::new(), Arc::new(NoRenderer)).expect("restore an intact backup");
+        drop(restored);
+
+        // Corrupt the backup in place, keeping its size and modification time.
+        let modified = fs::metadata(&backup_path).and_then(|metadata| metadata.modified()).expect("backup modification time");
+        let mut bytes = fs::read(&backup_path).expect("backup bytes");
+        assert!(bytes.len() >= 8192, "backup has more than one page");
+        bytes[4096..8192].fill(0xA5);
+        fs::write(&backup_path, &bytes).expect("corrupt backup");
+        OpenOptions::new().write(true).open(&backup_path).and_then(|file| file.set_modified(modified)).expect("keep modification time");
+
+        let error = crate::Workspace::restore_backup_to_new_folder(&root.0, &backup_id, &destinations.0.join("bad"), Vec::new(), Arc::new(NoRenderer)).err().expect("a corrupted backup is refused");
+        assert!(matches!(error.code, ErrorCode::IntegrityError | ErrorCode::StorageFailure), "{error:?}");
+        assert!(!destinations.0.join("bad").exists());
     }
 
     #[test]

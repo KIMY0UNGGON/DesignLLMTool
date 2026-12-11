@@ -16,7 +16,8 @@ printf '[workspace.package]\nversion = "9.9.9"\n' > "$T/root/Cargo.toml"
 NEW="$T/root/release/DesignLLMTool-9.9.9-mcp-linux-x64/DesignLLMTool"
 OLD="$T/root/release/DesignLLMTool-9.9.8-mcp-linux-x64/DesignLLMTool"
 OTHER="/opt/elsewhere/DesignLLMTool"
-printf '#!/bin/sh\necho "DesignLLMTool 9.9.9"\n' > "$NEW"
+# Prints "DesignLLMTool 9.9.9", or the text in STUB_VERSION_TEXT.
+printf '#!/bin/sh\necho "${STUB_VERSION_TEXT:-DesignLLMTool 9.9.9}"\n' > "$NEW"
 printf '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "$T/bin/uname"
 
 # The `mcp` commands of Claude Code, Codex CLI and AGY, printing what those clients print (Claude Code 2.1, Codex CLI 0.172,
@@ -216,6 +217,14 @@ install; expect_code 0; expect_out "cannot carry over"; expect_entry "$OLD"; don
 start "agy: a settings file in another form is kept" agy "$OLD"
 printf '{"mcpServers":{"designllm":{"command":"%s","args":["--mcp"]}}}\n' "$OLD" > "$T/home/.gemini/config/mcp_config.json"
 install; expect_code 0; expect_out "cannot carry over"; expect_entry "$OLD"; done_case
+
+# The version check comes before any client command: an executable of another version changes nothing.
+for c in claude codex agy; do
+    start "$c: an executable reporting another version is not registered" "$c" "$OLD"
+    install STUB_VERSION_TEXT="DesignLLMTool 9.9.8"; expect_code 1
+    expect_out "reports 'DesignLLMTool 9.9.8', not 'DesignLLMTool 9.9.9'"; expect_entry "$OLD"
+    if [ -s "$T/state/log" ]; then fail "ran a client command"; fi; done_case
+done
 
 if [ "$failures" -gt 0 ]; then echo "$failures check(s) failed"; exit 1; fi
 echo "all checks passed"

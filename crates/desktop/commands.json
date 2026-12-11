@@ -5,11 +5,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.home",
       "intents": [],
       "label": "홈",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -19,11 +21,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.new",
       "intents": [],
       "label": "새로 만들기",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "Ctrl+N",
       "ui_permission": "read",
       "wired": true
@@ -40,6 +44,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "view.transform.set"
       ],
@@ -47,6 +52,7 @@
       "intents": [],
       "label": "작업물 열기",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -79,6 +85,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.open",
         "view.transform.set"
@@ -89,6 +96,7 @@
       ],
       "label": "파일 열기",
       "permission": "Content",
+      "scope": "Always",
       "shortcut": "Ctrl+O",
       "ui_permission": "change",
       "wired": true
@@ -98,11 +106,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.toggle_ribbon",
       "intents": [],
       "label": "리본",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Ctrl+F1",
       "ui_permission": "read",
       "wired": true
@@ -129,11 +139,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.ribbon_tab",
       "intents": [],
       "label": "리본 탭 선택",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -143,11 +155,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.copy",
       "intents": [],
       "label": "복사",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -157,11 +171,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.cut",
       "intents": [],
       "label": "잘라내기",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -171,6 +187,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -181,6 +198,7 @@
       ],
       "label": "붙여넣기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -190,6 +208,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -200,6 +219,7 @@
       ],
       "label": "값 붙여넣기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -209,6 +229,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -219,6 +240,7 @@
       ],
       "label": "서식 붙여넣기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -233,6 +255,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_page"
       ],
@@ -242,6 +265,7 @@
       ],
       "label": "시트 추가",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -262,6 +286,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:rename_page"
       ],
@@ -271,6 +296,7 @@
       ],
       "label": "시트 이름 바꾸기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -285,6 +311,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:remove_page"
       ],
@@ -294,6 +321,7 @@
       ],
       "label": "시트 삭제",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -308,6 +336,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -317,6 +346,7 @@
       ],
       "label": "시트 숨기기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -334,6 +364,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -343,6 +374,7 @@
       ],
       "label": "시트 숨기기 취소",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -352,6 +384,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text",
         "changes.apply:edit_office_object"
@@ -363,6 +396,7 @@
       ],
       "label": "합계",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -372,6 +406,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text",
         "changes.apply:edit_office_object"
@@ -383,6 +418,7 @@
       ],
       "label": "평균",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -392,6 +428,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text",
         "changes.apply:edit_office_object"
@@ -403,6 +440,7 @@
       ],
       "label": "숫자 개수",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -412,6 +450,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text",
         "changes.apply:edit_office_object"
@@ -423,6 +462,7 @@
       ],
       "label": "최대값",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -432,6 +472,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text",
         "changes.apply:edit_office_object"
@@ -443,6 +484,7 @@
       ],
       "label": "최소값",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -452,6 +494,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -461,6 +504,7 @@
       ],
       "label": "내용 지우기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -470,6 +514,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -480,6 +525,7 @@
       ],
       "label": "모두 지우기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -489,6 +535,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -498,6 +545,7 @@
       ],
       "label": "서식 지우기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -507,6 +555,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -517,6 +566,7 @@
       ],
       "label": "오름차순 정렬",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -526,6 +576,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -536,6 +587,7 @@
       ],
       "label": "내림차순 정렬",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -545,6 +597,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -554,6 +607,7 @@
       ],
       "label": "틀 고정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -563,6 +617,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -572,6 +627,7 @@
       ],
       "label": "첫 행 고정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -581,6 +637,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -590,6 +647,7 @@
       ],
       "label": "첫 열 고정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -599,6 +657,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -608,6 +667,7 @@
       ],
       "label": "틀 고정 취소",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -617,6 +677,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -626,6 +687,7 @@
       ],
       "label": "필터",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -649,6 +711,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -658,6 +721,7 @@
       ],
       "label": "필터 조건 적용",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -673,6 +737,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -682,6 +747,7 @@
       ],
       "label": "필터 지우기",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -691,6 +757,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -700,6 +767,7 @@
       ],
       "label": "필터 다시 적용",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -709,6 +777,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -718,6 +787,7 @@
       ],
       "label": "계산 옵션: 자동",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -727,6 +797,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -736,6 +807,7 @@
       ],
       "label": "계산 옵션: 데이터 표만 수동",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -745,6 +817,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -754,6 +827,7 @@
       ],
       "label": "계산 옵션: 수동",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -763,6 +837,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -772,6 +847,7 @@
       ],
       "label": "지금 계산",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "F9",
       "ui_permission": "change",
       "wired": true
@@ -781,6 +857,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -790,6 +867,7 @@
       ],
       "label": "시트 계산",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "Shift+F9",
       "ui_permission": "change",
       "wired": true
@@ -811,6 +889,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -822,6 +901,7 @@
       ],
       "label": "필터 정렬",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -831,11 +911,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.cf_manage",
       "intents": [],
       "label": "규칙 관리…",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -850,11 +932,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.cf_new",
       "intents": [],
       "label": "새 규칙…",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -880,6 +964,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -889,6 +974,7 @@
       ],
       "label": "조건부 서식 추가",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -920,6 +1006,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -929,6 +1016,7 @@
       ],
       "label": "조건부 서식 편집",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -947,6 +1035,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -956,6 +1045,7 @@
       ],
       "label": "조건부 서식 삭제",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -980,6 +1070,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -989,6 +1080,7 @@
       ],
       "label": "조건부 서식 순서 변경",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1003,6 +1095,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1012,6 +1105,7 @@
       ],
       "label": "조건부 서식 지우기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1026,11 +1120,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.dv_open",
       "intents": [],
       "label": "데이터 유효성 검사…",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1052,6 +1148,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1061,6 +1158,7 @@
       ],
       "label": "데이터 유효성 설정",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1075,6 +1173,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1084,6 +1183,7 @@
       ],
       "label": "데이터 유효성 지우기",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1093,11 +1193,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.dv_circles",
       "intents": [],
       "label": "잘못된 데이터 표시",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1131,11 +1233,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.data_dialog_open",
       "intents": [],
       "label": "데이터 도구 대화 상자 열기",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1165,6 +1269,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1174,6 +1279,7 @@
       ],
       "label": "중복 값 제거 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1235,6 +1341,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1244,6 +1351,7 @@
       ],
       "label": "정렬 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1294,6 +1402,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1303,6 +1412,7 @@
       ],
       "label": "부분합 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1342,6 +1452,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1351,6 +1462,7 @@
       ],
       "label": "텍스트 나누기 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1378,6 +1490,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1387,6 +1500,7 @@
       ],
       "label": "윤곽 그룹 설정",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1414,6 +1528,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1423,6 +1538,7 @@
       ],
       "label": "윤곽 레벨 표시",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1441,6 +1557,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1450,6 +1567,7 @@
       ],
       "label": "시트 보호 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1464,6 +1582,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1473,6 +1592,7 @@
       ],
       "label": "시트 보호 해제 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1495,6 +1615,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1504,6 +1625,7 @@
       ],
       "label": "통합 문서 보호 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1518,6 +1640,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1527,6 +1650,7 @@
       ],
       "label": "통합 문서 보호 해제 실행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1536,11 +1660,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.name_manage",
       "intents": [],
       "label": "이름 관리자",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1550,11 +1676,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.name_new",
       "intents": [],
       "label": "이름 정의...",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1564,11 +1692,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.name_from_selection",
       "intents": [],
       "label": "선택 영역에서 만들기...",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1606,6 +1736,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1615,6 +1746,7 @@
       ],
       "label": "이름 추가",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1669,6 +1801,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1678,6 +1811,7 @@
       ],
       "label": "이름 편집",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1703,6 +1837,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1712,6 +1847,7 @@
       ],
       "label": "이름 삭제",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1742,6 +1878,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -1751,6 +1888,7 @@
       ],
       "label": "이름 만들기",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -1760,11 +1898,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.audit_precedents",
       "intents": [],
       "label": "참조되는 셀 추적",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1774,11 +1914,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.audit_dependents",
       "intents": [],
       "label": "참조하는 셀 추적",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1788,11 +1930,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.audit_remove_precedents",
       "intents": [],
       "label": "참조되는 셀 연결선 제거",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1802,11 +1946,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.audit_remove_dependents",
       "intents": [],
       "label": "참조하는 셀 연결선 제거",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1816,11 +1962,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.audit_remove_all",
       "intents": [],
       "label": "모든 연결선 제거",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1830,11 +1978,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.error_check_options",
       "intents": [],
       "label": "오류 검사...",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1844,6 +1994,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.inspect"
       ],
@@ -1851,6 +2002,7 @@
       "intents": [],
       "label": "수식 계산",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1867,11 +2019,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.name_use",
       "intents": [],
       "label": "수식에서 사용",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1886,11 +2040,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.function_insert_dialog",
       "intents": [],
       "label": "함수 삽입...",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1907,11 +2063,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.function_insert",
       "intents": [],
       "label": "함수 삽입",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -1921,11 +2079,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.pivot_new",
       "intents": [],
       "label": "피벗 테이블",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -2130,6 +2290,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2139,6 +2300,7 @@
       ],
       "label": "피벗 테이블 만들기",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2148,11 +2310,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.pivot_fields",
       "intents": [],
       "label": "피벗 테이블 필드",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -2170,6 +2334,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2179,6 +2344,7 @@
       ],
       "label": "피벗 테이블 새로 고침",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2188,6 +2354,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2197,6 +2364,7 @@
       ],
       "label": "모두 새로 고침",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2379,6 +2547,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2388,6 +2557,7 @@
       ],
       "label": "피벗 테이블 필드 적용",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2425,6 +2595,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2434,6 +2605,7 @@
       ],
       "label": "피벗 테이블 원본 바꾸기",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2451,6 +2623,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2460,6 +2633,7 @@
       ],
       "label": "피벗 테이블 삭제",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2515,6 +2689,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2524,6 +2699,7 @@
       ],
       "label": "여백",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2544,6 +2720,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2553,6 +2730,7 @@
       ],
       "label": "용지 방향",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2580,6 +2758,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2589,6 +2768,7 @@
       ],
       "label": "용지 크기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2598,6 +2778,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2607,6 +2788,7 @@
       ],
       "label": "인쇄 영역 설정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2616,6 +2798,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2625,6 +2808,7 @@
       ],
       "label": "인쇄 영역 지우기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2647,6 +2831,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2656,6 +2841,7 @@
       ],
       "label": "인쇄 제목 설정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2678,6 +2864,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2687,6 +2874,7 @@
       ],
       "label": "인쇄 제목 지우기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2708,6 +2896,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2717,6 +2906,7 @@
       ],
       "label": "페이지 나누기 삽입",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2738,6 +2928,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2747,6 +2938,7 @@
       ],
       "label": "페이지 나누기 제거",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2756,6 +2948,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2765,6 +2958,7 @@
       ],
       "label": "페이지 나누기 모두 지우기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2783,6 +2977,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2792,6 +2987,7 @@
       ],
       "label": "인쇄 배율",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2813,6 +3009,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2822,6 +3019,7 @@
       ],
       "label": "자동 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2838,6 +3036,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2847,6 +3046,7 @@
       ],
       "label": "눈금선 인쇄",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2863,6 +3063,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2872,6 +3073,7 @@
       ],
       "label": "행·열 머리글 인쇄",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2881,6 +3083,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "render.get"
       ],
@@ -2888,6 +3091,7 @@
       "intents": [],
       "label": "인쇄 미리 보기",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -2904,11 +3108,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.page_break_preview",
       "intents": [],
       "label": "페이지 나누기 미리 보기",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -2918,6 +3124,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2927,6 +3134,7 @@
       ],
       "label": "모든 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2936,6 +3144,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2945,6 +3154,7 @@
       ],
       "label": "바깥쪽 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2954,6 +3164,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2963,6 +3174,7 @@
       ],
       "label": "테두리 없음",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2972,6 +3184,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2981,6 +3194,7 @@
       ],
       "label": "아래쪽 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -2990,6 +3204,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -2999,6 +3214,7 @@
       ],
       "label": "위쪽 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3008,6 +3224,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3017,6 +3234,7 @@
       ],
       "label": "왼쪽 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3026,6 +3244,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3035,6 +3254,7 @@
       ],
       "label": "오른쪽 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3044,6 +3264,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3053,6 +3274,7 @@
       ],
       "label": "굵은 바깥쪽 테두리",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3082,6 +3304,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3091,6 +3314,7 @@
       ],
       "label": "표시 형식",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3100,6 +3324,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3109,6 +3334,7 @@
       ],
       "label": "백분율 스타일",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3118,6 +3344,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3127,6 +3354,7 @@
       ],
       "label": "쉼표 스타일",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3136,6 +3364,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3145,6 +3374,7 @@
       ],
       "label": "자릿수 늘림",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3154,6 +3384,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3163,6 +3394,7 @@
       ],
       "label": "자릿수 줄임",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3179,6 +3411,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3188,6 +3421,7 @@
       ],
       "label": "글꼴",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3204,6 +3438,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3213,6 +3448,7 @@
       ],
       "label": "글꼴 크기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3222,6 +3458,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3231,6 +3468,7 @@
       ],
       "label": "글꼴 크기 크게",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3240,6 +3478,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3249,6 +3488,7 @@
       ],
       "label": "글꼴 크기 작게",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3258,6 +3498,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3267,6 +3508,7 @@
       ],
       "label": "굵게",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3276,6 +3518,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3285,6 +3528,7 @@
       ],
       "label": "기울임",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3294,6 +3538,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3303,6 +3548,7 @@
       ],
       "label": "밑줄",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3312,6 +3558,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3321,6 +3568,7 @@
       ],
       "label": "이중 밑줄",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3330,6 +3578,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3339,6 +3588,7 @@
       ],
       "label": "들여쓰기 늘림",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3348,6 +3598,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3357,6 +3608,7 @@
       ],
       "label": "들여쓰기 줄임",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3366,6 +3618,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3375,6 +3628,7 @@
       ],
       "label": "취소선",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3391,6 +3645,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3400,6 +3655,7 @@
       ],
       "label": "채우기 색",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3416,6 +3672,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3425,6 +3682,7 @@
       ],
       "label": "글꼴 색",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3434,6 +3692,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3443,6 +3702,7 @@
       ],
       "label": "위쪽 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3452,6 +3712,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3461,6 +3722,7 @@
       ],
       "label": "중간 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3470,6 +3732,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3479,6 +3742,7 @@
       ],
       "label": "아래쪽 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3488,6 +3752,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3497,6 +3762,7 @@
       ],
       "label": "왼쪽 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3506,6 +3772,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3515,6 +3782,7 @@
       ],
       "label": "가운데 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3524,6 +3792,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -3533,6 +3802,7 @@
       ],
       "label": "오른쪽 맞춤",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3542,6 +3812,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3551,6 +3822,7 @@
       ],
       "label": "텍스트 줄 바꿈",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3560,6 +3832,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object",
         "changes.apply:set_style"
@@ -3571,6 +3844,7 @@
       ],
       "label": "병합하고 가운데 맞춤",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3580,6 +3854,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3589,6 +3864,7 @@
       ],
       "label": "가로로 병합",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3598,6 +3874,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3607,6 +3884,7 @@
       ],
       "label": "셀 병합",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3616,6 +3894,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3625,6 +3904,7 @@
       ],
       "label": "병합 해제",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3634,6 +3914,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3643,6 +3924,7 @@
       ],
       "label": "시트 행 삽입",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3652,6 +3934,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3661,6 +3944,7 @@
       ],
       "label": "시트 열 삽입",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3670,6 +3954,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3679,6 +3964,7 @@
       ],
       "label": "시트 행 삭제",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3688,6 +3974,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3697,6 +3984,7 @@
       ],
       "label": "셀 오른쪽으로 밀기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3706,6 +3994,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3715,6 +4004,7 @@
       ],
       "label": "셀 아래로 밀기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3724,6 +4014,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3733,6 +4024,7 @@
       ],
       "label": "셀 왼쪽으로 밀기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3742,6 +4034,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3751,6 +4044,7 @@
       ],
       "label": "셀 위로 밀기",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3760,6 +4054,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3769,6 +4064,7 @@
       ],
       "label": "시트 열 삭제",
       "permission": "Content",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3787,6 +4083,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3796,6 +4093,7 @@
       ],
       "label": "행 높이…",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3805,6 +4103,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3814,6 +4113,7 @@
       ],
       "label": "행 숨기기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3823,6 +4123,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3832,6 +4133,7 @@
       ],
       "label": "행 숨기기 취소",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3841,6 +4143,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3850,6 +4153,7 @@
       ],
       "label": "열 숨기기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3859,6 +4163,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3868,6 +4173,7 @@
       ],
       "label": "열 숨기기 취소",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3886,6 +4192,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -3895,6 +4202,7 @@
       ],
       "label": "열 너비…",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -3904,11 +4212,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.toggle_left",
       "intents": [],
       "label": "왼쪽 사이드바",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "Alt+1",
       "ui_permission": "read",
       "wired": true
@@ -3918,11 +4228,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.toggle_right",
       "intents": [],
       "label": "속성 패널",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "Ctrl+\\",
       "ui_permission": "read",
       "wired": true
@@ -3932,11 +4244,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.toggle_panels",
       "intents": [],
       "label": "패널 모두",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "Ctrl+Shift+\\",
       "ui_permission": "read",
       "wired": true
@@ -3946,11 +4260,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.ai",
       "intents": [],
       "label": "AI 탭 열기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Ctrl+J",
       "ui_permission": "read",
       "wired": true
@@ -3977,11 +4293,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.tab",
       "intents": [],
       "label": "탭 고르기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4003,11 +4321,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.left_tab",
       "intents": [],
       "label": "왼쪽 탭 고르기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4028,11 +4348,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.right_tab",
       "intents": [],
       "label": "오른쪽 탭 고르기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4050,11 +4372,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.page",
       "intents": [],
       "label": "페이지로 가기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4064,11 +4388,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "nav.focus_request",
       "intents": [],
       "label": "요청 상자에 포커스",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4078,11 +4404,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_in",
       "intents": [],
       "label": "확대",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Ctrl+=",
       "ui_permission": "read",
       "wired": true
@@ -4092,11 +4420,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_out",
       "intents": [],
       "label": "축소",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Ctrl+-",
       "ui_permission": "read",
       "wired": true
@@ -4106,11 +4436,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_100",
       "intents": [],
       "label": "100%",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Ctrl+0",
       "ui_permission": "read",
       "wired": true
@@ -4120,11 +4452,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_fit",
       "intents": [],
       "label": "전체 맞춤",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Shift+1",
       "ui_permission": "read",
       "wired": true
@@ -4134,11 +4468,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_selection",
       "intents": [],
       "label": "선택 맞춤",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Shift+2",
       "ui_permission": "read",
       "wired": true
@@ -4157,11 +4493,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_set",
       "intents": [],
       "label": "배율 지정",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4171,6 +4509,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.export"
       ],
@@ -4178,6 +4517,7 @@
       "intents": [],
       "label": "재생",
       "permission": "Read",
+      "scope": "Canvas",
       "shortcut": "F5",
       "ui_permission": "read",
       "wired": true
@@ -4195,11 +4535,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.zoom_page",
       "intents": [],
       "label": "이 페이지만 보기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4209,11 +4551,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.toggle_guides",
       "intents": [],
       "label": "안내선 보기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4223,11 +4567,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.toggle_snap",
       "intents": [],
       "label": "안내선에 맞춤",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4237,11 +4583,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "view.live_view",
       "intents": [],
       "label": "작업 과정 보기",
       "permission": "FileWrite",
+      "scope": "Always",
       "shortcut": "",
       "ui_permission": "file_write",
       "wired": true
@@ -4258,6 +4606,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set"
       ],
@@ -4265,6 +4614,7 @@
       "intents": [],
       "label": "선택",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4284,6 +4634,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set"
       ],
@@ -4291,6 +4642,7 @@
       "intents": [],
       "label": "여러 개 선택",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4300,6 +4652,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set"
       ],
@@ -4307,6 +4660,7 @@
       "intents": [],
       "label": "선택 해제",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Esc",
       "ui_permission": "read",
       "wired": true
@@ -4316,6 +4670,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "selection.set"
       ],
@@ -4323,6 +4678,7 @@
       "intents": [],
       "label": "다음 레이어",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Tab",
       "ui_permission": "read",
       "wired": true
@@ -4332,6 +4688,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "selection.set"
       ],
@@ -4339,6 +4696,7 @@
       "intents": [],
       "label": "이전 레이어",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Shift+Tab",
       "ui_permission": "read",
       "wired": true
@@ -4352,11 +4710,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "layer.find",
       "intents": [],
       "label": "레이어 찾기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Ctrl+F",
       "ui_permission": "read",
       "wired": true
@@ -4366,6 +4726,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "selection.set"
       ],
@@ -4373,6 +4734,7 @@
       "intents": [],
       "label": "다음 찾기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "F3",
       "ui_permission": "read",
       "wired": true
@@ -4382,6 +4744,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "selection.set"
       ],
@@ -4389,6 +4752,7 @@
       "intents": [],
       "label": "이전 찾기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "Shift+F3",
       "ui_permission": "read",
       "wired": true
@@ -4398,6 +4762,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "history.undo",
         "selection.set"
@@ -4408,6 +4773,7 @@
       ],
       "label": "실행 취소",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Ctrl+Z",
       "ui_permission": "change",
       "wired": true
@@ -4417,6 +4783,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "history.redo",
         "selection.set"
@@ -4427,6 +4794,7 @@
       ],
       "label": "다시 실행",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Ctrl+Y",
       "ui_permission": "change",
       "wired": true
@@ -4436,11 +4804,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "edit.find",
       "intents": [],
       "label": "찾기",
       "permission": "Read",
+      "scope": "OfficeText",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4450,11 +4820,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "edit.replace",
       "intents": [],
       "label": "바꾸기",
       "permission": "Read",
+      "scope": "OfficeText",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4464,6 +4836,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set",
         "changes.apply:remove_node"
@@ -4474,6 +4847,7 @@
       ],
       "label": "삭제",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Delete",
       "ui_permission": "change",
       "wired": true
@@ -4483,11 +4857,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "edit.copy",
       "intents": [],
       "label": "복사",
       "permission": "Read",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+C",
       "ui_permission": "read",
       "wired": true
@@ -4497,6 +4873,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "changes.apply:update_figure_link",
@@ -4508,6 +4885,7 @@
       ],
       "label": "붙여넣기",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+V",
       "ui_permission": "change",
       "wired": true
@@ -4517,6 +4895,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "changes.apply:update_figure_link",
@@ -4528,6 +4907,7 @@
       ],
       "label": "복제",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+D",
       "ui_permission": "change",
       "wired": true
@@ -4537,11 +4917,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "edit.copy_properties",
       "intents": [],
       "label": "속성 복사",
       "permission": "Read",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "Ctrl+Alt+C",
       "ui_permission": "read",
       "wired": true
@@ -4551,6 +4933,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -4561,6 +4944,7 @@
       ],
       "label": "속성 붙여넣기",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "Ctrl+Alt+V",
       "ui_permission": "change",
       "wired": true
@@ -4570,6 +4954,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "changes.apply:move_node",
@@ -4582,6 +4967,7 @@
       ],
       "label": "그룹",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "Ctrl+G",
       "ui_permission": "change",
       "wired": true
@@ -4591,6 +4977,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set",
         "changes.apply:move_node",
@@ -4603,6 +4990,7 @@
       ],
       "label": "그룹 해제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "Ctrl+Shift+G",
       "ui_permission": "change",
       "wired": true
@@ -4612,6 +5000,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "changes.apply:move_node",
@@ -4624,6 +5013,7 @@
       ],
       "label": "스택으로 묶기",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "Shift+A",
       "ui_permission": "change",
       "wired": true
@@ -4633,6 +5023,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_z_order",
         "selection.set"
@@ -4643,6 +5034,7 @@
       ],
       "label": "앞으로",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+]",
       "ui_permission": "change",
       "wired": true
@@ -4652,6 +5044,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_z_order",
         "selection.set"
@@ -4662,6 +5055,7 @@
       ],
       "label": "뒤로",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+[",
       "ui_permission": "change",
       "wired": true
@@ -4671,6 +5065,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_z_order",
         "selection.set"
@@ -4681,6 +5076,7 @@
       ],
       "label": "맨 앞",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+Shift+]",
       "ui_permission": "change",
       "wired": true
@@ -4690,6 +5086,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_z_order",
         "selection.set"
@@ -4700,6 +5097,7 @@
       ],
       "label": "맨 뒤",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+Shift+[",
       "ui_permission": "change",
       "wired": true
@@ -4709,6 +5107,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_appearance",
         "selection.set"
@@ -4719,6 +5118,7 @@
       ],
       "label": "잠금",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "Ctrl+Shift+L",
       "ui_permission": "change",
       "wired": true
@@ -4728,6 +5128,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_appearance",
         "selection.set"
@@ -4738,6 +5139,7 @@
       ],
       "label": "잠금 해제",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -4747,6 +5149,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_info",
         "selection.set"
@@ -4757,6 +5160,7 @@
       ],
       "label": "숨기기",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "Ctrl+Shift+H",
       "ui_permission": "change",
       "wired": true
@@ -4766,6 +5170,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_info",
         "selection.set"
@@ -4776,6 +5181,7 @@
       ],
       "label": "표시",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -4796,6 +5202,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -4806,6 +5213,7 @@
       ],
       "label": "옮기기",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -4825,6 +5233,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_info",
         "selection.set"
@@ -4835,6 +5244,7 @@
       ],
       "label": "이름 바꾸기",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "F2",
       "ui_permission": "change",
       "wired": true
@@ -4865,6 +5275,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -4875,6 +5286,7 @@
       ],
       "label": "텍스트",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "T",
       "ui_permission": "change",
       "wired": true
@@ -4905,6 +5317,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -4915,6 +5328,7 @@
       ],
       "label": "사각형",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "R",
       "ui_permission": "change",
       "wired": true
@@ -4945,6 +5359,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -4955,6 +5370,7 @@
       ],
       "label": "타원",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "O",
       "ui_permission": "change",
       "wired": true
@@ -4985,6 +5401,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -4995,6 +5412,7 @@
       ],
       "label": "선",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "L",
       "ui_permission": "change",
       "wired": true
@@ -5004,6 +5422,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "add.arrow",
       "intents": [
@@ -5011,6 +5430,7 @@
       ],
       "label": "화살표",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Shift+L",
       "ui_permission": "change",
       "wired": false
@@ -5041,6 +5461,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -5051,6 +5472,7 @@
       ],
       "label": "프레임",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "F",
       "ui_permission": "change",
       "wired": true
@@ -5060,6 +5482,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "add.pen",
       "intents": [
@@ -5067,6 +5490,7 @@
       ],
       "label": "펜",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "P",
       "ui_permission": "change",
       "wired": false
@@ -5076,6 +5500,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "add.pencil",
       "intents": [
@@ -5083,6 +5508,7 @@
       ],
       "label": "연필",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Shift+P",
       "ui_permission": "change",
       "wired": false
@@ -5092,6 +5518,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "add.memo",
       "intents": [
@@ -5099,6 +5526,7 @@
       ],
       "label": "메모",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "N",
       "ui_permission": "change",
       "wired": false
@@ -5129,6 +5557,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "asset.import",
         "changes.apply:add_node"
@@ -5139,6 +5568,7 @@
       ],
       "label": "이미지",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Ctrl+Shift+K",
       "ui_permission": "change",
       "wired": true
@@ -5157,6 +5587,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_flow_block",
         "selection.set"
@@ -5167,6 +5598,7 @@
       ],
       "label": "표",
       "permission": "Content",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5176,6 +5608,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_flow_block",
         "selection.set"
@@ -5186,6 +5619,7 @@
       ],
       "label": "페이지 나누기",
       "permission": "Content",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5225,6 +5659,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -5235,6 +5670,7 @@
       ],
       "label": "표",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5255,6 +5691,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "changes.apply:set_canvas_table_structure",
@@ -5266,6 +5703,7 @@
       ],
       "label": "행 추가",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5286,6 +5724,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:remove_node",
         "changes.apply:set_canvas_table_structure",
@@ -5297,6 +5736,7 @@
       ],
       "label": "행 삭제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5317,6 +5757,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "changes.apply:set_canvas_table_structure",
@@ -5328,6 +5769,7 @@
       ],
       "label": "열 추가",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5348,6 +5790,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:remove_node",
         "changes.apply:set_canvas_table_structure",
@@ -5359,6 +5802,7 @@
       ],
       "label": "열 삭제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5379,6 +5823,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_table_structure",
         "selection.set"
@@ -5389,6 +5834,7 @@
       ],
       "label": "머리글",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5416,6 +5862,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_table_column_widths",
         "selection.set"
@@ -5426,6 +5873,7 @@
       ],
       "label": "열 너비 비율",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5462,6 +5910,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_table_structure",
         "selection.set"
@@ -5472,6 +5921,7 @@
       ],
       "label": "셀 병합",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5498,6 +5948,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_table_structure",
         "selection.set"
@@ -5508,6 +5959,7 @@
       ],
       "label": "병합 해제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5535,6 +5987,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.dataset.edit"
       ],
@@ -5544,6 +5997,7 @@
       ],
       "label": "칸 값 바꾸기",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5572,6 +6026,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "asset.import",
         "changes.apply:add_panel",
@@ -5584,6 +6039,7 @@
       ],
       "label": "이미지",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5615,6 +6071,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.dataset.edit"
       ],
@@ -5624,6 +6081,7 @@
       ],
       "label": "열 추가",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5645,6 +6103,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.dataset.edit"
       ],
@@ -5654,6 +6113,7 @@
       ],
       "label": "행 추가",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5673,6 +6133,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.dataset.edit"
       ],
@@ -5682,6 +6143,7 @@
       ],
       "label": "행 삭제",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5701,6 +6163,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.dataset.edit"
       ],
@@ -5710,6 +6173,7 @@
       ],
       "label": "열 삭제",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5754,6 +6218,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -5764,6 +6229,7 @@
       ],
       "label": "아이콘",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5784,6 +6250,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -5794,6 +6261,7 @@
       ],
       "label": "경로",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5847,6 +6315,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_node",
         "selection.set"
@@ -5857,6 +6326,7 @@
       ],
       "label": "다이어그램 도형",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5866,6 +6336,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_flow_block"
       ],
@@ -5875,6 +6346,7 @@
       ],
       "label": "문단",
       "permission": "Content",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5888,6 +6360,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_page",
         "selection.set"
@@ -5898,6 +6371,7 @@
       ],
       "label": "페이지 추가",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5907,6 +6381,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_page",
         "selection.set"
@@ -5917,6 +6392,7 @@
       ],
       "label": "슬라이드 추가",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "Ctrl+M",
       "ui_permission": "change",
       "wired": true
@@ -5926,6 +6402,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_panel",
         "changes.apply:arrange_panels"
@@ -5936,6 +6413,7 @@
       ],
       "label": "구조도",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5956,6 +6434,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_diagram_node"
       ],
@@ -5965,6 +6444,7 @@
       ],
       "label": "상자",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -5986,6 +6466,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:add_diagram_node"
       ],
@@ -5995,6 +6476,7 @@
       ],
       "label": "수식 넣기",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6014,6 +6496,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:connect_diagram"
       ],
@@ -6023,6 +6506,7 @@
       ],
       "label": "연결선",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "C",
       "ui_permission": "change",
       "wired": true
@@ -6032,6 +6516,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "add.evidence",
       "intents": [
@@ -6039,6 +6524,7 @@
       ],
       "label": "근거",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6048,6 +6534,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "add.csv",
       "intents": [
@@ -6055,6 +6542,7 @@
       ],
       "label": "CSV 가져오기",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6069,11 +6557,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "add.chart",
       "intents": [],
       "label": "차트",
       "permission": "Read",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -6087,6 +6577,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.render_link",
         "changes.apply:add_node",
@@ -6100,6 +6591,7 @@
       ],
       "label": "논문 그림",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6116,6 +6608,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -6126,6 +6619,7 @@
       ],
       "label": "위치",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6142,6 +6636,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -6152,6 +6647,7 @@
       ],
       "label": "크기",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6178,6 +6674,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -6188,6 +6685,7 @@
       ],
       "label": "크기 방식",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6206,6 +6704,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6216,6 +6715,7 @@
       ],
       "label": "불투명도",
       "permission": "Design",
+      "scope": "CanvasFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6232,6 +6732,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6242,6 +6743,7 @@
       ],
       "label": "모서리",
       "permission": "Design",
+      "scope": "CanvasFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6263,6 +6765,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_appearance",
         "selection.set"
@@ -6273,6 +6776,7 @@
       ],
       "label": "이미지 맞춤",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6289,6 +6793,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_info",
         "selection.set"
@@ -6299,6 +6804,7 @@
       ],
       "label": "대체 텍스트",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6322,6 +6828,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_path",
         "selection.set"
@@ -6332,6 +6839,7 @@
       ],
       "label": "경로 편집",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6349,6 +6857,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6359,6 +6868,7 @@
       ],
       "label": "채우기",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6368,6 +6878,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6378,6 +6889,7 @@
       ],
       "label": "채우기 없애기",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6395,6 +6907,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6405,6 +6918,7 @@
       ],
       "label": "테두리 색",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6421,6 +6935,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6431,6 +6946,7 @@
       ],
       "label": "테두리 두께",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6440,6 +6956,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6450,6 +6967,7 @@
       ],
       "label": "테두리 없애기",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6481,6 +6999,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -6490,6 +7009,7 @@
       ],
       "label": "그림자",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6499,6 +7019,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6509,6 +7030,7 @@
       ],
       "label": "그림자 없애기",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6541,6 +7063,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6551,6 +7074,7 @@
       ],
       "label": "글자 모양",
       "permission": "Design",
+      "scope": "TextStyleSupported",
       "shortcut": "Ctrl+B",
       "ui_permission": "change",
       "wired": true
@@ -6656,6 +7180,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:put_token"
       ],
@@ -6665,6 +7190,7 @@
       ],
       "label": "토큰 저장",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6681,6 +7207,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "design_themes.apply"
       ],
@@ -6690,6 +7217,7 @@
       ],
       "label": "디자인 테마 적용",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6708,6 +7236,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:remove_token"
       ],
@@ -6717,6 +7246,7 @@
       ],
       "label": "토큰 삭제",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6738,6 +7268,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_token_mode"
       ],
@@ -6747,6 +7278,7 @@
       ],
       "label": "토큰 모드",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6803,6 +7335,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:bind_token",
         "selection.set"
@@ -6813,6 +7346,7 @@
       ],
       "label": "선택 항목에 토큰 연결",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6857,6 +7391,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:unbind_token",
         "selection.set"
@@ -6867,6 +7402,7 @@
       ],
       "label": "선택 항목에서 토큰 연결 해제",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6876,6 +7412,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "design_system.list"
       ],
@@ -6883,6 +7420,7 @@
       "intents": [],
       "label": "공유 디자인 시스템 새로 읽기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -6899,6 +7437,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "design_system.publish"
       ],
@@ -6908,6 +7447,7 @@
       ],
       "label": "디자인 시스템 공개 설정",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6944,6 +7484,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "design_system.set"
       ],
@@ -6953,6 +7494,7 @@
       ],
       "label": "공유 디자인 시스템 연결",
       "permission": "Design",
+      "scope": "DesignSystemLink",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -6975,6 +7517,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -6985,6 +7528,7 @@
       ],
       "label": "문단 정렬",
       "permission": "Design",
+      "scope": "CanvasSlidesFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7006,6 +7550,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7016,6 +7561,7 @@
       ],
       "label": "배치",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7036,6 +7582,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7046,6 +7593,7 @@
       ],
       "label": "방향",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7068,6 +7616,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7078,6 +7627,7 @@
       ],
       "label": "배분",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7100,6 +7650,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7110,6 +7661,7 @@
       ],
       "label": "정렬",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7126,6 +7678,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7136,6 +7689,7 @@
       ],
       "label": "간격",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7152,6 +7706,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7162,6 +7717,7 @@
       ],
       "label": "안쪽 여백",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7186,6 +7742,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -7196,6 +7753,7 @@
       ],
       "label": "정렬 6",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "Alt+A",
       "ui_permission": "change",
       "wired": true
@@ -7205,6 +7763,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_transform",
         "selection.set"
@@ -7215,6 +7774,7 @@
       ],
       "label": "오른쪽으로 90도 회전",
       "permission": "Design",
+      "scope": "Slides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7224,6 +7784,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_transform",
         "selection.set"
@@ -7234,6 +7795,7 @@
       ],
       "label": "왼쪽으로 90도 회전",
       "permission": "Design",
+      "scope": "Slides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7243,6 +7805,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_transform",
         "selection.set"
@@ -7253,6 +7816,7 @@
       ],
       "label": "좌우 대칭",
       "permission": "Design",
+      "scope": "Slides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7262,6 +7826,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_transform",
         "selection.set"
@@ -7272,6 +7837,7 @@
       ],
       "label": "상하 대칭",
       "permission": "Design",
+      "scope": "Slides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7292,6 +7858,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -7302,6 +7869,7 @@
       ],
       "label": "균등 분배",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7321,6 +7889,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_page_size"
       ],
@@ -7330,6 +7899,7 @@
       ],
       "label": "페이지 크기",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7346,6 +7916,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:rename_page",
         "selection.set"
@@ -7356,6 +7927,7 @@
       ],
       "label": "페이지 이름",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7370,6 +7942,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -7380,6 +7953,7 @@
       ],
       "label": "줄 높이",
       "permission": "Design",
+      "scope": "CanvasFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7396,6 +7970,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -7406,6 +7981,7 @@
       ],
       "label": "자간",
       "permission": "Design",
+      "scope": "CanvasFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7427,6 +8003,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -7437,6 +8014,7 @@
       ],
       "label": "세로 정렬",
       "permission": "Design",
+      "scope": "CanvasFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7471,6 +8049,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -7481,6 +8060,7 @@
       ],
       "label": "선 모양",
       "permission": "Design",
+      "scope": "CanvasFigure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7506,6 +8086,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -7516,6 +8097,7 @@
       ],
       "label": "그라디언트",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7525,6 +8107,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -7535,6 +8118,7 @@
       ],
       "label": "단색으로",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7553,6 +8137,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7563,6 +8148,7 @@
       ],
       "label": "그리드",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7583,6 +8169,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7593,6 +8180,7 @@
       ],
       "label": "칸",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7619,6 +8207,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7629,6 +8218,7 @@
       ],
       "label": "네 면 여백",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7661,6 +8251,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_layout",
         "selection.set"
@@ -7671,6 +8262,7 @@
       ],
       "label": "자체 정렬",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7714,6 +8306,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_variant_style",
         "selection.set"
@@ -7724,6 +8317,7 @@
       ],
       "label": "상태 스타일",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7741,6 +8335,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_interactions",
         "selection.set"
@@ -7751,6 +8346,7 @@
       ],
       "label": "URL 링크",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7789,6 +8385,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_interactions",
         "selection.set"
@@ -7799,6 +8396,7 @@
       ],
       "label": "클릭 동작 변경",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7816,6 +8414,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_interactions",
         "selection.set"
@@ -7826,6 +8425,7 @@
       ],
       "label": "클릭 동작 삭제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7847,6 +8447,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:replace_image_asset"
       ],
@@ -7856,6 +8457,7 @@
       ],
       "label": "이미지 교체",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7893,6 +8495,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_image_crop"
       ],
@@ -7902,6 +8505,7 @@
       ],
       "label": "이미지 자르기",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7927,6 +8531,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_board_memos"
       ],
@@ -7936,6 +8541,7 @@
       ],
       "label": "보드 메모 저장",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7957,6 +8563,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_page_sections"
       ],
@@ -7966,6 +8573,7 @@
       ],
       "label": "페이지 섹션 저장",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -7994,6 +8602,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:move_node",
         "changes.apply:set_geometry",
@@ -8005,6 +8614,7 @@
       ],
       "label": "레이어를 다른 곳으로",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8026,6 +8636,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -8036,6 +8647,7 @@
       ],
       "label": "44 px로 키우기",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8053,6 +8665,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -8063,6 +8676,7 @@
       ],
       "label": "글자색 진하게",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8076,6 +8690,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -8086,6 +8701,7 @@
       ],
       "label": "상자 키우기",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8099,6 +8715,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "selection.set"
@@ -8109,6 +8726,7 @@
       ],
       "label": "글자 줄이기",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8122,6 +8740,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -8132,6 +8751,7 @@
       ],
       "label": "상위 프레임 키우기",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8145,6 +8765,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_geometry",
         "selection.set"
@@ -8155,6 +8776,7 @@
       ],
       "label": "페이지 안으로",
       "permission": "Design",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8169,6 +8791,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set",
         "changes.apply:remove_page"
@@ -8179,6 +8802,7 @@
       ],
       "label": "페이지 삭제",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8200,6 +8824,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:reorder_pages"
       ],
@@ -8209,6 +8834,7 @@
       ],
       "label": "페이지 순서",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8225,6 +8851,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_page_layout"
       ],
@@ -8234,6 +8861,7 @@
       ],
       "label": "레이아웃",
       "permission": "Content",
+      "scope": "Slides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8254,6 +8882,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_page_notes"
       ],
@@ -8263,6 +8892,7 @@
       ],
       "label": "노트",
       "permission": "Content",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8343,6 +8973,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_theme"
       ],
@@ -8352,6 +8983,7 @@
       ],
       "label": "테마",
       "permission": "Design",
+      "scope": "Slides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8398,6 +9030,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_page_guides",
         "selection.set"
@@ -8408,6 +9041,7 @@
       ],
       "label": "안내선 설정",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8430,6 +9064,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_canvas_page_guides",
         "selection.set"
@@ -8440,6 +9075,7 @@
       ],
       "label": "안내선 지우기",
       "permission": "Design",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8460,6 +9096,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_page_role"
       ],
@@ -8469,6 +9106,7 @@
       ],
       "label": "컴포넌트 소스 페이지",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8528,6 +9166,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:instantiate_component"
       ],
@@ -8537,6 +9176,7 @@
       ],
       "label": "컴포넌트 삽입",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8553,6 +9193,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:detach_instance"
       ],
@@ -8562,6 +9203,7 @@
       ],
       "label": "컴포넌트 연결 해제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8589,6 +9231,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:insert_page",
         "changes.apply:set_page_role",
@@ -8602,6 +9245,7 @@
       ],
       "label": "반복 만들기",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8638,6 +9282,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_group_repeat"
       ],
@@ -8647,6 +9292,7 @@
       ],
       "label": "반복 열 연결",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8663,6 +9309,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_group_repeat"
       ],
@@ -8672,6 +9319,7 @@
       ],
       "label": "반복 해제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8706,6 +9354,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_group_condition"
       ],
@@ -8715,6 +9364,7 @@
       ],
       "label": "조건 설정",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8731,6 +9381,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_group_condition"
       ],
@@ -8740,6 +9391,7 @@
       ],
       "label": "조건 해제",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8749,6 +9401,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:arrange_panels"
       ],
@@ -8758,6 +9411,7 @@
       ],
       "label": "패널 다시 배치",
       "permission": "Design",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8771,6 +9425,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set",
         "changes.apply:remove_panel"
@@ -8781,6 +9436,7 @@
       ],
       "label": "패널 삭제",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8801,6 +9457,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:reorder_panels"
       ],
@@ -8810,6 +9467,7 @@
       ],
       "label": "패널 순서",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8826,6 +9484,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_caption"
       ],
@@ -8835,6 +9494,7 @@
       ],
       "label": "캡션",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8854,6 +9514,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_panel_label"
       ],
@@ -8863,6 +9524,7 @@
       ],
       "label": "패널 라벨",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8962,6 +9624,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_plot"
       ],
@@ -8971,6 +9634,7 @@
       ],
       "label": "차트 설정",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -8991,6 +9655,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_plot_display"
       ],
@@ -9000,6 +9665,7 @@
       ],
       "label": "오차 기준 표시",
       "permission": "Design",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9049,6 +9715,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style"
       ],
@@ -9058,6 +9725,7 @@
       ],
       "label": "요소 모양",
       "permission": "Design",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9067,11 +9735,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "figure.toggle_sheet",
       "intents": [],
       "label": "데이터 시트",
       "permission": "Read",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -9099,6 +9769,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_axis_label"
       ],
@@ -9108,6 +9779,7 @@
       ],
       "label": "축 제목",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9140,6 +9812,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_axis_ticks"
       ],
@@ -9149,6 +9822,7 @@
       ],
       "label": "눈금 간격",
       "permission": "Design",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9165,6 +9839,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:put_dataset"
       ],
@@ -9174,6 +9849,7 @@
       ],
       "label": "자료 넣기",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9190,6 +9866,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:put_evidence"
       ],
@@ -9199,6 +9876,7 @@
       ],
       "label": "근거 넣기",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9241,6 +9919,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_diagram_provenance"
       ],
@@ -9250,6 +9929,7 @@
       ],
       "label": "출처와 근거",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9310,6 +9990,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_common_legend"
       ],
@@ -9319,6 +10000,7 @@
       ],
       "label": "공통 범례",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9342,6 +10024,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_style",
         "changes.apply:set_common_legend"
@@ -9353,6 +10036,7 @@
       ],
       "label": "출력 프로필 적용",
       "permission": "Design",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9393,6 +10077,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_figure_visual_review"
       ],
@@ -9402,6 +10087,7 @@
       ],
       "label": "시각 검토",
       "permission": "Content",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9460,6 +10146,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_figure_image_transform"
       ],
@@ -9469,6 +10156,7 @@
       ],
       "label": "그림 자르기·회전",
       "permission": "Design",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9521,6 +10209,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_figure_image_calibration"
       ],
@@ -9530,6 +10219,7 @@
       ],
       "label": "측정 보정",
       "permission": "Data",
+      "scope": "Figure",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9589,6 +10279,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_paragraph_format",
         "selection.set"
@@ -9599,6 +10290,7 @@
       ],
       "label": "문단 서식",
       "permission": "Design",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9650,6 +10342,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_page_setup",
         "selection.set"
@@ -9660,6 +10353,7 @@
       ],
       "label": "쪽 설정",
       "permission": "Design",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9695,6 +10389,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_named_style",
         "selection.set"
@@ -9705,6 +10400,7 @@
       ],
       "label": "스타일 바꾸기",
       "permission": "Design",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9727,6 +10423,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_table_dimensions",
         "selection.set"
@@ -9737,6 +10434,7 @@
       ],
       "label": "열 너비",
       "permission": "Design",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9757,6 +10455,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text"
       ],
@@ -9766,6 +10465,7 @@
       ],
       "label": "글 바꾸기",
       "permission": "Content",
+      "scope": "TextSetSupported",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9787,6 +10487,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:replace_text",
         "selection.set"
@@ -9797,6 +10498,7 @@
       ],
       "label": "모두 바꾸기",
       "permission": "Content",
+      "scope": "OfficeText",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9824,6 +10526,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:replace_text",
         "selection.set"
@@ -9834,6 +10537,7 @@
       ],
       "label": "문단 글 바꾸기",
       "permission": "Content",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9877,6 +10581,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_text_style_range",
         "selection.set"
@@ -9887,6 +10592,7 @@
       ],
       "label": "고른 글자 모양",
       "permission": "Design",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9908,6 +10614,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_node_list",
         "selection.set"
@@ -9918,6 +10625,7 @@
       ],
       "label": "목록",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9940,6 +10648,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:replace_web_source"
       ],
@@ -9949,6 +10658,7 @@
       ],
       "label": "소스 바꾸기",
       "permission": "Content",
+      "scope": "Web",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -9981,6 +10691,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:mapped_web_edit"
       ],
@@ -9990,6 +10701,7 @@
       ],
       "label": "매핑 값 바꾸기",
       "permission": "Content",
+      "scope": "Web",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10003,11 +10715,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "web.edit_mode",
       "intents": [],
       "label": "편집 모드",
       "permission": "Read",
+      "scope": "Web",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10025,6 +10739,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "selection.set"
       ],
@@ -10032,6 +10747,7 @@
       "intents": [],
       "label": "파일 열기",
       "permission": "Read",
+      "scope": "Web",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10048,6 +10764,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "asset.import",
         "job.start"
@@ -10056,6 +10773,7 @@
       "intents": [],
       "label": "요청 보내기",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "Ctrl+Enter",
       "ui_permission": "agent_start",
       "wired": true
@@ -10076,6 +10794,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "job.cancel"
       ],
@@ -10085,6 +10804,7 @@
       ],
       "label": "취소",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10094,6 +10814,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "asset.import",
         "job.start"
@@ -10102,6 +10823,7 @@
       "intents": [],
       "label": "다시 요청",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "agent_start",
       "wired": true
@@ -10118,6 +10840,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "history.undo_change"
       ],
@@ -10127,6 +10850,7 @@
       ],
       "label": "되돌리기",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10148,6 +10872,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:set_z_order",
         "selection.set"
@@ -10158,6 +10883,7 @@
       ],
       "label": "레이어 옮기기",
       "permission": "Content",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10198,6 +10924,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "ai.toggle_intent",
       "intents": [
@@ -10207,6 +10934,7 @@
       ],
       "label": "의도 고르기",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10227,6 +10955,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "ai.deliver_as",
       "intents": [
@@ -10234,6 +10963,7 @@
       ],
       "label": "미리보기로 받기",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10251,11 +10981,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "proposal.select",
       "intents": [],
       "label": "미리보기 고르기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10273,6 +11005,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "proposal.apply"
       ],
@@ -10284,6 +11017,7 @@
       ],
       "label": "미리보기 적용",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10301,6 +11035,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "proposal.discard",
       "intents": [
@@ -10308,6 +11043,7 @@
       ],
       "label": "미리보기 버리기",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10330,6 +11066,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "artifact.save"
       ],
@@ -10337,6 +11074,7 @@
       "intents": [],
       "label": "저장",
       "permission": "FileWrite",
+      "scope": "Editor",
       "shortcut": "Ctrl+S",
       "ui_permission": "file_write",
       "wired": true
@@ -10346,6 +11084,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.save"
       ],
@@ -10353,6 +11092,7 @@
       "intents": [],
       "label": "다른 이름으로 저장",
       "permission": "FileWrite",
+      "scope": "Editor",
       "shortcut": "Ctrl+Shift+S",
       "ui_permission": "file_write",
       "wired": true
@@ -10428,6 +11168,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": true,
       "core_calls": [
         "artifact.export"
       ],
@@ -10435,6 +11176,7 @@
       "intents": [],
       "label": "내보내기",
       "permission": "FileWrite",
+      "scope": "Editor",
       "shortcut": "Ctrl+E",
       "ui_permission": "file_write",
       "wired": true
@@ -10487,6 +11229,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.export"
       ],
@@ -10494,6 +11237,7 @@
       "intents": [],
       "label": "선택 내보내기",
       "permission": "FileWrite",
+      "scope": "Canvas",
       "shortcut": "",
       "ui_permission": "file_write",
       "wired": true
@@ -10503,11 +11247,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "file.overwrite",
       "intents": [],
       "label": "원본에 덮어쓰기",
       "permission": "FileWrite",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "file_write",
       "wired": false
@@ -10517,6 +11263,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.export"
       ],
@@ -10524,6 +11271,7 @@
       "intents": [],
       "label": "손실 허용하고 내보내기",
       "permission": "FileWrite",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "file_write",
       "wired": true
@@ -10537,6 +11285,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "figure.render_link",
         "changes.apply:update_figure_link",
@@ -10548,6 +11297,7 @@
       ],
       "label": "그림 갱신",
       "permission": "Content",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10561,6 +11311,7 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "view.transform.set"
       ],
@@ -10568,6 +11319,7 @@
       "intents": [],
       "label": "원본 열기",
       "permission": "Read",
+      "scope": "Editor",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10577,11 +11329,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "web.refresh",
       "intents": [],
       "label": "새로 고침",
       "permission": "Read",
+      "scope": "Web",
       "shortcut": "",
       "ui_permission": "read",
       "wired": false
@@ -10651,6 +11405,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.create",
         "asset.import",
@@ -10661,6 +11416,7 @@
       "intents": [],
       "label": "만들기",
       "permission": "Content",
+      "scope": "Home",
       "shortcut": "Enter",
       "ui_permission": "agent_start",
       "wired": true
@@ -10677,11 +11433,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.attach",
       "intents": [],
       "label": "첨부",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10702,11 +11460,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.view",
       "intents": [],
       "label": "목록 또는 격자",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10723,11 +11483,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.starred_only",
       "intents": [],
       "label": "별표만",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10744,11 +11506,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.star",
       "intents": [],
       "label": "별표",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10769,11 +11533,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.mode",
       "intents": [],
       "label": "디자인 또는 코드",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10790,11 +11556,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.design_system",
       "intents": [],
       "label": "디자인 시스템 고르기",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10827,11 +11595,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.tile",
       "intents": [],
       "label": "타일 고르기",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10852,11 +11622,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.tab",
       "intents": [],
       "label": "홈 탭",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10878,11 +11650,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.preset",
       "intents": [],
       "label": "크기 고르기",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10915,11 +11689,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.runner",
       "intents": [],
       "label": "실행기 고르기",
       "permission": "Read",
+      "scope": "Always",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10936,11 +11712,13 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "home.search",
       "intents": [],
       "label": "프로젝트 찾기",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -10979,6 +11757,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "artifact.create",
         "view.transform.set"
@@ -10989,6 +11768,7 @@
       ],
       "label": "템플릿으로 만들기",
       "permission": "Content",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11002,11 +11782,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": null,
       "id": "home.workspace",
       "intents": [],
       "label": "작업공간 열기",
       "permission": "Read",
+      "scope": "Home",
       "shortcut": "",
       "ui_permission": "read",
       "wired": false
@@ -11021,11 +11803,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.format_painter",
       "intents": [],
       "label": "서식 복사",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -11043,6 +11827,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11052,6 +11837,7 @@
       ],
       "label": "셀 스타일 적용",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11069,6 +11855,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11078,6 +11865,7 @@
       ],
       "label": "새 셀 스타일",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11095,6 +11883,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11104,6 +11893,7 @@
       ],
       "label": "셀 스타일 수정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11121,6 +11911,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11130,6 +11921,7 @@
       ],
       "label": "셀 스타일 삭제",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11147,6 +11939,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11156,6 +11949,7 @@
       ],
       "label": "표로 서식 지정",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11172,6 +11966,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11181,6 +11976,7 @@
       ],
       "label": "요약 행",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11214,6 +12010,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11223,6 +12020,7 @@
       ],
       "label": "요약 행 계산",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11239,6 +12037,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11248,6 +12047,7 @@
       ],
       "label": "가로 띠 행",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11264,6 +12064,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11273,6 +12074,7 @@
       ],
       "label": "세로 띠 열",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11289,6 +12091,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11298,6 +12101,7 @@
       ],
       "label": "첫 열",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11314,6 +12118,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11323,6 +12128,7 @@
       ],
       "label": "마지막 열",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11332,11 +12138,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.find",
       "intents": [],
       "label": "찾기",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -11346,11 +12154,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.replace",
       "intents": [],
       "label": "바꾸기",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -11365,11 +12175,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.goto",
       "intents": [],
       "label": "이동",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -11379,6 +12191,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11388,6 +12201,7 @@
       ],
       "label": "눈금선",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11397,6 +12211,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11406,6 +12221,7 @@
       ],
       "label": "머리글",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11415,11 +12231,13 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.view_formula_bar",
       "intents": [],
       "label": "수식 입력줄",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -11429,6 +12247,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11438,6 +12257,7 @@
       ],
       "label": "100%",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11447,6 +12267,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11456,6 +12277,7 @@
       ],
       "label": "선택 영역 확대/축소",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11465,6 +12287,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11474,6 +12297,7 @@
       ],
       "label": "나누기",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11488,11 +12312,13 @@
         },
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [],
       "id": "workbook.cell_style_dialog",
       "intents": [],
       "label": "셀 스타일 대화상자",
       "permission": "Read",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -11510,6 +12336,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11519,6 +12346,7 @@
       ],
       "label": "셀 스타일 복제",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11535,6 +12363,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11544,6 +12373,7 @@
       ],
       "label": "머리글 행",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11560,6 +12390,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11569,6 +12400,7 @@
       ],
       "label": "필터 단추",
       "permission": "Design",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11586,6 +12418,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11595,6 +12428,7 @@
       ],
       "label": "표 크기 조정",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11604,6 +12438,7 @@
         "properties": {},
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11613,6 +12448,7 @@
       ],
       "label": "범위로 변환",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -11630,6 +12466,7 @@
         ],
         "type": "object"
       },
+      "awaits_reply": false,
       "core_calls": [
         "changes.apply:edit_office_object"
       ],
@@ -11639,6 +12476,7 @@
       ],
       "label": "표 이름 바꾸기",
       "permission": "Data",
+      "scope": "Workbook",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true

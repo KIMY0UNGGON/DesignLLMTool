@@ -33,8 +33,11 @@ jobs:
           PATH="$clean_path" ./install.sh --client print 2>&1 | tee install.log
           grep -q '^Unpacked DesignLLMTool-.*-mcp-${{ matrix.platform }} into release/' install.log
           test ! -e target
-          exe="$(ls -d release/DesignLLMTool-*-mcp-${{ matrix.platform }})/DesignLLMTool"
-          "$exe" --version
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
+          exe="release/DesignLLMTool-${version}-mcp-${{ matrix.platform }}/DesignLLMTool"
+          # --client print does not run the executable; the version check install.sh makes before registering is done here.
+          reported="$("$exe" --version)"
+          if [ "$reported" != "DesignLLMTool $version" ]; then echo "::error::$exe reports '$reported', not 'DesignLLMTool $version'"; exit 1; fi
           echo "EXE=$PWD/$exe" >> "$GITHUB_ENV"
 
       - name: MCP probe

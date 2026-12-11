@@ -20,7 +20,7 @@ use super::{
     board::Tool,
     save_screenshot, DesktopApp, PendingAction,
 };
-use crate::{board as board_geometry, commands};
+use crate::{board as board_geometry, commands::{self, CommandScope}};
 
 /// The window republishes at least this often (a view lives for 10 s by default).
 const REPUBLISH: Duration = Duration::from_secs(3);
@@ -62,14 +62,12 @@ fn ui_run_supported(id: &str) -> bool {
     ) {
         return false;
     }
-    if tracked_command(id) || matches!(id, "edit.undo" | "edit.redo" | "ai.undo_change" | "ai.cancel" | "file.save" | "file.export" | "view.live_view") {
-        return true;
-    }
-    if matches!(id, "canvas.design_system.publish" | "canvas.design_system.set") {
+    if tracked_command(id) || id == "view.live_view" {
         return true;
     }
     let Some(spec) = commands::find(id) else { return false };
-    if commands::ui_permission(spec) == UiPermission::Read {
+    // The run reports the host's answer (`CommandSpec::awaits_reply`), so its outcome is confirmed.
+    if spec.awaits_reply || commands::ui_permission(spec) == UiPermission::Read {
         return true;
     }
     commands::ui_permission(spec) == UiPermission::Change && commands::one_tracked_change(id)
@@ -104,11 +102,7 @@ pub(super) fn mark_agent_path(run: Option<&RunContext>, method: &str, params: &m
 }
 
 fn ui_run_awaits_reply(id: &str) -> bool {
-    matches!(
-        id,
-        "edit.undo" | "edit.redo" | "ai.undo_change" | "ai.cancel" | "file.save" | "file.export"
-            | "select.next" | "select.previous" | "layer.find.next" | "layer.find.previous" | "canvas.design_system.list" | "canvas.design_system.publish" | "canvas.design_system.set"
-    ) || tracked_command(id) || commands::one_tracked_change(id)
+    commands::find(id).is_some_and(|spec| spec.awaits_reply) || tracked_command(id) || commands::one_tracked_change(id)
 }
 
 /// The channel's own state.
@@ -210,102 +204,8 @@ impl RunContext {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CommandScope { Always, Home, Editor, Canvas, CanvasFigure, CanvasSlides, CanvasSlidesFigure, TextSetSupported, TextStyleSupported, Web, Slides, Flow, OfficeText, Figure, Workbook }
-
 fn command_scope(id: &str) -> Option<CommandScope> {
-    match id {
-        "nav.home" | "nav.new" | "nav.open_project" | "nav.open_file" | "nav.focus_request" | "home.runner"
-            | "nav.toggle_left" | "nav.toggle_right" | "nav.toggle_panels" | "view.live_view" => Some(CommandScope::Always),
-        "nav.toggle_ribbon" | "nav.ribbon_tab" | "nav.ai" | "nav.tab" | "view.left_tab" | "view.right_tab" | "nav.page"
-            | "view.zoom_in" | "view.zoom_out" | "view.zoom_100" | "view.zoom_fit" | "view.zoom_selection"
-            | "view.zoom_set" | "view.zoom_page" | "view.toggle_guides" | "view.toggle_snap"
-            | "select.node" | "select.many" | "select.clear" | "select.next" | "select.previous" | "layer.find"
-            | "layer.find.next" | "layer.find.previous" | "edit.undo" | "edit.redo" | "edit.delete"
-            | "add.arrow" | "add.pen" | "add.pencil" | "add.memo" | "add.image" | "add.figure_link"
-            | "ai.request" | "ai.cancel" | "ai.retry"
-            | "ai.undo_change" | "ai.toggle_intent" | "ai.deliver_as" | "proposal.select" | "proposal.apply"
-            | "proposal.discard" | "file.save" | "file.save_as" | "file.export" | "file.overwrite"
-            | "file.dismiss_loss" | "figure.update_link" | "figure.open_source" | "canvas.design_system.list" => Some(CommandScope::Editor),
-        "edit.copy" | "edit.paste" | "edit.duplicate" | "edit.nudge" | "add.text" | "add.rect" | "add.oval"
-            | "add.line" | "add.frame" | "add.page" | "add.slide" | "add.icon" | "props.position" | "props.size" | "props.align"
-            | "props.distribute" | "fix.grow_to_min" | "fix.darken_text" | "fix.grow_box"
-            | "fix.shrink_text" | "fix.grow_parent" | "fix.move_into_page" | "page.remove" | "page.reorder"
-            | "page.notes" | "props.shadow" | "props.shadow_remove" | "design_theme.apply"
-            | "edit.order_forward" | "edit.order_backward" | "edit.order_front" | "edit.order_back" => Some(CommandScope::CanvasSlides),
-        "edit.copy_properties" | "edit.paste_properties" | "props.fill" | "props.fill_remove" | "props.stroke"
-            | "props.stroke_width" | "props.stroke_remove" | "props.text_align" => Some(CommandScope::CanvasSlidesFigure),
-        "props.opacity" | "props.corner_radius" | "props.line_height" | "props.letter_spacing"
-            | "props.vertical_align" | "props.stroke_style" => Some(CommandScope::CanvasFigure),
-        "text.replace_all" | "edit.find" | "edit.replace" => Some(CommandScope::OfficeText),
-        "text.set" => Some(CommandScope::TextSetSupported),
-        "props.text_style" => Some(CommandScope::TextStyleSupported),
-        // The slides engine refuses MoveNode, SetPageSize, RenamePage and SetNodeInfo (slides guard.rs), and every other
-        // engine but the canvas refuses them too: layer moves, page size and names are Canvas only. Stacking order (SetZOrder)
-        // is in the CanvasSlides arm above.
-        "layer.move" | "layer.move_to" | "props.page_size" | "props.rename_page" | "edit.rename"
-            | "edit.group" | "edit.ungroup" | "edit.stack" | "edit.lock" | "edit.unlock" | "edit.hide" | "edit.show"
-            | "canvas.table.add" | "canvas.table.add_row" | "canvas.table.remove_row" | "canvas.table.add_column"
-            | "canvas.table.remove_column" | "canvas.table.set_header" | "canvas.table.set_column_widths"
-            | "table.merge_cells" | "table.unmerge_cell" | "add.path" | "add.shape" | "props.size_mode"
-            | "props.gradient" | "props.gradient_remove"
-            | "props.image_fit" | "props.image_alt" | "props.path" | "canvas.token.put" | "canvas.token.remove"
-            | "canvas.token.mode" | "canvas.token.bind" | "canvas.token.unbind"
-            | "canvas.design_system.publish" | "canvas.design_system.set" | "props.layout_mode"
-            | "props.layout_direction" | "props.layout_justify" | "props.layout_align" | "props.layout_gap"
-            | "props.layout_padding" | "props.grid" | "props.grid_span" | "props.padding_sides"
-            | "props.align_self" | "props.variant_style" | "canvas.open_url" | "canvas.interaction.set"
-            | "canvas.interaction.remove" | "canvas.image.replace" | "canvas.image.crop" | "canvas.board_memos.set"
-            | "canvas.page_sections.set" | "canvas.guides.set" | "canvas.guides.clear" | "page.component"
-            | "component.instantiate" | "component.detach" | "repeat.create" | "repeat.bind" | "repeat.clear"
-            | "repeat.condition_set" | "repeat.condition_clear" | "text.list" | "file.export_selection" | "view.play" => Some(CommandScope::Canvas),
-        "add.table" | "add.page_break" | "add.paragraph" | "doc.paragraph_format" | "doc.page_setup" | "doc.named_style"
-            | "doc.table_columns" | "text.replace" | "text.style_range" => Some(CommandScope::Flow),
-        "data.edit_cell" | "add.figure_image" | "data.add_column" | "data.add_row" | "data.remove_row"
-            | "data.remove_column" | "add.figure_panel" | "add.diagram_node" | "figure.add_equation"
-            | "add.connector" | "add.evidence" | "add.csv" | "add.chart" | "figure.arrange_panels"
-            | "figure.remove_panel" | "figure.reorder_panels" | "figure.caption" | "figure.panel_label"
-            | "figure.plot" | "figure.plot_display" | "figure.style" | "figure.toggle_sheet" | "figure.axis_label"
-            | "figure.axis_ticks" | "figure.put_dataset" | "figure.put_evidence" | "figure.diagram_provenance"
-            | "figure.common_legend" | "figure.output_profile" | "figure.visual_review" | "figure.image_transform"
-            | "figure.image_calibration" => Some(CommandScope::Figure),
-        "slides.theme" | "slide.set_layout" => Some(CommandScope::Slides),
-        "props.rotate_right" | "props.rotate_left" | "props.flip_horizontal" | "props.flip_vertical" => Some(CommandScope::Slides),
-        "workbook.copy" | "workbook.cut" | "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats"
-            | "workbook.add_sheet" | "workbook.rename_sheet" | "workbook.delete_sheet" | "workbook.hide_sheet" | "workbook.unhide_sheet" | "workbook.insert_rows" | "workbook.delete_rows" | "workbook.insert_columns"
-            | "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.clear_contents" | "workbook.clear_all" | "workbook.clear_formats" | "workbook.sort_ascending" | "workbook.sort_descending"
-            | "workbook.border_all" | "workbook.border_outside" | "workbook.border_none" | "workbook.border_bottom" | "workbook.border_top" | "workbook.border_left" | "workbook.border_right" | "workbook.border_thick_outside"
-            | "workbook.number_format" | "workbook.percent_style" | "workbook.comma_style" | "workbook.decimal_increase" | "workbook.decimal_decrease"
-            | "workbook.insert_cells_right" | "workbook.insert_cells_down" | "workbook.delete_cells_left" | "workbook.delete_cells_up"
-            | "workbook.delete_columns" | "workbook.row_height" | "workbook.column_width" | "workbook.hide_rows" | "workbook.unhide_rows" | "workbook.hide_columns" | "workbook.unhide_columns"
-            | "workbook.underline_double" | "workbook.indent_increase" | "workbook.indent_decrease"
-            | "workbook.font_family" | "workbook.font_size" | "workbook.font_grow" | "workbook.font_shrink"
-            | "workbook.bold" | "workbook.italic" | "workbook.underline" | "workbook.strikethrough"
-            | "workbook.fill_color" | "workbook.font_color" | "workbook.align_top" | "workbook.align_middle" | "workbook.align_bottom"
-            | "workbook.align_left" | "workbook.align_center" | "workbook.align_right" | "workbook.wrap_text"
-            | "workbook.merge_center" | "workbook.merge_across" | "workbook.merge_cells" | "workbook.unmerge"
-            | "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.filter_toggle" | "workbook.filter_apply" | "workbook.filter_clear" | "workbook.filter_reapply" | "workbook.filter_sort" | "workbook.calc_mode_automatic" | "workbook.calc_mode_auto_except_tables" | "workbook.calc_mode_manual" | "workbook.calc_now" | "workbook.calc_sheet" => Some(CommandScope::Workbook),
-        "workbook.page_margins" | "workbook.page_orientation" | "workbook.page_size" | "workbook.page_print_area" | "workbook.page_print_area_clear"
-            | "workbook.page_print_titles" | "workbook.page_print_titles_clear" | "workbook.page_break_insert" | "workbook.page_break_remove" | "workbook.page_break_reset"
-            | "workbook.page_scale" | "workbook.page_fit" | "workbook.page_print_gridlines" | "workbook.page_print_headings" | "workbook.page_preview"
-            | "workbook.page_break_preview" => Some(CommandScope::Workbook),
-            "workbook.cf_manage" | "workbook.cf_new" | "workbook.cf_add" | "workbook.cf_edit" | "workbook.cf_delete" | "workbook.cf_move" | "workbook.cf_clear"
-            | "workbook.dv_open" | "workbook.dv_set" | "workbook.dv_clear" | "workbook.dv_circles" => Some(CommandScope::Workbook),
-            "workbook.data_dialog_open" | "workbook.dedupe_run" | "workbook.sort_run" | "workbook.subtotal_run" | "workbook.text_to_columns_run"
-            | "workbook.outline_group" | "workbook.outline_levels" | "workbook.protect_sheet_run" | "workbook.unprotect_sheet_run"
-            | "workbook.protect_workbook_run" | "workbook.unprotect_workbook_run" => Some(CommandScope::Workbook),
-            "workbook.error_check_options" | "workbook.function_insert_dialog" | "workbook.function_insert" | "workbook.evaluate_formula_dialog" | "workbook.name_use" => Some(CommandScope::Workbook),
-            "workbook.audit_precedents" | "workbook.audit_dependents" | "workbook.audit_remove_precedents" | "workbook.audit_remove_dependents" | "workbook.audit_remove_all" => Some(CommandScope::Workbook),
-            "workbook.name_manage" | "workbook.name_new" | "workbook.name_from_selection" | "workbook.name_add" | "workbook.name_edit" | "workbook.name_delete" | "workbook.name_create" => Some(CommandScope::Workbook),
-        "workbook.pivot_new" | "workbook.pivot_create" | "workbook.pivot_fields" | "workbook.pivot_refresh" | "workbook.pivot_refresh_all"
-            | "workbook.pivot_set_spec" | "workbook.pivot_set_source" | "workbook.pivot_delete" => Some(CommandScope::Workbook),
-        "workbook.format_painter" | "workbook.cell_style_apply" | "workbook.cell_style_new" | "workbook.cell_style_modify" | "workbook.cell_style_delete" | "workbook.table_style" | "workbook.table_totals" | "workbook.table_total_function" | "workbook.table_banded_rows" | "workbook.table_banded_columns" | "workbook.table_first_column" | "workbook.table_last_column" | "workbook.find" | "workbook.replace" | "workbook.goto" | "workbook.view_gridlines" | "workbook.view_headings" | "workbook.view_formula_bar" | "workbook.zoom_100" | "workbook.zoom_selection" | "workbook.split" | "workbook.cell_style_dialog" | "workbook.cell_style_duplicate" | "workbook.table_header" | "workbook.table_filter" | "workbook.table_resize" | "workbook.table_to_range" | "workbook.table_rename" => Some(CommandScope::Workbook),
-        "web.replace_source" | "web.mapped_edit" | "web.open_file" | "web.refresh" | "web.edit_mode" => Some(CommandScope::Web),
-        "home.create" | "home.attach" | "home.view" | "home.starred_only" | "home.star" | "home.mode"
-            | "home.design_system" | "home.tile" | "home.tab" | "home.preset" | "home.search" | "home.use_template"
-            | "home.workspace" => Some(CommandScope::Home),
-        _ => None,
-    }
+    commands::find(id).map(|spec| spec.scope)
 }
 
 impl DesktopApp {
@@ -330,10 +230,11 @@ impl DesktopApp {
             Some(CommandScope::Flow) => editor && matches!(kind, Some(ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)),
             Some(CommandScope::Figure) => editor && kind == Some(ArtifactKind::Figure),
             Some(CommandScope::Workbook) => editor && kind.is_some_and(ArtifactKind::is_workbook),
+            Some(CommandScope::DesignSystemLink) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::WebCode | ArtifactKind::Docx | ArtifactKind::Hwpx)),
             None => false,
         };
         let direct_gui_figure_openers = matches!(id, "add.figure_image" | "add.evidence" | "add.csv" | "add.chart");
-        if !in_scope && id != "canvas.design_system.set" && !direct_gui_figure_openers { return false; }
+        if !in_scope && !direct_gui_figure_openers { return false; }
         let canvas_editor = self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Canvas);
         let web_editor = self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::WebCode);
         let flow_editor = self.screen_is_editor()
@@ -1210,7 +1111,7 @@ mod tests {
         for id in commands { assert!(!listed(&window, id), "home: {id}"); }
         let home_registry = window.app.ui_commands();
         for spec in crate::commands::COMMANDS {
-            if matches!(super::command_scope(spec.id), Some(super::CommandScope::Canvas | super::CommandScope::CanvasFigure | super::CommandScope::CanvasSlides | super::CommandScope::CanvasSlidesFigure | super::CommandScope::TextSetSupported | super::CommandScope::TextStyleSupported | super::CommandScope::Web | super::CommandScope::Slides | super::CommandScope::Flow | super::CommandScope::Figure)) {
+            if matches!(super::command_scope(spec.id), Some(super::CommandScope::Canvas | super::CommandScope::CanvasFigure | super::CommandScope::CanvasSlides | super::CommandScope::CanvasSlidesFigure | super::CommandScope::TextSetSupported | super::CommandScope::TextStyleSupported | super::CommandScope::Web | super::CommandScope::Slides | super::CommandScope::Flow | super::CommandScope::Figure | super::CommandScope::DesignSystemLink)) {
                 assert!(!home_registry.iter().find(|entry| entry.id == spec.id).unwrap().enabled, "home: {}", spec.id);
             }
         }
@@ -1227,7 +1128,8 @@ mod tests {
             let registry = window.app.ui_commands();
             for spec in crate::commands::COMMANDS {
                 let allowed = match super::command_scope(spec.id) {
-                    Some(super::CommandScope::Canvas) => kind == ArtifactKind::Canvas || spec.id == "canvas.design_system.set",
+                    Some(super::CommandScope::Canvas) => kind == ArtifactKind::Canvas,
+                    Some(super::CommandScope::DesignSystemLink) => matches!(kind, ArtifactKind::Canvas | ArtifactKind::WebCode | ArtifactKind::Docx | ArtifactKind::Hwpx),
                     Some(super::CommandScope::CanvasFigure) => matches!(kind, ArtifactKind::Canvas | ArtifactKind::Figure),
                     Some(super::CommandScope::CanvasSlides) => matches!(kind, ArtifactKind::Canvas | ArtifactKind::Slides),
                     Some(super::CommandScope::CanvasSlidesFigure) => matches!(kind, ArtifactKind::Canvas | ArtifactKind::Slides | ArtifactKind::Figure),
@@ -1549,6 +1451,135 @@ mod tests {
         let window = Window::open(&mut host, &web);
         assert!(listed(&window, "canvas.design_system.set"), "a WebCode editor links to a shared design system");
         assert!(!listed(&window, "canvas.design_system.publish"), "a WebCode project cannot publish a design system");
+    }
+
+    /// Bug 8: the UI channel's own list of commands whose agent runs wait for the host's answer, as it was before the list
+    /// moved into the registry (`CommandSpec::awaits_reply`).
+    const OLD_AWAITS_REPLY: [&str; 13] = [
+        "edit.undo", "edit.redo", "ai.undo_change", "ai.cancel", "file.save", "file.export", "select.next", "select.previous",
+        "layer.find.next", "layer.find.previous", "canvas.design_system.list", "canvas.design_system.publish", "canvas.design_system.set",
+    ];
+
+    /// `ui_run_supported` before bug 8, with its own lists of the commands it offers.
+    fn old_ui_run_supported(id: &str) -> bool {
+        if matches!(id, "add.image" | "file.save_as" | "file.dismiss_loss" | "view.play" | "home.attach" | "home.star" | "home.runner") {
+            return false;
+        }
+        if super::tracked_command(id) || matches!(id, "edit.undo" | "edit.redo" | "ai.undo_change" | "ai.cancel" | "file.save" | "file.export" | "view.live_view") {
+            return true;
+        }
+        if matches!(id, "canvas.design_system.publish" | "canvas.design_system.set") {
+            return true;
+        }
+        let Some(spec) = crate::commands::find(id) else { return false };
+        if crate::commands::ui_permission(spec) == designllm_contracts::UiPermission::Read {
+            return true;
+        }
+        crate::commands::ui_permission(spec) == designllm_contracts::UiPermission::Change && crate::commands::one_tracked_change(id)
+    }
+
+    /// Bug 8: every command of the old await list carries the flag in its definition and no other command does, and the
+    /// channel's await and support answers are the old ones for every registered command. The scopes of the whole registry
+    /// are recorded in commands.json (`registry_json`), which was written from the old `command_scope` before it was removed.
+    #[test]
+    fn the_registry_definitions_give_the_old_await_and_support_answers() {
+        use crate::commands::{find, one_tracked_change, CommandScope, COMMANDS};
+        let flagged: std::collections::BTreeSet<&str> = COMMANDS.iter().filter(|spec| spec.awaits_reply).map(|spec| spec.id).collect();
+        assert_eq!(flagged, OLD_AWAITS_REPLY.into_iter().collect());
+        for spec in COMMANDS {
+            let old_awaits = OLD_AWAITS_REPLY.contains(&spec.id) || super::tracked_command(spec.id) || one_tracked_change(spec.id);
+            assert_eq!(super::ui_run_awaits_reply(spec.id), old_awaits, "awaits the reply: {}", spec.id);
+            assert_eq!(super::ui_run_supported(spec.id), old_ui_run_supported(spec.id), "run supported: {}", spec.id);
+        }
+        assert!(!super::ui_run_awaits_reply("unknown.command") && !super::ui_run_supported("unknown.command"));
+        assert_eq!(find("canvas.design_system.list").unwrap().scope, CommandScope::Editor);
+        assert_eq!(find("canvas.design_system.publish").unwrap().scope, CommandScope::Canvas);
+        assert_eq!(find("canvas.design_system.set").unwrap().scope, CommandScope::DesignSystemLink);
+    }
+
+    /// The screens `canvas.design_system.set` is offered on are those of its old exception to the Canvas scope: no editor of
+    /// another kind, and not the home screen. The design-system commands keep their permission classes.
+    #[test]
+    fn the_design_system_commands_keep_their_permissions_and_screens() {
+        use designllm_contracts::{ArtifactKind, UiPermission};
+        for (id, permission) in [
+            ("canvas.design_system.list", UiPermission::Read),
+            ("canvas.design_system.publish", UiPermission::Change),
+            ("canvas.design_system.set", UiPermission::Change),
+        ] {
+            assert_eq!(crate::commands::ui_permission(crate::commands::find(id).unwrap()), permission, "{id}");
+        }
+        let mut host = Host::start();
+        let canvas = host.create("canvas", "규칙");
+        let mut window = Window::open(&mut host, &canvas);
+        assert!(listed(&window, "canvas.design_system.list") && listed(&window, "canvas.design_system.publish"));
+        assert!(listed(&window, "canvas.design_system.set"), "a Canvas links to a shared design system");
+        for kind in [ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Hwp] {
+            window.app.active.as_mut().unwrap().kind = kind;
+            assert!(!window.app.command_enabled_for_current_kind("canvas.design_system.set"), "{kind:?}");
+            assert!(!window.app.command_enabled_for_current_kind("canvas.design_system.publish"), "{kind:?}");
+            assert!(window.app.command_enabled_for_current_kind("canvas.design_system.list"), "{kind:?}");
+        }
+        window.app.active.as_mut().unwrap().kind = ArtifactKind::Canvas;
+        window.step(&mut host, "nav.home", json!({})).unwrap();
+        for id in ["canvas.design_system.list", "canvas.design_system.publish", "canvas.design_system.set"] {
+            assert!(!window.app.command_enabled_for_current_kind(id), "home: {id}");
+        }
+    }
+
+    /// The window's queued JSON requests, taken without an answer.
+    fn take_calls(window: &Window) -> Vec<(u64, String, serde_json::Value)> {
+        window
+            .work
+            .try_iter()
+            .filter_map(|work| match work {
+                crate::rpc::Work::Call { ticket, method, params, .. } => Some((ticket, method, params)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Bug 8: an agent's run of a design-system command is not completed while the window waits for the host's answer. The
+    /// host's answer completes it with a result, and the host's refusal reaches the agent as the run's error.
+    #[test]
+    fn a_design_system_run_completes_only_with_the_hosts_answer() {
+        let mut host = Host::start();
+        let canvas = host.create("canvas", "규칙");
+        let mut window = Window::open(&mut host, &canvas);
+        window.app.publish_ui_if_due();
+        window.settle(&mut host);
+        let completion = |calls: &[(u64, String, serde_json::Value)], run_id: &str| {
+            calls.iter().find(|(_, method, params)| method == "ui.command.complete" && params["run_id"] == run_id).map(|(_, _, params)| params.clone())
+        };
+
+        // A read: the host's answer completes the run with a result.
+        let run = agent_run("canvas.design_system.list", json!({}));
+        let run_id = run.run_id.clone();
+        window.app.execute_ui_run(run);
+        let sent = take_calls(&window);
+        assert_eq!(sent.iter().map(|(_, method, _)| method.as_str()).collect::<Vec<_>>(), ["design_system.list"], "only the command's request");
+        let (ticket, method, params) = sent.into_iter().next().unwrap();
+        let answer = host.call(&method, params).expect("the host lists the design systems");
+        window.replies.send(crate::rpc::RpcReply { ticket, result: Ok(crate::rpc::RpcPayload::Json(answer)) }).unwrap();
+        window.app.process_replies(&window.ctx);
+        let done = completion(&take_calls(&window), &run_id).expect("the host's answer completes the run");
+        assert!(done["error"].is_null() && !done["result"].is_null(), "{done}");
+
+        // A change: the host's refusal is the run's error.
+        let mut run = agent_run("canvas.design_system.publish", json!({ "publish": true }));
+        run.allowed_intents = [Intent::Design].into_iter().collect();
+        run.expected = window.app.ui_run_expected_now();
+        let run_id = run.run_id.clone();
+        assert!(window.app.ui_run_refusal(&run).is_none(), "the run is allowed: {:?}", window.app.ui_run_refusal(&run));
+        window.app.execute_ui_run(run);
+        let sent = take_calls(&window);
+        assert_eq!(sent.iter().map(|(_, method, _)| method.as_str()).collect::<Vec<_>>(), ["design_system.publish"], "not completed before the answer");
+        let refusal = designllm_contracts::DltError::new(designllm_contracts::ErrorCode::RevisionConflict, "the source moved on");
+        window.replies.send(crate::rpc::RpcReply { ticket: sent[0].0, result: Err(refusal) }).unwrap();
+        window.app.process_replies(&window.ctx);
+        let done = completion(&take_calls(&window), &run_id).expect("the host's refusal completes the run");
+        assert_eq!(done["error"]["code"], json!("REVISION_CONFLICT"), "{done}");
+        assert!(done["result"].is_null(), "{done}");
     }
 
     /// The title paragraph style of `basic-preserve.docx` by its display name, and the style of `opaque-image-preserve.hwpx`

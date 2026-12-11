@@ -2,6 +2,12 @@
 
 Instructions for AI agents using and developing DesignLLMTool.
 
+## Bug records
+
+- When investigating or fixing a bug, first check the [bug register](bugs/README.md) for an existing record. Keep repository bug records in `bugs/` so another session can continue from the same evidence.
+- For a new issue, add one Markdown file and link it from the register. Record the affected revision, trigger, expected and observed behavior, source locations, proposed fix, and how to verify it. Mark unmeasured costs and untested hypotheses explicitly.
+- Update the existing record as evidence changes. Include the record and register update with the corresponding fix in version control. Mark it resolved after verifying the original condition, and keep the record for future regressions.
+
 ## Install and connect
 
 Full OS-specific requirements, checksum verification, manual client registration (`Claude Code`, `Codex CLI`, `AGY`, `Gemini CLI`, `Claude Desktop`, `Cursor`, `VS Code`), and update steps live in [`docs/INSTALL.md`](docs/INSTALL.md).

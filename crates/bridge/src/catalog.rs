@@ -479,7 +479,7 @@ fn schema_inspect() -> Value {
         json!({
             "artifact_id": string(),
             "node_ids": { "type": "array", "items": string() },
-            "office_objects": { "type": "boolean", "description": "Read editable native tables, chart data or workbook macro procedures." },
+            "office_objects": { "type": "boolean", "description": "Read editable native tables, chart data or workbook macro procedures. Not with node_ids." },
             "revision": integer(0),
         }),
         &["artifact_id"],

@@ -17,6 +17,9 @@ use std::sync::Arc;
 
 // Route params. `crate::parse` round-trips them (Serialize) to refuse keys they do not have.
 #[derive(Debug, Deserialize, Serialize)] pub(crate) struct ArtifactIdParams { pub artifact_id: String }
+/// `artifact.validate`. `revision` (internal; not in the MCP schema): validate that stored revision instead of the current one,
+/// so the bridge's strict export gate judges the exact revision being exported.
+#[derive(Debug, Deserialize, Serialize)] pub(crate) struct ValidateParams { pub artifact_id: String, #[serde(default)] pub revision: Option<Revision> }
 /// `attempt_id` guards job.cancel when supplied; job.get and job.resume continue to ignore it.
 #[derive(Debug, Deserialize, Serialize)] pub(crate) struct JobIdParams { pub job_id: String, #[serde(default)] pub attempt_id: Option<String> }
 pub(crate) type DesignSystemPublishParams = DesignSystemPublishRequest;
@@ -298,8 +301,40 @@ fn notice_count(text: &str, field: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
-fn workspace_notices(conn: &rusqlite::Connection, root: &Path, report: &crate::RecoveryReport) -> DltResult<Vec<Diagnostic>> {
+/// The registered row a backup protection notice belongs to: path, backup_id, source and restore-minimum versions.
+type BackupNoticeKey = (String, String, i64, i64);
+
+/// Whether each registered backup carries its protection marker, as `workspace.list` reports it.
+/// Opening a backup hashes the whole file, so the answer is kept while the registered row and the
+/// metadata of the file and its journal sidecars stay the same. Restore never reads this: it opens
+/// and verifies the backup again.
+#[derive(Default)]
+pub(crate) struct BackupNoticeCache(std::sync::Mutex<BTreeMap<BackupNoticeKey, (store::BackupFileStamp, bool)>>);
+
+impl BackupNoticeCache {
+    fn protected(&self, root: &Path, key: &BackupNoticeKey) -> bool {
+        let entries = || self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = store::backup_file_stamp(root, &key.0);
+        if let (Some(stamp), Some((cached, protected))) = (&before, entries().get(key)) {
+            if stamp == cached { return *protected; }
+        }
+        let protected = matches!(store::protected_backup_marker_matches(root, &key.0, &key.1, key.2, key.3), Ok(true));
+        // Keep the answer only when nothing changed while the backup was read.
+        match (before, store::backup_file_stamp(root, &key.0)) {
+            (Some(before), Some(after)) if before == after => { entries().insert(key.clone(), (before, protected)); }
+            _ => { entries().remove(key); }
+        }
+        protected
+    }
+
+    fn retain(&self, keys: &BTreeSet<BackupNoticeKey>) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).retain(|key, _| keys.contains(key));
+    }
+}
+
+pub(crate) fn workspace_notices(conn: &rusqlite::Connection, root: &Path, report: &crate::RecoveryReport, backup_notices: &BackupNoticeCache) -> DltResult<Vec<Diagnostic>> {
     let mut notices = Vec::new();
+    let mut checked_backups = BTreeSet::new();
     let has_backup_table: bool = conn.query_row(
         "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='schema_backups'",
         [], |row| row.get::<_, i64>(0),
@@ -325,7 +360,10 @@ fn workspace_notices(conn: &rusqlite::Connection, root: &Path, report: &crate::R
                     format!("작업공간을 새 형식으로 업데이트했습니다. 복구용 데이터베이스 백업: {path}. 이 백업은 현재 버전 이상의 앱에서 검증된 복원 절차로만 사용하세요. 이전 버전으로 열면 일부 내용이 사라질 수 있습니다."),
                     json!({ "from_store_version": source_version, "to_store_version": store::STORE_SCHEMA_VERSION, "backup_path": path, "restore_min_store_version": restore_min_version, "older_core_compatible": false }),
                 ));
-                if !matches!(store::protected_backup_marker_matches(root, &path, &backup_id, source_version, restore_min_version), Ok(true)) {
+                let key = (path.clone(), backup_id, source_version, restore_min_version);
+                let protected = backup_notices.protected(root, &key);
+                checked_backups.insert(key);
+                if !protected {
                     notices.push(workspace_diagnostic(
                         "store_recovery_warning",
                         format!("이 백업 파일에는 구 버전 Core의 직접 열기를 막는 보호 표식이 없습니다. 현재 버전 이상의 앱에서 검증된 새 폴더 복원 경로만 사용하세요. 이전 버전으로 수동 열면 일부 내용이 사라질 수 있습니다: {path}"),
@@ -341,6 +379,7 @@ fn workspace_notices(conn: &rusqlite::Connection, root: &Path, report: &crate::R
             }
         }
     }
+    backup_notices.retain(&checked_backups);
 
     if report.removed_pending_temps > 0 || report.recovered_saves > 0 {
         notices.push(workspace_diagnostic(
@@ -351,6 +390,13 @@ fn workspace_notices(conn: &rusqlite::Connection, root: &Path, report: &crate::R
     }
 
     for warning in &report.migration_warnings {
+        if let Some(facts) = report.migration_warning_facts.iter().find(|facts| facts.message == *warning) {
+            let message = match facts.kind {
+                store::MigrationWarningKind::RecoveryCountMarkerMissing => "이전 저장 복구의 처리 건수를 확인할 수 없습니다.",
+            };
+            notices.push(workspace_diagnostic("store_recovery_warning", message, json!({ "counts_known": facts.counts_known })));
+            continue;
+        }
         if warning.contains("registered schema backup") && warning.contains("is missing at ") {
             if let Some(path) = notice_field(warning, "is missing at ", ";") {
                 if backup_paths.contains(path) { continue; }
@@ -401,9 +447,7 @@ fn workspace_notices(conn: &rusqlite::Connection, root: &Path, report: &crate::R
             }
             continue;
         }
-        let (message, params) = if warning.contains("recovery-count marker is missing") {
-            ("이전 저장 복구의 처리 건수를 확인할 수 없습니다.", serde_json::Map::from_iter([(String::from("counts_known"), json!(false))]))
-        } else if warning.contains("could not be removed after its recovery report") {
+        let (message, params) = if warning.contains("could not be removed after its recovery report") {
             let mut params = serde_json::Map::new();
             if let Some(path) = notice_field(warning, "migration staging ", " could not").filter(|path| safe_backup_relative(path)) {
                 params.insert("staging_path".to_owned(), json!(path));
@@ -425,11 +469,7 @@ impl Workspace {
     pub(crate) fn list(&self, job: Option<&JobRef>) -> DltResult<Value> {
         let scope = job.map(|j| store::job_row(&self.conn, &j.job_id).map(|r| r.artifact_id)).transpose()?;
         let times = store::artifact_times(&self.conn)?;
-        let mut active: BTreeMap<String, Vec<ActiveJob>> = BTreeMap::new();
-        for id in store::job_ids_with_status(&self.conn, &["queued", "running", "validating"])? {
-            let job = store::job_row(&self.conn, &id)?;
-            active.entry(job.artifact_id.clone()).or_default().push(ActiveJob { job_id: job.job_id, runtime: job.request.runtime, client_name: job.client_name, state: job.status });
-        }
+        let mut active = store::active_jobs_by_artifact(&self.conn, scope.as_deref())?;
         let artifacts: Vec<ArtifactSummary> = store::artifact_rows(&self.conn)?.iter().filter(|r| scope.as_ref().is_none_or(|a| a == &r.id))
             .map(|r| ArtifactSummary { modified_at_ms: times.get(&r.id).copied(), active_jobs: active.remove(&r.id).unwrap_or_default(), ..r.summary() }).collect();
         let mut result = json!({ "workspace_id": self.id, "artifacts": artifacts });
@@ -439,22 +479,23 @@ impl Workspace {
                 result["artifacts_folder"] = json!(project.join(PROJECT_ARTIFACTS_DIR).to_string_lossy());
             }
         }
-        let notices = if job.is_none() { workspace_notices(&self.conn, &self.root, &self.recovery)? } else { Vec::new() };
+        let notices = if job.is_none() { workspace_notices(&self.conn, &self.root, &self.recovery, &self.backup_notices)? } else { Vec::new() };
         append_workspace_notices(&mut result, notices, job.is_none());
         Ok(result)
     }
 
     pub(crate) fn inspect(&mut self, p: InspectParams) -> DltResult<Value> {
+        let modes = [(p.office_objects, "office_objects"), (p.evaluate_step.is_some(), "evaluate_step"), (p.node_ids.as_ref().is_some_and(|ids| !ids.is_empty()), "node_ids")];
+        let given: Vec<&str> = modes.iter().filter(|(on, _)| *on).map(|(_, name)| *name).collect();
+        if given.len() > 1 { return Err(invalid(format!("{} cannot be combined; give at most one of office_objects, evaluate_step or node_ids", given.join(" and ")))); }
         let (_row, engine, artifact, _) = self.load_revision(&p.artifact_id, p.revision)?;
         self.validate_read_source(&*engine, &artifact)?;
         if p.office_objects {
-            if p.node_ids.as_ref().is_some_and(|ids| !ids.is_empty()) { return Err(invalid("office_objects and node_ids cannot be combined")); }
             let assets = self.staging();
             let ctx = EngineContext {assets: &assets, renderer: &*self.renderer};
             return Ok(json!({"artifact_id":artifact.id, "revision":artifact.revision, "objects":engine.office_objects(&artifact,&ctx)?}));
         }
         if let Some(request) = p.evaluate_step {
-            if p.office_objects || p.node_ids.as_ref().is_some_and(|ids| !ids.is_empty()) { return Err(invalid("evaluate_step cannot be combined with office_objects or node_ids")); }
             let assets = self.staging();
             let ctx = EngineContext {assets: &assets, renderer: &*self.renderer};
             return to_value(&engine.evaluate_step(&artifact, &ctx, &request)?);
@@ -465,12 +506,13 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn validate_artifact(&mut self, p: ArtifactIdParams) -> DltResult<Value> {
-        let (row, engine, artifact, _) = self.load_revision(&p.artifact_id, None)?;
+    pub(crate) fn validate_artifact(&mut self, p: ValidateParams) -> DltResult<Value> {
+        let (row, engine, artifact, _) = self.load_revision(&p.artifact_id, p.revision)?;
+        let revision = p.revision.unwrap_or(row.current_revision);
         let staging = self.staging();
         let renderer = self.renderer.clone();
         let diagnostics = engine.validate(&artifact, &EngineContext { assets: &staging, renderer: &*renderer });
-        let mut result = json!({ "artifact_id": row.id, "revision": row.current_revision, "diagnostics": diagnostics, "capabilities": engine.capabilities(&artifact) });
+        let mut result = json!({ "artifact_id": row.id, "revision": revision, "diagnostics": diagnostics, "capabilities": engine.capabilities(&artifact) });
         let capability_extensions = engine.capability_extensions(&artifact);
         if !capability_extensions.is_empty() { result["capability_extensions"] = json!(capability_extensions); }
         Ok(result)
@@ -1092,7 +1134,7 @@ mod tests {
     fn workspace_list_keeps_legacy_shape_without_notices_and_hides_workspace_notices_from_job_scope() {
         let conn = Connection::open_in_memory().expect("in-memory core db");
         let report = crate::RecoveryReport::default();
-        let notices = workspace_notices(&conn, Path::new("unread-workspace"), &report).expect("empty report notices");
+        let notices = workspace_notices(&conn, Path::new("unread-workspace"), &report, &Default::default()).expect("empty report notices");
         assert!(notices.is_empty());
         let expected = serde_json::json!({ "workspace_id": "w1", "artifacts": [] });
         let mut normal = expected.clone();
@@ -1123,7 +1165,7 @@ mod tests {
         report.migration_warnings.push(String::from(
             "preserved unregistered migration staging at backups/.store1-migration-running.staging; it is not a committed backup (manifest state=running; recovery may be partial and its exact counts are unknown (stored numeric fields are untrusted))",
         ));
-        let notices = workspace_notices(&conn, &root, &report).expect("workspace notices");
+        let notices = workspace_notices(&conn, &root, &report, &Default::default()).expect("workspace notices");
         let codes: Vec<&str> = notices.iter().map(|notice| notice.code.as_str()).collect();
         assert!(codes.contains(&"store_migrated"));
         assert!(codes.contains(&"store_backup_missing"));

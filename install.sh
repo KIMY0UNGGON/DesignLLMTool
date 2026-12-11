@@ -6,7 +6,8 @@
 # checks it against the release's .sha256 file and unpacks it into release/; no Rust is needed for that. Only when the
 # download fails, or with --build, it builds from source (Rust toolchain 1.93.1 through rustup, or the cargo on PATH) into
 # target/package/DesignLLMTool-<version>-mcp-<os>-<arch>/. DESIGNLLM_RELEASE_URL replaces the download folder
-# (https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>). It checks that the executable starts and registers it as the
+# (https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>). It checks that the executable starts and
+# reports "DesignLLMTool <version>" (otherwise it stops before any client is changed), and registers it as the
 # MCP server "designllm" with Claude Code, Codex CLI and AGY when they are installed. An existing "designllm" server that
 # runs another package of this clone (release/DesignLLMTool-*-mcp-*/DesignLLMTool or target/package/DesignLLMTool-*-mcp-*/
 # DesignLLMTool, such as the previous version after "git pull") with the same arguments and no other settings is replaced
@@ -202,8 +203,10 @@ fi
 if [ "$PREVIEW" = 1 ]; then
     echo "Using $EXE"
 else
-    VERSION_TEXT="$("$EXE" --version 2>/dev/null | head -n 1 || true)"
+    VERSION_TEXT="$("$EXE" --version 2>/dev/null | head -n 1 | tr -d '\r' || true)"
     [ -n "$VERSION_TEXT" ] || die "$EXE did not start."
+    # Nothing is registered with an executable of another version (an older copy left in its folder, a stray build).
+    [ "$VERSION_TEXT" = "DesignLLMTool $VERSION" ] || die "$EXE reports '$VERSION_TEXT', not 'DesignLLMTool $VERSION' (the version in Cargo.toml). No client was changed. Delete $EXE and run this script again."
     echo "Found $VERSION_TEXT at $EXE"
 fi
 

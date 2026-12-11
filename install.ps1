@@ -3,12 +3,14 @@
     Registers DesignLLMTool as an MCP server for the AI coding clients installed on this PC.
 
 .DESCRIPTION
-    Uses release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe in this repository. The executable is not kept in git:
-    when it is missing, the script downloads DesignLLMTool-0.1.4-mcp-win-x64.zip from the GitHub release v0.1.4 (the folder
-    in DESIGNLLM_RELEASE_URL, or https://github.com/<owner>/<repo>/releases/download/v0.1.4 for the GitHub repository
-    this clone came from), checks it against the release's .sha256 file, refuses an archive with paths outside the package
-    folder, and unpacks it there. A private repository's release is fetched with the GitHub CLI (gh) when it is signed in.
-    It then checks that the executable starts, and registers
+    Uses release\DesignLLMTool-<version>-mcp-win-x64\DesignLLMTool.exe in this repository, <version> being the version
+    under [workspace.package] in Cargo.toml. The executable is not kept in git:
+    when it is missing, the script downloads DesignLLMTool-<version>-mcp-win-x64.zip from the GitHub release v<version>
+    (the folder in DESIGNLLM_RELEASE_URL, or https://github.com/<owner>/<repo>/releases/download/v<version> for the GitHub
+    repository this clone came from), checks it against the release's .sha256 file, refuses an archive with paths outside
+    the package folder, and unpacks it there. A private repository's release is fetched with the GitHub CLI (gh) when it
+    is signed in. It then checks that the executable starts and reports "DesignLLMTool <version>" (otherwise it stops
+    before any client is changed), and registers
     it as the MCP server "designllm" with Claude Code, Codex CLI and AGY when they are installed. An existing "designllm"
     server that runs another package of this clone (release\DesignLLMTool-*-mcp-*\DesignLLMTool.exe or
     target\package\DesignLLMTool-*-mcp-*\DesignLLMTool.exe, such as the previous version after "git pull") with the same
@@ -58,10 +60,27 @@ if ($env:OS -ne "Windows_NT" -or -not [Environment]::Is64BitOperatingSystem) {
 }
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$packaged = Join-Path $root "release\DesignLLMTool-0.1.4-mcp-win-x64\DesignLLMTool.exe"
-$packageDir = Split-Path -Parent $packaged
-$packageName = Split-Path -Leaf $packageDir
-$releaseTag = "v" + ($packageName -replace '^DesignLLMTool-(.+)-mcp-win-x64$', '$1')
+
+# The version under [workspace.package] in Cargo.toml: the first `version = "..."` line between that header and the next
+# [section] header, as install.sh and the build workflow read it with sed. Plain text reading, so Rust is not needed.
+function Get-WorkspaceVersion([string]$cargoToml) {
+    if (-not (Test-Path -LiteralPath $cargoToml -PathType Leaf)) { return "" }
+    $inSection = $false
+    foreach ($line in [System.IO.File]::ReadAllLines($cargoToml)) {
+        if ($line -match '^\[') { $inSection = $line.StartsWith("[workspace.package]", [System.StringComparison]::Ordinal); continue }
+        if ($inSection -and $line -match '^version *= *"(.*)"') { return $Matches[1] }
+    }
+    return ""
+}
+
+$version = Get-WorkspaceVersion (Join-Path $root "Cargo.toml")
+if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.+-]*$') { throw "cannot read the version from $(Join-Path $root 'Cargo.toml') (found '$version')." }
+$packageName = "DesignLLMTool-$version-mcp-win-x64"
+$packageDir = Join-Path $root "release\$packageName"
+$packaged = Join-Path $packageDir "DesignLLMTool.exe"
+$releaseTag = "v$version"
+# What `DesignLLMTool.exe --version` prints for this version (main.rs: "DesignLLMTool {CARGO_PKG_VERSION}").
+$expectedVersionText = "DesignLLMTool $version"
 
 # owner/repo of the GitHub repository this clone came from (its "origin" remote), or the public repository.
 function Get-ReleaseRepo {
@@ -170,12 +189,17 @@ if ($preview) {
     $versionFile = Join-Path ([System.IO.Path]::GetTempPath()) ("designllm-version-" + [guid]::NewGuid() + ".txt")
     try {
         $probe = Start-Process -FilePath $exePath -ArgumentList "--version" -NoNewWindow -Wait -PassThru -RedirectStandardOutput $versionFile
-        $version = (Get-Content -LiteralPath $versionFile -ErrorAction SilentlyContinue | Select-Object -First 1)
+        $reported = (Get-Content -LiteralPath $versionFile -ErrorAction SilentlyContinue | Select-Object -First 1)
     } finally {
         Remove-Item -LiteralPath $versionFile -ErrorAction SilentlyContinue
     }
-    if ($probe.ExitCode -ne 0 -or -not $version) { throw "DesignLLMTool.exe did not start (exit code $($probe.ExitCode))." }
-    Write-Host "Found $version at $exePath"
+    if ($probe.ExitCode -ne 0 -or -not $reported) { throw "DesignLLMTool.exe did not start (exit code $($probe.ExitCode))." }
+    $reported = "$reported".Trim()
+    # Nothing is registered with an executable of another version (an older copy left in this folder, a stray build).
+    if (-not [string]::Equals($reported, $expectedVersionText, [System.StringComparison]::Ordinal)) {
+        throw "$exePath reports '$reported', not '$expectedVersionText' (the version in Cargo.toml). No client was changed. Delete release\$packageName\DesignLLMTool.exe and run this script again to download the $releaseTag package."
+    }
+    Write-Host "Found $reported at $exePath"
 }
 
 $serverArgs = @("--mcp")

@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ENGINE_ID: &str = "pipeline-test-canvas";
 
 /// A Canvas engine whose `set_text` sets the title and whose `put_token` adds a local token. Its snapshots stop restoring while
-/// `restore_fails` is set.
+/// `restore_fails` is set. For `artifact.inspect` it lists no Office objects, echoes the node ids asked for, and has one
+/// formula cell, `1!B1` (`=1+2`), for `evaluate_step`.
 struct TitleTokenEngine { restore_fails: Arc<AtomicBool> }
 
 fn canvas(artifact: &Artifact) -> DltResult<&CanvasDocument> {
@@ -34,7 +35,12 @@ impl EngineAdapter for TitleTokenEngine {
         synced.design_system = design_system.cloned();
         Ok(PreparedChange { artifact: synced, changed_ids: Vec::new(), diagnostics: Vec::new() })
     }
-    fn inspect(&self, _artifact: &Artifact, _node_ids: &[Id]) -> DltResult<Value> { Err(DltError::unsupported("unused")) }
+    fn inspect(&self, _artifact: &Artifact, node_ids: &[Id]) -> DltResult<Value> { Ok(json!({ "nodes": node_ids })) }
+    fn office_objects(&self, _artifact: &Artifact, _context: &EngineContext<'_>) -> DltResult<Vec<OfficeObject>> { Ok(Vec::new()) }
+    fn evaluate_step(&self, _artifact: &Artifact, _context: &EngineContext<'_>, request: &WorkbookEvaluateStep) -> DltResult<WorkbookEvaluateStepResult> {
+        if (request.sheet, request.cell.as_str()) != (1, "B1") { return Err(invalid("not a formula cell")); }
+        Ok(WorkbookEvaluateStepResult { formula: "=1+2".into(), underline: None, steps: 1, enter: None, value: None })
+    }
     fn prepare_change(&self, artifact: &Artifact, operations: &[Operation], _context: &EngineContext<'_>) -> DltResult<PreparedChange> {
         let mut next = artifact.clone();
         let mut changed_ids = Vec::new();
@@ -53,7 +59,11 @@ impl EngineAdapter for TitleTokenEngine {
         }
         Ok(PreparedChange { artifact: next, changed_ids, diagnostics: Vec::new() })
     }
-    fn validate(&self, _artifact: &Artifact, _context: &EngineContext<'_>) -> Vec<Diagnostic> { Vec::new() }
+    /// One non-blocking `TEXT_PLACEHOLDER` while the title is `Placeholder`, so revisions validate differently.
+    fn validate(&self, artifact: &Artifact, _context: &EngineContext<'_>) -> Vec<Diagnostic> {
+        if artifact.title != "Placeholder" { return Vec::new(); }
+        vec![Diagnostic { code: "TEXT_PLACEHOLDER".into(), message: "placeholder title".into(), node_id: Some("page".into()), blocking: false, params: BTreeMap::new() }]
+    }
     fn content_digest(&self, artifact: &Artifact) -> DltResult<ContentDigest> {
         let content = serde_json::to_string(&(&artifact.title, &canvas(artifact)?.pages)).map_err(|e| invalid(e.to_string()))?;
         Ok(ContentDigest { content, data: String::new() })
@@ -300,4 +310,194 @@ fn the_commit_gate_refuses_unknown_assets_as_an_invalid_argument() {
         assert_eq!((refused.code, refused.affected_ids), (ErrorCode::InvalidArgument, vec![missing.clone()]));
         assert!(refused.message.starts_with(subject), "{}", refused.message);
     }
+}
+
+/// `artifact.inspect` answers one question at a time: Office objects, one formula step, or the given node ids. Any two of them
+/// together are refused as INVALID_ARGUMENT before either is answered; an empty `node_ids` asks for nothing and combines freely.
+#[test]
+fn inspect_refuses_conflicting_options_and_answers_each_alone() {
+    let (_root, mut ws, _) = open("inspect-options");
+    let artifact = create(&mut ws, "draft");
+    let step = json!({ "sheet": 1, "cell": "B1" });
+    for (extra, named) in [
+        (json!({ "office_objects": true, "evaluate_step": { "sheet": 1, "cell": "A1" } }), "office_objects and evaluate_step"),
+        (json!({ "office_objects": true, "evaluate_step": step }), "office_objects and evaluate_step"),
+        (json!({ "office_objects": true, "node_ids": ["n"] }), "office_objects and node_ids"),
+        (json!({ "evaluate_step": step, "node_ids": ["n"] }), "evaluate_step and node_ids"),
+        (json!({ "office_objects": true, "evaluate_step": step, "node_ids": ["n"] }), "office_objects and evaluate_step and node_ids"),
+    ] {
+        let mut params = extra.clone();
+        params["artifact_id"] = json!(artifact);
+        let refused = call(&mut ws, "artifact.inspect", params).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::InvalidArgument, "{extra}");
+        assert!(refused.message.starts_with(named), "{extra}: {}", refused.message);
+    }
+
+    let revision = current(&ws, &artifact).revision;
+    for empty in [json!(null), json!([])] {
+        let objects = call(&mut ws, "artifact.inspect", json!({ "artifact_id": artifact, "office_objects": true, "node_ids": empty })).unwrap();
+        assert_eq!(objects, json!({ "artifact_id": artifact, "revision": revision, "objects": [] }));
+        let stepped = call(&mut ws, "artifact.inspect", json!({ "artifact_id": artifact, "evaluate_step": step, "node_ids": empty })).unwrap();
+        assert_eq!(stepped, json!({ "formula": "=1+2", "steps": 1 }));
+    }
+    let objects = call(&mut ws, "artifact.inspect", json!({ "artifact_id": artifact, "office_objects": true })).unwrap();
+    assert_eq!(objects["objects"], json!([]));
+    let stepped = call(&mut ws, "artifact.inspect", json!({ "artifact_id": artifact, "evaluate_step": step })).unwrap();
+    assert_eq!(stepped, json!({ "formula": "=1+2", "steps": 1 }));
+    let not_formula = call(&mut ws, "artifact.inspect", json!({ "artifact_id": artifact, "evaluate_step": { "sheet": 1, "cell": "A1" } })).unwrap_err();
+    assert_eq!(not_formula.message, "not a formula cell", "evaluate_step alone still reaches the engine");
+    let nodes = call(&mut ws, "artifact.inspect", json!({ "artifact_id": artifact, "node_ids": ["n"] })).unwrap();
+    assert_eq!(nodes, json!({ "nodes": ["n"] }));
+    for default in [json!({ "artifact_id": artifact }), json!({ "artifact_id": artifact, "office_objects": false, "node_ids": [] })] {
+        let view = call(&mut ws, "artifact.inspect", default).unwrap();
+        assert_eq!(view, serde_json::to_value(current(&ws, &artifact).public_view()).unwrap());
+    }
+}
+
+/// artifact.validate with `revision` validates that stored revision (the strict export gate judges the exported revision);
+/// without it, the current one. A revision that does not exist yet is a REVISION_CONFLICT.
+#[test]
+fn artifact_validate_checks_the_requested_revision() {
+    let (_root, mut ws, _) = open("validate-revision");
+    let wid = ws.id().to_owned();
+    let artifact = create(&mut ws, "draft");
+    call(&mut ws, "changes.apply", change_set(&wid, &artifact, 0, "content", json!({ "op": "set_text", "node_id": "page", "text": "Placeholder" }))).unwrap();
+    call(&mut ws, "changes.apply", change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Final" }))).unwrap();
+    let codes = |value: &Value| -> Vec<String> {
+        value["diagnostics"].as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap().to_owned()).collect()
+    };
+
+    let latest = call(&mut ws, "artifact.validate", json!({ "artifact_id": artifact })).unwrap();
+    assert_eq!((latest["revision"].as_u64(), codes(&latest)), (Some(2), Vec::<String>::new()));
+    let old = call(&mut ws, "artifact.validate", json!({ "artifact_id": artifact, "revision": 1 })).unwrap();
+    assert_eq!((old["revision"].as_u64(), codes(&old)), (Some(1), vec!["TEXT_PLACEHOLDER".to_owned()]));
+    let first = call(&mut ws, "artifact.validate", json!({ "artifact_id": artifact, "revision": 0 })).unwrap();
+    assert_eq!((first["revision"].as_u64(), codes(&first)), (Some(0), Vec::<String>::new()));
+    let future = call(&mut ws, "artifact.validate", json!({ "artifact_id": artifact, "revision": 3 })).unwrap_err();
+    assert_eq!(future.code, ErrorCode::RevisionConflict);
+    let unknown_key = call(&mut ws, "artifact.validate", json!({ "artifact_id": artifact, "rev": 1 })).unwrap_err();
+    assert_eq!(unknown_key.code, ErrorCode::InvalidArgument);
+}
+
+fn reset_snapshot_loads() { crate::SNAPSHOT_LOADS.with(|loads| loads.borrow_mut().clear()); }
+
+/// Loads since `reset_snapshot_loads` of any snapshot `artifact_id` ever had.
+fn snapshot_loads_of(ws: &Workspace, artifact_id: &str) -> usize {
+    let mut st = ws.conn.prepare("SELECT snapshot FROM revisions WHERE artifact_id = ?1").unwrap();
+    let snapshots: BTreeSet<String> = st.query_map(params![artifact_id], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
+    crate::SNAPSHOT_LOADS.with(|loads| snapshots.iter().map(|snapshot| loads.borrow().get(snapshot).copied().unwrap_or(0)).sum())
+}
+
+fn put_brand(ws: &mut Workspace, system: &str, revision: Revision, light: &str) -> Value {
+    let workspace_id = ws.id().to_owned();
+    let token = json!({ "op": "put_token", "token_id": "brand", "name": "Brand", "values": { "kind": "color", "light": light, "dark": "#445566" } });
+    call(ws, "changes.apply", change_set(&workspace_id, system, revision, "design", token)).unwrap()
+}
+
+/// The consumers the unpublish restriction names (empty: design_system.publish with `publish: false` would go through).
+fn unpublish_blockers(ws: &Workspace, system: &str) -> Vec<String> {
+    match ws.check_design_system_unreferenced(system) {
+        Ok(()) => Vec::new(),
+        Err(error) => {
+            assert_eq!(error.code, ErrorCode::ContentLocked, "{}", error.message);
+            error.affected_ids
+        }
+    }
+}
+
+/// Changing a shared colour restores the system's one consumer and none of the unrelated artifacts in the workspace.
+#[test]
+fn a_shared_token_change_restores_only_the_consumers_of_the_system() {
+    let (_root, mut ws, _) = open("ds-consumers-only");
+    let wid = ws.id().to_owned();
+    let system = create(&mut ws, "system");
+    let consumer = create(&mut ws, "consumer");
+    let unrelated: Vec<String> = (0..3).map(|index| create(&mut ws, &format!("unrelated {index}"))).collect();
+    publish(&mut ws, &system, 0, true).unwrap();
+    link(&mut ws, &consumer, 0, Some(system.as_str())).unwrap();
+    for id in &unrelated {
+        call(&mut ws, "changes.apply", change_set(&wid, id, 0, "content", json!({ "op": "set_text", "node_id": "page", "text": "Edited" }))).unwrap();
+    }
+
+    reset_snapshot_loads();
+    let changed = put_brand(&mut ws, &system, 1, "#112233");
+    assert_eq!(group_member_revision(&changed, &consumer), Some(2), "the consumer takes the new colour in the group");
+    assert_eq!(current(&ws, &consumer).design_system, Some(DesignSystemRef { artifact_id: system.clone(), revision: 2 }));
+    for id in &unrelated {
+        assert_eq!(snapshot_loads_of(&ws, id), 0, "unrelated artifact {id} was restored");
+    }
+    assert!(snapshot_loads_of(&ws, &consumer) > 0);
+
+    reset_snapshot_loads();
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()]);
+    for id in &unrelated { assert_eq!(snapshot_loads_of(&ws, id), 0, "the unpublish check restored {id}"); }
+}
+
+/// The consumer list and the unpublish restriction follow design_system.set (set and unset) and the consumer's undo and redo.
+#[test]
+fn design_system_consumers_follow_set_unset_undo_and_redo() {
+    let (_root, mut ws, _) = open("ds-consumers-history");
+    let wid = ws.id().to_owned();
+    let system = create(&mut ws, "system");
+    let consumer = create(&mut ws, "consumer");
+    let other = create(&mut ws, "other");
+    publish(&mut ws, &system, 0, true).unwrap();
+    assert!(unpublish_blockers(&ws, &system).is_empty());
+
+    link(&mut ws, &consumer, 0, Some(system.as_str())).unwrap();
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()]);
+    link(&mut ws, &consumer, 1, None).unwrap();
+    assert!(unpublish_blockers(&ws, &system).is_empty(), "unset");
+
+    call(&mut ws, "history.undo", history_request(&wid, &consumer, 2)).unwrap();
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()], "undo of the unset");
+    call(&mut ws, "history.redo", history_request(&wid, &consumer, 3)).unwrap();
+    assert!(unpublish_blockers(&ws, &system).is_empty(), "redo of the unset");
+    call(&mut ws, "history.undo", history_request(&wid, &consumer, 4)).unwrap();
+    call(&mut ws, "history.undo", history_request(&wid, &consumer, 5)).unwrap();
+    assert!(unpublish_blockers(&ws, &system).is_empty(), "undo of the set");
+    call(&mut ws, "history.redo", history_request(&wid, &consumer, 6)).unwrap();
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()], "redo of the set");
+
+    link(&mut ws, &other, 0, Some(system.as_str())).unwrap();
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone(), other.clone()]);
+    let changed = put_brand(&mut ws, &system, 1, "#112233");
+    assert_eq!((group_member_revision(&changed, &consumer), group_member_revision(&changed, &other)), (Some(8), Some(2)));
+    let refused = publish(&mut ws, &system, 2, false).unwrap_err();
+    assert_eq!((refused.code, refused.affected_ids), (ErrorCode::ContentLocked, vec![consumer.clone(), other.clone()]));
+}
+
+/// A workspace whose relation was never recorded (an older build) gets it from its current snapshots on open; the consumer
+/// list, the unpublish restriction and token propagation are then the same as before.
+#[test]
+fn a_workspace_without_the_relation_is_backfilled_on_open() {
+    let root = TempRoot(std::env::temp_dir().join(format!("dlt-ds-backfill-{}", new_id())));
+    let engine = || -> Vec<Arc<dyn EngineAdapter>> { vec![Arc::new(TitleTokenEngine { restore_fails: Arc::new(AtomicBool::new(false)) })] };
+    let (system, consumer, unrelated) = {
+        let mut ws = Workspace::open(&root.0, engine(), Arc::new(NoRenderer)).unwrap();
+        let system = create(&mut ws, "system");
+        let consumer = create(&mut ws, "consumer");
+        let unrelated = create(&mut ws, "unrelated");
+        publish(&mut ws, &system, 0, true).unwrap();
+        link(&mut ws, &consumer, 0, Some(system.as_str())).unwrap();
+        ws.conn.execute_batch("DROP TABLE design_system_refs;").unwrap();
+        (system, consumer, unrelated)
+    };
+
+    let mut ws = Workspace::open(&root.0, engine(), Arc::new(NoRenderer)).unwrap();
+    let recorded: i64 = ws.conn.query_row(
+        "SELECT count(*) FROM artifacts a JOIN design_system_refs d ON d.snapshot = a.current_snapshot", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(recorded, 3, "every current snapshot is recorded on open");
+    assert_eq!(store::design_system_consumer_ids(&ws.conn, &system).unwrap(), vec![consumer.clone()]);
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()]);
+
+    reset_snapshot_loads();
+    let changed = put_brand(&mut ws, &system, 1, "#112233");
+    assert_eq!(group_member_revision(&changed, &consumer), Some(2));
+    assert_eq!(snapshot_loads_of(&ws, &unrelated), 0);
+
+    // A current snapshot an older build committed later (no row) is recorded on the next lookup.
+    ws.conn.execute("DELETE FROM design_system_refs WHERE snapshot = (SELECT current_snapshot FROM artifacts WHERE artifact_id = ?1)", params![consumer]).unwrap();
+    assert_eq!(unpublish_blockers(&ws, &system), vec![consumer.clone()]);
 }

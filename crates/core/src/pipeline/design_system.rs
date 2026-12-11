@@ -15,22 +15,61 @@ impl Workspace {
         engine.design_tokens(&artifact)
     }
 
+    /// The artifacts whose current revision references `system_id`, found through `design_system_refs`: only they are restored.
     fn current_design_system_consumers(&self, system_id: &str) -> DltResult<Vec<(store::ArtifactRow, Arc<dyn EngineAdapter>, Artifact)>> {
+        self.record_missing_design_system_refs()?;
         let mut consumers = Vec::new();
-        for row in store::artifact_rows(&self.conn)? {
-            if row.id == system_id { continue; }
-            let (current, engine, artifact, _) = self.load_revision(&row.id, None)?;
-            if artifact.design_system.as_ref().is_some_and(|reference| reference.artifact_id == system_id) {
-                persisted_features(&*engine, &artifact)?;
-                consumers.push((current, engine, artifact));
+        for id in store::design_system_consumer_ids(&self.conn, system_id)? {
+            let (current, engine, artifact, _) = self.load_revision(&id, None)?;
+            if !artifact.design_system.as_ref().is_some_and(|reference| reference.artifact_id == system_id) {
+                return Err(integrity(format!("artifact {id} is recorded as a consumer of design system {system_id}, but its snapshot does not reference it")).ids([id]));
             }
+            persisted_features(&*engine, &artifact)?;
+            consumers.push((current, engine, artifact));
         }
         Ok(consumers)
     }
 
+    /// Records the design-system reference of each current snapshot that has no `design_system_refs` row (a workspace from a
+    /// build without the relation, or edited by one), restoring each such snapshot once, in one transaction.
+    pub(crate) fn record_missing_design_system_refs(&self) -> DltResult<()> {
+        let missing = store::unrecorded_design_system_refs(&self.conn)?;
+        if missing.is_empty() { return Ok(()); }
+        let mut found = Vec::with_capacity(missing.len());
+        for (engine_id, snapshot) in missing {
+            let engine = self.engine_by_id(&engine_id)?;
+            let system_id = self.load(&*engine, &snapshot, 0)?.design_system.map(|reference| reference.artifact_id);
+            found.push((snapshot, system_id));
+        }
+        let tx = self.conn.unchecked_transaction().map_err(sql)?;
+        for (snapshot, system_id) in &found { store::record_design_system_ref(&tx, snapshot, system_id.as_deref())?; }
+        tx.commit().map_err(sql)
+    }
+
+    /// The `design_system_refs` rows a commit of `members` records in its transaction: the reference of each snapshot it makes
+    /// current that has no row yet (an undo or redo usually returns to a recorded one). A snapshot that cannot be read here is
+    /// left out; `record_missing_design_system_refs` records it on the next consumer lookup.
+    pub(super) fn design_system_refs_of(&self, members: &[Candidate]) -> Vec<(String, Option<String>)> {
+        let reference_of = |member: &Candidate| -> DltResult<Option<(String, Option<String>)>> {
+            if store::design_system_ref_recorded(&self.conn, &member.after)? { return Ok(None); }
+            let reference = match &member.candidate {
+                Some(artifact) => artifact.design_system.clone(),
+                None => {
+                    let engine = self.engine_by_id(&store::artifact_row(&self.conn, &member.artifact_id)?.engine_id)?;
+                    match &member.after_bytes {
+                        Some(bytes) => engine.restore(bytes)?.design_system,
+                        None => self.load(&*engine, &member.after, 0)?.design_system,
+                    }
+                }
+            };
+            Ok(Some((member.after.clone(), reference.map(|reference| reference.artifact_id))))
+        };
+        members.iter().filter_map(|member| reference_of(member).ok().flatten()).collect()
+    }
+
     /// CONTENT_LOCKED (the consumers in `affected_ids`) while artifacts consume `system_id`: it cannot stop publishing
     /// under them (design_system.publish with `publish: false`, or a history step that takes a publish back).
-    fn check_design_system_unreferenced(&self, system_id: &str) -> DltResult<()> {
+    pub(super) fn check_design_system_unreferenced(&self, system_id: &str) -> DltResult<()> {
         let consumers = self.current_design_system_consumers(system_id)?;
         if consumers.is_empty() { return Ok(()); }
         Err(err(ErrorCode::ContentLocked, format!("design system {system_id} is still referenced by {} artifact(s)", consumers.len()))
@@ -105,7 +144,7 @@ impl Workspace {
             key: key.clone(), artifact_id: row.id.clone(), actor: actor.to_owned(), job: None, audit_job,
             allowed: allowed.clone(), base_revision: row.current_revision, before: row.current_snapshot.clone(),
             after: passed.hash, after_bytes: Some(passed.bytes), title: candidate.title.clone(), changed_ids: changed,
-            intents, diagnostics: passed.diagnostics, kind: CommitKind::Change, staged: staging.take_staged(), candidate: None, design_system_revision_guard: None,
+            intents, diagnostics: passed.diagnostics, kind: CommitKind::Change, staged: staging.take_staged(), candidate: Some(candidate), design_system_revision_guard: None,
             undone_change: None, created_ids: BTreeSet::new(), persisted_features: passed.persisted_features, receipt_notes: None, proposal_apply: None,
         })
     }

@@ -416,6 +416,9 @@ pub struct RecoveryReport {
     /// Warnings about preserved, unregistered or interrupted schema-migration staging files.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub migration_warnings: Vec<String>,
+    /// Kind and count certainty of warnings above, recorded where they are made; notices read these, not the text.
+    #[serde(skip)]
+    pub(crate) migration_warning_facts: Vec<store::MigrationWarningFacts>,
 }
 
 pub struct Workspace {
@@ -442,6 +445,8 @@ pub struct Workspace {
     pub(crate) template_previews: home::TemplatePreviewCache,
     pub(crate) job_template_previews: home::JobPreviews,
     pub(crate) recovery: RecoveryReport,
+    /// List-facing backup protection notices; never restore approval.
+    pub(crate) backup_notices: routes::BackupNoticeCache,
     /// Who named the file paths of the request being dispatched (`files::PathCaller`, set by `dispatch_start_gui`).
     pub(crate) path_caller: files::PathCaller,
     /// The host-fixed actor prefix of the connection whose request is being dispatched (`caller`); None in process and for the gui.
@@ -567,6 +572,12 @@ pub(crate) fn asset_refs(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of `Workspace::load` calls per snapshot hash on this thread.
+    pub(crate) static SNAPSHOT_LOADS: std::cell::RefCell<HashMap<String, usize>> = std::cell::RefCell::new(HashMap::new());
+}
+
 impl Workspace {
     /// Opens (or initializes) the workspace at `root`, takes the exclusive owner lock and runs
     /// crash recovery. Engines are registered by `id()` and by every kind they declare.
@@ -652,13 +663,15 @@ impl Workspace {
         let mut recovery = recover(&mut conn, &blobs, &engines, &by_id)?;
         recovery.removed_pending_temps += pre_migration_recovery.removed_pending_temps;
         recovery.recovered_saves += pre_migration_recovery.recovered_saves;
+        recovery.migration_warnings.extend(pre_migration_recovery.migration_warnings);
+        recovery.migration_warning_facts.extend(pre_migration_recovery.migration_warning_facts);
         recovery.pruned_events = conn
             .execute("DELETE FROM events WHERE event_seq <= (SELECT COALESCE(MAX(event_seq), 0) FROM events) - ?1", rusqlite::params![store::EVENT_RETENTION])
             .map_err(errors::sql)?;
         let base = Arc::new(AssetBase::new(blobs, store::asset_rows(&conn)?));
         let mut ws = Self {
             conn, base, hook, engines, by_kind, by_id, renderer, root: root.to_path_buf(), id, pdf: None, pdf_read: None, pdf_edit_importer: None, csv: None, csv_declared: None, dataset_editor: None,
-            views: views::Views::default(), renders: views::RenderCache::default(), ui: ui::UiChannel::default(), clients: Default::default(), template_previews: Default::default(), job_template_previews: Default::default(), recovery, path_caller: Default::default(), caller: None, _lock: lock,
+            views: views::Views::default(), renders: views::RenderCache::default(), ui: ui::UiChannel::default(), clients: Default::default(), template_previews: Default::default(), job_template_previews: Default::default(), recovery, backup_notices: Default::default(), path_caller: Default::default(), caller: None, _lock: lock,
         };
         // Reservations live in memory: active jobs with target_ids hold theirs again.
         ws.restore_job_reservations()?;
@@ -666,6 +679,9 @@ impl Workspace {
             Ok(warnings) => ws.recovery.migration_warnings.extend(warnings),
             Err(error) => ws.recovery.migration_warnings.push(format!("migration recovery report marker was preserved because it could not be acknowledged: {}", error.message)),
         }
+        // Build the design-system relation once for current snapshots recorded before it existed. Best effort: a snapshot
+        // that cannot be read here does not block the open; the next consumer lookup records it or reports the error.
+        let _ = ws.record_missing_design_system_refs();
         Ok(ws)
     }
     pub fn root(&self) -> &Path { &self.root }
@@ -849,6 +865,8 @@ impl Workspace {
         engine.validate_read_source(artifact, &EngineContext { assets: &staging, renderer: &*renderer })
     }
     pub(crate) fn load(&self, engine: &dyn EngineAdapter, hash: &str, revision: Revision) -> DltResult<Artifact> {
+        #[cfg(test)]
+        SNAPSHOT_LOADS.with(|loads| *loads.borrow_mut().entry(hash.to_owned()).or_default() += 1);
         let bytes = self.base.blobs.get(hash)?;
         snapshot_guard::check(&bytes)?;
         let mut artifact = engine.restore(&bytes).map_err(|e| integrity(format!("snapshot {hash} does not restore: {}", e.message)))?;

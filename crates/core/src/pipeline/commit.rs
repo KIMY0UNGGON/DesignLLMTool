@@ -82,7 +82,8 @@ impl Workspace {
     }
 
     pub(crate) fn commit(&mut self, cand: Candidate) -> DltResult<ChangeResult> {
-        let outcome = commit_inner(&mut self.conn, &self.base, &self.hook, &cand);
+        let design_refs = self.design_system_refs_of(std::slice::from_ref(&cand));
+        let outcome = commit_inner(&mut self.conn, &self.base, &self.hook, &cand, &design_refs);
         match outcome {
             Ok(result) => {
                 // The commit is durable; the holds are refreshed without failing it (`refresh_holds`).
@@ -104,7 +105,8 @@ impl Workspace {
         mut members: Vec<Candidate>,
     ) -> DltResult<ChangeResult> {
         members.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
-        let outcome = commit_group_inner(&mut self.conn, &self.base, &self.hook, key, source_id, group_id, history, &members);
+        let design_refs = self.design_system_refs_of(&members);
+        let outcome = commit_group_inner(&mut self.conn, &self.base, &self.hook, key, source_id, group_id, history, &members, &design_refs);
         match outcome {
             Ok(result) => {
                 // The commit is durable; the holds are refreshed without failing it (`refresh_holds`).
@@ -118,7 +120,7 @@ impl Workspace {
     }
 }
 
-fn commit_inner(conn: &mut rusqlite::Connection, base: &crate::blobs::AssetBase, hook: &crate::blobs::SharedHook, c: &Candidate) -> Result<ChangeResult, Fail> {
+fn commit_inner(conn: &mut rusqlite::Connection, base: &crate::blobs::AssetBase, hook: &crate::blobs::SharedHook, c: &Candidate, design_refs: &[(String, Option<String>)]) -> Result<ChangeResult, Fail> {
     let mut promoted = Vec::new();
     for (r, bytes) in &c.staged { base.blobs.put(bytes).map_err(Fail::Final)?; promoted.push(r.clone()); }
     match &c.after_bytes {
@@ -158,6 +160,7 @@ fn commit_inner(conn: &mut rusqlite::Connection, base: &crate::blobs::AssetBase,
                 store::to_json(&c.intents).map_err(fin)?, store::to_json(&c.changed_ids).map_err(fin)?],
     ).map_err(|e| fin(sql(e)))?;
     tx.execute("UPDATE artifacts SET current_revision = ?2, current_snapshot = ?3, title = ?4 WHERE artifact_id = ?1", params![c.artifact_id, revision as i64, c.after, c.title]).map_err(|e| fin(sql(e)))?;
+    for (snapshot, system_id) in design_refs { store::record_design_system_ref(&tx, snapshot, system_id.as_deref()).map_err(fin)?; }
     store::touch_artifact(&tx, &c.artifact_id).map_err(fin)?;
     if let Some(j) = audit.filter(|_| !c.created_ids.is_empty()) { store::add_job_created_ids(&tx, &j.job_id, &c.created_ids).map_err(fin)?; }
     match c.kind {
@@ -214,6 +217,7 @@ fn commit_group_inner(
     group_id: &str,
     history: GroupHistory,
     members: &[Candidate],
+    design_refs: &[(String, Option<String>)],
 ) -> Result<ChangeResult, Fail> {
     let Some(source) = members.iter().find(|member| member.artifact_id == source_id).filter(|_| members.len() >= 2) else {
         return Err(Fail::Final(integrity("a design-system group must include its source and at least one consumer")));
@@ -273,6 +277,7 @@ fn commit_group_inner(
     promoted_refs.sort_by(|left, right| left.sha256.cmp(&right.sha256));
     let fin = |error: DltError| Fail::Final(error);
     store::insert_assets(&tx, &promoted_refs, "design_system_group").map_err(fin)?;
+    for (snapshot, system_id) in design_refs { store::record_design_system_ref(&tx, snapshot, system_id.as_deref()).map_err(fin)?; }
     let mut result_members = Vec::with_capacity(members.len());
     let mut source_result = None;
     let mut member_diagnostics = Vec::new();

@@ -1,0 +1,36 @@
+DesignLLMTool portable package notices (@PLATFORM@)
+
+Bundled font: Pretendard 1.307
+- License: SIL Open Font License 1.1. Font files, manifest and the full OFL text are in assets/fonts/ (assets/fonts/OFL-Pretendard.txt).
+
+Font built into the executable: Hack (via epaint_default_fonts 0.33.3, egui default font): MIT License with the Bitstream Vera Sans Mono copyright notice. Text: third-party-licenses/epaint_default_fonts-0.33.3/fonts/Hack-Regular.txt
+
+rhwp 0.9.0 (MIT), HWP/HWPX engine linked into DesignLLMTool
+- The MIT license text is in third-party-licenses/rhwp-0.9.0/
+- rhwp embeds advance-width metrics read from URW Base35 Nimbus Roman (hmtx advances only; no font outlines or
+  font bytes). The upstream notice for that data (AGPL-3 with the font exception, as stated by URW) is included
+  unchanged as notices/rhwp/data/font-metrics/nimbus-roman/URW-FONT-NOTICE.txt (rhwp asks that distributions carry it).
+- rhwp's own list of third-party licenses and its Latin Modern Math (GUST Font License / LPPL) and SIL OFL texts are
+  included unchanged under notices/rhwp/
+
+Rust dependencies
+- The license expression and the license text files of the Rust crates linked into DesignLLMTool on @PLATFORM@ are
+  listed in THIRD_PARTY_LICENSES.txt and third-party-licenses.json, with the texts under third-party-licenses/
+- Crates that ship no license text file are listed with their Cargo metadata (CRATE-METADATA.txt): @METADATA_COUNT@ crate(s).
+@MISSING@
+
+@IF_CRATE wayland-protocols-plasma 0.3.12@ KDE Plasma Wayland protocol code: wayland-protocols-plasma 0.3.12 (crate license MIT), used by winit 0.30.13
+@IF_CRATE wayland-protocols-plasma 0.3.12@ - winit uses the KDE blur protocol (org_kde_kwin_blur). Its Rust bindings are generated at build time from
+@IF_CRATE wayland-protocols-plasma 0.3.12@   plasma-wayland-protocols/src/protocols/blur.xml, Copyright 2015 Martin Gräßlin, 2015 Marco Martin,
+@IF_CRATE wayland-protocols-plasma 0.3.12@   SPDX-License-Identifier: LGPL-2.1-or-later. The crate also generates code from the other protocol files it bundles
+@IF_CRATE wayland-protocols-plasma 0.3.12@   (LGPL-2.1-or-later, MIT-CMU, MIT or BSD-3-Clause by each file's SPDX header). These parts are treated as covered by
+@IF_CRATE wayland-protocols-plasma 0.3.12@   the GNU Lesser General Public License 2.1 or later: third-party-licenses/wayland-protocols-plasma-0.3.12/plasma-wayland-protocols/LICENSES/LGPL-2.1-or-later.txt
+@IF_CRATE wayland-protocols-plasma 0.3.12@   (also COPYING.LIB in the same folder; the other licence texts are in LICENSES/ there).
+@IF_CRATE wayland-protocols-plasma 0.3.12@ - Corresponding source of that library: https://crates.io/api/v1/crates/wayland-protocols-plasma/0.3.12/download
+@IF_CRATE wayland-protocols-plasma 0.3.12@   (the protocol files are unmodified). The complete source of DesignLLMTool for this release is available from the
+@IF_CRATE wayland-protocols-plasma 0.3.12@   same GitHub repository and release tag this package is published under, so the executable can be rebuilt and relinked
+@IF_CRATE wayland-protocols-plasma 0.3.12@   with a modified version of that library (cargo build --release -p designllm-application).
+@IF_CRATE wayland-protocols-plasma 0.3.12@ 
+The package contains no source tree, build cache, test data, Office, Hancom, Python or Node component.
+
+VBA interpreter: oxivba-core 0.8.0 (Mozilla Public License 2.0, distributed unmodified). Its corresponding source is available at https://crates.io/api/v1/crates/oxivba-core/0.8.0/download . The license is included under third-party-licenses/oxivba-core-0.8.0/

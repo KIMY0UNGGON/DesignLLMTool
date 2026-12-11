@@ -110,19 +110,34 @@ jobs:
           python .github/scripts/mcp_probe.py "dist/$name/DesignLLMTool.exe" "$RUNNER_TEMP/probe-package-ws" probe/render-package.png
           "dist/$name/DesignLLMTool.exe" --command --workspace "$RUNNER_TEMP/probe-package-ws" <<< '{"method":"host.stop","params":{}}'
 
+      # The executable, the bundled fonts with their OFL text, and the third-party notices of this platform: the crates of
+      # this target's dependency graph with the license texts kept in the Windows release folder of this version and, for
+      # crates only macOS or Linux links, in .github/packaging/unix-license-texts (package_notices.py; a missing required
+      # file or a crate with no license text fails the step). check_package_notices.py then unpacks the finished
+      # tar.gz into an empty folder and opens every file the notice lists name.
       - name: Package
         if: matrix.platform != 'win-x64'
         shell: bash
         run: |
-          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          set -euo pipefail
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
           name="DesignLLMTool-${version}-mcp-${{ matrix.platform }}"
+          texts="release/DesignLLMTool-${version}-mcp-win-x64"
+          if [ ! -d "$texts" ]; then echo "::error::$texts (license texts and notices of this version) is missing"; exit 1; fi
           mkdir -p "dist/$name/assets"
           cp target/release/DesignLLMTool "dist/$name/DesignLLMTool"
           cp -R assets/fonts "dist/$name/assets/fonts"
-          cp release/DesignLLMTool-*-mcp-win-x64/THIRD_PARTY_LICENSES.txt release/DesignLLMTool-*-mcp-win-x64/THIRD_PARTY_NOTICES.txt "dist/$name/" || true
-          "dist/$name/DesignLLMTool" --version
+          test -f "dist/$name/assets/fonts/OFL-Pretendard.txt"
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          cargo tree --locked --offline -p designllm-application --target "$host" -e normal --prefix none -f '{p}|{l}' > "$RUNNER_TEMP/deps.txt"
+          python3 .github/scripts/package_notices.py --texts "$texts" --extra-texts .github/packaging/unix-license-texts \
+            --deps "$RUNNER_TEMP/deps.txt" --template .github/packaging/THIRD_PARTY_NOTICES-unix.txt \
+            --platform "${{ matrix.platform }}" --out "dist/$name" --strict
+          reported="$("dist/$name/DesignLLMTool" --version)"
+          if [ "$reported" != "DesignLLMTool $version" ]; then echo "::error::the package reports '$reported', not 'DesignLLMTool $version'"; exit 1; fi
           # COPYFILE_DISABLE: macOS tar adds no ._ metadata files. install.sh checks the download against the .sha256 file.
           COPYFILE_DISABLE=1 tar -C dist -czf "dist/$name.tar.gz" "$name"
+          python3 .github/scripts/check_package_notices.py "dist/$name.tar.gz"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           echo "PACKAGE=dist/$name.tar.gz" >> "$GITHUB_ENV"
           echo "PACKAGE_EXE=dist/$name/DesignLLMTool" >> "$GITHUB_ENV"

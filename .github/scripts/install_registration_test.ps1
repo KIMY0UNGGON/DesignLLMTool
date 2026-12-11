@@ -12,9 +12,14 @@ $T = Join-Path ([System.IO.Path]::GetTempPath()) ("designllm-install-test-" + [g
 $root = Join-Path $T "root"; $bin = Join-Path $T "bin"; $stateDir = Join-Path $T "state"; $homeDir = Join-Path $T "home"
 New-Item -ItemType Directory -Force -Path $root, $bin, (Join-Path $T "local") | Out-Null
 Copy-Item (Join-Path $repo "install.ps1") (Join-Path $root "install.ps1")
-# The package install.ps1 looks for first, as a small program that prints a version.
-$package = [regex]::Match((Get-Content -Raw (Join-Path $repo "install.ps1")), 'Join-Path \$root "(release\\[^"]+\\DesignLLMTool\.exe)"').Groups[1].Value
-$NEW = Join-Path $root $package
+# install.ps1 takes the package folder, the release tag and the expected `--version` output from this version.
+function Set-CloneVersion([string]$version) {
+    Set-Content -Encoding ASCII -Path (Join-Path $root "Cargo.toml") -Value @("[workspace]", 'members = ["crates/a"]', "", "[workspace.package]", "version = `"$version`"", 'edition = "2021"', "", "[workspace.dependencies]", 'serde = { version = "1" }')
+}
+Set-CloneVersion "9.9.9"
+# The package install.ps1 looks for first, as a small program that prints a version: "DesignLLMTool 9.9.9", or the text
+# in STUB_VERSION_TEXT.
+$NEW = Join-Path $root "release\DesignLLMTool-9.9.9-mcp-win-x64\DesignLLMTool.exe"
 $OLD = Join-Path $root "release\DesignLLMTool-0.0.1-mcp-win-x64\DesignLLMTool.exe"
 $OTHER = "D:\elsewhere\DesignLLMTool.exe"
 # An `mcp add` whose command contains one of these package folder names is the update or the restore.
@@ -23,7 +28,7 @@ New-Item -ItemType Directory -Force -Path (Split-Path $NEW) | Out-Null
 # Built with the .NET Framework compiler in its own process (Add-Type would keep the file loaded, so it could not be
 # deleted at the end).
 $source = Join-Path $T "version.cs"
-Set-Content -Encoding ASCII -Path $source -Value 'public static class Program { public static int Main() { System.Console.WriteLine("DesignLLMTool test"); return 0; } }'
+Set-Content -Encoding ASCII -Path $source -Value 'public static class Program { public static int Main() { System.Console.WriteLine(System.Environment.GetEnvironmentVariable("STUB_VERSION_TEXT") ?? "DesignLLMTool 9.9.9"); return 0; } }'
 & (Join-Path ([System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) "csc.exe") /nologo /target:exe "/out:$NEW" $source | Out-Null
 if (-not (Test-Path -LiteralPath $NEW)) { throw "could not build the stand-in DesignLLMTool.exe" }
 
@@ -126,12 +131,12 @@ function Start-Case([string]$name, [string]$client, [string]$command, [string[]]
     }
     if ($client -eq "agy") { & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin "mock.ps1") agy mcp render }
 }
-function Invoke-Install([hashtable]$vars = @{}) {
-    foreach ($key in "MOCK_ADD_FAIL", "MOCK_ADD_LIE", "MOCK_ADD_DROP", "MOCK_ADD_MANGLE", "MOCK_ADD_FOREIGN", "MOCK_ADD_BREAK", "MOCK_REMOVE") {
+function Invoke-Install([hashtable]$vars = @{}, [string[]]$extra = @()) {
+    foreach ($key in "MOCK_ADD_FAIL", "MOCK_ADD_LIE", "MOCK_ADD_DROP", "MOCK_ADD_MANGLE", "MOCK_ADD_FOREIGN", "MOCK_ADD_BREAK", "MOCK_REMOVE", "STUB_VERSION_TEXT") {
         [Environment]::SetEnvironmentVariable($key, $vars[$key])
     }
     $ErrorActionPreference = "Continue"
-    $script:out = (& $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "install.ps1") -Client $script:client 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $script:out = (& $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "install.ps1") -Client $script:client @extra 2>&1 | ForEach-Object { "$_" }) -join "`n"
     $script:code = $LASTEXITCODE
 }
 function Fail([string]$why) { Write-Host "not ok - $($script:case): $why"; Write-Host (($script:out -split "`n" | ForEach-Object { "    $_" }) -join "`n"); $script:failures++ }
@@ -215,6 +220,30 @@ try {
 
     Start-Case "agy: a disabled entry is kept" agy $OLD -extra @{ disabled = $true }
     Invoke-Install; Expect-Code 0; Expect-Out "cannot carry over"; Expect-Entry $OLD; Done
+
+    # The version check comes before any client command: an executable of another version changes nothing.
+    foreach ($c in "claude", "codex", "agy") {
+        Start-Case "${c}: an executable reporting another version is not registered" $c $OLD
+        Invoke-Install @{ STUB_VERSION_TEXT = "DesignLLMTool 9.9.8" }; Expect-Code 1
+        Expect-Out "reports 'DesignLLMTool 9.9.8', not 'DesignLLMTool 9.9.9'"; Expect-NoOut "Registered"; Expect-Entry $OLD
+        if (@(Get-Log).Count -gt 0) { Fail "ran a client command" }; Done
+
+        Start-Case "${c}: an executable reporting another version is not registered over no entry" $c $null
+        Invoke-Install @{ STUB_VERSION_TEXT = "DesignLLMTool test" }; Expect-Code 1; Expect-Out "not 'DesignLLMTool 9.9.9'"; Expect-Entry $null
+        if (@(Get-Log).Count -gt 0) { Fail "ran a client command" }; Done
+    }
+
+    # The package folder and the release tag both follow the version in Cargo.toml.
+    Set-CloneVersion "7.7.7"
+    Start-Case "a new version in Cargo.toml changes the package folder and the release tag" claude $null
+    Invoke-Install -extra @("-DryRun"); Expect-Code 0
+    Expect-Out "$root\release\DesignLLMTool-7.7.7-mcp-win-x64\DesignLLMTool.exe is not there yet"; Expect-Out "GitHub release v7.7.7 of"
+    Expect-NoOut "9.9.9"; Done
+
+    Set-Content -Encoding ASCII -Path (Join-Path $root "Cargo.toml") -Value @("[package]", 'version = "1.0.0"', "", "[workspace]")
+    Start-Case "a Cargo.toml without [workspace.package] version stops the script" claude $null
+    Invoke-Install -extra @("-DryRun"); Expect-Code 1; Expect-Out "cannot read the version"; Done
+    Set-CloneVersion "9.9.9"
 } finally {
     Remove-Item -Recurse -Force $T -ErrorAction SilentlyContinue
 }

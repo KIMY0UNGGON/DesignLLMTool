@@ -23,6 +23,8 @@ unicode-segmentation.workspace = true
 schemars.workspace = true
 designllm-figures = { workspace = true }
 designllm-slides = { workspace = true }
+# `trace` counts the SQL statements a store query runs (store_active_jobs_tests.rs).
+rusqlite = { version = "=0.42.0", default-features = false, features = ["bundled", "backup", "trace"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Platform filesystem flags and atomic no-replace rename. MIT OR Apache-2.0.

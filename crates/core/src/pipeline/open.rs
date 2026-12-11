@@ -173,5 +173,6 @@ pub(crate) fn insert_new(tx: &rusqlite::Connection, new: &NewArtifact, kind: Art
         "INSERT INTO revisions(artifact_id, revision, snapshot, kind, request_id, actor, job_id, attempt_id, intents, changed_ids) VALUES (?1, 0, ?2, ?3, ?4, ?5, NULL, NULL, '[]', '[]')",
         params![artifact.id, hash, if opened { "open" } else { "create" }, key.request_id, actor],
     ).map_err(sql)?;
+    store::record_design_system_ref(tx, hash, artifact.design_system.as_ref().map(|reference| reference.artifact_id.as_str()))?;
     store::touch_artifact(tx, &artifact.id)
 }

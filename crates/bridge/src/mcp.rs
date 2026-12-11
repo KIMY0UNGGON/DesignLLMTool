@@ -255,8 +255,9 @@ pub struct McpServer {
     waiver_io: Mutex<()>,
     /// Latest rendered revision and page indices visually inspected via `render_get` on this connection (per artifact, `MCP-03`).
     rendered_revisions: Mutex<BTreeMap<String, (u64, BTreeSet<u32>)>>,
-    /// Most recent `(revision, raw_diagnostics, post_waiver_diagnostics)` observed per artifact (`BUG-11`).
-    last_diagnostics: Mutex<BTreeMap<String, (Option<u64>, Vec<Diagnostic>, Vec<Diagnostic>)>>,
+    /// Most recent `(revision, raw_diagnostics, post_waiver_diagnostics, full_check)` observed per artifact (`BUG-11`).
+    /// `full_check`: an `artifact.validate` answer, the only kind the strict export gate reuses.
+    last_diagnostics: Mutex<BTreeMap<String, (Option<u64>, Vec<Diagnostic>, Vec<Diagnostic>, bool)>>,
     /// When true (`DESIGNLLM_STRICT_EXPORT=1` or `.with_strict_export(true)`), `artifact_export` refuses
     /// when unresolved `error`-severity quality diagnostics exist or `render_get` was not called on that revision.
     strict_export: bool,
@@ -1184,7 +1185,7 @@ impl McpServer {
         if matches!(action, "add" | "remove") {
             // Immediately re-filter cached diagnostics so waiving an error unblocks strict export (and removing re-blocks, `BUG-11`).
             let mut diag_map = lock(&self.last_diagnostics);
-            if let Some((_, raw, filtered)) = diag_map.get_mut(artifact_id) {
+            if let Some((_, raw, filtered, _)) = diag_map.get_mut(artifact_id) {
                 let (updated, _) = design_quality::apply_waivers(raw.clone(), &list);
                 *filtered = updated;
             }
@@ -1198,6 +1199,7 @@ impl McpServer {
         &self,
         artifact_id: &str,
         revision: Option<u64>,
+        full_check: bool,
         value: &mut Value,
     ) -> Option<(usize, usize, design_quality::SeverityCounts)> {
         let raw = value.get("diagnostics")?.as_array()?;
@@ -1212,14 +1214,70 @@ impl McpServer {
                 value["diagnostics"] = serialized;
             }
         }
-        lock(&self.last_diagnostics).insert(artifact_id.to_owned(), (revision, parsed, filtered));
+        lock(&self.last_diagnostics).insert(artifact_id.to_owned(), (revision, parsed, filtered, full_check));
         Some((waived_count, stale_count, counts))
     }
 
-    /// Export safety evaluation for `artifact.export`: checks unresolved `error`-severity quality diagnostics
-    /// and whether `render_get` was called on this revision (skipped for formats without `render_get`: WebCode, Xlsx, Xlsm).
-    /// Returns `(rendered, render_required, rendered_pages, error_codes, warnings)`.
-    fn export_safety_report(&self, artifact_id: &str, expected_revision: Option<u64>) -> (bool, bool, Vec<u32>, Vec<String>, Vec<String>) {
+    /// Unwaived diagnostics of the revision an export names, for the strict export gate: this connection's
+    /// `artifact.validate` answer for exactly that revision, else a fresh `artifact.validate` of that revision. A check that
+    /// fails or answers no diagnostics is an `Err`, never an empty list. (`bugs/strict-export-session.md`)
+    fn checked_raw_diagnostics(&self, artifact_id: &str, revision: Option<u64>) -> Result<Vec<Diagnostic>, String> {
+        let cached = lock(&self.last_diagnostics)
+            .get(artifact_id)
+            .filter(|(rev, _, _, full_check)| *full_check && revision.is_some() && *rev == revision)
+            .map(|(_, raw, _, _)| raw.clone());
+        if let Some(raw) = cached {
+            return Ok(raw);
+        }
+        let mut params = json!({ "artifact_id": artifact_id });
+        if let Some(rev) = revision {
+            params["revision"] = json!(rev);
+        }
+        let value = self.backend.call("artifact.validate", params).map_err(|e| {
+            format!("{}: {}", serde_json::to_value(&e.code).ok().and_then(|c| c.as_str().map(str::to_owned)).unwrap_or_default(), e.message)
+        })?;
+        if let (Some(want), Some(got)) = (revision, value.get("revision").and_then(Value::as_u64)) {
+            if want != got {
+                return Err(format!("the check answered revision {got} instead of {want}"));
+            }
+        }
+        let items = value.get("diagnostics").and_then(Value::as_array).ok_or("the check answered no diagnostics")?;
+        items.iter().map(|v| serde_json::from_value(v.clone()).map_err(|e| format!("unreadable diagnostic: {e}"))).collect()
+    }
+
+    /// Unresolved `error`-severity quality defects of `artifact_id` at `expected_revision`, waived with the shared waiver
+    /// registry as it is now. `check` (strict gate): the diagnostics come from `checked_raw_diagnostics`; otherwise from
+    /// whatever answer this connection holds for that revision (none: no defects known).
+    fn export_error_codes(&self, artifact_id: &str, expected_revision: Option<u64>, check: bool) -> Result<Vec<String>, String> {
+        let raw = if check {
+            self.checked_raw_diagnostics(artifact_id, expected_revision)?
+        } else {
+            lock(&self.last_diagnostics)
+                .get(artifact_id)
+                .filter(|(rev, _, _, _)| expected_revision.is_none() || *rev == expected_revision)
+                .map(|(_, raw, _, _)| raw.clone())
+                .unwrap_or_default()
+        };
+        // Read right before the verdict: another bridge of the workspace may have added or removed a waiver.
+        self.refresh_waivers(check);
+        let waivers = lock(&self.waivers).get(artifact_id).cloned().unwrap_or_default();
+        let (diags, _) = design_quality::apply_waivers(raw, &waivers);
+        Ok(diags
+            .iter()
+            .filter(|d| !d.blocking && design_quality::severity_of(d) == design_quality::QualitySeverity::Error)
+            .map(|d| format!("{} ({})", d.code, d.node_id.as_deref().unwrap_or("-")))
+            .collect())
+    }
+
+    /// Export safety evaluation for `artifact.export`: `errors` (from `export_error_codes`; `Err`: the quality check
+    /// failed) and whether `render_get` was called on this revision (skipped for formats without `render_get`: WebCode,
+    /// Xlsx, Xlsm). Returns `(rendered, render_required, rendered_pages, error_codes, warnings)`.
+    fn export_safety_report(
+        &self,
+        artifact_id: &str,
+        expected_revision: Option<u64>,
+        errors: Result<Vec<String>, String>,
+    ) -> (bool, bool, Vec<u32>, Vec<String>, Vec<String>) {
         let kind = self.artifact_info(artifact_id).ok().flatten().map(|(k, _)| k);
         let render_required = !matches!(kind, Some(ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm));
         let rendered_pages: Vec<u32> = lock(&self.rendered_revisions)
@@ -1228,18 +1286,15 @@ impl McpServer {
             .map(|(_, pages)| pages.iter().copied().collect())
             .unwrap_or_default();
         let rendered = !rendered_pages.is_empty();
-        let error_codes: Vec<String> = lock(&self.last_diagnostics)
-            .get(artifact_id)
-            .filter(|(rev, _, _)| expected_revision.is_none() || *rev == expected_revision || rev.is_none())
-            .map(|(_, _, diags)| {
-                diags
-                    .iter()
-                    .filter(|d| !d.blocking && design_quality::severity_of(d) == design_quality::QualitySeverity::Error)
-                    .map(|d| format!("{} ({})", d.code, d.node_id.as_deref().unwrap_or("-")))
-                    .collect()
-            })
-            .unwrap_or_default();
         let mut warnings = Vec::new();
+        let error_codes = match errors {
+            Ok(codes) => codes,
+            Err(why) => {
+                let revision = expected_revision.map_or_else(|| "the current revision".to_owned(), |r| format!("revision {r}"));
+                warnings.push(format!("the quality check of {revision} failed, so its defects are unknown ({why})"));
+                Vec::new()
+            }
+        };
         if !error_codes.is_empty() {
             warnings.push(format!(
                 "{} unresolved error-severity quality defect(s) remain before export: {}",
@@ -1265,11 +1320,15 @@ impl McpServer {
             Post::None => {
                 // Optional strict export safety gate before calling backend (`dry_run: true` stays unblocked, `BUG-11`).
                 let is_dry_run = call.arguments.get("dry_run").and_then(Value::as_bool) == Some(true);
+                // The strict gate's verdict, reused for the result's `export_safety` once the export went through.
+                let mut gate_errors: Option<Vec<String>> = None;
                 if call.tool.method == "artifact.export" && self.strict_export && !is_dry_run {
                     if let Some(artifact_id) = call.arguments.pointer("/options/artifact_id").and_then(Value::as_str) {
                         let expected_rev = call.arguments.pointer("/options/expected_revision").and_then(Value::as_u64);
+                        let errors = self.export_error_codes(artifact_id, expected_rev, true);
+                        gate_errors = errors.clone().ok();
                         let (rendered, render_required, rendered_pages, error_codes, safety_warnings) =
-                            self.export_safety_report(artifact_id, expected_rev);
+                            self.export_safety_report(artifact_id, expected_rev, errors);
                         if !safety_warnings.is_empty() {
                             return Ok(json!({
                                 "content": [{ "type": "text", "text": format!("EXPORT_QUALITY_BLOCKED: {}", safety_warnings.join("; ")) }],
@@ -1315,7 +1374,8 @@ impl McpServer {
                             .get("revision")
                             .and_then(Value::as_u64)
                             .or_else(|| value.pointer("/receipt/revision").and_then(Value::as_u64));
-                        if let Some((waived_count, stale_waivers, counts)) = self.apply_artifact_waivers(&artifact_id, rev, &mut value) {
+                        let full_check = call.tool.method == "artifact.validate";
+                        if let Some((waived_count, stale_waivers, counts)) = self.apply_artifact_waivers(&artifact_id, rev, full_check, &mut value) {
                             if call.tool.method == "artifact.validate" {
                                 value["quality_summary"] = json!({
                                     "counts_by_severity": counts,
@@ -1333,8 +1393,12 @@ impl McpServer {
                 if call.tool.method == "artifact.export" {
                     if let Some(artifact_id) = call.arguments.pointer("/options/artifact_id").and_then(Value::as_str) {
                         let expected_rev = call.arguments.pointer("/options/expected_revision").and_then(Value::as_u64);
+                        let errors = match gate_errors.take() {
+                            Some(codes) => Ok(codes),
+                            None => self.export_error_codes(artifact_id, expected_rev, false),
+                        };
                         let (rendered, render_required, rendered_pages, error_codes, safety_warnings) =
-                            self.export_safety_report(artifact_id, expected_rev);
+                            self.export_safety_report(artifact_id, expected_rev, errors);
                         value["export_safety"] = json!({
                             "rendered": rendered,
                             "render_required": render_required,
@@ -1390,8 +1454,8 @@ impl McpServer {
                         if let Ok(scene) = serde_json::from_value::<RenderScene>(scene_val.clone()) {
                             let tracked = lock(&self.last_diagnostics)
                                 .get(artifact_id)
-                                .filter(|(cached_rev, _, _)| rev.is_none() || cached_rev.is_none() || *cached_rev == rev)
-                                .map(|(_, _, diags)| diags.clone())
+                                .filter(|(cached_rev, _, _, _)| rev.is_none() || cached_rev.is_none() || *cached_rev == rev)
+                                .map(|(_, _, diags, _)| diags.clone())
                                 .unwrap_or_default();
                             let metrics = design_quality::scene_metrics(&scene, &tracked);
                             if !metrics.is_empty() {
@@ -2556,7 +2620,9 @@ mod tests {
         ready(&s);
         assert_eq!(run_tool(&s, "workspace_list", json!({}))["isError"], false);
 
-        // WebCode HTML export succeeds in strict_export mode without render_get (no deadlock).
+        // WebCode HTML export succeeds in strict_export mode without render_get (no deadlock). The gate checks the revision first.
+        let clean = |id: &str, revision: u64| -> DltResult<Value> { Ok(json!({"artifact_id": id, "revision": revision, "diagnostics": []})) };
+        fake.answers.lock().unwrap().push_back(clean("web1", 1));
         fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"site.html","sha256":"a".repeat(64)})));
         let web_exp = run_tool(&s, "artifact_export", json!({
             "request_id":"req-web",
@@ -2568,6 +2634,7 @@ mod tests {
         assert_eq!(web_exp["structuredContent"]["export_safety"]["render_required"], false);
 
         // Xlsx export succeeds in strict_export mode without render_get.
+        fake.answers.lock().unwrap().push_back(clean("xl1", 1));
         fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"sheet.pdf","sha256":"b".repeat(64)})));
         let xl_exp = run_tool(&s, "artifact_export", json!({
             "request_id":"req-xl",
@@ -2579,6 +2646,7 @@ mod tests {
         assert_eq!(xl_exp["structuredContent"]["export_safety"]["render_required"], false);
 
         // Canvas still requires render_get and reports rendered_pages once rendered.
+        fake.answers.lock().unwrap().push_back(clean("cv1", 2));
         let blocked = run_tool(&s, "artifact_export", json!({
             "request_id":"req-cv-blocked",
             "options":{"artifact_id":"cv1","expected_revision":2,"format":"png","required_editability":"none","allowed_losses":[]},
@@ -2587,9 +2655,11 @@ mod tests {
         }));
         assert_eq!(blocked["isError"], true);
         assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+        assert_eq!(blocked["structuredContent"]["unresolved_errors"], 0, "only the preview is missing: {blocked}");
 
         fake.answers.lock().unwrap().push_back(Ok(json!({"revision":2,"preview":null})));
         assert_eq!(run_tool(&s, "render_get", json!({"artifact_id":"cv1","expected_revision":2,"page_index":0,"profile":{"dpi":72,"zoom_milli":1000,"quality":"draft"}}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(clean("cv1", 2));
         fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"cv.png","sha256":"c".repeat(64)})));
         let ok = run_tool(&s, "artifact_export", json!({
             "request_id":"req-cv-ok",
@@ -2731,6 +2801,210 @@ mod tests {
             "target_path":"C:\\temp\\cv.png", "overwrite":false
         }));
         assert_eq!(reblocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+    }
+
+    /// A workspace folder for the shared `quality_waivers.json`, removed when the test ends.
+    struct WaiverDir(std::path::PathBuf);
+    impl Drop for WaiverDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    fn waiver_dir(name: &str) -> WaiverDir {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("dlt-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        WaiverDir(dir)
+    }
+
+    /// One strict-export MCP connection over the shared `fake` backend and waiver folder; it has listed canvas `a1` (revision 3).
+    fn strict_connection(fake: &Arc<Fake>, workspace: &WaiverDir) -> McpServer {
+        let backend: Arc<dyn ToolBackend> = fake.clone();
+        let mut server = McpServer::new(backend, Scope::Workspace).with_strict_export(true);
+        server.live_workspace = Some(workspace.0.clone());
+        ready(&server);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"workspace_id":"w","artifacts":[
+            {"id":"a1","kind":"canvas","title":"Poster","revision":3,"engine_id":"e","dirty":false}
+        ]})));
+        assert_eq!(run_tool(&server, "workspace_list", json!({}))["isError"], false);
+        server
+    }
+
+    fn validated(revision: u64, placeholder: bool) -> DltResult<Value> {
+        let diagnostics = if placeholder {
+            json!([{"code":"TEXT_PLACEHOLDER","message":"placeholder","node_id":"n1","blocking":false,"params":{}}])
+        } else {
+            json!([])
+        };
+        Ok(json!({"artifact_id":"a1","revision":revision,"diagnostics":diagnostics}))
+    }
+
+    fn render_revision(server: &McpServer, fake: &Fake, revision: u64) {
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision":revision,"preview":null})));
+        let rendered = run_tool(server, "render_get", json!({"artifact_id":"a1","expected_revision":revision,"page_index":0,"profile":{"dpi":72,"zoom_milli":1000,"quality":"draft"}}));
+        assert_eq!(rendered["isError"], false, "{rendered}");
+    }
+
+    fn export_a1(server: &McpServer, revision: u64, request_id: &str) -> Value {
+        run_tool(server, "artifact_export", json!({
+            "request_id": request_id,
+            "options":{"artifact_id":"a1","expected_revision":revision,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\a1.png", "overwrite":false
+        }))
+    }
+
+    /// The `revision` of every `artifact.validate` the backend received (`None`: the current one).
+    fn validate_calls(fake: &Fake) -> Vec<Option<u64>> {
+        fake.calls.lock().unwrap().iter().filter(|(m, _)| m == "artifact.validate").map(|(_, p)| p["revision"].as_u64()).collect()
+    }
+
+    /// `bugs/strict-export-session.md`: connection B never validated, yet exporting the revision connection A found an error in
+    /// is blocked on both, because B's gate checks that revision itself.
+    #[test]
+    fn strict_export_blocks_the_same_erroring_revision_on_every_connection() {
+        let fake = Arc::new(Fake::default());
+        let dir = waiver_dir("strict-two-connections");
+        let a = strict_connection(&fake, &dir);
+        let b = strict_connection(&fake, &dir);
+        render_revision(&a, &fake, 3);
+        render_revision(&b, &fake, 3);
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        assert_eq!(run_tool(&a, "artifact_validate", json!({"artifact_id":"a1"}))["isError"], false);
+
+        let on_a = export_a1(&a, 3, "req-a");
+        assert_eq!(on_a["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{on_a}");
+        assert_eq!(on_a["structuredContent"]["error_codes"], json!(["TEXT_PLACEHOLDER (n1)"]));
+        assert_eq!(validate_calls(&fake), vec![None], "A reuses its own check of revision 3");
+
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        let on_b = export_a1(&b, 3, "req-b");
+        assert_eq!(on_b["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{on_b}");
+        assert_eq!(on_b["structuredContent"]["error_codes"], json!(["TEXT_PLACEHOLDER (n1)"]));
+        assert_eq!(validate_calls(&fake), vec![None, Some(3)], "B checks exactly the exported revision");
+        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "artifact.export"), "nothing was exported");
+    }
+
+    /// A waiver added or removed on one connection decides the other connection's next strict export.
+    #[test]
+    fn strict_export_follows_waivers_changed_on_another_connection() {
+        let fake = Arc::new(Fake::default());
+        let dir = waiver_dir("strict-shared-waivers");
+        let a = strict_connection(&fake, &dir);
+        let b = strict_connection(&fake, &dir);
+        render_revision(&a, &fake, 3);
+        render_revision(&b, &fake, 3);
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        assert_eq!(run_tool(&a, "artifact_validate", json!({"artifact_id":"a1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        assert_eq!(export_a1(&b, 3, "req-b1")["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+
+        // A waives the defect: B's next export goes through, and so does A's (its cached answer is unwaived).
+        let waive = json!({"action":"add","artifact_id":"a1","rule_code":"TEXT_PLACEHOLDER","target_id":"n1","reason":"user asked for the sample text"});
+        assert_eq!(run_tool(&a, "design_quality_waive", waive.clone())["isError"], false);
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"e".repeat(64)})));
+        let passed_b = export_a1(&b, 3, "req-b2");
+        assert_eq!(passed_b["isError"], false, "A's waiver applies on B: {passed_b}");
+        assert_eq!(passed_b["structuredContent"]["export_safety"]["unresolved_errors"], 0);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"f".repeat(64)})));
+        assert_eq!(export_a1(&a, 3, "req-a1")["isError"], false);
+
+        // B removes it: A's next export is blocked again without a new artifact_validate on A.
+        let remove = json!({"action":"remove","artifact_id":"a1","rule_code":"TEXT_PLACEHOLDER","target_id":"n1"});
+        assert_eq!(run_tool(&b, "design_quality_waive", remove)["isError"], false);
+        let blocked_a = export_a1(&a, 3, "req-a2");
+        assert_eq!(blocked_a["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "B's removal applies on A: {blocked_a}");
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        assert_eq!(export_a1(&b, 3, "req-b3")["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+    }
+
+    /// An old revision and the current one are judged on their own diagnostics, whichever one the connection checked last.
+    #[test]
+    fn strict_export_judges_an_old_revision_and_the_current_one_separately() {
+        let fake = Arc::new(Fake::default());
+        let dir = waiver_dir("strict-revisions");
+        // Old revision 2 is clean, current revision 3 has the defect.
+        let s = strict_connection(&fake, &dir);
+        render_revision(&s, &fake, 2);
+        fake.answers.lock().unwrap().push_back(validated(3, true));
+        assert_eq!(run_tool(&s, "artifact_validate", json!({"artifact_id":"a1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(validated(2, false));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"a".repeat(64)})));
+        let old = export_a1(&s, 2, "req-old");
+        assert_eq!(old["isError"], false, "revision 2 is clean; revision 3's defect does not block it: {old}");
+        assert_eq!(validate_calls(&fake), vec![None, Some(2)]);
+        render_revision(&s, &fake, 3);
+        let current = export_a1(&s, 3, "req-current");
+        assert_eq!(current["structuredContent"]["error_codes"], json!(["TEXT_PLACEHOLDER (n1)"]), "{current}");
+
+        // Old revision 2 has the defect, current revision 3 is clean.
+        let fake = Arc::new(Fake::default());
+        let t = strict_connection(&fake, &dir);
+        render_revision(&t, &fake, 2);
+        fake.answers.lock().unwrap().push_back(validated(3, false));
+        assert_eq!(run_tool(&t, "artifact_validate", json!({"artifact_id":"a1"}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(validated(2, true));
+        let old = export_a1(&t, 2, "req-old");
+        assert_eq!(old["structuredContent"]["error_codes"], json!(["TEXT_PLACEHOLDER (n1)"]), "revision 3's clean check does not pass revision 2: {old}");
+        render_revision(&t, &fake, 3);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"b".repeat(64)})));
+        assert_eq!(export_a1(&t, 3, "req-current")["isError"], false);
+
+    }
+
+    /// A check of the exported revision that answers another revision, fails, or answers no diagnostics blocks the strict
+    /// export: it does not count as zero errors.
+    #[test]
+    fn strict_export_treats_a_failed_check_as_unknown_not_clean() {
+        let fake = Arc::new(Fake::default());
+        let dir = waiver_dir("strict-failed-check");
+        let s = strict_connection(&fake, &dir);
+        render_revision(&s, &fake, 3);
+        let answers = [
+            ("another revision", validated(2, false), "answered revision 2 instead of 3"),
+            ("an error", Err(DltError::new(ErrorCode::RevisionConflict, "revision 3 does not exist yet")), "REVISION_CONFLICT"),
+            ("no diagnostics", Ok(json!({"ok": true})), "answered no diagnostics"),
+        ];
+        for (what, answer, reason) in answers {
+            fake.answers.lock().unwrap().push_back(answer);
+            let blocked = export_a1(&s, 3, "req-check");
+            assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{what}: {blocked}");
+            assert_eq!(blocked["structuredContent"]["rendered"], true, "{what}");
+            let warning = blocked["structuredContent"]["warnings"][0].as_str().unwrap();
+            assert!(warning.contains("quality check of revision 3 failed") && warning.contains(reason), "{what}: {warning}");
+        }
+        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "artifact.export"), "nothing was exported");
+    }
+
+    /// The fix keeps the preview requirement (a clean revision is still refused before render_get) and dry_run (never gated,
+    /// never checked).
+    #[test]
+    fn strict_export_keeps_the_preview_requirement_and_dry_run() {
+        let fake = Arc::new(Fake::default());
+        let dir = waiver_dir("strict-preview");
+        let s = strict_connection(&fake, &dir);
+        fake.answers.lock().unwrap().push_back(validated(3, false));
+        let unrendered = export_a1(&s, 3, "req-unrendered");
+        assert_eq!(unrendered["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{unrendered}");
+        assert_eq!(unrendered["structuredContent"]["rendered"], false);
+        assert_eq!(unrendered["structuredContent"]["unresolved_errors"], 0);
+
+        let before = validate_calls(&fake).len();
+        fake.answers.lock().unwrap().push_back(Ok(json!({"dry_run":true,"artifact_id":"a1","revision":3,"format":"png","mime":"image/png","bytes":10,"editability":"none","losses":[],"diagnostics":[]})));
+        let dry = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-dry", "dry_run": true,
+            "options":{"artifact_id":"a1","expected_revision":3,"format":"png","required_editability":"none","allowed_losses":[]},
+            "target_path":"", "overwrite":false
+        }));
+        assert_eq!(dry["isError"], false, "{dry}");
+        assert_eq!(validate_calls(&fake).len(), before, "dry_run is not checked");
+
+        render_revision(&s, &fake, 3);
+        fake.answers.lock().unwrap().push_back(validated(3, false));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"c".repeat(64)})));
+        let exported = export_a1(&s, 3, "req-rendered");
+        assert_eq!(exported["isError"], false, "{exported}");
+        assert_eq!(exported["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
     }
 
     #[test]

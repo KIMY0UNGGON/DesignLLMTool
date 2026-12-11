@@ -1,0 +1,7 @@
+This crate ships no license text file. Cargo metadata:
+name: objc2-encode
+version: 4.1.0
+license: MIT
+authors: Mads Marquart <mads@marquart.dk>
+repository: https://github.com/madsmtm/objc2
+source: registry+https://github.com/rust-lang/crates.io-index

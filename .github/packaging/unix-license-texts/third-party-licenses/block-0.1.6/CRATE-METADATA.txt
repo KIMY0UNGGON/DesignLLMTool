@@ -1,0 +1,7 @@
+This crate ships no license text file. Cargo metadata:
+name: block
+version: 0.1.6
+license: MIT
+authors: Steven Sheldon
+repository: http://github.com/SSheldon/rust-block
+source: registry+https://github.com/rust-lang/crates.io-index

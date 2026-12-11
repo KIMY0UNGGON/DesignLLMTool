@@ -1,0 +1,7 @@
+This crate ships no license text file. Cargo metadata:
+name: dispatch
+version: 0.2.0
+license: MIT
+authors: Steven Sheldon
+repository: http://github.com/SSheldon/rust-dispatch
+source: registry+https://github.com/rust-lang/crates.io-index
