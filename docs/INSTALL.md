@@ -18,7 +18,7 @@ git clone https://github.com/KIMY0UNGGON/DesignLLMTool.git
 cd DesignLLMTool
 ```
 
-   On Windows, `install.ps1` uses `release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe`; the executable is not in git, so when it is missing the script downloads `DesignLLMTool-0.1.5-mcp-win-x64.zip` and its `.sha256` from the GitHub release `v0.1.5` of the repository the clone came from (`DESIGNLLM_RELEASE_URL` overrides the base URL; a private repository is fetched with a signed-in `gh`), verifies the checksum, refuses paths outside the package folder, and unpacks it there. On macOS and Linux, `install.sh` downloads `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz` and its `.sha256` from the GitHub release (`DESIGNLLM_RELEASE_URL` overrides the base URL), verifies the checksum, and unpacks into `release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/` (falling back to a source build with Rust `1.93.1` into `target/package/...` if the download fails or `--build` is passed). Both scripts take the version (here 0.1.5) from `version` under `[workspace.package]` in `Cargo.toml`, and stop before registering any client when the executable's `--version` output is not `DesignLLMTool <version>`.
+   On Windows, `install.ps1` uses `release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe`; the executable is not in git, so when it is missing the script downloads `DesignLLMTool-0.1.6-mcp-win-x64.zip` and its `.sha256` from the GitHub release `v0.1.6` of the repository the clone came from (`DESIGNLLM_RELEASE_URL` overrides the base URL; a private repository is fetched with a signed-in `gh`), verifies the checksum, refuses paths outside the package folder, and unpacks it there. On macOS and Linux, `install.sh` downloads `DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz` and its `.sha256` from the GitHub release (`DESIGNLLM_RELEASE_URL` overrides the base URL), verifies the checksum, and unpacks into `release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/` (falling back to a source build with Rust `1.93.1` into `target/package/...` if the download fails or `--build` is passed). Both scripts take the version (here 0.1.6) from `version` under `[workspace.package]` in `Cargo.toml`, and stop before registering any client when the executable's `--version` output is not `DesignLLMTool <version>`.
 
 2. Choose a workspace folder (optional):
    - With `-Project "<existing folder>"` / `--project DIR`, the workspace lives in `<folder>\.designllm` and native files save to `<folder>\artifacts`.
@@ -39,7 +39,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
    - `-Client claude|codex|gemini|agy|print` / `--client auto|claude|codex|gemini|agy|print`: target one client or print JSON only.
    - `-Background` / `--background`: run without opening the desktop window.
    - `-DryRun` / `--dry-run`: print commands without making changes.
-   - `--build` (`install.sh` only): build from source into `target/package/DesignLLMTool-0.1.5-mcp-<os>-<arch>/`.
+   - `--build` (`install.sh` only): build from source into `target/package/DesignLLMTool-0.1.6-mcp-<os>-<arch>/`.
 
    Notes:
    - The installer updates earlier executables from this clone when arguments match and preserves entries from other clones or custom settings (`AGY` is checked in `~/.gemini/config/mcp_config.json`).
@@ -64,20 +64,20 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client print
 - **Windows CLI** (use `codex.cmd` in PowerShell so bare `--` is preserved):
 
 ```powershell
-claude mcp add --scope user designllm -- "<repo>\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe" --mcp
-codex.cmd mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe" --mcp
-agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.5-mcp-win-x64\DesignLLMTool.exe" --mcp
+claude mcp add --scope user designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe" --mcp
+codex.cmd mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe" --mcp
+agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 - **macOS / Linux CLI**:
 
 ```bash
-claude mcp add --scope user designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool" --mcp
-codex mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool" --mcp
-agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.5-mcp-<os>-<arch>/DesignLLMTool" --mcp
+claude mcp add --scope user designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool" --mcp
+codex mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool" --mcp
+agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool" --mcp
 ```
 
-- **Manual tarball install (macOS / Linux)**: download `DesignLLMTool-0.1.5-mcp-<os>-<arch>.tar.gz` and `.sha256` from the GitHub release, verify with `shasum -a 256 -c ...`, unpack with `tar -xzf ...`, keep `assets/fonts` next to `DesignLLMTool`, and register `<folder>/DesignLLMTool --mcp`.
+- **Manual tarball install (macOS / Linux)**: download `DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz` and `.sha256` from the GitHub release, verify with `shasum -a 256 -c ...`, unpack with `tar -xzf ...`, keep `assets/fonts` next to `DesignLLMTool`, and register `<folder>/DesignLLMTool --mcp`.
 
 ### Codex CLI tool approval
 
