@@ -1742,7 +1742,10 @@ mod tests {
             let started = std::time::Instant::now();
             run();
             let elapsed = started.elapsed();
-            assert!(elapsed < std::time::Duration::from_secs(1), "{label}: {} bytes took {elapsed:?}", input.len());
+            // A wall-clock bound on an unoptimized test build: the macOS Intel CI runner took 1.19 s and 2.21 s for one
+            // call on the v0.1.7 tag build, so 1 s failed there. 5 s still catches a scan that grows with the square of the
+            // input (not measured on this input).
+            assert!(elapsed < std::time::Duration::from_secs(5), "{label}: {} bytes took {elapsed:?}", input.len());
         };
         for input in &inputs {
             assert!(input.len() >= 200_000);
