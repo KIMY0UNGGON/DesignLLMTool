@@ -71,7 +71,7 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 - `Slides` 아티팩트를 작업할 때 아티팩트 연동 가이드와 `slides` MCP 프롬프트에는 `slides` 페이지 뒤에 `slides-planning`, `slides-layouts`, `slides-styles` 세 페이지가 포함됩니다. 각 페이지는 같은 토픽 이름의 `design_guide`로 단독 열람할 수 있으며, 작업 순서는 계획, 스타일 선택, 이름 붙은 레이아웃으로 제작, 검토입니다.
 - `slides-planning`: 브리프(목적, 청중, 환경, 길이)를 작성하고 환경에 따라 밀도를 맞춥니다(발표자 주도: 슬라이드당 1~3개 요점 및 발표자 노트에 구술 내용 작성, 읽기 우선: 최대 5개 요점). 스토리라인 모드는 Pyramid(Minto: 한 문장 지배 생각, 상황-전개-질문-답변, 3~4개의 상호 배타적 그룹), Academic(시간 배분표가 포함된 발표 구조, 예: 10분은 8~10장), Narrative 중 하나를 사용합니다. 제작 전 한 문장 액션 타이틀(최대 약 12단어)로 고스트 덱 아웃라인을 작성하고 10장을 초과할 경우 사용자에게 확인받으며, 슬라이드당 도표 1개, 약 40단어, 12 pt 출처 표기를 지키고 수치를 임의로 만들지 않습니다.
 - `slides-layouts`: 960 × 540 pt 그리드(48 pt 여백, 24 pt 간격의 50 pt 12열), 타이포그래피 스케일(액션 타이틀 28 pt, 본문 20 pt, 12 pt 미만 금지), pt 좌표로 정의된 16개 이름 붙은 레이아웃 `L01`부터 `L16`까지(표지, 섹션 구분, 핵심 요점 포함 도표, 2단, 숫자 스트립, 프로세스, 2×2 매트릭스, 텍스트와 가는 선으로 그린 표, 참고문헌 등)를 사용합니다. 리듬 규칙으로 같은 레이아웃을 3회 연속 사용하지 않고, 8장 이상 덱에서는 최소 5개 레이아웃을 사용하며, 어두운 배경은 표지, 섹션 구분, 마무리 슬라이드에만 사용하고, 본문 영역의 최소 30 %를 비워 둡니다.
-- `slides-styles`: 각각 `set_theme` 패치가 있는 7가지 스타일 프리셋(`plain-report`, `academic-clean`(Okabe-Ito 시리즈), `swiss-grid`, `signal-block`, `editorial`, `field-earth`, 어두운 테마인 `ink-stage`)을 제공하며, 사용자 브랜드나 참조 색상이 있으면 프리셋을 대체합니다. 에이전트는 세 가지 방향(절제된 스타일, 더 대담한 스타일, 주제 적합 또는 대비 스타일)을 제안으로 제시하고(`set_theme`와 인덱스 0의 `insert_page` 표지로 `proposal_create`, `page_index` 0으로 `proposal_preview`를 호출해 같은 응답의 미리보기 이미지 확인), 사용자가 선택한 안을 `proposal_apply`로 적용합니다.
+- `slides-styles`: 각각 `set_theme` 패치가 있는 7가지 스타일 프리셋(`plain-report`, `academic-clean`(Okabe-Ito 시리즈), `swiss-grid`, `signal-block`, `editorial`, `field-earth`, 어두운 테마인 `ink-stage`)을 제공하며, 사용자 브랜드나 참조 색상이 있으면 프리셋을 대체합니다. 에이전트는 가장 알맞은 방향을 `set_theme`로 바로 적용합니다. 사용자가 비교를 요청하면 방향마다 실제 내용의 표지를 앞쪽에 넣고(`insert_page`), 사용자가 창에서 고른 뒤 나머지 표지를 `remove_page`로 지웁니다.
 - `slides` 가이드는 엔진 제약을 명시합니다. 노드 종류는 `text`, `rectangle`, `ellipse`, `line`, `path`, `image`이며, 새 도형은 기본값이 흰색 채우기와 회색 윤곽선이므로 텍스트 상자에는 `fill` `"none"`, `stroke` `"none"`, `stroke_width` 0이 필요합니다. 차트는 `figure_render_link`를 통해 `Figure`를 이미지 노드로 배치하거나 사각형으로 그립니다.
 - 새 `design_guide` 토픽 `slides-example`은 `plain-report` 스타일의 3장짜리 덱(표지, 막대 차트 결과 슬라이드, 결론)을 한 번의 `changes_apply` 연산(`set_theme` 1회와 `insert_page` 3회)으로 반환하며, 포함된 수치는 형식 예시용 샘플입니다.
 - 출처: 이 페이지들은 오픈소스 프레젠테이션 스킬인 academic-pptx-skill (MIT), minto (MIT), frontend-slides (MIT), high-quality-slides (MIT), anti-ai-slop (MIT), guizang-ppt-skill (AGPL-3.0; 레이아웃 아이디어만 참고했으며 텍스트나 코드는 복사하지 않음)의 모범 사례를 자체 문장으로 재구성한 것입니다.
@@ -122,7 +122,7 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
 
-   `install.ps1`은 `release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe`를 사용합니다. 이 파일이 없으면 클론의 원본 저장소 GitHub 릴리스 `v0.1.6`에서 `DesignLLMTool-0.1.6-mcp-win-x64.zip`을 내려받아(`DESIGNLLM_RELEASE_URL`로 다운로드 폴더 변경 가능, 비공개 저장소는 로그인된 `gh`로 받음) `.sha256` 파일로 검사하고, 패키지 폴더 밖 경로를 거부한 뒤 그 폴더에 풉니다. 그다음 정상 실행 여부를 확인한 뒤, `Claude Code`, `Codex CLI`, `AGY` 중 설치되어 있는 모든 클라이언트에 `designllm` MCP 서버를 등록합니다. 요청된 등록에 실패하면 종료 코드 `1`로 종료합니다.
+   `install.ps1`은 `release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe`를 사용합니다. 이 파일이 없으면 클론의 원본 저장소 GitHub 릴리스 `v0.1.7`에서 `DesignLLMTool-0.1.7-mcp-win-x64.zip`을 내려받아(`DESIGNLLM_RELEASE_URL`로 다운로드 폴더 변경 가능, 비공개 저장소는 로그인된 `gh`로 받음) `.sha256` 파일로 검사하고, 패키지 폴더 밖 경로를 거부한 뒤 그 폴더에 풉니다. 그다음 정상 실행 여부를 확인한 뒤, `Claude Code`, `Codex CLI`, `AGY` 중 설치되어 있는 모든 클라이언트에 `designllm` MCP 서버를 등록합니다. 요청된 등록에 실패하면 종료 코드 `1`로 종료합니다.
 
    macOS 및 Linux(`install.sh`):
 
@@ -130,7 +130,7 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
    ./install.sh
    ```
 
-   `install.sh`는 Rust 없이 동작합니다. 복제한 폴더에 `release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool`(`<os>`는 `macos` 또는 `linux`, `<arch>`는 `x64` 또는 `arm64`)이 없으면 GitHub 릴리스 [`v0.1.6`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.6)에서 해당 플랫폼의 `DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz`를 `curl` 또는 `wget`으로 내려받고 `DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz.sha256` 파일로 검사한 뒤, 패키지 폴더 바깥의 파일이 포함된 아카이브는 거부하고 `release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/`에 압축을 풉니다(내려받은 폴더는 git에서 무시되며 이후 실행 시에는 다시 내려받지 않고 재사용합니다. `DESIGNLLM_RELEASE_URL`로 다운로드 폴더 URL을 바꿀 수 있으며 기본값은 `https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>`이고 `<version>`은 `Cargo.toml`의 버전입니다). 다운로드에 실패한 경우(네트워크 없음, 해당 버전의 릴리스 없음, 체크섬 불일치) 또는 `--build`를 지정한 경우에만 이전처럼 Rust `1.93.1`(`rustup`이 있으면 이를 사용하고, 없으면 `PATH`의 `cargo` 사용)로 소스에서 빌드하여 `target/package/DesignLLMTool-0.1.6-mcp-<os>-<arch>/`에 생성합니다(`--client print`에서는 다운로드 실패 시 빌드하는 대신 빌드 안내를 출력합니다). 정상 실행 여부를 확인한 뒤 `Claude Code`, `Codex CLI`, `AGY` 중 설치되어 있는 모든 클라이언트에 `designllm` MCP 서버를 등록하며, 요청된 등록에 실패하면 종료 코드 `1`로 종료합니다. `DISPLAY`나 `WAYLAND_DISPLAY`가 없는 Linux 환경에서는 `--background`를 사용하라는 경고를 표시합니다.
+   `install.sh`는 Rust 없이 동작합니다. 복제한 폴더에 `release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool`(`<os>`는 `macos` 또는 `linux`, `<arch>`는 `x64` 또는 `arm64`)이 없으면 GitHub 릴리스 [`v0.1.7`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.7)에서 해당 플랫폼의 `DesignLLMTool-0.1.7-mcp-<os>-<arch>.tar.gz`를 `curl` 또는 `wget`으로 내려받고 `DesignLLMTool-0.1.7-mcp-<os>-<arch>.tar.gz.sha256` 파일로 검사한 뒤, 패키지 폴더 바깥의 파일이 포함된 아카이브는 거부하고 `release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/`에 압축을 풉니다(내려받은 폴더는 git에서 무시되며 이후 실행 시에는 다시 내려받지 않고 재사용합니다. `DESIGNLLM_RELEASE_URL`로 다운로드 폴더 URL을 바꿀 수 있으며 기본값은 `https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>`이고 `<version>`은 `Cargo.toml`의 버전입니다). 다운로드에 실패한 경우(네트워크 없음, 해당 버전의 릴리스 없음, 체크섬 불일치) 또는 `--build`를 지정한 경우에만 이전처럼 Rust `1.93.1`(`rustup`이 있으면 이를 사용하고, 없으면 `PATH`의 `cargo` 사용)로 소스에서 빌드하여 `target/package/DesignLLMTool-0.1.7-mcp-<os>-<arch>/`에 생성합니다(`--client print`에서는 다운로드 실패 시 빌드하는 대신 빌드 안내를 출력합니다). 정상 실행 여부를 확인한 뒤 `Claude Code`, `Codex CLI`, `AGY` 중 설치되어 있는 모든 클라이언트에 `designllm` MCP 서버를 등록하며, 요청된 등록에 실패하면 종료 코드 `1`로 종료합니다. `DISPLAY`나 `WAYLAND_DISPLAY`가 없는 Linux 환경에서는 `--background`를 사용하라는 경고를 표시합니다.
 
 3. AI 클라이언트를 다시 시작하고 `design_guide` 도구를 호출하도록 요청합니다.
 
@@ -153,7 +153,7 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 | `-Client claude\|codex\|gemini\|agy\|print` | `--client auto\|claude\|codex\|gemini\|agy\|print` | 클라이언트 하나만 등록하거나 설정만 출력합니다. |
 | `-Background` | `--background` | 창을 열지 않고 도구를 실행합니다. |
 | `-DryRun` | `--dry-run` | 아무것도 실행하거나 변경하지 않고 명령어만 출력합니다(`--dry-run`은 아무것도 내려받지 않습니다). |
-| — | `--build` | 내려받거나 `release/` 아래의 패키지 바이너리를 재사용하는 대신 소스에서 `target/package/DesignLLMTool-0.1.6-mcp-<os>-<arch>/`로 빌드합니다. |
+| — | `--build` | 내려받거나 `release/` 아래의 패키지 바이너리를 재사용하는 대신 소스에서 `target/package/DesignLLMTool-0.1.7-mcp-<os>-<arch>/`로 빌드합니다. |
 
 ### 클라이언트 설정 개요
 
@@ -188,19 +188,19 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 Claude Code:
 
 ```powershell
-claude mcp add --scope user designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe" --mcp
+claude mcp add --scope user designllm -- "<repo>\release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 Codex CLI(PowerShell에서 `codex.ps1`을 실행하면 단독 `--`가 누락되므로 `codex.cmd`를 입력합니다):
 
 ```powershell
-codex.cmd mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe" --mcp
+codex.cmd mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 AGY:
 
 ```powershell
-agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe" --mcp
+agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe" --mcp
 ```
 
 `Gemini CLI`(`%USERPROFILE%\.gemini\settings.json`), `Claude Desktop`, `Cursor`(`mcpServers` JSON):
@@ -209,7 +209,7 @@ agy mcp add designllm -- "<repo>\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignL
 {
   "mcpServers": {
     "designllm": {
-      "command": "<repo>\\release\\DesignLLMTool-0.1.6-mcp-win-x64\\DesignLLMTool.exe",
+      "command": "<repo>\\release\\DesignLLMTool-0.1.7-mcp-win-x64\\DesignLLMTool.exe",
       "args": ["--mcp"]
     }
   }
@@ -223,7 +223,7 @@ VS Code(`.vscode/mcp.json`):
   "servers": {
     "designllm": {
       "type": "stdio",
-      "command": "<repo>\\release\\DesignLLMTool-0.1.6-mcp-win-x64\\DesignLLMTool.exe",
+      "command": "<repo>\\release\\DesignLLMTool-0.1.7-mcp-win-x64\\DesignLLMTool.exe",
       "args": ["--mcp"]
     }
   }
@@ -232,16 +232,16 @@ VS Code(`.vscode/mcp.json`):
 
 **macOS 및 Linux**(`<os>`는 `macos` 또는 `linux`, `<arch>`는 `x64` 또는 `arm64`):
 
-아래 경로는 `install.sh`가 내려받아 푸는 폴더인 `<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool`을 가리킵니다. 소스 빌드는 `<repo>/target/package/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool`에 생성됩니다.
+아래 경로는 `install.sh`가 내려받아 푸는 폴더인 `<repo>/release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool`을 가리킵니다. 소스 빌드는 `<repo>/target/package/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool`에 생성됩니다.
 
-`install.sh` 없이 수동으로 설치하려면 GitHub 릴리스 [`v0.1.6`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.6)에서 `DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz`와 `DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz.sha256`을 내려받아 체크섬을 검증하고(`shasum -a 256 -c DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz.sha256`), 압축을 푼 뒤(`tar -xzf DesignLLMTool-0.1.6-mcp-<os>-<arch>.tar.gz`) `<folder>/DesignLLMTool --mcp`를 클라이언트에 등록합니다. 아카이브에는 `DesignLLMTool-0.1.6-mcp-<os>-<arch>/` 폴더 안에 `DesignLLMTool`, `assets/fonts`, `THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`가 들어 있으며, 실행 파일은 같은 위치의 `assets/fonts`가 필요하므로 압축을 푼 폴더 구성을 그대로 유지해야 합니다. macOS에서 웹 브라우저로 내려받은 경우에는 실행 전에 `xattr -d com.apple.quarantine DesignLLMTool`을 실행합니다.
+`install.sh` 없이 수동으로 설치하려면 GitHub 릴리스 [`v0.1.7`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.7)에서 `DesignLLMTool-0.1.7-mcp-<os>-<arch>.tar.gz`와 `DesignLLMTool-0.1.7-mcp-<os>-<arch>.tar.gz.sha256`을 내려받아 체크섬을 검증하고(`shasum -a 256 -c DesignLLMTool-0.1.7-mcp-<os>-<arch>.tar.gz.sha256`), 압축을 푼 뒤(`tar -xzf DesignLLMTool-0.1.7-mcp-<os>-<arch>.tar.gz`) `<folder>/DesignLLMTool --mcp`를 클라이언트에 등록합니다. 아카이브에는 `DesignLLMTool-0.1.7-mcp-<os>-<arch>/` 폴더 안에 `DesignLLMTool`, `assets/fonts`, `THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`가 들어 있으며, 실행 파일은 같은 위치의 `assets/fonts`가 필요하므로 압축을 푼 폴더 구성을 그대로 유지해야 합니다. macOS에서 웹 브라우저로 내려받은 경우에는 실행 전에 `xattr -d com.apple.quarantine DesignLLMTool`을 실행합니다.
 
 Claude Code, Codex CLI(`codex.cmd` 불필요), AGY:
 
 ```bash
-claude mcp add --scope user designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool" --mcp
-codex mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool" --mcp
-agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool" --mcp
+claude mcp add --scope user designllm -- "<repo>/release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool" --mcp
+codex mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool" --mcp
+agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool" --mcp
 ```
 
 `Gemini CLI`(`~/.gemini/settings.json`), `Claude Desktop`, `Cursor`(`mcpServers` JSON):
@@ -250,7 +250,7 @@ agy mcp add designllm -- "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/Des
 {
   "mcpServers": {
     "designllm": {
-      "command": "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool",
+      "command": "<repo>/release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool",
       "args": ["--mcp"]
     }
   }
@@ -264,7 +264,7 @@ VS Code(`.vscode/mcp.json`):
   "servers": {
     "designllm": {
       "type": "stdio",
-      "command": "<repo>/release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool",
+      "command": "<repo>/release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool",
       "args": ["--mcp"]
     }
   }
@@ -304,15 +304,15 @@ AI 없이 앱을 사용하려면 앱을 직접 실행하거나 프로젝트 폴�
 Windows:
 
 ```powershell
-.\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe
-.\release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe --project "<existing folder>"
+.\release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe
+.\release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe --project "<existing folder>"
 ```
 
 macOS 및 Linux(소스 빌드의 경우 `release` 대신 `target/package`를 사용합니다):
 
 ```bash
-./release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool
-./release/DesignLLMTool-0.1.6-mcp-<os>-<arch>/DesignLLMTool --project "<existing folder>"
+./release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool
+./release/DesignLLMTool-0.1.7-mcp-<os>-<arch>/DesignLLMTool --project "<existing folder>"
 ```
 
 - **인터페이스 언어 전환**: 홈 화면에서 작업 공간 메뉴(왼쪽 위 작업 공간 이름)를 열고 `한국어` 또는 `English`를 선택합니다. 설정은 즉시 적용되며 작업 공간의 `.gui\settings.json`에 저장됩니다.
@@ -326,10 +326,10 @@ cargo +1.93.1 build --release -p designllm-application
 cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-canvas -p designllm-runtimes
 ```
 
-릴리스 빌드는 Windows에서 `target\release\DesignLLMTool.exe`를 생성하며(패키지된 빌드를 업데이트하려면 `release\DesignLLMTool-0.1.6-mcp-win-x64\DesignLLMTool.exe`에 덮어씁니다), macOS 및 Linux에서는 `target/release/DesignLLMTool`을 생성합니다. 이 실행 파일은 같은 디렉터리에 `assets/fonts`가 필요합니다(`install.sh --build` 또는 다운로드 실패 시 `install.sh`가 `target/package/DesignLLMTool-0.1.6-mcp-<os>-<arch>/` 구성을 생성합니다).
+릴리스 빌드는 Windows에서 `target\release\DesignLLMTool.exe`를 생성하며(패키지된 빌드를 업데이트하려면 `release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe`에 덮어씁니다), macOS 및 Linux에서는 `target/release/DesignLLMTool`을 생성합니다. 이 실행 파일은 같은 디렉터리에 `assets/fonts`가 필요합니다(`install.sh --build` 또는 다운로드 실패 시 `install.sh`가 `target/package/DesignLLMTool-0.1.7-mcp-<os>-<arch>/` 구성을 생성합니다).
 
 GitHub Actions 워크플로(`.github/workflows/build.yml`)는 Windows, macOS(`arm64` 및 `x64`), Linux(`x64` 및 `arm64`)에서 빌드와 테스트를 수행하고, 모든 빌드마다 각 `DesignLLMTool-<version>-mcp-<platform>.tar.gz` 패키지 옆에 `.sha256` 파일을 작성하고 두 파일을 모두 워크플로 아티팩트로 업로드하며, `v*` 태그를 푸시할 때는 두 파일을 GitHub 릴리스에 첨부합니다. `.github/workflows/install-check.yml` 워크플로(수동 실행 또는 릴리스 게시 시 실행)는 macOS(`arm64`, `x64`)와 Linux(`x64`, `arm64`)의 새 클론에서 `PATH`로부터 `cargo`와 `rustup`을 제거한 상태로 `install.sh`가 릴리스 패키지의 압축을 풀고 빌드는 수행하지 않았는지 확인한 뒤 `DESIGNLLM_NO_UPDATE_CHECK=1`로 MCP 세션을 실행합니다.
 
 ## 라이선스
 
-서드파티 라이선스와 고지 사항은 `release\DesignLLMTool-0.1.6-mcp-win-x64\THIRD_PARTY_LICENSES.txt` 및 `release\DesignLLMTool-0.1.6-mcp-win-x64\THIRD_PARTY_NOTICES.txt`에 있습니다. Pretendard 글꼴은 SIL Open Font License(`assets\fonts\OFL-Pretendard.txt`)를 따릅니다.
+서드파티 라이선스와 고지 사항은 `release\DesignLLMTool-0.1.7-mcp-win-x64\THIRD_PARTY_LICENSES.txt` 및 `release\DesignLLMTool-0.1.7-mcp-win-x64\THIRD_PARTY_NOTICES.txt`에 있습니다. Pretendard 글꼴은 SIL Open Font License(`assets\fonts\OFL-Pretendard.txt`)를 따릅니다.

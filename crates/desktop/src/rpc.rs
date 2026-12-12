@@ -88,7 +88,6 @@ const METHOD_TRAITS: &[(&str, u8)] = &[
     ("history.undo", CHANGE),
     ("history.redo", CHANGE),
     ("history.undo_change", CHANGE),
-    ("proposal.apply", CHANGE),
     ("design_system.publish", CHANGE),
     ("design_system.set", CHANGE),
     ("figure.dataset.edit", WRITES | COMMIT | UI_RUN | SHOWN),
@@ -424,20 +423,20 @@ mod tests {
         };
         let set = |methods: &[&'static str]| methods.iter().copied().collect::<std::collections::BTreeSet<_>>();
         assert_eq!(with(|t| t.window_commit), set(&["artifact.create", "changes.apply", "design_themes.apply", "design_system.publish",
-            "design_system.set", "figure.dataset.edit", "proposal.apply", "history.undo", "history.redo", "history.undo_change", "job.start"]));
+            "design_system.set", "figure.dataset.edit", "history.undo", "history.redo", "history.undo_change", "job.start"]));
         assert_eq!(with(|t| t.competing), set(&["changes.apply", "design_themes.apply", "history.undo", "history.redo",
-            "history.undo_change", "job.start", "job.resume", "design_system.publish", "design_system.set", "proposal.apply"]));
+            "history.undo_change", "job.start", "job.resume", "design_system.publish", "design_system.set"]));
         assert_eq!(with(|t| t.ui_run), set(&["changes.apply", "design_themes.apply", "history.undo", "history.redo",
-            "history.undo_change", "proposal.apply", "figure.dataset.edit", "design_system.list", "design_system.publish", "design_system.set"]));
+            "history.undo_change", "figure.dataset.edit", "design_system.list", "design_system.publish", "design_system.set"]));
         assert_eq!(with(|t| t.scoped), set(&["context.read", "artifact.inspect", "render.get", "render.hit_test", "view.transform.set",
-            "selection.set", "changes.apply", "design_themes.apply", "proposal.apply", "history.undo", "history.redo", "history.undo_change",
+            "selection.set", "changes.apply", "design_themes.apply", "history.undo", "history.redo", "history.undo_change",
             "design_system.publish", "design_system.set", "artifact.save", "artifact.export", "job.start", "job.get", "job.cancel",
             "job.resume", "targets.reserve", "targets.list", "web.materialize", "figure.dataset.edit", "asset.import", "asset.lookup",
             "source.import_csv", "source.extract_pdf"]));
         assert_eq!(with(MethodTraits::job_scoped), set(&["job.get", "job.cancel", "job.resume"]));
         // Agent follow's list of user writes, and the theme apply it lacked: that writes a revision like the others.
         assert_eq!(with(|t| t.writes_revision), set(&["changes.apply", "history.undo", "history.redo", "history.undo_change",
-            "figure.dataset.edit", "proposal.apply", "design_system.publish", "design_system.set", "design_themes.apply"]));
+            "figure.dataset.edit", "design_system.publish", "design_system.set", "design_themes.apply"]));
         assert_eq!(with(|t| t.interactive), set(&["render.hit_test", "view.transform.set", "selection.set"]));
         assert_eq!(with(|t| t.overtakable), set(&["render.get", "context.read", "artifact.inspect", "artifact.validate",
             "workspace.list", "events.poll", "ui.state.publish", "asset.lookup"]));

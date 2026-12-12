@@ -14,8 +14,7 @@
 //!   to the bridge named in its config and never calls a model. The script is the line `SCRIPT: name`. It first
 //!   prints `PROMPT <line>`, the prompt's `Target node ids:` line, so a test can see the nodes it was given.
 //!   Job identity (job id, attempt id, artifact id, base revision, allowed intents) is read from the host's
-//!   preamble, the same text a real agent receives. `set-text` always calls changes_apply; `set-text-as-told`
-//!   follows the prompt's delivery rule and calls proposal_create for a proposal job.
+//!   preamble, the same text a real agent receives. `set-text` calls changes_apply.
 //! - `--version`, `--help`, `--print ...`: a fake Claude Code for `DESIGNLLM_CLAUDE_PATH`. `--help` lists every
 //!   flag the adapter requires and the effort list. `--print` records start and end in the file named by
 //!   `DESIGNLLM_FAKE_CLAUDE_LOG`, holds for `DESIGNLLM_FAKE_CLAUDE_HOLD_MS`, prints a stream-json init line
@@ -538,20 +537,6 @@ fn run_mock_agent(args: &Args) -> i32 {
             let operations = json!([{"op": "set_text", "node_id": node, "text": text}]);
             let set = change_set(&facts, &workspace_id, operations, &["content"]);
             let result = peer.call_tool("changes_apply", set);
-            println!("RESULT {result}");
-            0
-        }
-        "set-text-as-told" => {
-            // Follows the prompt's delivery rule: a proposal job sends the change with proposal_create, not changes_apply.
-            let proposal = prompt.lines().any(|l| l.starts_with("- This job delivers a proposal") && l.contains("then proposal_create"));
-            let tool = if proposal { "proposal_create" } else { "changes_apply" };
-            let listed = peer.call_tool("workspace_list", json!({}));
-            let workspace_id = listed["structuredContent"]["workspace_id"].as_str().unwrap_or("").to_string();
-            let operations = json!([{"op": "set_text", "node_id": node, "text": text}]);
-            let set = change_set(&facts, &workspace_id, operations, &["content"]);
-            let arguments = if proposal { json!({"change_set": set}) } else { set };
-            println!("TOOL {tool}");
-            let result = peer.call_tool(tool, arguments);
             println!("RESULT {result}");
             0
         }

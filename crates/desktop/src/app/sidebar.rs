@@ -1472,7 +1472,6 @@ impl DesktopApp {
                 self.invoke_ui("ai.toggle_intent", args);
             }
         });
-        self.draw_proposals(ui, palette);
         // The runner stays as it is while a job runs or its evidence is imported; the request control shows why it waits.
         let wait = self.ai_job_wait();
         let block = self.ai_request_block(&self.ai_prompt);

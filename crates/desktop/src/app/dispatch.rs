@@ -1620,7 +1620,6 @@ impl DesktopApp {
                 }
                 Ok(())
             }
-            "ai.deliver_as" | "proposal.select" | "proposal.discard" | "proposal.apply" => self.proposal_command(id, args),
             "figure.output_profile" => self.apply_figure_output_profile(args),
             // Files.
             "file.save" => {

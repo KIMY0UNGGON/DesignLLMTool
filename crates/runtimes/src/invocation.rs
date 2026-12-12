@@ -11,7 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-use designllm_contracts::{ArtifactKind, DeliverAs, DltError, DltResult, ErrorCode, JobRef, JobStartRequest};
+use designllm_contracts::{ArtifactKind, DltError, DltResult, ErrorCode, JobRef, JobStartRequest};
 use serde_json::json;
 
 use crate::detect::{EnvChange, RuntimeInfo, RuntimeKind};
@@ -115,16 +115,8 @@ pub fn prompt_text(spec: &LaunchSpec) -> String {
     } else {
         format!("{}. Change only these nodes.", request.target_ids.join(", "))
     };
-    // A proposal job's changes.apply is refused by core (deliver_as); it hands its change to the user as a proposal.
-    let proposal = request.deliver_as == Some(DeliverAs::Proposal);
-    let delivery = if proposal {
-        // proposal_create keeps a refused change set as a rejected or conflict proposal that the user sees, so a proposal job
-        // validates first (bug 13 review); the direct-apply default of the guides does not apply to it.
-        format!("- This job delivers a proposal that the user previews and applies. Use the MCP tools of server \"{MCP_SERVER_NAME}\": changes_validate, then proposal_create with the same ChangeSet (proposal_create keeps a refused change set as a rejected or conflict proposal that the user sees, so validate first). Never call changes_apply; it is refused for this job. Where a line below or a guide says changes_apply, send that ChangeSet through changes_validate, then proposal_create instead. For themes call design_themes_apply with dry_run true and pass its returned change_set, including operations, to proposal_create.")
-    } else {
-        // changes.apply runs the same checks as changes.validate at the moment it commits, and applies all operations or none.
-        format!("- Change the artifact only through the MCP tools of server \"{MCP_SERVER_NAME}\". Send each edit once with changes_apply: it checks the base revision, the intents and every operation, and applies all of them or none. Call changes_validate only when the user asks for a check without changes; then stop after changes_validate and do not call changes_apply. When the user wants to approve the change before it is written, deliver it with proposal_create instead of changes_apply.")
-    };
+    // changes.apply runs the same checks as changes.validate at the moment it commits, and applies all operations or none.
+    let delivery = format!("- Change the artifact only through the MCP tools of server \"{MCP_SERVER_NAME}\". Send each edit once with changes_apply: it checks the base revision, the intents and every operation, and applies all of them or none, and the DesignLLMTool window shows each applied change as it lands. Call changes_validate only when the user asks for a check without changes; then stop after changes_validate and do not call changes_apply.");
     // Which reads the first change needs (bug 12): the target nodes alone for their own text or cell values, the whole artifact
     // otherwise. A node's answer carries its own style but not the design tokens, token bindings or named styles.
     let first_read = if request.target_ids.is_empty() {
@@ -132,25 +124,14 @@ pub fn prompt_text(spec: &LaunchSpec) -> String {
     } else {
         "Before the first change, read what the request needs. When it only changes the text of the target nodes or the values of target cells, call artifact_inspect once with node_ids set to all of them. When it changes a colour, size or other style value, design tokens or bindings, or anything outside those nodes' own text, call artifact_inspect without node_ids (with node_ids it returns those nodes with their own style, but not the design tokens, token bindings or named styles that decide which value to use). The allowed intents do not tell these cases apart (inserting a page is content too); decide from the request. Reading more never widens what you may change. If a target node id is not found, call artifact_inspect without node_ids to check the current revision, change no other node in its place, and report the missing id in your progress text."
     };
-    // The check after editing (bug 15 and its review): WebCode, XLSX and XLSM have no page layout, so render_get and
-    // proposal_preview refuse them; a job has no artifact_export; a proposal leaves the artifact unchanged, so a proposal job
-    // checks its proposal instead of the artifact.
-    let pages = !matches!(spec.artifact_kind, ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm);
-    let after_editing = match (proposal, spec.artifact_kind) {
-        (true, _) if pages => "After proposal_create, call proposal_get to confirm the proposal's status and diagnostics, and proposal_preview on the changed pages (it returns the image); the artifact stays unchanged until the user applies the proposal, so artifact_validate and render_get would show the old revision",
-        (true, _) => "After proposal_create, call proposal_get to confirm the proposal's status and diagnostics and read its change set; the artifact stays unchanged until the user applies the proposal, and this format has no pages, so do not call render_get or proposal_preview",
-        (false, ArtifactKind::Xlsx | ArtifactKind::Xlsm) => "After editing, call artifact_validate and read the edited cells back with artifact_inspect (node_ids such as 1!B2 or a range such as 1!A1:C9); a workbook has no pages, so do not call render_get",
-        (false, ArtifactKind::WebCode) => "After editing, call artifact_validate and check the edited text in the source (artifact_inspect with node_ids set to the file paths); a web project has no pages, so do not call render_get",
-        (false, _) => "After editing, call artifact_validate and render_get on the changed pages",
+    // The check after editing (bug 15 and its review): WebCode, XLSX and XLSM have no page layout, so render_get refuses them;
+    // a job has no artifact_export.
+    let after_editing = match spec.artifact_kind {
+        ArtifactKind::Xlsx | ArtifactKind::Xlsm => "After editing, call artifact_validate and read the edited cells back with artifact_inspect (node_ids such as 1!B2 or a range such as 1!A1:C9); a workbook has no pages, so do not call render_get",
+        ArtifactKind::WebCode => "After editing, call artifact_validate and check the edited text in the source (artifact_inspect with node_ids set to the file paths); a web project has no pages, so do not call render_get",
+        _ => "After editing, call artifact_validate and render_get on the changed pages",
     };
-    let slides_line = format!(
-        "- Slides: no design rule can be read yet. To apply a chosen design guide, use the op set_theme for colors and fonts. When artifact_inspect shows slides that already hold content, keep the deck's theme, layouts, page count and order and change only what the request asks; do not plan a new deck, add a cover or make style previews for it, and for a restyle the request asks for change the look with set_theme only (no insert_page) and rebuild nothing. New work: no templates exist; add nodes of kind \"text\", \"rectangle\", \"ellipse\", \"line\" or \"path\" with the op add_node (sent with changes_apply). For a new or empty deck, plan it before the first slide (brief, storyline, an outline of one-sentence action titles), choose one style direction that fits the mode and state it in your progress text, and build every slide from a named layout; design_guide topics slides-planning, slides-styles and slides-layouts carry those rules. {}",
-        if proposal {
-            "Make three style previews only when the request asks to compare looks, each as its own proposal."
-        } else {
-            "This job applies its changes directly, so make no style previews: choose one direction."
-        }
-    );
+    let slides_line = "- Slides: no design rule can be read yet. To apply a chosen design guide, use the op set_theme for colors and fonts. When artifact_inspect shows slides that already hold content, keep the deck's theme, layouts, page count and order and change only what the request asks; do not plan a new deck, add a cover or try other looks for it, and for a restyle the request asks for change the look with set_theme only (no insert_page) and rebuild nothing. New work: no templates exist; add nodes of kind \"text\", \"rectangle\", \"ellipse\", \"line\" or \"path\" with the op add_node (sent with changes_apply). For a new or empty deck, plan it before the first slide (brief, storyline, an outline of one-sentence action titles), choose one style direction that fits the mode and state it in your progress text, and build every slide from a named layout; design_guide topics slides-planning, slides-styles and slides-layouts carry those rules. This job applies its changes directly, so choose one direction; only when the request asks to compare looks, add one real-content cover per direction at the front of the deck (insert_page) and leave the pick to the user.";
     let kind_line = match spec.artifact_kind {
         ArtifactKind::Canvas => "- Canvas: the body from artifact_inspect holds the design tokens and their bindings; use the existing tokens for the values they define and do not replace a bound value with a literal one. To apply a chosen design guide, use the op put_token for colors and fonts, binding tokens to nodes. New work: call templates_list, then templates_preview for a template of kind canvas to see its layout, and use a template only when its structure fits the user's content; take every link destination, price and feature section from what the user provided, and add none to fill the page (the tabs and buttons an app template draws are part of its layout and stay). Add nodes of kind \"text\", \"rectangle\", \"ellipse\", \"line\" or \"path\" with the op add_node (sent with changes_apply). For a paper figure (architecture, pipeline, method overview) skip the templates and follow the paper-diagram guide: print size, no title inside, typed shapes from the shape library (trapezoid, parallelogram, cylinder, circle_plus) as path nodes.",
         ArtifactKind::Docx => "- DOCX: call flow_styles before changing styles, and change a style's values with the op set_named_style (sent with changes_apply) instead of repeating them as direct formatting. New work: no templates exist; add paragraphs and tables with the op insert_flow_block (sent with changes_apply). Call operation_schema with ops [\"set_named_style\", \"insert_flow_block\"] for their fields before the first one.",
@@ -158,8 +139,8 @@ pub fn prompt_text(spec: &LaunchSpec) -> String {
         ArtifactKind::Hwp => "- HWP: artifact_inspect shows each run with its effective style. Change a named paragraph style (by its Hangul or English name, e.g. 바탕글) with the op set_named_style (sent with changes_apply) for size, color, bold, italic or a font family the document already has in every language slot. In body text and table cells, runs of that style with its previous shape ID follow the change, including direct formatting that reused that ID. A following run in a header, footer, footnote, endnote, text box or drawing text, caption, memo, master page or character overlap refuses the whole edit. Any unknown control also refuses the edit. Character styles and clear_overrides are not supported for HWP. New work: no templates exist; add paragraphs and tables with the op insert_flow_block (sent with changes_apply). Call operation_schema with ops [\"set_named_style\", \"insert_flow_block\"] for their fields before the first one.",
         ArtifactKind::WebCode => "- WebCode: no design rule can be read yet. New work: WebCode changes show on the desktop board as they are applied (no preview step); edit the page's source files with the op replace_web_source for one file with its expected_hash, or the op mapped_web_edit for one mapped property (sent with changes_apply). Call operation_schema with ops [\"replace_web_source\", \"mapped_web_edit\"] for their fields before the first one.",
         // Bug 14: the launch does not know whether the deck already has content, so each path names its condition. No person
-        // picks among previews while a job runs, so a job makes them only when it delivers a proposal the user reviews.
-        ArtifactKind::Slides => slides_line.as_str(),
+        // picks a look while a job runs, so a job compares looks only when the request asks, and leaves the pick to the user.
+        ArtifactKind::Slides => slides_line,
         ArtifactKind::Figure => "- Figure: follow the paper-figure guide in the built-in design guidance (data plots at print size, no title inside, Okabe-Ito colours). An architecture, pipeline or method diagram belongs on a Canvas with the paper-diagram guide, because Figure diagrams draw only rectangles, ellipses and math formulas, with straight connectors. New work: no templates exist; add a plot panel with the op add_panel, put its data with the op put_dataset and set its plot with the op set_plot (sent with changes_apply); call figure_dataset_edit for cell edits of an existing dataset. Figure operations are listed by name only in changes_apply: call operation_schema with the ops you need (such as [\"add_panel\", \"put_dataset\", \"set_plot\"]) for their fields first.",
         ArtifactKind::Xlsx | ArtifactKind::Xlsm => "- Workbook (XLSX/XLSM): edit cells with the op set_text using `<one-based sheet>!<A1>` addresses (leading `=` for formulas), format ranges with the op set_style, and edit structure, dimensions, filters, tables, or XLSM macros with the op edit_office_object (0-based indices) (sent with changes_apply). Call operation_schema with ops [\"edit_office_object\"] for its actions and fields before the first one.",
     };
@@ -651,42 +632,33 @@ mod tests {
     #[test]
     fn a_slides_job_plans_only_a_new_deck_and_keeps_an_existing_one() {
         // Bug 14: the launch does not know whether the deck has content, so the plan is conditional, never unconditional.
-        for proposal in [false, true] {
-            let mut launch = spec_for_kind(ArtifactKind::Slides, "m", "max");
-            launch.request.prompt = "3쪽 제목의 오탈자만 고쳐 줘".into();
-            if proposal {
-                launch.request.deliver_as = Some(DeliverAs::Proposal);
+        let mut launch = spec_for_kind(ArtifactKind::Slides, "m", "max");
+        launch.request.prompt = "3쪽 제목의 오탈자만 고쳐 줘".into();
+        let prompt = prompt_text(&launch);
+        let slides = line_starting_with(&prompt, "- Slides:");
+        assert!(slides.contains("When artifact_inspect shows slides that already hold content, keep the deck's theme, layouts, page count and order"), "{slides}");
+        assert!(slides.contains("do not plan a new deck, add a cover or try other looks"), "{slides}");
+        assert!(slides.contains("change the look with set_theme only (no insert_page) and rebuild nothing"), "{slides}");
+        assert!(slides.contains("For a new or empty deck, plan it before the first slide"), "{slides}");
+        assert!(slides.contains("choose one style direction that fits the mode and state it"), "{slides}");
+        assert!(!slides.contains("Plan the deck before the first slide"), "the old unconditional plan is back: {slides}");
+        assert!(!slides.contains("the slides guide below carries"), "the job's guidance is the compact guide, not the planning pages: {slides}");
+        // No person picks a look while a job runs: one direction, and candidate covers only when the request asks to compare.
+        assert!(slides.contains("This job applies its changes directly, so choose one direction; only when the request asks to compare looks"), "{slides}");
+        for sentence in slides.split(". ") {
+            let lower = sentence.to_lowercase();
+            if ["plan", "previews", "outline", "cover per direction"].iter().any(|word| lower.contains(word)) {
+                assert!(
+                    ["new or empty deck", "do not plan", "only when the request asks"].iter().any(|condition| lower.contains(condition)),
+                    "unconditional plan or comparison: {sentence}"
+                );
             }
-            let prompt = prompt_text(&launch);
-            let slides = line_starting_with(&prompt, "- Slides:");
-            assert!(slides.contains("When artifact_inspect shows slides that already hold content, keep the deck's theme, layouts, page count and order"), "{slides}");
-            assert!(slides.contains("do not plan a new deck, add a cover or make style previews"), "{slides}");
-            assert!(slides.contains("change the look with set_theme only (no insert_page) and rebuild nothing"), "{slides}");
-            assert!(slides.contains("For a new or empty deck, plan it before the first slide"), "{slides}");
-            assert!(slides.contains("choose one style direction that fits the mode and state it"), "{slides}");
-            assert!(!slides.contains("Plan the deck before the first slide"), "the old unconditional plan is back: {slides}");
-            assert!(!slides.contains("the slides guide below carries"), "the job's guidance is the compact guide, not the planning pages: {slides}");
-            // No person picks among previews while a direct job runs; a proposal job makes them only when asked to compare.
-            if proposal {
-                assert!(slides.contains("Make three style previews only when the request asks to compare looks"), "{slides}");
-            } else {
-                assert!(slides.contains("make no style previews: choose one direction"), "{slides}");
-            }
-            for sentence in slides.split(". ") {
-                let lower = sentence.to_lowercase();
-                if ["plan", "previews", "outline"].iter().any(|word| lower.contains(word)) {
-                    assert!(
-                        ["new or empty deck", "do not plan", "only when the request asks", "make no style previews"].iter().any(|condition| lower.contains(condition)),
-                        "unconditional plan or previews: {sentence}"
-                    );
-                }
-            }
-            // The shared design-quality line asks for a direction only for new work or a requested restyle.
-            let quality = line_starting_with(&prompt, "- Design quality");
-            assert!(quality.contains("for new work or a restyle the request asks for, choose one visual direction") && quality.contains("an edit of existing content keeps the look it has"), "{quality}");
-            assert!(!quality.contains("Design quality: before the first change, choose one visual direction"), "{quality}");
-            assert!(quality.contains("report warnings on pages you did not touch instead of reworking them"), "{quality}");
         }
+        // The shared design-quality line asks for a direction only for new work or a requested restyle.
+        let quality = line_starting_with(&prompt, "- Design quality");
+        assert!(quality.contains("for new work or a restyle the request asks for, choose one visual direction") && quality.contains("an edit of existing content keeps the look it has"), "{quality}");
+        assert!(!quality.contains("Design quality: before the first change, choose one visual direction"), "{quality}");
+        assert!(quality.contains("report warnings on pages you did not touch instead of reworking them"), "{quality}");
     }
 
     #[test]
@@ -735,10 +707,8 @@ mod tests {
             assert!(!line.contains("changes_validate"), "{kind:?}: {line}");
             let rule = line_starting_with(&text, "- Change the artifact only through");
             assert!(rule.contains("Send each edit once with changes_apply") && rule.contains("applies all of them or none"), "{rule}");
-            // A dry check or an approval before writing keeps changes_validate; a check-only request stops there.
-            // A dry check keeps changes_validate (and stops there); an approval before writing goes through a proposal.
+            // A dry check keeps changes_validate, and a check-only request stops there.
             assert!(rule.contains("Call changes_validate only when the user asks for a check without changes; then stop after changes_validate and do not call changes_apply"), "{rule}");
-            assert!(rule.contains("When the user wants to approve the change before it is written, deliver it with proposal_create instead of changes_apply"), "{rule}");
             assert!(!rule.contains("approve the predicted result"), "{rule}");
             // A refused change set uses up its request_id (review finding 4).
             assert!(text.contains("\n- A refused change set uses up its request_id: send the corrected one with a new UUID; reuse an id only to retry the identical call after a timeout.\n"));
@@ -752,7 +722,7 @@ mod tests {
         }
     }
 
-    /// Bug 15: WebCode, XLSX and XLSM have no page layout (render_get and proposal_preview refuse them), so their job is told
+    /// Bug 15: WebCode, XLSX and XLSM have no page layout (render_get refuses them), so their job is told
     /// to check the result through artifact_validate and its cells or source; the formats with pages are still told to render.
     /// A job has no artifact_export, so it is not sent to an exported HTML.
     #[test]
@@ -772,7 +742,7 @@ mod tests {
                 assert!(quality.contains("After editing, call artifact_validate") && quality.contains(check), "{kind:?}: {quality}");
                 assert!(quality.contains("so do not call render_get"), "{kind:?}: {quality}");
                 assert_eq!(text.matches("render_get").count(), 1, "{kind:?}: render_get is named only to rule it out: {text}");
-                assert!(!text.contains("proposal_preview") && !text.contains("exported HTML") && !text.contains("artifact_export"), "{kind:?}: {text}");
+                assert!(!text.contains("exported HTML") && !text.contains("artifact_export"), "{kind:?}: {text}");
             }
         }
         for kind in [ArtifactKind::Canvas, ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp] {
@@ -783,63 +753,16 @@ mod tests {
         }
     }
 
-    /// Review finding 2: a proposal leaves the artifact unchanged, so a proposal job checks its proposal (proposal_get, and
-    /// proposal_preview for formats with pages) instead of reading back or rendering the unchanged artifact.
+    /// Every job applies its changes directly, so the window shows them as they land: no job prompt names a draft step.
     #[test]
-    fn a_proposal_job_checks_its_proposal_instead_of_the_unchanged_artifact() {
-        for kind in [ArtifactKind::Canvas, ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp] {
-            let mut launch = spec_for_kind(kind, "m", "max");
-            launch.request.deliver_as = Some(DeliverAs::Proposal);
-            let text = prompt_text(&launch);
-            let quality = line_starting_with(&text, "- Design quality");
-            assert!(quality.contains("After proposal_create, call proposal_get to confirm the proposal's status and diagnostics, and proposal_preview on the changed pages (it returns the image)"), "{kind:?}: {quality}");
-            assert!(quality.contains("so artifact_validate and render_get would show the old revision"), "{kind:?}: {quality}");
-            assert!(!quality.contains("After editing, call artifact_validate"), "{kind:?}");
+    fn every_job_applies_its_changes_directly() {
+        for kind in [ArtifactKind::Canvas, ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp, ArtifactKind::WebCode, ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+            let text = prompt_text(&spec_for_kind(kind, "m", "max"));
+            let rule = line_starting_with(&text, "- Change the artifact only through");
+            assert!(rule.contains("the DesignLLMTool window shows each applied change as it lands"), "{kind:?}: {rule}");
+            assert!(!text.to_lowercase().contains("proposal"), "{kind:?}: {text}");
         }
-        for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm, ArtifactKind::WebCode] {
-            for target_ids in [Vec::new(), vec!["1!B2".to_string()]] {
-                let mut launch = spec_for_kind(kind, "m", "max");
-                launch.request.deliver_as = Some(DeliverAs::Proposal);
-                launch.request.target_ids = target_ids;
-                let text = prompt_text(&launch);
-                let quality = line_starting_with(&text, "- Design quality");
-                assert!(quality.contains("After proposal_create, call proposal_get to confirm the proposal's status and diagnostics and read its change set"), "{kind:?}: {quality}");
-                assert!(quality.contains("this format has no pages, so do not call render_get or proposal_preview"), "{kind:?}: {quality}");
-                assert!(!quality.contains("read the edited cells back") && !quality.contains("check the edited text in the source"), "{kind:?}: the artifact still has the old content");
-                assert_eq!((text.matches("render_get").count(), text.matches("proposal_preview").count()), (1, 1), "{kind:?}: both are named only to rule them out: {text}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_proposal_job_is_told_to_deliver_with_proposal_create_instead_of_changes_apply() {
-        let default = prompt_text(&spec("m", "max"));
-        // An apply job names proposals only as the route for a change the user wants to approve before it is written.
-        assert_eq!(default.matches("proposal_create").count(), 1, "{default}");
-        assert!(default.contains("When the user wants to approve the change before it is written, deliver it with proposal_create instead of changes_apply"));
-        assert!(!default.contains("This job delivers a proposal"), "an apply job is not a proposal job");
-        let mut explicit = spec("m", "max");
-        explicit.request.deliver_as = Some(DeliverAs::Apply);
-        assert_eq!(prompt_text(&explicit), default, "an explicit apply has the default prompt");
-
-        let mut proposal = spec("m", "max");
-        proposal.request.deliver_as = Some(DeliverAs::Proposal);
-        let text = prompt_text(&proposal);
-        let rule = line_starting_with(&text, "- This job delivers a proposal");
-        assert!(rule.contains("changes_validate, then proposal_create"), "{rule}");
-        assert!(rule.contains("Never call changes_apply"), "{rule}");
-        // Bug 13 review: the direct-apply default does not reach a proposal job, and nothing tells it to skip changes_validate.
-        for contradiction in ["Send each edit once with changes_apply", "send each ChangeSet once", "changes_validate first only", "changes_validate only when", "deliver it with proposal_create instead of changes_apply"] {
-            assert!(!text.contains(contradiction), "a proposal job is told {contradiction:?}: {text}");
-        }
-        assert!(line_starting_with(&text, "- Canvas:").contains("(sent with changes_apply)"));
-        assert!(text.find("Where a line below says changes_apply") < text.find("- Canvas:"), "the redirect precedes the kind line");
-        assert!(rule.contains("Where a line below or a guide says changes_apply, send that ChangeSet through changes_validate, then proposal_create instead"), "{rule}");
-        assert!(rule.contains("proposal_create keeps a refused change set as a rejected or conflict proposal that the user sees, so validate first"), "{rule}");
-        assert!(rule.contains("design_themes_apply with dry_run true") && rule.contains("change_set, including operations"));
-        assert!(default.contains("\n- Change the artifact only through"));
-        assert!(!text.contains("\n- Change the artifact only through"), "the apply rule is replaced, not added");
-        assert!(text.ends_with("Make the title larger.\n"));
+        assert!(prompt_text(&spec("m", "max")).ends_with("Make the title larger.\n"));
     }
 
     #[test]

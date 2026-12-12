@@ -235,7 +235,6 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("figure.image_calibration", "needs an image panel; figure_r07_tests sends it"),
     ("figure.plot_display", "needs an open figure with a plot; parity_tests sends it"), ("canvas.image.replace", "needs a selected canvas picture and an imported asset; parity_tests sends it"),
     ("canvas.image.crop", "needs a canvas picture with an asset; parity_tests sends it"), ("canvas.board_memos.set", "needs a canvas page; parity_tests sends it"), ("canvas.page_sections.set", "needs a canvas page; parity_tests sends it"),
-    ("proposal.apply", "needs a listed proposal; proposals_tests sends it"), ("proposal.select", "needs a listed proposal; proposals_tests sends it"), ("proposal.discard", "needs a listed proposal; proposals_tests sends it"),
     ("web.mapped_edit", "needs an open WebCode file with a mapping; web_mapping_tests sends it"), ("web.open_file", "needs a WebCode project with files; web_mapping_tests sends it"),
     ("web.edit_mode", "needs an open WebCode board; web_mapping_tests sends it"),
     ("repeat.create", "needs a top-level canvas node and a data table; repeat_groups_tests sends it"), ("repeat.bind", "needs a repeat group; repeat_groups_tests sends it"),

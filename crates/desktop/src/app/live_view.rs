@@ -158,20 +158,9 @@ impl LiveView {
             .name("live-view-prepare".into())
             .spawn(move || {
                 let mut cached = VecDeque::<Artifact>::new();
-                for mut event in rx {
+                for event in rx {
                     if !event.forced && !prefs::enabled() {
                         continue;
-                    }
-                    if !event.failed && event.method == "proposal.apply" {
-                        if let Some(details) = event
-                            .proposal
-                            .as_ref()
-                            .and_then(|id| client.call("proposal.get", json!({"proposal_id":id})).ok())
-                        {
-                            let cs = &details["proposal"]["change_set"];
-                            event.operations = cs["operations"].as_array().cloned().unwrap_or_default();
-                            event.base = cs["base_revision"].as_u64();
-                        }
                     }
                     let mut snapshot = |rev: Option<u64>| -> Option<Artifact> {
                         if let Some(pos) = cached.iter().position(|a| a.id == event.artifact && Some(a.revision) == rev) {

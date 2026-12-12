@@ -90,7 +90,6 @@ pub struct Activity {
     pub title: String,
     pub revision: Option<u64>,
     pub base: Option<u64>,
-    pub proposal: Option<String>,
     pub request_id: Option<String>,
     pub ids: Vec<String>,
     pub page: Option<u32>,
@@ -145,7 +144,6 @@ impl Activity {
             } else {
                 None
             },
-            proposal: args["proposal_id"].as_str().map(str::to_owned),
             ids,
             page: page.and_then(Value::as_u64).and_then(|n| n.try_into().ok()),
             operations: if method == "changes.apply" {

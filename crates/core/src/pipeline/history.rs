@@ -125,7 +125,7 @@ impl Workspace {
                 audit_job: job.cloned(), allowed: req.allowed_intents.clone(), base_revision: row.current_revision,
                 before: row.current_snapshot.clone(), after: target.to_owned(), after_bytes: None, title: restored.title.clone(),
                 changed_ids, intents, diagnostics: Vec::new(), kind, staged: Vec::new(), candidate: None, design_system_revision_guard: None,
-                undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: None, proposal_apply: None,
+                undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: None,
             });
         }
         Ok(candidates)
@@ -298,7 +298,7 @@ impl Workspace {
             Ok(Candidate {
                 key: key.clone(), artifact_id: req.artifact_id.clone(), actor: req.actor.clone(), job: job.cloned(), audit_job: None,
                 allowed: req.allowed_intents.clone(), base_revision: rev, before: row.current_snapshot.clone(), after: target, after_bytes: None,
-                title: restored.title.clone(), changed_ids, intents, diagnostics: vec![], kind, staged: vec![], candidate: None, design_system_revision_guard: None, undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: None, proposal_apply: None,
+                title: restored.title.clone(), changed_ids, intents, diagnostics: vec![], kind, staged: vec![], candidate: None, design_system_revision_guard: None, undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: None,
             })
         })().map_err(|e| e.at(rev))
     }
@@ -393,7 +393,7 @@ impl Workspace {
             let base = |kind: CommitKind, after: String, after_bytes: Option<Vec<u8>>, title: String, diagnostics: Vec<Diagnostic>, staged: Vec<(AssetRef, Arc<Vec<u8>>)>, candidate: Option<Artifact>, persisted_features: BTreeSet<String>| Candidate {
                 key: key.clone(), artifact_id: req.artifact_id.clone(), actor: req.actor.clone(), job: job.cloned(), audit_job: None,
                 allowed: req.allowed_intents.clone(), base_revision: rev, before: row.current_snapshot.clone(), after, after_bytes, title,
-                changed_ids: changed_ids.clone(), intents: intents.clone(), diagnostics, kind, staged, candidate, design_system_revision_guard: None, undone_change: Some(change_id.to_string()), created_ids: BTreeSet::new(), persisted_features, receipt_notes: None, proposal_apply: None,
+                changed_ids: changed_ids.clone(), intents: intents.clone(), diagnostics, kind, staged, candidate, design_system_revision_guard: None, undone_change: Some(change_id.to_string()), created_ids: BTreeSet::new(), persisted_features, receipt_notes: None,
             };
             if later.is_empty() {
                 // The latest change still in effect: exactly history.undo.

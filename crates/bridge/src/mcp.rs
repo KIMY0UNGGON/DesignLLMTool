@@ -162,7 +162,7 @@ pub const GUIDE_REQUIRED: &str = "GUIDE_REQUIRED";
 /// Methods that change an artifact's design or content: the first one per guide is held until the guide is delivered.
 /// Undo and redo restore earlier states and are not held; GUI commands act on what a person sees and are not held either.
 const GUIDED_METHODS: &[&str] = &[
-    "changes.validate", "changes.apply", "proposal.create", "proposal.apply", "design_themes.apply", "figure.dataset.edit",
+    "changes.validate", "changes.apply", "design_themes.apply", "figure.dataset.edit",
     "design_system.set", "design_system.publish",
 ];
 /// Methods whose answer introduces an artifact to the agent: their result carries the artifact's guide once.
@@ -538,27 +538,9 @@ impl McpServer {
         written
     }
 
-    /// The artifact a guided call changes: `artifact_id`, a proposal's nested change set, or a stored proposal's artifact.
-    fn guided_target(&self, call: &PendingCall) -> DltResult<Option<String>> {
-        let direct = call
-            .arguments
-            .get("artifact_id")
-            .or_else(|| call.arguments.get("change_set").and_then(|set| set.get("artifact_id")))
-            .and_then(Value::as_str);
-        if let Some(id) = direct {
-            return Ok(Some(id.to_string()));
-        }
-        if call.tool.method == "proposal.apply" {
-            if let Some(proposal_id) = call.arguments.get("proposal_id").and_then(Value::as_str) {
-                let proposal = self.backend.call("proposal.get", json!({ "proposal_id": proposal_id }))?;
-                let id = ["/artifact_id", "/change_set/artifact_id", "/proposal/artifact_id", "/proposal/change_set/artifact_id"]
-                    .iter()
-                    .find_map(|pointer| proposal.pointer(pointer).and_then(Value::as_str))
-                    .map(str::to_string);
-                return Ok(id);
-            }
-        }
-        Ok(None)
+    /// The artifact a guided call changes: its `artifact_id`.
+    fn guided_target(call: &PendingCall) -> Option<String> {
+        call.arguments.get("artifact_id").and_then(Value::as_str).map(str::to_string)
     }
 
     /// GUIDE_REQUIRED for the first change to an artifact whose guide this connection has not delivered. The refusal carries
@@ -572,7 +554,7 @@ impl McpServer {
         if !self.guide_gate || !GUIDED_METHODS.contains(&call.tool.method) {
             return Ok(Gate::Pass(None));
         }
-        let Some(artifact_id) = self.guided_target(call).map_err(lookup_failed)? else { return Ok(Gate::Pass(None)) };
+        let Some(artifact_id) = Self::guided_target(call) else { return Ok(Gate::Pass(None)) };
         let Some((kind, title)) = self.artifact_info(&artifact_id).map_err(lookup_failed)? else { return Ok(Gate::Pass(None)) };
         let label = artifact_label(&title, Some(&artifact_id));
         let Claim { shared, carried } = self.claim(kind, &title, &label, crate::directions::mode_for(kind, &title), false);
@@ -965,6 +947,9 @@ impl McpServer {
             return Routed::Reply(error_reply(id, INVALID_PARAMS, "tools/call requires params.name"));
         };
         let Some(tool) = find(&self.tools, name) else {
+            if let Some(message) = crate::catalog::removed_tool_message(name) {
+                return Routed::Reply(result_reply(id, tool_failure_text(&message)));
+            }
             return Routed::Reply(error_reply(id, INVALID_PARAMS, &format!("Unknown tool: {name}")));
         };
         let mut arguments = match params.get("arguments") {
@@ -1052,7 +1037,6 @@ impl McpServer {
         }
         let operations = match call.tool.method {
             "changes.apply" | "changes.validate" => call.arguments.get("operations"),
-            "proposal.create" => call.arguments.pointer("/change_set/operations"),
             _ => return,
         };
         let name_only = crate::catalog::name_only_operations();
@@ -1605,7 +1589,6 @@ impl McpServer {
                     call.tool.method,
                     "changes.apply"
                         | "artifact.validate"
-                        | "proposal.apply"
                         | "design_themes.apply"
                         | "design_system.set"
                         | "design_system.publish"
@@ -1636,7 +1619,7 @@ impl McpServer {
                                 });
                             }
                         } else if !matches!(call.tool.method, "artifact.validate") {
-                            // Mutation succeeded without returning fresh diagnostics (e.g. undo/redo or proposal receipt):
+                            // Mutation succeeded without returning fresh diagnostics (e.g. undo/redo):
                             // drop any stale cached diagnostics so earlier revisions cannot falsely block export.
                             lock(&self.last_diagnostics).remove(&artifact_id);
                         }
@@ -1721,21 +1704,6 @@ impl McpServer {
                 let summary = summary_of(&value, RENDER_SUMMARY_KEYS);
                 Ok(tool_success_with_summary(value, summary, content))
             }
-            Post::ProposalPreview => {
-                // The candidate of an unapplied proposal: its image is shown, but `rendered_revisions` is left alone, so a
-                // proposal rendered on the current revision never satisfies the strict export gate for the real artifact.
-                // The core has already rendered (and may have just marked the proposal `conflict`), so an image that cannot be
-                // read is reported in `image_error` beside the status instead of failing the call.
-                let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
-                let snapshot = value.get("preview").cloned().unwrap_or(Value::Null);
-                let (content, image_error) = match inline_preview(self.backend.as_ref(), &snapshot, "preview", "proposal preview") {
-                    Ok(inlined) => inlined,
-                    Err(error) => (Vec::new(), Some(image_error_of(&error))),
-                };
-                note_image_error(&mut value, image_error);
-                let summary = proposal_preview_summary(&value);
-                Ok(tool_success_with_summary(value, summary, content))
-            }
             Post::TemplatePreview => {
                 let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
                 let (content, image_error) = inline_preview(self.backend.as_ref(), &value, "asset", "template preview")?;
@@ -1780,22 +1748,6 @@ fn summary_of(value: &Value, keys: &[&str]) -> Value {
     let summary: serde_json::Map<String, Value> =
         keys.iter().filter_map(|key| value.get(*key).map(|v| ((*key).to_owned(), v.clone()))).collect();
     Value::Object(summary)
-}
-
-/// Text summary of a `proposal.preview` result, a subset of `structuredContent` with the same paths: the proposal id and
-/// status, and of the `preview` snapshot only the artifact, the base revision it was rendered on, and the image reference
-/// (`preview.preview.sha256` for `asset_read`). The change set and the scene stay in `structuredContent` only.
-fn proposal_preview_summary(value: &Value) -> Value {
-    let top = |key: &str| value.get(key).cloned().unwrap_or(Value::Null);
-    let snapshot = value.get("preview").filter(|s| !s.is_null()).map(|snapshot| {
-        let field = |key: &str| snapshot.get(key).cloned().unwrap_or(Value::Null);
-        json!({ "artifact_id": field("artifact_id"), "revision": field("revision"), "preview": field("preview") })
-    });
-    let mut summary = json!({ "id": top("id"), "status": top("status"), "preview": snapshot });
-    if let Some(error) = value.get("image_error") {
-        summary["image_error"] = error.clone();
-    }
-    summary
 }
 
 /// Largest side, in pixels, of a preview image returned inline: model APIs refuse much larger images (a 1200 dpi landing page
@@ -1845,12 +1797,6 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
     }
     let be = |at: usize| u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
     Some((be(16), be(20)))
-}
-
-/// An image read failure as an `image_error` note: the error's code and message.
-fn image_error_of(error: &DltError) -> Value {
-    let code = serde_json::to_value(&error.code).unwrap_or(Value::Null);
-    json!({ "code": code, "message": error.message })
 }
 
 /// Writes `image_error` into an object result (a preview that was not inlined), so structured clients see it too.
@@ -2389,26 +2335,6 @@ mod tests {
         assert_eq!(result["structuredContent"]["revision"], 3);
     }
 
-    /// A `proposal.preview` answer of proposal `p1` for canvas `a1`: its change set and scene carry markers that must never
-    /// reach the text block. `image` is the snapshot's `preview` asset reference.
-    fn proposal_answer(status: &str, base_revision: u64, image: Value) -> Value {
-        json!({
-            "id": "p1",
-            "status": status,
-            "change_set": {"request_id":"00000000-0000-4000-8000-000000000009","actor":"agent","workspace_id":"w","artifact_id":"a1",
-                "base_revision": base_revision, "allowed_intents":["content"],
-                "operations":[{"op":"set_text","node_id":"hero.title","text":"OPERATION_MARKER"}]},
-            "preview": {
-                "id": "snap-1", "artifact_id": "a1", "revision": base_revision,
-                "profile": {"dpi":72,"zoom_milli":1000,"quality":"draft"},
-                "scene": {"pages":[{"page_index":0,"nodes":[{"id":"hero.title","text":"SCENE_MARKER"}]}],
-                    "metadata":{"proposal_id":"p1","candidate":true,"base_revision":base_revision}},
-                "preview": image,
-                "preview_transform": null,
-            },
-        })
-    }
-
     fn png_ref(bytes: &[u8]) -> Value {
         json!({"sha256": sha256(bytes), "mime": "image/png", "bytes": bytes.len()})
     }
@@ -2416,133 +2342,6 @@ mod tests {
     /// The text blocks of a tool result, joined.
     fn text_of(result: &Value) -> String {
         result["content"].as_array().unwrap().iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap()).collect()
-    }
-
-    /// No change set, scene, or image body in the text a text-only client reads.
-    fn assert_no_bulk_text(result: &Value, png: &[u8]) {
-        let text = text_of(result);
-        for marker in ["operations", "OPERATION_MARKER", "scene", "SCENE_MARKER", "change_set"] {
-            assert!(!text.contains(marker), "text block leaks {marker}: {text}");
-        }
-        assert!(png.is_empty() || !text.contains(&base64_encode(png)), "text block carries the PNG body: {text}");
-    }
-
-    /// `bugs/proposal-preview-text-size.md`: one call returns the candidate image and a short status; the text block has no
-    /// change set, scene, or PNG body, and structured clients still get the whole proposal.
-    #[test]
-    fn proposal_preview_returns_the_candidate_image_and_a_short_status() {
-        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 7, 7, 7];
-        let answer = proposal_answer("validated", 3, png_ref(&png));
-        let fake = Fake { assets: vec![(sha256(&png), png.clone())], ..Default::default() };
-        fake.answers.lock().unwrap().push_back(Ok(answer.clone()));
-        let (fake, s) = server_with(fake, Scope::Workspace);
-        ready(&s);
-        let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1","page_index":0}));
-        assert_eq!(result["isError"], false, "{result}");
-        let content = result["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2, "summary and image only: {result}");
-        let summary: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(summary, json!({"id":"p1","status":"validated","preview":{"artifact_id":"a1","revision":3,"preview":png_ref(&png)}}));
-        assert_eq!(summary.pointer("/preview/preview"), result["structuredContent"].pointer("/preview/preview"), "one path for both");
-        assert_eq!(content[1]["type"], "image");
-        assert_eq!(content[1]["mimeType"], "image/png");
-        assert_eq!(base64::engine::general_purpose::STANDARD.decode(content[1]["data"].as_str().unwrap()).unwrap(), png);
-        assert_no_bulk_text(&result, &png);
-        assert_eq!(result["structuredContent"], answer, "structured clients still read the change set and the scene");
-        let reads: Vec<Value> = fake.calls.lock().unwrap().iter().filter(|(m, _)| m == "asset.read").map(|(_, p)| p["sha256"].clone()).collect();
-        assert!(!reads.is_empty() && reads.iter().all(|sha| *sha == json!(sha256(&png))), "{reads:?}");
-    }
-
-    /// A proposal whose artifact moved on is answered with its `conflict` status and the image of its own base revision.
-    #[test]
-    fn proposal_preview_of_a_stale_proposal_reports_conflict_with_the_image() {
-        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 9];
-        let fake = Fake { assets: vec![(sha256(&png), png.clone())], ..Default::default() };
-        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("conflict", 2, png_ref(&png))));
-        let (_fake, s) = server_with(fake, Scope::Workspace);
-        ready(&s);
-        let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1"}));
-        assert_eq!(result["isError"], false, "{result}");
-        let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-        assert_eq!(summary["status"], "conflict");
-        assert_eq!(summary["preview"]["revision"], 2);
-        assert!(result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"));
-        assert_no_bulk_text(&result, &png);
-    }
-
-    /// A page with no raster preview (or an answer without a snapshot) is a summary without an image, not an error.
-    #[test]
-    fn proposal_preview_without_an_image_returns_only_the_summary() {
-        let fake = Fake::default();
-        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, Value::Null)));
-        let mut no_snapshot = proposal_answer("validated", 3, Value::Null);
-        no_snapshot["preview"] = Value::Null;
-        fake.answers.lock().unwrap().push_back(Ok(no_snapshot));
-        let (fake, s) = server_with(fake, Scope::Workspace);
-        ready(&s);
-        for _ in 0..2 {
-            let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1"}));
-            assert_eq!(result["isError"], false, "{result}");
-            assert_eq!(result["content"].as_array().unwrap().len(), 1, "{result}");
-            let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(summary["id"], "p1");
-            assert!(summary.pointer("/preview/preview").is_none_or(Value::is_null), "{summary}");
-            assert!(summary.get("image_error").is_none(), "{summary}");
-            assert_no_bulk_text(&result, &[]);
-        }
-        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "asset.read"));
-    }
-
-    /// The core has rendered, so an image that cannot be inlined (missing hash, asset evicted, corrupted bytes, too many
-    /// bytes declared or found) is an `image_error` beside the proposal status, not a failed call. A core refusal (unknown
-    /// proposal, page out of range) stays an error. No text, success or error, carries the change set or the scene.
-    #[test]
-    fn proposal_preview_image_failures_keep_the_status_and_core_failures_are_errors() {
-        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 1];
-        let other: Vec<u8> = vec![0x89, b'P', b'N', b'G', 2];
-        let huge = vec![0u8; INLINE_IMAGE_LIMIT as usize + 1];
-        let understated = json!({"sha256": sha256(&huge), "mime": "image/png", "bytes": 5});
-        let image_cases: Vec<(&str, Vec<(String, Vec<u8>)>, Value, &str, &str)> = vec![
-            ("missing hash", vec![], json!({"mime":"image/png","bytes":5}), "INVALID_ARGUMENT", "has no sha256"),
-            ("evicted", vec![], png_ref(&png), "NOT_FOUND", "not in the store"),
-            // The store answers bytes that do not hash to the reference.
-            ("corrupted", vec![(sha256(&png), other.clone())], png_ref(&png), "INTEGRITY_ERROR", "sha256"),
-            ("oversized", vec![(sha256(&huge), huge.clone())], png_ref(&huge), IMAGE_TOO_LARGE, "request a lower profile.dpi"),
-            ("understated size", vec![(sha256(&huge), huge.clone())], understated, IMAGE_TOO_LARGE, "request a lower profile.dpi"),
-        ];
-        for (name, assets, image, code, message) in image_cases {
-            let fake = Fake { assets, ..Default::default() };
-            fake.answers.lock().unwrap().push_back(Ok(proposal_answer("conflict", 2, image.clone())));
-            let (_fake, s) = server_with(fake, Scope::Workspace);
-            ready(&s);
-            let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p1","page_index":0}));
-            assert_eq!(result["isError"], false, "{name}: {result}");
-            assert!(!result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{name}: {result}");
-            let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(summary["status"], "conflict", "{name}: the status survives");
-            assert_eq!(summary["preview"]["preview"], image, "{name}: the reference stays");
-            assert_eq!(summary["image_error"]["code"], code, "{name}: {summary}");
-            assert!(summary["image_error"]["message"].as_str().unwrap().contains(message), "{name}: {summary}");
-            assert_eq!(result["structuredContent"]["image_error"], summary["image_error"], "{name}");
-            if code == IMAGE_TOO_LARGE {
-                assert!(!summary["image_error"]["message"].as_str().unwrap().contains("read it"), "{name}: asset_read is no remedy");
-            }
-            assert_no_bulk_text(&result, &png);
-        }
-        let core_cases: Vec<(&str, DltError, &str)> = vec![
-            ("unknown proposal", DltError::new(ErrorCode::NotFound, "proposal p9 not found"), "NOT_FOUND: proposal p9 not found"),
-            ("page out of range", DltError::invalid("page 9 is out of range"), "INVALID_ARGUMENT: page 9 is out of range"),
-        ];
-        for (name, error, expected) in core_cases {
-            let fake = Fake::default();
-            fake.answers.lock().unwrap().push_back(Err(error));
-            let (_fake, s) = server_with(fake, Scope::Workspace);
-            ready(&s);
-            let result = run_tool(&s, "proposal_preview", json!({"proposal_id":"p9","page_index":9}));
-            assert_eq!(result["isError"], true, "{name}: {result}");
-            assert!(text_of(&result).contains(expected), "{name}: {result}");
-            assert_no_bulk_text(&result, &png);
-        }
     }
 
     /// A PNG of `width` x `height` px as far as its header says (signature and IHDR; the rest is filler).
@@ -2554,8 +2353,8 @@ mod tests {
         bytes
     }
 
-    /// An image over 8,000 px on a side is not inlined by render_get or proposal_preview: the result says its size and
-    /// asks for a lower dpi, and keeps the reference. 8,000 px itself is inlined.
+    /// An image over 8,000 px on a side is not inlined by render_get: the result says its size and asks for a lower dpi,
+    /// and keeps the reference. 8,000 px itself is inlined.
     #[test]
     fn previews_over_the_pixel_limit_are_not_inlined() {
         let wide = png_header(18_000, 20_000);
@@ -2563,30 +2362,36 @@ mod tests {
         let assets = vec![(sha256(&wide), wide.clone()), (sha256(&edge), edge.clone())];
         let fake = Fake { assets, ..Default::default() };
         fake.answers.lock().unwrap().push_back(Ok(json!({"revision": 3, "preview": png_ref(&wide)})));
-        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, png_ref(&wide))));
         fake.answers.lock().unwrap().push_back(Ok(json!({"revision": 3, "preview": png_ref(&edge)})));
-        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, png_ref(&edge))));
         let (_fake, s) = server_with(fake, Scope::Workspace);
         ready(&s);
         let render = json!({"artifact_id":"a","expected_revision":3});
-        let proposal = json!({"proposal_id":"p1"});
-        for (tool, args) in [("render_get", &render), ("proposal_preview", &proposal)] {
-            let result = run_tool(&s, tool, args.clone());
-            assert_eq!(result["isError"], false, "{tool}: {result}");
-            assert!(!result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{tool}: {result}");
-            let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
-            assert_eq!(summary["image_error"]["code"], IMAGE_TOO_LARGE, "{tool}: {summary}");
-            let message = summary["image_error"]["message"].as_str().unwrap();
-            assert!(message.contains("18000×20000 px") && message.contains("request a lower profile.dpi"), "{tool}: {message}");
-            assert_eq!(result["structuredContent"]["image_error"], summary["image_error"]);
-            let reference = summary.get("preview").and_then(|p| p.get("preview").or(Some(p))).unwrap();
-            assert_eq!(reference["sha256"], json!(sha256(&wide)), "{tool}: the reference stays");
-        }
-        for (tool, args) in [("render_get", &render), ("proposal_preview", &proposal)] {
-            let result = run_tool(&s, tool, args.clone());
-            assert!(result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{tool}: {result}");
-            assert!(result["structuredContent"].get("image_error").is_none(), "{tool}: {result}");
-        }
+        let result = run_tool(&s, "render_get", render.clone());
+        assert_eq!(result["isError"], false, "{result}");
+        assert!(!result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{result}");
+        let summary: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(summary["image_error"]["code"], IMAGE_TOO_LARGE, "{summary}");
+        let message = summary["image_error"]["message"].as_str().unwrap();
+        assert!(message.contains("18000×20000 px") && message.contains("request a lower profile.dpi"), "{message}");
+        assert_eq!(result["structuredContent"]["image_error"], summary["image_error"]);
+        assert_eq!(summary["preview"]["sha256"], json!(sha256(&wide)), "the reference stays");
+        let result = run_tool(&s, "render_get", render);
+        assert!(result["content"].as_array().unwrap().iter().any(|b| b["type"] == "image"), "{result}");
+        assert!(result["structuredContent"].get("image_error").is_none(), "{result}");
+    }
+
+    /// The draft tools are gone: a call to one is a tool error that points to changes_apply, and nothing reaches the core.
+    #[test]
+    fn a_removed_draft_tool_points_to_changes_apply() {
+        let (fake, s) = server_with(Fake::default(), Scope::Workspace);
+        ready(&s);
+        let answer = reply(&s, json!({"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"proposal_preview","arguments":{}}}));
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let text = text_of(&answer["result"]);
+        assert!(text.contains("was removed") && text.contains("changes_apply"), "{text}");
+        assert!(fake.calls.lock().unwrap().is_empty(), "nothing reached the core");
+        let unknown = reply(&s, json!({"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}));
+        assert_eq!(unknown["error"]["code"], INVALID_PARAMS, "other unknown names stay protocol errors");
     }
 
     /// render_get over the byte limit: the result (already counted as rendered, as before) names the size and asks for a
@@ -2608,47 +2413,6 @@ mod tests {
         let missing = run_tool(&s, "render_get", render);
         assert_eq!(missing["isError"], true, "{missing}");
         assert!(text_of(&missing).starts_with("NOT_FOUND"), "{missing}");
-    }
-
-    /// Previewing an unapplied proposal rendered on the current revision is not a render of the artifact: strict export of
-    /// the original still needs render_get, on the connection that previewed and on another one that only previewed. After
-    /// the proposal is applied, the new revision needs its own render_get too.
-    #[test]
-    fn proposal_preview_never_counts_as_rendering_the_artifact_for_strict_export() {
-        let png: Vec<u8> = vec![0x89, b'P', b'N', b'G', 3];
-        let fake = Arc::new(Fake { assets: vec![(sha256(&png), png.clone())], ..Default::default() });
-        let dir = waiver_dir("strict-proposal-preview");
-        let a = strict_connection(&fake, &dir).without_guide_gate();
-        let b = strict_connection(&fake, &dir);
-        for server in [&a, &b] {
-            fake.answers.lock().unwrap().push_back(Ok(proposal_answer("validated", 3, png_ref(&png))));
-            let previewed = run_tool(server, "proposal_preview", json!({"proposal_id":"p1","page_index":0}));
-            assert_eq!(previewed["isError"], false, "{previewed}");
-            fake.answers.lock().unwrap().push_back(validated(3, false));
-            let blocked = export_a1(server, 3, "req-after-preview");
-            assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{blocked}");
-            assert_eq!(blocked["structuredContent"]["rendered"], false);
-            assert_eq!(blocked["structuredContent"]["rendered_pages"], json!([]));
-        }
-        assert!(!fake.calls.lock().unwrap().iter().any(|(m, _)| m == "artifact.export"), "nothing was exported");
-
-        // Preview, apply, export: revision 4 is the applied proposal, and only its own render_get unlocks the export.
-        fake.answers.lock().unwrap().push_back(Ok(json!({"artifact_id":"a1","revision":4,"diagnostics":[]})));
-        let applied = run_tool(&a, "proposal_apply", json!({"proposal_id":"p1"}));
-        assert_eq!(applied["isError"], false, "{applied}");
-        fake.answers.lock().unwrap().push_back(Ok(proposal_answer("applied", 3, png_ref(&png))));
-        assert_eq!(run_tool(&a, "proposal_preview", json!({"proposal_id":"p1"}))["isError"], false);
-        fake.answers.lock().unwrap().push_back(validated(4, false));
-        let blocked = export_a1(&a, 4, "req-after-apply");
-        assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{blocked}");
-        assert_eq!(blocked["structuredContent"]["rendered"], false);
-
-        render_revision(&a, &fake, 4);
-        fake.answers.lock().unwrap().push_back(validated(4, false));
-        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"a1.png","sha256":"d".repeat(64)})));
-        let exported = export_a1(&a, 4, "req-rendered");
-        assert_eq!(exported["isError"], false, "{exported}");
-        assert_eq!(exported["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
     }
 
     #[test]
@@ -3271,7 +3035,7 @@ mod tests {
     const DASHBOARD: &str = "Analytics dashboard";
     /// Words only the Operate guidance carries, and only the Persuade guidance.
     const OPERATE_RULE: &str = "44 x 44 px";
-    const PERSUADE_RULE: &str = "preview 3 distinct directions";
+    const PERSUADE_RULE: &str = "topic directions (mode persuade), pick the best-fit";
 
     fn create_call(server: &McpServer, fake: &Fake, id: &str, kind: &str, title: &str) -> PendingCall {
         fake.answers.lock().unwrap().push_back(Ok(json!({"id":id,"kind":kind,"title":title,"revision":0,"engine_id":"e","dirty":false})));
@@ -3774,8 +3538,7 @@ mod tests {
                 {"op":"set_page_size","page_id":"p","width":10},
                 {"op":"edit_office_object","object_id":"1","action":"column_width"}
             ]);
-            let arguments = if tool == "proposal_create" { json!({"change_set": set}) } else { set };
-            run_tool(&s, tool, arguments)
+            run_tool(&s, tool, set)
         };
         let texts = |result: &Value| -> Vec<String> {
             result["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str().map(str::to_owned)).collect()
@@ -3789,7 +3552,7 @@ mod tests {
         assert!(hint.contains("may reuse this request_id"), "{hint}");
         assert_eq!(parse["structuredContent"]["code"], "INVALID_ARGUMENT", "the refusal itself is unchanged");
 
-        let unknown_key = refuse("proposal_create", "1 key(s) are not part of the request model and would be dropped; nothing was done: /change_set/operations/1/width", false);
+        let unknown_key = refuse("changes_apply", "1 key(s) are not part of the request model and would be dropped; nothing was done: /operations/1/width", false);
         assert!(texts(&unknown_key).pop().unwrap().contains("may reuse this request_id"));
 
         let stored = refuse("changes_apply", "page p has no node t", false);

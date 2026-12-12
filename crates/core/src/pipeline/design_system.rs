@@ -145,7 +145,7 @@ impl Workspace {
             allowed: allowed.clone(), base_revision: row.current_revision, before: row.current_snapshot.clone(),
             after: passed.hash, after_bytes: Some(passed.bytes), title: candidate.title.clone(), changed_ids: changed,
             intents, diagnostics: passed.diagnostics, kind: CommitKind::Change, staged: staging.take_staged(), candidate: Some(candidate), design_system_revision_guard: None,
-            undone_change: None, created_ids: BTreeSet::new(), persisted_features: passed.persisted_features, receipt_notes: None, proposal_apply: None,
+            undone_change: None, created_ids: BTreeSet::new(), persisted_features: passed.persisted_features, receipt_notes: None,
         })
     }
 

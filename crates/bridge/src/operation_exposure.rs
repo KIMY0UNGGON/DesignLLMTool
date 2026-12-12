@@ -2,10 +2,10 @@
 //! variant is not offered to agents by accident: the match in [`exposure`] has no wildcard, so the bridge does not compile
 //! until the variant is classified here.
 //!
-//! A hidden operation stays a GUI-only edit. It is left out of the `operations` of the `changes_validate`, `changes_apply`
-//! and `proposal_create` tool schemas (`catalog.rs` `schema_change_set`), and [`refusal`] refuses every one of those calls
+//! A hidden operation stays a GUI-only edit. It is left out of the `operations` of the `changes_validate` and `changes_apply`
+//! tool schemas (`catalog.rs` `schema_change_set`), and [`refusal`] refuses every one of those calls
 //! whose change set holds it, before the core is asked (`mcp.rs` `run`). The schema alone would not stop a client that sends
-//! the operation anyway. The host refuses the same calls, and `proposal.apply` of a stored change set that holds it, for every
+//! the operation anyway. The host refuses the same calls for every
 //! connection without the gui role (`designllm-host` `conn.rs` `review_refusal`), so a raw bridge or cli connection cannot
 //! send it either.
 //!
@@ -176,8 +176,8 @@ pub fn is_hidden(tag: &str) -> bool {
     OPERATIONS.iter().filter(|(_, exposure)| *exposure == Exposure::Hidden).any(|(name, _)| *name == tag)
 }
 
-/// UNSUPPORTED_OPERATION with one diagnostic when the change set of a `changes.validate`, `changes.apply` or
-/// `proposal.create` call (its params `arguments`) holds a hidden operation. Each operation is judged by its `op` tag alone,
+/// UNSUPPORTED_OPERATION with one diagnostic when the change set of a `changes.validate` or `changes.apply` call (its params
+/// `arguments`) holds a hidden operation. Each operation is judged by its `op` tag alone,
 /// so a hidden operation with malformed fields is refused too. None for any other method.
 pub fn refusal(method: &str, arguments: &Value) -> Option<DltError> {
     refusal_with(method, arguments, is_hidden)
@@ -189,15 +189,13 @@ pub fn refusal_with(method: &str, arguments: &Value, hidden: fn(&str) -> bool) -
         let operations = serde_json::json!({"operations":[{"op":"put_token"},{"op":"bind_token"},{"op":"set_theme"}]});
         return change_set_refusal_with(&operations, hidden);
     }
-    let change_set = match method {
-        "changes.validate" | "changes.apply" => arguments,
-        "proposal.create" => arguments.get("change_set")?,
-        _ => return None,
-    };
-    change_set_refusal_with(change_set, hidden)
+    if !matches!(method, "changes.validate" | "changes.apply") {
+        return None;
+    }
+    change_set_refusal_with(arguments, hidden)
 }
 
-/// The refusal of a ChangeSet given as JSON (a request's or a stored proposal's) that holds an operation `hidden` names.
+/// The refusal of a ChangeSet given as JSON that holds an operation `hidden` names.
 pub fn change_set_refusal_with(change_set: &Value, hidden: fn(&str) -> bool) -> Option<DltError> {
     let mut found: Vec<&str> = Vec::new();
     for tag in change_set.get("operations")?.as_array()?.iter().filter_map(|operation| operation.get("op")?.as_str()) {
@@ -257,7 +255,7 @@ mod tests {
     }
 
     /// The `op` tags of the `Operation` options of a change set schema (either full `definitions.Operation.oneOf`
-    /// or compact `operations.items.properties.op.enum` at root or under `change_set`).
+    /// or compact `operations.items.properties.op.enum`).
     fn schema_tags(schema: &Value) -> BTreeSet<String> {
         if let Some(options) = schema.pointer("/definitions/Operation/oneOf").and_then(Value::as_array) {
             return options
@@ -268,7 +266,6 @@ mod tests {
         }
         let compact_enum = schema
             .pointer("/properties/operations/items/properties/op/enum")
-            .or_else(|| schema.pointer("/properties/change_set/properties/operations/items/properties/op/enum"))
             .and_then(Value::as_array)
             .expect("the Operation options or compact op enum");
         compact_enum.iter().filter_map(|tag| tag.as_str().map(str::to_owned)).collect()
@@ -314,7 +311,6 @@ mod tests {
         for tool in ["changes_validate", "changes_apply"] {
             assert_eq!(schema_tags(&tool_schema(tool)), all, "{tool}");
         }
-        assert_eq!(schema_tags(&tool_schema("proposal_create")), all, "proposal_create");
         let intents: BTreeSet<String> =
             OPERATION_INTENTS.iter().flat_map(|(_, ops)| ops.iter().map(|op| (*op).to_owned())).collect();
         let exposed: BTreeSet<String> = OPERATIONS
@@ -374,7 +370,7 @@ mod tests {
     #[test]
     fn a_hidden_operation_leaves_the_change_tool_schemas() {
         let _hide = Hide::new(&["set_theme"]);
-        for tool in ["changes_validate", "changes_apply", "proposal_create"] {
+        for tool in ["changes_validate", "changes_apply"] {
             let tags = schema_tags(&tool_schema(tool));
             assert!(!tags.contains("set_theme"), "{tool} still offers set_theme");
             assert_eq!(tags.len(), OPERATIONS.len() - 1, "{tool} keeps the other operations");
@@ -442,7 +438,7 @@ mod tests {
         server.execute(&pending)
     }
 
-    /// `changes_validate`, `changes_apply` and `proposal_create` (the change set nested in its arguments) with `operations`.
+    /// `changes_validate` and `changes_apply` with `operations`.
     fn change_calls(operations: Value) -> Vec<(&'static str, Value)> {
         let change_set = json!({
             "request_id": "r-1", "actor": "agent", "workspace_id": "w", "artifact_id": "deck", "base_revision": 3,
@@ -450,8 +446,7 @@ mod tests {
         });
         vec![
             ("changes_validate", change_set.clone()),
-            ("changes_apply", change_set.clone()),
-            ("proposal_create", json!({ "change_set": change_set })),
+            ("changes_apply", change_set),
         ]
     }
 
@@ -488,11 +483,11 @@ mod tests {
     #[test]
     fn only_the_change_tools_are_judged() {
         let _hide = Hide::new(&["set_theme"]);
-        let arguments = json!({ "operations": [{ "op": "set_theme" }], "change_set": { "operations": [{ "op": "set_theme" }] } });
-        for method in ["changes.validate", "changes.apply", "proposal.create"] {
+        let arguments = json!({ "operations": [{ "op": "set_theme" }] });
+        for method in ["changes.validate", "changes.apply"] {
             assert!(refusal(method, &arguments).is_some(), "{method}");
         }
-        for method in ["proposal.apply", "figure.dataset.edit", "history.undo", "ui.command.run"] {
+        for method in ["figure.dataset.edit", "history.undo", "ui.command.run"] {
             assert!(refusal(method, &arguments).is_none(), "{method}");
         }
         assert!(refusal("changes.apply", &json!({ "operations": [{ "op": "no_such_operation" }] })).is_none());

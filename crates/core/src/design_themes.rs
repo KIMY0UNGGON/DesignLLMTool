@@ -219,7 +219,7 @@ impl crate::Workspace {
             crate::store::insert_receipt(&self.conn, &key, Some(&change.artifact_id), &crate::store::StoredResult::Committed { result: result.clone() })?;
             return Ok(result);
         }
-        self.apply_keyed_with_notes(&change, key.clone(), job, None, Some(notes))?;
+        self.apply_keyed_with_notes(&change, key.clone(), job, Some(notes))?;
         crate::store::find_receipt(&self.conn, &key)?.ok_or_else(|| integrity("committed design theme receipt is missing"))?
     }
 }

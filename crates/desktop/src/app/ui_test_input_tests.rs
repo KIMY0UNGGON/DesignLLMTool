@@ -402,48 +402,12 @@ fn canvas(host: &mut Host) -> String {
 }
 
 /// Item 8 through real approvals: the model-run confirmation an agent's `home.create` opens refuses a synthetic run before it
-/// plays, and its buttons are reported as human only; an agent's proposal row in the AI tab ends a run that presses its
-/// apply button, or activates it from the keyboard while it has the focus.
+/// plays, and its buttons are reported as human only.
 #[test]
 fn real_approvals_refuse_synthetic_presses_and_keys() {
     let mut bench = Bench::new(true);
     bench.window.app.ai_model = "claude-opus-5-5".into();
     let all = ["content", "design", "data"];
-    // An agent's proposal on the canvas: the AI tab lists it with its apply button.
-    let revision = bench.revision();
-    let workspace = bench.host.workspace_id.clone();
-    let change = super::test_support::change_set_arguments(
-        &workspace,
-        &bench.canvas,
-        revision,
-        &[designllm_contracts::Intent::Content],
-        vec![designllm_contracts::Operation::SetText { node_id: "t1".into(), text: "제안".into() }],
-    );
-    bench.host.call("proposal.create", json!({ "change_set": change })).expect("a proposal");
-    for _ in 0..20 {
-        bench.frame();
-    }
-    let layout = bench.layout();
-    let [x, y] = centre(layout.controls.iter().find(|control| control.label == "AI" && control.visible).expect("the AI tab").rect);
-    bench.input(json!([{ "type": "click", "x": x, "y": y, "after_frames": 4 }]));
-    let layout = bench.layout();
-    let apply = layout.controls.iter().find(|control| control.label == "적용" && control.human_only).expect("the apply button, human only").clone();
-    assert!(!layout.controls.iter().any(|control| control.label == "적용" && !control.human_only), "reported once, marked");
-    let [ax, ay] = centre(apply.rect);
-    let run = bench.run(UI_INPUT_COMMAND, json!({ "events": [{ "type": "click", "x": ax, "y": ay }] }), "agent_start", &all);
-    assert_eq!(run["status"], "failed", "{run}");
-    assert_eq!(run["error"]["diagnostics"][0]["code"], "HUMAN_ONLY");
-    assert_eq!(bench.text("t1"), "가", "the proposal is not applied");
-    // Focused (as Tab would leave it), the button is not activated by a synthetic Enter or Space either.
-    let id = bench.window.app.ui_test.as_ref().expect("test mode").human_only_ids().into_iter().find(|(label, _)| label == "적용").expect("its id").1;
-    for key in ["Enter", "Space"] {
-        bench.window.ctx.memory_mut(|memory| memory.request_focus(id));
-        bench.frame();
-        let run = bench.run(UI_INPUT_COMMAND, json!({ "events": [{ "type": "key", "key": key }] }), "agent_start", &all);
-        assert_eq!(run["error"]["diagnostics"][0]["code"], "HUMAN_ONLY", "{key}: {run}");
-    }
-    assert_eq!(bench.text("t1"), "가");
-
     // An agent asks for a model run from the home screen: the confirmation is open, so no synthetic run starts.
     bench.window.step(&mut bench.host, "nav.home", json!({})).expect("home");
     for _ in 0..4 {

@@ -1,5 +1,5 @@
 //! Change-pipeline regressions on a whole workspace, run against a minimal Canvas engine: a publisher's history steps that reach
-//! consumers linked later, the unpublish guard of history, a proposal job's refused apply, the commit gate and the hold refresh
+//! consumers linked later, the unpublish guard of history, a legacy proposal job's refusals, the commit gate and the hold refresh
 //! after a durable commit.
 use super::*;
 use std::path::PathBuf;
@@ -218,46 +218,65 @@ fn history_undo_of_a_publish_is_refused_while_the_system_has_consumers() {
     assert!(!current(&ws, &system).publishes_design_system);
 }
 
-/// A job that delivers as a proposal cannot apply its change set itself; that refusal is not recorded, so the same change set
-/// (request id included) becomes a proposal the user applies. proposal.apply keeps a receipt of its own, and a proposal applied
-/// by an earlier build (receipt under the change set's request id) still replays.
+/// Proposals were removed. A job an earlier build started with `deliver_as: proposal` still reads (its stored request keeps the
+/// key), but it never writes the document: its changes.apply is refused and nothing commits, and job.resume refuses it once it
+/// failed. Proposal events that build wrote still poll; a job-bound poll leaves them out. A new job.start naming deliver_as and
+/// the old proposal methods are refused.
 #[test]
-fn a_proposal_jobs_refused_apply_leaves_the_change_set_to_its_proposal() {
-    let (_root, mut ws, _) = open("proposal-job");
+fn a_legacy_proposal_job_reads_but_never_writes_or_resumes() {
+    let (_root, mut ws, _) = open("legacy-proposal-job");
     let wid = ws.id().to_owned();
     let artifact = create(&mut ws, "draft");
-    let job = call(&mut ws, "job.start", json!({
+    let start = |artifact: &str| json!({
         "request_id": new_id(), "artifact_id": artifact, "base_revision": 0, "allowed_intents": ["content"],
-        "runtime": "test", "model": "model", "effort": "low", "prompt": "retitle", "deliver_as": "proposal",
-    })).unwrap();
+        "runtime": "test", "model": "model", "effort": "low", "prompt": "retitle",
+    });
+    let mut with_deliver_as = start(&artifact);
+    with_deliver_as["deliver_as"] = json!("proposal");
+    assert_eq!(call(&mut ws, "job.start", with_deliver_as).unwrap_err().code, ErrorCode::InvalidArgument, "deliver_as is no longer a job.start field");
+    for method in ["proposal.create", "proposal.get", "proposal.preview", "proposal.apply"] {
+        assert_eq!(call(&mut ws, method, json!({})).unwrap_err().code, ErrorCode::UnsupportedOperation, "{method} is gone");
+    }
+
+    // The rows an earlier build left: the job's request with deliver_as, a proposal and its events.
+    let job = call(&mut ws, "job.start", start(&artifact)).unwrap();
+    let job_id = job["id"].as_str().unwrap().to_owned();
+    let request_json: String = ws.conn.query_row("SELECT request_json FROM jobs WHERE job_id = ?1", params![job_id], |row| row.get(0)).unwrap();
+    let mut request: Value = serde_json::from_str(&request_json).unwrap();
+    request["deliver_as"] = json!("proposal");
+    ws.conn.execute("UPDATE jobs SET request_json = ?2 WHERE job_id = ?1", params![job_id, request.to_string()]).unwrap();
+    store::merge_store_features(&ws.conn, &BTreeSet::from([store::JOB_DELIVER_AS_FEATURE.to_owned()])).unwrap();
+    ws.conn.execute(
+        "INSERT INTO proposals(proposal_id, request_id, content_hash, artifact_id, base_revision, change_set_json, status, job_id, attempt_id, error_json, diagnostics_json) VALUES ('p1', 'r1', 'h', ?1, 0, '{}', 'validated', ?2, ?3, NULL, '[]')",
+        params![artifact, job_id, job["attempt_id"].as_str().unwrap()],
+    ).unwrap();
+    for event in ["proposal.created", "proposal.applied"] {
+        store::insert_event(&ws.conn, Some(&artifact), Some(0), event, &json!({ "proposal_id": "p1", "job_id": job_id })).unwrap();
+    }
+
+    let read = call(&mut ws, "job.get", json!({ "job_id": job_id })).expect("the old job still reads");
+    assert_eq!(read["status"], "queued");
+    assert!(read.get("deliver_as").is_none());
+
     let mut changes = change_set(&wid, &artifact, 0, "content", json!({ "op": "set_text", "node_id": "page", "text": "Retitled" }));
-    changes["job_ref"] = json!({ "job_id": job["id"], "attempt_id": job["attempt_id"] });
-    let request_id = changes["request_id"].as_str().unwrap().to_owned();
-
-    let refused = call(&mut ws, "changes.apply", changes.clone()).unwrap_err();
+    changes["job_ref"] = json!({ "job_id": job_id, "attempt_id": job["attempt_id"] });
+    let refused = call(&mut ws, "changes.apply", changes).unwrap_err();
     assert_eq!(refused.code, ErrorCode::ContentLocked);
-    assert!(refused.message.contains("proposal.create"), "{}", refused.message);
-    let receipts: i64 = ws.conn.query_row("SELECT count(*) FROM receipts WHERE request_id = ?1", params![request_id], |row| row.get(0)).unwrap();
-    assert_eq!(receipts, 0, "the refusal of a proposal job's apply is not recorded");
+    assert!(refused.message.contains("earlier version"), "{}", refused.message);
+    assert_eq!((store::artifact_row(&ws.conn, &artifact).unwrap().current_revision, current(&ws, &artifact).title.as_str()), (0, "draft"));
 
-    let proposal = call(&mut ws, "proposal.create", json!({ "change_set": changes })).unwrap();
-    assert_eq!(proposal["status"], "validated");
-    let apply = json!({ "proposal_id": proposal["id"] });
-    let applied = call(&mut ws, "proposal.apply", apply.clone()).unwrap();
-    assert_eq!((applied["request_id"].as_str(), applied["revision"].as_u64()), (Some(request_id.as_str()), Some(1)));
-    assert_eq!(call(&mut ws, "proposal.apply", apply).unwrap(), applied, "a replay answers the stored result");
-    let revision_request: String = ws.conn.query_row("SELECT request_id FROM revisions WHERE artifact_id = ?1 AND revision = 1", params![artifact], |row| row.get(0)).unwrap();
-    assert_eq!(revision_request, request_id, "the revision carries the change set's request id (history.undo_change names it)");
-    assert_eq!(current(&ws, &artifact).title, "Retitled");
+    let polled = call(&mut ws, "events.poll", json!({ "after_seq": 0 })).expect("old proposal events still poll");
+    let names: Vec<&str> = polled["events"].as_array().unwrap().iter().filter_map(|e| e["event"].as_str()).collect();
+    assert!(names.contains(&"proposal.created") && names.contains(&"proposal.applied"), "{names:?}");
+    let attempt = JobRef { job_id: job_id.clone(), attempt_id: job["attempt_id"].as_str().unwrap().to_owned() };
+    let bound = ws.dispatch_bound(RpcRequest { protocol_version: PROTOCOL_VERSION, id: "poll".into(), method: "events.poll".into(), params: json!({ "after_seq": 0 }) }, Some(attempt.clone()));
+    let bound_events = bound.result.unwrap_or_else(|| panic!("a job-bound poll answers: {:?}", bound.error));
+    assert!(bound_events["events"].as_array().unwrap().iter().all(|e| !e["event"].as_str().unwrap_or_default().starts_with("proposal.")));
 
-    let mut again = change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Again" }));
-    again["job_ref"] = changes["job_ref"].clone();
-    let second = call(&mut ws, "proposal.create", json!({ "change_set": again })).unwrap();
-    let stored_request = json!({ "proposal_id": second["id"], "change_set": second["change_set"] });
-    let legacy = key_for("proposal.apply", second["change_set"]["request_id"].as_str().unwrap(), &stored_request).unwrap();
-    store::insert_receipt(&ws.conn, &legacy, Some(&artifact), &StoredResult::Committed { result: json!({ "applied_by": "an earlier build" }) }).unwrap();
-    assert_eq!(call(&mut ws, "proposal.apply", json!({ "proposal_id": second["id"] })).unwrap(), json!({ "applied_by": "an earlier build" }));
-    assert_eq!(store::artifact_row(&ws.conn, &artifact).unwrap().current_revision, 1);
+    ws.set_job_status(&attempt, JobStatus::Failed, None).unwrap();
+    let resumed = call(&mut ws, "job.resume", json!({ "job_id": job_id })).unwrap_err();
+    assert_eq!(resumed.code, ErrorCode::ContentLocked);
+    assert_eq!(store::job_row(&ws.conn, &job_id).unwrap().status, JobStatus::Failed, "the refused resume leaves the job as it was");
 }
 
 /// The holds of the reservations on an artifact are refreshed after its commit is durable: if the artifact cannot be read
@@ -505,9 +524,9 @@ fn a_workspace_without_the_relation_is_backfilled_on_open() {
 /// Bug 13: the guides send an ordinary edit once with changes.apply, without a changes.validate first. That is safe because
 /// changes.apply runs the same checks itself, at the moment it commits: a correct edit commits once, a repeat of the same request
 /// answers its receipt, and a stale base, a missing intent or one bad operation among several is refused as a whole with the
-/// stored text and revision kept. changes.validate and proposal.create never write.
+/// stored text and revision kept. changes.validate never writes.
 #[test]
-fn changes_apply_alone_checks_and_commits_atomically_and_validate_or_proposal_never_write() {
+fn changes_apply_alone_checks_and_commits_atomically_and_validate_never_writes() {
     let (_root, mut ws, _) = open("apply-alone");
     let wid = ws.id().to_owned();
     let artifact = create(&mut ws, "draft");
@@ -555,11 +574,5 @@ fn changes_apply_alone_checks_and_commits_atomically_and_validate_or_proposal_ne
     let other = change_set(&wid, &artifact, 1, "content", json!({ "op": "set_text", "node_id": "page", "text": "Other writer" }));
     call(&mut ws, "changes.apply", other).unwrap();
     assert_eq!(call(&mut ws, "changes.apply", checked).unwrap_err().code, ErrorCode::RevisionConflict, "a passed changes.validate is not a pass at commit time");
-    assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (2, "Other writer"));
-
-    // A proposal is validated and stored, not applied.
-    let proposed = change_set(&wid, &artifact, 2, "content", json!({ "op": "set_text", "node_id": "page", "text": "Proposed" }));
-    let proposal = call(&mut ws, "proposal.create", json!({ "change_set": proposed })).unwrap();
-    assert_eq!(proposal["status"], "validated");
     assert_eq!((revision(&ws), current(&ws, &artifact).title.as_str()), (2, "Other writer"));
 }

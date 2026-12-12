@@ -46,14 +46,14 @@ impl DesignMode {
     /// Concise mode-specific strategy injected into the matching task guide (keeping prompts slim).
     pub fn guidance(self) -> &'static str {
         match self {
-            Self::Persuade => "Mode: Persuade (landing page, poster, social post, pitch). Do not collapse to a plain white minimal report: Committed, Full, or Drenched colour grounds are encouraged when contrast stays WCAG-compliant (>= 4.5:1 body, >= 3.0:1 large text). Use a bold typographic scale (>= 2.5x headline-to-body ratio), one clear focal anchor, and generous negative space. When no brand palette or visual reference is given, call design_guide with topic directions (mode persuade) and preview 3 distinct directions with proposal_create and proposal_preview before full build.",
+            Self::Persuade => "Mode: Persuade (landing page, poster, social post, pitch). Do not collapse to a plain white minimal report: Committed, Full, or Drenched colour grounds are encouraged when contrast stays WCAG-compliant (>= 4.5:1 body, >= 3.0:1 large text). Use a bold typographic scale (>= 2.5x headline-to-body ratio), one clear focal anchor, and generous negative space. When no brand palette or visual reference is given, call design_guide with topic directions (mode persuade), pick the best-fit of its 3 distinct directions, tell the user which one, and apply it directly with changes_apply.",
             Self::Operate => "Mode: Operate (mobile screen, app UI, dashboard, interactive tool). Prioritize scanability, clarity, and ergonomics over drama: use a Restrained palette (clean neutral surfaces + one functional accent for primary actions/states), keep interactive controls at least 44 x 44 px, body text at least 14 px, and show elevation once (a hairline or a soft shadow, never both).",
             Self::Read => "Mode: Read (document, paper diagram, paper figure, reading-first slides). Prioritize effortless comprehension: clean neutral grounds, objective or functional colour (Okabe-Ito for plots, soft role tints for diagrams), clear heading scale (>= 1.25x per level), comfortable line lengths, generous outer margins, and zero decorative clutter.",
-            Self::Experience => "Mode: Experience (showcase, portfolio, gallery, editorial feature). Let the subject visual or typography command the frame with minimal chrome. Committed, Full, or Drenched grounds and asymmetric editorial rhythms are encouraged when legibility invariants hold. When no reference is given, call design_guide with topic directions (mode experience) and compare 3 distinct directions with proposal_create and proposal_preview.",
+            Self::Experience => "Mode: Experience (showcase, portfolio, gallery, editorial feature). Let the subject visual or typography command the frame with minimal chrome. Committed, Full, or Drenched grounds and asymmetric editorial rhythms are encouraged when legibility invariants hold. When no reference is given, call design_guide with topic directions (mode experience), pick the best-fit of its 3 distinct directions, tell the user which one, and apply it directly with changes_apply.",
         }
     }
 
-    /// Whether this mode benefits from the 3-direction explore-then-build proposal preview workflow.
+    /// Whether this mode starts from a choice among 3 distinct directions (explore, then build).
     pub fn prefers_exploration(self) -> bool {
         matches!(self, Self::Persuade | Self::Experience)
     }
@@ -1351,17 +1351,17 @@ pub fn directions_markdown_from(mode: DesignMode, subject: &str, picked: &[Selec
     }
     if mode.prefers_exploration() {
         out.push_str(
-            "\nNext step (Explore stage): create 3 real-content hero/cover previews using `proposal_create` (one per direction, no placeholder labels like \"Option A\"), render each with `proposal_preview` (`page_index: 0`; the image comes back in the same result), let the user choose or remix one, and apply the winning proposal with `proposal_apply` before building the rest of the artifact.\n",
+            "\nNext step (Explore stage): pick the direction above that best fits the subject and brief, tell the user in one line which one and why, and apply it straight to the artifact with `changes_apply` (its palette as design tokens: `put_token` on Canvas, `set_theme` on Slides), so the DesignLLMTool window shows it at once. Then build the rest of the artifact in that direction. Only when the user asks to compare looks, build each alternative in the artifact itself with real content (no placeholder labels like \"Option A\"): on Canvas one page per direction (`insert_page`), on Slides one candidate cover slide per direction at the front (`insert_page` at index 0, 1, 2); in other formats apply one look at a time. Let the user pick in the window, then delete the other pages with `remove_page` in one `changes_apply`.\n",
         );
     } else {
         out.push_str(
-            "\nNext step: pick the best-fit direction above, set its palette as design tokens (`put_token` on Canvas or `set_theme` on Slides), and build cleanly with `artifact_validate` + `render_get`.\n",
+            "\nNext step: pick the best-fit direction above, set its palette as design tokens (`put_token` on Canvas or `set_theme` on Slides) with `changes_apply`, and build directly in the artifact; check it with `artifact_validate` + `render_get`.\n",
         );
     }
     out
 }
 
-/// Human/agent-readable markdown summary of 3 selected directions + Canvas/Slides proposal instructions.
+/// Human/agent-readable markdown summary of 3 selected directions + how to apply the chosen one on Canvas/Slides.
 pub fn directions_markdown(mode: DesignMode, subject: &str, recent: &[String]) -> String {
     let picked = select_directions(mode, subject, recent);
     directions_markdown_from(mode, subject, &picked)

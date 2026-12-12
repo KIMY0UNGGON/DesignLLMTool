@@ -2789,18 +2789,11 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub target_ids: Vec<Id>,
     /// P1: MCP `clientInfo.name` of the current attempt's connection (`job.set_client`), once it connected.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub client_name: Option<String>,
-    /// P1: how the job delivers its work (JobStartRequest.deliver_as); absent = apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub deliver_as: Option<DeliverAs>,
     /// The number of the current attempt (`attempt_id`): 1 for the job's first, one more for each `job.resume`. A client
     /// tells a late answer of an attempt a resume replaced by it, since attempt ids carry no order. Absent from a host that
     /// does not report it.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub attempt_seq: Option<u64>,
 }
-/// How an AI job delivers its work. `apply` (the default when absent): the job commits with `changes.apply`.
-/// `proposal`: the job stores a `proposal.create` draft for the user to preview and apply; core refuses its `changes.apply`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliverAs { Apply, Proposal }
 /// Exact Figure revision a user explicitly approved as a source for an AI job.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -2822,14 +2815,10 @@ pub struct JobStartRequest {
     /// P1: create the artifact and start the job in one commit (home "create + request"): both
     /// exist afterwards or neither does. `artifact_id` must be empty and `base_revision` 0.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub create: Option<JobCreate>,
-    /// P1: `proposal` = deliver the work as a proposal the user previews and applies; absent = apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub deliver_as: Option<DeliverAs>,
 }
 /// The artifact `job.start` creates (the `artifact.create` params without `request_id`).
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct JobCreate { pub actor: String, #[serde(flatten)] pub options: CreateRequest }
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct Proposal { pub id: Id, pub change_set: ChangeSet, pub status: String, pub preview: Option<RenderSnapshot> }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RpcRequest { pub protocol_version: u32, pub id: String, pub method: String, #[serde(default)] pub params: Value }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

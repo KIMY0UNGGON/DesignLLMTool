@@ -1709,8 +1709,6 @@ impl DesktopApp {
                 text.clone_into(value);
             }
         }
-        let delivery = json!({ "deliver_as": start.get("deliver_as").cloned().unwrap_or(Value::Null) });
-        let _ = self.proposal_command("ai.deliver_as", &delivery);
         let targets = start.get("target_ids").and_then(Value::as_array).into_iter().flatten()
             .filter_map(Value::as_str).map(str::to_owned).collect();
         self.ui.user_selection = self.active.as_ref().map(|active| (self.view_id.clone(), active.id.clone(), targets));

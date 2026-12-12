@@ -40,22 +40,12 @@ impl CommitKind {
     fn event(self) -> &'static str { match self { Self::Change => "artifact.changed", Self::Undo { .. } | Self::Revert => "artifact.undone", Self::Redo { .. } => "artifact.redone" } }
 }
 
-/// Proposal completion metadata written inside the same transaction as the committed change (`BUG-02`).
-#[derive(Clone, Debug)]
-pub(crate) struct ProposalApplyCommit {
-    pub proposal_id: String,
-    pub job_id: Option<String>,
-    /// The request id of the proposal's change set. The revision, its event and the result carry it; the receipt of
-    /// proposal.apply has an id derived from the proposal (`Candidate::key`).
-    pub change_request_id: String,
-}
-
 pub(crate) struct Candidate {
     pub key: RequestKey,
     pub artifact_id: String,
     pub actor: String,
     pub job: Option<JobRef>,
-    /// Job recorded for audit only (proposal applied by a user).
+    /// Job recorded on the revision for audit only, without its write check (other members of a job's history or design-system commit).
     pub audit_job: Option<JobRef>,
     pub allowed: BTreeSet<Intent>,
     pub base_revision: Revision,
@@ -77,14 +67,6 @@ pub(crate) struct Candidate {
     /// Persisted extension keys are merged in the same transaction as the snapshot.
     pub persisted_features: BTreeSet<String>,
     pub receipt_notes: Option<Vec<Value>>,
-    pub proposal_apply: Option<ProposalApplyCommit>,
-}
-
-impl Candidate {
-    /// The request id the revision, its event and the result carry: the receipt's, or for proposal.apply the change set's.
-    fn change_request_id(&self) -> &str {
-        self.proposal_apply.as_ref().map_or(&self.key.request_id, |proposal| &proposal.change_request_id)
-    }
 }
 
 /// What differs between the callers of the commit gate (`Workspace::commit_gate`).
@@ -94,7 +76,7 @@ struct GateSpec<'a> {
     /// The message of the `no_effect` diagnostic, when the candidate is the base.
     no_effect: &'a str,
     /// The writer whose own reservations the post-check passes (`check_changed`): its actor and job. An empty actor and no
-    /// job own nothing. None skips the post-check (a proposal preview commits nothing).
+    /// job own nothing. None skips the post-check.
     writer: Option<(&'a str, Option<&'a str>)>,
 }
 
@@ -179,33 +161,23 @@ impl Workspace {
         self.check_change_shape(&cs, "")?;
         let job = effective_job(bound, cs.job_ref.as_ref(), self.caller.as_deref())?;
         let key = change_key("changes.apply", &cs, job.as_ref())?;
-        to_value(&self.apply_keyed(&cs, key, job, None)?)
+        to_value(&self.apply_keyed(&cs, key, job)?)
     }
 
-    pub(crate) fn apply_keyed(&mut self, cs: &ChangeSet, key: RequestKey, job: Option<JobRef>, audit_job: Option<JobRef>) -> DltResult<ChangeResult> {
-        self.apply_keyed_inner(cs, key, job, audit_job, None, None)
+    pub(crate) fn apply_keyed(&mut self, cs: &ChangeSet, key: RequestKey, job: Option<JobRef>) -> DltResult<ChangeResult> {
+        self.apply_keyed_with_notes(cs, key, job, None)
     }
 
-    pub(crate) fn apply_keyed_with_notes(&mut self, cs: &ChangeSet, key: RequestKey, job: Option<JobRef>, audit_job: Option<JobRef>, notes: Option<Vec<Value>>) -> DltResult<ChangeResult> {
-        self.apply_keyed_inner(cs, key, job, audit_job, notes, None)
-    }
-
-    pub(crate) fn apply_keyed_for_proposal(&mut self, cs: &ChangeSet, key: RequestKey, audit_job: Option<JobRef>, proposal: ProposalApplyCommit) -> DltResult<ChangeResult> {
-        self.apply_keyed_inner(cs, key, None, audit_job, None, Some(proposal))
-    }
-
-    fn apply_keyed_inner(&mut self, cs: &ChangeSet, key: RequestKey, job: Option<JobRef>, audit_job: Option<JobRef>, notes: Option<Vec<Value>>, proposal: Option<ProposalApplyCommit>) -> DltResult<ChangeResult> {
+    pub(crate) fn apply_keyed_with_notes(&mut self, cs: &ChangeSet, key: RequestKey, job: Option<JobRef>, notes: Option<Vec<Value>>) -> DltResult<ChangeResult> {
         if let Some(found) = store::find_receipt(&self.conn, &key)? {
             return found.and_then(|v| serde_json::from_value(v).map_err(|e| integrity(format!("stored change receipt is unreadable: {e}"))));
         }
         let staging = self.staging();
-        let mut cand = match self.evaluate_change_as(cs, &key, job.as_ref(), audit_job.as_ref(), &staging) {
+        let mut cand = match self.evaluate_change(cs, &key, job.as_ref(), &staging) {
             Ok(c) => c,
             Err(e) => return Err(self.reject(&key, Some(&cs.artifact_id), e)),
         };
-        cand.audit_job = audit_job;
         cand.receipt_notes = notes;
-        cand.proposal_apply = proposal;
         self.commit_design_system_change(cand, &staging)
     }
 
@@ -222,30 +194,19 @@ impl Workspace {
     }
 
     pub(crate) fn evaluate_change(&mut self, cs: &ChangeSet, key: &RequestKey, job: Option<&JobRef>, staging: &StagingAssets) -> DltResult<Candidate> {
-        self.evaluate_change_as(cs, key, job, None, staging)
-    }
-    /// `author`: the job a user-applied proposal came from. Its target reservation lets the change
-    /// through, because the change is that job's work.
-    pub(crate) fn evaluate_change_as(&mut self, cs: &ChangeSet, key: &RequestKey, job: Option<&JobRef>, author: Option<&JobRef>, staging: &StagingAssets) -> DltResult<Candidate> {
         let row = store::artifact_row(&self.conn, &cs.artifact_id)?;
         let rev = row.current_revision;
-        self.evaluate_change_at(cs, key, job, author, job, staging, &row, rev, &row.current_snapshot.clone(), false).map_err(|e| e.at(rev))
+        self.evaluate_change_at(cs, key, job, staging, &row, rev, &row.current_snapshot.clone()).map_err(|e| e.at(rev))
     }
 
-    /// Read-only candidate for proposal previews: source scope applies for a job, but write intents,
-    /// target scope and reservations do not.
-    pub(crate) fn evaluate_preview(&mut self, cs: &ChangeSet, key: &RequestKey, staging: &StagingAssets, row: &store::ArtifactRow, rev: Revision, base_snapshot: &str, source_job: Option<&JobRef>) -> DltResult<Candidate> {
-        self.evaluate_change_at(cs, key, None, None, source_job, staging, row, rev, base_snapshot, true)
-    }
-
-    /// Evaluate on an explicit base (current, or a proposal's historical base for previews).
+    /// Evaluate on the artifact's current revision `rev` (`row`, `base_snapshot`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn evaluate_change_at(&mut self, cs: &ChangeSet, key: &RequestKey, job: Option<&JobRef>, author: Option<&JobRef>, source_job: Option<&JobRef>, staging: &StagingAssets, row: &store::ArtifactRow, rev: Revision, base_snapshot: &str, preview: bool) -> DltResult<Candidate> {
+    fn evaluate_change_at(&mut self, cs: &ChangeSet, key: &RequestKey, job: Option<&JobRef>, staging: &StagingAssets, row: &store::ArtifactRow, rev: Revision, base_snapshot: &str) -> DltResult<Candidate> {
         if cs.base_revision != rev {
             return Err(err(ErrorCode::RevisionConflict, format!("base_revision {} is not the current revision {rev}", cs.base_revision)));
         }
         let job_row = match job { Some(j) => Some(crate::jobs::check_job_write(&self.conn, j, &cs.artifact_id, &cs.allowed_intents)?), None => None };
-        if !preview && job_row.is_none() {
+        if job_row.is_none() {
             for dep in &cs.read_dependencies {
                 if dep.id == cs.artifact_id {
                     if dep.revision.is_some_and(|r| r != rev) { return Err(err(ErrorCode::RevisionConflict, format!("read dependency {} is not at revision {rev}", dep.id)).ids([dep.id.clone()])); }
@@ -263,14 +224,7 @@ impl Workspace {
                 }
             }
         }
-        let preview_job_row = if job.is_none() {
-            match source_job {
-                Some(j) => Some(crate::jobs::check_job_write(&self.conn, j, &cs.artifact_id, &BTreeSet::new())?),
-                None => None,
-            }
-        } else { None };
-        let source_job_row = job_row.as_ref().or(preview_job_row.as_ref());
-        let pass = job.or(author).map(|j| j.job_id.as_str());
+        let pass = job.map(|j| j.job_id.as_str());
         let missing = missing_intents(&cs.operations, &cs.allowed_intents);
         if !missing.is_empty() {
             let locked: Vec<String> = cs.operations.iter().filter(|op| !op.intents().is_subset(&cs.allowed_intents)).flat_map(op_targets).collect();
@@ -278,26 +232,23 @@ impl Workspace {
         }
         cs.operations.iter().try_for_each(Operation::check_new_interaction_urls)?;
         let targets: BTreeSet<String> = cs.operations.iter().flat_map(op_targets).collect();
-        if !preview && cs.operations.iter().any(moves_workbook_cells) {
+        if cs.operations.iter().any(moves_workbook_cells) {
             if let Some((ids, owner)) = self.views.busy_any(&cs.artifact_id, &cs.actor, pass) {
                 return Err(err(ErrorCode::TargetBusy, format!("workbook targets are reserved by {owner:?}")).ids(ids));
             }
         }
-        if let Some((ids, owner)) = if preview { None } else { self.views.busy(&cs.artifact_id, &targets, &cs.actor, pass) } {
+        if let Some((ids, owner)) = self.views.busy(&cs.artifact_id, &targets, &cs.actor, pass) {
             return Err(err(ErrorCode::TargetBusy, format!("targets are reserved by {owner:?} (composition, drag or an AI job in progress)")).ids(ids));
         }
         let engine = self.engine_by_id(&row.engine_id)?;
         let renderer = self.renderer.clone();
         let base = self.load(&*engine, base_snapshot, rev)?;
-        let current_source_artifact = if source_job_row.is_some() && rev != row.current_revision {
-            Some(self.load(&*engine, &row.current_snapshot, row.current_revision)?)
-        } else { None };
-        let source_artifact = current_source_artifact.as_ref().unwrap_or(&base);
+        let source_artifact = &base;
         if job_row.is_some() {
             check_job_read_dependencies(cs, &base, rev)?;
         }
-        let mut job_assets = source_job_row.map(|job_row| self.job_asset_scope_for(job_row, source_artifact)).transpose()?;
-        if let (Some(source_job_row), Some(allowed_assets)) = (source_job_row, job_assets.as_ref()) {
+        let mut job_assets = job_row.as_ref().map(|job_row| self.job_asset_scope_for(job_row, source_artifact)).transpose()?;
+        if let (Some(source_job_row), Some(allowed_assets)) = (job_row.as_ref(), job_assets.as_ref()) {
             let mut requested_assets = BTreeSet::new();
             asset_refs(&serde_json::to_value(&cs.operations).map_err(|e| err(ErrorCode::Internal, e.to_string()))?, &mut requested_assets);
             for op in &cs.operations {
@@ -350,7 +301,7 @@ impl Workspace {
         let passed = self.commit_gate(&*engine, &cs.artifact_id, &base, base_snapshot, &candidate, prepared.diagnostics, &prepared.changed_ids, &cs.allowed_intents, staging, GateSpec {
             subject: "the change",
             no_effect: "operations did not change the artifact",
-            writer: (!preview).then_some((cs.actor.as_str(), pass)),
+            writer: Some((cs.actor.as_str(), pass)),
         })?;
         let staged = staging.take_staged();
         if let Some(allowed_assets) = job_assets.as_mut() {
@@ -364,7 +315,7 @@ impl Workspace {
             key: key.clone(), artifact_id: cs.artifact_id.clone(), actor: cs.actor.clone(), job: job.cloned(), audit_job: None,
             allowed: cs.allowed_intents.clone(), base_revision: rev, before: base_snapshot.to_string(), after: passed.hash, after_bytes: Some(passed.bytes),
             title: candidate.title.clone(), changed_ids: prepared.changed_ids, intents,
-            diagnostics: passed.diagnostics, kind: CommitKind::Change, staged, candidate: Some(candidate), design_system_revision_guard: None, undone_change: None, created_ids, persisted_features: passed.persisted_features, receipt_notes: None, proposal_apply: None,
+            diagnostics: passed.diagnostics, kind: CommitKind::Change, staged, candidate: Some(candidate), design_system_revision_guard: None, undone_change: None, created_ids, persisted_features: passed.persisted_features, receipt_notes: None,
         })
     }
 

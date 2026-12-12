@@ -411,14 +411,14 @@ fn window_started_home_job_does_not_follow_its_creation_event() {
 }
 
 #[test]
-fn applied_proposal_reply_marks_its_commit_as_the_windows() {
+fn applied_reply_marks_its_commit_as_the_windows() {
     let mut h = Harness::new();
     h.open_document("canvas", 1);
     h.app.handle_payload(&h.ctx, 0, PendingAction::Apply,
-        RpcPayload::Json(json!({ "request_id": "proposal-request", "artifact_id": "a1", "revision": 2 })));
+        RpcPayload::Json(json!({ "request_id": "apply-request", "artifact_id": "a1", "revision": 2 })));
     h.app.ai_prompt = "editing".into();
     let mut value = event(1, 2, "a2");
-    value["events"][0]["detail"]["request_id"] = json!("proposal-request");
+    value["events"][0]["detail"]["request_id"] = json!("apply-request");
     h.app.handle_events(value);
     assert!(h.app.agent_follow.notices.is_empty());
 }
@@ -1368,24 +1368,19 @@ fn hello_starts_the_baseline_poll_immediately_and_only_once() {
 }
 
 #[test]
-fn proposals_in_a_replayed_batch_are_recorded_once_without_following_old_work() {
+fn a_replayed_batch_does_not_follow_old_work() {
     let mut h = Harness::new();
     h.open_document("canvas", 1);
     h.app.handle_events(json!({ "events": [], "last_seq": 5, "resync_required": true }));
     h.sent();
     let batch = json!({ "events": [
         { "event_seq": 1, "artifact_id": "a2", "revision": 0, "event": "artifact.created",
-          "detail": { "actor": "mcp:c1:claude" } },
-        { "event_seq": 2, "artifact_id": "a1", "revision": 1, "event": "proposal.created",
-          "detail": { "proposal_id": "p1", "status": "validated" } }
+          "detail": { "actor": "mcp:c1:claude" } }
     ], "last_seq": 5 });
     h.app.handle_events(batch.clone());
-    assert_eq!(h.app.listed_proposal_ids(), ["p1"]);
     assert_eq!(h.app.active.as_ref().unwrap().id, "a1");
     assert!(h.app.agent_follow.notices.is_empty());
-    h.app.invoke("proposal.discard", json!({ "proposal_id": "p1" })).unwrap();
     h.app.handle_events(batch);
-    assert!(h.app.listed_proposal_ids().is_empty());
     assert_eq!(h.app.agent_poll_cursor(), 5);
 }
 

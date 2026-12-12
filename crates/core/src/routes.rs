@@ -4,7 +4,7 @@ use crate::blobs::is_hash;
 use crate::errors::{err, integrity, invalid, not_found, sql, unsupported, ErrExt};
 use crate::files::{check_source_path, mime_for, read_source};
 use crate::store;
-use crate::views::{check_transform, emu_to_screen, screen_to_emu, SceneEntry, SnapshotKey, ViewState, DEFAULT_RESERVATION_MS, MAX_RESERVATION_MS};
+use crate::views::{check_transform, emu_to_screen, screen_to_emu, SceneEntry, ViewState, DEFAULT_RESERVATION_MS, MAX_RESERVATION_MS};
 use crate::{asset_refs, b64, to_value, EventBatch, Workspace, MAX_CHUNK_BYTES};
 use designllm_contracts::*;
 use rusqlite::{params, TransactionBehavior};
@@ -544,16 +544,6 @@ impl Workspace {
         Ok(entry)
     }
 
-    /// One-page RenderSnapshot + PNG preview. `key == None`: preview-only (not queryable).
-    /// `region` (page EMU, inside the page): only that rectangle is encoded; the scene keeps the
-    /// whole page and the preview transform's crop is the region, so queries stay in page EMU.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn encode_page(&mut self, scene: &RenderScene, assets: &dyn AssetStore, artifact_id: &str, revision: Revision, page_index: u32, profile: &RenderProfile, region: Option<Rect>, key: Option<SnapshotKey>) -> DltResult<RenderSnapshot> {
-        let (snapshot, preview, _) = crate::render_split::page_snapshot(&*self.renderer, scene, assets, artifact_id, revision, page_index, profile, region, false)?;
-        self.renders.insert(snapshot.clone(), key, preview);
-        Ok(snapshot)
-    }
-
     /// `node_frames` (RenderRequest.include_node_frames): the scene comes from the engine's
     /// `layout_with_node_frames`; the snapshot is cached under its own key.
     pub(crate) fn render_snapshot(&mut self, artifact_id: &str, revision: Revision, page_index: u32, profile: &RenderProfile, region: Option<Rect>, node_frames: bool) -> DltResult<RenderSnapshot> {
@@ -588,7 +578,6 @@ impl Workspace {
         let entry = self.renders.snapshot(&q.snapshot_id).cloned()
             .ok_or_else(|| err(ErrorCode::StaleRender, format!("render snapshot {} is unknown or expired; call render.get", q.snapshot_id)))?;
         let snap = entry.snapshot;
-        if entry.key.artifact_id.is_empty() { return Err(err(ErrorCode::StaleRender, "proposal previews are not queryable; render the committed revision")); }
         if snap.artifact_id != q.artifact_id { return Err(invalid("snapshot belongs to another artifact")); }
         let row = store::artifact_row(&self.conn, &q.artifact_id)?;
         if snap.revision != row.current_revision {
@@ -976,12 +965,8 @@ impl Workspace {
         if let Some(j) = job {
             let artifact = store::job_row(&self.conn, &j.job_id)?.artifact_id;
             batch.events.retain(|e| e.artifact_id.as_deref() == Some(artifact.as_str()));
-            // 83: a job polls only its own proposals' events. The proposal row names the job (old applied events do not).
-            let conn = &self.conn;
-            batch.events.retain(|e| {
-                !e.event.starts_with("proposal.")
-                    || e.detail.get("proposal_id").and_then(Value::as_str).and_then(|pid| crate::jobs::proposal_owner(conn, pid).ok()).and_then(|(_, owner)| owner).as_deref() == Some(j.job_id.as_str())
-            });
+            // 83: proposal events an earlier build wrote may name another job; a job is shown none of them.
+            batch.events.retain(|e| !e.event.starts_with("proposal."));
             batch.artifacts.retain(|a| a.id == artifact);
         }
         match (&p.view_id, &p.view_token) {

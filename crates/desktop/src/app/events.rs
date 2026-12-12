@@ -164,11 +164,6 @@ impl DesktopApp {
             let Some(sequence) = event.get("event_seq").and_then(Value::as_u64) else {
                 continue;
             };
-            // The follow baseline can be ahead of a separately delivered proposal batch.
-            if sequence > self.agent_follow.proposal_delivery_seq {
-                self.record_proposal(&event);
-                self.agent_follow.proposal_delivery_seq = sequence;
-            }
             if sequence <= delivered {
                 continue;
             }

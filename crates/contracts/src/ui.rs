@@ -319,7 +319,7 @@ pub struct UiLayoutControl {
     pub rect: UiPointRect,
     pub enabled: bool,
     pub visible: bool,
-    /// A person's approval (a model run, discarding held edits, applying an agent's proposal, accepting export losses):
+    /// A person's approval (a model run, discarding held edits, accepting export losses):
     /// a `ui.input` press on it ends the run with HUMAN_ONLY.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub human_only: bool,
 }

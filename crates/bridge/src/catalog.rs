@@ -46,9 +46,6 @@ pub enum Post {
     None,
     /// `render.get`: the `preview` asset (PNG) is fetched, verified, and returned as image content.
     RenderPreview,
-    /// `proposal.preview`: the nested `preview.preview` PNG of the candidate is returned as image content with a short text
-    /// summary. Unlike `RenderPreview` it never marks the artifact's revision as rendered (the strict export gate).
-    ProposalPreview,
     /// `asset.read`: the whole asset is fetched in chunks, verified by hash, and returned as image or text content.
     AssetContent,
     /// `ui.screenshot`: the run is awaited, then its stored PNG is returned as image content.
@@ -824,7 +821,7 @@ pub(crate) fn exposed_operation_tags() -> Vec<Value> {
         .collect()
 }
 
-/// Lightweight ChangeSet schema for `changes_validate` and `proposal_create`.
+/// Lightweight ChangeSet schema for `changes_validate`.
 /// Keeps the full top-level envelope and exposed `op` enum while deferring full `Operation`
 /// field definitions to `changes_apply` so `tools/list` does not triplicate ~100 KB of definitions.
 fn schema_change_set_compact() -> Value {
@@ -942,7 +939,7 @@ fn schema_design_guide() -> Value {
             "mode": { "type": "string", "enum": ["persuade", "operate", "read", "experience"], "description": "Optional design mode override for topic=directions or step-scoped guidance." },
             "subject": { "type": "string", "description": "Optional subject/topic phrase to deterministically seed 3 diverse visual directions when topic=directions." },
             "recent": { "type": "array", "items": { "type": "string" }, "description": "Optional recently used archetype IDs to avoid repeating when topic=directions." },
-            "stage": { "type": "string", "enum": ["explore", "build"], "description": "Optional step-scoped guidance stage: explore (3-direction proposal previews) or build (implementation and quality checks)." },
+            "stage": { "type": "string", "enum": ["explore", "build"], "description": "Optional step-scoped guidance stage: explore (mode framing and 3 visual directions; the chosen one is applied directly) or build (implementation and quality checks)." },
         }),
         &[],
         false,
@@ -1055,42 +1052,6 @@ fn schema_events_poll() -> Value {
         &[],
         false,
     )
-}
-fn schema_proposal_id() -> Value {
-    object(json!({ "proposal_id": string() }), &["proposal_id"], false)
-}
-fn schema_proposal_preview() -> Value {
-    object(
-        json!({
-            "proposal_id": string(),
-            "page_index": integer(0),
-            "profile": opaque_object(),
-        }),
-        &["proposal_id"],
-        false,
-    )
-}
-/// `{ change_set: ChangeSet }`. The ChangeSet's `#/definitions/...` references are lifted to the root so
-/// they still resolve after the ChangeSet is nested under a property.
-fn schema_proposal_create() -> Value {
-    let mut change_set = schema_change_set_compact();
-    let mut definitions = Map::new();
-    if let Value::Object(map) = &mut change_set {
-        map.remove("$schema");
-        if let Some(Value::Object(defs)) = map.remove("definitions") {
-            definitions = defs;
-        }
-    }
-    let mut root = object(json!({ "change_set": change_set }), &["change_set"], false);
-    if let Value::Object(map) = &mut root {
-        if !definitions.is_empty() {
-            map.insert("definitions".into(), Value::Object(definitions));
-        }
-    }
-    root
-}
-fn schema_proposal_apply() -> Value {
-    schema_proposal_id()
 }
 fn schema_figure_render_link() -> Value {
     object(
@@ -1240,14 +1201,10 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("source_import_csv", "source.import_csv", "Import CSV dataset", "Parses a CSV asset into a dataset. Optional columns declare each column's data_type and unit. Malformed and ambiguous cells are reported, not guessed.", CHANGE, Post::None, schema_source_import_csv),
         t("figure_dataset_edit", "figure.dataset.edit", "Edit dataset cells", "Checks previous raw values, creates a derived immutable dataset version and atomically updates plots in this figure. Requires data intent.", CHANGE, Post::None, schema_dataset_edit),
         t("web_materialize", "web.materialize", "Materialize web source", "Writes a copy of the revision's source files. The desktop web board loads and refreshes automatically on Windows with WebView2.", CHANGE, Post::None, schema_web_materialize),
-        t("job_start", "job.start", "Start AI job", "Queues an AI job for an artifact. Optional figure_refs explicitly pins Figure artifact IDs and exact revisions that the job may render; source_refs authorizes asset hashes only. Optional deliver_as proposal makes the job deliver a proposal_create draft that the user previews and applies; core refuses every change the job would commit itself (changes_apply, history undo/redo, figure_dataset_edit) with CONTENT_LOCKED. The host starts the runtime with a job-bound MCP connection.", AGENT_START, Post::None, schema_job_start),
+        t("job_start", "job.start", "Start AI job", "Queues an AI job for an artifact. Optional figure_refs explicitly pins Figure artifact IDs and exact revisions that the job may render; source_refs authorizes asset hashes only. The job applies its changes to the artifact directly, so the GUI shows them as they land. The host starts the runtime with a job-bound MCP connection.", AGENT_START, Post::None, schema_job_start),
         t("job_get", "job.get", "Get job", "Returns the state of a job and its current attempt.", READ, Post::None, schema_job_id_only),
         t("job_cancel", "job.cancel", "Cancel job", "Cancels a job. If attempt_id is supplied, it must still be the current attempt or the cancellation is refused with JOB_NOT_ACTIVE; omitting it preserves job-id-only behavior. Changes committed before cancellation remain, and later changes from the canceled attempt are refused.", CHANGE, Post::None, schema_job_cancel),
         t("job_resume", "job.resume", "Resume job", "Starts a new attempt for a failed or conflicted job.", AGENT_START, Post::None, schema_job_id_only),
-        t("proposal_create", "proposal.create", "Create proposal", "Stores a change draft for preview and later apply. Uses the exact same ChangeSet/operations schema as changes_apply; operation_schema gives the fields of operations changes_apply lists by name only. Its fields and operations are checked against the target engine's capability report when validated or applied; artifact_validate reports that support. Unsupported values are refused with UNSUPPORTED_OPERATION.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_proposal_create),
-        t("proposal_get", "proposal.get", "Get proposal", "Returns a stored proposal with its base revision and diagnostics.", READ, Post::None, schema_proposal_id),
-        t("proposal_preview", "proposal.preview", "Preview proposal", "Renders a stored proposal without changing the artifact. The PNG preview is returned as image content.", READ, Post::ProposalPreview, schema_proposal_preview),
-        t("proposal_apply", "proposal.apply", "Apply proposal", "Applies a stored proposal through the normal change-set checks, including engine capability and shared design-system group checks.", CHANGE, Post::None, schema_proposal_apply),
         t("events_poll", "events.poll", "Poll events", "Returns the events after a sequence number. resync_required means re-read the context.", READ, Post::None, schema_events_poll),
         t("ui_state_read", "ui.state.read", "Read GUI state", "Reads what the live GUI view shows: screen, artifact, revision, page, selection, zoom, viewport, panels, tool and detail, with its state_seq and age. Omit view_id for the most recently published live view. UNAVAILABLE means no live GUI view (the app is not open, or its view has expired).", READ, Post::None, schema_ui_view),
         t("ui_command_list", "ui.command.list", "List GUI commands", "Lists the command registry of the live GUI view: each button, menu item and shortcut as a command with id, label, args_schema, intents, permission (read, change, file_write or agent_start), enabled and shortcut. A command with enabled false is refused when run. UNAVAILABLE means no live GUI view.", READ, Post::None, schema_ui_view),
@@ -1272,6 +1229,16 @@ pub fn tools_for(scope: Scope) -> Vec<ToolSpec> {
 /// Looks up a tool by its MCP name.
 pub fn find(tools: &[ToolSpec], name: &str) -> Option<ToolSpec> {
     tools.iter().find(|tool| tool.name == name).copied()
+}
+
+/// Tools this build no longer has: the draft-and-preview step is gone, and every change lands on the artifact directly.
+const REMOVED_TOOLS: &[&str] = &["proposal_create", "proposal_get", "proposal_preview", "proposal_apply"];
+
+/// The answer to a call of a removed tool: what replaced it. `None` for every other name.
+pub fn removed_tool_message(name: &str) -> Option<String> {
+    REMOVED_TOOLS.contains(&name).then(|| {
+        format!("{name} was removed. Send the change with changes_apply: it lands on the artifact directly and the DesignLLMTool window shows it at once.")
+    })
 }
 
 /// Precomputed top-level validation metadata extracted once per tool (`MCP-01`).
@@ -1647,6 +1614,16 @@ mod tests {
     }
 
     #[test]
+    fn removed_draft_tools_point_the_agent_to_changes_apply() {
+        for &name in REMOVED_TOOLS {
+            assert!(find(&catalog(), name).is_none(), "{name} is not listed");
+            let message = removed_tool_message(name).expect("a removed tool has a message");
+            assert!(message.contains("changes_apply") && message.contains("window"), "{message}");
+        }
+        assert!(removed_tool_message("changes_apply").is_none());
+    }
+
+    #[test]
     fn design_theme_tools_are_available_to_job_agents() {
         let tools = tools_for(Scope::JobBound);
         let search = find(&tools, "design_themes_search").unwrap();
@@ -1804,14 +1781,6 @@ mod tests {
     }
 
     #[test]
-    fn proposal_schema_keeps_contract_references_resolvable_at_the_root() {
-        let schema = schema_proposal_create();
-        assert!(schema.get("definitions").is_some(), "definitions moved to the root");
-        assert!(schema["properties"].get("definitions").is_none());
-        assert_eq!(schema["required"], json!(["change_set"]));
-    }
-
-    #[test]
     fn every_tool_declares_all_four_hints_explicitly() {
         for tool in catalog() {
             let mcp = tool.to_mcp();
@@ -1943,8 +1912,7 @@ mod tests {
                 "render_selection_rects", "asset_import", "asset_read", "asset_lookup", "selection_set",
                 "targets_reserve", "targets_release", "targets_list", "clients_list", "templates_list", "templates_preview", "flow_styles", "view_transform_set", "context_read", "figure_render_link",
                 "source_extract_pdf", "source_import_csv", "figure_dataset_edit", "web_materialize", "job_start",
-                "job_get", "job_cancel", "job_resume", "proposal_create", "proposal_get", "proposal_preview",
-                "proposal_apply", "events_poll", "ui_state_read", "ui_command_list", "ui_command_get", "ui_command_run",
+                "job_get", "job_cancel", "job_resume", "events_poll", "ui_state_read", "ui_command_list", "ui_command_get", "ui_command_run",
                 "ui_screenshot", "design_quality_waive",
             ],
             "a tool name changed; update this list deliberately"
@@ -1992,7 +1960,7 @@ mod tests {
                 );
             }
         }
-        for tool in ["changes_validate", "proposal_create"] {
+        for tool in ["changes_validate"] {
             let spec = find(&tools_for(Scope::Workspace), tool).expect("tool");
             assert!(spec.description.contains("changes_apply"), "{tool} should reference changes_apply schema");
             assert!(spec.description.contains("operation_schema"), "{tool} should say where the fields of a listed-by-name operation are");
@@ -2241,7 +2209,7 @@ mod tests {
 
     #[test]
     fn the_change_tools_say_how_a_refusal_looks_and_where_the_capability_report_is() {
-        for tool in ["changes_validate", "changes_apply", "proposal_create"] {
+        for tool in ["changes_validate", "changes_apply"] {
             let spec = find(&tools_for(Scope::Workspace), tool).expect("tool");
             assert!(spec.description.contains("UNSUPPORTED_OPERATION"), "{tool} must name the refusal");
             assert!(spec.description.contains("artifact_validate"), "{tool} must name where the capability report is");

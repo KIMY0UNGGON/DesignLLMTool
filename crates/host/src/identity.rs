@@ -63,13 +63,12 @@ impl Identity {
         self.per_connection
     }
 
-    /// Rewrites the actors of a core request into this identity: the top-level `actor` of any method, `change_set.actor` of
-    /// `proposal.create`, `create.actor` of `job.start` and the `owner` of `targets.reserve`. A value that is not a string is
+    /// Rewrites the actors of a core request into this identity: the top-level `actor` of any method, `create.actor` of
+    /// `job.start` and the `owner` of `targets.reserve`. A value that is not a string is
     /// left for the core to refuse.
     pub(crate) fn pin(&self, method: &str, params: &mut Value) {
         self.pin_field(params, "actor");
         match method {
-            "proposal.create" => self.pin_nested(params, "change_set"),
             "job.start" => self.pin_nested(params, "create"),
             "targets.reserve" => self.pin_field(params, "owner"),
             _ => {}
@@ -168,9 +167,6 @@ mod tests {
     #[test]
     fn nested_actors_and_the_reservation_owner_are_pinned_only_where_the_method_names_them() {
         let identity = mcp();
-        let mut proposal = json!({ "change_set": { "actor": "desktop", "operations": [] } });
-        identity.pin("proposal.create", &mut proposal);
-        assert_eq!(proposal["change_set"]["actor"], "mcp:c1:desktop");
         let mut start = json!({ "create": { "actor": "desktop", "kind": "canvas" } });
         identity.pin("job.start", &mut start);
         assert_eq!(start["create"]["actor"], "mcp:c1:desktop");

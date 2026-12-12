@@ -1,5 +1,5 @@
 //! designllm-core: the single owner of a workspace. SQLite (WAL, synchronous=FULL) holds revision
-//! pointers, history, receipts, jobs, proposals and events; model snapshots and assets are
+//! pointers, history, receipts, jobs and events; model snapshots and assets are
 //! immutable content-addressed blobs under `<root>/blobs`. Format engines and the renderer are
 //! injected (`EngineAdapter`, `RenderProvider`); core never links a format library.
 //!
@@ -60,8 +60,7 @@ pub const METHODS: &[&str] = &[
     "render.caret_rect", "render.selection_rects", "asset.import", "asset.read", "asset.lookup",
     "selection.set", "targets.reserve", "targets.release", "view.transform.set", "context.read",
     "figure.render_link", "design_system.publish", "design_system.set",
-    "job.start", "job.get", "job.cancel", "job.resume", "proposal.create",
-    "proposal.get", "proposal.preview", "proposal.apply", "events.poll", "source.extract_pdf", "source.import_csv", "web.materialize",
+    "job.start", "job.get", "job.cancel", "job.resume", "events.poll", "source.extract_pdf", "source.import_csv", "web.materialize",
     "figure.dataset.edit",
     // P1: one change batch undone alone; reservations (job targets included) of an artifact;
     // agents read and drive the GUI view (docs/UI_CHANNEL.md).
@@ -78,7 +77,7 @@ pub const BOUND_JOB_METHODS: &[&str] = &[
     "changes.validate", "changes.apply", "history.undo", "history.redo", "render.get", "render.hit_test",
     "render.caret_rect", "render.selection_rects", "asset.read", "asset.lookup", "context.read",
     "figure.render_link",
-    "job.get", "proposal.create", "proposal.get", "proposal.preview", "events.poll", "source.extract_pdf", "source.import_csv",
+    "job.get", "events.poll", "source.extract_pdf", "source.import_csv",
     "figure.dataset.edit",
     // P1
     "history.undo_change", "job.set_client", "clients.list", "flow.styles", "templates.list", "templates.preview",
@@ -779,10 +778,6 @@ impl Workspace {
             "job.cancel" => { let p: routes::JobIdParams = parse(params)?; let job = self.cancel_job_for_attempt(&p.job_id, p.attempt_id.as_deref())?; self.prune_job_previews(); to_value(&job) }
             "job.resume" => { let p: routes::JobIdParams = parse(params)?; to_value(&self.resume_job(&p.job_id)?) }
             "job.set_client" => self.set_job_client(parse(params)?, job),
-            "proposal.create" => self.proposal_create(params, job),
-            "proposal.get" => self.proposal_get(parse(params)?),
-            "proposal.preview" => self.proposal_preview(parse(params)?, job),
-            "proposal.apply" => self.proposal_apply(parse(params)?),
             "events.poll" => { let p: routes::PollParams = parse(params)?; to_value(&self.poll(p, job)?) }
             "ui.state.publish" => self.ui_publish(parse(params)?),
             "ui.state.read" => self.ui_state_read(parse(params)?),
@@ -817,7 +812,6 @@ impl Workspace {
                     return Err(err(ErrorCode::JobNotActive, "the job attempt is not active"));
                 }
             }
-            "proposal.create" => scoped(params.get("change_set").and_then(|c| c.get("artifact_id")).and_then(Value::as_str))?,
             "job.get" => {
                 if params.get("job_id").and_then(Value::as_str) != Some(job.job_id.as_str()) { return Err(invalid("a job-bound connection may only read its own job")); }
             }
@@ -838,13 +832,6 @@ impl Workspace {
                     row.request.figure_refs.iter().any(|reference| reference.figure_id == figure_id && reference.figure_revision == revision)
                 });
                 if !approved { return Err(invalid("figure revision is outside this job's declared figure_refs")); }
-            }
-            "proposal.get" | "proposal.preview" => {
-                let pid = params.get("proposal_id").and_then(Value::as_str).unwrap_or_default().to_string();
-                let (artifact, owner) = jobs::proposal_owner(&self.conn, &pid)?;
-                scoped(Some(&artifact))?;
-                // 83: another job's proposal and the user's stay with them.
-                if owner.as_deref() != Some(job.job_id.as_str()) { return Err(invalid(format!("job {} may only read its own proposals", job.job_id)).ids([pid])); }
             }
             _ => scoped(params.get("artifact_id").and_then(Value::as_str))?,
         }

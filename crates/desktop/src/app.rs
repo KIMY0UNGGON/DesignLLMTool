@@ -123,7 +123,6 @@ mod messages;
 mod operation_commands;
 mod payload;
 mod pdf_coverage;
-mod proposals;
 mod replies;
 mod save_export;
 mod smoke;
@@ -186,8 +185,6 @@ mod test_support;
 mod parity_tests;
 #[cfg(test)]
 mod dpi_tests;
-#[cfg(test)]
-mod proposals_tests;
 #[cfg(test)]
 mod gui_check_64_tests;
 #[cfg(test)]
@@ -487,8 +484,6 @@ pub struct DesktopApp {
     home_preset: String,
     /// Unsent requests and editor drafts, written to the workspace's `.gui/drafts.json` (`drafts.rs`).
     drafts: drafts::DraftBook,
-    /// The proposal rows of the window and the AI request's delivery choice (`proposals.rs`).
-    proposals: proposals::ProposalBook,
 }
 
 impl DesktopApp {
@@ -707,7 +702,6 @@ impl DesktopApp {
             settings_path: None,
             home_preset: String::new(),
             drafts: drafts::DraftBook::default(),
-            proposals: proposals::ProposalBook::default(),
         };
         app.call("system.hello", json!({}), PendingAction::Hello);
         app.call("workspace.list", json!({}), PendingAction::WorkspaceList);

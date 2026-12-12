@@ -115,7 +115,6 @@ const TAB: &str = r#"{"type":"object","required":["tab"],"properties":{"tab":{"t
 const FILE_EXPORT: &str = r#"{"type":"object","required":["format","target_path"],"properties":{"format":{"type":"string","enum":["png","jpeg","svg","pdf","html","pptx","zip"]},"target_path":{"type":"string"},"overwrite":{"type":"boolean"},"expected_target_hash":{"type":"string"},"allowed_losses":{"type":"array","items":{"type":"string"}},"scale":{"type":"integer","enum":[1,2,3]},"dpi":{"type":"integer","minimum":72,"maximum":1200},"background":{"type":"string","enum":["page","transparent"]},"scope":{"type":"string","enum":["page","selection","all","range"],"description":"내보낼 범위. 슬라이드 덱의 pptx는 all만 받습니다(모든 슬라이드). 슬라이드 하나는 pdf나 png로 내보냅니다"},"pages":{"type":"string","description":"scope가 range일 때 내보낼 쪽 번호. 1부터 세고, 쉼표로 나열하며 a-b로 범위를 씁니다. 예: 1,3-5"}}}"#;
 const FILE_SAVE: &str = r#"{"type":"object","required":["target_path"],"properties":{"target_path":{"type":"string"},"overwrite":{"type":"boolean"},"expected_target_hash":{"type":"string"}}}"#;
 const AI_CANCEL: &str = r#"{"type":"object","required":["job_id","attempt_id"],"properties":{"job_id":{"type":"string"},"attempt_id":{"type":"string"}}}"#;
-const PROPOSAL_ID: &str = r#"{"type":"object","required":["proposal_id"],"properties":{"proposal_id":{"type":"string","minLength":1}}}"#;
 const CREATE: &str = r#"{"type":"object","required":["tile"],"description":"tile로 작업물 종류를 고릅니다. 크기와 실행기 설정은 생략하면 현재 홈의 값을 사용합니다.","properties":{"tile":{"type":"string","enum":["blank","mobile","ui","wireframe","slides","document","workbook","resume","poster","social","figure","diagram","web","animation"]},"prompt":{"type":"string"},"preset":{"type":"string"},"runtime":{"type":"string","enum":["claude","agy","codex"]},"model":{"type":"string"},"effort":{"type":"string","enum":["minimal","low","medium","high","xhigh","max"]},"mode":{"type":"string","enum":["design","code"],"description":"홈 탭 표시 모드. 생성할 작업물은 tile이 결정합니다."}}}"#;
 /// The optional placement of an inserted object (68g): `at` names the page and the object's centre in the document's units
 /// (px for canvas and slides, mm for text documents), measured from the page's top left. Without it the object goes to the
@@ -542,10 +541,6 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "ai.undo_change", label: "되돌리기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["change_id"],"properties":{"change_id":{"type":"string"}}}"#, scope: CommandScope::Editor, awaits_reply: true },
     CommandSpec { id: "layer.move", label: "레이어 옮기기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["node_id","index"],"properties":{"node_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Canvas, awaits_reply: false },
     CommandSpec { id: "ai.toggle_intent", label: "의도 고르기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","anyOf":[{"type":"object","required":["intent"]},{"type":"object","required":["mode"]}],"properties":{"intent":{"type":"string","enum":["content","design","data"]},"mode":{"type":"string","enum":["both","design_only","content_only"]}}}"#, scope: CommandScope::Editor, awaits_reply: false },
-    CommandSpec { id: "ai.deliver_as", label: "미리보기로 받기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["deliver_as"],"properties":{"deliver_as":{"type":"string","enum":["apply","proposal"]}}}"#, scope: CommandScope::Editor, awaits_reply: false },
-    CommandSpec { id: "proposal.select", label: "미리보기 고르기", permission: Permission::Read, shortcut: "", args: PROPOSAL_ID, scope: CommandScope::Editor, awaits_reply: false },
-    CommandSpec { id: "proposal.apply", label: "미리보기 적용", permission: Permission::Content, shortcut: "", args: PROPOSAL_ID, scope: CommandScope::Editor, awaits_reply: false },
-    CommandSpec { id: "proposal.discard", label: "미리보기 버리기", permission: Permission::Content, shortcut: "", args: PROPOSAL_ID, scope: CommandScope::Editor, awaits_reply: false },
     // Files and export.
     CommandSpec { id: "file.save", label: "저장", permission: Permission::FileWrite, shortcut: "Ctrl+S", args: FILE_SAVE, scope: CommandScope::Editor, awaits_reply: true },
     CommandSpec { id: "file.save_as", label: "다른 이름으로 저장", permission: Permission::FileWrite, shortcut: "Ctrl+Shift+S", args: NONE, scope: CommandScope::Editor, awaits_reply: false },
@@ -639,8 +634,8 @@ pub fn design_system_link_intents(kind: ArtifactKind) -> BTreeSet<Intent> {
 /// The intents a command changes in a document of `kind`; a run must allow every one of them. Starting a job changes nothing by
 /// itself.
 pub fn ui_intents_for(spec: &CommandSpec, kind: ArtifactKind) -> BTreeSet<Intent> {
-    // The AI intent switch and a proposal's apply (its change set may name any intent) name all of them.
-    if spec.id == "ai.toggle_intent" || spec.id == "proposal.apply" {
+    // The AI intent switch names all of them.
+    if spec.id == "ai.toggle_intent" {
         return [Intent::Design, Intent::Content, Intent::Data].into_iter().collect();
     }
     if spec.id == "canvas.design_system.set" {
@@ -1165,8 +1160,6 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "ai.request" | "ai.retry" => &["asset.import", "job.start"][..],
         "ai.cancel" => &["job.cancel"][..],
         "ai.undo_change" => &["history.undo_change"][..],
-        "proposal.apply" => &["proposal.apply"][..],
-        "ai.deliver_as" | "proposal.select" | "proposal.discard" => &[] as &[&str],
         "home.create" => &["artifact.create", "asset.import", "job.start", "view.transform.set"][..],
         "home.use_template" => &["artifact.create", "view.transform.set"][..],
         _ => return None,

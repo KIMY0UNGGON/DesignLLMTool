@@ -28,7 +28,6 @@ pub(super) struct AgentFollow {
     baseline_done: bool,
     baseline_pending: bool,
     delivery_seq: Option<u64>,
-    pub(super) proposal_delivery_seq: u64,
     deferred_edit_sync: Option<(String, String, u64, bool)>,
     deferred_text_sync: bool,
     deferred_selection_restore: bool,

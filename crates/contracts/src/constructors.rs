@@ -49,9 +49,9 @@ impl FigureImage {
 
 impl JobStartRequest {
     /// `artifact_id` and `base_revision` are arguments: an empty id with revision 0 means `create`, so neither can be
-    /// defaulted. No source refs, figure refs, target ids or create block; delivered as apply.
+    /// defaulted. No source refs, figure refs, target ids or create block.
     #[allow(clippy::too_many_arguments)]
     pub fn new(request_id: impl Into<Id>, artifact_id: impl Into<Id>, base_revision: Revision, allowed_intents: BTreeSet<Intent>, runtime: impl Into<String>, model: impl Into<String>, effort: impl Into<String>, prompt: impl Into<String>) -> Self {
-        Self { request_id: request_id.into(), artifact_id: artifact_id.into(), base_revision, allowed_intents, runtime: runtime.into(), model: model.into(), effort: effort.into(), prompt: prompt.into(), source_refs: Vec::new(), figure_refs: Vec::new(), target_ids: Vec::new(), create: None, deliver_as: None }
+        Self { request_id: request_id.into(), artifact_id: artifact_id.into(), base_revision, allowed_intents, runtime: runtime.into(), model: model.into(), effort: effort.into(), prompt: prompt.into(), source_refs: Vec::new(), figure_refs: Vec::new(), target_ids: Vec::new(), create: None }
     }
 }

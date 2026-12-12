@@ -95,7 +95,6 @@ impl DesktopApp {
         let mut request = JobStartRequest {
             figure_refs: self.ai_figure_refs.clone(),
             target_ids: self.ai_target_ids(),
-            deliver_as: self.ai_deliver_as(),
             ..JobStartRequest::new(
                 new_id(),
                 active.id.clone(),
@@ -123,8 +122,6 @@ impl DesktopApp {
     /// mark. `keep_owner` keeps the editor holding the draft (the figure's AI tab keeps its text). Returns false when the start
     /// was not sent; the words for it are set here, and the caller ends its own state.
     pub(super) fn send_job_start(&mut self, request: JobStartRequest, slot: &str, live: Live, action: PendingAction, keep_owner: bool) -> bool {
-        // Every AI request carries the window's delivery choice, the figure's request included (proposals.rs).
-        let request = JobStartRequest { deliver_as: self.ai_deliver_as(), ..request };
         let Ok(value) = serde_json::to_value(request) else {
             self.set_error(String::from("AI 작업을 시작하지 못했습니다. 요청은 남겨 두었습니다"));
             return false;

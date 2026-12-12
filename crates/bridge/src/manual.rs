@@ -87,7 +87,7 @@ const INDEX: Page = Page {
     description: "Start here. Lists the task pages, the common procedure, and the rules that apply to every task.",
     task: false,
     tools: &["design_guide", "artifact_save", "history_undo",
-        "workspace_list", "artifact_inspect", "changes_validate", "changes_apply", "proposal_create", "history_undo_change", "artifact_validate", "render_get", "asset_lookup", "asset_read",
+        "workspace_list", "artifact_inspect", "changes_validate", "changes_apply", "history_undo_change", "artifact_validate", "render_get", "asset_lookup", "asset_read",
         "artifact_export",
     ],
     steps: &[
@@ -99,7 +99,7 @@ const INDEX: Page = Page {
         "Every edit is one ChangeSet: request_id (a new UUID; send the same one again only when you repeat the same call), actor, workspace_id, artifact_id, base_revision (the current revision), allowed_intents, operations.",
         "The host records your actor under your connection: \"agent\" is recorded as mcp:<connection id>:agent, so you cannot act as desktop or another connection. Repeating a request with the same request_id after a reconnect returns its receipt.",
         "allowed_intents must include the intent of every operation. See the intents page.",
-        "Send an edit once with changes_apply: it checks the revision, the intents and every operation, and applies all of them or none, so a refused change set leaves the revision unchanged. Call changes_validate first only for a dry check; when a person must approve the change before it is written, send it with proposal_create instead (see the ai-jobs page). A refused change set uses up its request_id: send the corrected one with a new UUID. Read the diagnostics.",
+        "Send an edit once with changes_apply: it checks the revision, the intents and every operation, and applies all of them or none, so a refused change set leaves the revision unchanged. Call changes_validate first only for a dry check. The change lands on the artifact at once, and the DesignLLMTool window shows it. A refused change set uses up its request_id: send the corrected one with a new UUID. Read the diagnostics.",
         "To take back one change batch by its change_id (the request_id of that change), use history_undo_change. history_undo reverts the most recent one.",
         "Before you use a v1.2 field or operation, read the refusals page, and use artifact_validate to see what this engine supports.",
         "Sizes are EMU: 1 px = 9525, 1 mm = 36000, 1 in = 914400, 1 pt = 12700. See the presets page.",
@@ -212,8 +212,7 @@ const AI_JOBS: Page = Page {
     description: "A job runs a Claude or Codex CLI on one artifact. The job's agent changes the artifact through MCP.",
     task: false,
     tools: &["targets_list", "changes_apply",
-        "job_start", "job_get", "job_cancel", "job_resume", "events_poll", "targets_reserve", "history_undo", "figure_render_link",
-        "proposal_create", "proposal_get", "proposal_preview", "proposal_apply",
+        "job_start", "job_get", "job_cancel", "job_resume", "events_poll", "targets_reserve", "history_undo", "history_undo_change", "figure_render_link",
     ],
     steps: &[
         "job_start queues one job for one artifact. runtime is claude, agy or codex. model and effort are the exact values you want. The runtime checks effort when the job starts: an effort it does not report fails the job with UNSUPPORTED_OPERATION, and no other model or effort is used.",
@@ -225,8 +224,7 @@ const AI_JOBS: Page = Page {
         "targets_reserve blocks changes to those nodes by other actors until you release them. A job cannot pass a reservation.",
         "Only your connection can release your reservation, targets_list shows reservation_id only for yours, and your reservations end when your MCP connection closes.",
         "job_resume starts a new attempt for a failed or conflicted job (job_id only). Read the new attempt_id from job_get afterwards.",
-        "A proposal is a change draft that does not touch the artifact until it is applied. proposal_create stores it (same ChangeSet fields as changes_apply); proposal_get returns it with its base revision and diagnostics; proposal_preview renders it on its own base revision without changing the artifact and returns the PNG as image content, named by preview.preview.sha256 (if the artifact has moved on since, a validated proposal becomes conflict with REVISION_CONFLICT); proposal_apply applies it through the normal change-set checks, so engine capability, intents and shared design-system group checks still apply and a refusal leaves the revision unchanged. A proposal written by a job passes that job's own reservations; a node another owner holds still refuses it with TARGET_BUSY (proposal_preview does not check reservations).",
-        "Use a proposal when a person should look at the result before it is applied. Use changes_apply when the change should land at once.",
+        "A job's agent applies its changes to the artifact directly, so the DesignLLMTool window shows each one as it lands; history_undo_change takes one batch back.",
     ],
     examples: &[
         (
@@ -320,10 +318,10 @@ const LANDING_PAGE: Page = Page {
     task: true,
     tools: &[
         "design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply",
-        "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "render_get", "artifact_export",
+        "operation_schema", "asset_read", "render_get", "artifact_export",
     ],
     steps: &[
-        "Mode: Persuade. Do not collapse to a plain white minimal report: Committed, Full, or Drenched colour grounds and a bold typographic scale (>= 2.5x headline-to-body ratio) are encouraged while keeping WCAG contrast (>= 4.5:1 body, >= 3.0:1 large text). Without a user palette or reference, call design_guide with topic directions (mode persuade, subject <topic>) and preview 3 distinct hero directions via proposal_create and proposal_preview (page_index 0) before applying the user's pick with proposal_apply.",
+        "Mode: Persuade. Do not collapse to a plain white minimal report: Committed, Full, or Drenched colour grounds and a bold typographic scale (>= 2.5x headline-to-body ratio) are encouraged while keeping WCAG contrast (>= 4.5:1 body, >= 3.0:1 large text). Without a user palette or reference, call design_guide with topic directions (mode persuade, subject <topic>), pick the best-fit hero direction, tell the user which one, and apply it directly with changes_apply; the DesignLLMTool window shows it at once. Only when the user asks to compare looks, build each direction as its own page with real content (insert_page), let the user pick in the window, and remove_page the others.",
         "artifact_create with kind canvas and template landing_page (1440 x 1600 px, a fixed size). Without the template, give the desktop preset size: 1440 x 900 px = 13716000 x 8572500 EMU.",
         "The template landing_page starts with only hero.title, hero.sub, body.text (in the column body) and footer.text. Fill them with the user's facts, or delete a field together with its section (footer, hero) when there is nothing to put there. Add menus, buttons, feature cards or prices only when the user's content has them, give every button or link a real destination, for example {\"op\":\"set_interaction\",\"node_id\":\"<button id>\",\"interaction\":{\"action\":\"open_url\",\"url\":\"https://<user-address>\"}}, and never invent links, prices or features to make the page look complete. When the content is short, shorten the page with {\"op\":\"set_page_size\",\"page_id\":\"<page id>\",\"size\":{\"width\":13716000,\"height\":<EMU>}} and move body and footer up (and resize page-bg) with set_geometry instead of adding content.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
@@ -351,10 +349,10 @@ const SOCIAL_POST: Page = Page {
     task: true,
     tools: &[
         "design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply",
-        "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "render_get", "artifact_export",
+        "operation_schema", "asset_read", "render_get", "artifact_export",
     ],
     steps: &[
-        "Mode: Persuade. Committed, Full, or Drenched colour grounds and a bold headline scale (>= 2.5x) are encouraged while meeting WCAG contrast. Without a user palette, call design_guide with topic directions (mode persuade, subject <topic>) and preview 3 distinct directions with proposal_create and proposal_preview before proposal_apply.",
+        "Mode: Persuade. Committed, Full, or Drenched colour grounds and a bold headline scale (>= 2.5x) are encouraged while meeting WCAG contrast. Without a user palette, call design_guide with topic directions (mode persuade, subject <topic>), pick the best-fit direction, tell the user which one, and apply it directly with changes_apply; the DesignLLMTool window shows it at once. Only when the user asks to compare looks, build each direction as its own page with real content (insert_page), let the user pick in the window, and remove_page the others.",
         "artifact_create with kind canvas and a social preset: social_square 1080 x 1080 px, social_portrait 1080 x 1350 px, or story 1080 x 1920 px. EMU sizes are in the presets resource.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build the post with add_node, set_text, set_geometry and set_style (fill, color, font_size, align).",
@@ -381,10 +379,10 @@ const POSTER: Page = Page {
     task: true,
     tools: &[
         "design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply",
-        "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "render_get", "artifact_export",
+        "operation_schema", "asset_read", "render_get", "artifact_export",
     ],
     steps: &[
-        "Mode: Persuade. Posters benefit from Committed, Full, or Drenched colour grounds and a dramatic headline scale (>= 2.5x) rather than plain minimal-report neutrality. Without a user palette, call design_guide with topic directions (mode persuade, subject <topic>) and render 3 distinct cover previews via proposal_create and proposal_preview before applying the chosen direction with proposal_apply.",
+        "Mode: Persuade. Posters benefit from Committed, Full, or Drenched colour grounds and a dramatic headline scale (>= 2.5x) rather than plain minimal-report neutrality. Without a user palette, call design_guide with topic directions (mode persuade, subject <topic>), pick the best-fit direction, tell the user which one, and apply it directly with changes_apply; the DesignLLMTool window shows it at once. Only when the user asks to compare looks, build each direction as its own page with real content (insert_page), let the user pick in the window, and remove_page the others.",
         "artifact_create with kind canvas and a print preset: a3 297 x 420 mm or a4 210 x 297 mm. The natural unit is mm; the size is stored in EMU.",
         "artifact_inspect the artifact to get its page and node ids, and its revision.",
         "Build the poster with add_node, set_text, set_geometry, set_style and set_layout.",
@@ -406,17 +404,17 @@ const POSTER: Page = Page {
 
 /// Which deck work takes which steps (bug 14). The guide sees only the kind and the title, not whether the user edits an
 /// existing deck or starts one, so it states the condition of each path instead of guessing it.
-const SLIDES_EXISTING_DECK: &str = "Editing an existing deck (a typo, a text change, one slide's content): keep its theme, layouts, page count and order. Read the slides you change (artifact_inspect, with node_ids when you know them), send the edit with changes_apply, and check only the changed slides. Do not plan the deck, add a cover or make style previews for such an edit.";
-const SLIDES_EXISTING_LOOK: &str = "Restyling an existing deck, or when the user asks to compare looks for it: keep its layouts, content, page count and order. Each look is one proposal_create holding only that direction's set_theme patch (one look, or three when the user asks to compare), shown with proposal_preview on the existing page_index 0; insert no cover, and rebuild nothing after proposal_apply. set_theme moves only the text and shapes that use theme colours and fonts: when a preview shows no change, tell the user instead of rebuilding slides.";
-const SLIDES_NEW_DECK: &str = "For a new or empty deck: plan the deck (design_guide topic slides-planning), choose one look (topic slides-styles), and build each slide from a named layout (topic slides-layouts). For a new or empty persuasive deck (pitch, launch, keynote) with no brand given, offer three real-content cover previews: proposal_create with the direction's set_theme and an insert_page of an L01 cover at index 0, proposal_preview (it returns the image), then proposal_apply of the user's pick. A new or empty reading deck takes the best-fit direction, stated to the user, with previews only when the user asks to compare. design_guide(artifact_id, stage=\"explore\") and stage=\"build\" give the short checklists; topic slides-example returns a worked three-slide deck as one changes_apply.";
-const SLIDES_USER_LOOK: &str = "A brand template deck from the user comes before the built-in styles: open it (artifact_open) and build from its own slides, copying a fitting slide with duplicate_page and editing its text, instead of the L01 to L16 layouts. Follow a brand palette or reference the user gives. design_themes_search and design_themes_apply are for a theme saved in the workspace. Make no previews unless the user asks for them.";
+const SLIDES_EXISTING_DECK: &str = "Editing an existing deck (a typo, a text change, one slide's content): keep its theme, layouts, page count and order. Read the slides you change (artifact_inspect, with node_ids when you know them), send the edit with changes_apply, and check only the changed slides. Do not plan the deck, add a cover or try other looks for such an edit.";
+const SLIDES_EXISTING_LOOK: &str = "Restyling an existing deck, or when the user asks to compare looks for it: keep its layouts, content, page count and order. A look is one changes_apply holding only that direction's set_theme patch, so the window shows the restyled deck at once; insert no cover and rebuild nothing. To compare looks, apply them one after another, check each with render_get on page_index 0 while the user watches the window, and end on the one the user picks (apply its set_theme again). set_theme moves only the text and shapes that use theme colours and fonts: when the result shows no change, tell the user instead of rebuilding slides.";
+const SLIDES_NEW_DECK: &str = "For a new or empty deck: plan the deck (design_guide topic slides-planning), choose one look (topic slides-styles), and build each slide from a named layout (topic slides-layouts). A new or empty deck takes the best-fit direction: state it to the user, apply its set_theme with changes_apply and build. When the user asks to compare looks for a new or empty deck, insert one real-content L01 cover per direction at the front (insert_page at index 0, 1, 2, each cover drawn in its direction's colours and fonts), let the user pick in the window, then remove_page the other covers and apply the pick's set_theme in one changes_apply. design_guide(artifact_id, stage=\"explore\") and stage=\"build\" give the short checklists; topic slides-example returns a worked three-slide deck as one changes_apply.";
+const SLIDES_USER_LOOK: &str = "A brand template deck from the user comes before the built-in styles: open it (artifact_open) and build from its own slides, copying a fitting slide with duplicate_page and editing its text, instead of the L01 to L16 layouts. Follow a brand palette or reference the user gives. design_themes_search and design_themes_apply are for a theme saved in the workspace. Try no other looks unless the user asks for them.";
 
 const SLIDES: Page = Page {
     slug: "slides",
     title: "Slides",
     description: "A slide deck as a slides artifact, exported as PPTX.",
     task: true,
-    tools: &["design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "operation_schema", "render_get", "artifact_export", "figure_render_link", "proposal_create", "proposal_preview", "proposal_apply", "design_themes_search", "design_themes_apply", "artifact_open"],
+    tools: &["design_guide", "artifact_create", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "operation_schema", "render_get", "artifact_export", "figure_render_link", "design_themes_search", "design_themes_apply", "artifact_open"],
     steps: &[
         SLIDES_EXISTING_DECK,
         SLIDES_EXISTING_LOOK,
@@ -647,16 +645,16 @@ pub const SLIDE_STYLES: &[SlideStyle] = &[
 
 const SLIDES_STYLES: Page = Page {
     slug: "slides-styles",
-    title: "Slides: choose a style direction with three previews",
-    description: "Built-in style directions for decks, each a set_theme patch and drawing rules, and how to let the user pick one from three rendered cover previews.",
+    title: "Slides: choose a style direction",
+    description: "Built-in style directions for decks, each a set_theme patch and drawing rules, and how to apply one directly or let the user compare covers built in the deck.",
     task: false,
-    tools: &["artifact_inspect", "changes_apply", "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "design_themes_search", "design_themes_apply", "render_get", "artifact_open"],
+    tools: &["artifact_inspect", "changes_apply", "design_themes_search", "design_themes_apply", "render_get", "artifact_open"],
     steps: &[
-        "When the user gives a brand, a palette, a template or a reference deck, follow it and skip the previews: build from a template deck's own slides (artifact_open, then duplicate_page and edit), and use design_themes_search and design_themes_apply only for a look saved in the workspace. Use a brand colour as the accent only where it reaches 4.5:1 contrast for text on the ground; otherwise use a darker shade of it for text and keep the brand colour for large shapes.",
-        "An existing deck keeps its layouts, content, page count and order: a look for it (a restyle, or three when the user asks to compare) is a proposal_create holding only that direction's set_theme patch, previewed with proposal_preview on its own page_index 0, with no insert_page and nothing rebuilt after proposal_apply. An edit of an existing deck needs no previews.",
-        "Otherwise, for a new or empty persuasive deck, offer three directions without asking whether the user wants options; for a new or empty reading deck, choose the best-fit one and state it, with three previews only when the user asks to compare: one restrained (plain-report or academic-clean), one bolder (swiss-grid, signal-block or ink-stage), and one that fits the subject, or a contrasting one when none fits (editorial, field-earth, or another of the list). Match them to the purpose: calm and serious for reports and research, precise and confident for strategy and pitches, story-led for public talks, dark only for a talk on a big screen in a dark room.",
-        "For a new or empty deck, make the previews from the real cover content: the deck's real title, presenter and date. For each direction, call proposal_create on the current revision with a change_set holding a set_theme of that direction's patch and an insert_page at index 0 of a cover slide (layout L01) in that direction's colours: for a dark or accent cover the first node is a full-slide rectangle (0, 0, 960 x 540 pt, stroke_width 0) and the text nodes follow, because slides cannot move a node behind another after it is added. Call proposal_preview with page_index 0 for each proposal; its result carries the rendered PNG as an image (preview.preview.sha256 names it for asset_read). Show the three images with the direction names. Never write words like Option A, preview or template on the slides.",
-        "Ask the user to pick one, or to mix (for example one direction's colours with another's type). Apply the chosen proposal with proposal_apply; the others stay unapplied. For a new or empty deck, then build the rest of the deck in that direction only, each slide with insert_page so that a slide's ground rectangle is its first node; an existing deck is not rebuilt.",
+        "When the user gives a brand, a palette, a template or a reference deck, follow it and skip the direction choice: build from a template deck's own slides (artifact_open, then duplicate_page and edit), and use design_themes_search and design_themes_apply only for a look saved in the workspace. Use a brand colour as the accent only where it reaches 4.5:1 contrast for text on the ground; otherwise use a darker shade of it for text and keep the brand colour for large shapes.",
+        "An existing deck keeps its layouts, content, page count and order: a look for it (a restyle, or one look after another when the user asks to compare) is a changes_apply holding only that direction's set_theme patch, checked with render_get on its own page_index 0, with no insert_page and nothing rebuilt. An edit of an existing deck needs no new look.",
+        "Otherwise, for a new or empty deck, choose the best-fit direction and state it to the user. When the user asks to compare looks, take three: one restrained (plain-report or academic-clean), one bolder (swiss-grid, signal-block or ink-stage), and one that fits the subject, or a contrasting one when none fits (editorial, field-earth, or another of the list). Match them to the purpose: calm and serious for reports and research, precise and confident for strategy and pitches, story-led for public talks, dark only for a talk on a big screen in a dark room.",
+        "When the user asks to compare looks for a new or empty deck, build the candidate covers in the deck itself from the real cover content: the deck's real title, presenter and date. In one changes_apply, insert one cover slide (layout L01) per direction at the front (insert_page at index 0, 1, 2), each drawn in its direction's colours and fonts set on its own nodes: for a dark or accent cover the first node is a full-slide rectangle (0, 0, 960 x 540 pt, stroke_width 0) and the text nodes follow, because slides cannot move a node behind another after it is added. The DesignLLMTool window shows the covers at once; render_get each to check it. Never write words like Option A, preview or template on the slides.",
+        "Ask the user to pick one, or to mix (for example one direction's colours with another's type). Then, in one changes_apply, remove_page the other covers and apply the pick's set_theme. For a new or empty deck, then build the rest of the deck in that direction only, each slide with insert_page so that a slide's ground rectangle is its first node; an existing deck is not rebuilt.",
         "Every direction: the colours on the slides come from its list only (ground, ink, secondary, hairline, surface, accent, series), set explicitly on each node; the ground of a slide is white unless the direction gives another, in which case draw it as the first node: a full-slide rectangle with stroke_width 0. Charts take the accent for the focal series and the series colours in order for the rest, grey for baselines.",
         "Fonts: the theme's major and minor faces set heading and body type. Pretendard ships with the DesignLLMTool renderer; PowerPoint on a computer without it substitutes another face and lines may rewrap. For a deck the user will send as PPTX, ask or choose faces installed where it will be opened (Windows: Malgun Gothic, Segoe UI, Georgia, Arial; macOS: Apple SD Gothic Neo, Helvetica Neue, Georgia), or deliver a PDF export as well.",
         "Directions (id: name. use. how it draws. colours. fonts. set_theme patch):",
@@ -1081,7 +1079,7 @@ const DESIGN_WORKFLOW: Page = Page {
     title: "Design workflow",
     description: "Choose and apply the built-in design guidance for a DesignLLMTool artifact.",
     task: true,
-    tools: &["design_guide", "proposal_preview", "proposal_get", "artifact_inspect", "artifact_validate", "changes_validate", "render_get"],
+    tools: &["design_guide", "artifact_inspect", "artifact_validate", "changes_validate", "changes_apply", "render_get"],
     steps: &[
         "Identify the artifact kind and the intended reader or use. Inspect the target and its capabilities before designing. Follow the matching task guide, plus design-quality for visual review, design-theme when a look is requested, and design-system or templates when reusing one is relevant. A paper figure is a task of its own: paper-diagram for architectures, pipelines and method overviews, paper-figure for data plots. The manual index lists the guides; the design_guide tool returns any of them.",
         DEFAULT_DESIGN_STYLE,
@@ -1127,14 +1125,14 @@ const DESIGN_QUALITY: Page = Page {
 const DIRECTIONS_PAGE: Page = Page {
     slug: "directions",
     title: "Visual directions and 4-Mode exploration",
-    description: "Four purpose modes (Persuade, Operate, Read, Experience), the offline 21-archetype visual pool, and the 2-stage proposal exploration workflow for Canvas and Slides.",
+    description: "Four purpose modes (Persuade, Operate, Read, Experience), the offline 21-archetype visual pool, and the 2-stage workflow (choose and apply a direction, then build) for Canvas and Slides.",
     task: false,
-    tools: &["design_guide", "proposal_create", "proposal_preview", "proposal_apply", "asset_read", "artifact_validate", "render_get"],
+    tools: &["design_guide", "changes_apply", "artifact_validate", "render_get"],
     steps: &[
         "Four modes prevent every design from collapsing into a single plain minimal report: Persuade (landing-page, poster, social-post, pitch) allows Committed/Full/Drenched colour grounds and >= 2.5x typographic scale; Operate (mobile-screen, UI, dashboard) prioritizes Restrained colour, scanability, and >= 44 px controls; Read (document-edit, paper-diagram, paper-figure, reading-first slides) prioritizes hierarchy, line length, margins, and objective colour; Experience (showcase, portfolio, gallery) lets the visual subject lead with minimal chrome.",
         "Call design_guide with topic directions plus optional mode (persuade, operate, read, experience), subject (topic keywords), and recent (previously used archetype IDs). The bridge deterministically returns 3 maximally distant offline directions (restrained, bold, and subject_fit when the third direction's style tags match the subject, otherwise alternative; subject_match and matched_tags give the evidence) verified against WCAG contrast and Phase 1 quality invariants.",
-        "Step-scoped guidance: pass stage explore to design_guide with artifact_id while creating initial direction previews, then stage build once a direction is chosen so each turn receives only the rules needed for that phase.",
-        "Canvas exploration (Persuade and Experience modes): without a user brand or visual reference, create 3 real-content hero or cover previews using proposal_create (one per direction, no placeholder labels like Option A), render page 0 of each with proposal_preview (it returns the image), let the user pick or remix, apply the winner with proposal_apply, and build the rest in that single direction. Finish with artifact_validate and render_get.",
+        "Step-scoped guidance: pass stage explore to design_guide with artifact_id while choosing the direction, then stage build once it is applied, so each turn receives only the rules needed for that phase.",
+        "Canvas exploration (Persuade and Experience modes): without a user brand or visual reference, pick the best-fit of the 3 directions, tell the user which one, apply it directly with changes_apply (the DesignLLMTool window shows it at once), and build the rest in that single direction. Only when the user asks to compare looks, build each direction as its own page with real content (insert_page; no placeholder labels like Option A), let the user pick in the window, and remove_page the others. Finish with artifact_validate and render_get.",
     ],
     examples: &[
         ("design_guide", r#"{"topic":"directions","mode":"persuade","subject":"autumn coffee festival poster"}"#),
@@ -1147,14 +1145,14 @@ const DESIGN_THEME: Page = Page {
     title: "Choose a design theme",
     description: "Find and apply a theme that matches the requested look.",
     task: false,
-    tools: &["design_guide", "design_themes_search", "design_themes_record", "design_themes_apply", "artifact_inspect", "changes_validate", "changes_apply", "proposal_create", "artifact_validate"],
+    tools: &["design_guide", "design_themes_search", "design_themes_record", "design_themes_apply", "artifact_inspect", "changes_validate", "changes_apply", "artifact_validate"],
     steps: &[
         DEFAULT_DESIGN_STYLE,
         "When the request names or implies a theme or look, call design_themes_search with words from the request. If a returned entry fits, apply it.",
         "When no saved workspace theme matches—or when working offline—call design_guide with topic directions (passing mode and subject) to get 3 maximally distinct verified local visual directions without requiring external network access.",
         "For a requested look with no matching saved entry, if you can reach https://getdesign.md, browse the catalog and https://getdesign.md/designs/<category>, choose the entry whose one-line description best matches the request, and read its DESIGN.md at https://getdesign.md/<slug>/design-md. Follow its colors, typography, rounded, spacing, components, do's and don'ts.",
         "For a catalog entry, call design_themes_record with its slug as id and tags and a one-line summary in your own words, plus colors, fonts, type scale, radius and spacing. Set recorded_at to the current Unix time in milliseconds.",
-        "Inspect the artifact with artifact_inspect. For Canvas or Slides, call design_themes_apply with the saved theme id and the current revision; read its notes. After applying a Canvas theme, use its stored type scale, spacing and radius tokens for new elements. For proposal jobs set dry_run to true and pass the returned change_set, including its operations, to proposal_create. For other kinds, follow the saved design direction when building nodes.",
+        "Inspect the artifact with artifact_inspect. For Canvas or Slides, call design_themes_apply with the saved theme id and the current revision; read its notes. After applying a Canvas theme, use its stored type scale, spacing and radius tokens for new elements. With dry_run true it returns the operations and change_set without applying them. For other kinds, follow the saved design direction when building nodes.",
         "If a requested look has no usable guide, follow the user’s visual direction directly.",
         "Never put the brand's name, logo, imagery or marketing copy in the artifact. Describe the chosen look in your own words in progress text. After building a Canvas or deck, call artifact_validate and follow the design-quality page: preserve explicit user choices and fix the other design-quality warnings.",
     ],
@@ -1310,8 +1308,8 @@ pub fn compact_guide_for(kind: ArtifactKind, hint: &str) -> Guide {
 /// [`compact_guide_for`] with the design mode already decided (a caller's explicit `mode`, or a managed job's request).
 pub fn compact_guide_with_mode(kind: ArtifactKind, hint: &str, mode: DesignMode) -> Guide {
     let Guide { key, mut text } = compact_rules(kind, hint, mode, false);
-    // changes_apply checks and applies atomically (changes_validate is the optional dry run, proposal_create the approval
-    // path); WebCode, XLSX and XLSM have no page layout, so render_get refuses them and they are checked through their
+    // changes_apply checks and applies atomically, and the window shows the result (changes_validate is the optional dry
+    // run); WebCode, XLSX and XLSM have no page layout, so render_get refuses them and they are checked through their
     // source or cells (bugs 13 and 15).
     text.push_str(EDITS_LINE);
     text.push_str(match kind {
@@ -1337,41 +1335,36 @@ pub fn compact_mode_difference(kind: ArtifactKind, hint: &str, mode: DesignMode,
     for_format(kind, text)
 }
 
-/// How an MCP client sends an edit (the managed job's prompt states its own rule, which depends on its delivery).
-const EDITS_LINE: &str = "- Edits: send each ChangeSet once with changes_apply (it validates and applies all operations or none). Call changes_validate first only for a dry check; when a person must approve the change before it is written, send it with proposal_create instead. A refused change set uses up its request_id: send the corrected one with a new UUID; reuse an id only to retry the identical call after a timeout.\n";
+/// How an MCP client sends an edit (the managed job's prompt states its own rule).
+const EDITS_LINE: &str = "- Edits: send each ChangeSet once with changes_apply (it validates and applies all operations or none, and the DesignLLMTool window shows the result at once). Call changes_validate first only for a dry check. A refused change set uses up its request_id: send the corrected one with a new UUID; reuse an id only to retry the identical call after a timeout.\n";
 
-/// Whether the engine of `kind` lays out pages that render_get and proposal_preview draw. WebCode, XLSX and XLSM do not:
-/// both tools refuse them (the strict export gate in `mcp.rs` exempts the same kinds).
+/// Whether the engine of `kind` lays out pages that render_get draws. WebCode, XLSX and XLSM do not:
+/// render_get refuses them (the strict export gate in `mcp.rs` exempts the same kinds).
 pub fn has_pages(kind: ArtifactKind) -> bool {
     !matches!(kind, ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm)
 }
 
 /// The design-workflow step that checks the result. A format without pages gets [`DESIGN_WORKFLOW_CHECK_PAGELESS`].
-const DESIGN_WORKFLOW_CHECK: &str = "Use the delivery mode assigned to the job and check the result: render_get for formats with pages; artifact_validate and the edited cells or source for WebCode, XLSX and XLSM, which have none. For proposals, use proposal_preview to review without committing (proposal_get for WebCode, XLSX and XLSM).";
-const DESIGN_WORKFLOW_CHECK_PAGELESS: &str = "Use the delivery mode assigned to the job and check the result with artifact_validate and the edited cells or source (this format has no pages, so render_get is refused). For proposals, use proposal_get to read the proposed change set without committing.";
+const DESIGN_WORKFLOW_CHECK: &str = "Apply every change to the artifact directly, so the DesignLLMTool window shows it as it lands, and check the result: render_get for formats with pages; artifact_validate and the edited cells or source for WebCode, XLSX and XLSM, which have none.";
+const DESIGN_WORKFLOW_CHECK_PAGELESS: &str = "Apply every change to the artifact directly, so the DesignLLMTool window shows it as it lands, and check the result with artifact_validate and the edited cells or source (this format has no pages, so render_get is refused).";
 
-/// A guide for a kind without pages (`has_pages`) with every page preview turned into the check that format supports: the
-/// shared mode and direction texts and the design-workflow step name proposal_preview and render_get for every kind, and the
-/// "Tools used" lists drop both tools.
+/// A guide for a kind without pages (`has_pages`) with every page render turned into the check that format supports: the
+/// shared direction texts and the design-workflow step name render_get for every kind, and the
+/// "Tools used" lists drop it.
 fn for_format(kind: ArtifactKind, text: String) -> String {
     if has_pages(kind) {
         return text;
     }
-    const PROPOSALS: &str = "as proposals (proposal_create, then proposal_get to read each proposed change set)";
     let replacements = [
         (DESIGN_WORKFLOW_CHECK, DESIGN_WORKFLOW_CHECK_PAGELESS.to_owned()),
-        // directions::DesignMode::guidance (Persuade, Experience).
-        ("preview 3 distinct directions with proposal_create and proposal_preview", format!("compare 3 distinct directions {PROPOSALS}")),
-        ("compare 3 distinct directions with proposal_create and proposal_preview", format!("compare 3 distinct directions {PROPOSALS}")),
         // directions::directions_markdown_from.
-        ("render each with `proposal_preview` (`page_index: 0`; the image comes back in the same result)", "read each with `proposal_get` (its proposed change set)".to_owned()),
         ("`artifact_validate` + `render_get`", "`artifact_validate`".to_owned()),
     ];
     let text = replacements.iter().fold(text, |text, (from, to)| text.replace(from, to));
     text.lines()
         .map(|line| match line.strip_prefix("Tools used: ").and_then(|list| list.strip_suffix('.')) {
             Some(list) => {
-                let kept: Vec<&str> = list.split(", ").filter(|tool| !matches!(*tool, "render_get" | "proposal_preview")).collect();
+                let kept: Vec<&str> = list.split(", ").filter(|tool| *tool != "render_get").collect();
                 format!("Tools used: {}.", kept.join(", "))
             }
             None => line.to_owned(),
@@ -1382,7 +1375,7 @@ fn for_format(kind: ArtifactKind, text: String) -> String {
 }
 
 /// The compact guide without the edit procedure and the check after editing, which differ between an MCP client and a
-/// managed job (whose prompt carries them for its delivery mode).
+/// managed job (whose prompt carries them).
 fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) -> Guide {
     let task = task_page_for(kind, hint);
     let key = guide_key(kind, hint);
@@ -1398,7 +1391,7 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
         (ArtifactKind::Slides, _) => {
             // Bug 14: the first guide reaches typo fixes in an existing PPTX as well as new decks, so each path names its
             // condition; the layout coordinates and the theme patches stay in their topics.
-            text.push_str(&slides_core_lines(mode, job));
+            text.push_str(&slides_core_lines(job));
         }
         (ArtifactKind::Canvas, "paper-diagram") => {
             text.push_str(
@@ -1410,7 +1403,7 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
         }
         (ArtifactKind::Canvas, _) => {
             text.push_str(
-                "- Direction first: for Persuade/Experience work without a user palette, call design_guide(artifact_id, stage=\"explore\") or topic=\"directions\" for 3 offline visual directions and test real-content previews via proposal_create + proposal_preview.\n\
+                "- Direction first: for Persuade/Experience work without a user palette, call design_guide(artifact_id, stage=\"explore\") or topic=\"directions\" for 3 offline visual directions, pick the best fit, state it to the user and apply it directly with changes_apply.\n\
                  - Layout & hierarchy: let grouping, alignment, spacing, and type size explain structure; omit redundant labels, placeholder copy, and stock purple gradients.\n\
                  - Legibility invariants: WCAG contrast >= 4.5:1 body (>= 3.0:1 large), >= 11 px text, >= 20% whitespace, no clipped or overlapping text, clear heading-to-body scale (>= 1.25x).\n\
                  - Template landing_page starts with title, lead, body and contact fields only; add sections only from the user's content.\n\
@@ -1478,23 +1471,18 @@ pub fn guide_for_stage_with_picks(
             if kind == ArtifactKind::Slides {
                 body.push_str(
                     "Slides explore checklist:\n\
-                     - Existing deck: keep its layouts, content, page count and order; an edit (typo, text, a slide's content) skips this stage. A look for it is a proposal_create holding only a direction's set_theme patch (three only when the user asks to compare looks), previewed with proposal_preview on the existing page_index 0; no insert_page, and nothing is rebuilt after proposal_apply.\n\
-                     - A brand template deck from the user: open it and build from its own slides (duplicate_page, then edit), not the presets or L01-L16; follow a brand palette or reference; design_themes_search and design_themes_apply only for a saved workspace theme. No previews unless the user asks.\n\
-                     - New or empty deck: set brief (purpose, audience, setting: speaker-led 1-3 pts vs reading-first <= 5 pts, length/timing) and outline a ghost deck of one-sentence action titles (<= 12 words, confirm > 10 slides).\n",
+                     - Existing deck: keep its layouts, content, page count and order; an edit (typo, text, a slide's content) skips this stage. A look for it is one changes_apply holding only a direction's set_theme patch (one look after another only when the user asks to compare looks), checked with render_get on the existing page_index 0; no insert_page, and nothing is rebuilt.\n\
+                     - A brand template deck from the user: open it and build from its own slides (duplicate_page, then edit), not the presets or L01-L16; follow a brand palette or reference; design_themes_search and design_themes_apply only for a saved workspace theme. No other looks unless the user asks.\n\
+                     - New or empty deck: set brief (purpose, audience, setting: speaker-led 1-3 pts vs reading-first <= 5 pts, length/timing) and outline a ghost deck of one-sentence action titles (<= 12 words, confirm > 10 slides).\n\
+                     - New or empty deck, choosing the look: take the best-fit direction (one of the 7 set_theme presets: plain-report, academic-clean, swiss-grid, signal-block, editorial, field-earth, ink-stage, or the directions above), state it to the user and apply its set_theme with changes_apply. Only when the user asks to compare looks, insert three real-content L01 covers at the front (insert_page at index 0, 1, 2, each in its direction's colours and fonts), let the user pick in the window, then remove_page the others and apply the pick's set_theme.\n\
+                     - Then call design_guide(artifact_id, stage=\"build\"). Full refs: topic=\"slides-planning\", \"slides-styles\".\n",
                 );
-                body.push_str(if mode.prefers_exploration() {
-                    "- New or empty deck, choosing the look: pick 3 style directions (from the 7 set_theme presets: plain-report, academic-clean, swiss-grid, signal-block, editorial, field-earth, ink-stage, or the directions above) and preview real-content cover drafts (page_index 0): proposal_create with the direction's set_theme and an insert_page of an L01 cover at index 0, then proposal_preview (it returns the image).\n\
-                     - Apply the user's pick with proposal_apply, then call design_guide(artifact_id, stage=\"build\"). Full refs: topic=\"slides-planning\", \"slides-styles\".\n"
-                } else {
-                    "- New or empty deck, choosing the look: take the best-fit direction (one of the 7 set_theme presets: plain-report, academic-clean, swiss-grid, signal-block, editorial, field-earth, ink-stage, or the directions above), state it to the user and apply its set_theme. Only when the user asks to compare looks, preview three real-content cover drafts (page_index 0) via proposal_create (set_theme + an L01 cover inserted at index 0) + proposal_preview and apply the pick with proposal_apply.\n\
-                     - Then call design_guide(artifact_id, stage=\"build\"). Full refs: topic=\"slides-planning\", \"slides-styles\".\n"
-                });
             } else {
                 body.push_str(if has_pages(kind) {
-                    "Explore stage rules: select a coherent visual direction and test 3 distinct real-content cover/hero previews via proposal_create and proposal_preview (page_index 0). Once the user picks a direction and you apply it with proposal_apply, call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n"
+                    "Explore stage rules: select a coherent visual direction, state it to the user and apply it directly with changes_apply, so the DesignLLMTool window shows it at once; check page 0 with render_get. Only when the user asks to compare looks: on Canvas build each direction as its own page with real content (insert_page), let the user pick in the window and remove_page the others; in other formats apply one look at a time. Then call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n"
                 } else {
-                    // Bug 15: no pages, so proposal_preview and render_get refuse this format; a proposal is read as its change set.
-                    "Explore stage rules: select a coherent visual direction and write 3 distinct real-content drafts with proposal_create; read each with proposal_get (its proposed change set) and compare them in words. This format has no pages, so render_get is refused: check edits with artifact_validate and the edited source or cells (artifact_inspect with node_ids). Once the user picks a direction and you apply it with proposal_apply, call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n"
+                    // Bug 15: no pages, so render_get refuses this format.
+                    "Explore stage rules: select a coherent visual direction, state it to the user and apply it directly with changes_apply, so the DesignLLMTool window shows it at once; when the user asks to compare looks, apply one look at a time. This format has no pages, so render_get is refused: check edits with artifact_validate and the edited source or cells (artifact_inspect with node_ids). Then call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n"
                 });
             }
             body
@@ -1550,7 +1538,7 @@ pub fn compact_index() -> String {
          Workflow:\n\
          1. Call `workspace_list` for `workspace_id`, artifacts, and revisions.\n\
          2. Call `artifact_create` / `artifact_open` / `artifact_inspect` (auto-attaches a compact artifact guide and unlocks edits) or `design_guide(artifact_id, stage=\"explore\"|\"build\")`.\n\
-         3. Apply each edit once with `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; all or nothing); call `changes_validate` first only for a dry check, and use `proposal_create` when a person must approve the change before it is written. Sizes use EMU: 1 px = 9525, 1 mm = 36000, 1 pt = 12700, 1 in = 914400.\n\
+         3. Apply each edit once with `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; all or nothing); call `changes_validate` first only for a dry check. The DesignLLMTool window shows each applied change at once. Sizes use EMU: 1 px = 9525, 1 mm = 36000, 1 pt = 12700, 1 in = 914400.\n\
          4. Fix quality warnings (or waive intentional choices with `design_quality_waive`), verify with `render_get` (WebCode, XLSX, XLSM have no pages: `artifact_validate` and the edited source or cells), and deliver with `artifact_export` or `artifact_save`.\n\n\
          Task topics: {}\n\
          Reference topics: {}, shapes-json, paper-diagram-example, slides-example\n\
@@ -1585,7 +1573,7 @@ fn slides_pages() -> String {
 const SLIDES_PROMPT_REFERENCES: &str = "\nDeck references, read when the work needs them (design_guide with the topic, or the resource):\n\
 - slides-planning (designllm://manual/slides-planning): brief, storyline, ghost-deck outline, action titles and text limits for a new deck.\n\
 - slides-layouts (designllm://manual/slides-layouts): grid, type scale and the coordinates of layouts L01 to L16.\n\
-- slides-styles (designllm://manual/slides-styles): the seven style directions with their set_theme patches, and the cover previews for a new deck.\n\
+- slides-styles (designllm://manual/slides-styles): the seven style directions with their set_theme patches, and how a new or empty deck compares candidate covers when the user asks.\n\
 - slides-example: a worked three-slide deck as one changes_apply.\n\
 Grid in short: 960 x 540 pt, 48 pt side margins, 12 columns of 50 pt with 24 pt gutters; title box y 40, height 72; body y 136 to 476; action title 28 pt and body 20 pt (24 and 16 to 18 pt for a reading-first deck), nothing under 12 pt.\n";
 
@@ -1599,36 +1587,30 @@ fn slides_default_style() -> String {
     DEFAULT_DESIGN_STYLE.replace(DIRECTION_SAMPLE, SLIDES_DIRECTION_SAMPLE)
 }
 
-/// The core rules of a Slides guide. `job`: a managed job's guidance, where no person picks among previews while the job runs.
-fn slides_core_lines(mode: DesignMode, job: bool) -> String {
+/// The core rules of a Slides guide. `job`: a managed job's guidance, where no person picks a look while the job runs.
+fn slides_core_lines(job: bool) -> String {
     let mut lines = String::from(
-        "- Existing deck, edit (typo, text, a slide's content): keep its theme, layouts, page count and order; edit and check only the changed slides. No deck plan, new cover or style previews for such an edit.\n",
+        "- Existing deck, edit (typo, text, a slide's content): keep its theme, layouts, page count and order; edit and check only the changed slides. No deck plan, new cover or other look for such an edit.\n",
     );
     lines.push_str(if job {
-        "- Existing deck, a restyle the request asks for: keep its layouts, content, page count and order; change the look with set_theme only (no insert_page) and rebuild nothing. Three set_theme proposals to compare only when this job delivers a proposal and the request asks to compare looks.\n\
-         - New or empty deck: brief and outline first, then choose one direction that fits the mode, state it in your progress text and build (design_guide(artifact_id, stage=\"build\")). Three cover previews only when this job delivers a proposal and the request asks to compare looks.\n"
+        "- Existing deck, a restyle the request asks for: keep its layouts, content, page count and order; change the look with set_theme only (no insert_page) and rebuild nothing.\n\
+         - New or empty deck: brief and outline first, then choose one direction that fits the mode, state it in your progress text and build (design_guide(artifact_id, stage=\"build\")). Candidate covers at the front of the deck only when the request asks to compare looks; the user picks after the job.\n"
     } else {
-        "- Existing deck, restyle or compare looks: keep its layouts, content, page count and order; each look is a proposal holding only a set_theme patch, shown with proposal_preview on the existing page_index 0 (no insert_page); rebuild nothing after proposal_apply.\n"
+        "- Existing deck, restyle or compare looks: keep its layouts, content, page count and order; each look is one changes_apply holding only a set_theme patch (no insert_page), checked with render_get on the existing page_index 0; rebuild nothing.\n\
+         - New or empty deck: design_guide(artifact_id, stage=\"explore\") for the brief, the outline and the best-fit direction, which you state to the user and apply with changes_apply; three real-content covers built at the front of the deck (insert_page, then remove_page of the unpicked ones) only when the user asks to compare looks. Then stage=\"build\".\n"
     });
-    if !job {
-        lines.push_str(if mode.prefers_exploration() {
-            "- New or empty deck: design_guide(artifact_id, stage=\"explore\") for the brief, the outline and three real-content cover previews (proposal_create with set_theme + an L01 cover inserted at index 0, proposal_preview, proposal_apply), then stage=\"build\".\n"
-        } else {
-            "- New or empty deck: design_guide(artifact_id, stage=\"explore\") for the brief, the outline and the best-fit direction, which you state to the user; three cover previews (proposal_create, proposal_preview, proposal_apply) only when the user asks to compare looks. Then stage=\"build\".\n"
-        });
-    }
     lines.push_str(
-        "- A brand template deck from the user: open it and build from its own slides (duplicate_page, then edit), not the L01-L16 layouts; follow a brand palette or reference; design_themes_search/design_themes_apply only for a saved workspace theme. No previews unless the user asks.\n\
+        "- A brand template deck from the user: open it and build from its own slides (duplicate_page, then edit), not the L01-L16 layouts; follow a brand palette or reference; design_themes_search/design_themes_apply only for a saved workspace theme. No other looks unless the user asks.\n\
          - Slides you add or rebuild: 960 x 540 pt grid (48 pt margins, 12 cols), action title 28 pt (<= 12 words, claim not topic), body 20 pt, nothing < 12 pt, ~40 words/slide, >= 30% whitespace; 1 exhibit per slide, no layout 3x in a row, dark ground only on cover/dividers/closing, no bare 'Thank you'/'Q&A' closing.\n\
          - Engine limits: node kinds text/rectangle/ellipse/line/path/image; set fill:\"none\", stroke:\"none\", stroke_width:0 on text boxes (shapes default to white fill + grey outline); charts come from Figure via figure_render_link or rectangles.\n\
-         - Deep references, read when needed: topic=\"slides-planning\" (brief, outline), \"slides-layouts\" (L01-L16 coordinates), \"slides-styles\" (7 theme patches, cover previews), \"slides-example\", \"design-quality\", \"glossary\".\n",
+         - Deep references, read when needed: topic=\"slides-planning\" (brief, outline), \"slides-layouts\" (L01-L16 coordinates), \"slides-styles\" (7 theme patches, comparing covers), \"slides-example\", \"design-quality\", \"glossary\".\n",
     );
     lines
 }
 
 /// The directions text (`directions::directions_markdown_from`) as a Slides artifact gets it: the deck's mode guidance, and in
-/// place of the generic next step (three previews, then "build the rest of the artifact") the deck's own conditions (bug 14
-/// review). Other kinds get `markdown` unchanged.
+/// place of the generic next step (apply the best-fit direction, then "build the rest of the artifact") the deck's own
+/// conditions (bug 14 review). Other kinds get `markdown` unchanged.
 pub fn slides_directions(kind: ArtifactKind, mode: DesignMode, markdown: String) -> String {
     if kind != ArtifactKind::Slides {
         return markdown;
@@ -1636,12 +1618,13 @@ pub fn slides_directions(kind: ArtifactKind, mode: DesignMode, markdown: String)
     let markdown = markdown.replacen(mode.guidance(), &slides_mode_guidance(mode), 1);
     let head = markdown.rfind("\nNext step").map_or(markdown.as_str(), |at| &markdown[..at]);
     format!(
-        "{head}\nNext step (Slides): an existing deck keeps its layouts, content, page count and order and tries a direction only as a proposal holding its set_theme patch, previewed on page_index 0 with nothing rebuilt; a brand template deck from the user comes before these directions; for a new or empty deck, use them as the Slides rules here say (three cover previews for a persuasive deck, the best-fit one for a reading deck unless the user asks to compare).\n"
+        "{head}\nNext step (Slides): an existing deck keeps its layouts, content, page count and order and takes a direction only as one changes_apply holding its set_theme patch, checked on page_index 0 with nothing rebuilt; a brand template deck from the user comes before these directions; for a new or empty deck, take the best-fit one, state it and apply it with changes_apply, with candidate covers built in the deck only when the user asks to compare looks.\n"
     )
 }
 
-/// The mode guidance in a Slides guide. The Persuade and Experience texts end with an unconditional call for three direction
-/// previews; a deck states when previews apply in its own lines (bug 14), so that sentence is left out here.
+/// The mode guidance in a Slides guide. The Persuade and Experience texts end with an unconditional call to pick and apply
+/// a direction from design_guide topic directions; a deck states its own direction rules (bug 14), so that sentence is left
+/// out here.
 fn slides_mode_guidance(mode: DesignMode) -> String {
     let text = mode.guidance();
     match text.find(" When no ") {
@@ -1749,7 +1732,7 @@ pub fn job_design_guidance_for(kind: ArtifactKind, title: &str, request: &str) -
 }
 
 fn job_guidance_with_mode(kind: ArtifactKind, prompt: &str, mode: DesignMode) -> String {
-    // The edit procedure and the check after editing are the job prompt's own rules (they depend on its delivery mode), so the
+    // The edit procedure and the check after editing are the job prompt's own rules, so the
     // compact guide's MCP lines for them are left out here (bugs 13 and 15).
     let mut guidance = for_format(kind, compact_rules(kind, prompt, mode, true).text);
     guidance.push_str("- Edits, request ids and the check after editing: follow the job's Rules above.\n");
@@ -1760,12 +1743,12 @@ fn job_guidance_with_mode(kind: ArtifactKind, prompt: &str, mode: DesignMode) ->
         guidance.push('\n');
     }
     guidance.push_str(if kind == ArtifactKind::Slides {
-        // Bug 14: a job on an existing deck is not sent to the previews.
+        // Bug 14: a job on an existing deck is not sent to the direction choice.
         "- On-demand guidance: call design_guide(artifact_id, stage=\"explore\") only for a new or empty deck (brief, outline, directions), or stage=\"build\" for full layout/quality checklists.\n\
-         The job's scope, intent and delivery rules take precedence over workspace-level actions described in the guides.\n"
+         The job's scope and intent rules take precedence over workspace-level actions described in the guides.\n"
     } else {
-        "- On-demand guidance: call design_guide(artifact_id, stage=\"explore\") for direction previews or stage=\"build\" for full layout/quality checklists.\n\
-         The job's scope, intent and delivery rules take precedence over workspace-level actions described in the guides.\n"
+        "- On-demand guidance: call design_guide(artifact_id, stage=\"explore\") for the direction choice or stage=\"build\" for full layout/quality checklists.\n\
+         The job's scope and intent rules take precedence over workspace-level actions described in the guides.\n"
     });
     // The job's connection knows only the artifact's title, which may name another purpose than the request: every
     // design_guide call the prompt suggests carries this job's mode, so its answers keep the mode of this prompt.
@@ -2316,7 +2299,7 @@ mod tests {
         let doc = page_body(&DOCUMENT_EDIT);
 
         assert!(poster.contains("Mode: Persuade") && poster.contains("Drenched") && poster.contains("2.5x"));
-        assert!(landing.contains("Mode: Persuade") && landing.contains("proposal_preview"));
+        assert!(landing.contains("Mode: Persuade") && landing.contains("apply it directly with changes_apply"));
         assert!(mobile.contains("Mode: Operate") && mobile.contains("Restrained") && mobile.contains("44 x 44 px"));
         assert!(doc.contains("Mode: Read") && !doc.contains("Drenched"));
 
@@ -2334,7 +2317,7 @@ mod tests {
         let full = guide_for(ArtifactKind::Canvas, "Launch landing page").text;
         let explore = guide_for_stage(ArtifactKind::Canvas, "Launch landing page", None, GuideStage::Explore, &[]).text;
         let build = guide_for_stage(ArtifactKind::Canvas, "Launch landing page", None, GuideStage::Build, &[]).text;
-        assert!(explore.contains("stage: explore") && explore.contains("proposal_create"));
+        assert!(explore.contains("stage: explore") && explore.contains("apply it directly with changes_apply"));
         assert!(build.contains("stage: build") && build.contains("CONTRAST_LOW"));
         assert!(explore.len() < full.len() && build.len() < full.len());
     }
@@ -2347,7 +2330,7 @@ mod tests {
             assert!(guide.text.contains(&page_body(page)), "the slides guide omits {}", page.slug);
             assert!(!page.task, "{} is a reference page", page.slug);
         }
-        for fragment in ["Pyramid mode", "Academic mode", "ghost deck", "Action titles", "L05 Exhibit and takeaway", "Layout lock", "proposal_preview", "SLIDE_TEXT_DENSE", "SLIDE_TOPIC_TITLES", "AGPL-3.0"] {
+        for fragment in ["Pyramid mode", "Academic mode", "ghost deck", "Action titles", "L05 Exhibit and takeaway", "Layout lock", "remove_page", "SLIDE_TEXT_DENSE", "SLIDE_TOPIC_TITLES", "AGPL-3.0"] {
             assert!(guide.text.contains(fragment), "the slides guide omits {fragment}");
         }
         assert!(!guide_for(ArtifactKind::Canvas, "Landing page").text.contains("Layout lock"), "Canvas work does not get the slide layouts");
@@ -2370,11 +2353,10 @@ mod tests {
     fn unconditional_exploration(text: &str) -> Vec<String> {
         const ASKS: &[&str] = &[
             "previews", "preview 3", "3 style", "3 distinct", "3 maximally distinct", "plan the deck", "plan it", "ghost deck", "the outline",
-            "outline of", "outline a ghost", "an l01 cover", "rest of the deck", "rest of the artifact",
+            "outline of", "outline a ghost", "an l01 cover", "candidate cover", "rest of the deck", "rest of the artifact",
         ];
         const CONDITIONS: &[&str] = &[
             "new or empty", "for a new deck", "compare looks", "unless the user asks", "no previews", "no deck plan", "do not plan", "read when",
-            "only when this job delivers a proposal",
         ];
         text.lines()
             .filter(|line| !line.starts_with("Tools used:"))
@@ -2393,8 +2375,6 @@ mod tests {
         "for planning + 3 style previews",
         "Work in this order: plan the deck",
         "The three pages follow below",
-        "preview 3 distinct directions with proposal_create and proposal_preview before full build",
-        "compare 3 distinct directions with proposal_create and proposal_preview",
         "Next step (Explore stage)",
         "before building the rest of the artifact",
         "Next step: pick the best-fit direction above, set its palette as design tokens",
@@ -2464,82 +2444,73 @@ mod tests {
 
     #[test]
     fn restyling_or_comparing_looks_of_an_existing_deck_changes_only_its_theme() {
-        // Bug 14 review: an existing deck's previews are set_theme proposals on its own first page, with no new cover and no
+        // Bug 14 review: a look for an existing deck is one set_theme change checked on its own first page, with no new cover and no
         // rebuilt deck after the pick.
         for (name, text) in slides_edit_guidance().into_iter().filter(|(name, _)| !name.starts_with("build") && !name.starts_with("job")) {
             let lower = text.to_lowercase();
             assert!(lower.contains("only") && lower.contains("set_theme patch"), "{name}:\n{text}");
-            assert!(lower.contains("page_index 0"), "{name}: previews of an existing deck use its own first page:\n{text}");
+            assert!(lower.contains("page_index 0"), "{name}: a look for an existing deck is checked on its own first page:\n{text}");
             assert!(lower.contains("no insert_page") || lower.contains("insert no cover"), "{name}:\n{text}");
             assert!(lower.contains("rebuild nothing") || lower.contains("nothing rebuilt") || lower.contains("nothing is rebuilt"), "{name}:\n{text}");
         }
         let styles = guide_topic("slides-styles").unwrap();
         assert!(styles.contains("An existing deck keeps its layouts, content, page count and order") && styles.contains("an existing deck is not rebuilt"), "{styles}");
-        assert!(styles.contains("For a new or empty deck, make the previews from the real cover content"), "{styles}");
-        // A job has no person to pick among previews.
+        assert!(styles.contains("build the candidate covers in the deck itself from the real cover content"), "{styles}");
+        // A job has no person to pick a look while it runs.
         for title in ["연구 결과 발표", "Q3 review"] {
             let job = job_design_guidance(ArtifactKind::Slides, title);
             assert!(job.contains("change the look with set_theme only (no insert_page) and rebuild nothing"), "{job}");
             assert!(job.contains("choose one direction that fits the mode, state it in your progress text"), "{job}");
-            assert!(job.contains("Three cover previews only when this job delivers a proposal and the request asks to compare looks"), "{job}");
+            assert!(job.contains("Candidate covers at the front of the deck only when the request asks to compare looks; the user picks after the job"), "{job}");
             assert!(!job.contains("stage=\"explore\") for the brief, the outline and three"), "{job}");
         }
     }
 
     #[test]
-    fn a_new_deck_comparison_still_previews_real_covers_and_applies_the_pick() {
+    fn a_new_deck_comparison_builds_real_covers_in_the_deck_and_removes_the_rest() {
         for (title, mode) in [("신제품 론칭 발표", None), ("Q3 review", None), ("Deck", Some(DesignMode::Persuade)), ("Deck", Some(DesignMode::Read))] {
             let explore = guide_for_stage(ArtifactKind::Slides, title, mode, GuideStage::Explore, &[]).text;
-            for fragment in ["- New or empty deck: set brief", "real-content cover drafts (page_index 0)", "an L01 cover", "proposal_create", "proposal_preview", "proposal_apply", "stage=\"build\""] {
+            for fragment in ["- New or empty deck: set brief", "Only when the user asks to compare looks, insert three real-content L01 covers at the front (insert_page at index 0, 1, 2", "remove_page the others and apply the pick's set_theme", "stage=\"build\""] {
                 assert!(explore.contains(fragment), "explore for {title} omits {fragment}:\n{explore}");
             }
         }
-        // The first guide sends a new persuasive deck to that stage for three covers.
+        // The first guide sends a new deck to that stage for the direction; covers to compare only on request.
         let compact = compact_guide_for(ArtifactKind::Slides, "신제품 론칭 발표").text;
         let new_deck = compact.lines().find(|line| line.contains("stage=\"explore\"")).expect("the compact guide names the explore stage");
-        assert!(new_deck.starts_with("- New or empty deck:") && new_deck.contains("three real-content cover previews"), "{new_deck}");
-        for tool in ["proposal_create", "proposal_preview", "proposal_apply"] {
-            assert!(new_deck.contains(tool), "{new_deck}");
-        }
+        assert!(new_deck.starts_with("- New or empty deck:") && new_deck.contains("three real-content covers built at the front of the deck (insert_page, then remove_page of the unpicked ones) only when the user asks to compare looks"), "{new_deck}");
         let styles = guide_topic("slides-styles").unwrap();
-        assert!(styles.contains("Make the previews from the real cover content") || styles.contains("make the previews from the real cover content"));
+        assert!(styles.contains("build the candidate covers in the deck itself from the real cover content") && styles.contains("remove_page the other covers"), "{styles}");
     }
 
     #[test]
-    fn a_reading_deck_explore_gives_one_instruction() {
+    fn every_new_deck_explore_gives_one_instruction() {
         // Bug 14 review: the read-mode directions said "pick the best-fit direction and build" while the checklist said "pick 3
-        // and preview". A new reading deck now takes the best-fit direction, with three previews only on request.
-        for (title, mode) in [("Q3 review", None), ("Deck", Some(DesignMode::Read))] {
+        // and preview". Every new deck now takes the best-fit direction and applies it, comparing looks only on request.
+        for (title, mode) in [("Q3 review", None), ("Deck", Some(DesignMode::Read)), ("신제품 론칭 발표", None), ("Deck", Some(DesignMode::Persuade))] {
             let explore = guide_for_stage(ArtifactKind::Slides, title, mode, GuideStage::Explore, &[]).text;
-            assert!(explore.contains("mode: read"), "{explore}");
-            assert!(explore.contains("take the best-fit direction") && explore.contains("Only when the user asks to compare looks, preview three"), "{explore}");
+            assert!(explore.contains("take the best-fit direction") && explore.contains("apply its set_theme with changes_apply"), "{explore}");
             assert!(!explore.contains("pick 3 style directions") && !explore.contains("Next step: pick the best-fit direction above"), "{explore}");
-        }
-        for (title, mode) in [("신제품 론칭 발표", None), ("Deck", Some(DesignMode::Persuade))] {
-            let explore = guide_for_stage(ArtifactKind::Slides, title, mode, GuideStage::Explore, &[]).text;
-            assert!(explore.contains("pick 3 style directions") && !explore.contains("take the best-fit direction"), "{explore}");
             let compact = compact_guide_with_mode(ArtifactKind::Slides, title, mode.unwrap_or(DesignMode::Persuade)).text;
-            assert!(compact.contains("three real-content cover previews"), "{compact}");
+            assert!(compact.contains("the best-fit direction, which you state to the user and apply with changes_apply"), "{compact}");
         }
-        let read_compact = compact_guide_with_mode(ArtifactKind::Slides, "Q3 review", DesignMode::Read).text;
-        assert!(read_compact.contains("the best-fit direction, which you state to the user; three cover previews (proposal_create, proposal_preview, proposal_apply) only when the user asks to compare looks"), "{read_compact}");
+        assert!(guide_for_stage(ArtifactKind::Slides, "Q3 review", None, GuideStage::Explore, &[]).text.contains("mode: read"));
         // Other kinds keep the generic directions text.
         let canvas = directions::directions_markdown_from(DesignMode::Persuade, "x", &directions::select_directions(DesignMode::Persuade, "x", &[]));
         assert_eq!(slides_directions(ArtifactKind::Canvas, DesignMode::Persuade, canvas.clone()), canvas);
     }
 
     #[test]
-    fn a_user_brand_template_replaces_the_default_previews() {
+    fn a_user_brand_template_replaces_the_default_directions() {
         let brand = "A brand template deck from the user";
         for (name, text) in slides_edit_guidance().iter().filter(|(name, _)| !name.starts_with("build")) {
             let line = text.lines().find(|line| line.contains(brand)).unwrap_or_else(|| panic!("{name} omits the brand template:\n{text}"));
             let lower = line.to_lowercase();
-            assert!(lower.contains("no previews unless the user asks"), "{name}: {line}");
+            assert!(lower.contains("no other looks unless the user asks"), "{name}: {line}");
             assert!(line.contains("duplicate_page") && line.contains("design_themes_apply"), "{name}: {line}");
             assert!(lower.contains("not the l01-l16 layouts") || lower.contains("instead of the l01 to l16 layouts") || lower.contains("not the presets or l01-l16"), "{name}: {line}");
         }
         let styles = guide_topic("slides-styles").unwrap();
-        assert!(styles.contains("When the user gives a brand, a palette, a template or a reference deck, follow it and skip the previews") && styles.contains("duplicate_page"));
+        assert!(styles.contains("When the user gives a brand, a palette, a template or a reference deck, follow it and skip the direction choice") && styles.contains("duplicate_page"));
     }
 
     #[test]
@@ -2702,10 +2673,10 @@ mod tests {
         }
     }
 
-    /// Bug 15 and its review: WebCode, XLSX and XLSM have no page layout, so render_get and proposal_preview refuse them.
+    /// Bug 15 and its review: WebCode, XLSX and XLSM have no page layout, so render_get refuses them.
     /// Every guide those formats receive (the compact guide attached on create/open/inspect, a managed job's guidance, the full
-    /// guide, both stage guides) names render_get only to rule it out, never names proposal_preview, lists neither under
-    /// "Tools used", and gives the supported check; the formats with pages are still told to render and preview.
+    /// guide, both stage guides) names render_get only to rule it out, does not list it under
+    /// "Tools used", and gives the supported check; the formats with pages are still told to render.
     #[test]
     fn formats_without_pages_are_given_a_supported_check_instead_of_render_get() {
         for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm, ArtifactKind::WebCode] {
@@ -2723,13 +2694,12 @@ mod tests {
                     ("build", guide_for_stage(kind, hint, None, GuideStage::Build, &[]).text),
                 ];
                 for (name, text) in guides {
-                    assert!(!text.contains("proposal_preview"), "{kind:?} {name} guide ({hint:?}) names proposal_preview:\n{text}");
                     assert!(!text.replace("render_get is refused", "").contains("render_get"), "{kind:?} {name} guide ({hint:?}) tells the agent to call render_get:\n{text}");
                     for line in text.lines().filter(|line| line.starts_with("Tools used:")) {
-                        assert!(!line.contains("render_get") && !line.contains("proposal_preview"), "{kind:?} {name}: {line}");
+                        assert!(!line.contains("render_get"), "{kind:?} {name}: {line}");
                     }
                     if name == "job" {
-                        // A job's check after editing is its prompt's rule (it depends on the delivery mode).
+                        // A job's check after editing is its prompt's rule.
                         assert!(text.contains("- Edits, request ids and the check after editing: follow the job's Rules above."), "{kind:?} job: {text}");
                         assert!(!text.contains("exported HTML"), "a job connection has no artifact_export: {text}");
                     } else {
@@ -2737,10 +2707,10 @@ mod tests {
                     }
                 }
             }
-            // A Persuade or Experience web page still compares three directions, as proposals read with proposal_get.
+            // A Persuade or Experience web page applies the best-fit direction directly, and compares looks one at a time.
             for hint in ["Launch landing page", "Photography portfolio showcase"] {
                 let explore = guide_for_stage(kind, hint, None, GuideStage::Explore, &[]).text;
-                assert!(explore.contains("proposal_get"), "{kind:?} {hint}: {explore}");
+                assert!(explore.contains("apply it directly with changes_apply") && explore.contains("apply one look at a time"), "{kind:?} {hint}: {explore}");
             }
         }
         for kind in [ArtifactKind::Canvas, ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp] {
@@ -2749,17 +2719,17 @@ mod tests {
             assert!(compact.contains("visually inspect the changed pages with render_get before export/save"), "{kind:?}: {compact}");
             assert!(compact.contains("fix error/warning diagnostics on what you changed") && compact.contains("report the others"), "{kind:?}: {compact}");
             assert!(!compact.contains("render_get is refused"), "{kind:?}");
-            assert!(guide_for(kind, "").text.contains(DESIGN_WORKFLOW_CHECK), "{kind:?} keeps proposal_preview for proposals");
+            assert!(guide_for(kind, "").text.contains(DESIGN_WORKFLOW_CHECK), "{kind:?} keeps render_get");
         }
         let landing = guide_for_stage(ArtifactKind::Canvas, "Launch landing page", None, GuideStage::Explore, &[]).text;
-        assert!(landing.contains("proposal_preview (page_index 0)") && landing.contains("`proposal_preview` (`page_index: 0`; the image comes back in the same result)"), "{landing}");
+        assert!(landing.contains("check page 0 with render_get") && landing.contains("on Canvas build each direction as its own page"), "{landing}");
         for page in [&WORKBOOK_EDIT, &WEB_CODE] {
             let body = page_body(page);
             assert!(body.contains("render_get is refused with UNSUPPORTED_OPERATION") && body.contains("artifact_validate"), "{}", page.slug);
             // The MCP prompt of the page carries the design workflow; it is given the same format check.
             let prompt = get_prompt(&prompt_name(page), None).expect("prompt");
             let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
-            assert!(!text.contains("proposal_preview") && !text.replace("render_get is refused", "").contains("render_get"), "{}: {text}", page.slug);
+            assert!(!text.replace("render_get is refused", "").contains("render_get"), "{}: {text}", page.slug);
             assert!(text.contains(DESIGN_WORKFLOW_CHECK_PAGELESS), "{}", page.slug);
         }
         assert!(page_body(&INDEX).contains("WebCode, XLSX and XLSM have no pages and refuse render_get"));
@@ -2767,8 +2737,8 @@ mod tests {
     }
 
     /// Bug 13: every guide makes one atomic changes_apply the default for an ordinary edit, keeps changes_validate for a dry
-    /// check and sends an approval through proposal_create; none of them sends the same ChangeSet to changes_validate and then
-    /// changes_apply. A managed job's guidance leaves the edit procedure to its prompt, which differs for a proposal job.
+    /// check, and says the window shows the applied change; none of them sends the same ChangeSet to changes_validate and then
+    /// changes_apply. A managed job's guidance leaves the edit procedure to its prompt.
     #[test]
     fn ordinary_edits_are_sent_once_with_changes_apply() {
         let stale = ["changes_validate, then changes_apply", "changes_validate -> changes_apply", "`changes_validate` -> `changes_apply`", "with changes_validate and changes_apply", "Validate and apply", "Validate the changes", "Validate, render_get, then export", "approve the predicted result", "dry check or approval"];
@@ -2779,7 +2749,7 @@ mod tests {
             assert!(compact.contains(EDITS_LINE), "{kind:?}: {compact}");
             let job = job_design_guidance(kind, "");
             for direct in ["once with changes_apply", "changes_validate first only", "uses up its request_id"] {
-                assert!(!job.contains(direct), "{kind:?} job guidance states its own edit rule {direct:?}, which a proposal job must not get: {job}");
+                assert!(!job.contains(direct), "{kind:?} job guidance states its own edit rule {direct:?}, which its prompt already gives: {job}");
             }
             texts.push((format!("{kind:?} compact"), compact));
             texts.push((format!("{kind:?} job"), job));
@@ -2792,7 +2762,7 @@ mod tests {
             }
         }
         for line in [EDITS_LINE, page_body(&INDEX).as_str(), compact_index().as_str()] {
-            assert!(line.contains("proposal_create"), "an approval before writing goes through a proposal: {line}");
+            assert!(line.contains("window shows"), "the applied change shows in the window: {line}");
         }
         assert!(EDITS_LINE.contains("A refused change set uses up its request_id: send the corrected one with a new UUID; reuse an id only to retry the identical call after a timeout."));
         let index = page_body(&INDEX);

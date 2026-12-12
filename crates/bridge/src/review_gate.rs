@@ -1,7 +1,7 @@
 //! Review gates open only for the user (`md/05-decisions/figures.md`, "검토 게이트는 사람이 연다"). Only the desktop app's
 //! own click may mark evidence as reviewed, approve a figure's visual review, or clear an existing visual review: those
 //! states lift the publish block of `EVIDENCE_UNREVIEWED_CITED` and the export block of the visual review. Every other path
-//! (an MCP session, a raw bridge or cli connection, an agent's run on the UI channel, a proposal applied by one of them) is
+//! (an MCP session, a raw bridge or cli connection, an agent's run on the UI channel) is
 //! refused here. Unreviewed evidence and a pending or needs-revision review are allowed.
 //!
 //! The path is told by the connection and the run, not by the `actor` string, which is no identity. The judgement lives in
@@ -82,12 +82,11 @@ pub fn change_set_refusal(change_set: &Value) -> Option<DltError> {
     operations_refusal(&operations)
 }
 
-/// [`change_set_refusal`] of the params of a `changes.apply`, `changes.validate`, or `proposal.create` request.
+/// [`change_set_refusal`] of the params of a `changes.apply` or `changes.validate` request.
 /// None for any other method.
 pub fn agent_refusal(method: &str, arguments: &Value) -> Option<DltError> {
     match method {
         "changes.apply" | "changes.validate" => change_set_refusal(arguments),
-        "proposal.create" => arguments.get("change_set").and_then(change_set_refusal),
         _ => None,
     }
 }
@@ -143,18 +142,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proposal_create_cannot_smuggle_a_review_gate_approval() {
+    fn an_agent_change_set_cannot_approve_a_review_gate() {
         let params = json!({
-            "change_set": {
-                "operations": [{
-                    "op": "set_figure_visual_review",
-                    "expected": null,
-                    "review": { "state": "approved", "approved_digest": "0".repeat(64) }
-                }]
-            }
+            "operations": [{
+                "op": "set_figure_visual_review",
+                "expected": null,
+                "review": { "state": "approved", "approved_digest": "0".repeat(64) }
+            }]
         });
-        let err = agent_refusal("proposal.create", &params).expect("proposal.create must be gated");
-        assert_eq!(err.code, ErrorCode::ContentLocked);
-        assert_eq!(err.affected_ids, vec![VISUAL_REVIEW_ID]);
+        for method in ["changes.apply", "changes.validate"] {
+            let err = agent_refusal(method, &params).unwrap_or_else(|| panic!("{method} must be gated"));
+            assert_eq!(err.code, ErrorCode::ContentLocked);
+            assert_eq!(err.affected_ids, vec![VISUAL_REVIEW_ID]);
+        }
+        assert!(agent_refusal("render.get", &params).is_none(), "other methods are not judged here");
     }
 }

@@ -1,4 +1,4 @@
-//! English of the editor texts. Sources: app/agent_follow.rs, app/canvas_find.rs, app/chrome.rs, app/close_guard.rs, app/data_sheet.rs, app/edit_fields.rs, app/events.rs, app/held_edit.rs, app/host_link.rs, app/image_edit.rs, app/inline_cell_nav.rs, app/inline_text.rs, app/jobs.rs, app/links.rs, app/multi.rs, app/nudge_keys.rs, app/object_menu.rs, app/page_guides.rs, app/print_range.rs, app/proposals.rs, app/repeat_groups.rs, app/replies.rs, app/save_export.rs, app/selection.rs, app/settings.rs, app/slides_theme.rs, app/smoke.rs, app/state.rs, app/table_merge.rs, app/video_insert.rs, app/view_fetch.rs, app/web_mapping.rs, app/web_preview.rs, app/web_preview/lifecycle.rs, app/web_runtime.rs.
+//! English of the editor texts. Sources: app/agent_follow.rs, app/canvas_find.rs, app/chrome.rs, app/close_guard.rs, app/data_sheet.rs, app/edit_fields.rs, app/events.rs, app/held_edit.rs, app/host_link.rs, app/image_edit.rs, app/inline_cell_nav.rs, app/inline_text.rs, app/jobs.rs, app/links.rs, app/multi.rs, app/nudge_keys.rs, app/object_menu.rs, app/page_guides.rs, app/print_range.rs, app/repeat_groups.rs, app/replies.rs, app/save_export.rs, app/selection.rs, app/settings.rs, app/slides_theme.rs, app/smoke.rs, app/state.rs, app/table_merge.rs, app/video_insert.rs, app/view_fetch.rs, app/web_mapping.rs, app/web_preview.rs, app/web_preview/lifecycle.rs, app/web_runtime.rs.
 //! Keys are the Korean texts exactly as the code writes them (format strings keep their placeholders).
 
 pub(super) const ENTRIES: &[(&str, &str)] = &[
@@ -236,13 +236,6 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("이 문서는 {count}쪽입니다", "This document has {count} pages"),
     ("{page}쪽은 앞에 적은 쪽보다 앞입니다. 작은 쪽부터 적으세요", "Page {page} comes before a page listed earlier. List pages in ascending order"),
     ("{page}쪽이 두 번 적혔습니다", "Page {page} is listed twice"),
-    ("작업물이 바뀌어 판이 달라졌습니다. 이 미리보기는 적용할 수 없습니다. 다시 요청해 주세요", "The project changed, so its version is different. This preview can't be applied. Request it again"),
-    ("미리보기 적용의 결과를 확인하지 못했습니다. 이미 반영됐을 수 있으니 작업물을 열어 확인하세요", "Couldn't confirm the result of applying the preview. It may already be applied, so open the project to check"),
-    ("이 작업물의 목록에 없는 미리보기입니다", "This preview isn't in this project's list"),
-    ("이미 적용했습니다", "Already applied"),
-    ("검증에서 거부된 미리보기입니다", "This preview was rejected by validation"),
-    ("아직 검증되지 않은 미리보기입니다", "This preview hasn't been validated yet"),
-    ("바로 적용", "Apply directly"),
     ("최상위 항목을 고르세요", "Choose a top-level item"),
     ("bindings 형식이 잘못되었습니다: {error}", "Invalid bindings format: {error}"),
     ("`column` 값이 필요합니다", "A `column` value is required"),

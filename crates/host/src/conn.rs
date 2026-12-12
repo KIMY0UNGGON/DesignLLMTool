@@ -863,12 +863,11 @@ fn gui_only_refusal(role: Role, bound: bool, req: &RpcRequest) -> Option<String>
 
 /// Why a request of a connection without the gui role is refused for opening a review gate, or None
 /// (`designllm_bridge::review_gate`, 49w). Everything it reads is read under the same core lock as the dispatch that follows.
-/// `changes.apply` and `changes.validate` are judged by their change set, `proposal.apply` by the proposal's stored change set,
-/// `history.undo`, `history.redo` and `history.undo_change` by what they would restore, and a `ui.command.run` of `edit.undo`,
-/// `edit.redo` or `ai.undo_change` by what the window's history request would restore. A proposal or a view that cannot be
-/// read is left to the core.
-/// An operation hidden from agents (`designllm_bridge::operation_exposure`) is refused the same way: in the change set of
-/// `changes.*` and `proposal.create`, and in the stored change set of `proposal.apply`.
+/// `changes.apply` and `changes.validate` are judged by their change set, `history.undo`, `history.redo` and
+/// `history.undo_change` by what they would restore, and a `ui.command.run` of `edit.undo`, `edit.redo` or `ai.undo_change` by
+/// what the window's history request would restore. A view that cannot be read is left to the core.
+/// An operation hidden from agents (`designllm_bridge::operation_exposure`) is refused the same way, in the change set of
+/// `changes.*`.
 fn review_refusal(ws: &mut Workspace, req: &RpcRequest, binding: Option<&JobRef>) -> Option<DltError> {
     review_refusal_with(ws, req, binding, operation_exposure::is_hidden)
 }
@@ -880,12 +879,6 @@ fn review_refusal_with(ws: &mut Workspace, req: &RpcRequest, binding: Option<&Jo
         Err(error) => Some(error),
     };
     match req.method.as_str() {
-        "proposal.apply" => {
-            let proposal_id = req.params.get("proposal_id")?.as_str()?;
-            let detail = ws.dispatch(core_request("proposal.get", json!({ "proposal_id": proposal_id })));
-            let change_set = detail.result.as_ref()?.get("proposal")?.get("change_set")?;
-            operation_exposure::change_set_refusal_with(change_set, hidden).or_else(|| review_gate::change_set_refusal(change_set))
-        }
         "history.undo" | "history.redo" | "history.undo_change" => history(ws, &req.method, &req.params, binding),
         // A job-bound connection may not queue UI runs: the core refuses it without this reading the view.
         "ui.command.run" if binding.is_none() => {

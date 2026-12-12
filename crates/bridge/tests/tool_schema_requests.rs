@@ -464,7 +464,6 @@ fn requests_written_from_the_listed_schema_pass_it_and_the_real_change_path() {
     let tools = listed(Scope::Workspace, true);
     let apply = tool(&tools, "changes_apply");
     let validate = tool(&tools, "changes_validate");
-    let proposal = tool(&tools, "proposal_create");
     assert_eq!(required(apply), names(&["actor", "allowed_intents", "artifact_id", "base_revision", "operations", "request_id", "workspace_id"]));
     let operation = &apply["properties"]["operations"]["items"];
     let intents = deref(apply, &apply["properties"]["allowed_intents"]["items"]);
@@ -577,7 +576,6 @@ fn requests_written_from_the_listed_schema_pass_it_and_the_real_change_path() {
     for (format, arguments) in &requests {
         check(apply, apply, arguments, "changes_apply").unwrap_or_else(|e| panic!("{format}: {e}"));
         check(validate, validate, arguments, "changes_validate").unwrap_or_else(|e| panic!("{format}: {e}"));
-        check(proposal, proposal, &json!({"change_set": arguments}), "proposal_create").unwrap_or_else(|e| panic!("{format}: {e}"));
         serde_json::from_value::<ChangeSet>(arguments.clone()).unwrap_or_else(|e| panic!("{format}: the contract reads the request: {e}"));
         let base = arguments["base_revision"].as_u64().expect("a base revision");
         let applied = session.ok("changes_apply", arguments.clone());
@@ -659,7 +657,7 @@ fn a_guessed_name_only_operation_is_refused_with_the_lookup_and_the_request_id_r
     ]);
     let request = session.change_set(&book, revision, &["content", "design"], guessed.clone());
     let request_id = request["request_id"].clone();
-    for (tool, arguments) in [("changes_validate", request.clone()), ("proposal_create", json!({"change_set": request.clone()})), ("changes_apply", request.clone())] {
+    for (tool, arguments) in [("changes_validate", request.clone()), ("changes_apply", request.clone())] {
         let refused = session.call(tool, arguments);
         assert_eq!(refused["isError"], true, "{tool}: {refused}");
         assert_eq!(refused["structuredContent"]["code"], "INVALID_ARGUMENT", "{tool}: {refused}");

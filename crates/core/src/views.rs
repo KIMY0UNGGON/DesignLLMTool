@@ -221,12 +221,11 @@ impl RenderCache {
     }
     pub fn by_key(&self, key: &SnapshotKey) -> Option<RenderSnapshot> { self.by_key.get(key).and_then(|id| self.snapshots.get(id)).map(|e| e.snapshot.clone()) }
     pub fn snapshot(&self, id: &str) -> Option<&SnapshotEntry> { self.snapshots.get(id) }
-    /// `register == false` keeps the preview readable but not queryable (proposal previews).
-    pub fn insert(&mut self, snapshot: RenderSnapshot, key: Option<SnapshotKey>, preview: Option<(AssetRef, Arc<Vec<u8>>)>) {
+    pub fn insert(&mut self, snapshot: RenderSnapshot, key: SnapshotKey, preview: Option<(AssetRef, Arc<Vec<u8>>)>) {
         if let Some((r, bytes)) = preview { self.previews.insert(r.sha256.clone(), (r.mime, bytes)); }
         let id = snapshot.id.clone();
-        if let Some(k) = &key { self.by_key.insert(k.clone(), id.clone()); }
-        self.snapshots.insert(id.clone(), SnapshotEntry { snapshot, key: key.unwrap_or(SnapshotKey { artifact_id: String::new(), revision: 0, page_index: 0, dpi: 0, transparent: false, region: None, node_frames: false, pixels: false }) });
+        self.by_key.insert(key.clone(), id.clone());
+        self.snapshots.insert(id.clone(), SnapshotEntry { snapshot, key });
         self.order.push_back(id);
         while self.order.len() > SNAPSHOT_CACHE {
             if let Some(old) = self.order.pop_front() {

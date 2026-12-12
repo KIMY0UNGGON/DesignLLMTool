@@ -33,8 +33,6 @@ pub(super) enum ThumbTicket {
     TemplatePreview { key: String, dpi: u32 },
     TemplateList,
     Clients,
-    /// `proposal.preview` of a proposal row (proposals.rs); its picture is read as an `Asset` under `proposals::picture_key`.
-    Proposal { proposal_id: String, dpi: u32 },
 }
 
 /// What a thumbnail shows: the first regular page of an artifact, or a template's preview.
@@ -169,7 +167,7 @@ pub(super) fn placement(page: Size, rect: Rect, fit: Fit) -> (Rect, Rect) {
 }
 
 /// Paints a page's picture into `rect`, placed by `fit`; a cover picture takes `corner`, a contained page keeps square corners.
-/// Returns the page's screen rectangle. Every thumbnail and proposal row paints through this.
+/// Returns the page's screen rectangle. Every thumbnail paints through this.
 pub(super) fn paint_picture(ui: &Ui, rect: Rect, texture: &egui::TextureHandle, page: Size, fit: Fit, corner: CornerRadius) -> Rect {
     let (screen, uv) = placement(page, rect, fit);
     let clip = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -375,7 +373,6 @@ impl DesktopApp {
                 });
                 ctx.request_repaint();
             }
-            (ThumbTicket::Proposal { proposal_id, dpi }, result) => self.proposal_previewed(ctx, &proposal_id, dpi, result),
             (ThumbTicket::Render { artifact_id, revision, dpi } | ThumbTicket::Asset { artifact_id, revision, dpi, .. }, _) => {
                 fail(ctx, &artifact_id, revision, dpi);
             }
@@ -430,16 +427,6 @@ pub(super) fn connected_agents(clients: &[ClientInfo]) -> Vec<ConnectedAgent> {
         agents.push(ConnectedAgent { name, runtime, job_id: client.job_id.clone(), outside: client.job_id.is_none() });
     }
     agents
-}
-
-/// The picture the thumbnail cache shows under `key`, with the page it was rendered from (the proposal rows read theirs here).
-pub(super) fn picture_of(ctx: &Context, key: &str) -> Option<(egui::TextureHandle, Size)> {
-    with_cache(ctx, |cache| cache.get(key).and_then(|entry| entry.shown.as_ref()).map(|shown| (shown.texture.clone(), shown.page)))
-}
-
-/// Drops the cached pictures that `is_dropped` names (a list forgets the pictures of the rows it no longer holds).
-pub(super) fn drop_pictures(ctx: &Context, is_dropped: impl Fn(&str) -> bool) {
-    with_cache(ctx, |cache| cache.retain(|key, _| !is_dropped(key.as_str())));
 }
 
 pub(super) fn thumb_failed(ctx: &Context, artifact_id: &str, revision: u64, dpi: u32) {

@@ -1,5 +1,5 @@
 //! SQLite schema v3 and row helpers. The database owns current revision pointers, history,
-//! receipts, jobs, proposals and events; model snapshots and assets are immutable blobs that are
+//! receipts, jobs and events; model snapshots and assets are immutable blobs that are
 //! durable before any row references them. WAL + synchronous=FULL, verified at open.
 use crate::blobs::referenced_blobs;
 use crate::errors::{err, integrity, invalid, not_found, sql};
@@ -16,7 +16,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const STORE_SCHEMA_VERSION: i64 = 3;
 /// Prevents a build that cannot retain exact AI Figure pins from reopening this workspace.
 pub const JOB_FIGURE_REFS_FEATURE: &str = "core.job_figure_refs.v1";
-/// Prevents a build that would drop a job's `deliver_as: proposal` (and so let its `changes.apply` through) from reopening this workspace.
+/// Legacy: an earlier build wrote this key when it stored a job with `deliver_as: proposal`, so that a build dropping the field
+/// would refuse the workspace. This build no longer writes it; the key stays supported because it refuses those jobs from their
+/// stored request (`JobRow::legacy_proposal`), and the workspaces carrying it must keep opening.
 pub const JOB_DELIVER_AS_FEATURE: &str = "core.job_deliver_as.v1";
 /// Legacy `PRAGMA application_id` used by store-v1/v2 workspaces ("DLLT").
 pub const APPLICATION_ID: i64 = 0x444C_4C54;
@@ -76,6 +78,7 @@ CREATE TABLE attempts (
     state TEXT NOT NULL CHECK (state IN ('active', 'canceled', 'ended', 'superseded')),
     PRIMARY KEY (job_id, attempt_id)
 ) STRICT;
+-- Legacy: proposals were removed; nothing reads or writes this table. It stays so the schema of new and existing workspaces is one.
 CREATE TABLE proposals (
     proposal_id TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, content_hash TEXT NOT NULL,
     artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id), base_revision INTEGER NOT NULL, change_set_json TEXT NOT NULL,
@@ -2531,6 +2534,9 @@ pub struct JobRow {
     pub current_attempt: String, pub attempt_count: i64, pub request: JobStartRequest, pub error: Option<DltError>,
     /// MCP client of the current attempt (job.set_client), if it reported one.
     pub client_name: Option<String>,
+    /// An earlier build started the job with `deliver_as: "proposal"` (read from the stored request, which no longer has the
+    /// field): the job was never to write the document itself, and with proposals removed it may not write or resume at all.
+    pub legacy_proposal: bool,
 }
 impl JobRow {
     pub fn job(&self) -> Job {
@@ -2538,7 +2544,7 @@ impl JobRow {
             id: self.job_id.clone(), attempt_id: self.current_attempt.clone(), artifact_id: self.artifact_id.clone(), base_revision: self.base_revision,
             status: self.status, allowed_intents: self.allowed.clone(), model: self.request.model.clone(), effort: self.request.effort.clone(), error: self.error.clone(),
             runtime: self.request.runtime.clone(), target_ids: self.request.target_ids.clone(), client_name: self.client_name.clone(),
-            deliver_as: self.request.deliver_as, attempt_seq: u64::try_from(self.attempt_count).ok(),
+            attempt_seq: u64::try_from(self.attempt_count).ok(),
         }
     }
 }
@@ -2561,9 +2567,12 @@ pub fn job_row(conn: &Connection, job_id: &str) -> DltResult<JobRow> {
     let client_name: Option<String> = conn
         .query_row("SELECT client_name FROM job_clients WHERE job_id = ?1 AND attempt_id = ?2", params![job_id, current_attempt], |r| r.get(0))
         .optional().map_err(sql)?;
+    let raw: Value = from_json(&request, "job request")?;
+    let legacy_proposal = raw.get("deliver_as").and_then(Value::as_str) == Some("proposal");
     Ok(JobRow {
         job_id: job_id.to_string(), artifact_id, base_revision: base as u64, allowed: from_json(&allowed, "job intents")?, status: parse_status(&status)?,
-        current_attempt, attempt_count, request: from_json(&request, "job request")?, error: error.map(|e| from_json(&e, "job error")).transpose()?, client_name,
+        current_attempt, attempt_count, request: serde_json::from_value(raw).map_err(|e| integrity(format!("stored job request is unreadable: {e}")))?,
+        error: error.map(|e| from_json(&e, "job error")).transpose()?, client_name, legacy_proposal,
     })
 }
 pub fn job_ids_with_status(conn: &Connection, statuses: &[&str]) -> DltResult<Vec<String>> {
@@ -2659,7 +2668,7 @@ mod store2_migration_draft_tests {
     }
 
     #[test]
-    fn job_deliver_as_feature_refuses_a_reader_that_would_drop_proposal_delivery() {
+    fn a_workspace_carrying_the_legacy_job_deliver_as_feature_still_opens() {
         job_feature_refuses_an_older_reader("job-deliver-as-feature", JOB_DELIVER_AS_FEATURE);
     }
 

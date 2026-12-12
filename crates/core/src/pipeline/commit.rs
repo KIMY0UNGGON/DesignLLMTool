@@ -152,7 +152,7 @@ fn commit_inner(conn: &mut rusqlite::Connection, base: &crate::blobs::AssetBase,
     store::insert_assets(&tx, &promoted, "change").map_err(fin)?;
     let revision = row.current_revision + 1;
     let audit = c.job.as_ref().or(c.audit_job.as_ref());
-    let request_id = c.change_request_id();
+    let request_id = c.key.request_id.as_str();
     tx.execute(
         "INSERT INTO revisions(artifact_id, revision, snapshot, kind, request_id, actor, job_id, attempt_id, intents, changed_ids) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![c.artifact_id, revision as i64, c.after, c.kind.revision_kind(), request_id, c.actor,
@@ -190,18 +190,6 @@ fn commit_inner(conn: &mut rusqlite::Connection, base: &crate::blobs::AssetBase,
     });
     if let Some(undone) = &c.undone_change { detail["undone_change"] = json!(undone); }
     store::insert_event(&tx, Some(&c.artifact_id), Some(revision), c.kind.event(), &detail).map_err(fin)?;
-    if let Some(prop) = &c.proposal_apply {
-        tx.execute("UPDATE proposals SET status = 'applied', error_json = NULL WHERE proposal_id = ?1", params![prop.proposal_id])
-            .map_err(|e| fin(sql(e)))?;
-        store::insert_event(
-            &tx,
-            Some(&c.artifact_id),
-            Some(revision),
-            "proposal.applied",
-            &json!({ "proposal_id": prop.proposal_id, "request_id": result.request_id, "job_id": prop.job_id }),
-        )
-        .map_err(fin)?;
-    }
     fire(hook, FaultPoint::TxnBeforeCommit).map_err(fin)?;
     tx.commit().map_err(|e| fin(sql(e)))?;
     base.add_committed(&promoted);
@@ -225,7 +213,7 @@ fn commit_group_inner(
     if members.iter().any(|member| member.key != *key) {
         return Err(Fail::Final(integrity("group members do not share one request receipt")));
     }
-    let request_id = source.change_request_id().to_owned();
+    let request_id = source.key.request_id.clone();
     let mut promoted = BTreeMap::<String, AssetRef>::new();
     for member in members {
         for (reference, bytes) in &member.staged {
@@ -367,18 +355,6 @@ fn commit_group_inner(
         value["notes"] = json!(notes);
     }
     store::insert_receipt(&tx, key, Some(source_id), &StoredResult::Committed { result: value }).map_err(fin)?;
-    if let Some(prop) = source.proposal_apply.as_ref() {
-        tx.execute("UPDATE proposals SET status = 'applied', error_json = NULL WHERE proposal_id = ?1", params![prop.proposal_id])
-            .map_err(|error| fin(sql(error)))?;
-        store::insert_event(
-            &tx,
-            Some(source_id),
-            Some(revision),
-            "proposal.applied",
-            &json!({ "proposal_id": prop.proposal_id, "request_id": result.request_id, "job_id": prop.job_id }),
-        )
-        .map_err(fin)?;
-    }
     fire(hook, FaultPoint::TxnBeforeCommit).map_err(fin)?;
     tx.commit().map_err(|error| fin(sql(error)))?;
     base.add_committed(&promoted_refs);

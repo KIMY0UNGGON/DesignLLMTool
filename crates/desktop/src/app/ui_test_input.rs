@@ -187,12 +187,6 @@ impl UiTestInput {
         });
     }
 
-    /// Tests: the human-only controls of the last frame by label and widget id (to give one the keyboard focus).
-    #[cfg(test)]
-    pub(super) fn human_only_ids(&self) -> Vec<(String, egui::Id)> {
-        self.last_controls.iter().filter(|control| control.human_only).map(|control| (control.label.clone(), control.id)).collect()
-    }
-
     /// Tests: the centre of the layer row of `node_id` (`None`: the row of page `page_index`) the last frame drew.
     #[cfg(test)]
     pub(super) fn last_row_centre(&self, node_id: Option<&str>, page_index: Option<u32>) -> Option<Pos2> {

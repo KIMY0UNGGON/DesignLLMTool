@@ -8,8 +8,7 @@
 //!
 //! A request's receipt fingerprint (`receipts::key_for`) does not use the caller prefix itself but `fingerprint`, which the host
 //! gives per client: for an MCP bridge it names the client process, not the connection. Inside the scope an actor of any
-//! connection of the caller's family (`mcp:<connection>`) counts as that fingerprint, which also covers the change set a
-//! proposal stored under the connection that made it. A bridge that lost its connection and repeats a request with the same
+//! connection of the caller's family (`mcp:<connection>`) counts as that fingerprint. A bridge that lost its connection and repeats a request with the same
 //! request_id on a new one therefore gets the stored receipt, while the recorded actor keeps the connection's prefix.
 
 use std::cell::RefCell;

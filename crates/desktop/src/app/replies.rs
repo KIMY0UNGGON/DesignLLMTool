@@ -415,8 +415,6 @@ impl DesktopApp {
                         | PendingAction::LinkApply => links::refusal(&error),
                         // A page the reader did not read safely names the page and the reader's diagnostics.
                         PendingAction::PdfEvidenceImport => figure_tools::pdf_read_failure_message(&error),
-                        // A proposal's apply whose answer was lost may have landed; a refusal says why (proposals.rs).
-                        PendingAction::Apply if method == "proposal.apply" => proposals::apply_failure_message(&error),
                         _ => user_error(&error),
                     };
                     if matches!(action, PendingAction::LinkApply | PendingAction::Apply | PendingAction::FigureProfile { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. })
