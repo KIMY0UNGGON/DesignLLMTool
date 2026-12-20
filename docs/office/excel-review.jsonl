@@ -1,0 +1,285 @@
+{"suite": "grid", "group": "criteria", "cell": "C1", "formula": "=COUNTIF(A1:A21,\"alpha\")", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C2", "formula": "=SUMIF(A1:A21,\"alpha\",B1:B21)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C3", "formula": "=IFERROR(MATCH(\"alpha\",A1:A21,0),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C4", "formula": "=IFERROR(VLOOKUP(\"alpha\",A1:B21,2,FALSE),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C5", "formula": "=COUNTIF(A1:A21,\"ALPHA\")", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C6", "formula": "=SUMIF(A1:A21,\"ALPHA\",B1:B21)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C7", "formula": "=IFERROR(MATCH(\"ALPHA\",A1:A21,0),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C8", "formula": "=IFERROR(VLOOKUP(\"ALPHA\",A1:B21,2,FALSE),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C9", "formula": "=COUNTIF(A1:A21,\"a*b\")", "excel": ["n", 6.0], "tool": ["n", 6.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C10", "formula": "=SUMIF(A1:A21,\"a*b\",B1:B21)", "excel": ["n", 33.0], "tool": ["n", 33.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C11", "formula": "=IFERROR(MATCH(\"a*b\",A1:A21,0),-1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C12", "formula": "=IFERROR(VLOOKUP(\"a*b\",A1:B21,2,FALSE),-1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C13", "formula": "=COUNTIF(A1:A21,\"a~*b\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C14", "formula": "=SUMIF(A1:A21,\"a~*b\",B1:B21)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C15", "formula": "=IFERROR(MATCH(\"a~*b\",A1:A21,0),-1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C16", "formula": "=IFERROR(VLOOKUP(\"a~*b\",A1:B21,2,FALSE),-1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C17", "formula": "=COUNTIF(A1:A21,\"a~~b\")", "excel": ["n", 0.0], "tool": ["n", 0.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C18", "formula": "=SUMIF(A1:A21,\"a~~b\",B1:B21)", "excel": ["n", 0.0], "tool": ["n", 0.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C19", "formula": "=IFERROR(MATCH(\"a~~b\",A1:A21,0),-1)", "excel": ["n", 5.0], "tool": ["n", 5.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C20", "formula": "=IFERROR(VLOOKUP(\"a~~b\",A1:B21,2,FALSE),-1)", "excel": ["n", 5.0], "tool": ["n", 5.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C21", "formula": "=COUNTIF(A1:A21,\"a~?b\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C22", "formula": "=SUMIF(A1:A21,\"a~?b\",B1:B21)", "excel": ["n", 4.0], "tool": ["n", 4.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C23", "formula": "=IFERROR(MATCH(\"a~?b\",A1:A21,0),-1)", "excel": ["n", 4.0], "tool": ["n", 4.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C24", "formula": "=IFERROR(VLOOKUP(\"a~?b\",A1:B21,2,FALSE),-1)", "excel": ["n", 4.0], "tool": ["n", 4.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C25", "formula": "=COUNTIF(A1:A21,\"a?b\")", "excel": ["n", 5.0], "tool": ["n", 5.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C26", "formula": "=SUMIF(A1:A21,\"a?b\",B1:B21)", "excel": ["n", 25.0], "tool": ["n", 25.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C27", "formula": "=IFERROR(MATCH(\"a?b\",A1:A21,0),-1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C28", "formula": "=IFERROR(VLOOKUP(\"a?b\",A1:B21,2,FALSE),-1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C29", "formula": "=COUNTIF(A1:A21,\"a.b\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C30", "formula": "=SUMIF(A1:A21,\"a.b\",B1:B21)", "excel": ["n", 6.0], "tool": ["n", 6.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C31", "formula": "=IFERROR(MATCH(\"a.b\",A1:A21,0),-1)", "excel": ["n", 6.0], "tool": ["n", 6.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C32", "formula": "=IFERROR(VLOOKUP(\"a.b\",A1:B21,2,FALSE),-1)", "excel": ["n", 6.0], "tool": ["n", 6.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C33", "formula": "=COUNTIF(A1:A21,\"*\")", "excel": ["n", 17.0], "tool": ["n", 17.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C34", "formula": "=SUMIF(A1:A21,\"*\",B1:B21)", "excel": ["n", 173.0], "tool": ["n", 173.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C35", "formula": "=IFERROR(MATCH(\"*\",A1:A21,0),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C36", "formula": "=IFERROR(VLOOKUP(\"*\",A1:B21,2,FALSE),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C37", "formula": "=COUNTIF(A1:A21,\"?\")", "excel": ["n", 4.0], "tool": ["n", 4.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C38", "formula": "=SUMIF(A1:A21,\"?\",B1:B21)", "excel": ["n", 72.0], "tool": ["n", 72.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C39", "formula": "=IFERROR(MATCH(\"?\",A1:A21,0),-1)", "excel": ["n", 12.0], "tool": ["n", 12.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C40", "formula": "=IFERROR(VLOOKUP(\"?\",A1:B21,2,FALSE),-1)", "excel": ["n", 12.0], "tool": ["n", 12.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C41", "formula": "=COUNTIF(A1:A21,\"~*\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C42", "formula": "=SUMIF(A1:A21,\"~*\",B1:B21)", "excel": ["n", 19.0], "tool": ["n", 19.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C43", "formula": "=IFERROR(MATCH(\"~*\",A1:A21,0),-1)", "excel": ["n", 19.0], "tool": ["n", 19.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C44", "formula": "=IFERROR(VLOOKUP(\"~*\",A1:B21,2,FALSE),-1)", "excel": ["n", 19.0], "tool": ["n", 19.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C45", "formula": "=COUNTIF(A1:A21,\"~?\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C46", "formula": "=SUMIF(A1:A21,\"~?\",B1:B21)", "excel": ["n", 20.0], "tool": ["n", 20.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C47", "formula": "=IFERROR(MATCH(\"~?\",A1:A21,0),-1)", "excel": ["n", 20.0], "tool": ["n", 20.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C48", "formula": "=IFERROR(VLOOKUP(\"~?\",A1:B21,2,FALSE),-1)", "excel": ["n", 20.0], "tool": ["n", 20.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C49", "formula": "=COUNTIF(A1:A21,\"~~\")", "excel": ["n", 0.0], "tool": ["n", 0.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C50", "formula": "=SUMIF(A1:A21,\"~~\",B1:B21)", "excel": ["n", 0.0], "tool": ["n", 0.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C51", "formula": "=IFERROR(MATCH(\"~~\",A1:A21,0),-1)", "excel": ["n", 21.0], "tool": ["n", 21.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C52", "formula": "=IFERROR(VLOOKUP(\"~~\",A1:B21,2,FALSE),-1)", "excel": ["n", 21.0], "tool": ["n", 21.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C53", "formula": "=COUNTIF(A1:A21,\"~\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C54", "formula": "=SUMIF(A1:A21,\"~\",B1:B21)", "excel": ["n", 21.0], "tool": ["n", 21.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C55", "formula": "=IFERROR(MATCH(\"~\",A1:A21,0),-1)", "excel": ["n", 17.0], "tool": ["n", 17.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C56", "formula": "=IFERROR(VLOOKUP(\"~\",A1:B21,2,FALSE),-1)", "excel": ["n", 17.0], "tool": ["n", 17.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C57", "formula": "=COUNTIF(A1:A21,\"*~\")", "excel": ["n", 17.0], "tool": ["n", 17.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C58", "formula": "=SUMIF(A1:A21,\"*~\",B1:B21)", "excel": ["n", 173.0], "tool": ["n", 173.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C59", "formula": "=IFERROR(MATCH(\"*~\",A1:A21,0),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C60", "formula": "=IFERROR(VLOOKUP(\"*~\",A1:B21,2,FALSE),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C61", "formula": "=COUNTIF(A1:A21,\"*~*\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C62", "formula": "=SUMIF(A1:A21,\"*~*\",B1:B21)", "excel": ["n", 19.0], "tool": ["n", 19.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C63", "formula": "=IFERROR(MATCH(\"*~*\",A1:A21,0),-1)", "excel": ["n", 19.0], "tool": ["n", 19.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C64", "formula": "=IFERROR(VLOOKUP(\"*~*\",A1:B21,2,FALSE),-1)", "excel": ["n", 19.0], "tool": ["n", 19.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C65", "formula": "=COUNTIF(A1:A21,\"<>*\")", "excel": ["n", 4.0], "tool": ["n", 4.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C66", "formula": "=SUMIF(A1:A21,\"<>*\",B1:B21)", "excel": ["n", 58.0], "tool": ["n", 58.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C67", "formula": "=IFERROR(MATCH(\"<>*\",A1:A21,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C68", "formula": "=IFERROR(VLOOKUP(\"<>*\",A1:B21,2,FALSE),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C69", "formula": "=COUNTIF(A1:A21,\"<>\")", "excel": ["n", 20.0], "tool": ["n", 20.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C70", "formula": "=SUMIF(A1:A21,\"<>\",B1:B21)", "excel": ["n", 215.0], "tool": ["n", 215.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C71", "formula": "=IFERROR(MATCH(\"<>\",A1:A21,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C72", "formula": "=IFERROR(VLOOKUP(\"<>\",A1:B21,2,FALSE),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C73", "formula": "=COUNTIF(A1:A21,\"\")", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C74", "formula": "=SUMIF(A1:A21,\"\",B1:B21)", "excel": ["n", 33.0], "tool": ["n", 33.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C75", "formula": "=IFERROR(MATCH(\"\",A1:A21,0),-1)", "excel": ["n", 17.0], "tool": ["n", 17.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C76", "formula": "=IFERROR(VLOOKUP(\"\",A1:B21,2,FALSE),-1)", "excel": ["n", 17.0], "tool": ["n", 17.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C77", "formula": "=COUNTIF(A1:A21,\"1\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C78", "formula": "=SUMIF(A1:A21,\"1\",B1:B21)", "excel": ["n", 36.0], "tool": ["n", 36.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C79", "formula": "=IFERROR(MATCH(\"1\",A1:A21,0),-1)", "excel": ["n", 12.0], "tool": ["n", 12.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C80", "formula": "=IFERROR(VLOOKUP(\"1\",A1:B21,2,FALSE),-1)", "excel": ["n", 12.0], "tool": ["n", 12.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C81", "formula": "=COUNTIF(A1:A21,\"001\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C82", "formula": "=SUMIF(A1:A21,\"001\",B1:B21)", "excel": ["n", 36.0], "tool": ["n", 36.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C83", "formula": "=IFERROR(MATCH(\"001\",A1:A21,0),-1)", "excel": ["n", 11.0], "tool": ["n", 11.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C84", "formula": "=IFERROR(VLOOKUP(\"001\",A1:B21,2,FALSE),-1)", "excel": ["n", 11.0], "tool": ["n", 11.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C85", "formula": "=COUNTIF(A1:A21,\"0\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C86", "formula": "=SUMIF(A1:A21,\"0\",B1:B21)", "excel": ["n", 14.0], "tool": ["n", 14.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C87", "formula": "=IFERROR(MATCH(\"0\",A1:A21,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C88", "formula": "=IFERROR(VLOOKUP(\"0\",A1:B21,2,FALSE),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C89", "formula": "=COUNTIF(A1:A21,\"TRUE\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C90", "formula": "=SUMIF(A1:A21,\"TRUE\",B1:B21)", "excel": ["n", 15.0], "tool": ["n", 15.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C91", "formula": "=IFERROR(MATCH(\"TRUE\",A1:A21,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C92", "formula": "=IFERROR(VLOOKUP(\"TRUE\",A1:B21,2,FALSE),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C93", "formula": "=COUNTIF(A1:A21,\"한?\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C94", "formula": "=SUMIF(A1:A21,\"한?\",B1:B21)", "excel": ["n", 9.0], "tool": ["n", 9.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C95", "formula": "=IFERROR(MATCH(\"한?\",A1:A21,0),-1)", "excel": ["n", 9.0], "tool": ["n", 9.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C96", "formula": "=IFERROR(VLOOKUP(\"한?\",A1:B21,2,FALSE),-1)", "excel": ["n", 9.0], "tool": ["n", 9.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C97", "formula": "=COUNTIF(A1:A21,\"?나\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C98", "formula": "=SUMIF(A1:A21,\"?나\",B1:B21)", "excel": ["n", 10.0], "tool": ["n", 10.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C99", "formula": "=IFERROR(MATCH(\"?나\",A1:A21,0),-1)", "excel": ["n", 10.0], "tool": ["n", 10.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C100", "formula": "=IFERROR(VLOOKUP(\"?나\",A1:B21,2,FALSE),-1)", "excel": ["n", 10.0], "tool": ["n", 10.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C101", "formula": "=COUNTIF(A1:A21,\">0\")", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C102", "formula": "=SUMIF(A1:A21,\">0\",B1:B21)", "excel": ["n", 13.0], "tool": ["n", 13.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C103", "formula": "=IFERROR(MATCH(\">0\",A1:A21,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C104", "formula": "=IFERROR(VLOOKUP(\">0\",A1:B21,2,FALSE),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C105", "formula": "=COUNTIF(A1:A21,\"<=1\")", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C106", "formula": "=SUMIF(A1:A21,\"<=1\",B1:B21)", "excel": ["n", 27.0], "tool": ["n", 27.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C107", "formula": "=IFERROR(MATCH(\"<=1\",A1:A21,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C108", "formula": "=IFERROR(VLOOKUP(\"<=1\",A1:B21,2,FALSE),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C109", "formula": "=COUNTBLANK(A1:A21)", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C110", "formula": "=COUNTA(A1:A21)", "excel": ["n", 20.0], "tool": ["n", 20.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C111", "formula": "=COUNT(A1:A21)", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C112", "formula": "=COUNTIF(A1:A21,A16)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C113", "formula": "=COUNTIF(A1:A21,A17)", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C114", "formula": "=COUNTIF(A1:A21,TRUE)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C115", "formula": "=COUNTIF(A1:A21,1)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "criteria", "cell": "C116", "formula": "=SUMIFS(B1:B21,A1:A21,\"<>\",A1:A21,\"<>0\")", "excel": ["n", 201.0], "tool": ["n", 201.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C117", "formula": "=IFERROR(MATCH(1,A1:A21,0),-1)", "excel": ["n", 13.0], "tool": ["n", 13.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C118", "formula": "=IFERROR(MATCH(TRUE,A1:A21,0),-1)", "excel": ["n", 15.0], "tool": ["n", 15.0], "match": true}
+{"suite": "grid", "group": "lookup", "cell": "C119", "formula": "=IFERROR(MATCH(A16,A1:A21,0),-1)", "excel": ["n", 14.0], "tool": ["n", -1.0], "match": false}
+{"suite": "grid", "group": "lookup", "cell": "C120", "formula": "=IFERROR(VLOOKUP(1,A1:B21,2,FALSE),-1)", "excel": ["n", 13.0], "tool": ["n", 13.0], "match": true}
+{"suite": "grid", "group": "text", "cell": "C121", "formula": "=LEN(\"한글A\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "text", "cell": "C122", "formula": "=LENB(\"한글A\")", "excel": ["n", 7.0], "tool": ["n", 3.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C123", "formula": "=LEN(\"A😃B\")", "excel": ["n", 4.0], "tool": ["n", 3.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C124", "formula": "=LENB(\"A😃B\")", "excel": ["n", 6.0], "tool": ["n", 3.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C125", "formula": "=FIND(\"B\",\"A😃B\")", "excel": ["n", 4.0], "tool": ["n", 3.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C126", "formula": "=SEARCH(\"B\",\"A😃B\")", "excel": ["n", 4.0], "tool": ["n", 3.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C127", "formula": "=LENB(\"A漢B\")", "excel": ["n", 5.0], "tool": ["n", 3.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C128", "formula": "=FIND(\"글\",\"한글A\")", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "grid", "group": "text", "cell": "C129", "formula": "=FINDB(\"글\",\"한글A\")", "excel": ["n", 3.0], "tool": ["n", 2.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C130", "formula": "=SEARCHB(\"글\",\"한글A\")", "excel": ["n", 3.0], "tool": ["n", 2.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C131", "formula": "=LENB(\"Ａ１\")", "excel": ["n", 6.0], "tool": ["n", 2.0], "match": false}
+{"suite": "grid", "group": "text", "cell": "C132", "formula": "=LENB(\"ABC\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "text", "cell": "C133", "formula": "=LEN(\"A\"&CHAR(10)&\"B\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C134", "formula": "=ROUND(1.005,2)", "excel": ["n", 1.01], "tool": ["n", 1.01], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C135", "formula": "=ROUNDUP(1.005,2)", "excel": ["n", 1.01], "tool": ["n", 1.01], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C136", "formula": "=ROUNDDOWN(1.005,2)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C137", "formula": "=TRUNC(1.005,2)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C138", "formula": "=ROUND(-1.005,2)", "excel": ["n", -1.01], "tool": ["n", -1.01], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C139", "formula": "=ROUNDUP(-1.005,2)", "excel": ["n", -1.01], "tool": ["n", -1.01], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C140", "formula": "=ROUNDDOWN(-1.005,2)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C141", "formula": "=TRUNC(-1.005,2)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C142", "formula": "=ROUND(2.675,2)", "excel": ["n", 2.68], "tool": ["n", 2.68], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C143", "formula": "=ROUNDUP(2.675,2)", "excel": ["n", 2.6799999999999997], "tool": ["n", 2.68], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C144", "formula": "=ROUNDDOWN(2.675,2)", "excel": ["n", 2.67], "tool": ["n", 2.67], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C145", "formula": "=TRUNC(2.675,2)", "excel": ["n", 2.67], "tool": ["n", 2.67], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C146", "formula": "=ROUND(1.255,2)", "excel": ["n", 1.26], "tool": ["n", 1.26], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C147", "formula": "=ROUNDUP(1.255,2)", "excel": ["n", 1.26], "tool": ["n", 1.26], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C148", "formula": "=ROUNDDOWN(1.255,2)", "excel": ["n", 1.25], "tool": ["n", 1.25], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C149", "formula": "=TRUNC(1.255,2)", "excel": ["n", 1.25], "tool": ["n", 1.25], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C150", "formula": "=ROUND(1.15,2)", "excel": ["n", 1.15], "tool": ["n", 1.15], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C151", "formula": "=ROUNDUP(1.15,2)", "excel": ["n", 1.15], "tool": ["n", 1.15], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C152", "formula": "=ROUNDDOWN(1.15,2)", "excel": ["n", 1.15], "tool": ["n", 1.15], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C153", "formula": "=TRUNC(1.15,2)", "excel": ["n", 1.15], "tool": ["n", 1.15], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C154", "formula": "=ROUND(2.905,2)", "excel": ["n", 2.91], "tool": ["n", 2.91], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C155", "formula": "=ROUNDUP(2.905,2)", "excel": ["n", 2.9099999999999997], "tool": ["n", 2.91], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C156", "formula": "=ROUNDDOWN(2.905,2)", "excel": ["n", 2.9], "tool": ["n", 2.9], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C157", "formula": "=TRUNC(2.905,2)", "excel": ["n", 2.9], "tool": ["n", 2.9], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C158", "formula": "=ROUND(0.29,2)", "excel": ["n", 0.29], "tool": ["n", 0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C159", "formula": "=ROUNDUP(0.29,2)", "excel": ["n", 0.29], "tool": ["n", 0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C160", "formula": "=ROUNDDOWN(0.29,2)", "excel": ["n", 0.29], "tool": ["n", 0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C161", "formula": "=TRUNC(0.29,2)", "excel": ["n", 0.29], "tool": ["n", 0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C162", "formula": "=ROUND(0.57,2)", "excel": ["n", 0.57], "tool": ["n", 0.57], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C163", "formula": "=ROUNDUP(0.57,2)", "excel": ["n", 0.57], "tool": ["n", 0.57], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C164", "formula": "=ROUNDDOWN(0.57,2)", "excel": ["n", 0.57], "tool": ["n", 0.57], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C165", "formula": "=TRUNC(0.57,2)", "excel": ["n", 0.57], "tool": ["n", 0.57], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C166", "formula": "=ROUND(-0.29,2)", "excel": ["n", -0.29], "tool": ["n", -0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C167", "formula": "=ROUNDUP(-0.29,2)", "excel": ["n", -0.29], "tool": ["n", -0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C168", "formula": "=ROUNDDOWN(-0.29,2)", "excel": ["n", -0.29], "tool": ["n", -0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C169", "formula": "=TRUNC(-0.29,2)", "excel": ["n", -0.29], "tool": ["n", -0.29], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C170", "formula": "=ROUND(-2.675,2)", "excel": ["n", -2.68], "tool": ["n", -2.68], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C171", "formula": "=ROUNDUP(-2.675,2)", "excel": ["n", -2.6799999999999997], "tool": ["n", -2.68], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C172", "formula": "=ROUNDDOWN(-2.675,2)", "excel": ["n", -2.67], "tool": ["n", -2.67], "match": true}
+{"suite": "grid", "group": "numbers", "cell": "C173", "formula": "=TRUNC(-2.675,2)", "excel": ["n", -2.67], "tool": ["n", -2.67], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C174", "formula": "=-2^2", "excel": ["n", 4.0], "tool": ["n", 4.0], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C175", "formula": "=2^3^2", "excel": ["n", 64.0], "tool": ["n", 64.0], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C176", "formula": "=0.1+0.2=0.3", "excel": ["b", "1"], "tool": ["b", "1"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C177", "formula": "=(0.1+0.2-0.3)=0", "excel": ["b", "0"], "tool": ["b", "1"], "match": false}
+{"suite": "grid", "group": "arithmetic", "cell": "C178", "formula": "=INT(0.3*10)", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C179", "formula": "=ISBLANK(A17)", "excel": ["b", "0"], "tool": ["b", "0"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C180", "formula": "=A16=A17", "excel": ["b", "1"], "tool": ["b", "1"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C181", "formula": "=A16=0", "excel": ["b", "1"], "tool": ["b", "1"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C182", "formula": "=A17=0", "excel": ["b", "0"], "tool": ["b", "0"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C183", "formula": "=A13=A12", "excel": ["b", "0"], "tool": ["b", "0"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C184", "formula": "=A13<A12", "excel": ["b", "1"], "tool": ["b", "1"], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C185", "formula": "=SUMPRODUCT(B1:B21,--(A1:A21=1))", "excel": ["n", 13.0], "tool": ["n", 13.0], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C186", "formula": "=SUMPRODUCT(B1:B21,--(A1:A21=\"\"))", "excel": ["n", 33.0], "tool": ["n", 33.0], "match": true}
+{"suite": "grid", "group": "arithmetic", "cell": "C187", "formula": "=SUMPRODUCT(B1:B21,--(A1:A21=0))", "excel": ["n", 30.0], "tool": ["n", 30.0], "match": true}
+{"suite": "edge", "group": "near_zero", "cell": "C1", "formula": "=IF((0.1+0.2-0.3)=0,1,2)", "excel": ["n", 2.0], "tool": ["n", 1.0], "match": false}
+{"suite": "edge", "group": "near_zero", "cell": "C2", "formula": "=IF(1E-17=0,1,2)", "excel": ["n", 2.0], "tool": ["n", 1.0], "match": false}
+{"suite": "edge", "group": "near_zero", "cell": "C3", "formula": "=IF(1E-15=0,1,2)", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "edge", "group": "near_zero", "cell": "C4", "formula": "=IF(-1E-17<0,1,2)", "excel": ["n", 1.0], "tool": ["n", 2.0], "match": false}
+{"suite": "edge", "group": "near_zero", "cell": "C5", "formula": "=IF(1E-17>0,1,2)", "excel": ["n", 1.0], "tool": ["n", 2.0], "match": false}
+{"suite": "edge", "group": "near_zero", "cell": "C6", "formula": "=IF(1E-10=0,1,2)", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "edge", "group": "near_zero", "cell": "C7", "formula": "=IF(0=0,1,2)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "edge", "group": "near_zero", "cell": "C8", "formula": "=IF(ROUND(0.1+0.2-0.3,10)=0,1,2)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "edge", "group": "lookup", "cell": "C9", "formula": "=IFERROR(MATCH(X1,A14:A15,0),-1)", "excel": ["n", 1.0], "tool": ["n", -1.0], "match": false}
+{"suite": "edge", "group": "lookup", "cell": "C10", "formula": "=IFERROR(MATCH(0,A14:A15,0),-1)", "excel": ["n", 1.0], "tool": ["n", 1.0], "match": true}
+{"suite": "edge", "group": "lookup", "cell": "C11", "formula": "=IFERROR(MATCH(\"\",A14:A15,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "edge", "group": "lookup", "cell": "C12", "formula": "=IFERROR(MATCH(X1,A12:A13,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "edge", "group": "lookup", "cell": "C13", "formula": "=IFERROR(VLOOKUP(X1,A14:B15,2,FALSE),-1)", "excel": ["n", 14.0], "tool": ["n", 14.0], "match": true}
+{"suite": "edge", "group": "lookup", "cell": "C14", "formula": "=IFERROR(MATCH(X1,A17:A18,0),-1)", "excel": ["n", -1.0], "tool": ["n", -1.0], "match": true}
+{"suite": "edge", "group": "text", "cell": "C15", "formula": "=LENB(\"한\")", "excel": ["n", 3.0], "tool": ["n", 1.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C16", "formula": "=LENB(\"한글A\")", "excel": ["n", 7.0], "tool": ["n", 3.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C17", "formula": "=LENB(A9)", "excel": ["n", 6.0], "tool": ["n", 2.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C18", "formula": "=LEN(\"한글A\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "edge", "group": "text", "cell": "C19", "formula": "=LENB(\"ABC\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "edge", "group": "text", "cell": "C20", "formula": "=LENB(\"A😃B\")", "excel": ["n", 6.0], "tool": ["n", 3.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C21", "formula": "=LEN(\"A😃B\")", "excel": ["n", 4.0], "tool": ["n", 3.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C22", "formula": "=LEN(\"😃\")", "excel": ["n", 2.0], "tool": ["n", 1.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C23", "formula": "=FIND(\"B\",\"A😃B\")", "excel": ["n", 4.0], "tool": ["n", 3.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C24", "formula": "=SEARCH(\"B\",\"A😃B\")", "excel": ["n", 4.0], "tool": ["n", 3.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C25", "formula": "=LENB(\"A漢B\")", "excel": ["n", 5.0], "tool": ["n", 3.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C26", "formula": "=FIND(\"글\",\"한글A\")", "excel": ["n", 2.0], "tool": ["n", 2.0], "match": true}
+{"suite": "edge", "group": "text", "cell": "C27", "formula": "=FINDB(\"글\",\"한글A\")", "excel": ["n", 3.0], "tool": ["n", 2.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C28", "formula": "=SEARCHB(\"글\",\"한글A\")", "excel": ["n", 3.0], "tool": ["n", 2.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C29", "formula": "=LENB(\"Ａ１\")", "excel": ["n", 6.0], "tool": ["n", 2.0], "match": false}
+{"suite": "edge", "group": "text", "cell": "C30", "formula": "=LENB(\"ABC\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "edge", "group": "text", "cell": "C31", "formula": "=LEN(\"A\"&CHAR(10)&\"B\")", "excel": ["n", 3.0], "tool": ["n", 3.0], "match": true}
+{"suite": "validation", "case": "plain_pass", "addr": "A1", "input": 5, "excel_value": 5.0, "excel_valid": true, "excel_rule": "1", "accepted": true, "saved": 5.0, "saved_valid": true, "saved_rule": "1"}
+{"suite": "validation", "case": "plain_fail", "addr": "A1", "input": 11, "excel_value": 11.0, "excel_valid": false, "excel_rule": "1", "accepted": false, "saved": null, "saved_valid": false, "saved_rule": "1"}
+{"suite": "validation", "case": "relative_first", "addr": "B1", "input": 8, "excel_value": 8.0, "excel_valid": true, "excel_rule": "=H1", "accepted": true, "saved": 8.0, "saved_valid": true, "saved_rule": "=H1"}
+{"suite": "validation", "case": "relative_second", "addr": "B2", "input": 8, "excel_value": 8.0, "excel_valid": false, "excel_rule": "=H2", "accepted": true, "saved": 8.0, "saved_valid": false, "saved_rule": "=H2"}
+{"suite": "validation", "case": "relative_second_ok", "addr": "B2", "input": 2, "excel_value": 2.0, "excel_valid": true, "excel_rule": "=H2", "accepted": true, "saved": 2.0, "saved_valid": true, "saved_rule": "=H2"}
+{"suite": "validation", "case": "absolute_pass", "addr": "C1", "input": 4, "excel_value": 4.0, "excel_valid": true, "excel_rule": "=$C$1<5", "accepted": true, "saved": 4.0, "saved_valid": true, "saved_rule": "=$C$1<5"}
+{"suite": "validation", "case": "absolute_fail", "addr": "C1", "input": 9, "excel_value": 9.0, "excel_valid": false, "excel_rule": "=$C$1<5", "accepted": true, "saved": 9.0, "saved_valid": false, "saved_rule": "=$C$1<5"}
+{"suite": "validation", "case": "custom_pass", "addr": "D1", "input": 4, "excel_value": 4.0, "excel_valid": true, "excel_rule": "=D1<5", "accepted": true, "saved": 4.0, "saved_valid": true, "saved_rule": "=D1<5"}
+{"suite": "validation", "case": "custom_fail", "addr": "D1", "input": 9, "excel_value": 9.0, "excel_valid": false, "excel_rule": "=D1<5", "accepted": false, "saved": 1.0, "saved_valid": true, "saved_rule": "=D1<5"}
+{"suite": "validation", "case": "custom_second_pass", "addr": "D2", "input": 2, "excel_value": 2.0, "excel_valid": true, "excel_rule": "=D2<5", "accepted": true, "saved": 2.0, "saved_valid": true, "saved_rule": "=D2<5"}
+{"suite": "validation", "case": "custom_second_fail", "addr": "D2", "input": 9, "excel_value": 9.0, "excel_valid": false, "excel_rule": "=D2<5", "accepted": true, "saved": 9.0, "saved_valid": false, "saved_rule": "=D2<5"}
+{"suite": "validation", "case": "unique_pass", "addr": "E3", "input": 3, "excel_value": 3.0, "excel_valid": true, "excel_rule": "=COUNTIF($E$1:$E$3,E3)=1", "accepted": false, "saved": null, "saved_valid": false, "saved_rule": "=COUNTIF($E$1:$E$3,E3)=1"}
+{"suite": "validation", "case": "unique_fail", "addr": "E3", "input": 1, "excel_value": 1.0, "excel_valid": false, "excel_rule": "=COUNTIF($E$1:$E$3,E3)=1", "accepted": true, "saved": 1.0, "saved_valid": false, "saved_rule": "=COUNTIF($E$1:$E$3,E3)=1"}
+{"suite": "validation", "case": "list_pass", "addr": "F1", "input": "cat", "excel_value": "cat", "excel_valid": true, "excel_rule": "=$L$1:$L$2", "accepted": true, "saved": "cat", "saved_valid": true, "saved_rule": "=$L$1:$L$2"}
+{"suite": "validation", "case": "list_fail", "addr": "F1", "input": "fish", "excel_value": "fish", "excel_valid": false, "excel_rule": "=$L$1:$L$2", "accepted": false, "saved": null, "saved_valid": false, "saved_rule": "=$L$1:$L$2"}
+{"suite": "validation", "case": "cross_pass", "addr": "G1", "input": "cat", "excel_value": "cat", "excel_valid": true, "excel_rule": "=Lists!$A$1:$A$2", "accepted": true, "saved": "cat", "saved_valid": true, "saved_rule": "=Lists!$A$1:$A$2"}
+{"suite": "validation", "case": "cross_fail", "addr": "G1", "input": "fish", "excel_value": "fish", "excel_valid": false, "excel_rule": "=Lists!$A$1:$A$2", "accepted": true, "saved": "fish", "saved_valid": false, "saved_rule": "=Lists!$A$1:$A$2"}
+{"suite": "validation", "case": "len_ok", "addr": "I1", "input": "abc", "excel_value": "abc", "excel_valid": true, "excel_rule": "3", "accepted": true, "saved": "abc", "saved_valid": true, "saved_rule": "3"}
+{"suite": "validation", "case": "len_long", "addr": "I1", "input": "abcd", "excel_value": "abcd", "excel_valid": false, "excel_rule": "3", "accepted": false, "saved": null, "saved_valid": true, "saved_rule": "3"}
+{"suite": "validation", "case": "len_emoji", "addr": "I1", "input": "A😃B", "excel_value": "A😃B", "excel_valid": false, "excel_rule": "3", "accepted": true, "saved": "A😃B", "saved_valid": false, "saved_rule": "3"}
+{"suite": "validation", "case": "date_pass", "addr": "J1", "input": "2024-02-29", "excel_value": 45351.0, "excel_valid": true, "excel_rule": "=DATE(2024,2,29)", "accepted": true, "saved": 45351.0, "saved_valid": true, "saved_rule": "=DATE(2024,2,29)"}
+{"suite": "validation", "case": "date_fail", "addr": "J1", "input": "2024-02-28", "excel_value": 45350.0, "excel_valid": false, "excel_rule": "=DATE(2024,2,29)", "accepted": false, "saved": null, "saved_valid": false, "saved_rule": "=DATE(2024,2,29)"}
+{"suite": "validation", "case": "date_invalid", "addr": "J1", "input": "2024-02-30", "excel_value": "2024-02-30", "excel_valid": false, "excel_rule": "=DATE(2024,2,29)", "accepted": true, "saved": "2024-02-30", "saved_valid": false, "saved_rule": "=DATE(2024,2,29)"}
+{"suite": "validation", "case": "percentage", "addr": "K1", "input": "50%", "excel_value": 0.5, "excel_valid": true, "excel_rule": "0", "accepted": true, "saved": 0.5, "saved_valid": true, "saved_rule": "0"}
+{"suite": "validation", "case": "decimal", "addr": "K1", "input": "0.5", "excel_value": 0.5, "excel_valid": true, "excel_rule": "0", "accepted": true, "saved": 0.5, "saved_valid": true, "saved_rule": "0"}
+{"suite": "validation", "case": "decimal_fail", "addr": "K1", "input": "2", "excel_value": 2.0, "excel_valid": false, "excel_rule": "0", "accepted": false, "saved": null, "saved_valid": true, "saved_rule": "0"}
+{"suite": "subtotal_formulas", "formulas": {"B7": "=SUBTOTAL(9,B2:B6)", "B8": "=AGGREGATE(9,4,B2:B6)", "H2": "=SUM(B2:B6)", "H3": "=SUBTOTAL(9,B2:B6)", "H4": "=SUBTOTAL(109,B2:B6)", "H5": "=AGGREGATE(9,4,B2:B6)", "H6": "=AGGREGATE(9,5,B2:B6)", "H7": "=AGGREGATE(9,0,B2:B6)", "H8": "=AGGREGATE(9,1,B2:B6)", "H9": "=SUBTOTAL(9,C2:C6)", "H10": "=SUBTOTAL(109,C2:C6)", "H11": "=AGGREGATE(9,4,C2:C6)", "H12": "=AGGREGATE(9,5,C2:C6)", "H13": "=SUBTOTAL(9,B2:B6,C2:C6)", "H14": "=SUBTOTAL(9,B2:B8)", "H15": "=AGGREGATE(9,0,B2:B8)", "H16": "=AGGREGATE(9,4,B2:B8)", "H17": "=IF(H3=90,\"ninety\",\"other\")", "H18": "=SUM(C2:C6)", "H19": "=SUBTOTAL(9,B8)", "H20": "=SUBTOTAL(9,B7)", "H21": "=SUBTOTAL(109,B8)", "H22": "=IF(H3=150,\"ok\",\"bad\")", "H23": "=IF(H9=9,\"ok\",\"bad\")", "H24": "=IF(H19=0,\"ok\",\"bad\")"}}
+{"suite": "subtotal", "mode": "none", "hidden": [], "values": {"B7": ["150", "150"], "B8": ["150", "150"], "H2": ["150", "150"], "H3": ["150", "150"], "H4": ["150", "150"], "H5": ["150", "150"], "H6": ["150", "150"], "H7": ["150", "150"], "H8": ["150", "150"], "H9": ["15", "15"], "H10": ["15", "15"], "H11": ["15", "15"], "H12": ["15", "15"], "H13": ["165", "165"], "H14": ["150", "300"], "H15": ["150", "150"], "H16": ["450", "450"], "H17": ["other", "other"], "H18": ["15", "15"], "H19": ["0", "150"], "H20": ["0", "0"], "H21": ["0", "150"], "H22": ["ok", "ok"], "H23": ["bad", "bad"], "H24": ["ok", "bad"]}}
+{"suite": "subtotal", "mode": "manual", "hidden": [3], "values": {"B7": ["150", "150"], "B8": ["150", "150"], "H2": ["150", "150"], "H3": ["150", "150"], "H4": ["130", "130"], "H5": ["150", "150"], "H6": ["130", "130"], "H7": ["150", "150"], "H8": ["130", "130"], "H9": ["15", "15"], "H10": ["13", "13"], "H11": ["15", "15"], "H12": ["13", "13"], "H13": ["165", "165"], "H14": ["150", "300"], "H15": ["150", "150"], "H16": ["450", "450"], "H17": ["other", "other"], "H18": ["15", "15"], "H19": ["0", "150"], "H20": ["0", "0"], "H21": ["0", "150"], "H22": ["ok", "ok"], "H23": ["bad", "bad"], "H24": ["ok", "bad"]}}
+{"suite": "subtotal", "mode": "filter_no_criteria", "hidden": [3], "values": {"B7": ["150", "130"], "B8": ["150", "150"], "H2": ["150", "150"], "H3": ["150", "130"], "H4": ["130", "130"], "H5": ["150", "150"], "H6": ["130", "130"], "H7": ["150", "150"], "H8": ["130", "130"], "H9": ["15", "15"], "H10": ["13", "13"], "H11": ["15", "15"], "H12": ["13", "13"], "H13": ["165", "145"], "H14": ["150", "280"], "H15": ["150", "150"], "H16": ["450", "430"], "H17": ["other", "other"], "H18": ["15", "15"], "H19": ["0", "150"], "H20": ["0", "0"], "H21": ["0", "150"], "H22": ["ok", "bad"], "H23": ["bad", "bad"], "H24": ["ok", "bad"]}}
+{"suite": "subtotal", "mode": "filter", "hidden": [3, 5], "values": {"B7": ["90", "90"], "B8": ["150", "150"], "H2": ["150", "150"], "H3": ["90", "90"], "H4": ["90", "90"], "H5": ["150", "150"], "H6": ["90", "90"], "H7": ["150", "150"], "H8": ["90", "90"], "H9": ["9", "15"], "H10": ["9", "9"], "H11": ["15", "15"], "H12": ["9", "9"], "H13": ["99", "105"], "H14": ["90", "90"], "H15": ["150", "150"], "H16": ["390", "390"], "H17": ["ninety", "ninety"], "H18": ["15", "15"], "H19": ["0", "0"], "H20": ["0", "0"], "H21": ["0", "0"], "H22": ["bad", "bad"], "H23": ["ok", "bad"], "H24": ["ok", "ok"]}}
+{"suite": "subtotal", "mode": "mixed", "hidden": [3, 4, 5], "values": {"B7": ["60", "60"], "B8": ["150", "150"], "H2": ["150", "150"], "H3": ["60", "60"], "H4": ["60", "60"], "H5": ["150", "150"], "H6": ["60", "60"], "H7": ["150", "150"], "H8": ["60", "60"], "H9": ["6", "15"], "H10": ["6", "6"], "H11": ["15", "15"], "H12": ["6", "6"], "H13": ["66", "75"], "H14": ["60", "60"], "H15": ["150", "150"], "H16": ["360", "360"], "H17": ["other", "other"], "H18": ["15", "15"], "H19": ["0", "0"], "H20": ["0", "0"], "H21": ["0", "0"], "H22": ["bad", "bad"], "H23": ["bad", "bad"], "H24": ["ok", "ok"]}}
+{"suite": "variance_formulas", "formulas": {"H2": "=SUBTOTAL(10,B2:B6)", "H3": "=SUBTOTAL(110,B2:B6)", "H4": "=SUBTOTAL(11,B2:B6)", "H5": "=SUBTOTAL(111,B2:B6)", "H6": "=SUBTOTAL(7,B2:B6)", "H7": "=SUBTOTAL(107,B2:B6)", "H8": "=SUBTOTAL(8,B2:B6)", "H9": "=SUBTOTAL(108,B2:B6)", "H10": "=AGGREGATE(10,5,B2:B6)", "H11": "=AGGREGATE(11,5,B2:B6)", "H12": "=AGGREGATE(10,4,B2:B6)", "H13": "=AGGREGATE(11,4,B2:B6)", "H14": "=IF(H3>290,1,0)", "H15": "=IF(H5>210,1,0)"}}
+{"suite": "variance", "mode": "none", "hidden": [], "values": {"H2": ["250", "250"], "H3": ["250", "250"], "H4": ["200", "200"], "H5": ["200", "200"], "H6": ["15.811388300841896", "15.811388300841896"], "H7": ["15.811388300841896", "15.811388300841896"], "H8": ["14.142135623730951", "14.142135623730951"], "H9": ["14.142135623730951", "14.142135623730951"], "H10": ["250", "250"], "H11": ["200", "200"], "H12": ["250", "250"], "H13": ["200", "200"], "H14": ["0", "0"], "H15": ["0", "0"]}}
+{"suite": "variance", "mode": "manual", "hidden": [3], "values": {"H2": ["250", "250"], "H3": ["291.66666666666669", "250"], "H4": ["200", "200"], "H5": ["218.75", "200"], "H6": ["15.811388300841896", "15.811388300841896"], "H7": ["17.078251276599332", "17.07825127659933"], "H8": ["14.142135623730951", "14.142135623730951"], "H9": ["14.79019945774904", "14.79019945774904"], "H10": ["291.66666666666669", "291.6666666666667"], "H11": ["218.75", "218.75"], "H12": ["250", "250"], "H13": ["200", "200"], "H14": ["1", "0"], "H15": ["1", "0"]}}
+{"suite": "variance", "mode": "filter_no_criteria", "hidden": [3], "values": {"H2": ["250", "291.6666666666667"], "H3": ["291.66666666666669", "291.6666666666667"], "H4": ["200", "218.75"], "H5": ["218.75", "218.75"], "H6": ["15.811388300841896", "17.07825127659933"], "H7": ["17.078251276599332", "17.07825127659933"], "H8": ["14.142135623730951", "14.79019945774904"], "H9": ["14.79019945774904", "14.79019945774904"], "H10": ["291.66666666666669", "291.6666666666667"], "H11": ["218.75", "218.75"], "H12": ["250", "250"], "H13": ["200", "200"], "H14": ["1", "1"], "H15": ["1", "1"]}}
+{"suite": "variance", "mode": "filter", "hidden": [3, 5], "values": {"H2": ["400", "400"], "H3": ["400", "400"], "H4": ["266.66666666666669", "266.6666666666667"], "H5": ["266.66666666666669", "266.6666666666667"], "H6": ["20", "20"], "H7": ["20", "20"], "H8": ["16.329931618554522", "16.32993161855452"], "H9": ["16.329931618554522", "16.32993161855452"], "H10": ["400", "400"], "H11": ["266.66666666666669", "266.6666666666667"], "H12": ["250", "250"], "H13": ["200", "200"], "H14": ["1", "1"], "H15": ["1", "1"]}}
+{"suite": "variance", "mode": "mixed", "hidden": [3, 4, 5], "values": {"H2": ["800", "800"], "H3": ["800", "800"], "H4": ["400", "400"], "H5": ["400", "400"], "H6": ["28.284271247461902", "28.284271247461902"], "H7": ["28.284271247461902", "28.284271247461902"], "H8": ["20", "20"], "H9": ["20", "20"], "H10": ["800", "800"], "H11": ["400", "400"], "H12": ["250", "250"], "H13": ["200", "200"], "H14": ["1", "1"], "H15": ["1", "1"]}}
+{"suite": "data", "case": "control", "op": "dedup", "warnings": [], "header": true, "input": [["value", "apple", null], ["value", "APPLE", null], ["value", "pear", null], ["value", "apple", null]], "excel": ["R01", "R03"], "tool": ["R01", "R03"], "match": true}
+{"suite": "data", "case": "no_header", "op": "dedup", "warnings": [], "header": false, "input": [["value", "x", null], ["value", "X", null], ["value", "y", null]], "excel": ["R01", "R03"], "tool": ["R01", "R03"], "match": true}
+{"suite": "data", "case": "numeric_text", "op": "dedup", "warnings": [], "header": true, "input": [["value", 1, null], ["text", "1", null], ["text", "01", null], ["value", 1, "000"], ["text", "1.0", null], ["text", "001", null], ["value", 0, null], ["text", "0", null]], "excel": ["R01", "R03", "R04", "R05", "R07"], "tool": ["R01", "R02", "R03", "R05", "R06", "R07", "R08"], "match": false}
+{"suite": "data", "case": "display_rounding", "op": "dedup", "warnings": [], "header": true, "input": [["value", 1.234, "0.0"], ["value", 1.23, "0.0"], ["value", 1.26, "0.0"], ["value", 0.1, "0%"], ["value", 10, "0"], ["text", "1.2", null]], "excel": ["R01", "R02", "R03", "R04", "R05"], "tool": ["R01", "R02", "R03", "R04", "R05", "R06"], "match": false}
+{"suite": "data", "case": "blank_zero", "op": "dedup", "warnings": [], "header": true, "input": [["blank", null, null], ["formula", "=\"\"", null], ["blank", null, null], ["value", 0, null], ["text", "0", null], ["text", " ", null]], "excel": ["R01", "R02", "R04", "R06"], "tool": ["R01", "R02", "R04", "R05", "R06"], "match": false}
+{"suite": "data", "case": "case_unicode", "op": "dedup", "warnings": [], "header": true, "input": [["value", "Straße", null], ["value", "STRASSE", null], ["value", "a", null], ["value", "A", null], ["value", "é", null], ["value", "e", null], ["value", "İ", null], ["value", "i", null]], "excel": ["R01", "R03", "R05", "R06", "R07", "R08"], "tool": ["R01", "R02", "R03", "R05", "R06", "R07", "R08"], "match": false}
+{"suite": "data", "case": "date_serial", "op": "dedup", "warnings": [], "header": true, "input": [["value", 45292, "yyyy-mm-dd"], ["value", 45292, "0"], ["text", "2024-01-01", null], ["value", 45292.5, "yyyy-mm-dd"], ["value", 45292.5, "0.0"]], "excel": ["R01", "R02", "R04", "R05"], "tool": ["R01", "R03", "R04"], "match": false}
+{"suite": "data", "case": "sort_mixed", "op": "sort", "warnings": ["FORMULA_ERROR"], "header": true, "input": [["value", 2, null], ["text", "10", null], ["text", "2", null], ["blank", null, null], ["value", false, null], ["value", true, null], ["formula", "=1/0", null], ["value", -1, null]], "excel": ["R08", "R01", "R02", "R03", "R05", "R06", "R07", "R04"], "tool": ["R08", "R01", "R07", "R02", "R03", "R05", "R06", "R04"], "match": false}
+{"suite": "data", "case": "sort_desc_mixed", "op": "sort_desc", "warnings": ["FORMULA_ERROR"], "header": true, "input": [["value", 2, null], ["text", "10", null], ["text", "2", null], ["blank", null, null], ["value", false, null], ["value", true, null], ["formula", "=1/0", null], ["value", -1, null]], "excel": ["R07", "R06", "R05", "R03", "R02", "R01", "R08", "R04"], "tool": ["R06", "R05", "R03", "R02", "R07", "R01", "R08", "R04"], "match": false}
+{"suite": "data", "case": "sort_multi", "op": "sort_multi", "warnings": [], "header": true, "input": [["value", "b", null], ["value", "a", null], ["value", "b", null], ["value", "a", null]], "excel": ["R04", "R02", "R03", "R01"], "tool": ["R04", "R02", "R03", "R01"], "match": true}
+{"suite": "data", "case": "sort_case", "op": "sort", "warnings": [], "header": true, "input": [["value", "a", null], ["value", "A", null], ["value", "b", null], ["value", "B", null], ["value", "aa", null]], "excel": ["R01", "R02", "R05", "R03", "R04"], "tool": ["R01", "R02", "R05", "R03", "R04"], "match": true}
+{"suite": "data", "case": "formula_move", "op": "dedup", "warnings": [], "header": true, "input": [["value", "x", null], ["value", "X", null], ["value", "y", null], ["value", "z", null]], "excel": ["R01", "R03", "R04"], "tool": ["R01", "R03", "R04"], "match": true}
+{"suite": "print", "case": "privacy", "excel": [{"VISIBLE_SHEET_B": 1}, {"VISIBLE_CELL_A": 1, "TEXT_SHOW_L": 1, "WHITE_FONT_MARK": 1, "MASKED_DISPLAY_G": 1, "CHART_PRINT_Y": 1}], "tool": [{"VISIBLE_SHEET_B": 1}, {"VISIBLE_CELL_A": 1, "CUSTOM_HIDE_N4": 1, "TEXT_SHOW_L": 1, "WHITE_FONT_MARK": 1, "SECRET_MASKED_A": 1, "FORMULA_HIDE_H": 1, "CHART_NO_PRINT_Z": 1, "CHART_PRINT_Y": 1}]}
+{"suite": "print", "case": "titles", "excel": [{"REPEAT_HEADER_123": 1, "REPEAT_COL_123": 1, "BODY_MARK_005": 1}, {"REPEAT_HEADER_123": 1, "REPEAT_COL_123": 1, "BODY_MARK_020": 1}, {"REPEAT_COL_123": 1, "RIGHT_HEADER": 1, "RIGHT_MARK_005": 1}, {"REPEAT_COL_123": 1, "RIGHT_HEADER": 1, "RIGHT_MARK_020": 1}], "tool": [{"REPEAT_HEADER_123": 1, "REPEAT_COL_123": 1, "BODY_MARK_005": 1}, {"REPEAT_HEADER_123": 1, "REPEAT_COL_123": 1, "BODY_MARK_020": 1}, {"REPEAT_COL_123": 1, "RIGHT_HEADER": 1, "RIGHT_MARK_005": 1}, {"REPEAT_COL_123": 1, "RIGHT_HEADER": 1, "RIGHT_MARK_020": 1}]}
+{"suite": "sheets", "case": "rename_quoted", "operation": {"op": "rename_page", "page_id": "2", "name": "New Sheet"}, "order": ["Start", "New Sheet", "End", "Check"], "different": {}, "warned": ["4!A2", "4!A4", "4!A5"]}
+{"suite": "sheets", "case": "rename_start", "operation": {"op": "rename_page", "page_id": "1", "name": "Begin Data"}, "order": ["Begin Data", "O'Brien", "End", "Check"], "different": {}, "warned": ["4!A2", "4!A5"]}
+{"suite": "sheets", "case": "rename_check", "operation": {"op": "rename_page", "page_id": "4", "name": "Report"}, "order": ["Start", "O'Brien", "End", "Check"], "different": {}, "warned": ["4!A2", "4!A5"]}
+{"suite": "sheets", "case": "delete_middle", "operation": {"op": "remove_page", "page_id": "2"}, "order": ["Start", "End", "Check"], "different": {"A2": [{"f": "SUM(Start:End!A1)", "v": "40", "t": null}, {"f": "SUM(Start:End!A1)", "v": "60", "t": null}]}, "warned": ["3!A1", "3!A2", "3!A4", "3!A6"]}
+{"suite": "sheets", "case": "delete_start", "operation": {"op": "remove_page", "page_id": "1"}, "order": ["O'Brien", "End", "Check"], "different": {"A2": [{"f": "SUM('O''Brien:End'!A1)", "v": "50", "t": null}, {"f": "SUM('O''Brien:End'!A1)", "v": "60", "t": null}]}, "warned": ["3!A2", "3!A5"]}
+{"suite": "sheets", "case": "delete_end", "operation": {"op": "remove_page", "page_id": "3"}, "order": ["Start", "O'Brien", "Check"], "different": {"A2": [{"f": "SUM('Start:O''Brien'!A1)", "v": "30", "t": null}, {"f": "SUM('Start:O''Brien'!A1)", "v": "60", "t": null}]}, "warned": ["3!A2"]}
+{"suite": "sheets", "case": "move_middle_out", "operation": {"op": "reorder_pages", "page_ids": ["1", "3", "2", "4"]}, "order": ["Start", "End", "O'Brien", "Check"], "different": {"A2": [{"f": "SUM(Start:End!A1)", "v": "40", "t": null}, {"f": "SUM(Start:End!A1)", "v": "60", "t": null}], "A5": [{"f": "SUM(End!A1)", "v": "30", "t": null}, {"f": "SUM('O''Brien:End'!A1)", "v": "50", "t": null}]}, "warned": ["4!A2", "4!A5"]}
+{"suite": "sheets", "case": "move_start_after_end", "operation": {"op": "reorder_pages", "page_ids": ["2", "3", "1", "4"]}, "order": ["O'Brien", "End", "Start", "Check"], "different": {"A2": [{"f": "SUM('O''Brien:End'!A1)", "v": "50", "t": null}, {"f": "SUM(Start:End!A1)", "v": "60", "t": null}]}, "warned": ["4!A2", "4!A5"]}
+{"suite": "excel_recalc", "case": "delete_start", "excel": [["=SUM('O''Brien:End'!A1)", 50.0], ["=SUM('O''Brien:End'!A1)", 50.0]], "tool": [["=SUM('O''Brien:End'!A1)", 50.0], ["=SUM('O''Brien:End'!A1)", 50.0]]}
+{"suite": "excel_recalc", "case": "delete_middle", "excel": [["=SUM(Start:End!A1)", 40.0], ["=SUM(End!A1)", 30.0]], "tool": [["=SUM(Start:End!A1)", 40.0], ["=SUM(End!A1)", 30.0]]}
+{"suite": "excel_recalc", "case": "delete_end", "excel": [["=SUM('Start:O''Brien'!A1)", 30.0], ["=SUM('O''Brien'!A1)", 20.0]], "tool": [["=SUM('Start:O''Brien'!A1)", 30.0], ["=SUM('O''Brien'!A1)", 20.0]]}
+{"suite": "excel_recalc", "case": "move_middle_out", "excel": [["=SUM(Start:End!A1)", 40.0], ["=SUM(End!A1)", 30.0]], "tool": [["=SUM(Start:End!A1)", 40.0], ["=SUM('End:O''Brien'!A1)", 50.0]]}
+{"suite": "excel_recalc", "case": "move_start_after_end", "excel": [["=SUM('O''Brien:End'!A1)", 50.0], ["=SUM('O''Brien:End'!A1)", 50.0]], "tool": [["=SUM(End:Start!A1)", 40.0], ["=SUM('O''Brien:End'!A1)", 50.0]]}
+{"suite": "deleted_chart", "engine": "excel", "values": [1.0]}
+{"suite": "deleted_chart", "engine": "dlt", "values": [20.0, 25.0]}

@@ -1,0 +1,24 @@
+{"case": "59", "before": ["2020", "45323"], "after": ["2024", "43861"]}
+{"case": "71 (no notes)", "before": "Main!C3", "after": "Main!C3"}
+{"case": "71 (other notes)", "before": "unsupported", "after": "Main!C3"}
+{"case": "72/73 DATE 1900", "before": ["45351", "46630", "3.5027777777777778", "85.9888888888889", "184", "45535"], "after": ["45351", "46630", "3.5027777777777778", "85.9888888888889", "184", "45535"]}
+{"case": "72/73 DATE 1904", "before": ["45351", "46630", "3.5027777777777778", "85.9888888888889", "184", "45535"], "after": ["43889", "45168", "3.5027777777777778", "85.9888888888889", "182", "44071"]}
+{"case": "72/73 serial 1904", "before": ["43889", "45168", "3.5055555555555555", "85.97777777777777", "182", "44071"], "after": ["43889", "45168", "3.5027777777777778", "85.9888888888889", "182", "44071"]}
+{"case": "74", "before": [true, false, false], "after": [true, false, false]}
+{"case": "75", "before": [[0, "barChart"], [1, "lineChart"], [2, "barChart"]], "after": [[0, "barChart"], [1, "lineChart"], [2, "barChart"]]}
+{"case": "76/77", "before": [true, false, true, true, true], "after": [true, false, true, true, true]}
+{"case": "78", "before": ["ID", "R01", "R03", "R04"], "after": ["ID", "R01", "R03", "R04"]}
+{"case": "79", "before": ["ID", "R08", "R01", "R07", "R02", "R03", "R05", "R06", "R04"], "after": ["ID", "R08", "R01", "R07", "R02", "R03", "R05", "R06", "R04"]}
+{"case": "80", "before": "SUM(Start:End!A1)", "after": "SUM(Start:End!A1)"}
+{"case": "81/82", "before": ["60", ["20", "25"]], "after": ["60", ["20", "25"]]}
+{"case": "83", "before": "accepted", "after": "accepted"}
+{"case": "84 (1)", "before": "accepted", "after": "accepted"}
+{"case": "84 (3)", "before": "blocked", "after": "blocked"}
+{"case": "85", "before": "accepted", "after": "accepted"}
+{"case": "86", "before": "accepted", "after": "accepted"}
+{"case": "93 (validation)", "before": "accepted", "after": "accepted"}
+{"case": "87", "before": ["300"], "after": ["300"]}
+{"case": "88", "before": ["130"], "after": ["130"]}
+{"case": "89", "before": ["15"], "after": ["15"]}
+{"case": "90", "before": ["250", "200"], "after": ["250", "200"]}
+{"case": "91/92/93/94", "before": ["-1", "1", "3", "3"], "after": ["-1", "1", "3", "3"]}

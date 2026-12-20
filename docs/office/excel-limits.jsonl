@@ -1,0 +1,213 @@
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B1", "formula": "=PMT(0.05/12,60,-10000)", "excel": "188.71233644010937", "saved": "188.71233644010988", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B2", "formula": "=FV(0.05/12,60,-100,0)", "excel": "6800.6082840843374", "saved": "6800.608284084284", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B3", "formula": "=NPV(0.07,E2:E4)+E1", "excel": "142.80070168965472", "saved": "142.80070168965494", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B4", "formula": "=IRR(E1:E4)", "excel": "0.13048145660329835", "saved": "0.13048145660341304", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B5", "formula": "=XIRR(E1:E4,F1:F4)", "excel": "0.13048145174980164", "saved": "0.13048145660341295", "result": "different"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B6", "formula": "=XNPV(0.07,E1:E4,F1:F4)", "excel": "142.80070168965483", "saved": "142.80070168965483", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B7", "formula": "=YEARFRAC(A1,A2,1)", "excel": "3.5044490075290895", "saved": "3.5044490075290895", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B8", "formula": "=YEARFRAC(A1,A2,0)", "excel": "3.5027777777777778", "saved": "3.5027777777777778", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B9", "formula": "=DISC(A1,A2,95,100,0)", "excel": "1.4274385408406039E-2", "saved": "0.01427438540840604", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B10", "formula": "=INTRATE(A1,A2,95,100,0)", "excel": "1.5025668850953711E-2", "saved": "0.015025668850953695", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B11", "formula": "=PRICEDISC(A1,A2,0.04,100,0)", "excel": "85.988888888888894", "saved": "85.9888888888889", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B12", "formula": "=ACCRINTM(A1,A2,0.05,1000,0)", "excel": "175.13888888888889", "saved": "175.13888888888889", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B13", "formula": "=COUPDAYBS(A1,A2,2,0)", "excel": "179", "saved": "179", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B14", "formula": "=COUPDAYS(A1,A2,2,1)", "excel": "182", "saved": "182", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B15", "formula": "=COUPDAYSNC(A1,A2,2,0)", "excel": "1", "saved": "1", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B16", "formula": "=COUPNUM(A1,A2,2,0)", "excel": "8", "saved": "8", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B17", "formula": "=COUPNCD(A1,A2,2,0)", "excel": "45366", "saved": "45366", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B18", "formula": "=COUPPCD(A1,A2,2,0)", "excel": "45184", "saved": "45184", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B19", "formula": "=DURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.1259226505482389", "saved": "3.125922650548239", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B20", "formula": "=MDURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.0496806346812089", "saved": "3.049680634681209", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B21", "formula": "=PRICE(A1,A2,0.06,0.05,100,2,0)", "excel": "103.17679779388683", "saved": "103.17679779388683", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B22", "formula": "=YIELD(A1,A2,0.06,98,100,2,0)", "excel": "6.6493573095941977E-2", "saved": "0.06649357309594181", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B23", "formula": "=TBILLPRICE(A1,A3,0.04)", "excel": "97.944444444444443", "saved": "97.94444444444444", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B24", "formula": "=SLN(1000,100,5)", "excel": "180", "saved": "180", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B25", "formula": "=DDB(1000,100,5,1)", "excel": "400", "saved": "400", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B26", "formula": "=DB(1000,100,5,1)", "excel": "369", "saved": "369", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B27", "formula": "=AMORLINC(1000,A1,A3,100,1,0.15,0)", "excel": "150", "saved": "150", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B28", "formula": "=COUPNCD(A1,A2,2,1)-A1", "excel": "1", "saved": "1", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B29", "formula": "=ACCRINT(A1,A3,A2,0.05,1000,2,0)", "excel": "175.13888888888889", "saved": "175.13888888888889", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1900", "cell": "B30", "formula": "=CUMIPMT(0.05/12,60,10000,1,12,0)", "excel": "-458.99550746532827", "saved": "-458.9955074653277", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B1", "formula": "=PMT(0.05/12,60,-10000)", "excel": "188.71233644010937", "saved": "188.71233644010988", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B2", "formula": "=FV(0.05/12,60,-100,0)", "excel": "6800.6082840843374", "saved": "6800.608284084284", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B3", "formula": "=NPV(0.07,E2:E4)+E1", "excel": "142.80070168965472", "saved": "142.80070168965494", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B4", "formula": "=IRR(E1:E4)", "excel": "0.13048145660329835", "saved": "0.13048145660341304", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B5", "formula": "=XIRR(E1:E4,F1:F4)", "excel": "0.13048145174980164", "saved": "0.13048145660341295", "result": "different"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B6", "formula": "=XNPV(0.07,E1:E4,F1:F4)", "excel": "142.80070168965483", "saved": "142.80070168965483", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B7", "formula": "=YEARFRAC(A1,A2,1)", "excel": "3.5044490075290895", "saved": "3.5044490075290895", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B8", "formula": "=YEARFRAC(A1,A2,0)", "excel": "3.5027777777777778", "saved": "3.5027777777777778", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B9", "formula": "=DISC(A1,A2,95,100,0)", "excel": "1.4274385408406039E-2", "saved": "0.01427438540840604", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B10", "formula": "=INTRATE(A1,A2,95,100,0)", "excel": "1.5025668850953711E-2", "saved": "0.015025668850953695", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B11", "formula": "=PRICEDISC(A1,A2,0.04,100,0)", "excel": "85.988888888888894", "saved": "85.9888888888889", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B12", "formula": "=ACCRINTM(A1,A2,0.05,1000,0)", "excel": "175.13888888888889", "saved": "175.13888888888889", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B13", "formula": "=COUPDAYBS(A1,A2,2,0)", "excel": "179", "saved": "179", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B14", "formula": "=COUPDAYS(A1,A2,2,1)", "excel": "182", "saved": "182", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B15", "formula": "=COUPDAYSNC(A1,A2,2,0)", "excel": "1", "saved": "1", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B16", "formula": "=COUPNUM(A1,A2,2,0)", "excel": "8", "saved": "8", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B17", "formula": "=COUPNCD(A1,A2,2,0)", "excel": "43904", "saved": "43904", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B18", "formula": "=COUPPCD(A1,A2,2,0)", "excel": "43722", "saved": "43722", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B19", "formula": "=DURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.1259226505482389", "saved": "3.125922650548239", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B20", "formula": "=MDURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.0496806346812089", "saved": "3.049680634681209", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B21", "formula": "=PRICE(A1,A2,0.06,0.05,100,2,0)", "excel": "103.17679779388683", "saved": "103.17679779388683", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B22", "formula": "=YIELD(A1,A2,0.06,98,100,2,0)", "excel": "6.6493573095941977E-2", "saved": "0.06649357309594181", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B23", "formula": "=TBILLPRICE(A1,A3,0.04)", "excel": "97.944444444444443", "saved": "97.94444444444444", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B24", "formula": "=SLN(1000,100,5)", "excel": "180", "saved": "180", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B25", "formula": "=DDB(1000,100,5,1)", "excel": "400", "saved": "400", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B26", "formula": "=DB(1000,100,5,1)", "excel": "369", "saved": "369", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B27", "formula": "=AMORLINC(1000,A1,A3,100,1,0.15,0)", "excel": "150", "saved": "150", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B28", "formula": "=COUPNCD(A1,A2,2,1)-A1", "excel": "1", "saved": "1", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B29", "formula": "=ACCRINT(A1,A3,A2,0.05,1000,2,0)", "excel": "175.13888888888889", "saved": "175.13888888888889", "result": "ok"}
+{"group": "finance", "dates": "ordinary", "epoch": "1904", "cell": "B30", "formula": "=CUMIPMT(0.05/12,60,10000,1,12,0)", "excel": "-458.99550746532827", "saved": "-458.9955074653277", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B1", "formula": "=PMT(0.05/12,60,-10000)", "excel": "188.71233644010937", "saved": "188.71233644010988", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B2", "formula": "=FV(0.05/12,60,-100,0)", "excel": "6800.6082840843374", "saved": "6800.608284084284", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B3", "formula": "=NPV(0.07,E2:E4)+E1", "excel": "142.80070168965472", "saved": "142.80070168965494", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B4", "formula": "=IRR(E1:E4)", "excel": "0.13048145660329835", "saved": "0.13048145660341304", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B5", "formula": "=XIRR(E1:E4,F1:F4)", "excel": "0.13048145174980164", "saved": "0.13048145660341295", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B6", "formula": "=XNPV(0.07,E1:E4,F1:F4)", "excel": "142.80070168965483", "saved": "142.80070168965483", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B7", "formula": "=YEARFRAC(A1,A2,1)", "excel": "3.5017111567419574", "saved": "3.5017111567419574", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B8", "formula": "=YEARFRAC(A1,A2,0)", "excel": "3.5027777777777778", "saved": "3.5027777777777778", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B9", "formula": "=DISC(A1,A2,95,100,0)", "excel": "1.4274385408406039E-2", "saved": "0.01427438540840604", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B10", "formula": "=INTRATE(A1,A2,95,100,0)", "excel": "1.5025668850953711E-2", "saved": "0.015025668850953695", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B11", "formula": "=PRICEDISC(A1,A2,0.04,100,0)", "excel": "85.988888888888894", "saved": "85.9888888888889", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B12", "formula": "=ACCRINTM(A1,A2,0.05,1000,0)", "excel": "175.13888888888889", "saved": "175.13888888888889", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B13", "formula": "=COUPDAYBS(A1,A2,2,0)", "excel": "0", "saved": "0", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B14", "formula": "=COUPDAYS(A1,A2,2,1)", "excel": "182", "saved": "184", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B15", "formula": "=COUPDAYSNC(A1,A2,2,0)", "excel": "180", "saved": "180", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B16", "formula": "=COUPNUM(A1,A2,2,0)", "excel": "7", "saved": "7", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B17", "formula": "=COUPNCD(A1,A2,2,0)", "excel": "45535", "saved": "45535", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B18", "formula": "=COUPPCD(A1,A2,2,0)", "excel": "45351", "saved": "45351", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B19", "formula": "=DURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.2139562349093986", "saved": "3.213956234909399", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B20", "formula": "=MDURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.1355670584481943", "saved": "3.1355670584481943", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B21", "formula": "=PRICE(A1,A2,0.06,0.05,100,2,0)", "excel": "103.17469529833166", "saved": "103.17469529833168", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B22", "formula": "=YIELD(A1,A2,0.06,98,100,2,0)", "excel": "6.649911174176186E-2", "saved": "0.06649911174176168", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B23", "formula": "=TBILLPRICE(A1,A3,0.04)", "excel": "97.955555555555549", "saved": "97.95555555555555", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B24", "formula": "=SLN(1000,100,5)", "excel": "180", "saved": "180", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B25", "formula": "=DDB(1000,100,5,1)", "excel": "400", "saved": "400", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B26", "formula": "=DB(1000,100,5,1)", "excel": "369", "saved": "369", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B27", "formula": "=AMORLINC(1000,A1,A3,100,1,0.15,0)", "excel": "150", "saved": "150", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B28", "formula": "=COUPNCD(A1,A2,2,1)-A1", "excel": "184", "saved": "184", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B29", "formula": "=ACCRINT(A1,A3,A2,0.05,1000,2,0)", "excel": "175.13888888888889", "saved": "175.13888888888889", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1900", "cell": "B30", "formula": "=CUMIPMT(0.05/12,60,10000,1,12,0)", "excel": "-458.99550746532827", "saved": "-458.9955074653277", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B1", "formula": "=PMT(0.05/12,60,-10000)", "excel": "188.71233644010937", "saved": "188.71233644010988", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B2", "formula": "=FV(0.05/12,60,-100,0)", "excel": "6800.6082840843374", "saved": "6800.608284084284", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B3", "formula": "=NPV(0.07,E2:E4)+E1", "excel": "142.80070168965472", "saved": "142.80070168965494", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B4", "formula": "=IRR(E1:E4)", "excel": "0.13048145660329835", "saved": "0.13048145660341304", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B5", "formula": "=XIRR(E1:E4,F1:F4)", "excel": "0.13048145174980164", "saved": "0.13048145660341295", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B6", "formula": "=XNPV(0.07,E1:E4,F1:F4)", "excel": "142.80070168965483", "saved": "142.80070168965483", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B7", "formula": "=YEARFRAC(A1,A2,1)", "excel": "3.5017111567419574", "saved": "3.5017111567419574", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B8", "formula": "=YEARFRAC(A1,A2,0)", "excel": "3.5", "saved": "3.5027777777777778", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B9", "formula": "=DISC(A1,A2,95,100,0)", "excel": "1.4285714285714297E-2", "saved": "0.01427438540840604", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B10", "formula": "=INTRATE(A1,A2,95,100,0)", "excel": "1.5037593984962405E-2", "saved": "0.015025668850953695", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B11", "formula": "=PRICEDISC(A1,A2,0.04,100,0)", "excel": "86", "saved": "85.9888888888889", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B12", "formula": "=ACCRINTM(A1,A2,0.05,1000,0)", "excel": "175", "saved": "175.13888888888889", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B13", "formula": "=COUPDAYBS(A1,A2,2,0)", "excel": "0", "saved": "0", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B14", "formula": "=COUPDAYS(A1,A2,2,1)", "excel": "184", "saved": "182", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B15", "formula": "=COUPDAYSNC(A1,A2,2,0)", "excel": "180", "saved": "180", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B16", "formula": "=COUPNUM(A1,A2,2,0)", "excel": "7", "saved": "7", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B17", "formula": "=COUPNCD(A1,A2,2,0)", "excel": "44073", "saved": "44071", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B18", "formula": "=COUPPCD(A1,A2,2,0)", "excel": "43889", "saved": "43889", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B19", "formula": "=DURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.2139562349093986", "saved": "3.213956234909399", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B20", "formula": "=MDURATION(A1,A2,0.06,0.05,2,0)", "excel": "3.1355670584481943", "saved": "3.1355670584481943", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B21", "formula": "=PRICE(A1,A2,0.06,0.05,100,2,0)", "excel": "103.17469529833166", "saved": "103.17469529833168", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B22", "formula": "=YIELD(A1,A2,0.06,98,100,2,0)", "excel": "6.649911174176186E-2", "saved": "0.06649911174176168", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B23", "formula": "=TBILLPRICE(A1,A3,0.04)", "excel": "97.955555555555549", "saved": "97.95555555555555", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B24", "formula": "=SLN(1000,100,5)", "excel": "180", "saved": "180", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B25", "formula": "=DDB(1000,100,5,1)", "excel": "400", "saved": "400", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B26", "formula": "=DB(1000,100,5,1)", "excel": "369", "saved": "369", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B27", "formula": "=AMORLINC(1000,A1,A3,100,1,0.15,0)", "excel": "150", "saved": "150", "result": "ok"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B28", "formula": "=COUPNCD(A1,A2,2,1)-A1", "excel": "184", "saved": "182", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B29", "formula": "=ACCRINT(A1,A3,A2,0.05,1000,2,0)", "excel": "175", "saved": "175.27777777777777", "result": "different"}
+{"group": "finance", "dates": "month_end", "epoch": "1904", "cell": "B30", "formula": "=CUMIPMT(0.05/12,60,10000,1,12,0)", "excel": "-458.99550746532827", "saved": "-458.9955074653277", "result": "ok"}
+{"group": "array", "case": "no_cycle_if", "formula": "=IF(A1:A2>2,A1:A2*2,A1:A2+1)", "second_formula": null, "excel_after_B1": "2", "excel_after_B2": "14", "tool_after_B1": "2", "tool_after_B2": "14", "excel_after_I1": "14", "tool_after_I1": "14", "source_B2_cache": "8", "excel_B2_cache": "14", "tool_B2_cache": "14", "tool_I1_cache": "14", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": []}
+{"group": "array", "case": "no_cycle_sum", "formula": "=SUM(A1:A2)+A1:A2", "second_formula": null, "excel_after_B1": "9", "excel_after_B2": "15", "tool_after_B1": "9", "tool_after_B2": "15", "excel_after_I1": "15", "tool_after_I1": "15", "source_B2_cache": "9", "excel_B2_cache": "15", "tool_B2_cache": "15", "tool_I1_cache": "15", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": []}
+{"group": "array", "case": "cycle_arithmetic_control", "formula": "=A1:A2*3+2", "second_formula": null, "excel_after_B1": "5", "excel_after_B2": "23", "tool_after_B1": "5", "tool_after_B2": "23", "excel_after_I1": "23", "tool_after_I1": "23", "source_B2_cache": "14", "excel_B2_cache": "23", "tool_B2_cache": "23", "tool_I1_cache": "23", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": []}
+{"group": "array", "case": "cycle_if", "formula": "=IF(A1:A2>2,A1:A2*2,0)", "second_formula": null, "excel_after_B1": "0", "excel_after_B2": "14", "tool_after_B1": "#CIRC!", "tool_after_B2": "#CIRC!", "excel_after_I1": "14", "tool_after_I1": "999", "source_B2_cache": "8", "excel_B2_cache": "14", "tool_B2_cache": "8", "tool_I1_cache": "8", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": ["FORMULA_ERROR", "CALCULATION_INCOMPLETE"]}
+{"group": "array", "case": "cycle_iferror", "formula": "=IFERROR(1/(A1:A2-2),17)", "second_formula": null, "excel_after_B1": "-1", "excel_after_B2": "0.2", "tool_after_B1": "#CIRC!", "tool_after_B2": "#CIRC!", "excel_after_I1": "0.2", "tool_after_I1": "999", "source_B2_cache": "0.5", "excel_B2_cache": "0.2", "tool_B2_cache": "0.5", "tool_I1_cache": "0.5", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": ["FORMULA_ERROR", "CALCULATION_INCOMPLETE"]}
+{"group": "array", "case": "cycle_sum", "formula": "=SUM(A1:A2)+A1:A2", "second_formula": null, "excel_after_B1": "6", "excel_after_B2": "9", "tool_after_B1": "#CIRC!", "tool_after_B2": "#CIRC!", "excel_after_I1": "9", "tool_after_I1": "999", "source_B2_cache": "9", "excel_B2_cache": "9", "tool_B2_cache": "9", "tool_I1_cache": "9", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": ["FORMULA_ERROR", "CALCULATION_INCOMPLETE"]}
+{"group": "array", "case": "two_cycles", "formula": "=A1:A2*3+2", "second_formula": "=E1:E2*2+3", "excel_after_B1": "5", "excel_after_B2": "23", "tool_after_B1": "#CIRC!", "tool_after_B2": "#CIRC!", "excel_after_I1": "23", "tool_after_I1": "999", "source_B2_cache": "14", "excel_B2_cache": "23", "tool_B2_cache": "14", "tool_I1_cache": "14", "independent_H1": "56", "independent_H1_cache": "56", "diagnostics": ["FORMULA_ERROR", "FORMULA_ERROR", "CALCULATION_INCOMPLETE"]}
+{"group": "chart", "secondary": false, "edit": "same_series", "excel": [[51, 1], [4, 1]], "product": [[51, 1], [4, 1]]}
+{"group": "chart", "secondary": false, "edit": "add_series", "excel": [[51, 1], [4, 1], [4, 1]], "product": [[51, 1], [4, 1], [51, 1]]}
+{"group": "chart", "secondary": true, "edit": "same_series", "excel": [[51, 1], [4, 2]], "product": "refused"}
+{"group": "chart", "secondary": true, "edit": "add_series", "excel": [[51, 1], [4, 2], [4, 2]], "product": "refused"}
+{"group": "pdf", "mode": "single", "owner": "excel", "pages": 1, "found": ["Volume and Rate", "Volume axis"], "drawing_count": 11}
+{"group": "pdf", "mode": "single", "owner": "tool", "pages": 1, "found": ["Volume and Rate", "Volume axis"], "drawing_count": 16}
+{"group": "pdf", "mode": "dual", "owner": "excel", "pages": 1, "found": ["Volume and Rate", "Volume axis", "Rate axis"], "drawing_count": 14}
+{"group": "pdf", "mode": "dual", "owner": "tool", "pages": 1, "found": ["Volume and Rate"], "drawing_count": 3}
+{"group": "protection", "case": "basic_locked_set", "excel": false, "product": false}
+{"group": "protection", "case": "basic_unlocked_set", "excel": true, "product": true}
+{"group": "protection", "case": "basic_exception_set", "excel": false, "product": false}
+{"group": "protection", "case": "basic_sort_unlocked", "excel": true, "product": true}
+{"group": "protection", "case": "basic_copy_unlocked", "excel": true, "product": false}
+{"group": "protection", "case": "basic_copy_locked_source", "excel": true, "product": false}
+{"group": "protection", "case": "basic_copy_locked", "excel": false, "product": false}
+{"group": "protection", "case": "basic_insert_row2", "excel": true, "product": true}
+{"group": "protection", "case": "basic_insert_row20", "excel": true, "product": true}
+{"group": "protection", "case": "exception_locked_set", "excel": false, "product": false}
+{"group": "protection", "case": "exception_unlocked_set", "excel": true, "product": true}
+{"group": "protection", "case": "exception_exception_set", "excel": true, "product": false}
+{"group": "protection", "case": "exception_sort_unlocked", "excel": true, "product": true}
+{"group": "protection", "case": "exception_copy_unlocked", "excel": true, "product": false}
+{"group": "protection", "case": "exception_copy_locked_source", "excel": true, "product": false}
+{"group": "protection", "case": "exception_copy_locked", "excel": false, "product": false}
+{"group": "protection", "case": "exception_insert_row2", "excel": true, "product": false}
+{"group": "protection", "case": "exception_insert_row20", "excel": true, "product": false}
+{"group": "protection", "case": "restricted_sort_unlocked", "excel": false, "product": false}
+{"group": "protection", "case": "restricted_insert_row20", "excel": false, "product": false}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "copy_range", "from": "A1", "to": "C1", "mode": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "copy_range", "from": "C1", "to": "A1", "mode": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "move_range", "from": "A1", "to": "C1"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "move_range", "from": "C1", "to": "A1"}, "result": "silent_mismatch", "different_refs": {"A1": ["=Main!#REF!", "=Main!A1", 9.0]}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "sort_range", "range": "B1:B3", "key_column": 2, "descending": false, "header": false}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "insert_rows", "row": 0, "count": 1}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "delete_rows", "row": 0, "count": 1}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "delete_cells", "range": "A1", "shift": "up"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "clear_cells", "range": "A1", "what": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "copy_range", "from": "C1", "to": "C3", "mode": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "move_range", "from": "C1", "to": "C3"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": false, "edit": {"action": "sort_range", "range": "C1:C3", "key_column": 3, "descending": false, "header": false}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "copy_range", "from": "A1", "to": "C1", "mode": "all"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "copy_range", "from": "C1", "to": "A1", "mode": "all"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "move_range", "from": "A1", "to": "C1"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "move_range", "from": "C1", "to": "A1"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "sort_range", "range": "B1:B3", "key_column": 2, "descending": false, "header": false}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "insert_rows", "row": 0, "count": 1}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "delete_rows", "row": 0, "count": 1}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "delete_cells", "range": "A1", "shift": "up"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "clear_cells", "range": "A1", "what": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "delete_cell_note", "cell": "A1"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "copy_range", "from": "C1", "to": "C3", "mode": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "move_range", "from": "C1", "to": "C3"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "base", "notes": true, "edit": {"action": "sort_range", "range": "C1:C3", "key_column": 3, "descending": false, "header": false}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "destination", "notes": false, "edit": {"action": "move_range", "from": "A1", "to": "C1"}, "result": "silent_mismatch", "different_refs": {"C1": ["=Main!#REF!", "=Main!C1", 10.0]}}
+{"group": "note", "batch": "destination", "notes": false, "edit": {"action": "move_range", "from": "C1", "to": "A1"}, "result": "silent_mismatch", "different_refs": {"A1": ["=Main!#REF!", "=Main!A1", 9.0]}}
+{"group": "note", "batch": "destination", "notes": false, "edit": {"action": "copy_range", "from": "C1", "to": "C3", "mode": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "destination", "notes": false, "edit": {"action": "move_range", "from": "C1", "to": "C3"}, "result": "silent_mismatch", "different_refs": {"C2": ["=Main!#REF!", "=Main!C3", 9.0]}}
+{"group": "note", "batch": "destination", "notes": false, "edit": {"action": "sort_range", "range": "C1:C3", "key_column": 3, "descending": false, "header": false}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "destination", "notes": true, "edit": {"action": "move_range", "from": "A1", "to": "C1"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "destination", "notes": true, "edit": {"action": "move_range", "from": "C1", "to": "A1"}, "result": "safe_refusal", "different_refs": {}}
+{"group": "note", "batch": "destination", "notes": true, "edit": {"action": "copy_range", "from": "C1", "to": "C3", "mode": "all"}, "result": "match", "different_refs": {}}
+{"group": "note", "batch": "destination", "notes": true, "edit": {"action": "move_range", "from": "C1", "to": "C3"}, "result": "silent_mismatch", "different_refs": {"C2": ["=Main!#REF!", "=Main!C3", 9.0]}}
+{"group": "note", "batch": "destination", "notes": true, "edit": {"action": "sort_range", "range": "C1:C3", "key_column": 3, "descending": false, "header": false}, "result": "match", "different_refs": {}}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Value = 7\nEnd Sub", "case": "value", "sample": ["R1C1=7"], "status": "ok", "write_count": 1}
+{"group": "vba_host", "body": "Public Sub Check()\nCells(1,1).Value = 7\nEnd Sub", "case": "cells", "sample": ["R1C1=7"], "status": "ok", "write_count": 1}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Formula = \"=1+2\"\nRange(\"B1\").Value = Range(\"A1\").Value\nEnd Sub", "case": "formula", "sample": ["R1C1==1+2", "R1C2=3"], "status": "ok", "write_count": 2}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Value = \"=1+2\"\nRange(\"B1\").Value = Range(\"A1\").Value\nEnd Sub", "case": "value_formula", "sample": ["R1C1='=1+2", "R1C2='=1+2"], "status": "ok", "write_count": 2}
+{"group": "vba_host", "body": "Public Sub Check()\nDim i As Long\nFor i = 1 To 3\nCells(i,1).Value = i * 2\nNext i\nEnd Sub", "case": "loop", "sample": ["R1C1=2", "R2C1=4", "R3C1=6"], "status": "ok", "write_count": 3}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Offset(1,1).Value = 3\nEnd Sub", "case": "offset", "sample": ["R2C2=3"], "status": "ok", "write_count": 1}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Value=25\nRange(\"A1\").ClearContents\nEnd Sub", "case": "clear", "sample": ["R1C1="], "status": "ok", "write_count": 1}
+{"group": "vba_host", "body": "Public Sub Check()\nWorksheets(1).Range(\"A1\").Value = 9\nEnd Sub", "case": "qualified", "sample": ["R1C1=9"], "status": "ok", "write_count": 1}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(Cells(1,1),Cells(2,2)).Value = 8\nEnd Sub", "case": "two_refs", "status": "execution_refused"}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Font.Bold = True\nEnd Sub", "case": "range_font", "status": "execution_refused"}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Value = Application.WorksheetFunction.Sum(1, 2)\nEnd Sub", "case": "worksheet_function", "status": "execution_refused"}
+{"group": "vba_host", "body": "Public Sub Check()\nWorksheets.Add\nEnd Sub", "case": "sheet_add", "status": "execution_refused"}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Value=9\nRange(\"A1\").Copy Range(\"B1\")\nEnd Sub", "case": "copy", "status": "execution_refused"}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"B1\").Value = Twice(6)\nEnd Sub\nFunction Twice(x As Long) As Long\nTwice = x * 2\nEnd Function", "case": "custom", "sample": ["R1C2=12"], "status": "ok", "write_count": 1}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1:A4096\").Value = 1\nEnd Sub", "case": "range_4096", "sample": ["R1C1=1", "R2C1=1", "R3C1=1", "R4C1=1", "R5C1=1", "R6C1=1"], "status": "ok", "write_count": 4096}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1:A4097\").Value = 1\nEnd Sub", "case": "range_4097", "status": "execution_refused"}
+{"group": "vba_host", "body": "Public Sub Check()\nRange(\"A1\").Value = 9\nUnknownWorkbookMethod\nEnd Sub", "case": "rollback", "status": "execution_refused"}
+{"group": "vba_host", "case": "private_sub", "procedures": [], "status": "listing"}
+{"group": "vba_host", "case": "argument_sub", "procedures": [], "status": "listing"}
+{"group": "vba_host", "case": "public_function", "procedures": [], "status": "listing"}
+{"group": "vba_host", "case": "plain_public", "procedures": ["Test"], "status": "listing"}
+{"group": "excel_com", "value_formula": ["=1+2", 3.0, true], "formula": ["=1+2", 3.0, true], "two_refs": [[8.0, 8.0], [8.0, 8.0]], "range_font": true, "worksheet_function": 3.0, "sheet_add": 1, "copy": 9.0, "range_4096": 4096.0, "range_4097": 4097.0}
+{"group": "xlsm_fixture", "kind": "xlsm", "excel": ["16.0", 10417.0], "macro_bytes": 15872, "hash_before_after": "0ced1464b3677e98f5e3a8c5d80135e18dc98dca39299f1a8cfd2a00999fbf9f", "verified_fixture": true, "missing_sub_refused": true, "module": "Module1", "public_sub": "say_hello", "same_module_after_reopen": true, "excel_B2": 17.0, "excel_vba_present": true, "excel_vbproject_access": false, "excel_macro_execution": false, "codes": ["VBA_MESSAGE", "no_effect"]}
