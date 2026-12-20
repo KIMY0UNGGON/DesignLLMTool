@@ -27,6 +27,12 @@
 use super::excel_axes::{escape, position, ratchet, run, same_value, saved, touch};
 use super::*;
 
+/// Whether a formula calls a function whose result changes on every recalculation.
+fn volatile(formula: &str) -> bool {
+    let formula = formula.to_ascii_uppercase();
+    ["RAND(", "RANDBETWEEN(", "RANDARRAY(", "NOW(", "TODAY("].iter().any(|name| formula.contains(name))
+}
+
 const CASES: &str = include_str!("../../../../../docs/office/excel-functions.jsonl");
 const KNOWN: &str = include_str!("excel_functions_known.txt");
 const SEED: &str = "-987654321";
@@ -289,11 +295,12 @@ fn observe(book: &Value, pool: &serde_json::Map<String, Value>, kind: ArtifactKi
             out.invariants.insert(format!("untouched {id} {addr}"), format!("input {want}, saved {got}"));
         }
     }
-    // Reopening the saved file and editing an unrelated cell keeps every formula result.
+    // Reopening the saved file and editing an unrelated cell keeps every formula result, except volatile draws:
+    // RAND, RANDBETWEEN, RANDARRAY, NOW and TODAY recalculate on every edit in Excel too.
     match std::panic::catch_unwind(|| run(&output, kind, touch("18"))) {
         Ok(Ok(again)) => {
             let repeated = saved(&again, &names);
-            for (addr, cell) in cells.iter().filter(|(_, c)| c.get("f").is_some()) {
+            for (addr, cell) in cells.iter().filter(|(_, c)| c.get("f").and_then(Value::as_str).is_some_and(|f| !volatile(f))) {
                 let next = repeated.get(addr).cloned().unwrap_or_else(|| json!({"t": "blank", "v": null}));
                 if !same_value(cell, &next) {
                     out.invariants.insert(format!("repeat {id} {addr}"), format!("first {cell}, again {next}"));
