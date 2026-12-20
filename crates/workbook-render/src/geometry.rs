@@ -37,6 +37,20 @@ pub fn parse_range(text: &str) -> Option<Span> {
     Some(Span { r0, r1, c0, c1 })
 }
 
+/// Excel limits a whole-row or whole-column print area to the populated extent on its other axis.
+fn print_area(text: &str, used: Option<Span>) -> Option<Span> {
+    let text = text.trim();
+    if let Some(span) = parse_range(text) { return Some(span); }
+    let used = used?;
+    let plain = text.replace('$', "");
+    let (a, b) = plain.split_once(':')?;
+    if let (Some(x), Some(y)) = (column_index(a), column_index(b)) {
+        return Some(Span { c0: x.min(y), c1: x.max(y), ..used });
+    }
+    let (x, y) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+    (x.min(y) > 0 && x.max(y) <= MAX_ROW).then_some(Span { r0: x.min(y), r1: x.max(y), ..used })
+}
+
 /// Running totals of the sizes along one axis, so the edge of any row or column is one lookup. Indices past the sized ones
 /// take the default size, up to the last index of the sheet.
 pub struct Edges {
@@ -228,6 +242,7 @@ pub struct Grid<'a> {
     pub col_edges: Edges,
     pub row_edges: Edges,
     pub print: Span,
+    pub areas: Vec<Span>,
     pub normal_family: String,
     pub normal_pt: f64,
     /// Default row height in points (unscaled). Excel steps wrapped lines of the normal font by this height.
@@ -300,7 +315,14 @@ impl<'a> Grid<'a> {
             .chain(drawn)
             .reduce(Span::union)
             .map(|s| Span { r0: 1, c0: 1, r1: s.r1.clamp(1, MAX_ROW), c1: s.c1.clamp(1, MAX_COLUMN) });
-        let mut print = setup.print_area.as_deref().and_then(parse_range).or(used)?;
+        // Size the sheet once. Each area is paginated separately, never the gaps between them.
+        let mut areas = Vec::new();
+        let mut print = if let Some(list) = &setup.print_area {
+            for part in list.split(',').take(crate::paginate::MAX_PAGES + 1) {
+                areas.push(print_area(part, used)?);
+            }
+            areas.iter().copied().reduce(Span::union)?
+        } else { used? };
         print.r0 = print.r0.clamp(1, MAX_ROW);
         print.r1 = print.r1.clamp(print.r0, MAX_ROW);
         print.c0 = print.c0.clamp(1, MAX_COLUMN);
@@ -346,6 +368,7 @@ impl<'a> Grid<'a> {
         if let Some(renderer) = spill {
             print.c1 = spill_reach(&cells, print, &col_pt, &normal_family, normal_pt, renderer);
         }
+        if areas.is_empty() { areas.push(print); }
         let cf = crate::conditional::evaluate(&sheet.conditional_formats, &SheetValues(&cells), print.r1, print.c1);
         let heading_pt = setup.print_headings.then(|| {
             (metrics::row_heading_device_px(print.r1, &font) * DEVICE_PT, default_row)
@@ -362,6 +385,7 @@ impl<'a> Grid<'a> {
             col_pt,
             row_pt,
             print,
+            areas,
             normal_family,
             normal_pt,
             default_row_pt: default_row,

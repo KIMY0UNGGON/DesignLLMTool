@@ -183,6 +183,7 @@ fn bake_cell(pkg: &mut Package, part: &str, row: i32, column: i32, edit: &Edit) 
 
 /// `ConvertTableToRange`: converts the table `name` on the sheet `part` into a plain range.
 pub(crate) fn convert(pkg: &mut Package, part: &str, name: &str) -> DltResult<()> {
+    crate::pivot::refuse_table_source_removal(pkg, name)?;
     let table = table_create::find_table(pkg, part, name)?;
     let info = table_refs::read_table(pkg, &table, "")?;
     let (style_name, stripes) = table_style(pkg, &table)?;

@@ -56,6 +56,26 @@ mod print_preview;
 #[cfg(test)] mod workbook_page_tests;
 #[cfg(test)] mod workbook_cf_tests;
 mod page_guides;
+mod format_marks;
+mod ruler;
+mod story;
+mod story_caret;
+#[cfg(test)] mod story_caret_tests;
+mod story_enter;
+mod story_box;
+#[cfg(test)] mod story_box_tests;
+mod story_range;
+mod story_range_blocks;
+mod story_clip;
+#[cfg(test)] mod story_clip_tests;
+#[cfg(test)] mod story_range_tests;
+#[cfg(test)] mod story_range_hangul_tests;
+#[cfg(test)] mod story_enter_tests;
+#[cfg(test)] mod story_split_tests;
+#[cfg(test)] mod story_objects_tests;
+#[cfg(test)] mod story_tracked_tests;
+#[cfg(test)] mod story_copy_tests;
+#[cfg(test)] mod story_range_objects_tests;
 mod chrome;
 mod ribbon;
 mod data_sheet;
@@ -103,6 +123,7 @@ mod drafts;
 mod apply;
 mod busy_guard;
 mod close_guard;
+mod doc_painter;
 mod doc_tree;
 mod drag;
 mod edit_fields;
@@ -206,6 +227,8 @@ pub struct DesktopApp {
     render: Option<RenderSnapshot>,
     /// Rendered pages on the board, by page index.
     page_textures: HashMap<u32, board::PageTexture>,
+    /// The formatting marks of the pages drawn at the current revision (편집 기호 표시, record 383).
+    format_marks_cache: Option<format_marks::MarksCache>,
     /// Per page: the part on screen at the shown resolution, and the last region asked for (rect, dpi, revision).
     region_textures: HashMap<u32, board::RegionTexture>,
     requested_regions: HashMap<u32, (designllm_contracts::Rect, u32, u64)>,
@@ -304,6 +327,28 @@ pub struct DesktopApp {
     /// The engine's style list of a text document: (artifact id, revision, list). The list is None while it is
     /// asked for, or when the engine has none (the panel then falls back to the model's styles).
     flow_styles: Option<(String, u64, Option<Vec<designllm_contracts::FlowStyleInfo>>)>,
+    /// The text the DOCX 복사 and 잘라내기 commands took (`kind_commands::DocClip`), and the text they put on the system clipboard at
+    /// the next frame.
+    doc_clipboard: Option<kind_commands::DocClip>,
+    /// 서식 복사 in a DOCX document while it is armed (`doc_painter`).
+    doc_painter: Option<doc_painter::DocPainter>,
+    /// 모두 선택 waits for an open paragraph edit to end (record 384, `story::resume_select_all`).
+    select_all_pending: bool,
+    /// The selected paragraphs the board shades (`story::draw_story_selection`).
+    story_shade: Option<story::StoryShade>,
+    /// The x (page EMU) a run of Up and Down keeps across a Word document's paragraphs (record 385, `story_caret`).
+    story_goal_x: Option<i64>,
+    /// A key reached a Word paragraph's edit: its caret is scrolled into view when the editor is drawn.
+    story_reveal: bool,
+    /// A selection across a Word document's paragraphs (record 387, `story_range`).
+    story_range: Option<story_range::StoryRange>,
+    /// A drag over a Word document's text: where it began, until the button is released (`story_range::drive_story_drag`).
+    story_drag: Option<story_range::StoryPoint>,
+    /// Where the primary button went down, while it is down (a drag out of a Word paragraph's edit, record 387).
+    story_press: Option<egui::Pos2>,
+    /// What was last copied or cut from a Word document across paragraphs, with its formatting (record 389, `story_clip`).
+    story_clip: Option<story_clip::StoryClip>,
+    doc_clipboard_out: Option<String>,
     /// The fix buttons of the refusal on screen (tokens `text.lint-rules`), at most two.
     refusal_fixes: Vec<selection::RefusalFix>,
     /// The design-check warnings of the open document (tokens `component.lint-warning`): non-blocking diagnostics
@@ -506,6 +551,7 @@ impl DesktopApp {
             context: None,
             render: None,
             page_textures: HashMap::new(),
+            format_marks_cache: None,
             region_textures: HashMap::new(),
             requested_regions: HashMap::new(),
             page_transforms: HashMap::new(),
@@ -573,6 +619,17 @@ impl DesktopApp {
             user_reservations: Vec::new(),
             reservations_for: None,
             flow_styles: None,
+            doc_clipboard: None,
+            doc_painter: None,
+            select_all_pending: false,
+            story_shade: None,
+            story_goal_x: None,
+            story_reveal: false,
+            story_range: None,
+            story_drag: None,
+            story_press: None,
+            story_clip: None,
+            doc_clipboard_out: None,
             refusal_fixes: Vec::new(),
             lint_warnings: Vec::new(),
             held_edits: Vec::new(),
@@ -904,6 +961,8 @@ impl eframe::App for DesktopApp {
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         // A UI-test run's events join the frame's input before anything reads it, as a person's would (task 69).
         self.inject_ui_test_input(ctx, input);
+        self.note_story_press(input);
+        self.drive_story_drag(ctx, input);
         let board_selection_click = self.board_rect.is_some_and(|board_rect| input.events.iter().any(|event| matches!(event,
             egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } if board_rect.contains(*pos)
         )));
@@ -980,6 +1039,10 @@ impl eframe::App for DesktopApp {
                 return;
             }
             self.process_inline_text_adapter_input(ctx, input);
+            return;
+        }
+        // The keys on a selection across a Word document's paragraphs (record 387).
+        if self.take_story_range_keys(ctx, input) {
             return;
         }
         // A board memo or title editor owns the keyboard: the document text adapter must not take its IME.

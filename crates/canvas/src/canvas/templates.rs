@@ -1334,6 +1334,7 @@ mod tests {
             primitives: vec![button_shape],
             source_map: vec![],
             node_transforms: Vec::new(),
+            node_clips: Vec::new(),
         };
         let scene = RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: BTreeMap::new(), links: vec![] };
         // A 20 × 20 px button: the touch rule measures it in CSS px.
@@ -1367,7 +1368,7 @@ mod tests {
     #[test]
     fn the_contrast_finding_names_the_minimum_it_checks() {
         // White text on the white page is 1:1, below the 4.5:1 minimum.
-        let shaped = designllm_contracts::ShapedText {
+        let shaped = designllm_contracts::ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: px(40), height: px(12) },
             baseline: 0,
             ascent: 0,
@@ -1395,6 +1396,7 @@ mod tests {
             primitives: vec![text_primitive],
             source_map: vec![],
             node_transforms: Vec::new(),
+            node_clips: Vec::new(),
         };
         let scene = RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: BTreeMap::new(), links: vec![] };
         let doc = document("p", px(200), px(200), vec![leaf("t", NodeKind::Text, px_rect(0, 0, 40, 12), text_style(px(12), "#FFFFFF", false, "left"), "Hi", None)]);

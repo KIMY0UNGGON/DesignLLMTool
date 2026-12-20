@@ -155,6 +155,23 @@ fn sheet_allowance_attributes(allow: &SheetAllowances) -> String {
     text
 }
 
+/// Missing protection allows the action; a protected sheet permits it only with an explicit false lock attribute.
+pub(super) fn allows(root: roxmltree::Node<'_, '_>, action: &str) -> bool {
+    sheet::child(root, "sheetProtection").is_none_or(|protection| matches!(protection.attribute(action), Some("0" | "false")))
+}
+
+/// Formatting on a protected sheet must not change whether a cell is locked or its formula is hidden.
+pub(super) fn same_style_protection(styles: &[u8], first: usize, second: usize) -> DltResult<bool> {
+    let doc = sheet::document(styles)?;
+    let cell_xfs = doc.root_element().children().find(|n| n.has_tag_name((NS, "cellXfs"))).ok_or_else(|| invalid("missing cell formats"))?;
+    let state = |index| -> DltResult<_> {
+        let xf = cell_xfs.children().filter(|n| n.has_tag_name((NS, "xf"))).nth(index).ok_or_else(|| invalid("missing cell format"))?;
+        let protection = xf.children().find(|n| n.has_tag_name((NS, "protection")));
+        Ok((xf.attribute("xfId").unwrap_or("0"), xf.attribute("applyProtection"), protection.and_then(|n| n.attribute("locked")), protection.and_then(|n| n.attribute("hidden"))))
+    };
+    Ok(state(first)? == state(second)?)
+}
+
 /// Insertion point for an element that goes before `successors` (the first of them in the document), or the end of the parent.
 fn insertion_point(root: roxmltree::Node<'_, '_>, successors: &[&str]) -> Option<usize> {
     root.children().filter(|n| n.is_element()).find(|n| successors.contains(&n.tag_name().name())).map(|n| n.range().start)
@@ -202,17 +219,80 @@ pub(super) fn style_is_unlocked(styles: &[u8], style: usize) -> DltResult<bool> 
     let doc = sheet::document(styles)?;
     let Some(cell_xfs) = doc.root_element().children().find(|n| n.has_tag_name((NS, "cellXfs"))) else { return Ok(false) };
     let Some(xf) = cell_xfs.children().filter(|n| n.has_tag_name((NS, "xf"))).nth(style) else { return Ok(false) };
-    Ok(xf.children().find(|n| n.has_tag_name((NS, "protection"))).is_some_and(|p| p.attribute("locked") == Some("0")))
+    Ok(xf.children().find(|n| n.has_tag_name((NS, "protection"))).is_some_and(|p| matches!(p.attribute("locked"), Some("0" | "false"))))
 }
 
-/// Whether the cell at `addr` on the protected worksheet `part` may be changed: its style must be unlocked.
+/// Column defaults in a range. Overlapping column records are refused because their precedence is ambiguous.
+fn column_styles(root: roxmltree::Node<'_, '_>, left: i32, right: i32) -> DltResult<Vec<usize>> {
+    let mut columns = vec![None; (right - left + 1) as usize];
+    if let Some(cols) = sheet::child(root, "cols") {
+        for col in cols.children().filter(|n| n.has_tag_name((NS, "col"))) {
+            let min: i32 = col.attribute("min").ok_or_else(|| invalid("missing column min"))?.parse().map_err(invalid)?;
+            let max: i32 = col.attribute("max").ok_or_else(|| invalid("missing column max"))?.parse().map_err(invalid)?;
+            if min < 1 || max < min || max > 16_384 { return Err(invalid("invalid column range")); }
+            let style = col.attribute("style").map_or(Ok(0), str::parse::<usize>).map_err(invalid)?;
+            for index in min.max(left)..=max.min(right) {
+                if columns[(index - left) as usize].replace(style).is_some() { return Err(invalid("overlapping column formats")); }
+            }
+        }
+    }
+    Ok(columns.into_iter().map(|style| style.unwrap_or(0)).collect())
+}
+
+/// A row style applies only when its custom-format flag is set.
+fn row_style(row: roxmltree::Node<'_, '_>) -> DltResult<Option<usize>> {
+    if !matches!(row.attribute("customFormat"), Some("1" | "true")) { return Ok(None); }
+    Ok(Some(row.attribute("s").map_or(Ok(0), str::parse::<usize>).map_err(invalid)?))
+}
+
+pub(super) fn effective_style(root: roxmltree::Node<'_, '_>, row: Option<roxmltree::Node<'_, '_>>, cell: Option<roxmltree::Node<'_, '_>>, column: i32) -> DltResult<usize> {
+    if let Some(style) = cell.and_then(|cell| cell.attribute("s")) { return style.parse().map_err(invalid); }
+    if let Some(style) = row.map(row_style).transpose()?.flatten() { return Ok(style); }
+    Ok(column_styles(root, column, column)?[0])
+}
+
+/// Whether the cell at `addr` on a protected worksheet has an unlocked effective style.
 pub(super) fn cell_is_editable(pkg: &Package, part: &str, addr: &str) -> DltResult<bool> {
+    let (row, col) = sheet::coordinate(addr)?;
+    range_is_unlocked(pkg, part, ((row, col), (row, col)))
+}
+
+/// A protected sort or deletion is safe only when every affected cell has an unlocked effective style.
+pub(super) fn range_is_unlocked(pkg: &Package, part: &str, ((top, left), (bottom, right)): ((i32, i32), (i32, i32))) -> DltResult<bool> {
     let doc = sheet::document(pkg.part(part)?)?;
-    let style = match doc.root_element().descendants().find(|n| n.has_tag_name((NS, "c")) && n.attribute("r") == Some(addr)) {
-        Some(cell) => cell.attribute("s").map_or(Ok(0), str::parse::<usize>).map_err(invalid)?,
-        None => 0,
+    let data = sheet::child(doc.root_element(), "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
+    let styles = pkg.part("xl/styles.xml")?;
+    let mut unlocked = std::collections::BTreeMap::new();
+    let mut is_unlocked = |index| -> DltResult<bool> {
+        if let Some(value) = unlocked.get(&index) { return Ok(*value); }
+        let value = style_is_unlocked(styles, index)?;
+        unlocked.insert(index, value);
+        Ok(value)
     };
-    style_is_unlocked(pkg.part("xl/styles.xml")?, style)
+    let columns: Vec<bool> = column_styles(doc.root_element(), left, right)?.into_iter().map(&mut is_unlocked).collect::<DltResult<_>>()?;
+    let default_locked = columns.iter().filter(|unlocked| !**unlocked).count() as i64;
+    let width = i64::from(right - left + 1);
+    let mut rows = std::collections::BTreeSet::new();
+    for row in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
+        let number: i32 = row.attribute("r").ok_or_else(|| invalid("missing row number"))?.parse().map_err(invalid)?;
+        if number < top || number > bottom { continue; }
+        if !rows.insert(number) { return Err(invalid("duplicate row")); }
+        let row_unlocked = row_style(row)?.map(&mut is_unlocked).transpose()?;
+        let mut locked = row_unlocked.map_or(default_locked, |value| if value { 0 } else { width });
+        let mut cells = std::collections::BTreeSet::new();
+        for cell in row.children().filter(|n| n.has_tag_name((NS, "c"))) {
+            let address = cell.attribute("r").ok_or_else(|| invalid("implicit cell references are not editable"))?;
+            let (cell_row, col) = sheet::coordinate(address)?;
+            if cell_row != number { return Err(invalid("cell is in the wrong row")); }
+            if col < left || col > right { continue; }
+            if !cells.insert(col) { return Err(invalid("duplicate cell")); }
+            let default = row_unlocked.unwrap_or(columns[(col - left) as usize]);
+            let effective = cell.attribute("s").map(str::parse::<usize>).transpose().map_err(invalid)?.map(&mut is_unlocked).transpose()?.unwrap_or(default);
+            locked += i64::from(default) - i64::from(effective);
+        }
+        if locked != 0 { return Ok(false); }
+    }
+    Ok(default_locked == 0 || rows.len() as i64 == i64::from(bottom - top + 1))
 }
 
 /// Data > Protect Workbook: `lockStructure` (sheets cannot be added, deleted, renamed or moved) and `lockWindows`.
@@ -372,10 +452,100 @@ mod tests {
 
     #[test]
     fn cells_are_editable_only_when_their_style_is_unlocked() {
-        let styles = format!(r#"<styleSheet xmlns="{NS}"><cellXfs count="2"><xf/><xf><protection locked="0"/></xf></cellXfs></styleSheet>"#);
+        let styles = format!(r#"<styleSheet xmlns="{NS}"><cellXfs count="4"><xf/><xf><protection locked="0"/></xf><xf><protection locked="false"/></xf><xf applyProtection="0"><protection locked="0"/></xf></cellXfs></styleSheet>"#);
         assert!(!style_is_unlocked(styles.as_bytes(), 0).unwrap());
         assert!(style_is_unlocked(styles.as_bytes(), 1).unwrap());
+        assert!(style_is_unlocked(styles.as_bytes(), 2).unwrap());
+        assert!(style_is_unlocked(styles.as_bytes(), 3).unwrap());
         assert!(!style_is_unlocked(styles.as_bytes(), 5).unwrap());
+    }
+
+    #[test]
+    fn style_changes_must_not_change_lock_or_formula_visibility() {
+        let styles = format!(r#"<styleSheet xmlns="{NS}"><cellXfs count="3"><xf/><xf><protection locked="0"/></xf><xf><protection hidden="1"/></xf></cellXfs></styleSheet>"#);
+        assert!(same_style_protection(styles.as_bytes(), 0, 0).unwrap());
+        assert!(!same_style_protection(styles.as_bytes(), 0, 1).unwrap());
+        assert!(!same_style_protection(styles.as_bytes(), 0, 2).unwrap());
+    }
+
+    #[test]
+    fn inherited_row_and_column_styles_cover_implicit_cells_without_overriding_locked_cells() {
+        let mut pkg = sheet_pkg();
+        let styles = format!(r#"<styleSheet xmlns="{NS}"><cellXfs count="2"><xf/><xf applyProtection="1"><protection locked="0"/></xf></cellXfs></styleSheet>"#);
+        pkg.set_part("xl/styles.xml", styles.into_bytes()).unwrap();
+        let sheet = format!(r#"<worksheet xmlns="{NS}"><cols><col min="1" max="3" style="1"/></cols><sheetData>
+            <row r="1" s="0" customFormat="1"/>
+            <row r="2" s="1" customFormat="1"><c r="B2" s="0"/></row>
+            <row r="3" s="1" customFormat="1"><c r="B3"/></row>
+        </sheetData><sheetProtection sheet="1"/></worksheet>"#);
+        pkg.set_part(PART, sheet.into_bytes()).unwrap();
+        assert!(!cell_is_editable(&pkg, PART, "A1").unwrap());
+        assert!(cell_is_editable(&pkg, PART, "A2").unwrap());
+        assert!(!cell_is_editable(&pkg, PART, "B2").unwrap());
+        assert!(cell_is_editable(&pkg, PART, "B3").unwrap());
+        assert!(cell_is_editable(&pkg, PART, "A4").unwrap());
+        assert!(!cell_is_editable(&pkg, PART, "D4").unwrap());
+        assert!(range_is_unlocked(&pkg, PART, ((3, 1), (4, 3))).unwrap());
+        assert!(!range_is_unlocked(&pkg, PART, ((2, 1), (3, 3))).unwrap());
+        assert!(!range_is_unlocked(&pkg, PART, ((3, 1), (4, 4))).unwrap());
+    }
+
+    #[test]
+    fn ambiguous_or_malformed_styles_never_authorize_cell_edits() {
+        let mut pkg = sheet_pkg();
+        let styles = format!(r#"<styleSheet xmlns="{NS}"><cellXfs count="2"><xf/><xf applyProtection="1"><protection locked="0"/></xf></cellXfs></styleSheet>"#);
+        pkg.set_part("xl/styles.xml", styles.into_bytes()).unwrap();
+        for content in [
+            r#"<cols><col min="1" max="2" style="1"/><col min="1" max="1" style="0"/></cols><sheetData/>"#,
+            r#"<sheetData><row r="1"><c r="A1" s="1"/><c r="A1" s="0"/></row></sheetData>"#,
+            r#"<sheetData><row r="1"><c r="A2" s="1"/></row></sheetData>"#,
+        ] {
+            let sheet = format!(r#"<worksheet xmlns="{NS}">{content}<sheetProtection sheet="1"/></worksheet>"#);
+            pkg.set_part(PART, sheet.into_bytes()).unwrap();
+            assert!(cell_is_editable(&pkg, PART, "A1").is_err());
+        }
+    }
+
+    #[test]
+    fn allowed_formatting_cannot_unlock_a_protected_cell() {
+        let mut pkg = sheet_pkg();
+        let styles = format!(r#"<styleSheet xmlns="{NS}"><fonts count="1"><font/></fonts><fills count="1"><fill/></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf/></cellStyleXfs><cellXfs count="2"><xf/><xf><protection locked="0"/></xf></cellXfs></styleSheet>"#);
+        pkg.set_part("xl/styles.xml", styles.into_bytes()).unwrap();
+        let allow = SheetAllowances { format_cells: true, ..Default::default() };
+        protect_sheet(&mut pkg, PART, None, &allow).unwrap();
+        assert!(crate::style::set_index(&mut pkg, PART, ((1, 1), (1, 1)), 1).is_err());
+        assert!(!cell_is_editable(&pkg, PART, "A1").unwrap());
+    }
+
+    #[test]
+    fn protected_sort_requires_permission_and_every_sorted_cell_unlocked() {
+        let mut pkg = sheet_pkg();
+        let styles = pkg.part("xl/styles.xml").unwrap().to_vec();
+        let doc = sheet::document(&styles).unwrap();
+        let xfs = doc.descendants().find(|n| n.has_tag_name((NS, "cellXfs"))).unwrap();
+        let unlocked = xfs.children().filter(|n| n.has_tag_name((NS, "xf"))).count();
+        let edits = vec![
+            xml::set_attribute(&styles, &xfs.range(), "count", &(unlocked + 1).to_string()).unwrap(),
+            xml::insert_child(&styles, &xfs.range(), None, &format!(r#"<xf xmlns="{NS}" numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyProtection="1"><protection locked="0"/></xf>"#)).unwrap(),
+        ];
+        pkg.set_part("xl/styles.xml", xml::apply_checked(&styles, edits).unwrap()).unwrap();
+        for (address, row, value) in [("A1", 1, "2"), ("A2", 2, "1")] {
+            let bytes = sheet::set_cell(&pkg, PART, address, row, 1, value).unwrap();
+            pkg.set_part(PART, bytes).unwrap();
+            crate::style::set_index(&mut pkg, PART, ((row, 1), (row, 1)), unlocked).unwrap();
+        }
+        let input = pkg.encode().unwrap();
+        let range = ((1, 1), (2, 1));
+        let mut denied = Package::open(&input).unwrap();
+        protect_sheet(&mut denied, PART, None, &SheetAllowances::default()).unwrap();
+        assert!(crate::sort::apply(&mut denied, PART, 0, range, 1, false, false).is_err());
+        let mut allowed = Package::open(&input).unwrap();
+        protect_sheet(&mut allowed, PART, None, &SheetAllowances { sort: true, ..Default::default() }).unwrap();
+        assert!(!range_is_unlocked(&allowed, PART, ((1, 1), (3, 1))).unwrap(), "implicit cells stay locked");
+        crate::sort::apply(&mut allowed, PART, 0, range, 1, false, false).unwrap();
+        let doc = sheet::document(allowed.part(PART).unwrap()).unwrap();
+        let first = doc.descendants().find(|n| n.has_tag_name((NS, "c")) && n.attribute("r") == Some("A1")).unwrap();
+        assert_eq!(sheet::child(first, "v").and_then(|n| n.text()), Some("1"));
     }
 
     #[test]

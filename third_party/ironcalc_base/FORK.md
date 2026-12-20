@@ -4,6 +4,7 @@ Source: crates.io `ironcalc_base` 0.9.1 (https://github.com/ironcalc/ironcalc), 
 LICENSE-Apache-2.0, THIRD-PARTY-NOTICES.md). Used through `[patch.crates-io]` in the workspace `Cargo.toml`.
 
 Changes from the published crate:
+- The workbook adapter supplies the 1900 or 1904 date epoch to the model. `DATE`, `DATEVALUE`, `EDATE`, `EOMONTH`, `TODAY`, `NOW`, `WORKDAY`, date components and weekday calculations use the workbook's serials; calendar fields in cell and `TEXT` formatting use the matching epoch without shifting elapsed-time fields or raw numeric values. Financial functions still require separate 1904 verification. The adapter preserves the source workbook XML.
 - build.rs: GIT_VERSION fixed to "unknown" (the published build asks git, which inside this repository would return
   DesignLLMTool's tag and rebuild the engine on every commit).
 - Defined names whose formula is an expression, a constant or a relative reference are evaluated in the cell that uses
@@ -48,10 +49,13 @@ Changes from the published crate:
   Engine (src/evaluation.rs): a loop is found inside the recursion the way Tarjan finds strongly connected components
   (`Visit`, `Evaluation::visits`, `open`, `next_index`, `self_read`; `evaluate_formula_cell`, `link_to_open`, `run_top`).
   The root of a component, the first of its cells to finish with its own index as lowlink, classifies all of the
-  component's cells at once in `close_loop`: a component of scalar formulas that are not on the live sheet is frozen (each
-  cell keeps its stored value, and a cell with none stores 0); any other component is circular (each cell stores `#CIRC!`).
-  A formula that reads a frozen cell is frozen (`freeze_reader`); an array formula that reads one is circular. Cells that are
+  component's cells at once in `close_loop`: scalar formulas that are not on the live sheet are frozen (each
+  cell keeps its stored value, and a cell with none stores 0); array components remain circular (`#CIRC!`).
+  A scalar formula that reads a frozen cell is frozen (`freeze_reader`); array readers remain circular until individual results can be tracked. Cells that are
   on no loop store as before. `run_pass` clears the bookkeeping for each pass.
+- `Model::has_unresolved_fixed_array` reports fixed-array cycle failures after evaluation so the workbook adapter can warn and avoid replacing cached results with dependent guesses.
+- `Model::evaluate_with_cse_recovery` recovers one numeric elementwise fixed-array cycle using its input caches and recomputes unaffected outputs. It handles `ABS` and `ROW`/`COLUMN` with direct cell or range references as well as basic arithmetic; other functions, unsupported shapes and workbooks beyond its bounds keep the unresolved result. The size check counts cells without allocating a position list before cloning. `set_cached_formulas` lets the adapter retain manual-mode cached formula values while it recalculates changed formulas.
+- `track_uncertain_formulas` follows formula reads and adapter-supplied special-function dependencies so the adapter can preserve only caches affected by an incomplete calculation; if tracking exceeds its bound the adapter preserves all formula caches.
 - File references for the S2-0x2 engine changes (src/evaluation.rs): fields `circular` 392, `frozen` 395, `live_sheet` 397,
   `visits` 400, `open` 402, `next_index` 404, `self_read` 406; `Visit` 474; `set_live_sheet` 568; `is_frozen_at` 574;
   `run_pass` 730 (clears the bookkeeping at 741); `evaluate_formula_cell` 876; `run_top` 994; `link_to_open` 1095;

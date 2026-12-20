@@ -12,7 +12,7 @@ pub(super) enum Plan {
     AboveAverage { above: bool, equal: bool, std_dev: u32 },
     Duplicate { unique: bool },
     ColorScale { cuts: Vec<Cut>, colors: Vec<[u8; 3]> },
-    DataBar { min: Cut, max: Cut, color: String, show_value: bool },
+    DataBar { min: Cut, max: Cut, color: String, show_value: bool, options: Option<WorkbookDataBarOptions> },
     IconSet { set: String, cuts: Vec<Cut>, reverse: bool, show_value: bool },
 }
 
@@ -83,11 +83,12 @@ pub(super) fn plan_for(kind: &WorkbookCfKind) -> Result<Plan, Unsupported> {
             let colors = colors.iter().map(|text| parse_color(text)).collect::<Result<Vec<_>, _>>()?;
             Plan::ColorScale { cuts, colors }
         }
-        WorkbookCfKind::DataBar { min, max, color, show_value } => Plan::DataBar {
+        WorkbookCfKind::DataBar { min, max, color, show_value, options } => Plan::DataBar {
             min: parse_cut(min)?,
             max: parse_cut(max)?,
             color: hex_string(parse_color(color)?),
             show_value: *show_value,
+            options: options.clone(),
         },
         WorkbookCfKind::IconSet { set, points, reverse, show_value } => {
             if points.len() < 2 {
@@ -265,7 +266,7 @@ pub(super) fn run_plan(rule: &Prepared, grid: &dyn CfGrid) -> Vec<((u32, u32), E
                 .map(|(cell, v)| (cell, Effect::Scale(hex_string(interpolate(v, &stops, colors)))))
                 .collect()
         }
-        Plan::DataBar { min, max, color, show_value } => {
+        Plan::DataBar { min, max, color, show_value, options } => {
             let nums = numeric_cells(grid, &rule.cells);
             let sorted = sorted_values(&nums);
             let (Some(lo), Some(hi)) = (cut_value(min, &sorted, rule.anchor, grid), cut_value(max, &sorted, rule.anchor, grid))
@@ -274,8 +275,24 @@ pub(super) fn run_plan(rule: &Prepared, grid: &dyn CfGrid) -> Vec<((u32, u32), E
             };
             nums.into_iter()
                 .map(|(cell, v)| {
-                    let fraction = if hi > lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.5 };
-                    (cell, Effect::Bar(DataBarMark { fraction, color: color.clone(), show_value: *show_value }))
+                    let default_options = WorkbookDataBarOptions::default();
+                    let options = options.as_ref().unwrap_or(&default_options);
+                    let normalized = if hi > lo { ((v - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 0.5 };
+                    let axis = match options.axis {
+                        WorkbookDataBarAxis::NoAxis => None,
+                        WorkbookDataBarAxis::Midpoint => Some(0.5),
+                        WorkbookDataBarAxis::Automatic if hi > lo => Some((-lo / (hi - lo)).clamp(0.0, 1.0)),
+                        WorkbookDataBarAxis::Automatic => Some(if hi < 0.0 { 1.0 } else { 0.0 }),
+                    };
+                    let end = match options.axis {
+                        WorkbookDataBarAxis::Midpoint => 0.5 + 0.5 * (v / lo.abs().max(hi.abs()).max(f64::EPSILON)).clamp(-1.0, 1.0),
+                        _ => normalized,
+                    };
+                    let origin = axis.unwrap_or(0.0);
+                    let negative = v < 0.0;
+                    let color = if negative { options.negative_fill_color.clone().unwrap_or_else(|| color.clone()) } else { color.clone() };
+                    let border_color = if negative { options.negative_border_color.clone().or_else(|| options.border_color.clone()) } else { options.border_color.clone() };
+                    (cell, Effect::Bar(DataBarMark { start: origin.min(end), fraction: (origin - end).abs(), color, show_value: *show_value, gradient: options.gradient, border_color, axis: axis.map(|position| (position, options.axis_color.clone().unwrap_or_else(|| "#000000".into()))) }))
                 })
                 .collect()
         }

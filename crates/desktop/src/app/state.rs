@@ -177,6 +177,7 @@ pub(super) enum PendingAction {
     PathAdd { artifact_id: String, d: String, view_box: String },
     Selection,
     Apply,
+    WorkbookReplace { artifact_id: String },
     /// `kept_legend_items`: legend items the profile left as they were (`figure_profile::ProfileChange`), told on success.
     FigureProfile { artifact_id: String, profile_id: String, dpi: u32, kept_legend_items: Vec<String> },
     PageReorder { token: String },
@@ -198,6 +199,7 @@ pub(super) enum PendingAction {
     OfficeObjects { artifact_id: String, revision: u64 },
     /// One query of 수식 계산 (`artifact.inspect` with `evaluate_step`): kept only while the dialog is on this frame and step.
     EvaluateStep { artifact_id: String, revision: u64, sheet: u32, cell: String, step: u32 },
+    FunctionPreview { artifact_id: String, revision: u64, target: (usize, u32, u32), formula: String, argument: Option<usize> },
     OfficeEdit { artifact_id: String },
     NativeSaveTarget { artifact_id: String, revision: u64 },
     Save { request_id: String, artifact_id: String },
@@ -299,6 +301,7 @@ impl PendingAction {
                 | Self::AgentJob { .. }
                 | Self::Context
                 | Self::Inspect
+                | Self::FunctionPreview { .. }
                 | Self::DesignThemesList { .. }
                 | Self::DesignSystemList
                 | Self::DesignSystemSource { .. }

@@ -57,17 +57,16 @@ pub(super) fn compute(sheets: &dyn Sheets, sheet: u32, args: &[String]) -> Optio
     }
 }
 
-/// The values of one array argument. The inner `Err` is an error result. Reference form (functions 1-13) takes
-/// references only: any other value gives `#VALUE!`, as Excel does.
+/// Functions 1–13 need references. Array-form functions also accept array constants.
 fn sources(sheets: &dyn Sheets, sheet: u32, text: &str, option: u8, reference_form: bool) -> Option<Result<Vec<Value>, Value>> {
+    if reference_form {
+        return match expr::reference_expression(sheets, sheet, text)? {
+            Ok(area) => Some(Ok(area_values(sheets, area, option)?)),
+            Err(error) => Some(Err(error)),
+        };
+    }
     if let Some(area) = expr::reference(sheets, sheet, text) {
         return Some(Ok(area_values(sheets, area, option)?));
-    }
-    if reference_form {
-        if expr::scalar(sheets, sheet, text).is_some() || expr::constant(text).is_some() {
-            return Some(Err(error("#VALUE!")));
-        }
-        return None;
     }
     Some(Ok(expr::constant(text)?))
 }

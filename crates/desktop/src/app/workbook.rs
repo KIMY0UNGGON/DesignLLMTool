@@ -11,6 +11,8 @@ mod pivot;
 pub(super) mod conditional;
 mod validation;
 mod data_tools;
+mod notes;
+mod threaded_comments;
 
 #[cfg(test)]
 mod command_gate_tests;
@@ -486,11 +488,12 @@ impl DesktopApp {
         let id = a.id.clone();
         let revision = a.revision;
         let grid = self.workbook_grids.entry(id.clone()).or_default();
-        let enabled = !grid.has_edits() && grid.confirmed.is_none();
+        let picking = grid.function_dialog.as_ref().and_then(|dialog| dialog.arguments.as_ref()).is_some_and(|arguments| arguments.picking.is_some());
+        let enabled = grid.confirmed.is_none() && (picking || (!grid.has_edits() && grid.function_dialog.is_none()));
         for (index, sheet) in sheets.iter().enumerate().filter(|(_, sheet)| sheet.visible) {
             let selected = grid.sheet == index;
             let response = ui
-                .add_enabled_ui(enabled, |ui| {
+                .add_enabled_ui(enabled && (!picking || sheet.sheet_kind.is_none()), |ui| {
                     if sidebar {
                         widgets::menu_item_verbatim(ui, p, Some("data-sheet"), &sheet.name, selected)
                     } else {
@@ -499,12 +502,12 @@ impl DesktopApp {
                 })
                 .inner;
             if response.clicked() && !selected {
-                grid.choose(index, 1, 1, sheet, revision);
+                if picking { grid.sheet = index; grid.selection = None; } else { grid.choose(index, 1, 1, sheet, revision); }
                 grid.jump = true;
             }
         }
         let add_sheet = ui
-            .add_enabled_ui(enabled, |ui| {
+            .add_enabled_ui(enabled && !picking, |ui| {
                 if sidebar {
                     widgets::labeled_button(ui, p, Some("add"), "시트 추가", false)
                 } else {
@@ -601,7 +604,8 @@ impl DesktopApp {
         let calc_pending = a.native.as_ref().and_then(|n| n.preserved.get(designllm_contracts::WORKBOOK_CALC_KEY)).and_then(|v| v["pending"].as_bool()).unwrap_or(false);
         let zoom = self.view_ref().zoom;
         let grid = self.workbook_grids.entry(id.clone()).or_default();
-        let enabled = !grid.has_edits() && grid.confirmed.is_none();
+        let picking = grid.function_dialog.as_ref().and_then(|dialog| dialog.arguments.as_ref()).is_some_and(|arguments| arguments.picking.is_some());
+        let enabled = grid.confirmed.is_none() && (picking || (!grid.has_edits() && grid.function_dialog.is_none()));
         let mut action: Option<(&str, Value)> = None;
         let mut new_zoom = None;
         let rect = Rect::from_min_max(Pos2::new(ui.max_rect().left(), ui.max_rect().bottom() - 56.0), ui.max_rect().max);
@@ -633,14 +637,17 @@ impl DesktopApp {
                             }
                             continue;
                         }
-                        let response = ui.add_enabled(enabled, egui::Button::selectable(grid.sheet == index, &sheet.name));
+                        let response = ui.add_enabled(enabled && (!picking || sheet.sheet_kind.is_none()), egui::Button::selectable(grid.sheet == index, &sheet.name));
                         if grid.tab_scroll == Some(index) { response.scroll_to_me(Some(egui::Align::Center)); grid.tab_scroll = None; }
-                        if response.clicked() || response.secondary_clicked() {
-                            if grid.sheet != index { grid.choose(index, 1, 1, sheet, revision); grid.jump = true; }
+                        if response.clicked() || (!picking && response.secondary_clicked()) {
+                            if grid.sheet != index {
+                                if picking { grid.sheet = index; grid.selection = None; } else { grid.choose(index, 1, 1, sheet, revision); }
+                                grid.jump = true;
+                            }
                             grid.tab_position = visible.iter().position(|&i| i == index).unwrap_or(0);
                         }
-                        if response.double_clicked() { grid.rename = Some((index, sheet.name.clone(), true)); }
-                        response.context_menu(|ui| {
+                        if !picking && response.double_clicked() { grid.rename = Some((index, sheet.name.clone(), true)); }
+                        if !picking { response.context_menu(|ui| {
                             if ui.button(crate::i18n::tr("삽입")).clicked() { action = Some(("workbook.add_sheet", json!({"sheet": index + 1}))); ui.close(); }
                             let can_remove = sheets.iter().filter(|s| s.visible).count() > 1;
                             if ui.add_enabled(can_remove, egui::Button::new(crate::i18n::tr("삭제"))).clicked() { action = Some(("workbook.delete_sheet", json!({}))); ui.close(); }
@@ -653,11 +660,11 @@ impl DesktopApp {
                                     }
                                 });
                             });
-                        });
+                        }); }
                     }
                 });
             });
-            if ui.add_enabled(enabled, egui::Button::new("+")).on_hover_text(crate::i18n::tr("시트 추가")).clicked() { action = Some(("workbook.add_sheet", json!({}))); }
+            if ui.add_enabled(enabled && !picking, egui::Button::new("+")).on_hover_text(crate::i18n::tr("시트 추가")).clicked() { action = Some(("workbook.add_sheet", json!({}))); }
             let width = (ui.available_width() - 12.0).max(0.0);
             if grid.scroll_max > 0.0 {
                 let (track, response) = ui.allocate_exact_size(egui::vec2(width, 20.0), egui::Sense::click_and_drag());
@@ -723,7 +730,7 @@ impl DesktopApp {
 
     pub(super) fn workbook_live_busy(&self) -> bool {
         self.active.as_ref().and_then(|a| self.workbook_grids.get(&a.id)).is_some_and(|g|
-            g.has_edits() || g.editing || g.dragging || g.rename.is_some() || g.confirmed.is_some())
+            g.has_edits() || g.editing || g.dragging || g.rename.is_some() || g.confirmed.is_some() || g.function_dialog.is_some())
     }
 
     pub(super) fn reveal_live_cells(&mut self, id: &str) {
@@ -766,6 +773,8 @@ impl DesktopApp {
         self.draw_pivot_dialog(ui.ctx());
         self.draw_dv_dialog(ui.ctx());
         self.draw_data_dialogs(ui.ctx());
+        self.draw_note_dialog(ui.ctx());
+        self.draw_thread_dialog(ui.ctx());
         self.dispatch_smart_tag();
         let flashes = self.live.cell_flashes(self.active.as_ref().map_or("", |a| a.id.as_str()));
         self.live.cell_rects.borrow_mut().clear();
@@ -817,6 +826,8 @@ impl DesktopApp {
                 let label = match kind.as_str() { "chartsheet" => "차트 시트", "dialogsheet" => "대화 상자 시트", "macrosheet" => "매크로 시트", _ => "시트" };
                 ui.vertical_centered(|ui| { ui.add_space(48.0); ui.heading(label); ui.label(&ws.name); });
             }
+            // X10: the chart sheet's chart opens its dialog on a double click.
+            charts::chart_dialog(ui.ctx(), ws, grid);
             self.chart_flush();
             return;
         }
@@ -864,7 +875,7 @@ impl DesktopApp {
                 }
             }
             let response = ui.add_enabled(
-                !waiting,
+                !waiting && grid.function_dialog.is_none(),
                 egui::TextEdit::singleline(&mut grid.input).id_salt(("formula-bar", &id)).desired_width(
                     (ui.available_width() - 2.0 * theme::ICON_BUTTON - 3.0 * ui.spacing().item_spacing.x - 8.0)
                         .max(50.0),
@@ -885,11 +896,11 @@ impl DesktopApp {
                     }
                 }
             }
-            if grid.focus {
+            if grid.focus && grid.function_dialog.is_none() {
                 response.request_focus();
                 grid.focus = false;
             }
-            if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
+            if grid.function_dialog.is_none() && response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Tab)) {
                 let forward = !ui.input(|i| i.modifiers.shift);
                 let step =
                     |n: u32, limit| if forward { n.saturating_add(1).min(limit) } else { n.saturating_sub(1).max(1) };
@@ -901,18 +912,18 @@ impl DesktopApp {
                 grid.focus_cell = true;
                 commit = true;
             }
-            if ui.input(|i| i.key_pressed(Key::Escape)) && !waiting {
+            if ui.input(|i| i.key_pressed(Key::Escape)) && !waiting && grid.function_dialog.is_none() {
                 grid.choose(grid.sheet, grid.row, grid.col, ws, revision);
             }
             if ui
-                .add_enabled_ui(grid.has_edits() && !waiting, |ui| widgets::icon_button(ui, p, "check", "적용", false))
+                .add_enabled_ui(grid.has_edits() && !waiting && grid.function_dialog.is_none(), |ui| widgets::icon_button(ui, p, "check", "적용", false))
                 .inner
                 .clicked()
             {
                 commit = true;
             }
             if ui
-                .add_enabled_ui(grid.has_edits() && !waiting, |ui| widgets::icon_button(ui, p, "close", "취소", false))
+                .add_enabled_ui(grid.has_edits() && !waiting && grid.function_dialog.is_none(), |ui| widgets::icon_button(ui, p, "close", "취소", false))
                 .inner
                 .clicked()
             {
@@ -973,7 +984,11 @@ impl DesktopApp {
             let split = &mut grid.x5g.split;
             split.y = [y_axis.offset(top_left.0), y_axis.offset(bottom_right.0)];
             split.x = [x_axis.offset(top_left.1), x_axis.offset(bottom_right.1)];
-            split.active = (0, 0);
+            let active = ws.split_panes.as_ref().and_then(|s| s.active_pane.as_deref());
+            split.active = (
+                usize::from(layout.y > 0.0 && matches!(active, Some("bottomLeft" | "bottomRight"))),
+                usize::from(layout.x > 0.0 && matches!(active, Some("topRight" | "bottomRight"))),
+            );
             split.sheet = Some(grid.sheet);
             split.dirty = false;
         }
@@ -992,18 +1007,11 @@ impl DesktopApp {
                 split::follow(&x_axis, &mut grid.x5g.split.x[col_band], visible_w, col.clamp(1, cols));
                 grid.x5g.split.touch();
             }
-            // The bottom and right bands do not scroll above the split edge.
-            if layout.y > 0.0 {
-                let edge = y_axis.offset(y_axis.at(grid.x5g.split.y[0] + layout.y, rows));
-                grid.x5g.split.y[1] = grid.x5g.split.y[1].max(edge);
-            }
-            if layout.x > 0.0 {
-                let edge = x_axis.offset(x_axis.at(grid.x5g.split.x[0] + layout.x, cols));
-                grid.x5g.split.x[1] = grid.x5g.split.x[1].max(edge);
-            }
+            // Split panes can overlap in sheet coordinates. The bar position does not change their saved origins.
         }
         let mut filter_command: Option<(&'static str, serde_json::Value)> = None;
         let mut fill_command: Option<Operation> = None;
+        let tables = designllm_workbook_render::TableLooks::new(&ws.tables);
         let mut draw_pane = |ui: &mut Ui, grid: &mut GridState, pane: split::Pane| {
             // A pane shows the headings of its band: the top band the column headings, the left band the row headings.
             let (col_headings, row_headings) = if split_on { pane.headings() } else { (true, true) };
@@ -1012,7 +1020,9 @@ impl DesktopApp {
             let pane_id = if split_on { format!("{id}#{}", pane.key()) } else { id.clone() };
             let mut scroll = egui::ScrollArea::both().id_salt(("worksheet", &id, grid.sheet, pane.key())).auto_shrink([false, false]).scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
             if split_on {
-                scroll = scroll.scroll_offset(egui::vec2(grid.x5g.split.x[pane.col], grid.x5g.split.y[pane.row]));
+                ui.shrink_clip_rect(pane.rect);
+                scroll = scroll.min_scrolled_width(0.0).min_scrolled_height(0.0)
+                    .scroll_offset(egui::vec2(grid.x5g.split.x[pane.col], grid.x5g.split.y[pane.row]));
             } else {
                 if std::mem::take(&mut grid.scroll_override) { scroll = scroll.horizontal_scroll_offset(grid.scroll_x); }
                 if std::mem::take(&mut grid.jump) {
@@ -1119,8 +1129,9 @@ impl DesktopApp {
                     let selected = grid.row == r && grid.col == c;
                     let (start, end) = grid.selection_bounds();
                     let in_selection = r <= end.0 && end_r >= start.0 && c <= end.1 && end_c >= start.1;
-                    let fill =
-                        cell.and_then(|v| v.fill.as_deref()).and_then(widgets::parse_hex).unwrap_or(Color32::WHITE);
+                    let table = tables.at(r, c);
+                    let fill = cell.and_then(|v| v.fill.as_deref()).filter(|s| !s.is_empty())
+                        .or(table.fill).and_then(widgets::parse_hex).unwrap_or(Color32::WHITE);
                     let cf = cf_overrides.get(&(r, c));
                     let fill = cf.and_then(conditional::cf_fill).unwrap_or(fill);
                     painter.rect_filled(rect, 0.0, fill);
@@ -1145,9 +1156,14 @@ impl DesktopApp {
                     // 수식 표시 paints a formula cell's formula; every other cell keeps the text it displays.
                     let formula = grid.show_formulas.then(|| cell.filter(|v| v.input.starts_with('=')).map(|v| v.input.as_str())).flatten();
                     let mut label = formula.unwrap_or_else(|| cell.map_or("", |v| v.display.as_str())).to_owned();
-                    let color =
-                        cell.and_then(|v| v.color.as_deref()).and_then(widgets::parse_hex).unwrap_or(Color32::BLACK);
+                    let color = cell.and_then(|v| v.color.as_deref()).filter(|s| !s.is_empty())
+                        .or(table.font_color).and_then(widgets::parse_hex).unwrap_or(Color32::BLACK);
                     let color = cf.and_then(|o| o.font_color.as_deref()).and_then(widgets::parse_hex).unwrap_or(color);
+                    for (edge, y) in [(table.top, rect.top()), (table.bottom, rect.bottom())] {
+                        if let Some(color) = edge.and_then(widgets::parse_hex) {
+                            painter.hline(rect.x_range(), y, Stroke::new(1.0, color));
+                        }
+                    }
                     if let Some(cell) = cell {
                         for (side, a, b) in [("top", rect.left_top(), rect.right_top()), ("bottom", rect.left_bottom(), rect.right_bottom()), ("left", rect.left_top(), rect.left_bottom()), ("right", rect.right_top(), rect.right_bottom())] {
                             if let Some(border) = cell.border.get(side).filter(|v| !v.is_null()) {
@@ -1159,7 +1175,7 @@ impl DesktopApp {
                     }
                     let size = cell.map_or(13.0, |v| if v.font_size > 0.0 { row_pixels(v.font_size) } else { 13.0 });
                     let size = size * zoom;
-                    let font = cell.map_or_else(|| theme::display_font(false, size), |cell| workbook_font(ui, &mut grid.requested_fonts, &cell.font_family, cf.and_then(|o| o.bold).unwrap_or(cell.bold), cf.and_then(|o| o.italic).unwrap_or(cell.italic), size));
+                    let font = cell.map_or_else(|| theme::display_font(false, size), |cell| workbook_font(ui, &mut grid.requested_fonts, &cell.font_family, cf.and_then(|o| o.bold).unwrap_or(cell.bold || table.bold), cf.and_then(|o| o.italic).unwrap_or(cell.italic), size));
                     let actual_face = matches!(&font.family, egui::FontFamily::Name(name) if name.starts_with("workbook:") && !name.ends_with(":true"));
                     let content = rect.shrink2(egui::vec2(6.0, 2.0));
                     let content = if cf.is_some_and(|o| o.icon.is_some()) { Rect::from_min_max(Pos2::new(content.left() + 14.0, content.top()), content.max) } else { content };
@@ -1231,7 +1247,20 @@ impl DesktopApp {
                     if error_flags.get(&(r, c)).is_some_and(|rules| *rules != 0) {
                         error_check::paint_triangle(&painter, rect, error_check::indicator_colour());
                     }
+                    let note = ws.notes.get(&addr);
+                    if note.is_some() {
+                        let corner = rect.right_top();
+                        painter.add(egui::Shape::convex_polygon(vec![corner, corner + egui::vec2(-7.0, 0.0), corner + egui::vec2(0.0, 7.0)], Color32::from_rgb(190, 30, 30), Stroke::NONE));
+                    }
+                    let thread = ws.threads.get(&addr);
+                    if thread.is_some() {
+                        let corner = rect.right_top();
+                        painter.add(egui::Shape::convex_polygon(vec![corner, corner + egui::vec2(-7.0, 0.0), corner + egui::vec2(0.0, 7.0)], Color32::from_rgb(120, 70, 170), Stroke::NONE));
+                    }
                     let response = ui.interact(rect.intersect(clip), ui.make_persistent_id((&pane_id, grid.sheet, r, c, band.pins_row(pane_r), band.pins_col(pane_c))), Sense::click_and_drag());
+                    let response = if let Some(note) = note { response.on_hover_text(format!("{}\n{}", note.author, note.text)) }
+                        else if let Some(thread) = thread { response.on_hover_text(thread.messages.iter().map(|m| format!("{}: {}", m.author, m.text)).collect::<Vec<_>>().join("\n")) }
+                        else { response };
                     for (sheet, (first, last), progress, _label) in flashes.iter().filter(|(s, (first,last), _, _)| {
                         *s == grid.sheet && r <= last.0 && end_r >= first.0 && c <= last.1 && end_c >= first.1
                     }) {
@@ -1251,7 +1280,7 @@ impl DesktopApp {
                     if response.clicked() && !waiting {
                         grid.charts.deselect();
                         if split_on { grid.x5g.split.active = (pane.row, pane.col); }
-                        if grid.x5g.painter.is_some() {
+                        if grid.function_dialog.is_none() && grid.x5g.painter.is_some() {
                             paint_target = Some(((r, c), (r, c)));
                         }
                         requested_grid_focus = true;
@@ -1264,7 +1293,7 @@ impl DesktopApp {
                             response.request_focus();
                         }
                     }
-                    if response.drag_started() && !waiting && !grid.has_edits() {
+                    if response.drag_started() && !waiting && (!grid.has_edits() || grid.function_dialog.as_ref().and_then(|dialog| dialog.arguments.as_ref()).is_some_and(|arguments| arguments.picking.is_some())) {
                         if split_on { grid.x5g.split.active = (pane.row, pane.col); }
                         requested_grid_focus = true;
                         next = Some((grid.sheet, r, c));
@@ -1276,10 +1305,10 @@ impl DesktopApp {
                         let anchor = next_selection.or(grid.selection).map_or((grid.row, grid.col), |v| v.0);
                         next_selection = Some((anchor, (r, c)));
                     }
-                    if grid.fill.is_some() && !waiting && ui.input(|i| i.pointer.primary_down() && i.pointer.interact_pos().is_some_and(|pos| rect.intersect(clip).contains(pos))) {
+                    if grid.function_dialog.is_none() && grid.fill.is_some() && !waiting && ui.input(|i| i.pointer.primary_down() && i.pointer.interact_pos().is_some_and(|pos| rect.intersect(clip).contains(pos))) {
                         if let Some(drag) = grid.fill.as_mut() { drag.hover = Some((r, c)); }
                     }
-                    if !handled_keyboard && response.has_focus() && !waiting && !grid.has_edits() {
+                    if !handled_keyboard && response.has_focus() && !waiting && !grid.has_edits() && grid.function_dialog.is_none() {
                         handled_keyboard = true;
                         clear_contents = ui.input(|i| i.key_pressed(Key::Delete)) && grid.charts.selected.is_none();
                         clipboard_command = ui.input(|i| {
@@ -1432,7 +1461,7 @@ impl DesktopApp {
                 grid.scroll_page = output.inner_rect.width();
             }
             let vertical_max = (output.content_size.y - output.inner_rect.height()).max(0.0);
-            if vertical_max > 0.0 && (!split_on || pane.col == 1) {
+            if vertical_max > 0.0 && pane.rect.right() == area.right() {
                 let rect = Rect::from_min_max(Pos2::new(output.inner_rect.right() - 14.0, output.inner_rect.top()), output.inner_rect.right_bottom());
                 let mut offset = if split_on { grid.x5g.split.y[pane.row] } else { output.state.offset.y };
                 ui.painter().vline(rect.center().x, rect.y_range(), Stroke::new(2.0, p.ink_2));
@@ -1511,7 +1540,11 @@ impl DesktopApp {
             }
         }
         if let Some((s, r, c)) = next {
-            if grid.has_edits() && (s, r, c) != (grid.sheet, grid.row, grid.col) {
+            if grid.function_dialog.as_ref().and_then(|dialog| dialog.arguments.as_ref()).is_some_and(|arguments| arguments.picking.is_some()) {
+                next_selection = Some(next_selection.unwrap_or(((r, c), (r, c))));
+            } else if grid.function_dialog.is_some() {
+                // The function window owns the selected cell until it is confirmed or cancelled.
+            } else if grid.has_edits() && (s, r, c) != (grid.sheet, grid.row, grid.col) {
                 grid.follow = Some((s, r, c));
                 commit = true;
             } else if !grid.has_edits() {
@@ -1525,7 +1558,7 @@ impl DesktopApp {
             if grid.dragging {
                 grid.focus_cell = true;
             }
-            if grid.dragging && grid.x5g.painter.is_some() {
+            if grid.function_dialog.is_none() && grid.dragging && grid.x5g.painter.is_some() {
                 paint_target = Some(grid.selection_bounds());
             }
             grid.dragging = false;
@@ -1602,6 +1635,68 @@ mod layout_tests {
     /// The tab row is the bottom 56 px of the 1280 x 800 test window (34 px tab row above the 22 px status bar). The sidebar
     /// also lists the sheet names, so the tab text is the one below this line.
     const TAB_ROW_TOP: f32 = 800.0 - 56.0;
+
+    #[test]
+    fn split_lower_pane_click_drag_and_paint_use_visible_addresses() {
+        use super::super::test_support::{Host, Window, primary_button};
+        use designllm_contracts::OfficeEdit;
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Split input");
+        let split = OfficeEdit::SetWindowSplit { row: 4, column: 3, x: 3600, y: 1700, view_row: 0, view_column: 0, active: Some("D5".into()), selections: None };
+        host.apply(&id, vec![
+            Operation::SetText { node_id: "1!F5".into(), text: "Target".into() },
+            Operation::SetText { node_id: "1!G7".into(), text: "End".into() },
+            Operation::EditOfficeObject { object_id: "1".into(), edit: split },
+        ], [Intent::Content, Intent::Design].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let board = window.app.board_rect.unwrap();
+        assert_eq!(window.app.workbook_grids[&id].x5g.split.active, (1, 1));
+        // The same cell can be visible twice. Click the centre of the lower copy.
+        let pos = |label: &str| window.shapes.iter().filter_map(|s| {
+            let egui::epaint::Shape::Text(t) = &s.shape else { return None };
+            let center = t.pos + t.galley.size() * 0.5;
+            (t.galley.text() == label && board.contains(center) && s.clip_rect.contains(center)).then_some(center)
+        }).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap_or_else(|| panic!("missing cell {label}"));
+        let (first, last) = (pos("Target"), pos("End"));
+        window.frame(&mut host, 1.0, vec![egui::Event::PointerMoved(first)]);
+        window.click(&mut host, 1.0, first, false);
+        let grid = &window.app.workbook_grids[&id];
+        assert_eq!((grid.row, grid.col), (5, 6));
+        assert_eq!(grid.x5g.split.active, (1, 1));
+        window.app.paint_arm(&json!({})).unwrap();
+        let mark = window.calls.len();
+        window.frame(&mut host, 1.0, vec![egui::Event::PointerMoved(first), primary_button(first, true)]);
+        window.frame(&mut host, 1.0, vec![egui::Event::PointerMoved(last)]);
+        window.frame(&mut host, 1.0, vec![primary_button(last, false)]);
+        assert!(window.calls[mark..].iter().any(|(method, args, _)| {
+            let edit = &args["operations"][0]["edit"];
+            method == "changes.apply" && edit["action"] == "paint_formats" && edit["from"] == "F5:F5" && edit["to"] == "F5:G7"
+        }), "{:?}", &window.calls[mark..]);
+    }
+
+    #[test]
+    fn grid_shows_the_same_table_banding_as_print() {
+        use super::super::test_support::{Host, Window};
+        use designllm_contracts::OfficeEdit;
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Table bands");
+        let edit = OfficeEdit::CreateTable { range: "A1:B4".into(), name: Some("Orders".into()), header: true, style: Some("TableStyleMedium2".into()) };
+        host.apply(&id, vec![
+            Operation::SetText { node_id: "1!A1".into(), text: "Order".into() },
+            Operation::SetText { node_id: "1!B1".into(), text: "Units".into() },
+            Operation::SetText { node_id: "1!B2".into(), text: "2".into() },
+            Operation::EditOfficeObject { object_id: "1".into(), edit },
+        ], [Intent::Content, Intent::Data, Intent::Design].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let spec = designllm_workbook_render::builtin("TableStyleMedium2").unwrap();
+        for fill in [spec.header_fill, spec.band1_fill].into_iter().flatten() {
+            let expected = widgets::parse_hex(fill).unwrap();
+            assert!(window.shapes.iter().any(|s| matches!(&s.shape, egui::epaint::Shape::Rect(rect)
+                if rect.fill == expected && window.app.board_rect.unwrap().contains(rect.rect.center()))), "missing table colour {fill}");
+        }
+    }
 
     #[test]
     fn add_tab_follows_last_tab_and_scrollbar_shares_its_row() {

@@ -248,7 +248,7 @@ impl DesktopApp {
             .text_range
             .as_ref()
             .and_then(|range| find_paragraph(artifact, &range.paragraph_id))
-            .map(|paragraph| (paragraph.id.clone(), paragraph_text(paragraph)));
+            .map(|paragraph| (paragraph.id.clone(), paragraph_text(&paragraph)));
         // Re-applying the window's own selection is not a choice of the user: `user_selection` keeps what the user chose.
         let mut restored = NotUserChoice::enter(self, true);
         if nodes.len() > 1 {
@@ -282,6 +282,7 @@ impl DesktopApp {
             self.ui.user_selection = artifact.map(|artifact| (view_id, artifact, node_ids));
         }
         self.covered_table_text_selection = None;
+        self.select_all_pending = false;
         self.selection_generation = self.selection_generation.saturating_add(1);
         if self.pending_image_replacement.as_ref().is_some_and(|pending| pending.stage == ImageReplacementStage::Importing) {
             self.pending_image_replacement = None;

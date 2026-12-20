@@ -181,6 +181,7 @@ fn style_copy_patch(style: &Style) -> StylePatch {
         baseline: style.baseline,
         stroke_start: style.stroke_start,
         stroke_end: style.stroke_end,
+        east_asia_family: None,
         clear,
     }
 }
@@ -350,6 +351,10 @@ impl DesktopApp {
     /// Keyboard shortcuts of the registry. A bare letter does nothing while a text field has the
     /// keyboard, so that typing never triggers a tool.
     pub(super) fn handle_shortcuts(&mut self, ctx: &Context) {
+        // The text a DOCX 복사 or 잘라내기 took goes to the system clipboard (commands run without the frame's context).
+        if let Some(text) = self.doc_clipboard_out.take() {
+            ctx.copy_text(text);
+        }
         // The lost-host notice covers the window, and a dialog that takes keys takes them first (68d): no shortcut runs behind
         // either.
         if self.host_lost() || self.key_dialog_open() {
@@ -445,7 +450,18 @@ impl DesktopApp {
         if ids.is_empty() {
             return Err("지울 대상을 고르세요".into());
         }
+        // Selected paragraphs are deleted as the Delete key deletes them (`story_delete_change`), not removed whole.
+        if self.story_selected() {
+            return self.story_delete_change().map(|_| ids);
+        }
         Ok(ids)
+    }
+
+    /// The change `edit.delete` makes over a selection of paragraphs of a Word document: the Delete key's (388, 396).
+    pub(super) fn story_delete_change(&self) -> Result<Option<(Vec<Operation>, super::story_range::StoryPoint)>, String> {
+        let Some(range) = self.story_range() else { return Ok(None) };
+        let Some(designllm_contracts::ArtifactBody::Flow(document)) = self.artifact.as_ref().map(|artifact| &artifact.body) else { return Ok(None) };
+        super::story_range::range_change(document, &range.anchor, &range.focus, &super::story_range::RangeEdit::Delete, self.tracks_changes()).map(Some)
     }
 
     /// The one picture `props.image_fit` acts on (the checks of the run). The UI channel lists the command from the same check.
@@ -884,8 +900,12 @@ impl DesktopApp {
                 if tab == super::ribbon::Tab::Insert && self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::WebCode) {
                     return Err("웹 코드에는 삽입 탭이 없습니다".into());
                 }
-                if tab == super::ribbon::Tab::PageLayout && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
-                    return Err("통합 문서에만 페이지 레이아웃 탭이 있습니다".into());
+                let word = self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Docx);
+                if tab == super::ribbon::Tab::PageLayout && !word && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                    return Err("통합 문서와 Word 문서에만 레이아웃 탭이 있습니다".into());
+                }
+                if matches!(tab, super::ribbon::Tab::Design | super::ribbon::Tab::References) && !word {
+                    return Err("Word 문서에만 디자인 탭과 참조 탭이 있습니다".into());
                 }
                 if tab == super::ribbon::Tab::Formulas && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
                     return Err("통합 문서에만 수식 탭이 있습니다".into());
@@ -893,8 +913,8 @@ impl DesktopApp {
                 if tab == super::ribbon::Tab::Data && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
                     return Err("통합 문서에만 데이터 탭이 있습니다".into());
                 }
-                if tab == super::ribbon::Tab::Review && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
-                    return Err("통합 문서에만 검토 탭이 있습니다".into());
+                if tab == super::ribbon::Tab::Review && !word && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
+                    return Err("통합 문서와 Word 문서에만 검토 탭이 있습니다".into());
                 }
                 let view = self.view();
                 view.ribbon_tab = tab;
@@ -1081,6 +1101,13 @@ impl DesktopApp {
             }
             // Node operations.
             "edit.delete" => {
+                // Over paragraphs of a Word document (a selection across them, or 모두 선택) the menu deletes as the Delete key
+                // does (records 388, 396).
+                if let Some((operations, _)) = self.story_delete_change()? {
+                    self.select_clear();
+                    let intents: Vec<Intent> = super::kind_commands::intents_of(&operations).into_iter().collect();
+                    return self.change(operations, &intents);
+                }
                 let ids = self.delete_targets()?;
                 let operations = ids.into_iter().map(|node_id| Operation::RemoveNode { node_id }).collect();
                 self.select_clear();

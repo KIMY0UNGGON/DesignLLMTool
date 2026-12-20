@@ -1088,6 +1088,7 @@ impl<'a> Canvas<'a> {
             primitives: self.prims,
             source_map,
             node_transforms: Vec::new(),
+            node_clips: Vec::new(),
         };
         Ok(Built { page, metadata, diagnostics: self.diags, font_fingerprint })
     }

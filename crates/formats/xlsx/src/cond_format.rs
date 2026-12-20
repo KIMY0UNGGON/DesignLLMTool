@@ -35,7 +35,19 @@ pub(crate) fn view(sheet: &[u8], styles: &[u8]) -> DltResult<Vec<WorkbookConditi
     let mut blocks = Vec::new();
     for block in doc.root_element().children().filter(|n| n.has_tag_name((MAIN, "conditionalFormatting"))) {
         let ranges: Vec<String> = block.attribute("sqref").unwrap_or("").split_whitespace().map(str::to_owned).collect();
-        let rules: Vec<WorkbookCfRule> = block.children().filter(|n| n.has_tag_name((MAIN, "cfRule"))).filter_map(|n| read_rule(n, &dxfs)).collect();
+        let rules: Vec<WorkbookCfRule> = block.children().filter(|n| n.has_tag_name((MAIN, "cfRule"))).filter_map(|n| {
+            let mut rule = read_rule(n, &dxfs)?;
+            if let WorkbookCfKind::DataBar { options, .. } = &mut rule.kind {
+                if let Some(guid) = data_bar_guid_of(n) {
+                    *options = x14_entries(doc.root_element()).into_iter().find_map(|entry| {
+                        entry.children().find(|r| r.has_tag_name((X14, "cfRule")) && r.attribute("id") == Some(guid.as_str()))
+                            .and_then(|r| r.children().find(|bar| bar.has_tag_name((X14, "dataBar"))))
+                            .map(cond_x14::read_options)
+                    });
+                }
+            }
+            Some(rule)
+        }).collect();
         if !rules.is_empty() {
             blocks.push(WorkbookConditionalFormat { ranges, rules });
         }
@@ -173,7 +185,13 @@ pub(crate) fn apply(sheet: &[u8], styles: &[u8], edit: &OfficeEdit) -> DltResult
         }
         _ => return Err(invalid("not a conditional-format edit")),
     }
-    let work = sync_x14(&work)?;
+    let mut work = sync_x14(&work)?;
+    let supplied = match edit {
+        OfficeEdit::AddConditionalFormat { rule: WorkbookCfRule { kind: WorkbookCfKind::DataBar { options: Some(options), .. }, .. }, .. } => Some((max_priority(&work)?, options)),
+        OfficeEdit::EditConditionalFormat { priority, rule: WorkbookCfRule { kind: WorkbookCfKind::DataBar { options: Some(options), .. }, .. }, .. } => Some((*priority, options)),
+        _ => None,
+    };
+    if let Some((priority, options)) = supplied { work = set_data_bar_options(&work, priority, options)?; }
     Ok((work, styles))
 }
 
@@ -400,6 +418,7 @@ fn read_rule(node: Node, dxfs: &[WorkbookDxf]) -> Option<WorkbookCfRule> {
                 max: points.get(1)?.clone(),
                 color: colour_of(bar)?,
                 show_value: bar.attribute("showValue") != Some("0"),
+                options: None,
             }
         }
         "iconSet" => {
@@ -493,7 +512,7 @@ fn rule_xml(rule: &WorkbookCfRule, priority: u32, anchor: &str, dxf: Option<usiz
             let colours: String = colors.iter().map(|c| Ok(format!(r#"<color rgb="{}"/>"#, argb_of_hex(c)?))).collect::<DltResult<_>>()?;
             format!(r#"<cfRule type="colorScale" priority="{p}"><colorScale>{}{colours}</colorScale></cfRule>"#, cfvo_elements(points)?)
         }
-        WorkbookCfKind::DataBar { min, max, color, show_value } => {
+        WorkbookCfKind::DataBar { min, max, color, show_value, .. } => {
             let guid = guid.ok_or_else(|| invalid("a data bar needs its x14 GUID"))?;
             format!(
                 r#"<cfRule type="dataBar" priority="{p}"><dataBar{}>{}<color rgb="{}"/></dataBar><extLst><ext uri="{DATA_BAR_RULE_EXT}" xmlns:x14="{X14}"><x14:id>{guid}</x14:id></ext></extLst></cfRule>"#,
@@ -646,7 +665,7 @@ fn set_data_bar_options(sheet: &[u8], priority: u32, options: &WorkbookDataBarOp
 }
 
 /// The Excel 2010 options of the data bar with the sheet priority `priority`, read from its x14 entry. `None` when that rule is not a data bar.
-/// Test-only: the typed view (`WorkbookCfKind::DataBar`) has no field for the options, so no product path reads them yet.
+/// A separate lookup used by the XML round-trip tests.
 #[cfg(test)]
 pub(crate) fn data_bar_options(sheet: &[u8], priority: u32) -> DltResult<Option<WorkbookDataBarOptions>> {
     let found = find_rule(sheet, priority)?;
@@ -943,7 +962,7 @@ mod tests {
         let rule = WorkbookCfRule {
             priority: 0,
             stop_if_true: false,
-            kind: WorkbookCfKind::DataBar { min: WorkbookCfPoint { kind: "min".into(), value: String::new() }, max: WorkbookCfPoint { kind: "max".into(), value: String::new() }, color: "#638EC6".into(), show_value: true },
+            kind: WorkbookCfKind::DataBar { min: WorkbookCfPoint { kind: "min".into(), value: String::new() }, max: WorkbookCfPoint { kind: "max".into(), value: String::new() }, color: "#638EC6".into(), show_value: true, options: None },
             format: None,
         };
         let (sheet, _) = add(SHEET.as_bytes(), STYLES.as_bytes(), "A2:A21", rule.clone());
@@ -954,7 +973,10 @@ mod tests {
         assert!(out.contains(r#"<xm:sqref>A2:A21</xm:sqref>"#));
         // The read path gives the rule back.
         let blocks = view(sheet.as_slice(), STYLES.as_bytes()).unwrap();
-        assert_eq!(blocks[0].rules[0].kind, rule.kind);
+        let mut expected = rule.kind;
+        let WorkbookCfKind::DataBar { options, .. } = &mut expected else { panic!("not a data bar") };
+        *options = Some(WorkbookDataBarOptions::default());
+        assert_eq!(blocks[0].rules[0].kind, expected);
         // Deleting the rule removes its x14 entry as well.
         let (sheet, _) = apply(&sheet, STYLES.as_bytes(), &OfficeEdit::DeleteConditionalFormat { priority: 1 }).unwrap();
         assert!(!text(&sheet).contains("x14:conditionalFormatting"));

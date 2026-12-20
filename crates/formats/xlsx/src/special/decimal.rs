@@ -1,8 +1,9 @@
 //! Decimal rounding with Excel's rules, used by DOLLAR and ROUND.
 //!
-//! Excel keeps 15 significant digits of the stored value, cutting the rest, and then rounds half away from zero.
-//! Both steps work on the exact decimal expansion of the binary value, so `999.995` rounded to 2 places is
-//! `1000.00`, and `1234.567` rounded to 15 places is `1234.567000000000000`.
+//! Excel rounds the stored value to 15 significant digits, and then rounds that half away from zero. Both steps work on
+//! the exact decimal expansion of the binary value. `2.675` is stored as `2.67499999999999982…`, which is
+//! `2.67500000000000` at 15 digits, so it rounds to `2.68` as in Excel; `1234.567` rounded to 15 places is
+//! `1234.567000000000000`. The worksheet handles the 15-digit limit on newly typed literals separately.
 
 /// `|value|` rounded to `places` decimal places. The result is `digits × 10^-places`.
 #[derive(Debug, PartialEq)]
@@ -26,7 +27,9 @@ pub(super) fn round(value: f64, places: i64) -> Option<Rounded> {
     let (mantissa, exponent) = expansion.split_once('e')?;
     let exponent: i64 = exponent.parse().ok()?;
     let all: Vec<u64> = mantissa.bytes().filter(u8::is_ascii_digit).map(|b| u64::from(b - b'0')).collect();
-    let significant = all[..15].iter().fold(0u64, |acc, digit| acc * 10 + digit);
+    // 15 significant digits, rounded half away from zero at the 16th. A carry can give 10^15, which is still
+    // `significant × 10^(exponent - 14)`.
+    let significant = all[..15].iter().fold(0u64, |acc, digit| acc * 10 + digit) + u64::from(all[15] >= 5);
     // The 15th kept digit has the power of ten `exponent - 14`. Rounding to `places` drops `drop` digits from it.
     let drop = -(exponent - 14 + places);
     let digits = if drop <= 0 {
@@ -86,6 +89,54 @@ mod tests {
         assert_eq!(digits(1234.5, -2), "12");
         assert_eq!(digits(1234.5, -4), "0");
         assert_eq!(digits(0.0, 3), "0");
+    }
+
+    /// `raw × 10^-scale` as decimal text, e.g. `decimal_text(2675, 3)` is `"2.675"`.
+    fn decimal_text(raw: u64, scale: u32) -> String {
+        let digits = format!("{raw:0>width$}", width = scale as usize + 1);
+        let (integer, fraction) = digits.split_at(digits.len() - scale as usize);
+        if fraction.is_empty() { integer.to_owned() } else { format!("{integer}.{fraction}") }
+    }
+
+    /// Typed decimals whose binary value sits just below or above a tie round as their decimal text does.
+    #[test]
+    fn decimal_ties_round_half_away_from_zero() {
+        for places in 0..=6u32 {
+            let samples = (0..2_000u64).chain((0..200u64).map(|n| n * 7_919 + 1_000_003));
+            for kept in samples {
+                let raw = kept * 10 + 5;
+                let text = decimal_text(raw, places + 1);
+                if text.len() > 16 {
+                    continue;
+                }
+                let value: f64 = text.parse().unwrap();
+                let expected = (kept + 1).to_string();
+                assert_eq!(digits(value, i64::from(places)), expected, "{text} to {places}");
+                let negative = round(-value, i64::from(places)).unwrap();
+                assert!(negative.negative, "-{text}");
+                assert_eq!(negative.digits, expected, "-{text} to {places}");
+            }
+        }
+    }
+
+    /// Values typed just below a tie keep rounding down, so the 15-digit step does not round them up.
+    #[test]
+    fn values_below_a_tie_still_round_down() {
+        for kept in (0..3_000u64).map(|n| n * 37 + 1) {
+            // `kept`, then 4 and nines up to 15 significant digits: the largest typed value below the tie.
+            let nines = 14 - kept.to_string().len();
+            let below = format!("{}4{}", decimal_text(kept, 2), "9".repeat(nines));
+            let value: f64 = below.parse().unwrap();
+            assert_eq!(digits(value, 2), kept.to_string(), "{below}");
+            assert_eq!(digits(-value, 2), kept.to_string(), "-{below}");
+        }
+    }
+
+    #[test]
+    fn fifteen_digit_rounding_carries_into_a_new_digit() {
+        let parse = |text: &str| text.parse::<f64>().unwrap();
+        assert_eq!(digits(parse("9.999999999999999"), 2), "1000");
+        assert_eq!(digits(parse("0.9999999999999999"), 15), "1000000000000000");
     }
 
     #[test]

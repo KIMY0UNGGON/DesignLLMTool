@@ -188,9 +188,10 @@ pub fn validate_edit_text(text: &str) -> DltResult<()> {
     Ok(())
 }
 
-/// Mandatory line break graphemes inside a paragraph.
+/// Mandatory line break graphemes inside a paragraph. U+000E is a column break (Word's own character for one): the text after it
+/// starts the next column (`layout::Unit::column_break_after`).
 pub fn is_forced_break(grapheme: &str) -> bool {
-    matches!(grapheme, "\n" | "\r\n" | "\r" | "\u{000B}" | "\u{000C}" | "\u{0085}" | "\u{2028}" | "\u{2029}")
+    matches!(grapheme, "\n" | "\r\n" | "\r" | "\u{000B}" | "\u{000C}" | "\u{000E}" | "\u{0085}" | "\u{2028}" | "\u{2029}")
 }
 
 #[cfg(test)]

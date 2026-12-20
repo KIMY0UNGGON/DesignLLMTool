@@ -451,7 +451,7 @@ fn parse(text: &str) -> Result<Tree, String> {
 }
 
 /// Whether a node is a step. `empty` marks the cell references whose cell is empty.
-fn is_step(tree: &Tree, empty: &[bool], n: usize) -> bool {
+fn is_step(tree: &Tree, empty: &[bool], enterable: &[bool], n: usize) -> bool {
     let top = tree.parent[n].is_none();
     // The nearest ancestor that is not a parenthesis, and whether it takes this node's value as an operand.
     let mut up = tree.parent[n];
@@ -463,26 +463,27 @@ fn is_step(tree: &Tree, empty: &[bool], n: usize) -> bool {
         Some(i) => matches!(tree.nodes[i].kind, Kind::Unary | Kind::Percent | Kind::Binary),
     };
     match tree.nodes[n].kind {
-        Kind::Literal | Kind::Range => false,
+        Kind::Literal => false,
+        Kind::Range => !operand && enterable[n],
         Kind::Paren => top,
-        Kind::Cell => operand && (top || !empty[n]),
+        Kind::Cell => (operand && (top || !empty[n])) || (!operand && enterable[n]),
         Kind::Name => operand,
         Kind::Unary | Kind::Percent | Kind::Binary | Kind::Func => true,
     }
 }
 
 /// The steps in evaluation order: operands first, the root last.
-fn steps(tree: &Tree, empty: &[bool]) -> Vec<usize> {
-    fn visit(tree: &Tree, empty: &[bool], n: usize, out: &mut Vec<usize>) {
+fn steps(tree: &Tree, empty: &[bool], enterable: &[bool]) -> Vec<usize> {
+    fn visit(tree: &Tree, empty: &[bool], enterable: &[bool], n: usize, out: &mut Vec<usize>) {
         for &c in &tree.nodes[n].children {
-            visit(tree, empty, c, out);
+            visit(tree, empty, enterable, c, out);
         }
-        if is_step(tree, empty, n) {
+        if is_step(tree, empty, enterable, n) {
             out.push(n);
         }
     }
     let mut out = Vec::new();
-    visit(tree, empty, tree.root, &mut out);
+    visit(tree, empty, enterable, tree.root, &mut out);
     out
 }
 
@@ -537,23 +538,58 @@ fn sheet_index(model: &Model<'_>, name: &str) -> Option<u32> {
     model.workbook.worksheets.iter().position(|w| w.get_name().eq_ignore_ascii_case(name)).map(|i| i as u32)
 }
 
+/// Finds the formulas in a plain A1 range without expanding the range's empty cells.
+fn range_formulas(model: &Model<'_>, cells: &[(u32, i32, i32)], current_sheet: u32, text: &str) -> Option<Vec<(u32, i32, i32)>> {
+    let (sheet, text) = match text.rsplit_once('!') {
+        Some((name, range)) => {
+            let name = name.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).unwrap_or(name).replace("''", "'");
+            (sheet_index(model, &name)?, range)
+        }
+        None => (current_sheet, text),
+    };
+    let (left, right) = text.split_once(':')?;
+    let (r1, c1, r2, c2) = match (part(left)?, part(right)?) {
+        (Part::Cell(r1, c1), Part::Cell(r2, c2)) => (r1, c1, r2, c2),
+        (Part::Row(r1), Part::Row(r2)) => (r1, 1, r2, MAX_COLUMNS),
+        (Part::Column(c1), Part::Column(c2)) => (1, c1, MAX_ROWS, c2),
+        _ => return None,
+    };
+    let mut found: Vec<_> = cells.iter().copied()
+        .filter(|(s, r, c)| *s == sheet && (r1.min(r2)..=r1.max(r2)).contains(r) && (c1.min(c2)..=c1.max(c2)).contains(c))
+        .collect();
+    found.sort_unstable();
+    Some(found)
+}
+
+fn function_argument(tree: &Tree, n: usize) -> bool {
+    let mut parent = tree.parent[n];
+    while let Some(i) = parent.filter(|&i| tree.nodes[i].kind == Kind::Paren) {
+        parent = tree.parent[i];
+    }
+    parent.is_some_and(|i| tree.nodes[i].kind == Kind::Func)
+}
+
 /// Answers one query of 수식 계산 on `request.cell`. The model is a throwaway copy: its formula cell is overwritten.
-pub(crate) fn step(model: &mut Model<'_>, request: &WorkbookEvaluateStep) -> DltResult<WorkbookEvaluateStepResult> {
+pub(crate) fn step(model: &mut Model<'_>, request: &WorkbookEvaluateStep, input: Option<&str>) -> DltResult<WorkbookEvaluateStepResult> {
     let sheet = request
         .sheet
         .checked_sub(1)
         .filter(|&s| (s as usize) < model.workbook.worksheets.len())
         .ok_or_else(|| invalid(format!("unknown sheet {}", request.sheet)))?;
     let (row, column) = parse_a1(&request.cell).ok_or_else(|| invalid(format!("invalid cell {}", request.cell)))?;
-    let formula = model
-        .get_cell_formula(sheet, row, column)
-        .map_err(invalid)?
-        .ok_or_else(|| invalid(format!("{} has no formula", request.cell)))?;
+    let formula = match input {
+        Some(input) => input.to_owned(),
+        None => model.get_cell_formula(sheet, row, column).map_err(invalid)?.ok_or_else(|| invalid(format!("{} has no formula", request.cell)))?,
+    };
     let formula = formula.strip_prefix('=').unwrap_or(&formula).to_string();
     let tree = parse(&formula).map_err(invalid)?;
 
     let mut targets: Vec<Option<(u32, i32, i32)>> = vec![None; tree.nodes.len()];
+    let mut range_targets = vec![Vec::new(); tree.nodes.len()];
     let mut empty = vec![false; tree.nodes.len()];
+    let formula_cells = tree.nodes.iter().enumerate().any(|(n, node)| node.kind == Kind::Range && function_argument(&tree, n)).then(|| {
+        model.get_all_cells().into_iter().filter_map(|p| model.get_cell_formula(p.index, p.row, p.column).ok().flatten().map(|_| (p.index, p.row, p.column))).collect::<Vec<_>>()
+    });
     for (n, node) in tree.nodes.iter().enumerate() {
         if let Some(target) = &node.target {
             let s = match &target.sheet {
@@ -562,15 +598,27 @@ pub(crate) fn step(model: &mut Model<'_>, request: &WorkbookEvaluateStep) -> Dlt
             };
             targets[n] = Some((s, target.row, target.column));
             empty[n] = matches!(model.get_cell_value_by_index(s, target.row, target.column), Ok(CellValue::None));
+        } else if node.kind == Kind::Range && function_argument(&tree, n) {
+            range_targets[n] = range_formulas(model, formula_cells.as_deref().unwrap_or(&[]), sheet, &formula[node.start..node.end]).unwrap_or_default();
         }
     }
-    let steps = steps(&tree, &empty);
+    let enterable: Vec<_> = targets.iter().enumerate().map(|(n, target)| !range_targets[n].is_empty() || target.is_some_and(|(s, r, c)| model.get_cell_formula(s, r, c).ok().flatten().is_some())).collect();
+    let steps: Vec<_> = steps(&tree, &empty, &enterable).into_iter().flat_map(|n| {
+        if tree.nodes[n].kind == Kind::Range {
+            range_targets[n].iter().copied().map(|target| (n, Some(target))).collect::<Vec<_>>()
+        } else {
+            vec![(n, targets[n])]
+        }
+    }).collect();
     let done = (request.step as usize).min(steps.len());
 
     let mut replaced: Vec<(usize, usize, String)> = Vec::new();
     let mut last = None;
-    for &n in &steps[..done] {
+    for &(n, _) in &steps[..done] {
         let node = &tree.nodes[n];
+        if matches!(node.kind, Kind::Cell | Kind::Range) && function_argument(&tree, n) {
+            continue;
+        }
         let operand = tree.parent[n].is_some();
         let value = match targets[n] {
             Some((s, r, c)) if node.kind == Kind::Cell => literal(model, s, r, c, operand)?,
@@ -578,6 +626,10 @@ pub(crate) fn step(model: &mut Model<'_>, request: &WorkbookEvaluateStep) -> Dlt
                 let text = render(&formula, node.start, node.end, &replaced);
                 model.set_user_input(sheet, row, column, format!("={text}")).map_err(invalid)?;
                 model.evaluate();
+                let upper = text.to_ascii_uppercase();
+                if (upper.contains("AGGREGATE(") || upper.contains("DOLLAR(")) && !crate::special::apply(model) {
+                    return Err(invalid("formula evaluation did not converge"));
+                }
                 literal(model, sheet, row, column, operand)?
             }
         };
@@ -586,13 +638,13 @@ pub(crate) fn step(model: &mut Model<'_>, request: &WorkbookEvaluateStep) -> Dlt
     }
 
     let next = steps.get(done).copied();
-    let underline = next.map(|n| WorkbookTextSpan {
+    let underline = next.map(|(n, _)| WorkbookTextSpan {
         start: 1 + shifted(tree.nodes[n].start, &replaced),
         end: 1 + shifted(tree.nodes[n].end, &replaced),
     });
     let mut enter = None;
-    if let Some(n) = next {
-        if let Some((s, r, c)) = targets[n] {
+    if let Some((_, target)) = next {
+        if let Some((s, r, c)) = target {
             if model.get_cell_formula(s, r, c).map_err(invalid)?.is_some() {
                 enter = Some(WorkbookEvaluateTarget { sheet: s + 1, cell: a1(r, c) });
             }
@@ -656,7 +708,7 @@ mod tests {
     }
 
     fn step_of(model: &mut Model<'_>, cell: &str, step: u32) -> DltResult<WorkbookEvaluateStepResult> {
-        super::step(model, &WorkbookEvaluateStep { sheet: 1, cell: cell.into(), step })
+        super::step(model, &WorkbookEvaluateStep { sheet: 1, cell: cell.into(), step, formula: None }, None)
     }
 
     /// Runs every step and returns the formula text after each one, the underlined text, and the final value.
@@ -741,6 +793,42 @@ mod tests {
         assert_eq!(first.enter, Some(WorkbookEvaluateTarget { sheet: 1, cell: "B1".into() }));
         let (_, _, value) = walk(&[("A1", "2"), ("B1", "=A1+1"), ("C1", "=B1*2")], "C1");
         assert_eq!(value, "6");
+    }
+
+    #[test]
+    fn a_formula_reference_in_a_function_can_be_entered_without_changing_its_meaning() {
+        let cells = [("A1", "=\"text\""), ("B1", "=SUM(A1)")];
+        let first = query(&cells, "B1", 0);
+        let span = first.underline.unwrap();
+        assert_eq!(&first.formula[span.start..span.end], "A1");
+        assert_eq!(first.enter, Some(WorkbookEvaluateTarget { sheet: 1, cell: "A1".into() }));
+        let second = query(&cells, "B1", 1);
+        assert_eq!(second.formula, "=SUM(A1)");
+        assert_eq!(query(&cells, "B1", second.steps).value.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn a_formula_inside_a_function_range_can_be_entered() {
+        let cells = [("A1", "1"), ("A2", "=2+1"), ("A3", "=2*2"), ("B1", "=SUM(A1:A3)")];
+        let first = query(&cells, "B1", 0);
+        let span = first.underline.unwrap();
+        assert_eq!(&first.formula[span.start..span.end], "A1:A3");
+        assert_eq!(first.enter, Some(WorkbookEvaluateTarget { sheet: 1, cell: "A2".into() }));
+        let second = query(&cells, "B1", 1);
+        assert_eq!(second.formula, "=SUM(A1:A3)");
+        assert_eq!(second.enter, Some(WorkbookEvaluateTarget { sheet: 1, cell: "A3".into() }));
+        assert_eq!(query(&cells, "B1", first.steps).value.as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn a_quoted_sheet_range_targets_the_right_sheet() {
+        let mut model = book(&[("A1", "=2+3"), ("A2", "1")]);
+        model.rename_sheet("Sheet1", "Data Q").unwrap();
+        let sheet = model.new_sheet().1;
+        model.set_user_input(sheet, 1, 2, "=SUM('Data Q'!A1:A2)".into()).unwrap();
+        model.evaluate();
+        let result = super::step(&mut model, &WorkbookEvaluateStep { sheet: sheet + 1, cell: "B1".into(), step: 0, formula: None }, None).unwrap();
+        assert_eq!(result.enter, Some(WorkbookEvaluateTarget { sheet: 1, cell: "A1".into() }));
     }
 
     #[test]

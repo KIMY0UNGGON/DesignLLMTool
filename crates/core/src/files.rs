@@ -846,7 +846,9 @@ pub(crate) fn export_encoded(engine: &dyn EngineAdapter, artifact: &Artifact, re
                 }
             }
             let scene = designllm_workbook_render::select_pages(&laid_out, request.page_indices.as_deref());
-            return ctx.renderer.encode(&scene, &format, &request.profile, ctx.assets);
+            let mut output = ctx.renderer.encode(&scene, &format, &request.profile, ctx.assets)?;
+            output.diagnostics.extend(engine.validate(artifact, ctx));
+            return Ok(output);
         }
     }
     engine.export(artifact, request, ctx)

@@ -489,7 +489,8 @@ impl DesktopApp {
 
     /// The outlines of a multi-selection, its shared box with handles, and the toolbar above the box.
     pub(super) fn draw_multi_selection(&mut self, ctx: &Context, ui: &mut Ui, palette: &theme::Palette, origin: Pos2, zoom: f32) {
-        if self.selected_nodes.len() < 2 {
+        // Selected paragraphs (모두 선택) are shaded where their text is (`draw_story_selection`), not boxed and moved.
+        if self.selected_nodes.len() < 2 || self.story_selected() {
             return;
         }
         let frames = self.node_frames(origin, zoom);

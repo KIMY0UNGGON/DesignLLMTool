@@ -1032,7 +1032,7 @@ mod tests {
 
     #[test]
     fn render_snapshot_preserves_selected_page_links_and_full_page_coordinates() {
-        let page = RenderPage { id: "p".into(), page_index: 0, size: Size { width: 100, height: 100 }, primitives: vec![], source_map: vec![], node_transforms: Vec::new() };
+        let page = RenderPage { id: "p".into(), page_index: 0, size: Size { width: 100, height: 100 }, primitives: vec![], source_map: vec![], node_transforms: Vec::new(), node_clips: Vec::new() };
         let scene = RenderScene {
             pages: vec![page.clone(), RenderPage { id: "q".into(), page_index: 1, ..page.clone() }],
             font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(),
@@ -1057,7 +1057,7 @@ mod tests {
     #[test]
     fn core_scene_validation_rejects_in_process_invalid_link_urls() {
         let scene = RenderScene {
-            pages: vec![RenderPage { id: "p".into(), page_index: 0, size: Size::a4(), primitives: vec![], source_map: vec![], node_transforms: Vec::new() }],
+            pages: vec![RenderPage { id: "p".into(), page_index: 0, size: Size::a4(), primitives: vec![], source_map: vec![], node_transforms: Vec::new(), node_clips: Vec::new() }],
             font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(),
             links: vec![scene_link("p", "n", Rect { x: 0, y: 0, width: 1, height: 1 }, "javascript:alert(1)")],
         };

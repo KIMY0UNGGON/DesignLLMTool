@@ -37,6 +37,9 @@ pub const CHART_TYPES: [WorkbookChartType; 10] = [
     WorkbookChartType::Scatter,
 ];
 
+/// The types a series of a combination chart takes (X10): they share the chart's one pair of axes.
+pub const COMBINABLE_TYPES: [WorkbookChartType; 3] = [WorkbookChartType::ColumnClustered, WorkbookChartType::Line, WorkbookChartType::Area];
+
 /// The legend positions the dialog offers, with the value each one stores (`None`: no legend).
 const LEGEND_POSITIONS: [(&str, Option<&str>); 5] = [("없음", None), ("위", Some("t")), ("아래", Some("b")), ("왼쪽", Some("l")), ("오른쪽", Some("r"))];
 
@@ -103,6 +106,10 @@ pub struct ChartDraft {
     /// The colour of each series as the dialog shows it, and whether the user changed it.
     colours: Vec<[u8; 3]>,
     changed: Vec<bool>,
+    /// X10: the type each series has of its own; None: it follows the chart's type, also when that changes.
+    series_types: Vec<Option<WorkbookChartType>>,
+    /// X10: the chart is a chart sheet's, so its data range names a worksheet.
+    chart_sheet: bool,
 }
 
 impl ChartDraft {
@@ -126,7 +133,16 @@ impl ChartDraft {
             names: spec.series.iter().enumerate().map(|(i, series)| series.name.clone().unwrap_or_else(|| format!("계열 {}", i + 1))).collect(),
             colours,
             changed: vec![false; spec.series.len()],
+            series_types: spec.series.iter().map(|series| series.chart_type.filter(|own| *own != spec.chart_type)).collect(),
+            chart_sheet: false,
         }
+    }
+
+    /// The type of every series as the spec stores it (X10): None for a series of the chart's type. When the chart's type cannot
+    /// combine, every series takes it.
+    fn series_types_for(&self, chart_type: WorkbookChartType) -> Vec<Option<WorkbookChartType>> {
+        let combinable = COMBINABLE_TYPES.contains(&chart_type);
+        self.series_types.iter().map(|own| own.filter(|own| combinable && *own != chart_type && COMBINABLE_TYPES.contains(own))).collect()
     }
 }
 
@@ -212,8 +228,14 @@ pub fn draw_chart_sheet(ui: &mut Ui, ws: &Worksheet, grid: &mut GridState, revis
     let area = ui.available_rect_before_wrap();
     let scale = (area.width() / natural.x).min(area.height() / natural.y).min(1.0).max(0.0);
     let rect = Rect::from_center_size(area.center(), natural * scale);
-    ui.allocate_rect(area, Sense::hover());
+    let response = ui.allocate_rect(area, Sense::click());
     ui.painter().image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+    // X10: a double click on the chart opens its dialog, as on a worksheet's chart.
+    if response.double_clicked() && response.interact_pointer_pos().is_some_and(|at| rect.contains(at)) {
+        if let Some(WorkbookDrawingKind::Chart { spec: Some(spec), .. }) = ws.drawings.get(index).map(|d| &d.kind) {
+            grid.charts.dialog = Some(ChartDraft { chart_sheet: true, ..ChartDraft::of(sheet, index, spec) });
+        }
+    }
     true
 }
 
@@ -329,9 +351,31 @@ pub fn chart_dialog(ctx: &Context, ws: &Worksheet, grid: &mut GridState) {
             ui.checkbox(&mut draft.data_labels, "");
             ui.end_row();
             ui.label(designllm_desktop_ui::i18n::tr("데이터 범위"));
-            ui.add(egui::TextEdit::singleline(&mut draft.data).hint_text("A1:C7"));
+            // A chart sheet has no cells: its range names the worksheet the data is on.
+            ui.add(egui::TextEdit::singleline(&mut draft.data).hint_text(if draft.chart_sheet { "Data!A1:C7" } else { "A1:C7" }));
             ui.end_row();
         });
+        // X10: a combination chart gives each series its own type (clustered columns, lines and areas on one pair of axes).
+        if COMBINABLE_TYPES.contains(&draft.chart_type) && draft.series_types.len() > 1 {
+            ui.separator();
+            ui.label(designllm_desktop_ui::i18n::tr("계열 차트 종류"));
+            for (i, name) in draft.names.clone().iter().enumerate() {
+                let Some(own) = draft.series_types.get(i).copied() else { continue };
+                let shown = own.filter(|t| COMBINABLE_TYPES.contains(t)).unwrap_or(draft.chart_type);
+                let mut chosen = shown;
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt(("chart-series-type", i)).selected_text(designllm_desktop_ui::i18n::tr(type_name(shown))).show_ui(ui, |ui| {
+                        for chart_type in COMBINABLE_TYPES {
+                            ui.selectable_value(&mut chosen, chart_type, designllm_desktop_ui::i18n::tr(type_name(chart_type)));
+                        }
+                    });
+                    ui.label(name);
+                });
+                if chosen != shown {
+                    draft.series_types[i] = (chosen != draft.chart_type).then_some(chosen);
+                }
+            }
+        }
         if !draft.names.is_empty() {
             ui.separator();
             ui.label(designllm_desktop_ui::i18n::tr("계열 색"));
@@ -362,10 +406,12 @@ pub fn chart_dialog(ctx: &Context, ws: &Worksheet, grid: &mut GridState) {
         edited.y_axis_title = non_empty(&draft.y_title);
         edited.legend = LEGEND_POSITIONS[draft.legend].1.map(str::to_string);
         edited.data_labels = draft.data_labels;
+        let types = draft.series_types_for(draft.chart_type);
         for (i, series) in edited.series.iter_mut().enumerate() {
             if draft.changed.get(i).copied().unwrap_or(false) {
                 series.color = Some(hex_of(draft.colours[i]));
             }
+            series.chart_type = types.get(i).copied().flatten();
         }
         grid.charts.edits.push(OfficeEdit::EditChart { index: draft.drawing as u32, spec: edited });
         let data = draft.data.trim();
@@ -454,8 +500,8 @@ mod tests {
         let spec = WorkbookChartSpec {
             chart_type: WorkbookChartType::Line,
             series: vec![
-                designllm_contracts::WorkbookChartSeries { name_ref: None, name: Some("North".into()), values: "Data!$B$2:$B$5".into(), x_values: None, color: Some("#C00000".into()) },
-                designllm_contracts::WorkbookChartSeries { name_ref: None, name: None, values: "Data!$C$2:$C$5".into(), x_values: None, color: None },
+                designllm_contracts::WorkbookChartSeries { chart_type: None, name_ref: None, name: Some("North".into()), values: "Data!$B$2:$B$5".into(), x_values: None, color: Some("#C00000".into()) },
+                designllm_contracts::WorkbookChartSeries { chart_type: None, name_ref: None, name: None, values: "Data!$C$2:$C$5".into(), x_values: None, color: None },
             ],
             categories: None,
             title: Some("Sales".into()),
@@ -470,5 +516,30 @@ mod tests {
         assert_eq!(draft.colours[1], [0xED, 0x7D, 0x31], "the second series takes the second palette colour");
         assert_eq!(draft.names, vec!["North".to_string(), "계열 2".to_string()]);
         assert_eq!((draft.sheet, draft.drawing), (0, 2));
+    }
+
+    #[test]
+    fn a_series_keeps_its_own_type_only_while_the_chart_can_combine_it() {
+        use designllm_contracts::WorkbookChartSeries;
+        let series = |chart_type| WorkbookChartSeries { chart_type, name_ref: None, name: None, values: "Data!$B$2:$B$5".into(), x_values: None, color: None };
+        let spec = WorkbookChartSpec {
+            chart_type: WorkbookChartType::ColumnClustered,
+            series: vec![series(None), series(Some(WorkbookChartType::Line)), series(Some(WorkbookChartType::ColumnClustered))],
+            categories: None,
+            title: None,
+            x_axis_title: None,
+            y_axis_title: None,
+            legend: None,
+            data_labels: false,
+        };
+        let draft = ChartDraft::of(0, 0, &spec);
+        assert_eq!(draft.series_types, vec![None, Some(WorkbookChartType::Line), None], "a series of the chart's own type follows the chart");
+        assert!(!draft.chart_sheet);
+        let line = Some(WorkbookChartType::Line);
+        assert_eq!(draft.series_types_for(WorkbookChartType::ColumnClustered), vec![None, line, None]);
+        assert_eq!(draft.series_types_for(WorkbookChartType::Line), vec![None, None, None], "the line series is the chart's type now");
+        assert_eq!(draft.series_types_for(WorkbookChartType::Pie), vec![None, None, None], "a pie does not combine");
+        let area = ChartDraft { series_types: vec![None, line, Some(WorkbookChartType::Area)], ..ChartDraft::of(0, 0, &spec) };
+        assert_eq!(area.series_types_for(WorkbookChartType::Line), vec![None, None, Some(WorkbookChartType::Area)]);
     }
 }

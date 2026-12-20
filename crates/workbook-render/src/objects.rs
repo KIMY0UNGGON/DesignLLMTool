@@ -9,7 +9,7 @@ use crate::geometry::Grid;
 use crate::paginate::Tile;
 use crate::WorkbookImage;
 use designllm_contracts::{
-    DltResult, PixelRect, Point, Primitive, Rect, RenderProvider, Style, WorkbookAnchor, WorkbookDrawing, WorkbookDrawingKind,
+    DltResult, NodeTransform, PixelRect, Point, Primitive, Rect, RenderProvider, Style, WorkbookAnchor, WorkbookDrawing, WorkbookDrawingKind,
 };
 use std::collections::BTreeMap;
 
@@ -82,6 +82,7 @@ pub(crate) fn draw(
     images: &BTreeMap<String, WorkbookImage>,
     charts: &ChartSource<'_>,
     out: &mut Vec<Primitive>,
+    turns: &mut Vec<NodeTransform>,
 ) -> DltResult<()> {
     if grid.drawings.is_empty() {
         return Ok(());
@@ -172,7 +173,10 @@ pub(crate) fn draw(
                 }
                 if let Some(chart) = drawn_chart(charts, part) {
                     let bounds = page_rect(x0, y0, x1, y1);
-                    out.extend(designllm_drawingml_chart::paint(&chart, bounds, &node, renderer)?);
+                    // X10: with the axis titles; a vertical title is turned by its node transform.
+                    let (primitives, turned) = designllm_drawingml_chart::paint_turned(&chart, bounds, &node, renderer)?;
+                    out.extend(primitives);
+                    turns.extend(turned);
                     continue;
                 }
                 if let Some(image) = media.as_ref().and_then(|m| images.get(m)) {

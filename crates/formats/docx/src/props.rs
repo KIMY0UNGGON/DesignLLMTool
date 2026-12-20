@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use designllm_contracts::{DltResult, ParagraphFormat, Style};
+use designllm_contracts::{DltResult, LineRule, ParagraphFormat, Style};
 use roxmltree::Node;
 use serde::{Deserialize, Serialize};
 
@@ -14,7 +14,17 @@ use crate::units;
 /// Modelled run properties. `None` means "not specified directly by this element".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunProps {
+    /// The first named slot of `w:rFonts` (ascii, hAnsi, eastAsia, cs): the ascii face when it is named.
     pub font_family: Option<String>,
+    /// `font_family` comes from a slot other than ascii (a `w:rFonts` without an ascii face). Word fills each slot from the
+    /// nearest level that names it, so such a level leaves the Latin face of ASCII text and of an empty paragraph's mark to the
+    /// levels below; its face is used only when no level names ascii (record 311, `mark_slot_cases.py` 3/3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub font_family_not_ascii: bool,
+    /// The `w:hAnsi` slot alone (theme reference resolved): Word's face for Latin characters outside ASCII such as U+00A0
+    /// (OI 2.1.88; record 311, `mark_slot_cases.py` round 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hansi_font: Option<String>,
     /// The `w:eastAsia` slot (theme reference resolved): the face of Hangul and CJK glyphs (`Style.east_asia_family`).
     #[serde(default)]
     pub east_asia_font: Option<String>,
@@ -24,20 +34,126 @@ pub struct RunProps {
     pub italic: Option<bool>,
     /// `w:vertAlign`: a superscript or subscript run (`Style.baseline`). `None` is on the baseline.
     pub baseline: Option<designllm_contracts::TextBaseline>,
+    /// `w:vertAlign w:val="baseline"`: the run is on the baseline whatever its styles say (Word 16, word-vertalign-model.md, `mix/style`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub baseline_off: bool,
+    /// `w:position` in EMU (half-points times 6350): the raise above the baseline; negative lowers (`Style.position`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<i64>,
     /// `w:u`: underline. `Some(false)` is an explicit `w:val="none"`. Another style of underline (double, dotted) reads as
     /// `Some(true)`; its element is kept while the value stays on.
     pub underline: Option<bool>,
     /// `w:strike`: strikethrough. `w:dstrike` (double) is not modelled, so its element is kept as written.
     pub strikethrough: Option<bool>,
+    /// `w:highlight`: the text highlight as `#RRGGBB` (`Style.fill`). Only Word's sixteen colours are kept; `none` is `None`.
+    #[serde(default)]
+    pub highlight: Option<String>,
+    /// `w:vanish`: hidden text, which Word does not print (docs/office/word-layout-model.md §4.12). Read for the layout only: the
+    /// element is kept as written. `w:webHidden` and `w:specVanish` do not hide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vanish: Option<bool>,
+    /// `w:kern`: the smallest font size Word kerns, in EMU (half-points times 6350); `Some(0)` turns kerning off
+    /// (docs/office/word-kern-model.md §4.1). Read for the layout only: the element is kept as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kern: Option<i64>,
+    /// `w14:ligatures` as [`LIGATURES_STANDARD`] … bits; `Some(0)` is `none` (word-kern-model.md §4.7). Read for the layout only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ligatures: Option<u8>,
+    /// `w:spacing`: the space Word adds after each character, in EMU (twips times 635, negative narrows; word-kern-model.md §4.5),
+    /// as `TextShaping::spacing`. Read for the layout only: the element is kept as written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spacing: Option<i64>,
+    /// `w:snapToGrid` (`Some(false)` for `w:val="0"`): the run takes the section's character grid (docs/office/word-docgrid-model.md
+    /// §3.6). Read by the layout only (`StyleTable::run_snap_to_grid`); not written back.
+    #[serde(skip)]
+    pub snap_to_grid: Option<bool>,
+    /// `w:lang w:eastAsia`: the East Asian language, which picks Word's line breaking (docs/office/word-kinsoku-model.md). Read by
+    /// the layout only (`StyleTable::east_asian_lang`); not written back.
+    #[serde(skip)]
+    pub east_asia_lang: Option<String>,
+}
+
+/// `w14:ligatures` bits: `standard` (`liga`, `clig`), `contextual` (`calt`), `historical` (`hlig`), `discretional` (`dlig`).
+pub const LIGATURES_STANDARD: u8 = 1;
+pub const LIGATURES_CONTEXTUAL: u8 = 2;
+pub const LIGATURES_HISTORICAL: u8 = 4;
+pub const LIGATURES_DISCRETIONAL: u8 = 8;
+
+/// The bits of a `w14:ligatures` value (ST_Ligatures): `all`, or the parts its name joins (`standardContextual` …); `none` and
+/// unknown names are 0.
+fn ligature_bits(value: &str) -> u8 {
+    if value == "all" {
+        return LIGATURES_STANDARD | LIGATURES_CONTEXTUAL | LIGATURES_HISTORICAL | LIGATURES_DISCRETIONAL;
+    }
+    let value = value.to_ascii_lowercase();
+    [("standard", LIGATURES_STANDARD), ("contextual", LIGATURES_CONTEXTUAL), ("historical", LIGATURES_HISTORICAL), ("discretional", LIGATURES_DISCRETIONAL)]
+        .into_iter()
+        .filter(|(name, _)| value.contains(name))
+        .fold(0, |bits, (_, bit)| bits | bit)
+}
+
+/// The shaping of a DOCX run (`Style::shaping`) from its resolved `w:kern` (EMU), `w14:ligatures` bits and `w:spacing` (EMU): Word
+/// kerns with the font's `kern` table from that size on, uses only the ligatures named and adds the spacing after every character
+/// (word-kern-model.md §1).
+pub fn text_shaping(kern: Option<i64>, ligatures: Option<u8>, spacing: Option<i64>) -> designllm_contracts::TextShaping {
+    let bits = ligatures.unwrap_or(0);
+    designllm_contracts::TextShaping {
+        kern_from: kern.filter(|from| *from > 0),
+        standard_ligatures: bits & LIGATURES_STANDARD != 0,
+        contextual_alternates: bits & LIGATURES_CONTEXTUAL != 0,
+        historical_ligatures: bits & LIGATURES_HISTORICAL != 0,
+        discretional_ligatures: bits & LIGATURES_DISCRETIONAL != 0,
+        spacing: spacing.unwrap_or(0),
+        // The East Asian-Latin space (`w:autoSpaceDE`, `w:autoSpaceDN`) is a paragraph property that Word turns on when nothing sets
+        // it: on here, and off in the runs of a paragraph that turns it off (`engine::east_asian_spacing`; word-autospace-model.md §4.3).
+        east_asian_letter_spacing: true,
+        east_asian_digit_spacing: true,
+        word_fonts: true,
+        // A document setting (`StyleTable::balanced_spaces`), not a run property.
+        balanced_spaces: false,
+    }
+}
+
+/// Word's highlight colours (ST_HighlightColor) with their `#RRGGBB` values: the values of ECMA-376 Part 1 §17.18.40, which Word 16
+/// prints (10th HIL measurement, docs/office/word-layout-model.md §4.15).
+const HIGHLIGHTS: [(&str, &str); 16] = [
+    ("black", "#000000"),
+    ("blue", "#0000FF"),
+    ("cyan", "#00FFFF"),
+    ("green", "#00FF00"),
+    ("magenta", "#FF00FF"),
+    ("red", "#FF0000"),
+    ("yellow", "#FFFF00"),
+    ("white", "#FFFFFF"),
+    ("darkBlue", "#00008B"),
+    ("darkCyan", "#008B8B"),
+    ("darkGreen", "#006400"),
+    ("darkMagenta", "#800080"),
+    ("darkRed", "#8B0000"),
+    ("darkYellow", "#808000"),
+    ("darkGray", "#A9A9A9"),
+    ("lightGray", "#D3D3D3"),
+];
+
+/// The colours this product gave the dark highlights and the greys before it read Word's values: a fill written with one of them
+/// still names its highlight.
+const LEGACY_HIGHLIGHTS: [(&str, &str); 6] =
+    [("darkBlue", "#000080"), ("darkCyan", "#008080"), ("darkGreen", "#008000"), ("darkRed", "#800000"), ("darkGray", "#808080"), ("lightGray", "#C0C0C0")];
+
+/// The `#RRGGBB` colour of a `w:highlight` value; `None` for `none` and for a name Word does not have.
+pub fn highlight_model(name: &str) -> Option<String> {
+    HIGHLIGHTS.iter().find(|(n, _)| *n == name).map(|(_, color)| color.to_string())
+}
+
+/// The `w:highlight` value of a `#RRGGBB` colour; `None` when Word has no highlight of that colour.
+pub fn highlight_file(model: &str) -> Option<&'static str> {
+    HIGHLIGHTS.iter().chain(&LEGACY_HIGHLIGHTS).find(|(_, color)| *color == model).map(|(name, _)| *name)
 }
 
 /// Direct-formatting names used in the native mapping of a run.
 pub const RUN_NAMES: [&str; 8] = ["font_family", "font_size", "color", "bold", "italic", "baseline", "underline", "strikethrough"];
 /// Font slots of `w:rFonts` in Word's order: (literal attribute, theme reference attribute).
 const FONT_SLOTS: [(&str, &str); 4] = [("ascii", "asciiTheme"), ("hAnsi", "hAnsiTheme"), ("eastAsia", "eastAsiaTheme"), ("cs", "cstheme")];
-/// Theme reference attributes of `w:rFonts`. Word reads them before the literal names, so a written literal name needs
-/// them gone.
-const THEME_FONT_ATTRS: [&str; 4] = ["w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"];
 /// Direct-formatting names used in the native mapping of a paragraph.
 pub const PARA_NAMES: [&str; 8] = ["align", "space_before", "space_after", "line_spacing", "indent", "left_indent", "right_indent", "list"];
 
@@ -80,6 +196,11 @@ impl RunProps {
                         .or_else(|| w_attr(child, literal).filter(|v| !v.is_empty()))
                 });
                 out.font_family = family.map(str::to_string);
+                let slot = |literal: &str, reference: &str| {
+                    w_attr(child, reference).and_then(|r| theme.resolve(r)).or_else(|| w_attr(child, literal).filter(|v| !v.is_empty())).map(str::to_string)
+                };
+                out.font_family_not_ascii = out.font_family.is_some() && slot("ascii", "asciiTheme").is_none();
+                out.hansi_font = slot("hAnsi", "hAnsiTheme");
                 out.east_asia_font = w_attr(child, "eastAsiaTheme")
                     .and_then(|r| theme.resolve(r))
                     .or_else(|| w_attr(child, "eastAsia").filter(|v| !v.is_empty()))
@@ -93,17 +214,38 @@ impl RunProps {
                     .and_then(units::parse_int)
                     .and_then(|hp| units::half_points_to_emu(hp).ok());
             } else if is_w(child, "color") {
-                out.color = w_attr(child, "val").and_then(units::color_model);
+                // A theme colour (with its shade or tint) wins over `w:val`, `auto` too; a shade or tint without one is ignored
+                // (Word 16, 9th round `thm/precedence` P01 to P06, word-layout-model.md §4.10). The element is saved as written
+                // while the colour is not edited (`apply_run_props`).
+                let themed = w_attr(child, "themeColor").and_then(|name| theme.color_with(name, w_attr(child, "themeShade"), w_attr(child, "themeTint")));
+                out.color = themed.as_deref().and_then(units::color_model).or_else(|| w_attr(child, "val").and_then(units::color_model));
             } else if is_w(child, "vertAlign") {
                 out.baseline = match w_attr(child, "val") {
                     Some("superscript") => Some(designllm_contracts::TextBaseline::Superscript),
                     Some("subscript") => Some(designllm_contracts::TextBaseline::Subscript),
                     _ => None,
                 };
+                out.baseline_off = w_attr(child, "val") == Some("baseline");
+            } else if is_w(child, "position") {
+                out.position = w_attr(child, "val").and_then(units::parse_int).and_then(|hp| units::half_points_to_emu(hp).ok());
             } else if is_w(child, "u") {
                 out.underline = Some(w_attr(child, "val") != Some("none"));
             } else if is_w(child, "strike") {
                 out.strikethrough = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "highlight") {
+                out.highlight = w_attr(child, "val").and_then(highlight_model);
+            } else if is_w(child, "vanish") {
+                out.vanish = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "snapToGrid") {
+                out.snap_to_grid = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "lang") {
+                out.east_asia_lang = w_attr(child, "eastAsia").map(str::to_owned);
+            } else if is_w(child, "spacing") {
+                out.spacing = w_attr(child, "val").and_then(units::parse_int).and_then(|twips| units::twips_to_emu(twips).ok());
+            } else if is_w(child, "kern") {
+                out.kern = w_attr(child, "val").and_then(units::parse_int).and_then(|hp| units::half_points_to_emu(hp).ok());
+            } else if child.tag_name().namespace() == Some(tree::NS_W14) && child.tag_name().name() == "ligatures" {
+                out.ligatures = child.attribute((tree::NS_W14, "val")).map(ligature_bits);
             }
         }
         out
@@ -114,6 +256,9 @@ impl RunProps {
         let mut names = BTreeSet::new();
         if self.font_family.is_some() {
             names.insert("font_family".to_string());
+        }
+        if self.east_asia_font.is_some() {
+            names.insert("east_asia_family".to_string());
         }
         if self.font_size.is_some() {
             names.insert("font_size".to_string());
@@ -136,6 +281,9 @@ impl RunProps {
         if self.strikethrough.is_some() {
             names.insert("strikethrough".to_string());
         }
+        if self.highlight.is_some() {
+            names.insert("highlight".to_string());
+        }
         names
     }
 }
@@ -148,6 +296,9 @@ pub struct ParaProps {
     pub space_after: Option<i64>,
     /// 0 = single (240 auto); >0 = exact pitch in EMU; <0 = auto line of |value|/240 lines.
     pub line_spacing: Option<i64>,
+    /// `w:lineRule="atLeast"` on the pitch in `line_spacing` (false for `exact` and for absent). Resolved with the value.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub line_at_least: bool,
     pub indent: Option<i64>,
     /// `w:ind w:left` (or `w:start`) in EMU. Not in the contract and not written back: the layout reads it so that a
     /// hanging first line starts at `left - hanging` and the following lines at `left`.
@@ -156,15 +307,99 @@ pub struct ParaProps {
     /// `w:pageBreakBefore`: `Some(true)` when on, `Some(false)` when set off (`w:val="0"`), `None` when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_break_before: Option<bool>,
+    /// `w:widowControl`: `Some(true)` when on, `Some(false)` when set off (`w:val="0"`), `None` when absent. Read by the
+    /// layout only (`engine::widow_control_paragraphs`); it is not in `direct()`, so it is not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widow_control: Option<bool>,
+    /// `w:jc`: `Some(true)` when `distribute`, `Some(false)` for any other value, `None` when absent. The model's `align` is
+    /// `distribute` then (record 471); the layout spreads a distributed paragraph's every line (`engine::distributed_paragraphs`).
+    /// Not in `direct()`: `align` writes it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribute: Option<bool>,
+    /// `w:keepNext`: `Some(true)` when on, `Some(false)` when set off (`w:val="0"`), `None` when absent. Read by the layout only
+    /// (`engine::keep_next_paragraphs`); it is not in `direct()`, so it is not written back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_next: Option<bool>,
     /// `w:ind w:right` (or `w:end`) in EMU, read for the model's `right_indent`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub right: Option<i64>,
     /// `w:numPr`: the list (`w:numId`; 0 is no list) and the level (`w:ilvl`, 0 when absent).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub num: Option<(u32, u8)>,
+    /// `w:numPr` as written: its `w:numId` (0 included) and its `w:ilvl`, each when present. A style's list is read from it
+    /// (`StyleTable::para_list`). Read by the layout only; not written back.
+    #[serde(skip)]
+    pub num_ref: Option<(Option<u32>, Option<u8>)>,
     /// `w:outlineLvl`: 0-based outline level (0 = Heading 1 .. 5 = Heading 6, 9 = body). Read-only metadata.
     #[serde(skip)]
     pub outline_lvl: Option<u8>,
+    /// `w:tabs`, in file order. Read by the layout only (`StyleTable::para_tabs`); not written back.
+    #[serde(skip)]
+    pub tabs: Vec<TabSpec>,
+    /// `w:autoSpaceDE` and `w:autoSpaceDN` (`Some(false)` for `w:val="0"`): the space between East Asian text and Latin letters and
+    /// digits. Read by the layout only (`StyleTable::para_east_asian_spacing`); not written back.
+    #[serde(skip)]
+    pub auto_space_de: Option<bool>,
+    /// `w:snapToGrid` (`Some(false)` for `w:val="0"`): the paragraph's lines take the section's line grid. Read by the layout only
+    /// (`StyleTable::para_snap_to_grid`); not written back.
+    #[serde(skip)]
+    pub snap_to_grid: Option<bool>,
+    #[serde(skip)]
+    pub auto_space_dn: Option<bool>,
+    /// `w:wordWrap` and `w:kinsoku` (`Some(false)` for `w:val="0"`): East Asian text breaks between words, and the kinsoku lists
+    /// hold (docs/office/word-kinsoku-model.md). Read by the layout only (`StyleTable::para_word_breaks`); not written back.
+    #[serde(skip)]
+    pub word_wrap: Option<bool>,
+    #[serde(skip)]
+    pub kinsoku: Option<bool>,
+    /// `w:overflowPunct` (`Some(false)` for `w:val="0"`): a closing mark may hang past the line end before compatibility mode 15
+    /// (docs/office/word-linebreak-model.md §2). Read by the layout only (`StyleTable::para_word_breaks`); not written back.
+    #[serde(skip)]
+    pub overflow_punct: Option<bool>,
+    /// `w:contextualSpacing` (`Some(false)` for `w:val="0"`): the paragraph's space before and after are not laid next to a paragraph
+    /// of its style (docs/office/word-layout-model.md §4.27). Read by the layout only (`StyleTable::para_contextual_spacing`); not
+    /// written back.
+    #[serde(skip)]
+    pub contextual_spacing: Option<bool>,
+    /// `w:spacing w:beforeLines` and `w:afterLines` in hundredths of a line, when above 0: they take the place of `w:before` and
+    /// `w:after` (ECMA-376 §17.3.1.33). Read by the layout only (`StyleTable::para_spacing_lines`); not written back.
+    #[serde(skip)]
+    pub before_lines: Option<i64>,
+    #[serde(skip)]
+    pub after_lines: Option<i64>,
+}
+
+/// One `w:tab` of a `w:tabs` (ECMA-376 §17.3.1.37), positions in EMU from the left of the text area.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabSpec {
+    /// `clear`: removes the inherited stop at the position.
+    Clear(i64),
+    /// `bar`: a vertical line, not a stop.
+    Bar(i64),
+    Stop(designllm_flow::TabStop),
+}
+
+impl TabSpec {
+    /// The tab `w:tab` describes; `None` without a readable `w:pos`.
+    fn parse(tab: Node<'_, '_>) -> Option<Self> {
+        let pos = w_attr(tab, "pos").and_then(units::parse_int).and_then(|t| units::twips_to_emu(t).ok())?;
+        let align = match w_attr(tab, "val") {
+            Some("clear") => return Some(Self::Clear(pos)),
+            Some("bar") => return Some(Self::Bar(pos)),
+            Some("center") => designllm_flow::TabAlign::Center,
+            Some("right" | "end") => designllm_flow::TabAlign::Right,
+            Some("decimal") => designllm_flow::TabAlign::Decimal,
+            _ => designllm_flow::TabAlign::Left,
+        };
+        let leader = match w_attr(tab, "leader") {
+            Some("dot") => designllm_flow::TabLeader::Dot,
+            Some("hyphen") => designllm_flow::TabLeader::Hyphen,
+            Some("underscore" | "heavy") => designllm_flow::TabLeader::Underscore,
+            Some("middleDot") => designllm_flow::TabLeader::MiddleDot,
+            _ => designllm_flow::TabLeader::None,
+        };
+        Some(Self::Stop(designllm_flow::TabStop { pos, align, leader }))
+    }
 }
 
 fn align_model(val: &str) -> Option<&'static str> {
@@ -172,7 +407,9 @@ fn align_model(val: &str) -> Option<&'static str> {
         "left" | "start" => "left",
         "center" => "center",
         "right" | "end" => "right",
-        "both" | "distribute" | "justify" => "justify",
+        "both" | "justify" => "justify",
+        // 홈 > 균등 분할 (record 471): its own model value, so that an edited paragraph writes it back and the ribbon shows it.
+        "distribute" => "distribute",
         _ => return None,
     })
 }
@@ -182,6 +419,7 @@ fn align_file(model: &str) -> &'static str {
         "center" => "center",
         "right" => "right",
         "justify" => "both",
+        "distribute" => "distribute",
         _ => "left",
     }
 }
@@ -193,6 +431,7 @@ impl ParaProps {
         for child in tree::elements(ppr) {
             if is_w(child, "jc") {
                 out.align = w_attr(child, "val").and_then(align_model).map(str::to_string);
+                out.distribute = w_attr(child, "val").map(|val| val == "distribute");
             } else if is_w(child, "spacing") {
                 out.space_before = w_attr(child, "before")
                     .and_then(units::parse_int)
@@ -201,6 +440,9 @@ impl ParaProps {
                     .and_then(units::parse_int)
                     .and_then(|t| units::twips_to_emu(t).ok());
                 let line = w_attr(child, "line").and_then(units::parse_int);
+                out.line_at_least = line.is_some() && w_attr(child, "lineRule") == Some("atLeast");
+                out.before_lines = w_attr(child, "beforeLines").and_then(units::parse_int).filter(|&lines| lines > 0);
+                out.after_lines = w_attr(child, "afterLines").and_then(units::parse_int).filter(|&lines| lines > 0);
                 out.line_spacing = match (line, w_attr(child, "lineRule")) {
                     (Some(l), Some("exact")) | (Some(l), Some("atLeast")) => units::twips_to_emu(l).ok(),
                     (Some(240), _) => Some(0),
@@ -234,8 +476,29 @@ impl ParaProps {
                     Some(id) if id > 0 => Some((id as u32, value("ilvl").unwrap_or(0).clamp(0, 8) as u8)),
                     _ => None,
                 };
+                out.num_ref = Some((value("numId").map(|id| id.max(0) as u32), value("ilvl").map(|level| level.clamp(0, 8) as u8)));
             } else if is_w(child, "pageBreakBefore") {
                 out.page_break_before = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "keepNext") {
+                out.keep_next = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "widowControl") {
+                out.widow_control = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "autoSpaceDE") {
+                out.auto_space_de = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "autoSpaceDN") {
+                out.auto_space_dn = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "snapToGrid") {
+                out.snap_to_grid = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "wordWrap") {
+                out.word_wrap = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "kinsoku") {
+                out.kinsoku = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "overflowPunct") {
+                out.overflow_punct = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "contextualSpacing") {
+                out.contextual_spacing = Some(on_off(w_attr(child, "val")));
+            } else if is_w(child, "tabs") {
+                out.tabs = tree::elements(child).into_iter().filter(|tab| is_w(*tab, "tab")).filter_map(TabSpec::parse).collect();
             } else if is_w(child, "outlineLvl") {
                 if let Some(lvl) = w_attr(child, "val").and_then(units::parse_int) {
                     if (0..=9).contains(&lvl) {
@@ -347,33 +610,30 @@ pub fn apply_run_props(
     style: &Style,
     original: &RunProps,
 ) -> DltResult<()> {
+    // The `w:rFonts` slots as Word's 글꼴 box writes them (bugs/docx-font-slots.md): the Latin face goes to `w:ascii`
+    // and `w:hAnsi`, and to `w:cs` when the edit chose a Latin font (`font_cs`); the East Asian face to `w:eastAsia`. A slot
+    // that is written loses its theme reference, which would win over it; the other slots stay as the file has them.
+    let mut slots: Vec<(&str, Option<String>)> = Vec::new();
     if direct.contains("font_family") {
-        let family = style.font_family.as_str();
-        if tree::has_part(parts, "w:rFonts") {
-            let mut part = parts.iter().find(|p| p.key == "w:rFonts").cloned().expect("present");
-            tree::patch_part_attrs(
-                &mut part,
-                &[
-                    ("w:ascii", Some(family.to_string())),
-                    ("w:hAnsi", Some(family.to_string())),
-                    ("w:eastAsia", Some(family.to_string())),
-                    ("w:cs", Some(family.to_string())),
-                    ("w:asciiTheme", None),
-                    ("w:hAnsiTheme", None),
-                    ("w:eastAsiaTheme", None),
-                    ("w:cstheme", None),
-                ],
-            )?;
-            tree::set_part(parts, "w:rFonts", 2, part.bytes);
-        } else {
-            let markup = format!(
-                "<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:eastAsia=\"{f}\" w:cs=\"{f}\"/>",
-                f = designllm_package::xml::escape_attr(family)?
-            );
-            tree::set_part(parts, "w:rFonts", 2, markup.into_bytes());
+        let family = style.font_family.clone();
+        slots.extend([("w:ascii", Some(family.clone())), ("w:hAnsi", Some(family)), ("w:asciiTheme", None), ("w:hAnsiTheme", None)]);
+        if direct.contains("font_cs") {
+            slots.extend([("w:cs", Some(style.font_family.clone())), ("w:cstheme", None)]);
         }
     } else if original.font_family.is_some() {
-        remove_font_attrs(parts)?;
+        slots.extend([("w:ascii", None), ("w:hAnsi", None), ("w:cs", None), ("w:asciiTheme", None), ("w:hAnsiTheme", None), ("w:cstheme", None)]);
+    }
+    match (direct.contains("east_asia_family"), &style.east_asia_family) {
+        // A face the file already gives (by name or theme) is left as written.
+        (true, Some(face)) if original.east_asia_font.as_deref() != Some(face.as_str()) => {
+            slots.extend([("w:eastAsia", Some(face.clone())), ("w:eastAsiaTheme", None)]);
+        }
+        (true, _) => {}
+        (false, _) if original.east_asia_font.is_some() => slots.extend([("w:eastAsia", None), ("w:eastAsiaTheme", None)]),
+        (false, _) => {}
+    }
+    if !slots.is_empty() {
+        set_font_slots(parts, &slots)?;
     }
 
     if direct.contains("font_size") {
@@ -398,9 +658,13 @@ pub fn apply_run_props(
         tree::remove_part(parts, "w:vertAlign");
     }
 
+    // A colour that is unchanged keeps its element as written, so its theme colour, shade and tint stay.
     if direct.contains("color") {
-        let color = units::color_file(&style.color)?;
-        tree::set_part(parts, "w:color", 19, format!("<w:color w:val=\"{color}\"/>").into_bytes());
+        let unchanged = original.color.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&style.color)) && tree::has_part(parts, "w:color");
+        if !unchanged {
+            let color = units::color_file(&style.color)?;
+            tree::set_part(parts, "w:color", 19, format!("<w:color w:val=\"{color}\"/>").into_bytes());
+        }
     } else if original.color.is_some() {
         tree::remove_part(parts, "w:color");
     }
@@ -439,26 +703,59 @@ pub fn apply_run_props(
     } else if original.strikethrough.is_some() {
         tree::remove_part(parts, "w:strike");
     }
+
+    if direct.contains("highlight") {
+        let name = highlight_file(&style.fill).ok_or_else(|| {
+            designllm_contracts::DltError::unsupported(format!("text fill {} has no Word highlight colour", style.fill))
+        })?;
+        let rank = rpr_rank("w:highlight").unwrap_or(0);
+        tree::set_part(parts, "w:highlight", rank, format!("<w:highlight w:val=\"{name}\"/>").into_bytes());
+    } else if original.highlight.is_some() {
+        tree::remove_part(parts, "w:highlight");
+    }
     Ok(())
 }
 
-/// Removes the four font-family attributes from `w:rFonts` and drops the element when nothing else is
-/// left in it.
-fn remove_font_attrs(parts: &mut Vec<Part>) -> DltResult<()> {
-    let Some(index) = parts.iter().position(|p| p.key == "w:rFonts") else { return Ok(()) };
-    let mut part = parts[index].clone();
-    tree::patch_part_attrs(
-        &mut part,
-        &[("w:ascii", None), ("w:hAnsi", None), ("w:eastAsia", None), ("w:cs", None)]
-            .into_iter()
-            .chain(THEME_FONT_ATTRS.map(|name| (name, None)))
-            .collect::<Vec<(&str, Option<String>)>>(),
-    )?;
+/// A named style's font as Word's Modify Style font box (`Style.Font.Name`) writes it: `w:ascii`, `w:hAnsi` and `w:cs` name
+/// `family` and their theme references go; the East Asian slot (`w:eastAsia`, `w:eastAsiaTheme`) stays. Measured in Word 16
+/// ko-KR: Normal with no `w:rFonts` becomes `<w:rFonts w:ascii="Arial" w:hAnsi="Arial" w:cs="Arial"/>` (record 327).
+pub fn set_style_latin_faces(parts: &mut Vec<Part>, family: &str) -> DltResult<()> {
+    let latin = [
+        ("w:ascii", Some(family.to_string())),
+        ("w:hAnsi", Some(family.to_string())),
+        ("w:cs", Some(family.to_string())),
+        ("w:asciiTheme", None),
+        ("w:hAnsiTheme", None),
+        ("w:cstheme", None),
+    ];
+    match parts.iter().position(|p| p.key == "w:rFonts") {
+        Some(index) => {
+            let mut part = parts[index].clone();
+            tree::patch_part_attrs(&mut part, &latin)?;
+            tree::set_part(parts, "w:rFonts", 2, part.bytes);
+        }
+        None => {
+            let f = designllm_package::xml::escape_attr(family)?;
+            tree::set_part(parts, "w:rFonts", 2, format!("<w:rFonts w:ascii=\"{f}\" w:hAnsi=\"{f}\" w:cs=\"{f}\"/>").into_bytes());
+        }
+    }
+    Ok(())
+}
+
+/// Sets (or with `None` removes) attributes of the run's `w:rFonts`, made when absent; an element left without attributes
+/// goes.
+fn set_font_slots(parts: &mut Vec<Part>, slots: &[(&str, Option<String>)]) -> DltResult<()> {
+    let mut part = match parts.iter().find(|p| p.key == "w:rFonts") {
+        Some(part) => part.clone(),
+        None if slots.iter().any(|(_, value)| value.is_some()) => Part { key: "w:rFonts".into(), rank: 2, bytes: b"<w:rFonts/>".to_vec() },
+        None => return Ok(()),
+    };
+    tree::patch_part_attrs(&mut part, slots)?;
     let tag = tree::StartTag::parse(&part.bytes[..tree::start_tag_len(&part.bytes)?])?;
     if tag.attrs.is_empty() {
-        parts.remove(index);
+        parts.retain(|p| p.key != "w:rFonts");
     } else {
-        parts[index] = part;
+        tree::set_part(parts, "w:rFonts", 2, part.bytes);
     }
     Ok(())
 }
@@ -584,7 +881,8 @@ pub fn apply_para_props(
                     rounding.push(("line_spacing".into(), line, applied, "twip"));
                 }
                 attrs.push(("w:line", Some(twips.to_string())));
-                attrs.push(("w:lineRule", Some("exact".into())));
+                let rule = if format.line_rule == Some(LineRule::AtLeast) { "atLeast" } else { "exact" };
+                attrs.push(("w:lineRule", Some(rule.into())));
             }
         } else if original.line_spacing.is_some() {
             attrs.push(("w:line", None));
@@ -665,6 +963,23 @@ pub fn align_value(model: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    /// `w:kern` in EMU (half-points times 6350, 0 kept), `w14:ligatures` as bits (`all`, the parts of a joined name, `none` 0), and
+    /// the run shaping they give: kerning from a positive size only.
+    #[test]
+    fn kern_and_ligatures_give_the_run_shaping() {
+        let xml = r#"<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml"><w:kern w:val="28"/><w14:ligatures w14:val="standardContextual"/></w:rPr>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let props = RunProps::parse(Some(doc.root_element()), &Theme::default());
+        assert_eq!((props.kern, props.ligatures), (Some(28 * 6350), Some(LIGATURES_STANDARD | LIGATURES_CONTEXTUAL)));
+        assert_eq!(ligature_bits("all"), 15);
+        assert_eq!(ligature_bits("historicalDiscretional"), LIGATURES_HISTORICAL | LIGATURES_DISCRETIONAL);
+        assert_eq!(ligature_bits("none"), 0);
+        let shaping = text_shaping(props.kern, props.ligatures, props.spacing);
+        assert_eq!((shaping.kern_from, shaping.standard_ligatures, shaping.contextual_alternates, shaping.historical_ligatures), (Some(28 * 6350), true, true, false));
+        let plain = designllm_contracts::TextShaping { east_asian_letter_spacing: true, east_asian_digit_spacing: true, word_fonts: true, ..Default::default() };
+        assert_eq!(text_shaping(Some(0), None, None), plain, "w:kern 0 and no w14:ligatures: neither; the East Asian-Latin space on");
+    }
+
     #[test]
     fn run_fonts_take_the_theme_face_before_the_literal_name() {
         let theme = Theme { minor: crate::theme::ThemeFonts { latin: "Calibri".into(), ..Default::default() }, ..Theme::default() };
@@ -688,12 +1003,19 @@ mod tests {
             rank: 2,
             bytes: br#"<w:rFonts w:asciiTheme="minorHAnsi" w:cstheme="minorBidi" w:ascii="Calibri"/>"#.to_vec(),
         }];
-        let direct = BTreeSet::from(["font_family".to_string()]);
+        let original = parts.clone();
+        // A Latin font choice (`font_cs`) writes ascii, hAnsi and cs; the East Asian slot is not named.
+        let direct = BTreeSet::from(["font_family".to_string(), "font_cs".to_string()]);
         let style = Style { font_family: "Arial".into(), ..Style::default() };
         apply_run_props(&mut parts, &direct, &style, &RunProps::default()).unwrap();
         let written = String::from_utf8(parts[0].bytes.clone()).unwrap();
         assert!(!written.contains("Theme") && !written.contains("cstheme"), "theme reference left behind: {written}");
-        assert!(written.contains(r#"w:ascii="Arial""#), "{written}");
+        assert!(written.contains(r#"w:ascii="Arial""#) && written.contains(r#"w:cs="Arial""#) && !written.contains("eastAsia"), "{written}");
+        // Without it (a Korean font's Latin face) the complex-script slot stays as written.
+        let mut parts = original;
+        apply_run_props(&mut parts, &BTreeSet::from(["font_family".to_string()]), &style, &RunProps::default()).unwrap();
+        let written = String::from_utf8(parts[0].bytes.clone()).unwrap();
+        assert!(written.contains(r#"w:cstheme="minorBidi""#) && !written.contains("asciiTheme"), "{written}");
     }
 
     #[test]
@@ -707,7 +1029,81 @@ mod tests {
         assert_eq!(props.italic, Some(false));
         assert_eq!(props.font_size, Some(16 * 12_700));
         assert_eq!(props.color.as_deref(), Some("#17365D"));
-        assert_eq!(props.direct().len(), 5);
+        assert_eq!(props.direct().len(), 6);
+        assert!(props.direct().contains("east_asia_family"), "the East Asian slot is direct too");
+    }
+
+    /// Word 16, 9th round `thm/precedence` text (word-layout-model-9.jsonl, §4.10): `w:themeColor` wins over `w:val` (P01), a shade
+    /// or tint without it is ignored (P02 to P04), a tint wins over a shade (P05), and `auto` beside a theme colour is the theme
+    /// colour (P06). No theme part: the Office theme.
+    #[test]
+    fn word_16_run_theme_colours_win_over_the_value() {
+        let color = |attrs: &str| {
+            let xml = format!(r#"<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:color {attrs}/></w:rPr>"#);
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            RunProps::parse(Some(doc.root_element()), &Theme::default()).color
+        };
+        for (attrs, word) in [
+            (r#"w:val="FF00FF" w:themeColor="accent1""#, "#4472C4"),
+            (r#"w:val="FF00FF" w:themeShade="80""#, "#FF00FF"),
+            (r#"w:val="4472C4" w:themeShade="80""#, "#4472C4"),
+            (r#"w:val="4472C4" w:themeTint="66""#, "#4472C4"),
+            (r#"w:val="FF00FF" w:themeColor="accent1" w:themeShade="80" w:themeTint="66""#, "#B4C6E7"),
+            (r#"w:val="auto" w:themeColor="accent1" w:themeShade="80""#, "#1F3864"),
+        ] {
+            assert_eq!(color(attrs).as_deref(), Some(word), "{attrs}");
+        }
+        assert_eq!(color(r#"w:val="FF0000" w:themeColor="accent9""#).as_deref(), Some("#FF0000"), "an unknown name leaves w:val");
+        assert_eq!(color(r#"w:themeColor="text2" w:themeTint="99""#).as_deref(), Some("#8496B0"), "no w:val");
+    }
+
+    /// Saving a run whose colour is not edited keeps its `w:color` as written (the theme colour, its shade and tint, and `w:val`);
+    /// an edited colour is written as `w:val` alone.
+    #[test]
+    fn an_unedited_theme_colour_is_saved_as_written() {
+        let element = r#"<w:color w:val="FF00FF" w:themeColor="accent1" w:themeShade="80"/>"#;
+        let xml = format!(r#"<w:rPr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">{element}</w:rPr>"#);
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let original = RunProps::parse(Some(doc.root_element()), &Theme::default());
+        assert_eq!(original.color.as_deref(), Some("#1F3864"));
+        let direct = BTreeSet::from(["color".to_string()]);
+        let written = |color: &str| {
+            let mut parts = vec![Part { key: "w:color".into(), rank: 19, bytes: element.as_bytes().to_vec() }];
+            apply_run_props(&mut parts, &direct, &Style { color: color.into(), ..Style::default() }, &original).unwrap();
+            String::from_utf8(parts[0].bytes.clone()).unwrap()
+        };
+        assert_eq!(written("#1F3864"), element);
+        assert_eq!(written("#FF0000"), r#"<w:color w:val="FF0000"/>"#);
+    }
+
+    #[test]
+    fn text_highlight_reads_as_a_word_colour_and_is_written_in_schema_order() {
+        let xml = "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:rPr><w:b/><w:highlight w:val=\"yellow\"/></w:rPr></w:document>";
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let original = RunProps::parse(doc.root_element().first_element_child(), &Theme::default());
+        assert_eq!(original.highlight.as_deref(), Some("#FFFF00"));
+        assert_eq!(original.direct(), BTreeSet::from(["bold".to_string(), "highlight".to_string()]));
+        let none = roxmltree::Document::parse("<w:rPr xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:highlight w:val=\"none\"/></w:rPr>").unwrap();
+        assert_eq!(RunProps::parse(Some(none.root_element()), &Theme::default()).highlight, None);
+        assert_eq!(highlight_model("none"), None);
+        assert_eq!(highlight_file("#FFFF00"), Some("yellow"));
+        assert_eq!(highlight_file("#FF8000"), None);
+        // Word's dark highlights (ECMA-376), and the values this product used before, which still name them.
+        assert_eq!(highlight_model("darkBlue").as_deref(), Some("#00008B"));
+        assert_eq!(highlight_model("lightGray").as_deref(), Some("#D3D3D3"));
+        assert_eq!(highlight_file("#00008B"), Some("darkBlue"));
+        assert_eq!(highlight_file("#000080"), Some("darkBlue"));
+        assert_eq!(highlight_file("#C0C0C0"), Some("lightGray"));
+        // Written from the style, after the bold element and before the element of the next rank.
+        let style = Style { fill: "#00FFFF".into(), ..Style::default() };
+        let mut parts = vec![Part { key: "w:b".into(), rank: 3, bytes: b"<w:b/>".to_vec() }];
+        apply_run_props(&mut parts, &BTreeSet::from(["highlight".to_string()]), &style, &RunProps::default()).unwrap();
+        let written: Vec<&str> = parts.iter().map(|p| p.key.as_str()).collect();
+        assert_eq!(written, ["w:b", "w:highlight"]);
+        assert_eq!(String::from_utf8(parts[1].bytes.clone()).unwrap(), "<w:highlight w:val=\"cyan\"/>");
+        // A run that lost its direct highlight drops the element it had.
+        apply_run_props(&mut parts, &BTreeSet::new(), &Style::default(), &original).unwrap();
+        assert!(!parts.iter().any(|p| p.key == "w:highlight"));
     }
 
     #[test]
@@ -743,6 +1139,35 @@ mod tests {
         let on = parse("<w:pageBreakBefore/>");
         assert!(on.direct().contains("page_break_before"));
         assert!(!parse("<w:jc w:val=\"left\"/>").direct().contains("page_break_before"));
+    }
+
+    #[test]
+    fn widow_control_reads_on_off_values() {
+        let ns = crate::tree::NS_W;
+        let parse = |ppr: &str| {
+            let xml = format!("<w:document xmlns:w=\"{ns}\"><w:pPr>{ppr}</w:pPr></w:document>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            ParaProps::parse(doc.root_element().first_element_child())
+        };
+        assert_eq!(parse("<w:widowControl/>").widow_control, Some(true));
+        assert_eq!(parse("<w:widowControl w:val=\"1\"/>").widow_control, Some(true));
+        assert_eq!(parse("<w:widowControl w:val=\"0\"/>").widow_control, Some(false));
+        assert_eq!(parse("<w:widowControl w:val=\"false\"/>").widow_control, Some(false));
+        assert_eq!(parse("<w:jc w:val=\"left\"/>").widow_control, None);
+    }
+
+    #[test]
+    fn keep_next_reads_on_off_values() {
+        let ns = crate::tree::NS_W;
+        let parse = |ppr: &str| {
+            let xml = format!("<w:document xmlns:w=\"{ns}\"><w:pPr>{ppr}</w:pPr></w:document>");
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            ParaProps::parse(doc.root_element().first_element_child())
+        };
+        assert_eq!(parse("<w:keepNext/>").keep_next, Some(true));
+        assert_eq!(parse("<w:keepNext w:val=\"1\"/>").keep_next, Some(true));
+        assert_eq!(parse("<w:keepNext w:val=\"0\"/>").keep_next, Some(false));
+        assert_eq!(parse("<w:jc w:val=\"left\"/>").keep_next, None);
     }
 
     #[test]
@@ -791,6 +1216,17 @@ mod left_indent_tests {
         let xml = format!(r#"<w:document xmlns:w="{W}"><w:body><w:p><w:pPr>{inner}</w:pPr></w:p></w:body></w:document>"#);
         let doc = roxmltree::Document::parse(&xml).unwrap();
         ParaProps::parse(doc.descendants().find(|n| n.tag_name().name() == "pPr"))
+    }
+
+    #[test]
+    fn at_least_and_exact_pitches_are_read_apart() {
+        let at_least = ppr_of(r#"<w:spacing w:line="200" w:lineRule="atLeast"/>"#);
+        assert!(at_least.line_at_least);
+        assert_eq!(at_least.line_spacing, Some(10 * designllm_contracts::EMU_PER_PT));
+        let exact = ppr_of(r#"<w:spacing w:line="200" w:lineRule="exact"/>"#);
+        assert!(!exact.line_at_least);
+        assert_eq!(exact.line_spacing, Some(10 * designllm_contracts::EMU_PER_PT));
+        assert!(!ppr_of(r#"<w:spacing w:line="360" w:lineRule="auto"/>"#).line_at_least);
     }
 
     #[test]

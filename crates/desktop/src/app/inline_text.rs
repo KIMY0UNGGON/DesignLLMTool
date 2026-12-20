@@ -33,7 +33,7 @@ impl DesktopApp {
             .and_then(|context| context.selection.text_range.as_ref())
         {
             find_paragraph(artifact, &range.paragraph_id).map(|paragraph| {
-                let text = paragraph_text(paragraph);
+                let text = paragraph_text(&paragraph);
                 (
                     TextTarget::Paragraph {
                         paragraph_id: paragraph.id.clone(),
@@ -117,7 +117,22 @@ impl DesktopApp {
             ));
             return;
         }
+        // Enter, Backspace at the start and Delete at the end of a Word paragraph end this edit the same way (record 386).
+        if self.take_story_paragraph_key(ctx, input) {
+            input.events.retain(|event| !matches!(event,
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) | egui::Event::Cut | egui::Event::Key { pressed: true, .. }
+            ));
+            return;
+        }
+        // A key that moves a Word paragraph's caret out of the paragraph ends this edit the same way (record 385).
+        if self.take_story_caret_move(ctx, input) {
+            input.events.retain(|event| !matches!(event,
+                egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) | egui::Event::Cut | egui::Event::Key { pressed: true, .. }
+            ));
+            return;
+        }
         self.defer_tab_in_cell_composition(input);
+        self.take_list_item_tab(ctx, input);
         let later = self.split_after_closed_cell_composition(input);
         let first_opened = self.text_adapter.ime_generation().saturating_add(1);
         let _ = self.text_adapter.raw_input_hook(ctx, input, self.text_editor_id, &mut self.text_draft);
@@ -155,6 +170,32 @@ impl DesktopApp {
         }
         now.append(&mut input.events);
         input.events = now;
+    }
+
+    /// Tab / Shift+Tab with the caret at the start of a DOCX list item, no selection and no composition: Word moves the item a
+    /// level down or up (record 368); the key is taken out of the input and sent as `doc.list_indent`.
+    fn take_list_item_tab(&mut self, ctx: &Context, input: &mut egui::RawInput) {
+        let Some(session) = self.inline_text_edit.as_ref() else { return };
+        if session.kind != ArtifactKind::Docx || session.composing || self.text_adapter.is_ime_active() {
+            return;
+        }
+        let paragraph_id = session.node_id.clone();
+        let Some(shift) = input.events.iter().find_map(|event| match event {
+            egui::Event::Key { key: egui::Key::Tab, pressed: true, modifiers, .. } if !modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd => Some(modifiers.shift),
+            _ => None,
+        }) else {
+            return;
+        };
+        let is_list_item = matches!(self.artifact.as_ref().map(|a| &a.body), Some(designllm_contracts::ArtifactBody::Flow(flow))
+            if designllm_flow::find_paragraph(flow, &paragraph_id).is_some_and(|p| p.format.list.is_some()));
+        let at_start = egui::text_edit::TextEditState::load(ctx, self.text_editor_id)
+            .and_then(|state| state.cursor.char_range())
+            .is_some_and(|range| range.primary.index == 0 && range.secondary.index == 0);
+        if !is_list_item || !at_start {
+            return;
+        }
+        input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Tab, .. }));
+        self.invoke_ui("doc.list_indent", serde_json::json!({ "paragraph_id": paragraph_id, "step": if shift { -1 } else { 1 } }));
     }
 
     /// A table cell's composition that was open when the frame began and closes in it, then a key: Windows sends the commit

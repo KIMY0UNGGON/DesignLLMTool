@@ -149,12 +149,13 @@ macro_rules! date_part_fn {
             // Convert the serial number to a NaiveDate and return the requested
             // component. Broadcasts element-wise over ranges/arrays. Uses the free
             // function from_excel_date to avoid borrowing self in the closure.
+            let offset = self.evaluation.date_offset;
             self.apply_number_unary(
                 &args[0],
                 cell,
-                |f| match from_excel_date(f.floor() as i64) {
-                    Ok(date) => Ok(date.$method() as f64),
-                    Err(_) => Err(Error::NUM),
+                |f| match (f >= 0.0).then(|| (f.floor() as i64).checked_add(offset)).flatten().and_then(|n| from_excel_date(n).ok()) {
+                    Some(date) => Ok(date.$method() as f64),
+                    None => Err(Error::NUM),
                 },
             )
         }
@@ -706,7 +707,8 @@ impl<'a> Model<'a> {
         match result {
             CalcResult::Number(f) => Ok(f.floor() as i64),
             CalcResult::String(s) => match parse_datevalue_text(&s) {
-                Ok(n) => Ok(n as i64),
+                Ok(n) if i64::from(n) >= self.evaluation.date_offset => Ok(i64::from(n) - self.evaluation.date_offset),
+                Ok(_) => Err(CalcResult::new_error(Error::VALUE, cell, "Invalid date".to_string())),
                 Err(_) => Err(CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
@@ -819,14 +821,14 @@ impl<'a> Model<'a> {
         match date_to_serial_number(1, month, year) {
             Ok(serial_number) => {
                 let end = serial_number - 1;
-                if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&end) {
+                if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&end) || i64::from(end) < self.evaluation.date_offset {
                     return CalcResult::Error {
                         error: Error::NUM,
                         origin: cell,
                         message: "EOMONTH out of bounds".to_string(),
                     };
                 }
-                CalcResult::Number(end as f64)
+                CalcResult::Number((i64::from(end) - self.evaluation.date_offset) as f64)
             }
             Err(message) => CalcResult::Error {
                 error: Error::NUM,
@@ -868,7 +870,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        fn date_node(year_f: f64, month_f: f64, day_f: f64) -> ArrayNode {
+        fn date_node(year_f: f64, month_f: f64, day_f: f64, offset: i64) -> ArrayNode {
             let mut year = year_f.floor() as i32;
             if year < 0 {
                 return ArrayNode::Error(Error::NUM);
@@ -883,14 +885,15 @@ impl<'a> Model<'a> {
                 month_f.floor() as i32,
                 year,
             ) {
-                Ok(n) => ArrayNode::Number(n as f64),
+                Ok(n) if i64::from(n) >= offset => ArrayNode::Number((i64::from(n) - offset) as f64),
+                Ok(_) => ArrayNode::Error(Error::NUM),
                 Err(_) => ArrayNode::Error(Error::NUM),
             }
         }
 
         match (&year_na, &month_na, &day_na) {
             (NumberOrArray::Number(yr), NumberOrArray::Number(mo), NumberOrArray::Number(dy)) => {
-                match date_node(*yr, *mo, *dy) {
+                match date_node(*yr, *mo, *dy, self.evaluation.date_offset) {
                     ArrayNode::Number(n) => CalcResult::Number(n),
                     ArrayNode::Error(e) => CalcResult::Error {
                         error: e,
@@ -947,7 +950,7 @@ impl<'a> Model<'a> {
                         let mo_f: Result<f64, Error> = elem!(month_na, r, c);
                         let dy_f: Result<f64, Error> = elem!(day_na, r, c);
                         let node = match (yr_f, mo_f, dy_f) {
-                            (Ok(yr), Ok(mo), Ok(dy)) => date_node(yr, mo, dy),
+                            (Ok(yr), Ok(mo), Ok(dy)) => date_node(yr, mo, dy, self.evaluation.date_offset),
                             (Err(e), _, _) => ArrayNode::Error(e),
                             (_, Err(e), _) => ArrayNode::Error(e),
                             (_, _, Err(e)) => ArrayNode::Error(e),
@@ -992,14 +995,14 @@ impl<'a> Model<'a> {
         };
 
         let serial_number = native_date.num_days_from_ce() - EXCEL_DATE_BASE;
-        if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&serial_number) {
+        if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&serial_number) || i64::from(serial_number) < self.evaluation.date_offset {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
                 message: "EDATE out of bounds".to_string(),
             };
         }
-        CalcResult::Number(serial_number as f64)
+        CalcResult::Number((i64::from(serial_number) - self.evaluation.date_offset) as f64)
     }
 
     /// Walk a scalar / range / array node and invoke the provided closure with every
@@ -1155,9 +1158,9 @@ impl<'a> Model<'a> {
         serial: i64,
         cell: CellReferenceIndex,
     ) -> Result<chrono::NaiveDate, CalcResult> {
-        match from_excel_date(serial) {
-            Ok(date) => Ok(date),
-            Err(_) => Err(CalcResult::Error {
+        match (serial >= 0).then(|| serial.checked_add(self.evaluation.date_offset)).flatten().and_then(|n| from_excel_date(n).ok()) {
+            Some(date) => Ok(date),
+            None => Err(CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
                 message: "Out of range parameters for date".to_string(),
@@ -1326,7 +1329,7 @@ impl<'a> Model<'a> {
             None => &self.tz,
         };
         match crate::tz::excel_serial_for_now(tz) {
-            Some(serial) => CalcResult::Number(serial.floor()),
+            Some(serial) => CalcResult::Number(serial.floor() - self.evaluation.date_offset as f64),
             None => CalcResult::Error {
                 error: Error::ERROR,
                 origin: cell,
@@ -1366,7 +1369,7 @@ impl<'a> Model<'a> {
             None => &self.tz,
         };
         match crate::tz::excel_serial_for_now(tz) {
-            Some(serial) => CalcResult::Number(serial),
+            Some(serial) => CalcResult::Number(serial - self.evaluation.date_offset as f64),
             None => CalcResult::Error {
                 error: Error::ERROR,
                 origin: cell,
@@ -1438,7 +1441,8 @@ impl<'a> Model<'a> {
         }
         match self.evaluate_node_in_context(&args[0], cell) {
             CalcResult::String(s) => match parse_datevalue_text(&s) {
-                Ok(n) => CalcResult::Number(n as f64),
+                Ok(n) if i64::from(n) >= self.evaluation.date_offset => CalcResult::Number((i64::from(n) - self.evaluation.date_offset) as f64),
+                Ok(_) => CalcResult::new_error(Error::VALUE, cell, "Invalid date".to_string()),
                 Err(_) => CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
@@ -1658,11 +1662,12 @@ impl<'a> Model<'a> {
                 "Out of range parameters for date".to_string(),
             )
         };
-        let start = match excel_serial_to_ymd(start_serial) {
+        let offset = self.evaluation.date_offset;
+        let start = match (start_serial >= 0).then(|| start_serial.checked_add(offset)).flatten().and_then(excel_serial_to_ymd) {
             Some(ymd) => ymd,
             None => return out_of_range(),
         };
-        let end = match excel_serial_to_ymd(end_serial) {
+        let end = match (end_serial >= 0).then(|| end_serial.checked_add(offset)).flatten().and_then(excel_serial_to_ymd) {
             Some(ymd) => ymd,
             None => return out_of_range(),
         };
@@ -1709,8 +1714,10 @@ impl<'a> Model<'a> {
         };
         // Broadcasts element-wise over a range/array date argument. `dates` was
         // already evaluated above, so we reuse it instead of re-evaluating the node.
+        let offset = self.evaluation.date_offset;
         self.apply_number_unary_value(dates, cell, move |serial| {
-            let date = from_excel_date(serial.floor() as i64).map_err(|_| Error::NUM)?;
+            let number = (serial >= 0.0).then(|| (serial.floor() as i64).checked_add(offset)).flatten().ok_or(Error::NUM)?;
+            let date = from_excel_date(number).map_err(|_| Error::NUM)?;
             weekday_number(date, return_type)
         })
     }
@@ -1772,8 +1779,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         // Broadcasts element-wise over a range/array date argument.
-        self.apply_number_unary(&args[0], cell, |serial| {
-            let date = from_excel_date(serial.floor() as i64).map_err(|_| Error::NUM)?;
+        let offset = self.evaluation.date_offset;
+        self.apply_number_unary(&args[0], cell, move |serial| {
+            let number = (serial >= 0.0).then(|| (serial.floor() as i64).checked_add(offset)).flatten().ok_or(Error::NUM)?;
+            let date = from_excel_date(number).map_err(|_| Error::NUM)?;
             Ok(date.iso_week().week() as f64)
         })
     }
@@ -1839,7 +1848,8 @@ impl<'a> Model<'a> {
             }
         }
         let serial = date.num_days_from_ce() - EXCEL_DATE_BASE;
-        CalcResult::Number(serial as f64)
+        if i64::from(serial) < self.evaluation.date_offset { return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.to_string()); }
+        CalcResult::Number((i64::from(serial) - self.evaluation.date_offset) as f64)
     }
 
     fn get_holiday_set(
@@ -1850,12 +1860,13 @@ impl<'a> Model<'a> {
         let mut holiday_set = std::collections::HashSet::new();
 
         if let Some(arg) = arg_option {
-            self.collect_serial_numbers(arg, cell, |serial| match from_excel_date(serial) {
-                Ok(date) => {
+            let offset = self.evaluation.date_offset;
+            self.collect_serial_numbers(arg, cell, |serial| match serial.checked_add(offset).and_then(|n| from_excel_date(n).ok()) {
+                Some(date) => {
                     holiday_set.insert(date);
                     Ok(())
                 }
-                Err(_) => Err(CalcResult::Error {
+                None => Err(CalcResult::Error {
                     error: Error::NUM,
                     origin: cell,
                     message: "Invalid holiday date".to_string(),
@@ -1934,7 +1945,8 @@ impl<'a> Model<'a> {
             }
         }
         let serial = date.num_days_from_ce() - EXCEL_DATE_BASE;
-        CalcResult::Number(serial as f64)
+        if i64::from(serial) < self.evaluation.date_offset { return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.to_string()); }
+        CalcResult::Number((i64::from(serial) - self.evaluation.date_offset) as f64)
     }
 
     pub(crate) fn fn_yearfrac(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {

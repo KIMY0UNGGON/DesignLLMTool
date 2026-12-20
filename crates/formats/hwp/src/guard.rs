@@ -29,8 +29,14 @@ pub struct Plan {
     pub edited: BTreeSet<(usize, usize)>,
     /// Hosts of directly edited cell paragraphs (text, character or paragraph formatting).
     pub subtree_edited: BTreeSet<(usize, usize)>,
+    /// Hosts whose table cells gained or lost paragraphs by Enter or a join (record 452): a cell's paragraph list may grow or
+    /// shrink by paragraphs without controls; every control stays (see `compare_cell_lists`).
+    pub cells_restructured: BTreeSet<(usize, usize)>,
     /// Output paragraphs whose explicit page break bit (0x04 of the PARA_HEADER break byte) may change.
     pub page_break_edited: BTreeSet<(usize, usize)>,
+    /// Output paragraphs whose PARA_HEADER style id may change: an empty first paragraph of a section that took the next
+    /// paragraph's text and shapes (`NativeEdit::JoinParagraphs` with `second_shape`, record 412).
+    pub style_edited: BTreeSet<(usize, usize)>,
     /// Sections whose PAGE_DEF may change.
     pub page_edited: BTreeSet<usize>,
     /// Output paragraphs whose table CTRL_HEADER width/height may change (column widths).
@@ -198,7 +204,8 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
             let mode = Mode {
                 own: plan.edited.contains(&(si, j)),
                 subtree: plan.subtree_edited.contains(&(si, j)) || (resize && plan.named_styles.is_empty()),
-                page: plan.page_edited.contains(&si), resize, break_bit: plan.page_break_edited.contains(&(si, j)), remap: &remap,
+                cells: plan.cells_restructured.contains(&(si, j)),
+                page: plan.page_edited.contains(&si), resize, break_bit: plan.page_break_edited.contains(&(si, j)), style: plan.style_edited.contains(&(si, j)), remap: &remap,
                 ctrl_mask_moved: split.is_some(),
             };
             let pictures: BTreeSet<usize> = plan.pictures_replaced.iter().filter(|(s, p, _)| *s == si && *p == j).map(|x| x.2).collect();
@@ -443,7 +450,7 @@ fn named_style_docinfo(a: &[Record], b: &[Record], plan: &Plan) -> (Vec<Record>,
 
 #[derive(Clone, Copy)]
 /// `remap`: named style changes (per paragraph style: original character shape id -> saved id) that PARA_CHAR_SHAPE records may show.
-struct Mode<'a> { own: bool, subtree: bool, page: bool, resize: bool, break_bit: bool, ctrl_mask_moved: bool, remap: &'a Remap }
+struct Mode<'a> { own: bool, subtree: bool, cells: bool, page: bool, resize: bool, break_bit: bool, style: bool, ctrl_mask_moved: bool, remap: &'a Remap }
 
 /// A top-level paragraph. Controls listed in `pictures` (CTRL_HEADER ordinals) are pictures whose
 /// image and size were replaced: only those fields may differ (see `compare_picture`).
@@ -476,7 +483,7 @@ fn compare_picture(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode) -> Op
         let (rx, ry) = (&a[x.index], &b[y.index]);
         if rx.tag != ry.tag || rx.level != ry.level { return Some(format!("picture record {} became {}", inspect::tag_name(rx.tag), inspect::tag_name(ry.tag))); }
         if rx.tag != inspect::TAG_SHAPE_COMPONENT {
-            if let Some(p) = compare_node(a, x, b, y, Mode { own: false, subtree: false, page: false, resize: false, break_bit: false, ctrl_mask_moved: false, remap: &NO_REMAP }, false) { return Some(p); }
+            if let Some(p) = compare_node(a, x, b, y, Mode { own: false, subtree: false, cells: false, page: false, resize: false, break_bit: false, style: false, ctrl_mask_moved: false, remap: &NO_REMAP }, false) { return Some(p); }
             continue;
         }
         let base = if rx.payload.len() >= 8 && rx.payload[0..4] == rx.payload[4..8] { 8 } else { 4 };
@@ -492,7 +499,7 @@ fn compare_picture(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode) -> Op
                 if extra == 17 || extra == 18 { pic.push(82..90); }
                 if ru.payload.len() != rv.payload.len() || masked(&ru.payload, &pic) != masked(&rv.payload, &pic) { return Some("SHAPE_COMPONENT_PICTURE changed outside points, crop, image id and extent".into()); }
                 if !u.children.is_empty() || !v.children.is_empty() { return Some("SHAPE_COMPONENT_PICTURE has child records".into()); }
-            } else if let Some(p) = compare_node(a, u, b, v, Mode { own: false, subtree: false, page: false, resize: false, break_bit: false, ctrl_mask_moved: false, remap: &NO_REMAP }, false) { return Some(p); }
+            } else if let Some(p) = compare_node(a, u, b, v, Mode { own: false, subtree: false, cells: false, page: false, resize: false, break_bit: false, style: false, ctrl_mask_moved: false, remap: &NO_REMAP }, false) { return Some(p); }
         }
     }
     None
@@ -524,6 +531,8 @@ fn compare_node(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode, mode: Mo
                     if brk(&rb.payload) & !brk(&ra.payload) != 0 { return Some("PARA_HEADER break bits gained when the section definition moved".into()); }
                     for range in [4..8usize, 11..12, 18..22] { blank(&mut x, range.clone()); blank(&mut y, range); }
                 }
+                // The style id may change only in a paragraph that took another paragraph's shapes.
+                if mode.style { blank(&mut x, 10..11); blank(&mut y, 10..11); }
                 // The explicit page break bit (0x04) may change only in a paragraph that a page break edit names.
                 if mode.break_bit {
                     if let Some(v) = x.get_mut(11) { *v &= !0x04; }
@@ -555,9 +564,12 @@ fn compare_node(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode, mode: Mo
     let optional = |r: &Record| matches!(r.tag, inspect::TAG_PARA_LINE_SEG) || (own && r.tag == inspect::TAG_PARA_TEXT);
     let ca: Vec<&RecNode> = na.children.iter().filter(|c| !optional(&a[c.index])).collect();
     let cb: Vec<&RecNode> = nb.children.iter().filter(|c| !optional(&b[c.index])).collect();
+    if mode.cells && ra.tag == inspect::TAG_CTRL_HEADER && ra.payload.get(0..4) == Some(&b" lbt"[..]) && ca.len() != cb.len() {
+        return compare_cell_lists(a, &ca, b, &cb, Mode { own: false, break_bit: false, style: false, ctrl_mask_moved: false, cells: false, ..mode });
+    }
     if ca.len() != cb.len() { return Some(format!("{} child count {} -> {}", inspect::tag_name(ra.tag), ca.len(), cb.len())); }
     for (x, y) in ca.iter().zip(&cb) {
-        let child_mode = Mode { own: false, break_bit: false, ctrl_mask_moved: false, ..mode };
+        let child_mode = Mode { own: false, break_bit: false, style: false, ctrl_mask_moved: false, cells: mode.cells && top, ..mode };
         // A paragraph of a changed named style: its runs on the style's previous shape show the new one, nothing else.
         if !own && ra.tag == inspect::TAG_PARA_HEADER && a[x.index].tag == inspect::TAG_PARA_CHAR_SHAPE {
             if let Some(m) = inspect::para_header(&ra.payload).and_then(|h| mode.remap.get(&h.style_id)) {
@@ -578,6 +590,46 @@ fn compare_node(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode, mode: Mo
         if let Some(p) = compare_node(a, x, b, y, child_mode, false) { return Some(p); }
     }
     // Optional records that remain must still be consistent (LINE_SEG is a cache; PARA_TEXT is checked semantically).
+    None
+}
+
+/// The children of a table whose cells gained or lost paragraphs (Enter or a join in a cell, record 452): the same records
+/// before the first cell, the same cells (a LIST_HEADER each, followed by its paragraphs), and in every cell the same
+/// paragraphs, except that paragraphs without controls may have been added or removed. The paragraphs are paired from the
+/// start up to the first one that differs and from the end after it; the ones left over must hold no control.
+fn compare_cell_lists(a: &[Record], ca: &[&RecNode], b: &[Record], cb: &[&RecNode], mode: Mode<'_>) -> Option<String> {
+    let groups = |recs: &[Record], children: &[&RecNode]| -> (Vec<usize>, Vec<(usize, Vec<usize>)>) {
+        let (mut head, mut cells): (Vec<usize>, Vec<(usize, Vec<usize>)>) = (Vec::new(), Vec::new());
+        for (k, c) in children.iter().enumerate() {
+            match (recs[c.index].tag, cells.last_mut()) {
+                (inspect::TAG_LIST_HEADER, _) => cells.push((k, Vec::new())),
+                (_, Some((_, paras))) => paras.push(k),
+                (_, None) => head.push(k),
+            }
+        }
+        (head, cells)
+    };
+    let ((ha, ga), (hb, gb)) = (groups(a, ca), groups(b, cb));
+    if ha.len() != hb.len() || ga.len() != gb.len() { return Some("the table's cells changed".into()); }
+    for (&x, &y) in ha.iter().zip(&hb) {
+        if let Some(p) = compare_node(a, ca[x], b, cb[y], mode, false) { return Some(p); }
+    }
+    let controls = |recs: &[Record], n: &RecNode| n.children.iter().any(|c| recs[c.index].tag == inspect::TAG_CTRL_HEADER);
+    for ((la, pa), (lb, pb)) in ga.iter().zip(&gb) {
+        if let Some(p) = compare_node(a, ca[*la], b, cb[*lb], mode, false) { return Some(p); }
+        let m = pa.len().min(pb.len());
+        let front = (0..m).find(|&k| a[ca[pa[k]].index].tag != inspect::TAG_PARA_HEADER || compare_node(a, ca[pa[k]], b, cb[pb[k]], mode, false).is_some()).unwrap_or(m);
+        for j in 0..m - front {
+            let (x, y) = (ca[pa[pa.len() - 1 - j]], cb[pb[pb.len() - 1 - j]]);
+            if let Some(p) = compare_node(a, x, b, y, mode, false) { return Some(format!("cell paragraph: {p}")); }
+        }
+        for &k in &pa[front..pa.len() - (m - front)] {
+            if a[ca[k].index].tag != inspect::TAG_PARA_HEADER || controls(a, ca[k]) { return Some("a removed cell paragraph held controls".into()); }
+        }
+        for &k in &pb[front..pb.len() - (m - front)] {
+            if b[cb[k].index].tag != inspect::TAG_PARA_HEADER || controls(b, cb[k]) { return Some("an added cell paragraph holds controls".into()); }
+        }
+    }
     None
 }
 

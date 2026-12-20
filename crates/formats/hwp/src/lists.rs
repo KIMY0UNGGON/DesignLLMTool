@@ -43,7 +43,7 @@ pub fn markers(doc: &Document, paragraphs: &[(Id, usize, &RParagraph)]) -> BTree
                         (ch, style)
                     }
                 };
-                out.insert(id.clone(), ListMarker { text: ch.to_string(), style });
+                out.insert(id.clone(), ListMarker { text: ch.to_string(), style, line_font: None });
             }
             HeadType::Number | HeadType::Outline => {
                 let outline_id = doc.sections.get(*section).map(|s| s.section_def.outline_numbering_id).unwrap_or(0);
@@ -61,7 +61,7 @@ pub fn markers(doc: &Document, paragraphs: &[(Id, usize, &RParagraph)]) -> BTree
                 let text = expand(&numbering.level_formats[level], c, numbering, level);
                 let head_style = numbering.heads.get(level).map(|h| h.char_shape_id).unwrap_or(u32::MAX);
                 let style = if head_style == u32::MAX { para_style(doc) } else { char_style(doc, head_style) };
-                out.insert(id.clone(), ListMarker { text, style });
+                out.insert(id.clone(), ListMarker { text, style, line_font: None });
             }
         }
     }

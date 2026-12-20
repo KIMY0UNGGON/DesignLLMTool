@@ -67,6 +67,18 @@ impl IdMap {
         for id in drop { self.by_id.remove(&id); }
         self.rebuild();
     }
+    /// Shift the paragraph indices >= `from` of the table cell `cell` (section, host paragraph, control, cell) by `delta`,
+    /// with everything under them, dropping the paragraph `remove` (record 452).
+    pub fn shift_cell_paragraphs(&mut self, cell: [usize; 4], from: usize, delta: isize, remove: Option<usize>) {
+        let mut drop = Vec::new();
+        for (id, loc) in self.by_id.iter_mut() {
+            if loc.path.len() < 5 || loc.path[..4] != cell { continue; }
+            if Some(loc.path[4]) == remove { drop.push(id.clone()); continue; }
+            if loc.path[4] >= from { loc.path[4] = (loc.path[4] as isize + delta) as usize; }
+        }
+        for id in drop { self.by_id.remove(&id); }
+        self.rebuild();
+    }
 }
 
 /// How the projection treats image payloads: stored, stored once per edit session (an item read from the original

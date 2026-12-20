@@ -55,6 +55,15 @@ fn input(artifact: &Artifact, cell: &str) -> String {
     }
 }
 
+#[test]
+fn update_fields_is_refused_for_workbooks() {
+    let assets = Assets::default();
+    let artifact = book(&assets);
+    let error = WorkbookEngine.prepare_change(&artifact, &[Operation::UpdateFields], &ctx(&assets)).unwrap_err();
+    assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+    assert!(error.message.contains("update_fields"));
+}
+
 fn sort_keys(column: u32, descending: bool) -> SortKeySpec {
     SortKeySpec { column, descending, custom_order: None, on: designllm_contracts::SortOn::Values, colour: None }
 }

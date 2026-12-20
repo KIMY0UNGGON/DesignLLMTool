@@ -264,6 +264,9 @@ fn target_picture_in_doc<'a>(doc: &'a FlowDocument, id: &str) -> Option<&'a Node
 /// figure update replaced, and every element under a paragraph that the change removed.
 struct Exemptions {
     hosts: Vec<String>,
+    /// Paragraphs that a join removed (record 412), or that went with their only picture or table (record 451): their
+    /// anchors are exempt in the source only, as the paragraphs after one take its anchor (`removal_shifts`).
+    paragraphs: Vec<String>,
     /// Cells that a merge or a row or column edit removed: their anchors are exempt in the source only.
     cells: Vec<String>,
     children: HashSet<(String, String)>,
@@ -272,11 +275,14 @@ struct Exemptions {
 impl Exemptions {
     fn new(orig: &Loaded, target: &FlowDocument, figure_links: &[FigureLink]) -> Self {
         let mut hosts = Vec::new();
+        let mut paragraphs = Vec::new();
         let mut cells = Vec::new();
         for (osec, tsec) in orig.sections.iter().zip(&target.sections) {
             let target_ids: HashSet<&str> = tsec.blocks.iter().map(block_id).collect();
             for block in &osec.blocks {
-                if !target_ids.contains(block.id()) {
+                if host_removed(block, &target_ids) {
+                    paragraphs.push(block.host_key().to_string());
+                } else if !target_ids.contains(block.id()) {
                     hosts.push(block.host_key().to_string());
                 }
                 // A table cell that the target no longer has was covered by a merge or removed by a row or column edit:
@@ -301,11 +307,13 @@ impl Exemptions {
                 }
             }
         }
-        Exemptions { hosts, cells, children }
+        Exemptions { hosts, paragraphs, cells, children }
     }
 
     fn covers(&self, part: &str, anchor: &str) -> bool {
-        self.covers_out(part, anchor) || self.cells.iter().any(|cell| anchor_matches_prefix(anchor, cell))
+        self.covers_out(part, anchor)
+            || self.cells.iter().any(|cell| anchor_matches_prefix(anchor, cell))
+            || self.paragraphs.iter().any(|paragraph| anchor_matches_prefix(anchor, paragraph))
     }
 
     /// Covered in the saved document too. Removed cells are not: a moved cell can take the anchor of one that was removed.
@@ -511,6 +519,58 @@ fn table_cell_relocations(orig: &Loaded, out: &Loaded, target: &FlowDocument) ->
     maps
 }
 
+/// Whether `block` of the source is gone from the target with its whole `hp:p`: a paragraph that a join removed (record
+/// 412), or a picture or a table that was the sole content of its paragraph (record 451). Not the carrier of an object's
+/// page break, which shares its element with the object.
+fn host_removed(block: &PBlock, target_ids: &HashSet<&str>) -> bool {
+    !target_ids.contains(block.id())
+        && match block {
+            PBlock::Para(p) => !p.page_break_carrier,
+            PBlock::Image(i) => i.sole_content,
+            PBlock::Table(t) => t.sole_content,
+            PBlock::Opaque(_) => false,
+        }
+}
+
+/// Anchor mappings `(part, from, to)` for the blocks after a paragraph that a join removed (record 412). An anchor counts the
+/// `hp:p` elements of one `id` in its section (`xmlx::occurrence`), and Hangul writes most paragraphs with `id="0"`, so a block
+/// after a removed paragraph with the same `id` is that many occurrences lower in the saved part.
+fn removal_shifts(orig: &Loaded, target: &FlowDocument) -> Vec<(String, String, String)> {
+    let split = |key: &str| -> Option<(String, u32)> {
+        let at = key.rfind('#')?;
+        Some((key[..at].to_string(), key[at + 1..].parse().ok()?))
+    };
+    let mut maps = Vec::new();
+    for (osec, tsec) in orig.sections.iter().zip(&target.sections) {
+        let target_ids: HashSet<&str> = tsec.blocks.iter().map(block_id).collect();
+        let removed: Vec<(String, u32)> = osec
+            .blocks
+            .iter()
+            .filter(|b| host_removed(b, &target_ids))
+            .filter_map(|b| split(b.host_key()))
+            .collect();
+        if removed.is_empty() {
+            continue;
+        }
+        let mut seen = HashSet::new();
+        for block in &osec.blocks {
+            let host = block.host_key();
+            if !seen.insert(host) {
+                continue;
+            }
+            let Some((base, k)) = split(host) else { continue };
+            if removed.contains(&(base.clone(), k)) {
+                continue;
+            }
+            let lower = removed.iter().filter(|(b, j)| *b == base && *j < k).count() as u32;
+            if lower > 0 {
+                maps.push((osec.part.clone(), host.to_string(), format!("{base}#{}", k - lower)));
+            }
+        }
+    }
+    maps
+}
+
 fn anchor_matches_prefix(anchor: &str, prefix: &str) -> bool {
     anchor == prefix || (anchor.starts_with(prefix) && anchor[prefix.len()..].starts_with('/'))
 }
@@ -522,6 +582,56 @@ fn remap_anchor(maps: &[(String, String, String)], part: &str, anchor: &str) -> 
         }
     }
     anchor.to_string()
+}
+
+/// Flow blocks of `blocks` in document order, the blocks of table cells after their table (`source_blocks`' order).
+fn flow_blocks_of<'a>(blocks: &'a [FlowBlock], out: &mut Vec<&'a FlowBlock>) {
+    for block in blocks {
+        out.push(block);
+        if let FlowBlock::Table(table) = block {
+            for cell in table.rows.iter().flatten() {
+                flow_blocks_of(&cell.blocks, out);
+            }
+        }
+    }
+}
+
+/// Anchor mappings `(part, from, to)` for the tabs, line breaks and inline objects that Enter moved to another paragraph
+/// (record 412), and for their hidden items. The target's and the saved section's blocks pair in document order, as in
+/// `check_glyph_pitches`; an object is known by its run id, which names the file paragraph that had it.
+fn moved_atom_maps(orig: &Loaded, out: &Loaded, target: &FlowDocument) -> Vec<(String, String, String)> {
+    let mut maps = Vec::new();
+    for ((osec, usec), tsec) in orig.sections.iter().zip(&out.sections).zip(&target.sections) {
+        let mut file = Vec::new();
+        source_blocks(&osec.blocks, &mut file);
+        let mut owners: HashMap<String, (&str, &crate::section::PAtom)> = HashMap::new();
+        for block in file {
+            let PBlock::Para(p) = block else { continue };
+            for (index, atom) in p.runs.iter().enumerate().filter(|(_, run)| run.protected).map(|(index, _)| index).zip(&p.atoms) {
+                owners.insert(crate::section::flow_run_id(&p.id, index), (p.id.as_str(), atom));
+            }
+        }
+        if owners.is_empty() {
+            continue;
+        }
+        let (mut targets, mut saved) = (Vec::new(), Vec::new());
+        flow_blocks_of(&tsec.blocks, &mut targets);
+        source_blocks(&usec.blocks, &mut saved);
+        for (tb, sb) in targets.into_iter().zip(saved) {
+            let (FlowBlock::Paragraph(tp), PBlock::Para(sp)) = (tb, sb) else { continue };
+            for (run, atom) in tp.runs.iter().filter(|run| run.protected).zip(&sp.atoms) {
+                let Some((owner, from)) = owners.get(&run.id) else { continue };
+                if *owner == tp.id {
+                    continue;
+                }
+                maps.push((osec.part.clone(), from.key.clone(), atom.key.clone()));
+                for (a, b) in from.hidden_after.iter().zip(&atom.hidden_after) {
+                    maps.push((osec.part.clone(), a.key.clone(), b.key.clone()));
+                }
+            }
+        }
+    }
+    maps
 }
 
 /// Parsed blocks in the same document order as `ops::all_blocks`, including objects inside cells.
@@ -685,7 +795,11 @@ fn check_glyph_pitches(orig_pkg: &Package, out_pkg: &Package, orig: &Loaded, out
             None => orig.header.char_prs.first(),
         };
         check_native_line(id, &saved_shape.line, &wanted, unchanged || saved_shape.uniform_line, &mut problems);
-        let size = paragraph_font_size(&tp.runs, base.map(|c| c.style.font_size));
+        let size = match (source, tp.runs.as_slice()) {
+            // A new empty paragraph's one run is its base shape, as the reader takes it (Enter at the end, record 412).
+            (None, [run]) if run.text.is_empty() => run.style.font_size,
+            _ => paragraph_font_size(&tp.runs, base.map(|c| c.style.font_size)),
+        };
         let expected = wanted.pitch(size).0;
         if unchanged {
             if sp.format.line_spacing != expected {
@@ -778,6 +892,13 @@ pub fn verify(
     }
     let exempt = Exemptions::new(&orig, target, figure_links);
     let cell_maps = table_cell_relocations(&orig, &out, target);
+    let shifts = removal_shifts(&orig, target);
+    // An object that Enter moved is found under its new paragraph; the file's anchors move there, else they shift.
+    let moves = moved_atom_maps(&orig, &out, target);
+    let follow = |part: &str, anchor: &str| -> String {
+        let moved = remap_anchor(&moves, part, anchor);
+        if moved != anchor { moved } else { remap_anchor(&shifts, part, anchor) }
+    };
     let orig_regions: BTreeMap<(String, String), String> = region_map(&orig.regions)
         .into_iter()
         .map(|((part, anchor), sha)| {
@@ -786,7 +907,7 @@ pub fn verify(
         })
         .filter(|((part, anchor), _)| !exempt.covers(part, anchor))
         .map(|((part, anchor), sha)| {
-            let moved = remap_anchor(&cell_maps, &part, &anchor);
+            let moved = remap_anchor(&cell_maps, &part, &follow(&part, &anchor));
             ((part, moved), sha)
         })
         .collect();
@@ -826,8 +947,13 @@ pub fn verify(
         let (Ok(xo), Ok(xu)) = (Xml::parse(before), Xml::parse(after)) else { continue };
         let inv_before: BTreeMap<String, BTreeSet<String>> = foreign_inventory(&xo)
             .into_iter()
-            .filter(|(anchor, _)| !exempt.cells.iter().any(|cell| anchor_matches_prefix(anchor, cell)))
-            .map(|(anchor, entries)| (remap_anchor(&cell_maps, name, &remap_anchor(&relocations, name, &anchor)), entries))
+            .filter(|(anchor, _)| {
+                !exempt.cells.iter().chain(&exempt.paragraphs).any(|removed| anchor_matches_prefix(anchor, removed))
+            })
+            .map(|(anchor, entries)| {
+                let moved = follow(name, &remap_anchor(&relocations, name, &anchor));
+                (remap_anchor(&cell_maps, name, &moved), entries)
+            })
             .collect();
         let inv_after = foreign_inventory(&xu);
         let mut anchors: BTreeSet<String> = inv_before.keys().cloned().collect();
@@ -836,7 +962,7 @@ pub fn verify(
                 .keys()
                 .filter(|a| {
                     xo.node(a.as_str()).is_some()
-                        || relocations.iter().chain(cell_maps.iter()).any(|(p, _, to)| p == name && anchor_matches_prefix(a, to))
+                        || relocations.iter().chain(cell_maps.iter()).chain(shifts.iter()).chain(moves.iter()).any(|(p, _, to)| p == name && anchor_matches_prefix(a, to))
                 })
                 .cloned(),
         );
@@ -930,10 +1056,16 @@ pub fn verify(
             Ok(x) => x,
             Err(_) => continue,
         };
+        let target_ids: HashSet<&str> = target.sections.get(si).map(|t| t.blocks.iter().map(block_id).collect()).unwrap_or_default();
         for (bi, block) in osec.blocks.iter().enumerate() {
+            // A paragraph that a join removed, or that went with its only picture or table, has no caches left (records
+            // 412, 451).
+            if host_removed(block, &target_ids) {
+                continue;
+            }
             let expect_removed = removals.get(si).and_then(|f| f.get(bi)).copied().unwrap_or(false);
             for key in cache_keys(block) {
-                let present = xml.node(&key).is_some();
+                let present = xml.node(&remap_anchor(&shifts, &osec.part, &key)).is_some();
                 if expect_removed == present {
                     blocking(
                         &mut report,
@@ -1073,7 +1205,7 @@ mod tests {
 
     #[test]
     fn exemptions_cover_only_the_anchor_and_its_descendants() {
-        let exempt = Exemptions { hosts: vec!["hs:sec#0/hp:p[id=5]#1".into()], cells: Vec::new(), children: HashSet::new() };
+        let exempt = Exemptions { hosts: vec!["hs:sec#0/hp:p[id=5]#1".into()], paragraphs: Vec::new(), cells: Vec::new(), children: HashSet::new() };
         assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1"));
         assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1/hp:pic[id=9]#0/hc:img#0"));
         assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#10"));
@@ -1183,7 +1315,7 @@ mod tests {
             figure_links: &[],
             locked_paragraphs: &locked,
             source_blocks: &source_blocks,
-            removable_pictures: &removable,
+            removable_objects: &removable,
             loaded: &loaded,
         };
         let mut lines = crate::ops::NativeLines::new();

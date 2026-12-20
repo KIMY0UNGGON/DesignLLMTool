@@ -413,6 +413,8 @@ pub(super) struct Window {
     pub(super) calls: Vec<(String, Value, Value)>,
     /// The shapes of the last frame `frame` drew.
     pub(super) shapes: Vec<ClippedShape>,
+    /// The text the last frame that copied put on the system clipboard.
+    pub(super) copied: Option<String>,
     /// The RPC worker's own preview path (68i, pixels.rs) for `render.get` and preview reads, and whether the host is one without
     /// `render.pixels` (`open_with_pixel_previews`).
     pixel_previews: Option<(crate::pixels::Previews, bool)>,
@@ -455,6 +457,7 @@ impl Window {
             clock: 1.0,
             calls: Vec::new(),
             shapes: Vec::new(),
+            copied: None,
             pixel_previews,
         };
         window.settle(host);
@@ -555,9 +558,21 @@ impl Window {
     /// One frame at `pixels_per_point` with `events`, then the host's answers to what the frame sent. The frame's shapes are
     /// kept in `shapes`.
     pub(super) fn frame(&mut self, host: &mut Host, pixels_per_point: f32, events: Vec<Event>) {
+        self.frame_with(host, pixels_per_point, events, Modifiers::NONE);
+    }
+
+    /// `frame` with `modifiers` held (Shift for a Shift+click).
+    pub(super) fn frame_with(&mut self, host: &mut Host, pixels_per_point: f32, events: Vec<Event>, modifiers: Modifiers) {
+        self.frame_unanswered(pixels_per_point, events, modifiers);
+        self.settle(host);
+    }
+
+    /// One frame as `frame_with`, but what it sends stays unanswered until a later frame settles: a slow host.
+    pub(super) fn frame_unanswered(&mut self, pixels_per_point: f32, events: Vec<Event>, modifiers: Modifiers) {
         self.clock += 0.05;
         let mut input = screen(pixels_per_point, 1280.0, 800.0);
         input.time = Some(self.clock);
+        input.modifiers = modifiers;
         input.events = events;
         eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
         // The order of `App::update`: the frame, then the board memo gesture is observed and finished on the release.
@@ -566,8 +581,13 @@ impl Window {
             self.app.observe_board_memo_gesture(ctx);
             self.app.finish_board_memo_gesture_if_released(ctx);
         });
+        if let Some(text) = output.platform_output.commands.iter().rev().find_map(|command| match command {
+            eframe::egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        }) {
+            self.copied = Some(text);
+        }
         self.shapes = output.shapes;
-        self.settle(host);
     }
 
     /// Three frames with no input: the board learns its rectangle, then draws page 0 with its texture and transform.

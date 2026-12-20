@@ -5,10 +5,10 @@
 use crate::drawings;
 use crate::{invalid, sheet};
 use designllm_contracts::{DltResult, WorkbookAnchor, WorkbookChartSeries, WorkbookChartSpec, WorkbookChartType};
-use designllm_drawingml_chart::write::{write as write_chart, ChartCache, SeriesCache};
+use designllm_drawingml_chart::write::{combo_groups, write as write_chart, ChartCache, SeriesCache};
 use designllm_package::{opc, xml, Package};
 use ironcalc::base::{cell::CellValue, Model};
-use roxmltree::Document;
+use roxmltree::{Document, Node};
 
 const CONTENT_TYPES: &str = "[Content_Types].xml";
 const CT_CHART: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
@@ -59,23 +59,192 @@ pub(crate) fn edit(package: &mut Package, model: &Model, sheet_part: &str, index
 
 /// `OfficeEdit::SetChartData` (X5-F): points drawing `index` at the sheet range `data`, read as an insert from selection reads it.
 /// The chart's type, titles, legend and data labels are kept, and a series keeps the colour of the series at its position.
+/// On a chart sheet (X10) the range names the worksheet it is on (`Data!A1:C5`). A series keeps the type of the series at its
+/// position too, so a combination chart stays one.
 pub(crate) fn set_data(package: &mut Package, model: &Model, sheet: usize, sheet_part: &str, index: u32, data: &str) -> DltResult<()> {
-    let sheet_name = model.get_worksheets_properties().get(sheet).map(|p| p.name.clone()).ok_or_else(|| invalid("unknown worksheet"))?;
-    let selection = bounds_of(without_sheet(data, &sheet_name)?)?;
+    let chart_sheet = crate::sheet::part_kind(package, sheet_part)? == "chartsheet";
+    let (data_sheet, sheet_name, range) = data_source(model, sheet, data, chart_sheet)?;
+    let selection = bounds_of(&range)?;
     let slot = slot_at(package, sheet_part, index)?;
     let chart_rel = slot.chart_rel.clone().ok_or_else(|| invalid("the drawing is not a chart"))?;
     let chart_part = chart_part_of(package, &slot.drawing_part, &chart_rel)?;
     let current = drawings::chart_spec(package, &chart_part).ok_or_else(|| invalid("the chart cannot be read"))?;
-    let mut spec = spec_from_selection(model, sheet as u32, &sheet_name, selection, current.chart_type)?;
-    spec.title = current.title;
-    spec.x_axis_title = current.x_axis_title;
-    spec.y_axis_title = current.y_axis_title;
-    spec.legend = current.legend;
+    let mut spec = spec_from_selection(model, data_sheet, &sheet_name, selection, current.chart_type)?;
     spec.data_labels = current.data_labels;
     for (series, old) in spec.series.iter_mut().zip(&current.series) {
-        series.color = old.color.clone();
+        series.chart_type = old.chart_type;
     }
-    write_chart_part(package, model, &chart_part, &spec)
+    combo_groups(&spec).map_err(invalid)?;
+    let cache = cache_of(model, &spec)?;
+    let generated = write_chart(&spec, &cache);
+    let updated = update_chart_data(package.part(&chart_part)?, &generated)?;
+    package.set_part(&chart_part, updated)
+}
+
+fn chart_child<'a>(node: Node<'a, 'a>, tag: &str) -> Option<Node<'a, 'a>> {
+    node.children().find(|n| n.has_tag_name((NS_C, tag)))
+}
+
+fn ordered_series<'a>(group: Node<'a, 'a>) -> Vec<Node<'a, 'a>> {
+    let mut items: Vec<_> = group.children().filter(|n| n.has_tag_name((NS_C, "ser"))).collect();
+    items.sort_by_key(|n| chart_child(*n, "order").and_then(|v| v.attribute("val")?.parse::<u32>().ok()).unwrap_or_default());
+    items
+}
+
+/// SetChartData edits bindings and caches. Recreating the chart would lose manual axes, formats and extensions.
+fn update_chart_data(source: &[u8], generated: &str) -> DltResult<Vec<u8>> {
+    let original = sheet::document(source)?;
+    let replacement = Document::parse(generated).map_err(invalid)?;
+    fn plot<'a>(doc: &'a Document<'_>) -> DltResult<Node<'a, 'a>> {
+        doc.descendants().find(|n| n.has_tag_name((NS_C, "plotArea"))).ok_or_else(|| invalid("missing chart plot area"))
+    }
+    let old_plot = plot(&original)?;
+    let new_plot = plot(&replacement)?;
+    let count = |node: Node| node.descendants().filter(|n| n.has_tag_name((NS_C, "ser"))).count();
+    let renumber = count(old_plot) != count(new_plot);
+    // A source file can bind the chart namespace to a different prefix.
+    let fragment = |node: Node| {
+        let tag = node.tag_name().name();
+        generated[node.range()].replacen(&format!("<c:{tag}"), &format!(r#"<c:{tag} xmlns:c="{NS_C}" xmlns:a="{NS_A}""#), 1)
+    };
+    let mut edits = Vec::new();
+    for group in old_plot.children().filter(|n| chart_child(*n, "ser").is_some()) {
+        let Some(new_group) = chart_child(new_plot, group.tag_name().name()) else {
+            edits.push(xml::remove_element(&group.range()));
+            continue;
+        };
+        let old = ordered_series(group);
+        let new = ordered_series(new_group);
+        for (&series, &fresh) in old.iter().zip(&new) {
+            for tag in ["idx", "order", "tx", "cat", "val", "xVal", "yVal"] {
+                if !renumber && matches!(tag, "idx" | "order") { continue; }
+                match (chart_child(series, tag), chart_child(fresh, tag)) {
+                    (Some(node), Some(next)) => edits.push(xml::replace_element(&node.range(), &fragment(next))),
+                    (Some(node), None) => edits.push(xml::remove_element(&node.range())),
+                    (None, Some(next)) => {
+                        let before = match tag {
+                            "tx" => chart_child(series, "order").map(|n| n.range().end),
+                            "cat" => chart_child(series, "val").map(|n| n.range().start),
+                            "xVal" => chart_child(series, "yVal").map(|n| n.range().start),
+                            _ => None,
+                        }.ok_or_else(|| invalid("cannot safely insert a missing chart series field"))?;
+                        edits.push(xml::insert_child(source, &series.range(), Some(before), &fragment(next))?);
+                    }
+                    (None, None) => {}
+                }
+            }
+        }
+        for series in old.iter().skip(new.len()) {
+            edits.push(xml::remove_element(&series.range()));
+        }
+        if new.len() > old.len() {
+            let at = group.children().rfind(|n| n.has_tag_name((NS_C, "ser"))).unwrap().range().end;
+            for &series in new.iter().skip(old.len()) {
+                edits.push(xml::insert_child(source, &group.range(), Some(at), &fragment(series))?);
+            }
+        }
+    }
+    xml::apply_checked(source, edits)
+}
+
+/// The worksheet a chart's data range is on: its index and name, and the range without the sheet. A worksheet's chart takes its
+/// data from its own sheet; a chart sheet has no cells, so its range must name a worksheet.
+fn data_source(model: &Model, sheet: usize, data: &str, chart_sheet: bool) -> DltResult<(u32, String, String)> {
+    let names: Vec<String> = model.get_worksheets_properties().iter().map(|p| p.name.clone()).collect();
+    if chart_sheet {
+        if !data.contains('!') {
+            return Err(invalid("the data range of a chart sheet names its worksheet, such as Data!A1:C5"));
+        }
+        let (name, range) = split_reference(data)?;
+        let at = names.iter().position(|n| n.eq_ignore_ascii_case(&name)).ok_or_else(|| invalid("a chart reference names a sheet the workbook lacks"))?;
+        return Ok((at as u32, names[at].clone(), range));
+    }
+    let name = names.get(sheet).cloned().ok_or_else(|| invalid("unknown worksheet"))?;
+    let range = without_sheet(data, &name)?.to_string();
+    Ok((sheet as u32, name, range))
+}
+
+const CT_CHARTSHEET: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.chartsheet+xml";
+const REL_CHARTSHEET: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chartsheet";
+const NS_MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+const BOOK: &str = "xl/workbook.xml";
+/// The chart of a new chart sheet (X10): a Letter page across less Excel's default margins (0.7 in at the sides, 0.75 in at the
+/// top and bottom), 9.6 in by 7 in, in EMU. Excel fits a chart sheet's chart to its window (`zoomToFit`).
+const SHEET_CHART_CX: i64 = 8_778_240;
+const SHEET_CHART_CY: i64 = 6_400_800;
+
+/// `OfficeEdit::InsertChartSheet` (X10): a chart sheet after the last sheet, named `name` or the first free `Chart<n>`, holding a
+/// chart of `chart_type` from the range `data` of worksheet `sheet`, read as `insert` reads it.
+pub(crate) fn insert_sheet(package: &mut Package, model: &Model, sheet: usize, data: &str, chart_type: WorkbookChartType, name: &str) -> DltResult<()> {
+    let (data_sheet, sheet_name, range) = data_source(model, sheet, data, false)?;
+    let spec = spec_from_selection(model, data_sheet, &sheet_name, bounds_of(&range)?, chart_type)?;
+    let part = append_chart_sheet(package, name.trim())?;
+    let drawing = next_part(package, "xl/drawings/drawing", ".xml");
+    package.set_part(&drawing, EMPTY_DRAWING.as_bytes().to_vec())?;
+    set_content_type(package, &drawing, CT_DRAWING)?;
+    let drawing_rel = add_relationship(package, &part, REL_DRAWING, &format!("/{drawing}"))?;
+    package.set_part(&part, chart_sheet_xml(&drawing_rel).into_bytes())?;
+    let chart_part = next_part(package, "xl/charts/chart", ".xml");
+    write_chart_part(package, model, &chart_part, &spec)?;
+    set_content_type(package, &chart_part, CT_CHART)?;
+    let chart_rel = add_relationship(package, &drawing, REL_CHART, &format!("/{chart_part}"))?;
+    let bytes = package.part(&drawing)?.to_vec();
+    let text = std::str::from_utf8(&bytes).map_err(invalid)?;
+    let at = text.rfind("</").ok_or_else(|| invalid("the drawing part has no root element"))?;
+    package.set_part(&drawing, xml::apply_checked(&bytes, vec![xml::insert_at(at, &absolute_frame_xml(&chart_rel))])?)
+}
+
+/// Adds a chart sheet entry to the workbook (its `sheet`, relationship and content type) and returns the new part's name.
+fn append_chart_sheet(package: &mut Package, name: &str) -> DltResult<String> {
+    let bytes = package.part(BOOK)?.to_vec();
+    let text = std::str::from_utf8(&bytes).map_err(invalid)?;
+    let doc = Document::parse(text).map_err(invalid)?;
+    let root = doc.root_element();
+    if root.children().any(|n| n.is_element() && n.tag_name().name() == "workbookProtection") {
+        return Err(designllm_contracts::DltError::unsupported("workbook structure is protected"));
+    }
+    let tabs = root.children().find(|n| n.is_element() && n.tag_name().name() == "sheets").ok_or_else(|| invalid("missing sheets"))?;
+    let entries: Vec<_> = tabs.children().filter(|n| n.is_element() && n.tag_name().name() == "sheet").collect();
+    let taken: Vec<String> = entries.iter().filter_map(|n| n.attribute("name")).map(str::to_lowercase).collect();
+    let name = if name.is_empty() {
+        (1..).map(|n| format!("Chart{n}")).find(|candidate| !taken.contains(&candidate.to_lowercase())).unwrap_or_default()
+    } else {
+        name.to_string()
+    };
+    if name.eq_ignore_ascii_case("History")
+        || name.encode_utf16().count() > 31
+        || name.contains([':', '\\', '/', '?', '*', '[', ']'])
+        || name.starts_with('\'')
+        || name.ends_with('\'')
+    {
+        return Err(invalid("invalid worksheet name"));
+    }
+    if taken.contains(&name.to_lowercase()) {
+        return Err(invalid("worksheet name already exists"));
+    }
+    let sheet_id = entries.iter().filter_map(|n| n.attribute("sheetId")?.parse::<u32>().ok()).max().unwrap_or(0) + 1;
+    let part = next_part(package, "xl/chartsheets/sheet", ".xml");
+    let rel_id = add_relationship(package, BOOK, REL_CHARTSHEET, &format!("/{part}"))?;
+    let entry = format!(r#"<sheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}" name="{}" sheetId="{sheet_id}" r:id="{rel_id}"/>"#, xml::escape_attr(&name)?);
+    let edit = xml::insert_child(&bytes, &tabs.range(), None, &entry)?;
+    package.set_part(BOOK, xml::apply_checked(&bytes, vec![edit])?)?;
+    set_content_type(package, &part, CT_CHARTSHEET)?;
+    Ok(part)
+}
+
+/// A chart sheet part whose one drawing is relationship `drawing_rel`, fitted to the window as Excel makes it.
+fn chart_sheet_xml(drawing_rel: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<chartsheet xmlns="{NS_MAIN}" xmlns:r="{NS_R}"><sheetPr/><sheetViews><sheetView workbookViewId="0" zoomToFit="1"/></sheetViews><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/><drawing r:id="{drawing_rel}"/></chartsheet>"#
+    )
+}
+
+/// The frame of a chart sheet's chart: an absolute anchor at the sheet's origin.
+fn absolute_frame_xml(chart_rel: &str) -> String {
+    format!(
+        r#"<xdr:absoluteAnchor xmlns:xdr="{NS_XDR}" xmlns:a="{NS_A}" xmlns:c="{NS_C}" xmlns:r="{NS_R}"><xdr:pos x="0" y="0"/><xdr:ext cx="{SHEET_CHART_CX}" cy="{SHEET_CHART_CY}"/><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></xdr:cNvGraphicFramePr></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="{NS_C}"><c:chart r:id="{chart_rel}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:absoluteAnchor>"#
+    )
 }
 
 /// `OfficeEdit::SetDrawingAnchor` (X5-F): moves or resizes drawing `index` to the cells from `from` to `to`. A one-cell anchor
@@ -160,6 +329,8 @@ fn write_chart_part(package: &mut Package, model: &Model, part: &str, spec: &Wor
     if spec.series.is_empty() {
         return Err(invalid("a chart needs a series"));
     }
+    // X10: a series of another type makes a combination chart, which mixes only clustered columns, lines and areas.
+    combo_groups(spec).map_err(invalid)?;
     let cache = cache_of(model, spec)?;
     package.set_part(part, write_chart(spec, &cache).into_bytes())
 }
@@ -191,6 +362,7 @@ fn spec_from_selection(model: &Model, sheet: u32, sheet_name: &str, selection: (
         .into_iter()
         .enumerate()
         .map(|(k, c)| WorkbookChartSeries {
+            chart_type: None,
             name_ref: header.then(|| span_ref(sheet_name, c, r0, c, r0)),
             name: (!header).then(|| format!("Series{}", k + 1)),
             values: span_ref(sheet_name, c, first_row, c, r1),

@@ -7,7 +7,7 @@ use designllm_contracts::WorkbookTable;
 
 /// What a table style gives one cell: a fill, a font colour, bold text, and top or bottom border colours.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Look {
+pub struct Look {
     pub fill: Option<&'static str>,
     pub font_color: Option<&'static str>,
     pub bold: bool,
@@ -17,7 +17,7 @@ pub(crate) struct Look {
 
 /// The tables of a sheet with a built-in style. Tables with an unknown style, or a range that does not parse, give no look.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct TableLooks {
+pub struct TableLooks {
     entries: Vec<Entry>,
 }
 
@@ -34,7 +34,7 @@ struct Entry {
 }
 
 impl TableLooks {
-    pub(crate) fn new(tables: &[WorkbookTable]) -> Self {
+    pub fn new(tables: &[WorkbookTable]) -> Self {
         let entries = tables
             .iter()
             .filter_map(|t| {
@@ -54,7 +54,7 @@ impl TableLooks {
     }
 
     /// The look of the cell at one-based (`r`, `c`); the default look outside every table.
-    pub(crate) fn at(&self, r: u32, c: u32) -> Look {
+    pub fn at(&self, r: u32, c: u32) -> Look {
         let Some(e) = self.entries.iter().find(|e| (e.span.r0..=e.span.r1).contains(&r) && (e.span.c0..=e.span.c1).contains(&c)) else {
             return Look::default();
         };

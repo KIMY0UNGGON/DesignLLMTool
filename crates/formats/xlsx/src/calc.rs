@@ -6,7 +6,7 @@
 use crate::{invalid, sheet};
 use designllm_contracts::{DltResult, WorkbookCalcMode};
 use designllm_package::{xml, Package};
-use ironcalc::base::{cell::CellValue, types::{Cell, FormulaValue}, Model};
+use ironcalc::base::{cell::CellValue, expressions::token::{get_error_by_english_name, Error}, types::{Cell, FormulaValue}, Model};
 use std::collections::{BTreeMap, BTreeSet};
 
 const BOOK: &str = "xl/workbook.xml";
@@ -30,6 +30,7 @@ enum Cached {
     Number(f64),
     Text(String),
     Boolean(bool),
+    Error(Error),
 }
 
 /// The calculation mode the workbook part records. A missing `calcMode` is automatic.
@@ -89,6 +90,7 @@ pub(crate) fn formulas(package: &Package) -> DltResult<BTreeMap<Key, Formula>> {
                 ("n", Some(v)) => v.trim().parse::<f64>().ok().map(Cached::Number),
                 ("str", Some(v)) => Some(Cached::Text(v.to_owned())),
                 ("b", Some(v)) => Some(Cached::Boolean(v == "1")),
+                ("e", Some(v)) => get_error_by_english_name(v).map(Cached::Error),
                 _ => None,
             };
             out.insert((index, row, column), Formula { text, cached });
@@ -111,6 +113,10 @@ pub(crate) fn keys(formulas: &BTreeMap<Key, Formula>, sheet: Option<usize>) -> B
     formulas.keys().filter(|(s, _, _)| sheet.map_or(true, |index| *s == index)).copied().collect()
 }
 
+pub(crate) fn cached_keys(formulas: &BTreeMap<Key, Formula>, recalc: &BTreeSet<Key>) -> Vec<(u32, i32, i32)> {
+    formulas.iter().filter(|(key, formula)| formula.cached.is_some() && !recalc.contains(key)).map(|(&(sheet, row, column), _)| (sheet as u32, row, column)).collect()
+}
+
 /// Puts the cached results into the formula cells of `model` that are not in `recalc`. Returns true when one of those
 /// results differs from the value the model computes now, that is, when a recalculation is pending.
 pub(crate) fn restore(model: &mut Model, formulas: &BTreeMap<Key, Formula>, recalc: &BTreeSet<Key>) -> DltResult<bool> {
@@ -123,11 +129,12 @@ pub(crate) fn restore(model: &mut Model, formulas: &BTreeMap<Key, Formula>, reca
         let fresh = model.get_cell_value_by_index(s as u32, r, c).map_err(invalid)?;
         pending |= !same(&fresh, cached);
         let worksheet = model.workbook.worksheet_mut(s as u32).map_err(invalid)?;
-        if let Some(Cell::CellFormula { v, .. }) = worksheet.sheet_data.cell_mut(r, c) {
+        if let Some(Cell::CellFormula { v, .. } | Cell::ArrayFormula { v, .. }) = worksheet.sheet_data.cell_mut(r, c) {
             *v = match cached {
                 Cached::Number(n) => FormulaValue::Number(*n),
                 Cached::Text(text) => FormulaValue::Text(text.clone()),
                 Cached::Boolean(flag) => FormulaValue::Boolean(*flag),
+                Cached::Error(error) => FormulaValue::new_error(error.clone(), String::new(), String::new()),
             };
         }
     }
@@ -139,6 +146,7 @@ fn same(fresh: &CellValue, cached: &Cached) -> bool {
         (CellValue::Number(a), Cached::Number(b)) => a == b,
         (CellValue::String(a), Cached::Text(b)) => a == b,
         (CellValue::Boolean(a), Cached::Boolean(b)) => a == b,
+        (CellValue::String(a), Cached::Error(b)) => a == &b.to_string(),
         _ => false,
     }
 }

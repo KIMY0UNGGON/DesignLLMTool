@@ -1,6 +1,6 @@
 //! 찾기 및 바꾸기 and 이동 (홈 > 편집 > 찾기 및 선택). 모두 찾기 and 다음 찾기 search the cells the grid holds (formula text
 //! or displayed value, with 대/소문자 구분 and 전체 셀 내용 일치). 바꾸기 changes the active cell and 모두 바꾸기 changes the
-//! selection (or the sheet when one cell is selected) through the engine's `ReplaceText` edit. Cell notes are not searched.
+//! selection (or the sheet when one cell is selected) through the engine's `ReplaceText` edit.
 pub use designllm_workbook_ui::find::*;
 
 
@@ -115,16 +115,24 @@ impl DesktopApp {
                     replace: dialog.replace.clone(),
                     options: options(&dialog),
                 };
-                self.x5g_send_needed(&object_id, vec![edit])?;
-                self.x5g_grid_mut()?.x5g.find.message = "1개 셀을 바꿨습니다".to_owned();
+                self.send_replace(&object_id, edit)?;
             }
             FindAction::ReplaceAll => {
                 let edit = OfficeEdit::ReplaceText { range: scope.map(a1_range), find: dialog.find.clone(), replace: dialog.replace.clone(), options: options(&dialog) };
-                self.x5g_send_needed(&object_id, vec![edit])?;
-                self.x5g_grid_mut()?.x5g.find.message = format!("{}개 셀을 바꿨습니다", found.len());
+                self.send_replace(&object_id, edit)?;
             }
             FindAction::Select(_) | FindAction::Goto => {}
         }
+        Ok(())
+    }
+
+    fn send_replace(&mut self, object_id: &str, edit: OfficeEdit) -> Result<(), String> {
+        let artifact_id = self.active.as_ref().map(|active| active.id.clone()).ok_or("통합 문서가 아닙니다")?;
+        let operations = vec![Operation::EditOfficeObject { object_id: object_id.to_owned(), edit }];
+        let intents = crate::app::kind_commands::intents_of(&operations);
+        self.enqueue_operations_for(operations, intents, PendingAction::WorkbookReplace { artifact_id })
+            .ok_or("바꾸기를 요청하지 못했습니다")?;
+        self.x5g_grid_mut()?.x5g.find.message = "바꾸는 중입니다".to_owned();
         Ok(())
     }
 
@@ -171,8 +179,9 @@ impl DesktopApp {
                 ui.checkbox(&mut dialog.entire_cell, "전체 셀 내용 일치");
                 ui.horizontal(|ui| {
                     ui.label("찾는 위치");
-                    ui.radio_value(&mut dialog.in_values, false, "수식");
-                    ui.radio_value(&mut dialog.in_values, true, "값");
+                    ui.radio_value(&mut dialog.look_in, FindLookIn::Formulas, "수식");
+                    ui.radio_value(&mut dialog.look_in, FindLookIn::Values, "값");
+                    ui.radio_value(&mut dialog.look_in, FindLookIn::Notes, "메모");
                 });
                 ui.horizontal(|ui| {
                     ui.label("검색");
@@ -240,6 +249,7 @@ impl DesktopApp {
 
 #[cfg(test)]
 mod tests {
+    use super::{FindAction, FindLookIn};
     use crate::app::test_support::{Host, Window};
     use designllm_contracts::{Intent, Operation};
     use serde_json::json;
@@ -252,6 +262,125 @@ mod tests {
         let mut window = Window::open(host, &id);
         window.draw(host, 1.0);
         (id, window)
+    }
+
+    #[test]
+    fn replace_reports_confirmed_count_and_zero() {
+        let mut host = Host::start();
+        let (id, mut window) = window_on_formulas(&mut host);
+        {
+            let find = &mut window.app.workbook_grids.get_mut(&id).unwrap().x5g.find;
+            find.find = "2".into();
+            find.replace = "5".into();
+            find.look_in = FindLookIn::Values;
+        }
+        window.app.find_action(FindAction::ReplaceAll).unwrap();
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "바꾸는 중입니다");
+        window.settle(&mut host);
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "1개 셀을 바꿨습니다");
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().x5g.find.find = "missing".into();
+        window.app.find_action(FindAction::ReplaceAll).unwrap();
+        window.settle(&mut host);
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "0개 셀을 바꿨습니다");
+    }
+
+    #[test]
+    fn replace_table_header_respects_formula_cell_reservation() {
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let operations: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"set_text", "node_id":"1!A1", "text":"Sales"},
+            {"op":"set_text", "node_id":"1!A2", "text":"10"},
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"create_table", "range":"A1:A2", "header":true, "name":"Table1"}},
+            {"op":"set_text", "node_id":"1!C1", "text":"=SUM(Table1[Sales])"}
+        ])).unwrap();
+        let revision = host.apply(&id, operations, [Intent::Content, Intent::Design, Intent::Data].into()).unwrap();
+        host.call("targets.reserve", json!({"artifact_id":id, "expected_revision":revision, "view_id":"other", "owner":"other", "node_ids":["1!C1"]})).unwrap();
+        let edits: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"replace_text", "range":"A1", "find":"Sales", "replace":"Revenue", "options":{"look_in":"values"}}},
+            {"op":"set_text", "node_id":"1!A1", "text":"Revenue"},
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"set_cell_text", "cell":"A1", "text":"Revenue"}}
+        ])).unwrap();
+        for edit in edits {
+            let error = host.apply(&id, vec![edit], [Intent::Content].into()).expect_err("the reserved formula changes along with its table header");
+            assert_eq!(error.code, designllm_contracts::ErrorCode::TargetBusy);
+        }
+    }
+
+    #[test]
+    fn replace_table_header_counts_matches_not_updated_references() {
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let operations: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"set_text", "node_id":"1!A1", "text":"Sales"},
+            {"op":"set_text", "node_id":"1!A2", "text":"10"},
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"create_table", "range":"A1:A2", "header":true, "name":"Table1"}},
+            {"op":"set_text", "node_id":"1!C1", "text":"=SUM(Table1[Sales])"}
+        ])).unwrap();
+        host.apply(&id, operations, [Intent::Content, Intent::Design, Intent::Data].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let find = &mut window.app.workbook_grids.get_mut(&id).unwrap().x5g.find;
+        find.find = "Sales".into();
+        find.replace = "Revenue".into();
+        find.look_in = FindLookIn::Values;
+        window.app.find_action(FindAction::ReplaceAll).unwrap();
+        window.settle(&mut host);
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "1개 셀을 바꿨습니다");
+    }
+
+    #[test]
+    fn find_and_replace_legacy_notes_excludes_threads() {
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let operations: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"set_cell_note", "cell":"A1", "author":"Alice", "text":"old note"}},
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"threaded_comment", "cell":"B2", "change":{"kind":"create", "author":"Bob", "text":"old thread"}}}
+        ])).unwrap();
+        host.apply(&id, operations, [Intent::Content].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let find = &mut window.app.workbook_grids.get_mut(&id).unwrap().x5g.find;
+        find.find = "old".into();
+        find.replace = "new".into();
+        find.look_in = FindLookIn::Notes;
+        window.app.find_action(FindAction::FindAll).unwrap();
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.results, [(1, 1)]);
+        window.app.find_action(FindAction::ReplaceAll).unwrap();
+        window.settle(&mut host);
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "1개 셀을 바꿨습니다");
+        let artifact = host.artifact(&id);
+        let designllm_contracts::ArtifactBody::Workbook(sheets) = artifact.body else { panic!("workbook") };
+        assert_eq!(sheets[0].notes["A1"].text, "new note");
+        assert_eq!(sheets[0].threads["B2"].messages[0].text, "old thread");
+    }
+
+    #[test]
+    fn find_and_replace_uses_displayed_numbers_and_formula_inputs() {
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Workbook");
+        let operations: Vec<Operation> = serde_json::from_value(json!([
+            {"op":"set_text", "node_id":"1!A1", "text":"1234.5"},
+            {"op":"set_text", "node_id":"1!B1", "text":"=AGGREGATE(9,6,A1:A1)"},
+            {"op":"edit_office_object", "object_id":"1", "edit":{"action":"cell_format", "range":"A1", "number_format":"#,##0.00"}}
+        ])).unwrap();
+        host.apply(&id, operations, [Intent::Content, Intent::Design].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        let find = &mut window.app.workbook_grids.get_mut(&id).unwrap().x5g.find;
+        find.find = "1,234.50".into();
+        find.replace = "2,000.25".into();
+        find.look_in = FindLookIn::Values;
+        window.app.find_action(FindAction::FindAll).unwrap();
+        assert!(window.app.workbook_grids[&id].x5g.find.results.contains(&(1, 1)));
+        window.app.find_action(FindAction::ReplaceAll).unwrap();
+        window.settle(&mut host);
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "1개 셀을 바꿨습니다");
+        let artifact = host.artifact(&id);
+        let designllm_contracts::ArtifactBody::Workbook(sheets) = artifact.body else { panic!("workbook") };
+        assert_eq!(sheets[0].cells["A1"].display, "2,000.25");
+        assert_eq!(sheets[0].cells["B1"].input, "=AGGREGATE(9,6,A1:A1)");
     }
 
     #[test]

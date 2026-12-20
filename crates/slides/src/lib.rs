@@ -20,6 +20,10 @@ mod guard;
 mod layout;
 mod native;
 mod ops;
+#[cfg(test)]
+mod ppt_axes;
+#[cfg(test)]
+mod ppt_axes2;
 
 use std::collections::{BTreeMap, BTreeSet};
 

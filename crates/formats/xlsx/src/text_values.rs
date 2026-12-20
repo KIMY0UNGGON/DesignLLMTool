@@ -1,6 +1,5 @@
 //! The value Excel's Text to Columns stores for one part under a column data format (Excel 16, Korean locale), and the number
-//! format of its cell. The rules are read from Excel's own output (target/agile/x5/g/text_columns_truth*.json). Not covered:
-//! `year/month` pairs (`2026/5`), `1,234` read as a date under MDY, and time-only parts under a date format.
+//! format of its cell. The rules are read from Excel's own output (target/agile/x5/g/text_columns_truth*.json).
 //! Two-digit years: below 30 is 20xx, from 30 is 19xx. A slash or dash with a two-digit year falls back to year-month-day
 //! when the order does not fit, under YDM and DYM (the only orders where the fallback was seen).
 
@@ -56,6 +55,30 @@ pub(super) fn stored(text: &str, order: Option<Order>, year: i32) -> Stored {
 pub(super) fn current_year() -> i32 {
     let days = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64 / 86_400).unwrap_or(0);
     civil_year(days)
+}
+
+/// Direct entry uses month/day order for short dates. Text to Columns has its own order rules.
+pub(super) fn entry_date(text: &str, year: i32) -> Option<Stored> {
+    let (parts, sep) = tokens(text.trim())?;
+    let sep = sep.filter(|c| matches!(c, '/' | '-'))?;
+    let date = match parts.as_slice() {
+        [a, b] if a.len() <= 2 => {
+            let (m, n) = (a.parse().ok()?, b.parse().ok()?);
+            if b.len() == 4 {
+                valid(n, m, 1, MONTH_YEAR)
+            } else {
+                valid(i64::from(year), m, n, r#"m"월" d"일""#)
+                    .or_else(|| (b.len() == 2 && n > 31).then(|| valid(year_of(n), m, 1, MONTH_YEAR)).flatten())
+            }
+        }
+        [_, _] => None,
+        [a, b, c] => three(a, b, c, sep, Some(Order::Mdy)),
+        _ => return None,
+    };
+    Some(match date {
+        Some((y, m, d, format)) => Stored::Date { serial: serial(y, m, d), format },
+        None => Stored::Text(text.to_owned()),
+    })
 }
 
 fn number(text: &str) -> Option<Stored> {
@@ -188,8 +211,11 @@ fn three(a: &str, b: &str, c: &str, sep: char, order: Option<Order>) -> Option<(
 /// Day and month without a year (`3/5`, `3-5`, `3.5` under a date order): the current year.
 fn two(a: &str, b: &str, sep: char, order: Option<Order>, year: i32) -> Option<(i64, i64, i64, &'static str)> {
     let (a_n, b_n) = (a.parse::<i64>().ok()?, b.parse::<i64>().ok()?);
-    // A year and a month, as 2026/5: a month-year date under every order.
+    // DYM can split 2026/5 into day 20, year 26, month 5.
     if a.len() == 4 && sep == '/' {
+        if order == Some(Order::Dym) {
+            if let Some(date) = valid(year_of(a_n % 100), b_n, a_n / 100, DATE) { return Some(date); }
+        }
         return valid(a_n, b_n, 1, MONTH_YEAR);
     }
     // A month and a four-digit year, as 5/2026: under MDY the digits are a day and a two-digit year (2026-05-20); under MYD and
@@ -288,7 +314,8 @@ fn days_in_month(year: i64, month: i64) -> i64 {
 
 /// The Excel serial of a date (1900 date system: serial 1 is 1900-01-01, 25569 is 1970-01-01).
 fn serial(year: i64, month: i64, day: i64) -> f64 {
-    (days_from_civil(year, month, day) + 25_569) as f64
+    // The 1900 system reserves serial 60 for its fictitious leap day.
+    (days_from_civil(year, month, day) + 25_569 - i64::from(year == 1900 && month < 3)) as f64
 }
 
 /// Days from 1970-01-01 to the date (proleptic Gregorian).
@@ -480,9 +507,22 @@ mod tests {
     /// column reports every text as "@", and General as "G/표준".
     #[test]
     fn excel_16_reads_year_month_and_clock_pairs_like_the_truth() {
-        // text_columns_truth.json and text_columns_truth2.json: 2026/5 is May 2026 under every order.
+        // DYM interprets the four digits as day and year; the other sampled orders use year and month.
         assert_eq!(general("2026/5"), date(on(2026, 5, 1), MONTH_YEAR));
         assert_eq!(under(Order::Ydm, "2026/5"), date(on(2026, 5, 1), MONTH_YEAR));
+        assert_eq!(under(Order::Dym, "2026/5"), date(on(2026, 5, 20), DATE));
+        assert_eq!(under(Order::Dym, "2025/5"), date(on(2025, 5, 20), DATE));
+        assert_eq!(under(Order::Dym, "2031/7"), date(on(1931, 7, 20), DATE));
+        assert_eq!(under(Order::Dym, "1901/3"), date(on(2001, 3, 19), DATE));
+        assert_eq!(under(Order::Dym, "2005/10"), date(on(2005, 10, 20), DATE));
+        assert_eq!(under(Order::Dym, "3226/5"), date(on(3226, 5, 1), MONTH_YEAR));
+        assert_eq!(under(Order::Dym, "3126/2"), date(on(3126, 2, 1), MONTH_YEAR));
+        assert_eq!(under(Order::Dym, "3026/2"), date(on(3026, 2, 1), MONTH_YEAR));
+        assert_eq!(under(Order::Dym, "2924/2"), date(on(2024, 2, 29), DATE));
+        assert_eq!(under(Order::Dym, "2925/2"), date(on(2925, 2, 1), MONTH_YEAR));
+        assert_eq!(under(Order::Dym, "2000/1"), date(on(2000, 1, 20), DATE));
+        assert_eq!(under(Order::Dym, "2026/13"), text("2026/13"));
+        assert_eq!(under(Order::Dym, "0026/5"), text("0026/5"));
         // 5/2026 is May 2026 under MYD and DYM, and under MDY the digits 20 and 26 are the day and year.
         assert_eq!(under(Order::Myd, "5/2026"), date(on(2026, 5, 1), MONTH_YEAR));
         assert_eq!(under(Order::Dym, "5/2026"), date(on(2026, 5, 1), MONTH_YEAR));

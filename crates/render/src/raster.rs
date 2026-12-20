@@ -45,33 +45,50 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
     let origin = |v: i64| { let n = i128::from(v) * i128::from(profile.dpi); if n % i128::from(EMU_PER_INCH) == 0 { (n / i128::from(EMU_PER_INCH)) as f32 } else { px(v) } };
     let base = if region.is_some() { Transform::from_translate(-origin(area.x), -origin(area.y)) } else { Transform::identity() };
     let turns = crate::transform::Turns::new(page);
+    let clips = crate::clip::Clips::new(page);
+    // The mask of the last clip drawn through. A clipped node's primitives come one after another, so one mask is kept and
+    // rebuilt only when the clip (or the node's turn) changes.
+    let mut clip_mask: Option<(Rect, Option<crate::transform::Affine>, Mask)> = None;
     for primitive in &page.primitives {
         let node_map = turns.of(primitive);
-        if region.is_some() && !crate::region::reaches(primitive, node_map, area) { continue; }
+        let clip = clips.of(primitive);
+        if clip.is_some_and(crate::clip::hides) { continue; }
+        if region.is_some() && !crate::region::reaches(primitive, node_map, clip, area) { continue; }
         // The node's rotation and mirror (if any) sit between the primitive and the region: region · node · primitive.
         let region_base = base;
         let base = node_map.map_or(region_base, |turn| region_base.pre_concat(turn.raster(k)));
         // The node's turn alone, for shadows: a shadow is cast in the node's frame and turned with it.
         let turn = node_map.map(|turn| turn.raster(k));
         let moved = |t: Transform| t.post_concat(base);
+        // The node's clip as a page-sized mask, laid out in the node's frame like its primitives (region · node · clip).
+        let mask: Option<&Mask> = match clip {
+            Some(rect) => {
+                if !matches!(&clip_mask, Some((r, m, _)) if *r == rect && *m == node_map) {
+                    clip_mask = clip_rect_mask(pm.width(), pm.height(), rect, k, base).map(|mask| (rect, node_map, mask));
+                }
+                let Some((_, _, mask)) = &clip_mask else { continue };
+                Some(mask)
+            }
+            None => None,
+        };
         match primitive {
-            Primitive::Path { node_id, bounds, path, style } => draw_path(&mut pm, node_id, *bounds, path, style, k, base, region_base, turn, diags),
+            Primitive::Path { node_id, bounds, path, style } => draw_path(&mut pm, node_id, *bounds, path, style, k, base, region_base, turn, mask, diags),
             // v1.2 effects take their own branch; v1.1 styles keep the exact v1.1 drawing below.
             Primitive::Shape { node_id, bounds, shape, style } if crate::v12::has_effects(style) => {
                 let kind = ShapeKind::parse(shape);
                 if kind == ShapeKind::Unknown { diags.add("shape_approximated", format!("Shape '{shape}' is drawn as its bounding rectangle"), Some(node_id), false); }
-                draw_shape_v12(&mut pm, node_id, *bounds, kind, style, k, base, region_base, turn, diags);
+                draw_shape_v12(&mut pm, node_id, *bounds, kind, style, k, base, region_base, turn, mask, diags);
             }
-            Primitive::Line { node_id, from, to, style, arrow } if crate::v12::has_effects(style) => draw_line_v12(&mut pm, node_id, *from, *to, style, *arrow, k, base, diags),
+            Primitive::Line { node_id, from, to, style, arrow } if crate::v12::has_effects(style) => draw_line_v12(&mut pm, node_id, *from, *to, style, *arrow, k, base, mask, diags),
             Primitive::Shape { node_id, bounds, shape, style } => {
                 let kind = ShapeKind::parse(shape);
                 if kind == ShapeKind::Unknown { diags.add("shape_approximated", format!("Shape '{shape}' is drawn as its bounding rectangle"), Some(node_id), false); }
                 let Some(path) = shape_path(kind, px(bounds.x), px(bounds.y), px(bounds.width), px(bounds.height)) else { continue };
-                if let Some(fill) = diags.color(&style.fill, node_id) { pm.fill_path(&path, &paint(fill), FillRule::Winding, base, None); }
+                if let Some(fill) = diags.color(&style.fill, node_id) { pm.fill_path(&path, &paint(fill), FillRule::Winding, base, mask); }
                 if style.stroke_width > 0 {
                     if let Some(stroke) = diags.color(&style.stroke, node_id) {
                         let s = Stroke { width: px(style.stroke_width).max(0.1), ..Stroke::default() };
-                        pm.stroke_path(&path, &paint(stroke), &s, base, None);
+                        pm.stroke_path(&path, &paint(stroke), &s, base, mask);
                     }
                 }
             }
@@ -82,7 +99,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                 pb.move_to(px(from.x), px(from.y));
                 pb.line_to(px(to.x), px(to.y));
                 if let Some(path) = pb.finish() {
-                    pm.stroke_path(&path, &paint(color), &Stroke { width, ..Stroke::default() }, base, None);
+                    pm.stroke_path(&path, &paint(color), &Stroke { width, ..Stroke::default() }, base, mask);
                 }
                 if *arrow {
                     if let Some(head) = crate::encode::arrow_head(*from, *to, style.stroke_width) {
@@ -91,7 +108,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                         pb.line_to(px(head[1].x), px(head[1].y));
                         pb.line_to(px(head[2].x), px(head[2].y));
                         pb.close();
-                        if let Some(path) = pb.finish() { pm.fill_path(&path, &paint(color), FillRule::Winding, base, None); }
+                        if let Some(path) = pb.finish() { pm.fill_path(&path, &paint(color), FillRule::Winding, base, mask); }
                     }
                 }
             }
@@ -101,10 +118,17 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                 let look = fit.is_some() || image_crop_pixel_rect.is_some() || style.is_some();
                 let op = style.as_ref().map(effects::opacity).unwrap_or(1.0);
                 let radius = style.as_ref().map(|s| effects::corner_radius(s, *bounds, false)).unwrap_or(0);
-                if let Some(s) = style { shadows_v12(&mut pm, s, k, op, region_base, &|dx, dy, out| turned(box_path(ShapeKind::Rect, *bounds, radius, k, dx, dy, out), turn), node_id, diags); }
-                let clip = if radius > 0 || *fit == Some(ImageFit::Cover) {
-                    box_path(ShapeKind::Rect, *bounds, radius, k, 0.0, 0.0, 0.0).and_then(|p| { let mut m = Mask::new(pm.width(), pm.height())?; m.fill_path(&p, FillRule::Winding, true, base); Some(m) })
+                if let Some(s) = style { shadows_v12(&mut pm, s, k, op, region_base, &|dx, dy, out| turned(box_path(ShapeKind::Rect, *bounds, radius, k, dx, dy, out), turn), mask, node_id, diags); }
+                // The picture's own clip (corner radius, cover overflow) intersected with the node's clip.
+                let own = if radius > 0 || *fit == Some(ImageFit::Cover) {
+                    box_path(ShapeKind::Rect, *bounds, radius, k, 0.0, 0.0, 0.0).and_then(|p| {
+                        let mut m = Mask::new(pm.width(), pm.height())?;
+                        m.fill_path(&p, FillRule::Winding, true, base);
+                        if let Some(rect) = clip { m.intersect_path(&clip_rect_path(rect, k)?, FillRule::Winding, true, base); }
+                        Some(m)
+                    })
                 } else { None };
+                let clip = own.as_ref().or(mask);
                 match assets.read(asset).and_then(|bytes| {
                     if image_crop_pixel_rect.is_some() && sniff(&bytes) == ImageKind::Jpeg {
                         validate_jpeg_crop_orientation(&bytes)?;
@@ -132,7 +156,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                         let sy = px(dest.height) / height as f32;
                         let t = moved(Transform::from_row(sx, 0.0, 0.0, sy, px(dest.x), px(dest.y)));
                         let quality = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, opacity: op, ..PixmapPaint::default() };
-                        pm.draw_pixmap(0, 0, src.as_ref(), &quality, t, clip.as_ref());
+                        pm.draw_pixmap(0, 0, src.as_ref(), &quality, t, clip);
                     }
                     other => {
                         let error = match other { Err(e) => Some(e), Ok(_) => None };
@@ -141,7 +165,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                         diags.add(code, format!("Image {node_id} is shown as a placeholder: {reason}"), Some(node_id), true);
                         let grey = Rgba { r: 0xE5, g: 0xE7, b: 0xEB, a: 255 };
                         let path = if look { box_path(ShapeKind::Rect, *bounds, radius, k, 0.0, 0.0, 0.0) } else { shape_path(ShapeKind::Rect, px(bounds.x), px(bounds.y), px(bounds.width), px(bounds.height)) };
-                        if let Some(path) = path { pm.fill_path(&path, &paint(faded(grey, op)), FillRule::Winding, base, None); }
+                        if let Some(path) = path { pm.fill_path(&path, &paint(faded(grey, op)), FillRule::Winding, base, mask); }
                     }
                 }
             }
@@ -157,10 +181,10 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                     let s = style.font_size as f32 / f32::from(face.units_per_em) * k;
                     let skew = if style.italic && !face.italic { s * OBLIQUE } else { 0.0 };
                     let t = moved(Transform::from_row(s, 0.0, skew, -s, px(origin.x + g.position.x), px(origin.y + g.position.y)));
-                    pm.fill_path(&path, &p, FillRule::Winding, t, None);
+                    pm.fill_path(&path, &p, FillRule::Winding, t, mask);
                     if crate::synthetic_bold(style, face.weight) {
                         let stroke = Stroke { width: f32::from(face.units_per_em) * 0.03, ..Stroke::default() };
-                        pm.stroke_path(&path, &p, &stroke, t, None);
+                        pm.stroke_path(&path, &p, &stroke, t, mask);
                     }
                 }
                 for (from, to, width) in crate::shape::text_decorations(glyphs, *origin, style, shaped)? {
@@ -168,13 +192,26 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                     pb.move_to(px(from.x), px(from.y));
                     pb.line_to(px(to.x), px(to.y));
                     if let Some(path) = pb.finish() {
-                        pm.stroke_path(&path, &p, &Stroke { width: px(width).max(0.1), ..Stroke::default() }, base, None);
+                        pm.stroke_path(&path, &p, &Stroke { width: px(width).max(0.1), ..Stroke::default() }, base, mask);
                     }
                 }
             }
         }
     }
     Ok(pm)
+}
+
+/// A node's clip rectangle (page EMU) as a path in page pixels.
+fn clip_rect_path(rect: Rect, k: f32) -> Option<tiny_skia::Path> {
+    Some(PathBuilder::from_rect(tiny_skia::Rect::from_xywh(rect.x as f32 * k, rect.y as f32 * k, rect.width as f32 * k, rect.height as f32 * k)?))
+}
+
+/// A `width` × `height` mask that shows a node's clip rectangle, placed by `base` (region · node turn) as the node's
+/// primitives are.
+fn clip_rect_mask(width: u32, height: u32, rect: Rect, k: f32, base: Transform) -> Option<Mask> {
+    let mut mask = Mask::new(width, height)?;
+    mask.fill_path(&clip_rect_path(rect, k)?, FillRule::Winding, true, base);
+    Some(mask)
 }
 
 pub(crate) fn shape_path(kind: ShapeKind, x: f32, y: f32, w: f32, h: f32) -> Option<tiny_skia::Path> {
@@ -231,24 +268,25 @@ fn fill_paint(style: &Style, value: &str, bounds: Rect, k: f32, opacity: f32, no
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stroke_v12(pm: &mut Pixmap, path: &tiny_skia::Path, style: &Style, width: i64, k: f32, opacity: f32, base: Transform, node: &str, diags: &mut Diags) {
+fn stroke_v12(pm: &mut Pixmap, path: &tiny_skia::Path, style: &Style, width: i64, k: f32, opacity: f32, base: Transform, mask: Option<&Mask>, node: &str, diags: &mut Diags) {
     if width <= 0 { return; }
     let Some(c) = diags.color(&style.stroke, node) else { return };
     let s = effects::sk_stroke(style, (width as f32 * k).max(0.1), k);
-    effects::stroke_as_fill(pm, path, &s, &paint(faded(c, opacity)), base, None);
+    effects::stroke_as_fill(pm, path, &s, &paint(faded(c, opacity)), base, mask);
 }
 
 /// CSS outer shadows of a box (`shape_at(dx, dy, outset)` builds the box path in page pixels).
 #[allow(clippy::too_many_arguments)]
-/// `window` is the region's transform (identity for a whole page): shadows are placed by it, not by a node's turn.
-fn shadows_v12(pm: &mut Pixmap, style: &Style, k: f32, opacity: f32, window: Transform, shape_at: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>, node: &str, diags: &mut Diags) {
+/// `window` is the region's transform (identity for a whole page): shadows are placed by it, not by a node's turn. `mask` is
+/// the node's clip: a shadow is clipped with its node.
+fn shadows_v12(pm: &mut Pixmap, style: &Style, k: f32, opacity: f32, window: Transform, shape_at: &dyn Fn(f32, f32, f32) -> Option<tiny_skia::Path>, mask: Option<&Mask>, node: &str, diags: &mut Diags) {
     let (ox, oy) = (-window.tx, -window.ty);
     let visible = (ox, oy, ox + pm.width() as f32, oy + pm.height() as f32);
     for s in &style.shadows {
         let Some(c) = diags.color(&s.color, node) else { continue };
         let c = faded(c, opacity);
         if let Some(shadow) = effects::shadow_alpha(s, k, visible, shape_at, c.a) {
-            effects::composite(pm, (shadow.x0 as f32 - ox).round() as i32, (shadow.y0 as f32 - oy).round() as i32, &shadow, c);
+            effects::composite(pm, (shadow.x0 as f32 - ox).round() as i32, (shadow.y0 as f32 - oy).round() as i32, &shadow, c, mask);
         }
     }
 }
@@ -273,22 +311,22 @@ pub(crate) fn box_path(kind: ShapeKind, bounds: Rect, radius: i64, k: f32, dx: f
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_shape_v12(pm: &mut Pixmap, node: &str, bounds: Rect, kind: ShapeKind, style: &Style, k: f32, base: Transform, window: Transform, turn: Option<Transform>, diags: &mut Diags) {
+fn draw_shape_v12(pm: &mut Pixmap, node: &str, bounds: Rect, kind: ShapeKind, style: &Style, k: f32, base: Transform, window: Transform, turn: Option<Transform>, mask: Option<&Mask>, diags: &mut Diags) {
     let op = effects::opacity(style);
     let radius = if kind == ShapeKind::Ellipse { 0 } else { effects::corner_radius(style, bounds, kind == ShapeKind::RoundRect) };
-    shadows_v12(pm, style, k, op, window, &|dx, dy, out| turned(box_path(kind, bounds, radius, k, dx, dy, out), turn), node, diags);
+    shadows_v12(pm, style, k, op, window, &|dx, dy, out| turned(box_path(kind, bounds, radius, k, dx, dy, out), turn), mask, node, diags);
     let Some(path) = box_path(kind, bounds, radius, k, 0.0, 0.0, 0.0) else { return };
-    if let Some(p) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&path, &p, FillRule::Winding, base, None); }
-    stroke_v12(pm, &path, style, style.stroke_width, k, op, base, node, diags);
+    if let Some(p) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&path, &p, FillRule::Winding, base, mask); }
+    stroke_v12(pm, &path, style, style.stroke_width, k, op, base, mask, node, diags);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_line_v12(pm: &mut Pixmap, node: &str, from: Point, to: Point, style: &Style, arrow: bool, k: f32, base: Transform, diags: &mut Diags) {
+fn draw_line_v12(pm: &mut Pixmap, node: &str, from: Point, to: Point, style: &Style, arrow: bool, k: f32, base: Transform, mask: Option<&Mask>, diags: &mut Diags) {
     let op = effects::opacity(style);
     let mut pb = PathBuilder::new();
     pb.move_to(from.x as f32 * k, from.y as f32 * k);
     pb.line_to(to.x as f32 * k, to.y as f32 * k);
-    if let Some(path) = pb.finish() { stroke_v12(pm, &path, style, style.stroke_width.max(1), k, op, base, node, diags); }
+    if let Some(path) = pb.finish() { stroke_v12(pm, &path, style, style.stroke_width.max(1), k, op, base, mask, node, diags); }
     let Some(c) = diags.color(&style.stroke, node) else { return };
     for marker in crate::encode::line_markers(from, to, style, arrow).into_iter().flatten() {
         let [tip, left, right] = marker.points;
@@ -299,7 +337,7 @@ fn draw_line_v12(pm: &mut Pixmap, node: &str, from: Point, to: Point, style: &St
                 pb.line_to(left.x as f32 * k, left.y as f32 * k);
                 pb.line_to(right.x as f32 * k, right.y as f32 * k);
                 pb.close();
-                if let Some(path) = pb.finish() { pm.fill_path(&path, &paint(faded(c, op)), FillRule::Winding, base, None); }
+                if let Some(path) = pb.finish() { pm.fill_path(&path, &paint(faded(c, op)), FillRule::Winding, base, mask); }
             }
             LineEnd::Open => {
                 let mut pb = PathBuilder::new();
@@ -307,18 +345,18 @@ fn draw_line_v12(pm: &mut Pixmap, node: &str, from: Point, to: Point, style: &St
                 pb.line_to(left.x as f32 * k, left.y as f32 * k);
                 pb.move_to(tip.x as f32 * k, tip.y as f32 * k);
                 pb.line_to(right.x as f32 * k, right.y as f32 * k);
-                if let Some(path) = pb.finish() { stroke_v12(pm, &path, style, style.stroke_width.max(1), k, op, base, node, diags); }
+                if let Some(path) = pb.finish() { stroke_v12(pm, &path, style, style.stroke_width.max(1), k, op, base, mask, node, diags); }
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_path(pm: &mut Pixmap, node: &str, bounds: Rect, path: &PathSpec, style: &Style, k: f32, base: Transform, window: Transform, turn: Option<Transform>, diags: &mut Diags) {
+fn draw_path(pm: &mut Pixmap, node: &str, bounds: Rect, path: &PathSpec, style: &Style, k: f32, base: Transform, window: Transform, turn: Option<Transform>, mask: Option<&Mask>, diags: &mut Diags) {
     let Some(p) = effects::sk_path(path, bounds, k) else { return };
     let op = effects::opacity(style);
     // The shadow is the path moved by the shadow's offset and turned with the node. Spread is not applied to a path.
-    shadows_v12(pm, style, k, op, window, &|dx, dy, _spread| turned(p.clone().transform(Transform::from_translate(dx, dy)), turn), node, diags);
-    if let Some(fill) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&p, &fill, effects::sk_fill_rule(path.fill_rule), base, None); }
-    stroke_v12(pm, &p, style, style.stroke_width, k, op, base, node, diags);
+    shadows_v12(pm, style, k, op, window, &|dx, dy, _spread| turned(p.clone().transform(Transform::from_translate(dx, dy)), turn), mask, node, diags);
+    if let Some(fill) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&p, &fill, effects::sk_fill_rule(path.fill_rule), base, mask); }
+    stroke_v12(pm, &p, style, style.stroke_width, k, op, base, mask, node, diags);
 }

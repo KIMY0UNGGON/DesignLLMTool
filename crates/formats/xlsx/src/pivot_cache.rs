@@ -145,7 +145,7 @@ fn shared_items_xml(items: Option<&Vec<Key>>, numbers: &[f64], all_integers: boo
 }
 
 /// The `pivotCacheDefinition` part of a source. `records_id` is the relationship id of the records part.
-pub(crate) fn definition_xml(source: &Source, shared: &[Option<Vec<Key>>], sheet_name: &str, source_ref: &str, records_id: &str) -> DltResult<String> {
+pub(crate) fn definition_xml(source: &Source, shared: &[Option<Vec<Key>>], sheet_name: &str, source_ref: &str, source_name: Option<&str>, records_id: &str) -> DltResult<String> {
     let mut fields = String::new();
     for (f, name) in source.fields.iter().enumerate() {
         let numbers: Vec<f64> = source.records.iter().filter_map(|r| if let Key::Number(n) = r[f] { Some(n) } else { None }).collect();
@@ -159,11 +159,10 @@ pub(crate) fn definition_xml(source: &Source, shared: &[Option<Vec<Key>>], sheet
     }
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<pivotCacheDefinition xmlns="{NS}" xmlns:r="{REL}" r:id="{records_id}" refreshedBy="DesignLLMTool" refreshedDate="{date}" createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="{count}"><cacheSource type="worksheet"><worksheetSource ref="{source_ref}" sheet="{sheet}"/></cacheSource><cacheFields count="{n}">{fields}</cacheFields></pivotCacheDefinition>"#,
+<pivotCacheDefinition xmlns="{NS}" xmlns:r="{REL}" r:id="{records_id}" refreshedBy="DesignLLMTool" refreshedDate="{date}" createdVersion="6" refreshedVersion="6" minRefreshableVersion="3" recordCount="{count}"><cacheSource type="worksheet"><worksheetSource {source_attrs}/></cacheSource><cacheFields count="{n}">{fields}</cacheFields></pivotCacheDefinition>"#,
         date = excel_serial_now(),
         count = source.records.len(),
-        sheet = xml::escape_attr(sheet_name)?,
-        source_ref = xml::escape_attr(source_ref)?,
+        source_attrs = match source_name { Some(name) => format!("name=\"{}\"", xml::escape_attr(name)?), None => format!("ref=\"{}\" sheet=\"{}\"", xml::escape_attr(source_ref)?, xml::escape_attr(sheet_name)?) },
         n = source.fields.len(),
     ))
 }
@@ -196,6 +195,7 @@ pub(crate) fn records_xml(source: &Source, shared: &[Option<Vec<Key>>]) -> Strin
 pub(crate) struct CacheMeta {
     pub(crate) source_sheet: String,
     pub(crate) source_ref: String,
+    pub(crate) source_name: Option<String>,
     pub(crate) fields: Vec<(String, Vec<String>)>,
 }
 
@@ -232,6 +232,7 @@ pub(crate) fn parse_definition(bytes: &[u8]) -> DltResult<CacheMeta> {
     Ok(CacheMeta {
         source_sheet: source.attribute("sheet").unwrap_or_default().to_owned(),
         source_ref: source.attribute("ref").unwrap_or_default().to_owned(),
+        source_name: source.attribute("name").map(str::to_owned),
         fields,
     })
 }

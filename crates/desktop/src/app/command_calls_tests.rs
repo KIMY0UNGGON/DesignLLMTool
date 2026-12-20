@@ -33,6 +33,7 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("edit.find", "UI only: opens the find/replace popover on its find field; no core call"),
     ("edit.replace", "UI only: opens the find/replace popover on its replace field; no core call"),
     ("workbook.format_painter", "needs a worksheet selection and a click; covered by the x5g painter tests"),
+    ("doc.format_painter", "needs a selection and a click on the page; covered by the docx painter tests (ribbon/docx_tabs.rs)"),
     ("workbook.cell_style_apply", "needs a worksheet and a named style; covered by the x5g style tests"),
     ("workbook.cell_style_new", "needs a worksheet and a style name; covered by the x5g style tests"),
     ("workbook.cell_style_modify", "needs a worksheet and a style name; covered by the x5g style tests"),
@@ -456,7 +457,7 @@ fn workbook_error_check_dialog_sends_no_change() {
 
 #[test]
 fn workbook_function_dialog_inserts_the_chosen_function() {
-    // The 함수 삽입 dialog and the category buttons only fill the formula bar: the function is not committed, so no change is sent.
+    // Selecting a function opens its arguments without changing the cell; cancelling at this point is safe.
     let mut host = super::test_support::Host::start();
     let id = host.create("xlsx", "Workbook");
     let mut window = super::test_support::Window::open(&mut host, &id);
@@ -464,8 +465,10 @@ fn workbook_function_dialog_inserts_the_chosen_function() {
     let mark = window.calls.len();
     window.step(&mut host, "workbook.function_insert_dialog", json!({ "category": 5 })).unwrap();
     window.step(&mut host, "workbook.function_insert", json!({ "name": "SUM" })).unwrap();
-    assert_eq!(window.app.workbook_grids.get(&id).unwrap().formula_bar_for_test(), "=SUM()");
-    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "a function goes on the formula bar only");
+    let grid = window.app.workbook_grids.get(&id).unwrap();
+    assert_eq!(grid.formula_bar_for_test(), "");
+    assert_eq!(grid.function_dialog.as_ref().unwrap().arguments.as_ref().unwrap().name, "SUM");
+    assert!(window.calls[mark..].iter().all(|(method, _, _)| method != "changes.apply"), "selecting a function does not change a cell");
     assert!(window.step(&mut host, "workbook.function_insert", json!({ "name": "NOT_A_FUNCTION" })).is_err());
 }
 
@@ -879,7 +882,9 @@ const KIND_RUN: &[&str] = &[
     "props.image_fit", "props.image_alt",
     "page.notes", "props.variant_style", "layer.move_to", "props.grid", "props.grid_span", "props.padding_sides",
     "props.align_self", "props.stroke_style", "props.gradient", "props.gradient_remove", "text.replace", "text.replace_all", "text.style_range",
-    "doc.paragraph_format", "doc.page_setup", "doc.named_style", "doc.table_columns", "web.replace_source", "data.edit_cell", "add.table", "add.page_break", "figure.style", "figure.toggle_sheet",
+    "doc.paragraph_format", "doc.page_setup", "doc.named_style", "doc.table_columns", "doc.section_break", "doc.footnote", "doc.endnote", "doc.bookmark", "doc.cross_reference", "doc.caption", "doc.text_box", "doc.watermark", "doc.shape", "doc.endnote_position", "doc.page_color", "doc.page_borders", "doc.update_fields",
+    "doc.header_footer", "doc.theme_fonts", "doc.paragraph_style", "doc.track_changes", "doc.copy", "doc.cut", "doc.paste", "doc.comment",
+    "doc.comment_delete", "doc.toc", "doc.revisions", "doc.borders", "doc.shading", "doc.hyperlink", "doc.change_case", "doc.list_template", "doc.list_indent", "view.formatting_marks", "view.ruler", "view.navigation_pane", "edit.select_all", "web.replace_source", "data.edit_cell", "add.table", "add.page_break", "figure.style", "figure.toggle_sheet",
     "data.add_column", "data.add_row", "data.remove_row", "data.remove_column", "add.figure_image",
     "fix.grow_to_min", "fix.darken_text", "fix.grow_box", "fix.shrink_text", "fix.grow_parent", "fix.move_into_page", "text.list",
     "layer.find.next", "layer.find.previous", "canvas.open_url", "canvas.interaction.set", "canvas.interaction.remove",
@@ -1490,7 +1495,7 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
         };
         return (recorder, args);
     }
-    if id.starts_with("doc.") || id.starts_with("text.") || id == "add.table" || id == "add.page_break" {
+    if id.starts_with("doc.") || id.starts_with("text.") || id == "add.table" || id == "add.page_break" || matches!(id, "view.formatting_marks" | "view.ruler" | "view.navigation_pane") || id == "edit.select_all" {
         let document = document_with_paragraphs_and_table(host);
         let mut recorder = Recorder::open(host, &document);
         let first = paragraph_id(&recorder, "첫째 문단");
@@ -1506,6 +1511,55 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
                 json!({ "name": name, "bold": true })
             }
             "doc.table_columns" => json!({ "column_widths": [50, 70] }),
+            "doc.section_break" => json!({ "start": "continuous" }),
+            "doc.footnote" => json!({ "text": "각주 글" }),
+            "doc.endnote" => json!({ "text": "미주 글" }),
+            "doc.bookmark" => json!({ "name": "Target" }),
+            "doc.text_box" => json!({ "paragraph_id": first, "offset": 0, "text": "상자 글" }),
+            "doc.watermark" => json!({ "text": "초안" }),
+            "doc.shape" => json!({ "shape": "rectangle" }),
+            "doc.endnote_position" => json!({ "section_end": true }),
+            "doc.page_borders" => json!({ "style": "single" }),
+            "doc.page_color" => json!({ "color": "FFFF00" }),
+            "doc.caption" => json!({ "target_id": first, "offset": 0, "label": "그림", "title": ": 설명" }),
+            "doc.cross_reference" => {
+                recorder.step(host, "doc.bookmark", json!({ "paragraph_id": first, "start": 0, "end": 2, "name": "Target" })).expect("a bookmark");
+                json!({ "paragraph_id": first, "offset": 4, "bookmark": "Target" })
+            }
+            "doc.header_footer" => json!({ "part": "footer", "text": "{PAGE}", "fields": true }),
+            "doc.theme_fonts" => json!({ "heading": "Cambria", "body": "Calibri" }),
+            "doc.paragraph_style" => json!({ "paragraph_id": first, "style": "heading 1" }),
+            "doc.track_changes" => json!({ "on": true }),
+            "doc.comment" => json!({ "paragraph_id": first, "start": 0, "end": 2, "text": "메모 글" }),
+            "doc.comment_delete" => {
+                recorder.step(host, "doc.comment", json!({ "paragraph_id": first, "start": 0, "end": 2, "text": "메모 글" })).expect("a comment");
+                let comments = recorder.app.artifact.as_ref().and_then(|a| a.native.as_ref()).and_then(|n| n.preserved.get(designllm_contracts::DOCX_COMMENTS_KEY).cloned());
+                let id = comments.as_ref().and_then(|c| c[0]["id"].as_str()).expect("the comment is listed").to_owned();
+                json!({ "comment_id": id })
+            }
+            "doc.toc" => json!({ "paragraph_id": first }),
+            "doc.borders" => json!({ "paragraph_id": first, "sides": ["bottom"] }),
+            "doc.shading" => json!({ "paragraph_id": first, "start": 0, "end": 1, "color": "#FFFF00" }),
+            "doc.hyperlink" => json!({ "paragraph_id": first, "start": 0, "end": 2, "url": "https://www.example.com/" }),
+            "doc.list_template" => json!({ "paragraph_id": first, "template": 2, "level": 0 }),
+            "doc.list_indent" => json!({ "paragraph_id": first, "step": 1 }),
+            "view.formatting_marks" | "view.ruler" | "view.navigation_pane" | "edit.select_all" => json!({}),
+            "doc.change_case" => {
+                // The fixture's text is Korean, which has no case: Latin letters to change first.
+                recorder.step(host, "text.replace", json!({ "paragraph_id": first, "start": 0, "end": 0, "text": "ab " })).expect("Latin text");
+                json!({ "paragraph_id": first, "start": 0, "end": 2, "case": "upper" })
+            }
+            "doc.revisions" => {
+                recorder.step(host, "doc.track_changes", json!({ "on": true })).expect("tracking");
+                recorder.step(host, "text.replace", json!({ "paragraph_id": first, "start": 0, "end": 0, "text": "새 " })).expect("a tracked edit");
+                json!({ "accept": true })
+            }
+            "doc.copy" | "doc.cut" => json!({ "paragraph_id": first, "start": 0, "end": 2 }),
+            "doc.paste" => {
+                // The window's own copy, so the paste keeps its formatting whatever the system clipboard holds.
+                recorder.app.invoke("doc.copy", json!({ "paragraph_id": first, "start": 0, "end": 2 })).expect("copy");
+                json!({ "paragraph_id": first, "start": 3, "end": 3 })
+            }
             _ => json!({}),
         };
         recorder.app.select_paragraph(first, "첫째 문단");
@@ -5145,6 +5199,38 @@ fn docx_paragraph_list_and_indent_payloads_set_the_named_paragraph() {
     let format = format_of(&mut host);
     assert!(format.list.is_none(), "no list after `none`");
     assert_eq!(format.left_indent, 36 * EMU_PER_PT);
+}
+
+/// A negative left indent is kept for DOCX, as Word keeps it (bugs/docx-negative-indent-edit.md); an HWPX paragraph keeps no
+/// negative left indent, as before.
+#[test]
+fn a_negative_left_indent_payload_is_kept_for_docx_only() {
+    use designllm_contracts::{FlowBlock, EMU_PER_PT};
+    let first_format = |host: &mut Host, document: &str| {
+        let ArtifactBody::Flow(flow) = host.artifact(document).body else { panic!("a flowing document") };
+        flow.sections[0]
+            .blocks
+            .iter()
+            .find_map(|block| match block {
+                FlowBlock::Paragraph(paragraph) => Some((paragraph.id.clone(), paragraph.format.clone())),
+                _ => None,
+            })
+            .expect("a paragraph")
+    };
+    for kind in ["docx", "hwpx"] {
+        let mut host = Host::start();
+        let document = host.create(kind, "문서");
+        let mut recorder = Recorder::open(&mut host, &document);
+        let (paragraph, _) = first_format(&mut host, &document);
+        let result = recorder.step(&mut host, "doc.paragraph_format", json!({ "paragraph_id": paragraph, "left_indent": -36 }));
+        let left = first_format(&mut host, &document).1.left_indent;
+        if kind == "docx" {
+            result.expect("the negative left indent is applied");
+            assert_eq!(left, -36 * EMU_PER_PT, "DOCX keeps -36 pt");
+        } else {
+            assert_eq!(left, 0, "{kind} keeps no negative left indent ({result:?})");
+        }
+    }
 }
 
 #[test]

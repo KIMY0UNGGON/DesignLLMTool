@@ -421,7 +421,11 @@ mod projection_tests {
     /// Updated for the page setup of `section.rs`: the body starts below the header distance and ends above the footer distance
     /// (as the HWP projection does), the gutter belongs to the left margin, and the section break and the columns are parsed.
     /// The paragraph lines (texts, ids and field ranges of the 41 compared paragraphs) are the same as before this change.
-    const PROJECTION_DIGEST: &str = "afecc229271c9fdc3524b79eb7dd31143732375307ca072bc79f56a6a796c40a";
+    /// Updated for `ParagraphFormat.line_rule` (`None` in these documents) and `Style.position` (`0` in these documents): the debug
+    /// form gains those fields; the lines did not change. Updated for `Style.shaping` (`None` in HWPX) in the same way.
+    /// Updated for `PPara.removable` (record 412) the same way: with that field left out the dump hashes to the digest before.
+    /// Updated for `PPara.joinable` (record 412) the same way.
+    const PROJECTION_DIGEST: &str = "c9196d61c0dd4d722e44d66898dd45f16b0c1bcf08912c17a56e87b02d8494a5";
 
     fn fixture(relative: &str) -> Vec<u8> {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../fixtures").join(relative);

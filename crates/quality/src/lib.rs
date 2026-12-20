@@ -94,6 +94,9 @@ pub const SKIPPED_HEADING: &str = "SKIPPED_HEADING";
 pub const DOC_EXCESS_EMPTY_PARAGRAPHS: &str = "DOC_EXCESS_EMPTY_PARAGRAPHS";
 /// Flow document table cell packs excessive text into a narrow column.
 pub const DOC_TABLE_CELL_CROWDED: &str = "DOC_TABLE_CELL_CROWDED";
+/// DOCX: a cell of an exact-height row, a cell box or a text box hides part of its content (the DOCX layout reports it,
+/// `designllm_flow::DOC_CONTENT_CLIPPED`). Word hides the same content without telling; a warning, so it never blocks an export.
+pub const DOC_CONTENT_CLIPPED: &str = "DOC_CONTENT_CLIPPED";
 
 /// Default severity classification for a design-quality diagnostic code and its measured params.
 pub fn default_severity(code: &str, params: &BTreeMap<String, Value>) -> QualitySeverity {
@@ -110,7 +113,7 @@ pub fn default_severity(code: &str, params: &BTreeMap<String, Value>) -> Quality
         | SLIDE_TEXT_DENSE | SLIDE_TOPIC_TITLES | SLIDE_PLAIN_CLOSING | TEXT_SIZE_SPREAD | LAYOUT_ALL_CENTERED
         | TITLE_LINE_BREAKS | "TOUCH_TARGET_SMALL" | "OUT_OF_PAGE" | "CHILD_OUTSIDE_PARENT"
         | SKIPPED_HEADING | DOC_EXCESS_EMPTY_PARAGRAPHS
-        | DOC_TABLE_CELL_CROWDED => QualitySeverity::Warning,
+        | DOC_TABLE_CELL_CROWDED | DOC_CONTENT_CLIPPED => QualitySeverity::Warning,
         _ => QualitySeverity::Advisory,
     }
 }
@@ -2803,7 +2806,7 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
     }
 
     for d in diagnostics {
-        if matches!(d.code.as_str(), TEXT_CLIPPED | "TEXT_OVERFLOW") {
+        if matches!(d.code.as_str(), TEXT_CLIPPED | "TEXT_OVERFLOW" | DOC_CONTENT_CLIPPED) {
             clipped_nodes.insert(d.node_id.clone().unwrap_or_else(|| d.code.clone()));
         }
         if d.code == NODE_OVERLAP_TEXT {
@@ -4648,6 +4651,10 @@ mod tests {
         assert_eq!(severity_of(&dense_diag), QualitySeverity::Warning);
         let cream_diag = warning(BACKGROUND_CREAM, "a", "cream".into());
         assert_eq!(severity_of(&cream_diag), QualitySeverity::Advisory);
+        // D2: hidden DOCX content is a warning (the strict export gate counts only errors), with or without its params.
+        let clipped = Diagnostic { code: DOC_CONTENT_CLIPPED.into(), message: "hidden".into(), node_id: Some("cell".into()), blocking: false, params: Default::default() };
+        assert_eq!(severity_of(&clipped), QualitySeverity::Warning);
+        assert_eq!(default_severity(DOC_CONTENT_CLIPPED, &BTreeMap::new()), QualitySeverity::Warning);
         assert!(QualitySeverity::Error < QualitySeverity::Warning);
         assert!(QualitySeverity::Warning < QualitySeverity::Advisory);
     }
@@ -4682,7 +4689,7 @@ mod tests {
     #[test]
     fn scene_metrics_computes_whitespace_contrast_font_sizes_overlaps_and_severity_counts() {
         use designllm_contracts::{Point, ShapedText};
-        let shaped = ShapedText {
+        let shaped = ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: px(200), height: px(24) },
             baseline: 0, ascent: 0, descent: 0, line_gap: 0, cap_height: 0,
             glyphs: vec![], caret_x: vec![], grapheme_rects: vec![], fonts_used: vec![], missing_glyphs: vec![],
@@ -4717,6 +4724,7 @@ mod tests {
             ],
             source_map: vec![],
             node_transforms: vec![],
+            node_clips: vec![],
         };
         let scene = RenderScene {
             pages: vec![page],
@@ -5073,7 +5081,7 @@ mod tests {
                 style: Style { gradient: Some(grad.clone()), ..Style::default() },
             })
             .collect();
-        let shaped = ShapedText {
+        let shaped = ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: px(120), height: px(20) },
             baseline: 0,
             ascent: 0,
@@ -5101,6 +5109,7 @@ mod tests {
             primitives: prims,
             source_map: vec![],
             node_transforms: vec![],
+            node_clips: Vec::new(),
         };
         let page1 = RenderPage {
             id: "page1".into(),
@@ -5116,6 +5125,7 @@ mod tests {
             }],
             source_map: vec![],
             node_transforms: vec![],
+            node_clips: vec![],
         };
         let scene = RenderScene {
             pages: vec![page0, page1],

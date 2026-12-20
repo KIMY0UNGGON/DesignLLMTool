@@ -1,0 +1,5 @@
+# Known differences from Word and invariant breaks of the second crossed-condition replay (word_axes2.rs).
+# One key per line. The default test fails on a new key and on a listed key that no longer occurs.
+# Rewrite with DLT_WRITE_KNOWN=1 only after reviewing the change; see docs/office/word-axes2.md.
+style style/ko/word2016 y P004
+style style/la/word2016 y P005

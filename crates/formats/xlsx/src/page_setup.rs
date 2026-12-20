@@ -133,10 +133,7 @@ fn split_sections(text: &str) -> WorkbookHeaderFooter {
 /// `_xlnm.Print_Area` and `_xlnm.Print_Titles` values look like `Report!$A$1:$F$62` and `Report!$A:$A,Report!$1:$2`.
 fn apply_name(setup: &mut WorkbookPageSetup, name: Node<'_, '_>) {
     let Some(value) = name.text() else { return };
-    let references: Vec<String> = value
-        .split(',')
-        .map(|part| part.rsplit('!').next().unwrap_or(part).replace('$', ""))
-        .collect();
+    let references = local_references(value);
     match name.attribute("name") {
         Some("_xlnm.Print_Area") => setup.print_area = Some(references.join(",")),
         Some("_xlnm.Print_Titles") => {
@@ -153,6 +150,15 @@ fn apply_name(setup: &mut WorkbookPageSetup, name: Node<'_, '_>) {
         }
         _ => {}
     }
+}
+
+/// Commas inside a quoted sheet name are not area separators. Doubled apostrophes toggle twice.
+fn local_references(value: &str) -> Vec<String> {
+    let mut quoted = false;
+    value.split(|ch| {
+        if ch == '\'' { quoted = !quoted; }
+        ch == ',' && !quoted
+    }).map(|part| part.rsplit('!').next().unwrap_or(part).trim().replace('$', "")).collect()
 }
 
 // Writer (X5-E). The settings that `view` reads are spliced back into the sheet and workbook XML as text, so every other
@@ -389,10 +395,9 @@ fn current_names(book: &str, index: usize) -> DltResult<(Option<String>, Option<
     for n in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "definedName" && n.attribute("localSheetId") == Some(local.as_str())) {
         let value = n.text().unwrap_or("");
         match n.attribute("name") {
-            Some("_xlnm.Print_Area") => area = Some(value.rsplit('!').next().unwrap_or(value).replace('$', "")),
+            Some("_xlnm.Print_Area") => area = Some(local_references(value).join(",")),
             Some("_xlnm.Print_Titles") => {
-                for part in value.split(',') {
-                    let reference = part.rsplit('!').next().unwrap_or(part).replace('$', "");
+                for reference in local_references(value) {
                     let is_rows = reference.split(':').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
                     if is_rows {
                         rows = Some(reference);
@@ -431,7 +436,20 @@ fn names_xml(book: &str, index: usize, area: Option<&str>, columns: Option<&str>
     }
     let mut added = String::new();
     if let Some(area) = area {
-        added += &format!(r#"<definedName name="_xlnm.Print_Area" localSheetId="{local}">{}</definedName>"#, xml::escape_text(&format!("{prefix}{}", absolute(area)))?);
+        let mut ranges = Vec::new();
+        for item in area.split(',').map(str::trim) {
+            let plain = item.replace('$', "");
+            let valid_band = plain.split_once(':').is_some_and(|(a, b)| {
+                let row = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit()) && crate::sheet::coordinate(&format!("A{v}")).is_ok();
+                let col = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_alphabetic()) && crate::sheet::coordinate(&format!("{}1", v.to_ascii_uppercase())).is_ok();
+                row(a) && row(b) || col(a) && col(b)
+            });
+            if !valid_band && crate::sqref::parse_rect(&plain).is_err() {
+                return Err(invalid(format!("invalid print area {item}")));
+            }
+            ranges.push(format!("{prefix}{}", absolute(&plain)));
+        }
+        added += &format!(r#"<definedName name="_xlnm.Print_Area" localSheetId="{local}">{}</definedName>"#, xml::escape_text(&ranges.join(","))?);
     }
     let titles: Vec<String> = [columns, rows].into_iter().flatten().map(|t| format!("{prefix}{}", absolute(t))).collect();
     if !titles.is_empty() {
@@ -470,11 +488,6 @@ pub(crate) fn break_at(package: &mut Package, part: &str, row: Option<u32>, colu
 
 /// Sets the print area of sheet `sheet_index` (`None` clears it) and keeps its print titles.
 pub(crate) fn print_area(package: &mut Package, sheet_index: usize, range: Option<&str>) -> DltResult<()> {
-    if let Some(r) = range {
-        if !valid_reference(r) {
-            return Err(invalid(format!("print area {r} is not an A1 range")));
-        }
-    }
     let (_, columns, rows) = current_names(&text(package, BOOK_PART)?, sheet_index)?;
     write_names(package, sheet_index, range, columns.as_deref(), rows.as_deref())
 }
@@ -624,6 +637,19 @@ mod writer_tests {
         assert_eq!(starts(&twice), vec![5, 10]);
         let removed = break_xml(&twice, "rowBreaks", 5, false).expect("remove");
         assert_eq!(starts(&removed), vec![10]);
+    }
+
+    #[test]
+    fn print_areas_survive_title_changes_and_quoted_sheet_names() {
+        let book = BOOK.replace("Report", "Q1, O'Brien");
+        let book = names_xml(&book, 0, Some("A1:B3,A8:B10"), None, Some("1:1")).unwrap();
+        assert!(book.contains("'Q1, O''Brien'!$A$1:$B$3,'Q1, O''Brien'!$A$8:$B$10"));
+        let (area, _, rows) = current_names(&book, 0).unwrap();
+        assert_eq!(area.as_deref(), Some("A1:B3,A8:B10"));
+        assert_eq!(rows.as_deref(), Some("1:1"));
+        let changed = names_xml(&book, 0, area.as_deref(), Some("A:B"), None).unwrap();
+        assert_eq!(current_names(&changed, 0).unwrap().0, area);
+        assert!(names_xml(&book, 0, Some("A1:B3,,A8:B10"), None, None).is_err());
     }
 
     #[test]

@@ -393,6 +393,17 @@ pub(crate) struct Evaluation {
     /// Scalar formulas frozen in the current pass: the cells of a loop, and the formulas that read one of them. They are not computed,
     /// and they keep the value they have (see `close_loop`, `freeze_reader`, `store_frozen`).
     pub(crate) frozen: HashSet<CellKey, KeyBuild>,
+    /// Formula cells whose cached results must be read without recalculation.
+    pub(crate) cached_formulas: HashSet<CellKey, KeyBuild>,
+    /// Days between the workbook's date epoch and the 1900 date epoch.
+    pub(crate) date_offset: i64,
+    /// Safely recovered fixed-array cycles, kept fixed while dependents recalculate.
+    pub(crate) recovered_cse: HashSet<CellKey, KeyBuild>,
+    pub(crate) recovered_cse_cells: HashSet<CellKey, KeyBuild>,
+    /// Formula results depending on a calculation the adapter could not complete.
+    pub(crate) uncertain: HashSet<CellKey, KeyBuild>,
+    pub(crate) uncertain_edges: Vec<(CellKey, Vec<CellKey>)>,
+    pub(crate) uncertain_edges_complete: bool,
     /// The sheet whose formulas are evaluated live (see `Model::set_live_sheet`). Its formulas are never frozen.
     pub(crate) live_sheet: Option<u32>,
     /// Cells visited in the current pass whose loop is not closed yet, with their `Visit`. A cell leaves this map when the root of its
@@ -485,6 +496,13 @@ impl Default for Evaluation {
             root: None,
             circular: HashSet::default(),
             frozen: HashSet::default(),
+            cached_formulas: HashSet::default(),
+            date_offset: 0,
+            recovered_cse: HashSet::default(),
+            recovered_cse_cells: HashSet::default(),
+            uncertain: HashSet::default(),
+            uncertain_edges: Vec::new(),
+            uncertain_edges_complete: true,
             live_sheet: None,
             visits: HashMap::default(),
             open: Vec::new(),
@@ -569,10 +587,75 @@ impl<'a> Model<'a> {
         self.evaluation.live_sheet = sheet;
     }
 
+    /// Choose the 1904 date system for date functions and number formatting.
+    pub fn set_date1904(&mut self, enabled: bool) {
+        self.evaluation.date_offset = if enabled { 1462 } else { 0 };
+    }
+
+    /// Keep these formula cells at their stored values during subsequent evaluations.
+    pub fn set_cached_formulas(&mut self, cells: &[(u32, i32, i32)]) {
+        self.evaluation.cached_formulas = cells.iter().copied().collect();
+    }
+
+    pub fn is_cached_formula(&self, sheet: u32, row: i32, column: i32) -> bool {
+        self.evaluation.cached_formulas.contains(&(sheet, row, column)) || self.evaluation.recovered_cse.contains(&(sheet, row, column))
+    }
+
+    pub fn is_recovered_cse_cell(&self, sheet: u32, row: i32, column: i32) -> bool {
+        self.evaluation.recovered_cse_cells.contains(&(sheet, row, column))
+    }
+
+    pub fn has_recovered_cse(&self) -> bool {
+        !self.evaluation.recovered_cse_cells.is_empty()
+    }
+
+    /// Re-evaluate while tracking formulas that read any of these uncertain cells.
+    pub fn set_uncertain_dependencies(&mut self, edges: Vec<((u32, i32, i32), Vec<(u32, i32, i32)>)>, complete: bool) {
+        self.evaluation.uncertain_edges = edges;
+        self.evaluation.uncertain_edges_complete = complete;
+    }
+
+    pub fn track_uncertain_formulas(&mut self, cells: &[(u32, i32, i32)]) -> bool {
+        self.evaluation.uncertain = cells.iter().copied().collect();
+        if cells.is_empty() || !self.evaluation.uncertain_edges_complete { return false; }
+        // shortcut: at most 256 special-dependency rounds, use a dependency graph for longer chains.
+        let rounds = self.evaluation.uncertain_edges.len().saturating_add(1).min(256);
+        for _ in 0..rounds {
+            self.evaluate();
+            let before = self.evaluation.uncertain.len();
+            for (target, reads) in &self.evaluation.uncertain_edges {
+                if reads.iter().any(|cell| self.evaluation.uncertain.contains(cell)) {
+                    self.evaluation.uncertain.insert(*target);
+                }
+            }
+            if self.evaluation.uncertain.len() == before { return true; }
+        }
+        false
+    }
+
+    pub fn is_uncertain_formula(&self, sheet: u32, row: i32, column: i32) -> bool {
+        self.evaluation.uncertain.contains(&(sheet, row, column))
+    }
+
+    fn propagate_uncertainty(&mut self, source: CellReferenceIndex) {
+        if !self.evaluation.uncertain.is_empty() && self.evaluation.uncertain.contains(&key(source)) {
+            if let Some(reader) = self.evaluation.stack.last() {
+                self.evaluation.uncertain.insert(key(*reader));
+            }
+        }
+    }
+
     /// Whether the last evaluation froze the formula at this position (see `close_loop`). A frozen formula keeps its value, which depends on
     /// the order the formulas were entered in, so it is not checked against its formula.
     pub(crate) fn is_frozen_at(&self, sheet: u32, row: i32, column: i32) -> bool {
         self.evaluation.frozen.contains(&(sheet, row, column))
+    }
+
+    /// Whether a fixed array could not be evaluated because it depends on a cycle.
+    pub fn has_unresolved_fixed_array(&self) -> bool {
+        self.evaluation.circular.iter().any(|&(sheet, row, column)| {
+            matches!(self.fetch_cell(CellReferenceIndex { sheet, row, column }).as_deref(), Some(Cell::ArrayFormula { kind: ArrayKind::Cse, .. }))
+        })
     }
 
     /// Sets how many formulas deep the evaluation may recurse. A formula that
@@ -774,6 +857,10 @@ impl<'a> Model<'a> {
             // on record: a read that was not made is nobody's dependency.
             return CalcResult::EmptyCell;
         }
+        self.propagate_uncertainty(cell_reference);
+        if self.is_cached_formula(cell_reference.sheet, cell_reference.row, cell_reference.column) {
+            return self.stored_value(cell_reference);
+        }
         // The cell is looked at, not cloned: what is needed of it is copied
         // out, and the sheet is free again before anything else is evaluated.
         enum Found {
@@ -790,7 +877,7 @@ impl<'a> Model<'a> {
                 None => Found::Constant(self.get_cell_value(cell, cell_reference)),
             },
         };
-        match found {
+        let result = match found {
             Found::Nothing => {
                 self.record_seen(cell_reference, Seen::Empty);
                 CalcResult::EmptyCell
@@ -800,7 +887,9 @@ impl<'a> Model<'a> {
                 self.evaluate_formula_cell(cell_reference, formula_cell)
             }
             Found::Constant(value) => value,
-        }
+        };
+        self.propagate_uncertainty(cell_reference);
+        result
     }
 
     /// A spill cell holds what its anchor wrote. Only a value written by the
@@ -813,6 +902,9 @@ impl<'a> Model<'a> {
         cell_reference: CellReferenceIndex,
         anchor: (i32, i32),
     ) -> CalcResult {
+        if self.is_cached_formula(cell_reference.sheet, anchor.0, anchor.1) {
+            return self.stored_value(cell_reference);
+        }
         let anchor_reference = CellReferenceIndex {
             sheet: cell_reference.sheet,
             row: anchor.0,
@@ -1102,8 +1194,7 @@ impl<'a> Model<'a> {
     }
 
     /// Closes the loop of which `cell_reference` is the root: the cells visited since the root and still open belong to it, and the
-    /// loop is classified as a whole. A loop of scalar formulas outside the live sheet is frozen: each of its cells keeps the value it
-    /// has, and the formulas that read it are frozen too (`freeze_reader`). Any other loop is circular: each of its cells stores `#CIRC!`.
+    /// loop is classified as a whole. Scalar formulas outside the live sheet keep their cached values; array loops remain circular.
     /// A cell on no loop stores its result, or keeps its value if it reads a frozen cell.
     fn close_loop(
         &mut self,
@@ -1134,7 +1225,7 @@ impl<'a> Model<'a> {
                 column: member.2,
             })
             .collect();
-        let scalar = references.iter().all(|reference| {
+        let frozen = references.iter().all(|reference| {
             matches!(self.fetch_cell(*reference).as_deref(), Some(Cell::CellFormula { .. }))
                 && self.evaluation.live_sheet != Some(reference.sheet)
         });
@@ -1143,7 +1234,7 @@ impl<'a> Model<'a> {
             let Some(member_cell) = self.fetch_cell(reference).as_deref().and_then(FormulaCell::of) else {
                 continue;
             };
-            let outcome = if scalar {
+            let outcome = if frozen {
                 self.evaluation.frozen.insert(key(reference));
                 self.store_frozen(reference, member_cell)
             } else {
@@ -1158,8 +1249,7 @@ impl<'a> Model<'a> {
         stored
     }
 
-    /// A formula read a frozen cell, so the formula that read it (`reader`) is frozen as well: what it computes comes from values that do not
-    /// change. An array formula that reads a frozen cell is circular instead (`#CIRC!`), as every formula that read a loop was before.
+    /// A scalar reader of a frozen cell is frozen. Array readers are marked circular until their elements can be tracked separately.
     /// A live sheet's formulas are never frozen.
     fn freeze_reader(&mut self, reader: CellReferenceIndex) {
         if self.evaluation.live_sheet == Some(reader.sheet) {

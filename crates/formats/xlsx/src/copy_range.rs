@@ -39,9 +39,10 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, from: &str, to: &str,
     let doc = sheet::document(bytes)?;
     let root = doc.root_element();
     if sheet::child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
-    if root.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "hyperlink" | "dataValidation" | "conditionalFormatting" | "tablePart" | "legacyDrawing")) {
+    if root.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "hyperlink" | "conditionalFormatting" | "tablePart")) {
         return Err(DltError::unsupported("copying or moving sheets with address-bound metadata is not supported"));
     }
+    crate::metadata_guard::disjoint(pkg, part, &[source, target], mode.is_none())?;
     // Merges as Excel handles them: a merge inside the source moves or copies with its cells; a merge that only partly
     // covers the source is left out of a copy; a destination that partly covers a merge is refused. Paste values and
     // formats keep refusing any merge.
@@ -70,10 +71,6 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, from: &str, to: &str,
     }
     removed.sort_by_key(|r| r.start);
     removed.dedup_by_key(|r| r.start);
-    let rels = opc::rels_part_for(part);
-    if pkg.has_part(&rels) && opc::parse_rels(pkg.part(&rels)?)?.iter().any(|r| r.rel_type.to_ascii_lowercase().contains("comments")) {
-        return Err(DltError::unsupported("copying or moving sheets with comments is not supported"));
-    }
     let data = sheet::child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
     let mut cells = BTreeMap::new();
     let mut rows = BTreeMap::new();

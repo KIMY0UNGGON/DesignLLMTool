@@ -171,6 +171,11 @@ pub fn to_precision_str(value: f64, precision: usize) -> String {
 }
 
 pub fn format_number(value: f64, format_code: &str, locale: &str) -> Formatted {
+    format_number_with_date_offset(value, format_code, locale, 0)
+}
+
+/// Format a number with a workbook-specific date epoch.
+pub fn format_number_with_date_offset(value: f64, format_code: &str, locale: &str, date_offset: i64) -> Formatted {
     let locale = match get_locale(locale) {
         Ok(l) => l,
         Err(_) => {
@@ -181,7 +186,7 @@ pub fn format_number(value: f64, format_code: &str, locale: &str) -> Formatted {
             }
         }
     };
-    formatter::format::format_number(value, format_code, locale)
+    formatter::format::format_number_with_date_offset(value, format_code, locale, date_offset)
 }
 
 #[cfg(test)]

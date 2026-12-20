@@ -1,0 +1,912 @@
+# Known differences to Excel and invariant breaks of excel_pivot.rs (exact set; see docs/office/excel-pivot-axes.md).
+# A new line here needs a bug record; a line that no longer occurs must be removed so the fix cannot regress.
+excel create/dependent/new_item/other Report!B4
+excel create/dependent/new_item/other Report!B5
+excel create/dependent/new_item/other Report!B6
+excel create/dependent/new_item/other Report!C4
+excel create/dependent/new_item/other Report!C5
+excel create/dependent/new_item/other Report!C6
+excel create/dependent/new_item/other Report!F1
+excel create/dependent/new_item/other Report!F2
+excel create/dependent/new_item/other Report!F3
+excel create/dependent/new_item/other Report!F4
+excel create/dependent/new_item/other Report!F5
+excel create/dependent/new_item/same Main!G4
+excel create/dependent/new_item/same Main!G5
+excel create/dependent/new_item/same Main!G6
+excel create/dependent/new_item/same Main!H4
+excel create/dependent/new_item/same Main!H5
+excel create/dependent/new_item/same Main!H6
+excel create/dependent/new_item/same Main!K1
+excel create/dependent/new_item/same Main!K2
+excel create/dependent/new_item/same Main!K3
+excel create/dependent/new_item/same Main!K4
+excel create/dependent/new_item/same Main!K5
+excel create/dependent/none/other Report!F2
+excel create/dependent/none/other Report!F3
+excel create/dependent/none/other Report!F5
+excel create/dependent/none/same Main!K2
+excel create/dependent/none/same Main!K3
+excel create/dependent/none/same Main!K5
+excel create/dependent/value/other Report!F2
+excel create/dependent/value/other Report!F3
+excel create/dependent/value/other Report!F5
+excel create/dependent/value/same Main!K2
+excel create/dependent/value/same Main!K3
+excel create/dependent/value/same Main!K5
+excel create/edit/append_row/row1_val2/other Report!B3
+excel create/edit/append_row/row1_val2/other Report!B4
+excel create/edit/append_row/row1_val2/other Report!B5
+excel create/edit/append_row/row1_val2/other Report!B6
+excel create/edit/append_row/row1_val2/other Report!B7
+excel create/edit/append_row/row1_val2/other Report!C3
+excel create/edit/append_row/row1_val2/other Report!C4
+excel create/edit/append_row/row1_val2/other Report!C5
+excel create/edit/append_row/row1_val2/other Report!C6
+excel create/edit/append_row/row1_val2/other Report!C7
+excel create/edit/append_row/row1_val2/other Report!D3
+excel create/edit/append_row/row1_val2/other Report!D4
+excel create/edit/append_row/row1_val2/other Report!D5
+excel create/edit/append_row/row1_val2/other Report!D6
+excel create/edit/append_row/row1_val2/other Report!D7
+excel create/edit/append_row/row1_val2/other pivot p1 first
+excel create/edit/append_row/row1_val2/other pivot p1 ref
+excel create/edit/append_row/row1_val2/same Main!G3
+excel create/edit/append_row/row1_val2/same Main!G4
+excel create/edit/append_row/row1_val2/same Main!G5
+excel create/edit/append_row/row1_val2/same Main!G6
+excel create/edit/append_row/row1_val2/same Main!G7
+excel create/edit/append_row/row1_val2/same Main!H3
+excel create/edit/append_row/row1_val2/same Main!H4
+excel create/edit/append_row/row1_val2/same Main!H5
+excel create/edit/append_row/row1_val2/same Main!H6
+excel create/edit/append_row/row1_val2/same Main!H7
+excel create/edit/append_row/row1_val2/same Main!I3
+excel create/edit/append_row/row1_val2/same Main!I4
+excel create/edit/append_row/row1_val2/same Main!I5
+excel create/edit/append_row/row1_val2/same Main!I6
+excel create/edit/append_row/row1_val2/same Main!I7
+excel create/edit/append_row/row1_val2/same pivot p1 first
+excel create/edit/append_row/row1_val2/same pivot p1 ref
+excel create/edit/clear/row1_col1/other Report!D6
+excel create/edit/clear/row1_col1/same Main!I6
+excel create/edit/clear/row1_val2/other Report!B3
+excel create/edit/clear/row1_val2/other Report!B4
+excel create/edit/clear/row1_val2/other Report!B5
+excel create/edit/clear/row1_val2/other Report!B6
+excel create/edit/clear/row1_val2/other Report!B7
+excel create/edit/clear/row1_val2/other Report!C3
+excel create/edit/clear/row1_val2/other Report!C4
+excel create/edit/clear/row1_val2/other Report!C5
+excel create/edit/clear/row1_val2/other Report!C6
+excel create/edit/clear/row1_val2/other Report!C7
+excel create/edit/clear/row1_val2/other Report!D3
+excel create/edit/clear/row1_val2/other Report!D4
+excel create/edit/clear/row1_val2/other Report!D5
+excel create/edit/clear/row1_val2/other Report!D6
+excel create/edit/clear/row1_val2/other Report!D7
+excel create/edit/clear/row1_val2/other pivot p1 first
+excel create/edit/clear/row1_val2/other pivot p1 ref
+excel create/edit/clear/row1_val2/same Main!G3
+excel create/edit/clear/row1_val2/same Main!G4
+excel create/edit/clear/row1_val2/same Main!G5
+excel create/edit/clear/row1_val2/same Main!G6
+excel create/edit/clear/row1_val2/same Main!G7
+excel create/edit/clear/row1_val2/same Main!H3
+excel create/edit/clear/row1_val2/same Main!H4
+excel create/edit/clear/row1_val2/same Main!H5
+excel create/edit/clear/row1_val2/same Main!H6
+excel create/edit/clear/row1_val2/same Main!H7
+excel create/edit/clear/row1_val2/same Main!I3
+excel create/edit/clear/row1_val2/same Main!I4
+excel create/edit/clear/row1_val2/same Main!I5
+excel create/edit/clear/row1_val2/same Main!I6
+excel create/edit/clear/row1_val2/same Main!I7
+excel create/edit/clear/row1_val2/same pivot p1 first
+excel create/edit/clear/row1_val2/same pivot p1 ref
+excel create/edit/delete_row/row1/other Main!A3
+excel create/edit/delete_row/row1/other Main!A5
+excel create/edit/delete_row/row1/other Main!A6
+excel create/edit/delete_row/row1/other Main!B3
+excel create/edit/delete_row/row1/other Main!B4
+excel create/edit/delete_row/row1/other Main!B5
+excel create/edit/delete_row/row1/other Main!B6
+excel create/edit/delete_row/row1/other Main!C3
+excel create/edit/delete_row/row1/other Main!C4
+excel create/edit/delete_row/row1/other Main!C5
+excel create/edit/delete_row/row1/other Main!C6
+excel create/edit/delete_row/row1/other Main!D3
+excel create/edit/delete_row/row1/other Main!D4
+excel create/edit/delete_row/row1/other Main!D5
+excel create/edit/delete_row/row1/other Main!D6
+excel create/edit/delete_row/row1/other Report!C5
+excel create/edit/delete_row/row1/other Report!C6
+excel create/edit/delete_row/row1/other pivot p1 source
+excel create/edit/delete_row/row1/other step1 delete_rows
+excel create/edit/delete_row/row1_col1/other Main!A3
+excel create/edit/delete_row/row1_col1/other Main!A5
+excel create/edit/delete_row/row1_col1/other Main!A6
+excel create/edit/delete_row/row1_col1/other Main!B3
+excel create/edit/delete_row/row1_col1/other Main!B4
+excel create/edit/delete_row/row1_col1/other Main!B5
+excel create/edit/delete_row/row1_col1/other Main!B6
+excel create/edit/delete_row/row1_col1/other Main!C3
+excel create/edit/delete_row/row1_col1/other Main!C4
+excel create/edit/delete_row/row1_col1/other Main!C5
+excel create/edit/delete_row/row1_col1/other Main!C6
+excel create/edit/delete_row/row1_col1/other Main!D3
+excel create/edit/delete_row/row1_col1/other Main!D4
+excel create/edit/delete_row/row1_col1/other Main!D5
+excel create/edit/delete_row/row1_col1/other Main!D6
+excel create/edit/delete_row/row1_col1/other Report!D6
+excel create/edit/delete_row/row1_col1/other Report!D7
+excel create/edit/delete_row/row1_col1/other Report!E6
+excel create/edit/delete_row/row1_col1/other Report!E7
+excel create/edit/delete_row/row1_col1/other pivot p1 source
+excel create/edit/delete_row/row1_col1/other step1 delete_rows
+excel create/edit/delete_row/row1_val2/other Main!A3
+excel create/edit/delete_row/row1_val2/other Main!A5
+excel create/edit/delete_row/row1_val2/other Main!A6
+excel create/edit/delete_row/row1_val2/other Main!B3
+excel create/edit/delete_row/row1_val2/other Main!B4
+excel create/edit/delete_row/row1_val2/other Main!B5
+excel create/edit/delete_row/row1_val2/other Main!B6
+excel create/edit/delete_row/row1_val2/other Main!C3
+excel create/edit/delete_row/row1_val2/other Main!C4
+excel create/edit/delete_row/row1_val2/other Main!C5
+excel create/edit/delete_row/row1_val2/other Main!C6
+excel create/edit/delete_row/row1_val2/other Main!D3
+excel create/edit/delete_row/row1_val2/other Main!D4
+excel create/edit/delete_row/row1_val2/other Main!D5
+excel create/edit/delete_row/row1_val2/other Main!D6
+excel create/edit/delete_row/row1_val2/other Report!B3
+excel create/edit/delete_row/row1_val2/other Report!B4
+excel create/edit/delete_row/row1_val2/other Report!B5
+excel create/edit/delete_row/row1_val2/other Report!B6
+excel create/edit/delete_row/row1_val2/other Report!B7
+excel create/edit/delete_row/row1_val2/other Report!C3
+excel create/edit/delete_row/row1_val2/other Report!C4
+excel create/edit/delete_row/row1_val2/other Report!C5
+excel create/edit/delete_row/row1_val2/other Report!C6
+excel create/edit/delete_row/row1_val2/other Report!C7
+excel create/edit/delete_row/row1_val2/other Report!D3
+excel create/edit/delete_row/row1_val2/other Report!D4
+excel create/edit/delete_row/row1_val2/other Report!D5
+excel create/edit/delete_row/row1_val2/other Report!D6
+excel create/edit/delete_row/row1_val2/other Report!D7
+excel create/edit/delete_row/row1_val2/other pivot p1 first
+excel create/edit/delete_row/row1_val2/other pivot p1 ref
+excel create/edit/delete_row/row1_val2/other pivot p1 source
+excel create/edit/delete_row/row1_val2/other step1 delete_rows
+excel create/edit/delete_row/row1_val2/same Main!G3
+excel create/edit/delete_row/row1_val2/same Main!G4
+excel create/edit/delete_row/row1_val2/same Main!G5
+excel create/edit/delete_row/row1_val2/same Main!G6
+excel create/edit/delete_row/row1_val2/same Main!G7
+excel create/edit/delete_row/row1_val2/same Main!H3
+excel create/edit/delete_row/row1_val2/same Main!H4
+excel create/edit/delete_row/row1_val2/same Main!H5
+excel create/edit/delete_row/row1_val2/same Main!H6
+excel create/edit/delete_row/row1_val2/same Main!H7
+excel create/edit/delete_row/row1_val2/same Main!I3
+excel create/edit/delete_row/row1_val2/same Main!I4
+excel create/edit/delete_row/row1_val2/same Main!I5
+excel create/edit/delete_row/row1_val2/same Main!I6
+excel create/edit/delete_row/row1_val2/same Main!I7
+excel create/edit/delete_row/row1_val2/same pivot p1 first
+excel create/edit/delete_row/row1_val2/same pivot p1 ref
+excel create/edit/insert_row/row1/other Main!A6
+excel create/edit/insert_row/row1/other Main!A7
+excel create/edit/insert_row/row1/other Main!B5
+excel create/edit/insert_row/row1/other Main!B6
+excel create/edit/insert_row/row1/other Main!B7
+excel create/edit/insert_row/row1/other Main!C5
+excel create/edit/insert_row/row1/other Main!C6
+excel create/edit/insert_row/row1/other Main!C7
+excel create/edit/insert_row/row1/other Main!D5
+excel create/edit/insert_row/row1/other Main!D6
+excel create/edit/insert_row/row1/other Main!D7
+excel create/edit/insert_row/row1/other Report!B4
+excel create/edit/insert_row/row1/other Report!B5
+excel create/edit/insert_row/row1/other Report!B6
+excel create/edit/insert_row/row1/other Report!C4
+excel create/edit/insert_row/row1/other Report!C5
+excel create/edit/insert_row/row1/other Report!C6
+excel create/edit/insert_row/row1/other Report!C7
+excel create/edit/insert_row/row1/other pivot p1 source
+excel create/edit/insert_row/row1/other step1 insert_rows
+excel create/edit/insert_row/row1/same Main!G4
+excel create/edit/insert_row/row1/same Main!G5
+excel create/edit/insert_row/row1/same Main!G6
+excel create/edit/insert_row/row1/same Main!H4
+excel create/edit/insert_row/row1/same Main!H5
+excel create/edit/insert_row/row1/same Main!H6
+excel create/edit/insert_row/row1_col1/other Main!A6
+excel create/edit/insert_row/row1_col1/other Main!A7
+excel create/edit/insert_row/row1_col1/other Main!B5
+excel create/edit/insert_row/row1_col1/other Main!B6
+excel create/edit/insert_row/row1_col1/other Main!B7
+excel create/edit/insert_row/row1_col1/other Main!C5
+excel create/edit/insert_row/row1_col1/other Main!C6
+excel create/edit/insert_row/row1_col1/other Main!C7
+excel create/edit/insert_row/row1_col1/other Main!D5
+excel create/edit/insert_row/row1_col1/other Main!D6
+excel create/edit/insert_row/row1_col1/other Main!D7
+excel create/edit/insert_row/row1_col1/other Report!B5
+excel create/edit/insert_row/row1_col1/other Report!B6
+excel create/edit/insert_row/row1_col1/other Report!B7
+excel create/edit/insert_row/row1_col1/other Report!C5
+excel create/edit/insert_row/row1_col1/other Report!C6
+excel create/edit/insert_row/row1_col1/other Report!C7
+excel create/edit/insert_row/row1_col1/other Report!C8
+excel create/edit/insert_row/row1_col1/other Report!D5
+excel create/edit/insert_row/row1_col1/other Report!D6
+excel create/edit/insert_row/row1_col1/other Report!D7
+excel create/edit/insert_row/row1_col1/other Report!E5
+excel create/edit/insert_row/row1_col1/other Report!E7
+excel create/edit/insert_row/row1_col1/other Report!F5
+excel create/edit/insert_row/row1_col1/other Report!F6
+excel create/edit/insert_row/row1_col1/other Report!F7
+excel create/edit/insert_row/row1_col1/other Report!F8
+excel create/edit/insert_row/row1_col1/other pivot p1 source
+excel create/edit/insert_row/row1_col1/other step1 insert_rows
+excel create/edit/insert_row/row1_col1/same Main!G5
+excel create/edit/insert_row/row1_col1/same Main!G6
+excel create/edit/insert_row/row1_col1/same Main!G7
+excel create/edit/insert_row/row1_col1/same Main!H6
+excel create/edit/insert_row/row1_col1/same Main!H7
+excel create/edit/insert_row/row1_col1/same Main!I5
+excel create/edit/insert_row/row1_col1/same Main!I6
+excel create/edit/insert_row/row1_col1/same Main!I7
+excel create/edit/insert_row/row1_col1/same Main!J5
+excel create/edit/insert_row/row1_col1/same Main!J7
+excel create/edit/insert_row/row1_col1/same Main!K5
+excel create/edit/insert_row/row1_col1/same Main!K6
+excel create/edit/insert_row/row1_col1/same Main!K7
+excel create/edit/insert_row/row1_val2/other Main!A6
+excel create/edit/insert_row/row1_val2/other Main!A7
+excel create/edit/insert_row/row1_val2/other Main!B5
+excel create/edit/insert_row/row1_val2/other Main!B6
+excel create/edit/insert_row/row1_val2/other Main!B7
+excel create/edit/insert_row/row1_val2/other Main!C5
+excel create/edit/insert_row/row1_val2/other Main!C6
+excel create/edit/insert_row/row1_val2/other Main!C7
+excel create/edit/insert_row/row1_val2/other Main!D5
+excel create/edit/insert_row/row1_val2/other Main!D6
+excel create/edit/insert_row/row1_val2/other Main!D7
+excel create/edit/insert_row/row1_val2/other Report!B3
+excel create/edit/insert_row/row1_val2/other Report!B4
+excel create/edit/insert_row/row1_val2/other Report!B5
+excel create/edit/insert_row/row1_val2/other Report!B6
+excel create/edit/insert_row/row1_val2/other Report!B7
+excel create/edit/insert_row/row1_val2/other Report!B8
+excel create/edit/insert_row/row1_val2/other Report!C3
+excel create/edit/insert_row/row1_val2/other Report!C4
+excel create/edit/insert_row/row1_val2/other Report!C5
+excel create/edit/insert_row/row1_val2/other Report!C6
+excel create/edit/insert_row/row1_val2/other Report!C7
+excel create/edit/insert_row/row1_val2/other Report!C8
+excel create/edit/insert_row/row1_val2/other Report!D3
+excel create/edit/insert_row/row1_val2/other Report!D4
+excel create/edit/insert_row/row1_val2/other Report!D5
+excel create/edit/insert_row/row1_val2/other Report!D6
+excel create/edit/insert_row/row1_val2/other Report!D7
+excel create/edit/insert_row/row1_val2/other Report!D8
+excel create/edit/insert_row/row1_val2/other pivot p1 first
+excel create/edit/insert_row/row1_val2/other pivot p1 ref
+excel create/edit/insert_row/row1_val2/other pivot p1 source
+excel create/edit/insert_row/row1_val2/other step1 insert_rows
+excel create/edit/insert_row/row1_val2/same Main!G3
+excel create/edit/insert_row/row1_val2/same Main!G4
+excel create/edit/insert_row/row1_val2/same Main!G5
+excel create/edit/insert_row/row1_val2/same Main!G6
+excel create/edit/insert_row/row1_val2/same Main!G7
+excel create/edit/insert_row/row1_val2/same Main!G8
+excel create/edit/insert_row/row1_val2/same Main!H3
+excel create/edit/insert_row/row1_val2/same Main!H4
+excel create/edit/insert_row/row1_val2/same Main!H5
+excel create/edit/insert_row/row1_val2/same Main!H6
+excel create/edit/insert_row/row1_val2/same Main!H7
+excel create/edit/insert_row/row1_val2/same Main!H8
+excel create/edit/insert_row/row1_val2/same Main!I3
+excel create/edit/insert_row/row1_val2/same Main!I4
+excel create/edit/insert_row/row1_val2/same Main!I5
+excel create/edit/insert_row/row1_val2/same Main!I6
+excel create/edit/insert_row/row1_val2/same Main!I7
+excel create/edit/insert_row/row1_val2/same Main!I8
+excel create/edit/insert_row/row1_val2/same pivot p1 first
+excel create/edit/insert_row/row1_val2/same pivot p1 ref
+excel create/edit/new_item/row1/other Report!B4
+excel create/edit/new_item/row1/other Report!B5
+excel create/edit/new_item/row1/other Report!B6
+excel create/edit/new_item/row1/other Report!C4
+excel create/edit/new_item/row1/other Report!C5
+excel create/edit/new_item/row1/other Report!C6
+excel create/edit/new_item/row1/same Main!G4
+excel create/edit/new_item/row1/same Main!G5
+excel create/edit/new_item/row1/same Main!G6
+excel create/edit/new_item/row1/same Main!H4
+excel create/edit/new_item/row1/same Main!H5
+excel create/edit/new_item/row1/same Main!H6
+excel create/edit/new_item/row1_col1/other Report!B5
+excel create/edit/new_item/row1_col1/other Report!B6
+excel create/edit/new_item/row1_col1/other Report!B7
+excel create/edit/new_item/row1_col1/other Report!C5
+excel create/edit/new_item/row1_col1/other Report!C6
+excel create/edit/new_item/row1_col1/other Report!C7
+excel create/edit/new_item/row1_col1/other Report!D5
+excel create/edit/new_item/row1_col1/other Report!D6
+excel create/edit/new_item/row1_col1/other Report!D7
+excel create/edit/new_item/row1_col1/other Report!E5
+excel create/edit/new_item/row1_col1/other Report!E6
+excel create/edit/new_item/row1_col1/other Report!E7
+excel create/edit/new_item/row1_col1/same Main!G5
+excel create/edit/new_item/row1_col1/same Main!G6
+excel create/edit/new_item/row1_col1/same Main!G7
+excel create/edit/new_item/row1_col1/same Main!H5
+excel create/edit/new_item/row1_col1/same Main!H6
+excel create/edit/new_item/row1_col1/same Main!H7
+excel create/edit/new_item/row1_col1/same Main!I5
+excel create/edit/new_item/row1_col1/same Main!I6
+excel create/edit/new_item/row1_col1/same Main!I7
+excel create/edit/new_item/row1_col1/same Main!J5
+excel create/edit/new_item/row1_col1/same Main!J6
+excel create/edit/new_item/row1_col1/same Main!J7
+excel create/edit/new_item/row1_val2/other Report!B3
+excel create/edit/new_item/row1_val2/other Report!B4
+excel create/edit/new_item/row1_val2/other Report!B5
+excel create/edit/new_item/row1_val2/other Report!B6
+excel create/edit/new_item/row1_val2/other Report!B7
+excel create/edit/new_item/row1_val2/other Report!B8
+excel create/edit/new_item/row1_val2/other Report!C3
+excel create/edit/new_item/row1_val2/other Report!C4
+excel create/edit/new_item/row1_val2/other Report!C5
+excel create/edit/new_item/row1_val2/other Report!C6
+excel create/edit/new_item/row1_val2/other Report!C7
+excel create/edit/new_item/row1_val2/other Report!C8
+excel create/edit/new_item/row1_val2/other Report!D3
+excel create/edit/new_item/row1_val2/other Report!D4
+excel create/edit/new_item/row1_val2/other Report!D5
+excel create/edit/new_item/row1_val2/other Report!D6
+excel create/edit/new_item/row1_val2/other Report!D7
+excel create/edit/new_item/row1_val2/other Report!D8
+excel create/edit/new_item/row1_val2/other pivot p1 first
+excel create/edit/new_item/row1_val2/other pivot p1 ref
+excel create/edit/new_item/row1_val2/same Main!G3
+excel create/edit/new_item/row1_val2/same Main!G4
+excel create/edit/new_item/row1_val2/same Main!G5
+excel create/edit/new_item/row1_val2/same Main!G6
+excel create/edit/new_item/row1_val2/same Main!G7
+excel create/edit/new_item/row1_val2/same Main!G8
+excel create/edit/new_item/row1_val2/same Main!H3
+excel create/edit/new_item/row1_val2/same Main!H4
+excel create/edit/new_item/row1_val2/same Main!H5
+excel create/edit/new_item/row1_val2/same Main!H6
+excel create/edit/new_item/row1_val2/same Main!H7
+excel create/edit/new_item/row1_val2/same Main!H8
+excel create/edit/new_item/row1_val2/same Main!I3
+excel create/edit/new_item/row1_val2/same Main!I4
+excel create/edit/new_item/row1_val2/same Main!I5
+excel create/edit/new_item/row1_val2/same Main!I6
+excel create/edit/new_item/row1_val2/same Main!I7
+excel create/edit/new_item/row1_val2/same Main!I8
+excel create/edit/new_item/row1_val2/same pivot p1 first
+excel create/edit/new_item/row1_val2/same pivot p1 ref
+excel create/edit/text_in_number/row1_val2/other Report!B3
+excel create/edit/text_in_number/row1_val2/other Report!B4
+excel create/edit/text_in_number/row1_val2/other Report!B5
+excel create/edit/text_in_number/row1_val2/other Report!B6
+excel create/edit/text_in_number/row1_val2/other Report!B7
+excel create/edit/text_in_number/row1_val2/other Report!C3
+excel create/edit/text_in_number/row1_val2/other Report!C4
+excel create/edit/text_in_number/row1_val2/other Report!C5
+excel create/edit/text_in_number/row1_val2/other Report!C6
+excel create/edit/text_in_number/row1_val2/other Report!C7
+excel create/edit/text_in_number/row1_val2/other Report!D3
+excel create/edit/text_in_number/row1_val2/other Report!D4
+excel create/edit/text_in_number/row1_val2/other Report!D5
+excel create/edit/text_in_number/row1_val2/other Report!D6
+excel create/edit/text_in_number/row1_val2/other Report!D7
+excel create/edit/text_in_number/row1_val2/other pivot p1 first
+excel create/edit/text_in_number/row1_val2/other pivot p1 ref
+excel create/edit/text_in_number/row1_val2/same Main!G3
+excel create/edit/text_in_number/row1_val2/same Main!G4
+excel create/edit/text_in_number/row1_val2/same Main!G5
+excel create/edit/text_in_number/row1_val2/same Main!G6
+excel create/edit/text_in_number/row1_val2/same Main!G7
+excel create/edit/text_in_number/row1_val2/same Main!H3
+excel create/edit/text_in_number/row1_val2/same Main!H4
+excel create/edit/text_in_number/row1_val2/same Main!H5
+excel create/edit/text_in_number/row1_val2/same Main!H6
+excel create/edit/text_in_number/row1_val2/same Main!H7
+excel create/edit/text_in_number/row1_val2/same Main!I3
+excel create/edit/text_in_number/row1_val2/same Main!I4
+excel create/edit/text_in_number/row1_val2/same Main!I5
+excel create/edit/text_in_number/row1_val2/same Main!I6
+excel create/edit/text_in_number/row1_val2/same Main!I7
+excel create/edit/text_in_number/row1_val2/same pivot p1 first
+excel create/edit/text_in_number/row1_val2/same pivot p1 ref
+excel create/edit/value/row1_val2/other Report!B3
+excel create/edit/value/row1_val2/other Report!B4
+excel create/edit/value/row1_val2/other Report!B5
+excel create/edit/value/row1_val2/other Report!B6
+excel create/edit/value/row1_val2/other Report!B7
+excel create/edit/value/row1_val2/other Report!C3
+excel create/edit/value/row1_val2/other Report!C4
+excel create/edit/value/row1_val2/other Report!C5
+excel create/edit/value/row1_val2/other Report!C6
+excel create/edit/value/row1_val2/other Report!C7
+excel create/edit/value/row1_val2/other Report!D3
+excel create/edit/value/row1_val2/other Report!D4
+excel create/edit/value/row1_val2/other Report!D5
+excel create/edit/value/row1_val2/other Report!D6
+excel create/edit/value/row1_val2/other Report!D7
+excel create/edit/value/row1_val2/other pivot p1 first
+excel create/edit/value/row1_val2/other pivot p1 ref
+excel create/edit/value/row1_val2/same Main!G3
+excel create/edit/value/row1_val2/same Main!G4
+excel create/edit/value/row1_val2/same Main!G5
+excel create/edit/value/row1_val2/same Main!G6
+excel create/edit/value/row1_val2/same Main!G7
+excel create/edit/value/row1_val2/same Main!H3
+excel create/edit/value/row1_val2/same Main!H4
+excel create/edit/value/row1_val2/same Main!H5
+excel create/edit/value/row1_val2/same Main!H6
+excel create/edit/value/row1_val2/same Main!H7
+excel create/edit/value/row1_val2/same Main!I3
+excel create/edit/value/row1_val2/same Main!I4
+excel create/edit/value/row1_val2/same Main!I5
+excel create/edit/value/row1_val2/same Main!I6
+excel create/edit/value/row1_val2/same Main!I7
+excel create/edit/value/row1_val2/same pivot p1 first
+excel create/edit/value/row1_val2/same pivot p1 ref
+excel create/format/custom_unit/row1_val2 Main!G3
+excel create/format/custom_unit/row1_val2 Main!G4
+excel create/format/custom_unit/row1_val2 Main!G5
+excel create/format/custom_unit/row1_val2 Main!G6
+excel create/format/custom_unit/row1_val2 Main!G7
+excel create/format/custom_unit/row1_val2 Main!H3
+excel create/format/custom_unit/row1_val2 Main!H4
+excel create/format/custom_unit/row1_val2 Main!H5
+excel create/format/custom_unit/row1_val2 Main!H6
+excel create/format/custom_unit/row1_val2 Main!H7
+excel create/format/custom_unit/row1_val2 Main!I3
+excel create/format/custom_unit/row1_val2 Main!I4
+excel create/format/custom_unit/row1_val2 Main!I5
+excel create/format/custom_unit/row1_val2 Main!I6
+excel create/format/custom_unit/row1_val2 Main!I7
+excel create/format/custom_unit/row1_val2 pivot p1 first
+excel create/format/custom_unit/row1_val2 pivot p1 ref
+excel create/format/fixed2/row1_val2 Main!G3
+excel create/format/fixed2/row1_val2 Main!G4
+excel create/format/fixed2/row1_val2 Main!G5
+excel create/format/fixed2/row1_val2 Main!G6
+excel create/format/fixed2/row1_val2 Main!G7
+excel create/format/fixed2/row1_val2 Main!H3
+excel create/format/fixed2/row1_val2 Main!H4
+excel create/format/fixed2/row1_val2 Main!H5
+excel create/format/fixed2/row1_val2 Main!H6
+excel create/format/fixed2/row1_val2 Main!H7
+excel create/format/fixed2/row1_val2 Main!I3
+excel create/format/fixed2/row1_val2 Main!I4
+excel create/format/fixed2/row1_val2 Main!I5
+excel create/format/fixed2/row1_val2 Main!I6
+excel create/format/fixed2/row1_val2 Main!I7
+excel create/format/fixed2/row1_val2 pivot p1 first
+excel create/format/fixed2/row1_val2 pivot p1 ref
+excel create/format/percent_total/row1_val2 Main!G3
+excel create/format/percent_total/row1_val2 Main!G4
+excel create/format/percent_total/row1_val2 Main!G5
+excel create/format/percent_total/row1_val2 Main!G6
+excel create/format/percent_total/row1_val2 Main!G7
+excel create/format/percent_total/row1_val2 Main!H3
+excel create/format/percent_total/row1_val2 Main!H4
+excel create/format/percent_total/row1_val2 Main!H5
+excel create/format/percent_total/row1_val2 Main!H6
+excel create/format/percent_total/row1_val2 Main!H7
+excel create/format/percent_total/row1_val2 Main!I3
+excel create/format/percent_total/row1_val2 Main!I4
+excel create/format/percent_total/row1_val2 Main!I5
+excel create/format/percent_total/row1_val2 Main!I6
+excel create/format/percent_total/row1_val2 Main!I7
+excel create/format/percent_total/row1_val2 pivot p1 first
+excel create/format/percent_total/row1_val2 pivot p1 ref
+excel create/format/thousands/row1_val2 Main!G3
+excel create/format/thousands/row1_val2 Main!G4
+excel create/format/thousands/row1_val2 Main!G5
+excel create/format/thousands/row1_val2 Main!G6
+excel create/format/thousands/row1_val2 Main!G7
+excel create/format/thousands/row1_val2 Main!H3
+excel create/format/thousands/row1_val2 Main!H4
+excel create/format/thousands/row1_val2 Main!H5
+excel create/format/thousands/row1_val2 Main!H6
+excel create/format/thousands/row1_val2 Main!H7
+excel create/format/thousands/row1_val2 Main!I3
+excel create/format/thousands/row1_val2 Main!I4
+excel create/format/thousands/row1_val2 Main!I5
+excel create/format/thousands/row1_val2 Main!I6
+excel create/format/thousands/row1_val2 Main!I7
+excel create/format/thousands/row1_val2 pivot p1 first
+excel create/format/thousands/row1_val2 pivot p1 ref
+excel create/layout/col1/new @p1!A5
+excel create/layout/col1/new @p1!B3
+excel create/layout/col1/new @p1!B4
+excel create/layout/col1/new @p1!B5
+excel create/layout/col1/new @p1!C4
+excel create/layout/col1/new @p1!C5
+excel create/layout/col1/new @p1!D4
+excel create/layout/col1/new @p1!D5
+excel create/layout/col1/new new_sheet @p1
+excel create/layout/col1/new pivot p1
+excel create/layout/col1/new step0 create
+excel create/layout/col1/other Report!B5
+excel create/layout/col1/other Report!C3
+excel create/layout/col1/other Report!C4
+excel create/layout/col1/other Report!C5
+excel create/layout/col1/other Report!D4
+excel create/layout/col1/other Report!D5
+excel create/layout/col1/other Report!E4
+excel create/layout/col1/other Report!E5
+excel create/layout/col1/other pivot p1
+excel create/layout/col1/other step0 create
+excel create/layout/col1/same Main!G5
+excel create/layout/col1/same Main!H3
+excel create/layout/col1/same Main!H4
+excel create/layout/col1/same Main!H5
+excel create/layout/col1/same Main!I4
+excel create/layout/col1/same Main!I5
+excel create/layout/col1/same Main!J4
+excel create/layout/col1/same Main!J5
+excel create/layout/col1/same pivot p1
+excel create/layout/col1/same step0 create
+excel create/layout/row1/new new_sheet @p1
+excel create/layout/row1_col1/new new_sheet @p1
+excel create/layout/row1_col1_val2/new new_sheet @p1
+excel create/layout/row1_val2/new @p1!A3
+excel create/layout/row1_val2/new @p1!A4
+excel create/layout/row1_val2/new @p1!A5
+excel create/layout/row1_val2/new @p1!A6
+excel create/layout/row1_val2/new @p1!A7
+excel create/layout/row1_val2/new @p1!B3
+excel create/layout/row1_val2/new @p1!B4
+excel create/layout/row1_val2/new @p1!B5
+excel create/layout/row1_val2/new @p1!B6
+excel create/layout/row1_val2/new @p1!B7
+excel create/layout/row1_val2/new @p1!C3
+excel create/layout/row1_val2/new @p1!C4
+excel create/layout/row1_val2/new @p1!C5
+excel create/layout/row1_val2/new @p1!C6
+excel create/layout/row1_val2/new @p1!C7
+excel create/layout/row1_val2/new new_sheet @p1
+excel create/layout/row1_val2/new pivot p1 first
+excel create/layout/row1_val2/new pivot p1 ref
+excel create/layout/row1_val2/other Report!B3
+excel create/layout/row1_val2/other Report!B4
+excel create/layout/row1_val2/other Report!B5
+excel create/layout/row1_val2/other Report!B6
+excel create/layout/row1_val2/other Report!B7
+excel create/layout/row1_val2/other Report!C3
+excel create/layout/row1_val2/other Report!C4
+excel create/layout/row1_val2/other Report!C5
+excel create/layout/row1_val2/other Report!C6
+excel create/layout/row1_val2/other Report!C7
+excel create/layout/row1_val2/other Report!D3
+excel create/layout/row1_val2/other Report!D4
+excel create/layout/row1_val2/other Report!D5
+excel create/layout/row1_val2/other Report!D6
+excel create/layout/row1_val2/other Report!D7
+excel create/layout/row1_val2/other pivot p1 first
+excel create/layout/row1_val2/other pivot p1 ref
+excel create/layout/row1_val2/same Main!G3
+excel create/layout/row1_val2/same Main!G4
+excel create/layout/row1_val2/same Main!G5
+excel create/layout/row1_val2/same Main!G6
+excel create/layout/row1_val2/same Main!G7
+excel create/layout/row1_val2/same Main!H3
+excel create/layout/row1_val2/same Main!H4
+excel create/layout/row1_val2/same Main!H5
+excel create/layout/row1_val2/same Main!H6
+excel create/layout/row1_val2/same Main!H7
+excel create/layout/row1_val2/same Main!I3
+excel create/layout/row1_val2/same Main!I4
+excel create/layout/row1_val2/same Main!I5
+excel create/layout/row1_val2/same Main!I6
+excel create/layout/row1_val2/same Main!I7
+excel create/layout/row1_val2/same pivot p1 first
+excel create/layout/row1_val2/same pivot p1 ref
+excel create/layout/row2/new new_sheet @p1
+excel create/manual/G4/new_item Main!G4
+excel create/manual/G4/new_item Main!G5
+excel create/manual/G4/new_item Main!G6
+excel create/manual/G4/new_item Main!H4
+excel create/manual/G4/new_item Main!H5
+excel create/manual/G4/new_item Main!H6
+excel create/manual/G4/new_item manual Main!G4
+excel create/manual/G4/new_item manual Main!G5
+excel create/manual/H5/new_item Main!G4
+excel create/manual/H5/new_item Main!G5
+excel create/manual/H5/new_item Main!G6
+excel create/manual/H5/new_item Main!H4
+excel create/manual/H5/new_item Main!H5
+excel create/manual/H5/new_item Main!H6
+excel create/manual/H5/new_item manual Main!H5
+excel create/manual/H5/new_item manual Main!H6
+excel create/place/growth_below/empty_text_formula Main!G6
+excel create/place/growth_below/empty_text_formula Main!G7
+excel create/place/growth_below/empty_text_formula Main!H5
+excel create/place/growth_below/empty_text_formula Main!H6
+excel create/place/growth_below/empty_text_formula Main!H7
+excel create/place/growth_below/empty_text_formula pivot p1 ref
+excel create/place/growth_below/empty_text_formula step2 refresh
+excel create/place/growth_below/formula Main!G6
+excel create/place/growth_below/formula Main!G7
+excel create/place/growth_below/formula Main!H5
+excel create/place/growth_below/formula Main!H6
+excel create/place/growth_below/formula Main!H7
+excel create/place/growth_below/formula pivot p1 ref
+excel create/place/growth_below/formula step2 refresh
+excel create/place/growth_below/text Main!G6
+excel create/place/growth_below/text Main!G7
+excel create/place/growth_below/text Main!H5
+excel create/place/growth_below/text Main!H6
+excel create/place/growth_below/text Main!H7
+excel create/place/growth_below/text pivot p1 ref
+excel create/place/growth_below/text step2 refresh
+excel create/place/growth_into_pivot Main!G10
+excel create/place/growth_into_pivot Main!G11
+excel create/place/growth_into_pivot Main!G12
+excel create/place/growth_into_pivot Main!G4
+excel create/place/growth_into_pivot Main!G5
+excel create/place/growth_into_pivot Main!G6
+excel create/place/growth_into_pivot Main!G7
+excel create/place/growth_into_pivot Main!G9
+excel create/place/growth_into_pivot Main!H10
+excel create/place/growth_into_pivot Main!H11
+excel create/place/growth_into_pivot Main!H12
+excel create/place/growth_into_pivot Main!H4
+excel create/place/growth_into_pivot Main!H5
+excel create/place/growth_into_pivot Main!H6
+excel create/place/growth_into_pivot Main!H7
+excel create/place/growth_into_pivot Main!H9
+excel create/place/growth_into_pivot pivot p1 ref
+excel create/place/growth_right/text Main!H6
+excel create/place/growth_right/text Main!H7
+excel create/place/growth_right/text Main!J4
+excel create/place/growth_right/text Main!J5
+excel create/place/growth_right/text Main!J6
+excel create/place/growth_right/text Main!J7
+excel create/place/growth_right/text Main!K4
+excel create/place/growth_right/text Main!K5
+excel create/place/growth_right/text Main!K6
+excel create/place/growth_right/text Main!K7
+excel create/place/growth_right/text pivot p1 ref
+excel create/place/growth_right/text step2 refresh
+excel create/place/occupied_below Main!G7
+excel create/place/occupied_inside Main!G3
+excel create/place/occupied_inside Main!G4
+excel create/place/occupied_inside Main!G5
+excel create/place/occupied_inside Main!G6
+excel create/place/occupied_inside Main!H3
+excel create/place/occupied_inside Main!H4
+excel create/place/occupied_inside Main!H5
+excel create/place/occupied_inside Main!H6
+excel create/place/occupied_inside pivot p1
+excel create/place/occupied_inside step0 create
+excel create/place/occupied_right Main!I4
+excel create/place/second_new_sheet/same_address new_sheet @p1
+excel create/place/second_new_sheet/same_address new_sheet @p2
+excel create/place/unnamed pivot p1 name
+excel excel/edit/range/other/delete_row Main!A3
+excel excel/edit/range/other/delete_row Main!A5
+excel excel/edit/range/other/delete_row Main!A6
+excel excel/edit/range/other/delete_row Main!B3
+excel excel/edit/range/other/delete_row Main!B4
+excel excel/edit/range/other/delete_row Main!B5
+excel excel/edit/range/other/delete_row Main!B6
+excel excel/edit/range/other/delete_row Main!C3
+excel excel/edit/range/other/delete_row Main!C4
+excel excel/edit/range/other/delete_row Main!C5
+excel excel/edit/range/other/delete_row Main!C6
+excel excel/edit/range/other/delete_row Main!D3
+excel excel/edit/range/other/delete_row Main!D4
+excel excel/edit/range/other/delete_row Main!D5
+excel excel/edit/range/other/delete_row Main!D6
+excel excel/edit/range/other/delete_row Report!C5
+excel excel/edit/range/other/delete_row Report!C6
+excel excel/edit/range/other/delete_row pivot p1 source
+excel excel/edit/range/other/delete_row step1 delete_rows
+excel excel/edit/range/other/insert_row Main!A6
+excel excel/edit/range/other/insert_row Main!A7
+excel excel/edit/range/other/insert_row Main!B5
+excel excel/edit/range/other/insert_row Main!B6
+excel excel/edit/range/other/insert_row Main!B7
+excel excel/edit/range/other/insert_row Main!C5
+excel excel/edit/range/other/insert_row Main!C6
+excel excel/edit/range/other/insert_row Main!C7
+excel excel/edit/range/other/insert_row Main!D5
+excel excel/edit/range/other/insert_row Main!D6
+excel excel/edit/range/other/insert_row Main!D7
+excel excel/edit/range/other/insert_row Report!B4
+excel excel/edit/range/other/insert_row Report!B5
+excel excel/edit/range/other/insert_row Report!B6
+excel excel/edit/range/other/insert_row Report!C4
+excel excel/edit/range/other/insert_row Report!C5
+excel excel/edit/range/other/insert_row Report!C6
+excel excel/edit/range/other/insert_row Report!C7
+excel excel/edit/range/other/insert_row pivot p1 source
+excel excel/edit/range/other/insert_row step1 insert_rows
+excel excel/edit/range/other/reorder Report!B4
+excel excel/edit/range/other/reorder Report!B5
+excel excel/edit/range/other/reorder Report!B6
+excel excel/edit/range/other/reorder Report!C4
+excel excel/edit/range/other/reorder Report!C5
+excel excel/edit/range/other/reorder Report!C6
+excel excel/edit/range/same/insert_row Main!G4
+excel excel/edit/range/same/insert_row Main!G5
+excel excel/edit/range/same/insert_row Main!G6
+excel excel/edit/range/same/insert_row Main!H4
+excel excel/edit/range/same/insert_row Main!H5
+excel excel/edit/range/same/insert_row Main!H6
+excel excel/edit/range/same/reorder Main!G4
+excel excel/edit/range/same/reorder Main!G5
+excel excel/edit/range/same/reorder Main!G6
+excel excel/edit/range/same/reorder Main!H4
+excel excel/edit/range/same/reorder Main!H5
+excel excel/edit/range/same/reorder Main!H6
+excel excel/edit/table/other/append_row Report!B4
+excel excel/edit/table/other/append_row Report!B5
+excel excel/edit/table/other/append_row Report!B6
+excel excel/edit/table/other/append_row Report!C4
+excel excel/edit/table/other/append_row Report!C5
+excel excel/edit/table/other/append_row Report!C6
+excel excel/edit/table/other/delete_row Main!A3
+excel excel/edit/table/other/delete_row Main!A5
+excel excel/edit/table/other/delete_row Main!A6
+excel excel/edit/table/other/delete_row Main!B3
+excel excel/edit/table/other/delete_row Main!B4
+excel excel/edit/table/other/delete_row Main!B5
+excel excel/edit/table/other/delete_row Main!B6
+excel excel/edit/table/other/delete_row Main!C3
+excel excel/edit/table/other/delete_row Main!C4
+excel excel/edit/table/other/delete_row Main!C5
+excel excel/edit/table/other/delete_row Main!C6
+excel excel/edit/table/other/delete_row Main!D3
+excel excel/edit/table/other/delete_row Main!D4
+excel excel/edit/table/other/delete_row Main!D5
+excel excel/edit/table/other/delete_row Main!D6
+excel excel/edit/table/other/delete_row Report!C5
+excel excel/edit/table/other/delete_row Report!C6
+excel excel/edit/table/other/delete_row step1 delete_rows
+excel excel/edit/table/other/insert_row Main!A6
+excel excel/edit/table/other/insert_row Main!A7
+excel excel/edit/table/other/insert_row Main!B5
+excel excel/edit/table/other/insert_row Main!B6
+excel excel/edit/table/other/insert_row Main!B7
+excel excel/edit/table/other/insert_row Main!C5
+excel excel/edit/table/other/insert_row Main!C6
+excel excel/edit/table/other/insert_row Main!C7
+excel excel/edit/table/other/insert_row Main!D5
+excel excel/edit/table/other/insert_row Main!D6
+excel excel/edit/table/other/insert_row Main!D7
+excel excel/edit/table/other/insert_row Report!B4
+excel excel/edit/table/other/insert_row Report!B5
+excel excel/edit/table/other/insert_row Report!B6
+excel excel/edit/table/other/insert_row Report!C4
+excel excel/edit/table/other/insert_row Report!C5
+excel excel/edit/table/other/insert_row Report!C6
+excel excel/edit/table/other/insert_row Report!C7
+excel excel/edit/table/other/insert_row step1 insert_rows
+excel excel/edit/table/other/reorder Report!B4
+excel excel/edit/table/other/reorder Report!B5
+excel excel/edit/table/other/reorder Report!B6
+excel excel/edit/table/other/reorder Report!C4
+excel excel/edit/table/other/reorder Report!C5
+excel excel/edit/table/other/reorder Report!C6
+excel excel/edit/table/same/append_row Main!G4
+excel excel/edit/table/same/append_row Main!G5
+excel excel/edit/table/same/append_row Main!G6
+excel excel/edit/table/same/append_row Main!H4
+excel excel/edit/table/same/append_row Main!H5
+excel excel/edit/table/same/append_row Main!H6
+excel excel/edit/table/same/insert_row Main!G4
+excel excel/edit/table/same/insert_row Main!G5
+excel excel/edit/table/same/insert_row Main!G6
+excel excel/edit/table/same/insert_row Main!H4
+excel excel/edit/table/same/insert_row Main!H5
+excel excel/edit/table/same/insert_row Main!H6
+excel excel/edit/table/same/reorder Main!G4
+excel excel/edit/table/same/reorder Main!G5
+excel excel/edit/table/same/reorder Main!G6
+excel excel/edit/table/same/reorder Main!H4
+excel excel/edit/table/same/reorder Main!H5
+excel excel/edit/table/same/reorder Main!H6
+excel excel/format/range/fixed2/reorder Main!G4
+excel excel/format/range/fixed2/reorder Main!G5
+excel excel/format/range/fixed2/reorder Main!G6
+excel excel/format/range/fixed2/reorder Main!H4
+excel excel/format/range/fixed2/reorder Main!H5
+excel excel/format/range/fixed2/reorder Main!H6
+excel excel/format/range/percent_total/reorder Main!G4
+excel excel/format/range/percent_total/reorder Main!G5
+excel excel/format/range/percent_total/reorder Main!G6
+excel excel/format/range/percent_total/reorder Main!H4
+excel excel/format/range/percent_total/reorder Main!H5
+excel excel/format/range/percent_total/reorder Main!H6
+excel excel/format/table/fixed2/reorder Main!G4
+excel excel/format/table/fixed2/reorder Main!G5
+excel excel/format/table/fixed2/reorder Main!G6
+excel excel/format/table/fixed2/reorder Main!H4
+excel excel/format/table/fixed2/reorder Main!H5
+excel excel/format/table/fixed2/reorder Main!H6
+excel excel/format/table/percent_total/reorder Main!G4
+excel excel/format/table/percent_total/reorder Main!G5
+excel excel/format/table/percent_total/reorder Main!G6
+excel excel/format/table/percent_total/reorder Main!H4
+excel excel/format/table/percent_total/reorder Main!H5
+excel excel/format/table/percent_total/reorder Main!H6
+excel excel/manual/range/G4/reorder Main!G4
+excel excel/manual/range/G4/reorder Main!G5
+excel excel/manual/range/G4/reorder Main!G6
+excel excel/manual/range/G4/reorder Main!H4
+excel excel/manual/range/G4/reorder Main!H5
+excel excel/manual/range/G4/reorder Main!H6
+excel excel/manual/range/G4/reorder manual Main!G4
+excel excel/manual/range/G4/reorder manual Main!G5
+excel excel/manual/range/H5/reorder Main!G4
+excel excel/manual/range/H5/reorder Main!G5
+excel excel/manual/range/H5/reorder Main!G6
+excel excel/manual/range/H5/reorder Main!H4
+excel excel/manual/range/H5/reorder Main!H5
+excel excel/manual/range/H5/reorder Main!H6
+excel excel/manual/range/H5/reorder manual Main!H5
+excel excel/manual/range/H5/reorder manual Main!H6
+excel excel/manual/table/G4/reorder Main!G4
+excel excel/manual/table/G4/reorder Main!G5
+excel excel/manual/table/G4/reorder Main!G6
+excel excel/manual/table/G4/reorder Main!H4
+excel excel/manual/table/G4/reorder Main!H5
+excel excel/manual/table/G4/reorder Main!H6
+excel excel/manual/table/G4/reorder manual Main!G4
+excel excel/manual/table/G4/reorder manual Main!G5
+excel excel/manual/table/H5/reorder Main!G4
+excel excel/manual/table/H5/reorder Main!G5
+excel excel/manual/table/H5/reorder Main!G6
+excel excel/manual/table/H5/reorder Main!H4
+excel excel/manual/table/H5/reorder Main!H5
+excel excel/manual/table/H5/reorder Main!H6
+excel excel/manual/table/H5/reorder manual Main!H5
+excel excel/manual/table/H5/reorder manual Main!H6
+excel excel/second_value/range/row1 Main!G3
+excel excel/second_value/range/row1 Main!G4
+excel excel/second_value/range/row1 Main!G5
+excel excel/second_value/range/row1 Main!G6
+excel excel/second_value/range/row1 Main!G7
+excel excel/second_value/range/row1 Main!H3
+excel excel/second_value/range/row1 Main!H4
+excel excel/second_value/range/row1 Main!H5
+excel excel/second_value/range/row1 Main!H6
+excel excel/second_value/range/row1 Main!H7
+excel excel/second_value/range/row1 Main!I3
+excel excel/second_value/range/row1 Main!I4
+excel excel/second_value/range/row1 Main!I5
+excel excel/second_value/range/row1 Main!I6
+excel excel/second_value/range/row1 Main!I7
+excel excel/second_value/range/row1 pivot p1 first
+excel excel/second_value/range/row1 pivot p1 ref
+excel excel/second_value/table/row1 Main!G3
+excel excel/second_value/table/row1 Main!G4
+excel excel/second_value/table/row1 Main!G5
+excel excel/second_value/table/row1 Main!G6
+excel excel/second_value/table/row1 Main!G7
+excel excel/second_value/table/row1 Main!H3
+excel excel/second_value/table/row1 Main!H4
+excel excel/second_value/table/row1 Main!H5
+excel excel/second_value/table/row1 Main!H6
+excel excel/second_value/table/row1 Main!H7
+excel excel/second_value/table/row1 Main!I3
+excel excel/second_value/table/row1 Main!I4
+excel excel/second_value/table/row1 Main!I5
+excel excel/second_value/table/row1 Main!I6
+excel excel/second_value/table/row1 Main!I7
+excel excel/second_value/table/row1 pivot p1 first
+excel excel/second_value/table/row1 pivot p1 ref

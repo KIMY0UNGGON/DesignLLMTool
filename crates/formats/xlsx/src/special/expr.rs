@@ -2,9 +2,12 @@
 //!
 //! It handles literals, cell and range references, arithmetic, `&`, and the functions SUM, AVERAGE, MIN, MAX, COUNT,
 //! ABS, INT and ROUND. Anything else (comparisons, other functions, names, array constants in scalar position) gives
-//! `None`, so the calling cell is left unknown rather than guessed.
+//! `None`, so the calling cell is left unknown rather than guessed. Arguments that must be references also accept a
+//! parenthesized reference and `IF` whose condition (one comparison at most) decides a branch that is a reference.
 
-use super::decimal;
+use std::cmp::Ordering;
+
+use super::{decimal, scan};
 
 /// A cell value as the evaluator sees it.
 #[derive(Clone, Debug, PartialEq)]
@@ -72,6 +75,69 @@ pub(super) fn reference(sheets: &dyn Sheets, sheet: u32, text: &str) -> Option<A
         return None;
     }
     Some(area)
+}
+
+/// Deepest nesting of parentheses and `IF` that `reference_expression` follows.
+const MAX_NESTING: usize = 64;
+
+/// None means an unsupported expression. Err means a known Excel error, which IFERROR can handle.
+pub(super) fn reference_expression(sheets: &dyn Sheets, sheet: u32, text: &str) -> Option<Result<Area, Value>> {
+    reference_within(sheets, sheet, text, 0)
+}
+
+fn reference_within(sheets: &dyn Sheets, sheet: u32, text: &str, depth: usize) -> Option<Result<Area, Value>> {
+    if depth > MAX_NESTING { return None; }
+    let text = text.trim_matches([' ', '\t']);
+    let invalid = || Some(Err(Value::Error("#VALUE!".into())));
+    let mut parser = Parser::new(text, sheets, sheet);
+    if let Some(area) = parser.reference_area() {
+        parser.skip_ws();
+        if parser.pos == text.len() { return Some(Ok(area)); }
+        // Multiplying a range produces a value array, which reference-form AGGREGATE rejects.
+        if parser.eat(b'*') && matches!(scalar(sheets, sheet, &text[parser.pos..]), Some(Value::Number(_))) {
+            return invalid();
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.first() == Some(&b'(') && scan::closing(bytes, 0)? + 1 == bytes.len() {
+        return reference_within(sheets, sheet, &text[1..text.len() - 1], depth + 1);
+    }
+    if !bytes.get(..3).is_some_and(|s| s.eq_ignore_ascii_case(b"IF(")) {
+        if text.is_empty() || constant(text).is_some() { return invalid(); }
+        return match scalar(sheets, sheet, text)? {
+            error @ Value::Error(_) => Some(Err(error)),
+            _ => invalid(),
+        };
+    }
+    if scan::closing(bytes, 2)? + 1 != bytes.len() { return None; }
+    let args = scan::arguments(bytes, 3, bytes.len() - 1);
+    if !(2..=3).contains(&args.len()) { return None; }
+    let (from, to) = args[0];
+    let branch = match condition(sheets, sheet, &text[from..to])? {
+        Ok(true) => 1,
+        Ok(false) if args.len() == 3 => 2,
+        Ok(false) => return invalid(),
+        Err(error) => return Some(Err(error)),
+    };
+    let (from, to) = args[branch];
+    reference_within(sheets, sheet, &text[from..to], depth + 1)
+}
+
+/// Read the condition alone so an unchosen branch cannot affect the result.
+pub(super) fn condition(sheets: &dyn Sheets, sheet: u32, text: &str) -> Option<Result<bool, Value>> {
+    let mut parser = Parser::new(text, sheets, sheet);
+    let value = parser.comparison()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() { return None; }
+    Some(match value {
+        Value::Bool(b) => Ok(b),
+        Value::Number(n) => Ok(n != 0.0),
+        Value::Blank => Ok(false),
+        Value::Text(s) if s.eq_ignore_ascii_case("true") => Ok(true),
+        Value::Text(s) if s.eq_ignore_ascii_case("false") => Ok(false),
+        Value::Text(_) => Err(Value::Error("#VALUE!".into())),
+        error @ Value::Error(_) => Err(error),
+    })
 }
 
 /// The values of an array constant such as `{1,"a",TRUE}`.
@@ -211,6 +277,37 @@ impl<'t> Parser<'t> {
             return None;
         }
         Some(value)
+    }
+
+    /// One scalar, or two compared. Comparison binds loosest, after `&`. A chained comparison is not evaluated.
+    fn comparison(&mut self) -> Option<Value> {
+        let left = scalar_of(self.concatenation()?)?;
+        let Some(operator) = self.comparison_operator() else { return Some(left) };
+        let right = scalar_of(self.concatenation()?)?;
+        if matches!(self.peek(), Some(b'=' | b'<' | b'>')) {
+            return None;
+        }
+        for side in [&left, &right] {
+            if let Value::Error(_) = side {
+                return Some(side.clone());
+            }
+        }
+        compare(&left, &right, operator).map(Value::Bool)
+    }
+
+    fn comparison_operator(&mut self) -> Option<Comparison> {
+        let first = self.peek()?;
+        let (operator, length) = match (first, self.bytes.get(self.pos + 1)) {
+            (b'<', Some(b'=')) => (Comparison::LessOrEqual, 2),
+            (b'<', Some(b'>')) => (Comparison::NotEqual, 2),
+            (b'>', Some(b'=')) => (Comparison::GreaterOrEqual, 2),
+            (b'<', _) => (Comparison::Less, 1),
+            (b'>', _) => (Comparison::Greater, 1),
+            (b'=', _) => (Comparison::Equal, 1),
+            _ => return None,
+        };
+        self.pos += length;
+        Some(operator)
     }
 
     fn concatenation(&mut self) -> Option<Operand> {
@@ -541,6 +638,89 @@ fn column_number(letters: &str) -> Option<i32> {
         return None;
     }
     Some(letters.bytes().fold(0i32, |acc, b| acc * 26 + i32::from(b.to_ascii_uppercase() - b'A' + 1)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Comparison {
+    Equal,
+    NotEqual,
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+}
+
+/// `left operator right` for two scalars that are not errors, as Excel compares them: a blank takes the empty value of
+/// the other side's type, and different types order as numbers, then text, then booleans. `None` when undecidable here.
+fn compare(left: &Value, right: &Value, operator: Comparison) -> Option<bool> {
+    let left = blank_as(left, right);
+    let right = blank_as(right, &left);
+    let equality = matches!(operator, Comparison::Equal | Comparison::NotEqual);
+    let ordering = match (&left, &right) {
+        (Value::Number(a), Value::Number(b)) => compare_numbers(*a, *b)?,
+        (Value::Text(a), Value::Text(b)) => compare_text(a, b, equality)?,
+        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+        (Value::Blank, Value::Blank) => Ordering::Equal,
+        _ => type_rank(&left)?.cmp(&type_rank(&right)?),
+    };
+    Some(match operator {
+        Comparison::Equal => ordering == Ordering::Equal,
+        Comparison::NotEqual => ordering != Ordering::Equal,
+        Comparison::Less => ordering == Ordering::Less,
+        Comparison::LessOrEqual => ordering != Ordering::Greater,
+        Comparison::Greater => ordering == Ordering::Greater,
+        Comparison::GreaterOrEqual => ordering != Ordering::Less,
+    })
+}
+
+fn blank_as(value: &Value, other: &Value) -> Value {
+    match (value, other) {
+        (Value::Blank, Value::Number(_)) => Value::Number(0.0),
+        (Value::Blank, Value::Text(_)) => Value::Text(String::new()),
+        (Value::Blank, Value::Bool(_)) => Value::Bool(false),
+        _ => value.clone(),
+    }
+}
+
+fn type_rank(value: &Value) -> Option<u8> {
+    match value {
+        Value::Number(_) => Some(0),
+        Value::Text(_) => Some(1),
+        Value::Bool(_) => Some(2),
+        Value::Blank | Value::Error(_) => None,
+    }
+}
+
+/// Exact order, except that numbers equal to about 15 digits but not bit for bit are left undecided.
+fn compare_numbers(a: f64, b: f64) -> Option<Ordering> {
+    if a == b {
+        return Some(Ordering::Equal);
+    }
+    if (a - b).abs() <= a.abs().max(b.abs()) * 1e-13 {
+        return None;
+    }
+    a.partial_cmp(&b)
+}
+
+/// Excel compares text without regard to case. Only ASCII case is folded here. Order is decided only for ASCII letters
+/// and digits, whose collation follows the folded code order; other differing text is undecided, except that unequal
+/// ASCII text is known to be unequal.
+fn compare_text(a: &str, b: &str, equality: bool) -> Option<Ordering> {
+    if a == b {
+        return Some(Ordering::Equal);
+    }
+    if !a.is_ascii() || !b.is_ascii() {
+        return None;
+    }
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    if a == b {
+        return Some(Ordering::Equal);
+    }
+    if equality {
+        return Some(a.cmp(&b));
+    }
+    let plain = |text: &str| text.bytes().all(|byte| byte.is_ascii_alphanumeric());
+    (plain(&a) && plain(&b)).then(|| a.cmp(&b))
 }
 
 fn scalar_of(operand: Operand) -> Option<Value> {

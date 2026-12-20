@@ -130,6 +130,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn warning_confirmation_sends_the_original_entry_again() {
+        use crate::app::test_support::{Host, Window};
+        use designllm_contracts::{ArtifactBody, WorkbookAlertStyle, WorkbookValidation, WorkbookValidationAlert, WorkbookValidationKind};
+        let mut host = Host::start();
+        let id = host.create("xlsx", "검증");
+        let rule = WorkbookValidation { kind: WorkbookValidationKind::Decimal { operator: "greaterThan".into(), formulas: vec!["0".into()] }, ignore_blank: true, in_cell_dropdown: true, input: None,
+            alert: Some(WorkbookValidationAlert { style: WorkbookAlertStyle::Warning, title: String::new(), text: "양수를 입력하세요".into() }) };
+        let op = Operation::EditOfficeObject { object_id: "1".into(), edit: OfficeEdit::SetDataValidation { range: "A1".into(), rule } };
+        let intents = op.intents();
+        host.apply(&id, vec![op], intents).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().input = "-3".into();
+        window.app.submit_workbook_entry(&id, false);
+        window.settle(&mut host);
+        assert!(window.app.workbook_grids[&id].message_alert.is_some());
+        window.draw(&mut host, 1.0);
+        fn button(shape: &egui::epaint::Shape) -> Option<egui::Pos2> {
+            match shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "예" => Some(text.pos + text.galley.size() / 2.0),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().find_map(button),
+                _ => None,
+            }
+        }
+        let yes = window.shapes.iter().find_map(|shape| button(&shape.shape)).expect("warning confirmation button");
+        window.click(&mut host, 1.0, yes, false);
+        window.draw(&mut host, 1.0);
+        let sent: Vec<_> = window.calls.iter().filter(|(method, _, _)| method == "changes.apply").collect();
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[0].1["operations"][0]["edit"]["confirmed"].as_bool().unwrap_or(false));
+        assert_eq!(sent[1].1["operations"][0]["edit"]["confirmed"], true);
+        assert_eq!(sent[1].1["operations"][0]["edit"]["text"], "-3");
+        let ArtifactBody::Workbook(sheets) = host.artifact(&id).body else { panic!("not a workbook") };
+        assert_eq!(sheets[0].cells["A1"].input, "-3");
+    }
+
+    #[test]
     fn a_validation_command_is_accepted_right_after_a_sheet_rename_without_a_redraw() {
         use crate::app::test_support::{Host, Window};
         let mut host = Host::start();

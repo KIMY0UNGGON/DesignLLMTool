@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use designllm_contracts::{
-    new_id, ArtifactBody, ArtifactKind, CanvasAxisGuides, CanvasPageGuides, Feature, CanvasTable, CanvasTableRow, DltError, Edge, FlowBlock, FlowDocument, Intent, LayoutSpec, Node, NodeExt,
+    new_id, ArtifactBody, ArtifactKind, BorderMode, BorderSide, CanvasAxisGuides, CanvasPageGuides, Feature, CanvasTable, CanvasTableRow, DltError, Edge, FlowBlock, FlowDocument, Intent, LayoutSpec, Node, NodeExt,
     NodeKind, Operation, PageRole, PageSetup, PanelBody, PathSpec, Rect, Style, StylePatch, Support, TextListKind, TextRange, EMU_PER_CSS_PX, EMU_PER_MM, EMU_PER_PT,
     PATH_MAX_COMMANDS, PATH_MAX_COORDINATE,
 };
@@ -27,6 +27,118 @@ fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 
 fn flag(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
+}
+
+/// Characters a DOCX 복사 or 잘라내기 took: the document, and each piece of one run's characters (grapheme count, run style).
+#[derive(Clone, Debug)]
+pub(super) struct DocClip {
+    pub(super) artifact_id: String,
+    pub(super) pieces: Vec<(u32, Style)>,
+    text: String,
+    /// The system clipboard's text before this copy: while it is still there, the copy has not reached the system clipboard
+    /// yet and is the one to paste.
+    before: Option<String>,
+}
+
+impl DocClip {
+    /// The graphemes `start..end` of `paragraph`. An inline object (a picture, a field, a note mark) in the range is refused:
+    /// the clipboard holds text.
+    pub(super) fn take(artifact_id: &str, paragraph: &designllm_contracts::Paragraph, start: u32, end: u32) -> Result<Self, String> {
+        let logical = designllm_flow::LogicalParagraph::new(paragraph);
+        let graphemes = logical.graphemes.get(start as usize..end as usize).ok_or("고른 범위가 문단 밖입니다")?;
+        if graphemes.iter().any(|grapheme| grapheme.protected) {
+            return Err("그림이나 필드가 있는 범위는 복사할 수 없습니다".into());
+        }
+        let mut text = String::new();
+        let mut pieces: Vec<(usize, u32)> = Vec::new();
+        for grapheme in graphemes {
+            text.push_str(&logical.text[grapheme.logical.clone()]);
+            let run = grapheme.pieces.first().map_or(0, |piece| piece.run);
+            match pieces.last_mut() {
+                Some((last, count)) if *last == run => *count += 1,
+                _ => pieces.push((run, 1)),
+            }
+        }
+        let pieces = pieces
+            .into_iter()
+            .map(|(run, count)| (count, paragraph.runs.get(run).map(|run| run.style.clone()).unwrap_or_default()))
+            .collect();
+        Ok(Self { artifact_id: artifact_id.to_owned(), pieces, text, before: system_clipboard_text() })
+    }
+
+    pub(super) fn text(&self) -> String {
+        self.text.clone()
+    }
+}
+
+/// The formatting a pasted piece keeps (Word's 원본 서식 유지): the copied run's font, size, colour, toggles, baseline and
+/// highlight, written as direct formatting.
+fn source_formatting(style: &Style) -> StylePatch {
+    use designllm_contracts::StyleField;
+    let mut patch = StylePatch {
+        font_family: Some(style.font_family.clone()),
+        font_size: Some(style.font_size),
+        color: Some(style.color.clone()),
+        bold: Some(style.bold),
+        italic: Some(style.italic),
+        underline: Some(style.underline == Some(true)),
+        strikethrough: Some(style.strikethrough == Some(true)),
+        ..Default::default()
+    };
+    match style.baseline {
+        Some(baseline) => patch.baseline = Some(baseline),
+        None => {
+            patch.clear.insert(StyleField::Baseline);
+        }
+    }
+    if style.fill != Style::default().fill {
+        patch.fill = Some(style.fill.clone());
+    } else {
+        patch.clear.insert(StyleField::Fill);
+    }
+    patch
+}
+
+/// Text with `\r\n` and `\r` line ends as `\n`.
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The Unicode text on the Windows clipboard; `None` when it holds none (or on other systems).
+#[cfg(windows)]
+fn system_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    // SAFETY: the clipboard is opened for this thread and closed on every path; the locked memory is read up to its NUL and
+    // unlocked before the clipboard closes.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() || OpenClipboard(None).is_err() {
+            return None;
+        }
+        let text = GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
+            let global = HGLOBAL(handle.0);
+            let pointer = GlobalLock(global) as *const u16;
+            if pointer.is_null() {
+                return None;
+            }
+            let mut length = 0usize;
+            while *pointer.add(length) != 0 {
+                length += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, length));
+            let _ = GlobalUnlock(global);
+            Some(text)
+        });
+        let _ = CloseClipboard();
+        text
+    }
+}
+
+#[cfg(not(windows))]
+fn system_clipboard_text() -> Option<String> {
+    None
 }
 
 fn mm(value: f64) -> i64 {
@@ -64,6 +176,7 @@ pub(super) fn intents_of(operations: &[Operation]) -> BTreeSet<Intent> {
 fn text_patch(args: &Value) -> StylePatch {
     StylePatch {
         font_family: text(args, "font_family").map(str::to_owned),
+        east_asia_family: text(args, "east_asia_family").map(str::to_owned),
         font_size: number(args, "font_size").map(pt),
         color: text(args, "color").map(str::to_owned),
         bold: flag(args, "bold"),
@@ -71,6 +184,18 @@ fn text_patch(args: &Value) -> StylePatch {
         underline: flag(args, "underline"),
         strikethrough: flag(args, "strikethrough"),
         ..Default::default()
+    }
+}
+
+/// A section start as the commands name it (Word's section break types).
+fn section_start(value: &str) -> Result<designllm_contracts::SectionBreak, String> {
+    use designllm_contracts::SectionBreak;
+    match value {
+        "next_page" => Ok(SectionBreak::NextPage),
+        "continuous" => Ok(SectionBreak::Continuous),
+        "even_page" => Ok(SectionBreak::EvenPage),
+        "odd_page" => Ok(SectionBreak::OddPage),
+        _ => Err("구역 시작을 고르세요".into()),
     }
 }
 
@@ -245,6 +370,57 @@ impl DesktopApp {
             "doc.page_setup" => self.page_setup(args),
             "doc.named_style" => self.named_style(args),
             "doc.table_columns" => self.table_columns(args),
+            "doc.section_break" => self.section_break(args),
+            "doc.footnote" => self.note(args, false),
+            "doc.endnote" => self.note(args, true),
+            "doc.update_fields" => self.kind_change(vec![Operation::UpdateFields]),
+            "doc.header_footer" => self.header_footer(args),
+            "doc.theme_fonts" => self.theme_fonts(args),
+            "doc.paragraph_style" => self.paragraph_style(args),
+            "doc.track_changes" => match flag(args, "on") {
+                Some(on) => self.kind_change(vec![Operation::SetTrackChanges { on }]),
+                None => Err("변경 내용 추적을 켤지 끌지 고르세요".into()),
+            },
+            "doc.comment" => self.doc_comment(args),
+            "doc.bookmark" => self.bookmark(args),
+            "doc.cross_reference" => self.cross_reference(args),
+            "doc.caption" => self.caption(args),
+            "doc.text_box" => self.text_box(args),
+            "doc.page_color" => self.kind_change(vec![Operation::SetPageColor { color: text(args, "color").map(str::to_owned) }]),
+            "doc.page_borders" => self.kind_change(vec![Operation::SetPageBorders {
+                border: text(args, "style").filter(|style| *style != "none").map(|style| designllm_contracts::PageBorder {
+                    style: style.to_owned(),
+                    size: args.get("size").and_then(Value::as_u64).map_or(4, |size| size.min(u64::from(u32::MAX)) as u32),
+                    color: text(args, "color").map(str::to_owned),
+                    space: 24,
+                    from_text: false,
+                }),
+            }]),
+            "doc.endnote_position" => self.kind_change(vec![Operation::SetEndnotePosition { section_end: args.get("section_end").and_then(Value::as_bool).unwrap_or(false) }]),
+            "doc.shape" => self.shape(args),
+            "doc.watermark" => self.kind_change(vec![Operation::SetWatermark {
+                text: text(args, "text").map(str::to_owned),
+                horizontal: args.get("horizontal").and_then(Value::as_bool).unwrap_or(false),
+            }]),
+            "doc.comment_delete" => match text(args, "comment_id").map(str::trim).filter(|id| !id.is_empty()) {
+                Some(id) => self.kind_change(vec![Operation::RemoveComment { comment_id: id.to_owned() }]),
+                None => Err("지울 메모를 고르세요".into()),
+            },
+            "doc.toc" => self.doc_toc(args),
+            "doc.revisions" => match flag(args, "accept") {
+                Some(accept) => self.kind_change(vec![Operation::ResolveAllRevisions { accept }]),
+                None => Err("모두 적용할지 모두 거절할지 고르세요".into()),
+            },
+            "doc.borders" => self.doc_borders(args),
+            "doc.shading" => self.doc_shading(args),
+            "doc.hyperlink" => self.doc_hyperlink(args),
+            "doc.list_template" => self.doc_list_template(args),
+            "doc.list_indent" => self.doc_list_indent(args),
+            "doc.change_case" => self.doc_change_case(args),
+            "doc.format_painter" => self.doc_painter_arm(args),
+            "doc.copy" => self.doc_copy(args, false),
+            "doc.cut" => self.doc_copy(args, true),
+            "doc.paste" => self.doc_paste(args),
             "web.replace_source" => self.web_replace_source(args),
             "add.icon" => self.add_content_icon(args),
             "add.path" => self.add_path(args),
@@ -268,6 +444,26 @@ impl DesktopApp {
             "view.toggle_guides" => {
                 let view = self.view();
                 view.guides_visible = !view.guides_visible;
+                Ok(())
+            }
+            "edit.select_all" => self.select_all_text(),
+            "view.formatting_marks" => {
+                let view = self.view();
+                view.formatting_marks = !view.formatting_marks;
+                Ok(())
+            }
+            "view.ruler" => {
+                let view = self.view();
+                view.ruler = !view.ruler;
+                Ok(())
+            }
+            // 보기 > 탐색 창 (record 472): the left sidebar on its 목차 tab (the document's headings), or closed when it shows them.
+            "view.navigation_pane" => {
+                if self.navigation_pane_shown() {
+                    self.view().left_open = false;
+                } else {
+                    self.left_tab_to(super::board::LeftTab::Layers);
+                }
                 Ok(())
             }
             "view.toggle_snap" => {
@@ -819,16 +1015,59 @@ impl DesktopApp {
         self.kind_change(vec![Operation::ReplaceText { range, text: value }])
     }
 
+    /// The paragraphs a command acts on when it names none and paragraphs are selected (모두 선택, record 384); empty when it
+    /// names one or the selection is characters.
+    fn story_targets(&self, args: &Value) -> Vec<String> {
+        if text(args, "paragraph_id").is_some() {
+            return Vec::new();
+        }
+        self.selected_paragraphs()
+    }
+
     fn text_style_range(&mut self, args: &Value) -> Result<(), String> {
-        let range = self.text_range(args)?;
-        if range.start == range.end {
+        let story = self.story_targets(args);
+        // Paragraphs selected: the selected characters of each (a selection across paragraphs, record 387), or each whole.
+        let ranges: Vec<TextRange> = if story.is_empty() { vec![self.text_range(args)?] } else { self.story_text_ranges() };
+        let ranges: Vec<TextRange> = ranges.into_iter().filter(|range| range.start < range.end).collect();
+        if ranges.is_empty() {
             return Err("글자를 먼저 고르세요".into());
         }
-        let patch = text_patch(args);
+        let mut patch = text_patch(args);
+        // Word's 글꼴 box: an East Asian font is the East Asian face too; a Latin font leaves Korean text its face.
+        let docx = self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Docx);
+        if let Some(family) = patch.font_family.clone().filter(|family| docx && patch.east_asia_family.is_none() && super::ribbon::east_asian_font(family)) {
+            patch.east_asia_family = Some(family);
+        }
+        // Super- and subscript are one run field: `none` clears it, as Word's second click on the button does.
+        match text(args, "baseline") {
+            Some("superscript") => patch.baseline = Some(designllm_contracts::TextBaseline::Superscript),
+            Some("subscript") => patch.baseline = Some(designllm_contracts::TextBaseline::Subscript),
+            Some("none") => {
+                patch.clear.insert(designllm_contracts::StyleField::Baseline);
+            }
+            _ => {}
+        }
+        // Word's 텍스트 강조 색: one of its highlight colours, or 색 없음 (`none`), which removes the highlight.
+        match text(args, "highlight") {
+            Some("none") => {
+                patch.clear.insert(designllm_contracts::StyleField::Fill);
+            }
+            Some(colour) => patch.fill = Some(colour.to_owned()),
+            None => {}
+        }
+        // Word's Clear All Formatting on characters: the run's direct font, size, colour, toggles and baseline go, so the text
+        // takes its paragraph style's.
+        if flag(args, "clear_formatting") == Some(true) {
+            use designllm_contracts::StyleField;
+            patch.clear.extend([
+                StyleField::FontFamily, StyleField::FontSize, StyleField::Color, StyleField::Bold, StyleField::Italic,
+                StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline,
+            ]);
+        }
         if patch == StylePatch::default() {
             return Err("바꿀 모양을 고르세요".into());
         }
-        self.kind_change(vec![Operation::SetTextStyleRange { range, patch }])
+        self.kind_change(ranges.into_iter().map(|range| Operation::SetTextStyleRange { range, patch: patch.clone() }).collect())
     }
 
     fn canvas_text_list(&mut self, args: &Value) -> Result<(), String> {
@@ -880,10 +1119,28 @@ impl DesktopApp {
         found.map(|(_, paragraph)| (*paragraph).clone()).ok_or_else(|| "문단을 고르세요".into())
     }
 
-    /// The selected paragraph's format with the given fields changed (indent in mm, spacing in pt).
+    /// The selected paragraph's format with the given fields changed (indent in mm, spacing in pt); with paragraphs selected
+    /// (모두 선택), each one's own format with the same fields changed.
     fn paragraph_format(&mut self, args: &Value) -> Result<(), String> {
-        let paragraph = self.target_paragraph(args)?;
-        let mut format = paragraph.format.clone();
+        let story = self.story_targets(args);
+        let paragraphs = if story.is_empty() {
+            vec![self.target_paragraph(args)?]
+        } else {
+            let document = self.flow()?;
+            story.iter().filter_map(|id| designllm_flow::tree::find_paragraph(document, id).cloned()).collect()
+        };
+        let docx = self.active.as_ref().map(|item| item.kind) == Some(ArtifactKind::Docx);
+        let operations = paragraphs
+            .into_iter()
+            .map(|paragraph| Operation::SetParagraphFormat { paragraph_id: paragraph.id.clone(), format: changed_format(&paragraph.format, args, docx) })
+            .collect();
+        self.kind_change(operations)
+    }
+}
+
+/// `format` with the fields of a `doc.paragraph_format` call changed (indent in mm, spacing and indents in pt).
+fn changed_format(format: &designllm_contracts::ParagraphFormat, args: &Value, docx: bool) -> designllm_contracts::ParagraphFormat {
+        let mut format = format.clone();
         if let Some(align) = text(args, "align") {
             format.align = align.to_owned();
         }
@@ -906,9 +1163,14 @@ impl DesktopApp {
             format.line_spacing = 0;
             format.line_spacing_percent = Some(value.round() as u32);
         }
-        // The left indent in points (the schema keeps it at 0 or more). Lists take their indent from the engine when this is absent.
+        // The left indent in points. Lists take their indent from the engine when this is absent. DOCX keeps a negative one, as
+        // Word does (the line starts left of the margin); HWPX and HWP stop at the margin.
         if let Some(value) = number(args, "left_indent") {
-            format.left_indent = pt(value.max(0.0));
+            format.left_indent = pt(if docx { value } else { value.max(0.0) });
+        }
+        // The right indent in points, kept negative for DOCX as the left one is.
+        if let Some(value) = number(args, "right_indent") {
+            format.right_indent = pt(if docx { value } else { value.max(0.0) });
         }
         // A list kind keeps the level of the paragraph's list; `none` takes the paragraph out of its list.
         if let Some(kind) = text(args, "list") {
@@ -920,8 +1182,10 @@ impl DesktopApp {
                 _ => None,
             };
         }
-        self.kind_change(vec![Operation::SetParagraphFormat { paragraph_id: paragraph.id, format }])
-    }
+        format
+}
+
+impl DesktopApp {
 
     /// The section of the selected paragraph (else the first) with its paper, orientation or margins changed (mm).
     fn page_setup(&mut self, args: &Value) -> Result<(), String> {
@@ -964,7 +1228,566 @@ impl DesktopApp {
                 *field = mm(value.max(0.0));
             }
         }
+        // Equal-width text columns (Layout > Columns), with Word's default 12.7 mm (0.5 in) between them.
+        // One column is the default (no columns written).
+        if let Some(count) = number(args, "columns") {
+            let count = count.round().clamp(1.0, 13.0) as u32;
+            let spacing = number(args, "column_spacing").map_or(setup.columns.spacing, mm);
+            setup.columns = if count == 1 {
+                designllm_contracts::Columns::default()
+            } else {
+                designllm_contracts::Columns {
+                    count,
+                    spacing: if spacing > 0 { spacing } else { mm(12.7) },
+                    equal_width: true,
+                    widths: Vec::new(),
+                    spacings: Vec::new(),
+                    separator: setup.columns.separator,
+                }
+            };
+        }
+        if let Some(start) = text(args, "section_start") {
+            setup.section_break = section_start(start)?;
+        }
         self.kind_change(vec![Operation::SetPageSetup { section_id, setup }])
+    }
+
+    /// The section and the top-level block that hold the paragraph of the arguments (else the selected one, else the first).
+    fn caret_block(&self, args: &Value) -> Result<(usize, usize, designllm_contracts::Paragraph), String> {
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        let document = self.flow()?;
+        for (section_index, section) in document.sections.iter().enumerate() {
+            for (block_index, block) in section.blocks.iter().enumerate() {
+                if super::doc_tree::find_paragraph_in_flow(block, &paragraph.id).is_some() {
+                    return Ok((section_index, block_index, paragraph));
+                }
+            }
+        }
+        Err("문단을 고르세요".into())
+    }
+
+    /// The paragraph of the arguments, else the selected one, else the first, in any section or table cell.
+    fn target_paragraph_anywhere(&self, args: &Value) -> Result<designllm_contracts::Paragraph, String> {
+        let document = self.flow()?;
+        let wanted = text(args, "paragraph_id")
+            .map(str::to_owned)
+            .or_else(|| self.context.as_ref().and_then(|context| context.selection.text_range.as_ref().map(|range| range.paragraph_id.clone())));
+        let blocks = || document.sections.iter().flat_map(|section| &section.blocks);
+        let found = match wanted {
+            Some(id) => blocks().find_map(|block| super::doc_tree::find_paragraph_in_flow(block, &id)),
+            None => blocks().find_map(|block| match block {
+                FlowBlock::Paragraph(paragraph) => Some(paragraph),
+                _ => None,
+            }),
+        };
+        found.cloned().ok_or_else(|| "문단을 고르세요".into())
+    }
+
+    /// Word's Layout > Breaks > Section Breaks at the caret: the blocks after the caret's block start a new section, which
+    /// starts as `start` says. The start is set on the section before the break, which the new section copies
+    /// (`InsertSectionBreak`), and the old section's setup is put back, in one change set. At the last block an empty
+    /// paragraph is added first, as each section keeps at least one block.
+    fn section_break(&mut self, args: &Value) -> Result<(), String> {
+        let start = section_start(text(args, "start").unwrap_or("next_page"))?;
+        let (section_index, block_index, _) = self.caret_block(args)?;
+        let document = self.flow()?;
+        let section = &document.sections[section_index];
+        let section_id = section.id.clone();
+        let kept = section.setup.clone();
+        let index = (block_index + 1) as u32;
+        let mut operations = vec![Operation::SetPageSetup {
+            section_id: section_id.clone(),
+            setup: PageSetup { section_break: start, ..kept.clone() },
+        }];
+        if block_index + 1 >= section.blocks.len() {
+            let paragraph = designllm_contracts::Paragraph { id: new_id(), runs: Vec::new(), style_ref: None, format: Default::default() };
+            operations.push(Operation::InsertFlowBlock { section_id: section_id.clone(), index, block: FlowBlock::Paragraph(paragraph) });
+        }
+        operations.push(Operation::InsertSectionBreak { section_id: section_id.clone(), index });
+        operations.push(Operation::SetPageSetup { section_id, setup: kept });
+        self.kind_change(operations)
+    }
+
+    /// Word's References > Insert Footnote (Insert Endnote when `endnote`): the mark at `offset` (else at the end of the
+    /// selection, else at the end of the paragraph) and the note's text.
+    fn note(&mut self, args: &Value, endnote: bool) -> Result<(), String> {
+        let note = text(args, "text").unwrap_or_default().trim().to_owned();
+        if note.is_empty() {
+            return Err(if endnote { "미주 내용을 적으세요" } else { "각주 내용을 적으세요" }.into());
+        }
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
+        let selected_end = self
+            .context
+            .as_ref()
+            .and_then(|context| context.selection.text_range.as_ref())
+            .filter(|range| range.paragraph_id == paragraph.id)
+            .map(|range| range.end);
+        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        let paragraph_id = paragraph.id;
+        self.kind_change(vec![if endnote {
+            Operation::InsertEndnote { paragraph_id, offset, text: note }
+        } else {
+            Operation::InsertFootnote { paragraph_id, offset, text: note }
+        }])
+    }
+
+    /// Word's Insert > Bookmark > 추가: the bookmark `name` on the selected characters, or at the caret.
+    fn bookmark(&mut self, args: &Value) -> Result<(), String> {
+        let name = text(args, "name").unwrap_or_default().trim().to_owned();
+        if name.is_empty() {
+            return Err("책갈피 이름을 적으세요".into());
+        }
+        let range = self.text_range(args)?;
+        self.kind_change(vec![Operation::InsertBookmark { range, name }])
+    }
+
+    /// Word's References > Cross-reference to a bookmark's text: the `REF` field at `offset` (else at the end of the selection,
+    /// else at the end of the paragraph), as a hyperlink unless `hyperlink` is false.
+    fn cross_reference(&mut self, args: &Value) -> Result<(), String> {
+        let bookmark = text(args, "bookmark").unwrap_or_default().trim().to_owned();
+        if bookmark.is_empty() {
+            return Err("책갈피를 고르세요".into());
+        }
+        let hyperlink = args.get("hyperlink").and_then(Value::as_bool).unwrap_or(true);
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
+        let selected_end = self
+            .context
+            .as_ref()
+            .and_then(|context| context.selection.text_range.as_ref())
+            .filter(|range| range.paragraph_id == paragraph.id)
+            .map(|range| range.end);
+        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        self.kind_change(vec![Operation::InsertCrossReference { paragraph_id: paragraph.id, offset, bookmark, hyperlink }])
+    }
+
+    /// Word's Insert > Text Box: a box of `width` x `height` pt (default 144 x 36) holding `text` at `offset` (else at the end
+    /// of the selection, else at the end of the paragraph), in the line, or floating `left` and `top` pt from the column and
+    /// the paragraph with text wrapped as `wrap` says (record 438).
+    fn text_box(&mut self, args: &Value) -> Result<(), String> {
+        let text = text(args, "text").unwrap_or_default().to_owned();
+        if text.trim().is_empty() {
+            return Err("상자에 넣을 글을 적으세요".into());
+        }
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
+        let selected_end = self
+            .context
+            .as_ref()
+            .and_then(|context| context.selection.text_range.as_ref())
+            .filter(|range| range.paragraph_id == paragraph.id)
+            .map(|range| range.end);
+        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        let emu = |key: &str, default: f64| (number(args, key).unwrap_or(default) * 12_700.0).round() as i64;
+        let (width, height) = (emu("width", 144.0), emu("height", 36.0));
+        let wrap = match self::text(args, "wrap").unwrap_or("inline") {
+            "inline" => None,
+            "square" => Some(designllm_contracts::TextBoxWrap::Square),
+            "top_and_bottom" => Some(designllm_contracts::TextBoxWrap::TopAndBottom),
+            "in_front" => Some(designllm_contracts::TextBoxWrap::InFront),
+            "behind" => Some(designllm_contracts::TextBoxWrap::Behind),
+            other => return Err(format!("텍스트 줄 바꿈 '{other}'은 없습니다")),
+        };
+        let (left, top) = if wrap.is_some() { (emu("left", 0.0), emu("top", 0.0)) } else { (0, 0) };
+        self.kind_change(vec![Operation::InsertTextBox { paragraph_id: paragraph.id, offset, text, width, height, wrap, left, top }])
+    }
+
+    /// Word's Insert > Shapes (record 470): a rectangle, oval, line or arrow in front of the text, anchored at the caret (the
+    /// selection's end) of the paragraph, `width` x `height` pt (144 x 72 unless given; a line may be 0 high), `left` and `top`
+    /// pt from the column and the paragraph.
+    fn shape(&mut self, args: &Value) -> Result<(), String> {
+        let shape = match text(args, "shape").unwrap_or("rectangle") {
+            "rectangle" => designllm_contracts::ShapeKind::Rectangle,
+            "ellipse" => designllm_contracts::ShapeKind::Ellipse,
+            "line" => designllm_contracts::ShapeKind::Line,
+            "arrow" => designllm_contracts::ShapeKind::Arrow,
+            other => return Err(format!("도형 '{other}'은 없습니다")),
+        };
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
+        let selected_end = self
+            .context
+            .as_ref()
+            .and_then(|context| context.selection.text_range.as_ref())
+            .filter(|range| range.paragraph_id == paragraph.id)
+            .map(|range| range.end);
+        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        let emu = |key: &str, default: f64| (number(args, key).unwrap_or(default) * 12_700.0).round() as i64;
+        let (width, height, left, top) = (emu("width", 144.0), emu("height", 72.0), emu("left", 0.0), emu("top", 0.0));
+        self.kind_change(vec![Operation::InsertShape { paragraph_id: paragraph.id, offset, shape, width, height, left, top }])
+    }
+
+    /// Word's References > Insert Caption: `label n title` below (or above) the selected picture or the table holding the
+    /// caret, else at the caret, where the paragraph takes the caption style. The label is 표 for a table, else 그림, unless
+    /// `label` names one.
+    fn caption(&mut self, args: &Value) -> Result<(), String> {
+        let (target_id, offset, table) = match text(args, "target_id") {
+            Some(id) => (id.to_owned(), number(args, "offset").map_or(0, |value| value.max(0.0) as u32), false),
+            None => self.caption_target(args)?,
+        };
+        let label = text(args, "label").map(str::trim).filter(|label| !label.is_empty()).unwrap_or(if table { "표" } else { "그림" }).to_owned();
+        let title = text(args, "title").unwrap_or_default().to_owned();
+        let above = args.get("above").and_then(Value::as_bool).unwrap_or(false);
+        let exclude_label = args.get("exclude_label").and_then(Value::as_bool).unwrap_or(false);
+        let number_format = text(args, "number_format").map(str::to_owned);
+        self.kind_change(vec![Operation::InsertCaption { target_id, offset, label, title, above, exclude_label, number_format }])
+    }
+
+    /// What Word's Insert Caption captions: the selected picture of the body, else the table of the body holding the caret,
+    /// else the caret (the end of the selection, or the start of the first paragraph); `true` for a table.
+    fn caption_target(&self, args: &Value) -> Result<(String, u32, bool), String> {
+        let document = self.flow()?;
+        let selection = self.context.as_ref().map(|context| &context.selection);
+        if let Some(selection) = selection {
+            // A selected picture of the body or of a table cell (record 441).
+            let mut ids = Vec::new();
+            for section in &document.sections {
+                designllm_flow::tree::collect_block_ids(&section.blocks, &mut ids);
+            }
+            let picture = ids.into_iter().find(|id| selection.node_ids.contains(id) && image_in(&document.sections, id));
+            if let Some(picture) = picture {
+                return Ok((picture, 0, false));
+            }
+        }
+        let Some(range) = selection.and_then(|selection| selection.text_range.clone()) else {
+            let paragraph = self.target_paragraph_anywhere(args)?;
+            return Ok((paragraph.id, 0, false));
+        };
+        if let Some(table) = caption_table(&document, &range.paragraph_id) {
+            return Ok((table, 0, true));
+        }
+        Ok((range.paragraph_id, range.end, false))
+    }
+
+    /// Word's Review > 새 메모: a comment on the selected characters; with only a caret, on the word at the caret, as Word does.
+    fn doc_comment(&mut self, args: &Value) -> Result<(), String> {
+        let note = text(args, "text").unwrap_or_default().trim().to_owned();
+        if note.is_empty() {
+            return Err("메모 내용을 적으세요".into());
+        }
+        let mut range = self.text_range(args)?;
+        if range.start == range.end {
+            let document = self.flow()?;
+            let paragraph = document
+                .sections
+                .iter()
+                .flat_map(|section| &section.blocks)
+                .find_map(|block| super::doc_tree::find_paragraph_in_flow(block, &range.paragraph_id))
+                .ok_or("문단을 고르세요")?;
+            let logical = designllm_flow::LogicalParagraph::new(paragraph);
+            let blank = |index: usize| logical.graphemes.get(index).is_none_or(|g| logical.text[g.logical.clone()].chars().all(char::is_whitespace));
+            let caret = (range.start as usize).min(logical.graphemes.len());
+            let mut start = caret;
+            while start > 0 && !blank(start - 1) {
+                start -= 1;
+            }
+            let mut end = caret;
+            while end < logical.graphemes.len() && !blank(end) {
+                end += 1;
+            }
+            if start == end {
+                return Err("메모를 달 글자를 먼저 고르세요".into());
+            }
+            range.start = start as u32;
+            range.end = end as u32;
+        }
+        self.kind_change(vec![Operation::InsertComment { range, text: note, author: None, initials: None }])
+    }
+
+    /// The paragraph of `range` in the open document.
+    fn doc_paragraph(&self, range: &TextRange) -> Result<&designllm_contracts::Paragraph, String> {
+        self.flow()?
+            .sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .find_map(|block| super::doc_tree::find_paragraph_in_flow(block, &range.paragraph_id))
+            .ok_or_else(|| "문단을 고르세요".into())
+    }
+
+    /// The characters a text command acts on: the range, or with only a caret the word it touches (Word's rule for character
+    /// commands; `ribbon::docx::word_at`). `None` when the caret's paragraph has no word.
+    fn doc_word_range(&self, range: TextRange) -> Result<Option<TextRange>, String> {
+        if range.start < range.end {
+            return Ok(Some(range));
+        }
+        let paragraph = self.doc_paragraph(&range)?;
+        Ok(super::ribbon::docx_word_at(paragraph, range.start).map(|(start, end)| TextRange { paragraph_id: range.paragraph_id.clone(), start, end }))
+    }
+
+    /// Where Home > 테두리 and 음영 act: characters of the paragraph when part of it is selected, else the whole paragraph (the
+    /// caret's, or a selection of all its text).
+    fn borders_target(&self, args: &Value) -> Result<(Vec<String>, Option<TextRange>), String> {
+        let range = self.text_range(args)?;
+        let length = designllm_flow::LogicalParagraph::new(self.doc_paragraph(&range)?).graphemes.len() as u32;
+        if range.start < range.end && !(range.start == 0 && range.end >= length) {
+            Ok((Vec::new(), Some(range)))
+        } else {
+            Ok((vec![range.paragraph_id], None))
+        }
+    }
+
+    /// Word's Home > 테두리: the sides on the paragraph (a button toggles its side; 테두리 없음 takes them all away), or Word's box
+    /// on the selected characters of a paragraph.
+    fn doc_borders(&mut self, args: &Value) -> Result<(), String> {
+        let sides = args
+            .get("sides")
+            .and_then(Value::as_array)
+            .ok_or("테두리 방향을 고르세요")?
+            .iter()
+            .map(|side| match side.as_str() {
+                Some("top") => Ok(BorderSide::Top),
+                Some("bottom") => Ok(BorderSide::Bottom),
+                Some("left") => Ok(BorderSide::Left),
+                Some("right") => Ok(BorderSide::Right),
+                _ => Err("테두리 방향은 top, bottom, left, right입니다".to_owned()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (paragraph_ids, range) = self.borders_target(args)?;
+        let border_mode = match (text(args, "mode"), sides.is_empty(), range.is_some()) {
+            (_, true, _) => BorderMode::Replace,
+            // A box on characters is set, not toggled.
+            (_, false, true) => BorderMode::Add,
+            (Some("add"), ..) => BorderMode::Add,
+            (Some("replace"), ..) => BorderMode::Replace,
+            _ => BorderMode::Toggle,
+        };
+        self.kind_change(vec![Operation::SetBordersShading { paragraph_ids, range, borders: Some(sides), border_mode, shading: None }])
+    }
+
+    /// Word's Home > 음영: the colour (or 색 없음) on the selected characters of a paragraph, else on the whole paragraph.
+    fn doc_shading(&mut self, args: &Value) -> Result<(), String> {
+        let color = text(args, "color").map(str::trim).filter(|c| !c.is_empty()).ok_or("음영 색을 고르세요")?.to_owned();
+        let (paragraph_ids, range) = self.borders_target(args)?;
+        self.kind_change(vec![Operation::SetBordersShading { paragraph_ids, range, borders: None, border_mode: BorderMode::Add, shading: Some(color) }])
+    }
+
+    /// Word's Insert > 링크: a link on the selected characters, or on the word at the caret.
+    fn doc_hyperlink(&mut self, args: &Value) -> Result<(), String> {
+        let url = text(args, "url").map(str::trim).filter(|url| !url.is_empty()).ok_or("링크 주소를 적으세요")?.to_owned();
+        let tooltip = text(args, "tooltip").map(str::trim).filter(|tip| !tip.is_empty()).map(str::to_owned);
+        let range = self.text_range(args)?;
+        let range = self.doc_word_range(range)?.ok_or("링크를 걸 글자를 먼저 고르세요")?;
+        self.kind_change(vec![Operation::InsertHyperlink { range, url, tooltip }])
+    }
+
+    /// Word's Home > 다단계 목록 on the caret's paragraph (record 367): a gallery entry (`template` 1 to 4) makes it a list item
+    /// of that definition at `level`; without one, 목록 수준 변경 moves a list item to `level` of its own list.
+    fn doc_list_template(&mut self, args: &Value) -> Result<(), String> {
+        let paragraph = self.target_paragraph(args)?;
+        let template = args.get("template").and_then(Value::as_u64).map(|entry| entry as u8);
+        let level = args.get("level").and_then(Value::as_u64).unwrap_or(0).min(8) as u8;
+        if template.is_none() && paragraph.format.list.is_none() {
+            return Err("목록 수준은 목록 문단에서 바꿉니다".into());
+        }
+        self.kind_change(vec![Operation::ApplyListTemplate { paragraph_id: paragraph.id.clone(), template, level }])
+    }
+
+    /// Word's 들여쓰기 늘림/줄임, and Tab / Shift+Tab at the start of a list item (record 368): the engine moves a later list item a
+    /// level and anything else one tab stop (`Operation::ListIndent`).
+    fn doc_list_indent(&mut self, args: &Value) -> Result<(), String> {
+        let step = if args.get("step").and_then(Value::as_i64).unwrap_or(1) < 0 { -1 } else { 1 };
+        // Selected paragraphs (모두 선택) go as one selection: Word's button acts on it as a whole (record 384).
+        let mut story = self.story_targets(args);
+        if !story.is_empty() {
+            let paragraph_id = story.remove(0);
+            return self.kind_change(vec![Operation::ListIndent { paragraph_id, step, selection: story }]);
+        }
+        let paragraph = self.target_paragraph(args)?;
+        self.kind_change(vec![Operation::ListIndent { paragraph_id: paragraph.id.clone(), step, selection: Vec::new() }])
+    }
+
+    /// Word's Home > 대/소문자 바꾸기 on the selected characters (or the word at the caret): the characters themselves change, as in
+    /// Word (measured: 문장 첫 글자와 각 단어 첫 글자는 대문자로 바꾸기만 하고 나머지는 그대로 둡니다). One replacement per run keeps
+    /// each run's formatting; a character whose other case is longer (ß) stays.
+    fn doc_change_case(&mut self, args: &Value) -> Result<(), String> {
+        let case = text(args, "case").ok_or("바꿀 대/소문자를 고르세요")?.to_owned();
+        if !["sentence", "lower", "upper", "title", "toggle"].contains(&case.as_str()) {
+            return Err("대/소문자는 sentence, lower, upper, title, toggle 중 하나입니다".into());
+        }
+        let range = self.text_range(args)?;
+        let range = self.doc_word_range(range)?.ok_or("바꿀 글자를 먼저 고르세요")?;
+        let paragraph = self.doc_paragraph(&range)?;
+        let logical = designllm_flow::LogicalParagraph::new(paragraph);
+        let (start, end) = (range.start as usize, (range.end as usize).min(logical.graphemes.len()));
+        let single = |c: char, upper: bool| {
+            let mut mapped: Vec<char> = if upper { c.to_uppercase().collect() } else { c.to_lowercase().collect() };
+            if mapped.len() == 1 { mapped.pop().unwrap_or(c) } else { c }
+        };
+        // Word starts a sentence at the paragraph's start and after . ! ? and white space; a word after white space.
+        let before: String = logical.graphemes[..start].iter().map(|g| &logical.text[g.logical.clone()]).collect();
+        let mut sentence_start = before.trim_end().is_empty() || before.trim_end().ends_with(['.', '!', '?']);
+        let mut word_start = before.chars().last().is_none_or(char::is_whitespace);
+        let mut operations = Vec::new();
+        let mut index = start;
+        while index < end {
+            // The graphemes of one run, not protected (an inline object stays as it is).
+            let run = logical.graphemes[index].pieces.first().map(|piece| piece.run);
+            let mut stop = index;
+            while stop < end && !logical.graphemes[stop].protected && logical.graphemes[stop].pieces.first().map(|piece| piece.run) == run {
+                stop += 1;
+            }
+            if stop == index {
+                sentence_start = false;
+                word_start = false;
+                index += 1;
+                continue;
+            }
+            let original: String = logical.graphemes[index..stop].iter().map(|g| &logical.text[g.logical.clone()]).collect();
+            let mut changed = String::with_capacity(original.len());
+            for c in original.chars() {
+                let next = match case.as_str() {
+                    "lower" => single(c, false),
+                    "upper" => single(c, true),
+                    "toggle" if c.is_uppercase() => single(c, false),
+                    "toggle" => single(c, true),
+                    "title" if word_start && c.is_alphabetic() => single(c, true),
+                    "sentence" if sentence_start && c.is_alphabetic() => single(c, true),
+                    _ => c,
+                };
+                changed.push(next);
+                if c.is_alphabetic() {
+                    sentence_start = false;
+                }
+                if matches!(c, '.' | '!' | '?') {
+                    sentence_start = true;
+                }
+                word_start = c.is_whitespace();
+            }
+            if changed != original {
+                operations.push(Operation::ReplaceText {
+                    range: TextRange { paragraph_id: range.paragraph_id.clone(), start: index as u32, end: stop as u32 },
+                    text: changed,
+                });
+            }
+            index = stop;
+        }
+        if operations.is_empty() {
+            return Ok(());
+        }
+        self.kind_change(operations)
+    }
+
+    /// Word's References > 목차 > 자동 목차: the table of contents goes before the caret's top-level block (else the first).
+    fn doc_toc(&mut self, args: &Value) -> Result<(), String> {
+        let (section_index, block_index, _) = self.caret_block(args)?;
+        let section_id = self.flow()?.sections[section_index].id.clone();
+        self.kind_change(vec![Operation::InsertTableOfContents { section_id, index: block_index as u32 }])
+    }
+
+    /// Word's Home > Styles gallery: the caret's paragraph (else the one named) takes the paragraph style.
+    fn paragraph_style(&mut self, args: &Value) -> Result<(), String> {
+        let style = text(args, "style").map(str::trim).filter(|style| !style.is_empty()).ok_or("스타일을 고르세요")?.to_owned();
+        let story = self.story_targets(args);
+        if !story.is_empty() {
+            return self.kind_change(story.into_iter().map(|paragraph_id| Operation::SetParagraphStyle { paragraph_id, style: style.clone() }).collect());
+        }
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        self.kind_change(vec![Operation::SetParagraphStyle { paragraph_id: paragraph.id, style }])
+    }
+
+    /// Word's Home > Clipboard > 복사 (and 잘라내기 with `cut`): the selected characters of one paragraph go to the system
+    /// clipboard as plain text, and to `doc_clipboard` with each run's formatting, which 붙여넣기 keeps inside the document. Cut
+    /// then removes them.
+    fn doc_copy(&mut self, args: &Value, cut: bool) -> Result<(), String> {
+        let range = self.text_range(args)?;
+        if range.start >= range.end {
+            return Err("복사할 글자를 먼저 고르세요".into());
+        }
+        let artifact_id = self.active.as_ref().map(|active| active.id.clone()).ok_or("문서가 열려 있지 않습니다")?;
+        let document = self.flow()?;
+        let paragraph = document
+            .sections
+            .iter()
+            .flat_map(|section| &section.blocks)
+            .find_map(|block| super::doc_tree::find_paragraph_in_flow(block, &range.paragraph_id))
+            .ok_or("문단을 고르세요")?;
+        let clip = DocClip::take(&artifact_id, paragraph, range.start, range.end)?;
+        self.doc_clipboard_out = Some(clip.text());
+        self.doc_clipboard = Some(clip);
+        if cut {
+            return self.kind_change(vec![Operation::ReplaceText { range, text: String::new() }]);
+        }
+        Ok(())
+    }
+
+    /// Word's Home > Clipboard > 붙여넣기 at the selection (replacing it) or the caret. Text from another program is pasted as
+    /// plain text. Text this window copied from the same document keeps its characters' formatting (Word's 원본 서식 유지),
+    /// unless `text_only` asks for 텍스트만 유지 or the clipboard holds other text by now.
+    fn doc_paste(&mut self, args: &Value) -> Result<(), String> {
+        let range = self.text_range(args)?;
+        let artifact_id = self.active.as_ref().map(|active| active.id.clone()).ok_or("문서가 열려 있지 않습니다")?;
+        let system = system_clipboard_text();
+        // The window's copy stays current until another program puts other text on the system clipboard.
+        let own = self.doc_clipboard.clone().filter(|clip| {
+            system.as_deref().is_none_or(|text| normalize_newlines(text) == clip.text() || clip.before.as_deref() == Some(text))
+        });
+        let text = match (&own, system) {
+            (Some(clip), _) => clip.text(),
+            (None, Some(text)) => normalize_newlines(&text),
+            (None, None) => return Err("붙여넣을 글이 없습니다".into()),
+        };
+        // One paragraph takes the text: line breaks become spaces, as the engine's replace_text keeps one paragraph.
+        let text: String = text.split('\n').map(|line| line.trim_end_matches('\r')).collect::<Vec<_>>().join(" ");
+        if text.is_empty() {
+            return Err("붙여넣을 글이 없습니다".into());
+        }
+        let mut operations = vec![Operation::ReplaceText { range: range.clone(), text: text.clone() }];
+        let keep = flag(args, "text_only") != Some(true);
+        if let Some(clip) = own.filter(|clip| keep && clip.artifact_id == artifact_id) {
+            let mut at = range.start;
+            for (length, style) in &clip.pieces {
+                let patch = source_formatting(style);
+                operations.push(Operation::SetTextStyleRange {
+                    range: TextRange { paragraph_id: range.paragraph_id.clone(), start: at, end: at + length },
+                    patch,
+                });
+                at += length;
+            }
+        }
+        self.kind_change(operations)
+    }
+
+    /// The first paragraph of the header or footer of the caret's section (Insert > Header > Edit Header). With `fields`,
+    /// `{PAGE}` and `{NUMPAGES}` are written as Word's page number and page count fields (Insert > Page Number).
+    fn header_footer(&mut self, args: &Value) -> Result<(), String> {
+        let part = match text(args, "part") {
+            Some("header") => designllm_contracts::StoryPart::Header,
+            Some("footer") => designllm_contracts::StoryPart::Footer,
+            _ => return Err("머리글 또는 바닥글을 고르세요".into()),
+        };
+        let (section, _, _) = self.caret_block(args)?;
+        let value = text(args, "text").unwrap_or_default().to_owned();
+        let fields = flag(args, "fields").unwrap_or(false);
+        self.kind_change(vec![Operation::SetStoryText {
+            section: section as u32,
+            kind: designllm_contracts::StoryKind::Default,
+            part,
+            paragraph: 0,
+            text: value,
+            unlink: false,
+            fields,
+        }])
+    }
+
+    /// Design > Fonts: the body font on the Normal style and the heading font on the title and heading styles the document
+    /// has, in one change set.
+    fn theme_fonts(&mut self, args: &Value) -> Result<(), String> {
+        let document = self.flow()?;
+        let heading = text(args, "heading").unwrap_or_default().trim().to_owned();
+        let body = text(args, "body").unwrap_or_default().trim().to_owned();
+        if heading.is_empty() || body.is_empty() {
+            return Err("제목 글꼴과 본문 글꼴을 고르세요".into());
+        }
+        let font = |family: &str| StylePatch { font_family: Some(family.to_owned()), ..StylePatch::default() };
+        let mut operations = vec![Operation::SetNamedStyle { name: "Normal".into(), patch: font(&body), clear_overrides: false }];
+        for name in document.styles.keys() {
+            let lower = name.to_lowercase();
+            if lower == "title" || lower.strip_prefix("heading").is_some_and(|rest| rest.trim().parse::<u8>().is_ok()) {
+                operations.push(Operation::SetNamedStyle { name: name.clone(), patch: font(&heading), clear_overrides: false });
+            }
+        }
+        self.kind_change(operations)
     }
 
     fn named_style(&mut self, args: &Value) -> Result<(), String> {
@@ -1068,19 +1891,26 @@ impl DesktopApp {
 
     /// A page break: a paragraph of one form feed at the selection. The DOCX writer saves the form feed as a page break run
     /// (`w:br w:type="page"`), and the layout breaks the page after it.
-    fn add_page_break(&mut self, _args: &Value) -> Result<(), String> {
+    /// With `blank` (Insert > Blank Page), two breaks: the page between them is empty.
+    fn add_page_break(&mut self, args: &Value) -> Result<(), String> {
         let document = self.flow()?;
         let anchor = self.selection_anchor();
         let Some(super::links::Placement::Flow { section_id, index, .. }) = super::links::flow_placement(document, anchor.as_deref()) else {
             return Err("페이지를 나눌 위치를 찾지 못했습니다".into());
         };
-        let block = designllm_contracts::FlowBlock::Paragraph(designllm_contracts::Paragraph {
-            id: new_id(),
-            runs: vec![designllm_contracts::TextRun::new(new_id(), "\u{000C}")],
-            style_ref: None,
-            format: Default::default(),
-        });
-        self.kind_change(vec![Operation::InsertFlowBlock { section_id, index, block }])
+        let count = if flag(args, "blank") == Some(true) { 2 } else { 1 };
+        let operations = (0..count)
+            .map(|offset| {
+                let block = designllm_contracts::FlowBlock::Paragraph(designllm_contracts::Paragraph {
+                    id: new_id(),
+                    runs: vec![designllm_contracts::TextRun::new(new_id(), "\u{000C}")],
+                    style_ref: None,
+                    format: Default::default(),
+                });
+                Operation::InsertFlowBlock { section_id: section_id.clone(), index: index + offset, block }
+            })
+            .collect();
+        self.kind_change(operations)
     }
 
     pub(super) fn canvas_table_context_current(&self) -> bool {
@@ -1787,4 +2617,28 @@ mod tests {
         assert_eq!(patch.italic, None);
         assert_eq!(patch.color, None);
     }
+}
+
+/// The table of the body of `document` that holds the paragraph `paragraph_id`, for Insert Caption.
+/// Whether `id` is a picture block of `sections`, at any depth of table cells.
+fn image_in(sections: &[designllm_contracts::Section], id: &str) -> bool {
+    fn within(blocks: &[FlowBlock], id: &str) -> bool {
+        blocks.iter().any(|block| match block {
+            FlowBlock::Image(node) => node.id == id,
+            FlowBlock::Table(table) => table.rows.iter().flatten().any(|cell| within(&cell.blocks, id)),
+            _ => false,
+        })
+    }
+    sections.iter().any(|section| within(&section.blocks, id))
+}
+
+pub(super) fn caption_table(document: &designllm_contracts::FlowDocument, paragraph_id: &str) -> Option<String> {
+    document.sections.iter().flat_map(|section| &section.blocks).find_map(|block| match block {
+        FlowBlock::Table(table) => {
+            let mut ids = Vec::new();
+            designllm_flow::tree::collect_block_ids(std::slice::from_ref(block), &mut ids);
+            ids.iter().any(|id| id == paragraph_id).then(|| table.id.clone())
+        }
+        _ => None,
+    })
 }

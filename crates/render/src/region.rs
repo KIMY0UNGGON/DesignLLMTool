@@ -4,13 +4,18 @@
 //! primitives: it draws page pixels through an integer translation (see `Renderer::encode_region`).
 use designllm_contracts::*;
 
+use crate::clip::Clips;
 use crate::transform::{Affine, Turns};
 
 /// Conservative ink box of a primitive in page EMU as drawn: the box of its ink in the node's layout (strokes, caps,
-/// miters, arrow heads, glyph overhang and shadows included), mapped by the node's rotation or mirror when it has one.
-fn ink(p: &Primitive, map: Option<Affine>) -> Rect {
-    let local = ink_local(p);
-    match map { Some(m) => m.bounds(local), None => local }
+/// miters, arrow heads, glyph overhang and shadows included) cut to the node's clip, mapped by the node's rotation or
+/// mirror when it has one. `None` when the clip leaves no ink.
+fn ink(p: &Primitive, map: Option<Affine>, clip: Option<Rect>) -> Option<Rect> {
+    let local = match clip {
+        Some(clip) => Some(crate::clip::intersect(ink_local(p), clip)).filter(|r| !crate::clip::hides(*r))?,
+        None => ink_local(p),
+    };
+    Some(match map { Some(m) => m.bounds(local), None => local })
 }
 
 /// Conservative ink box of a primitive in its node's layout frame (page EMU, before the node's turn).
@@ -54,13 +59,13 @@ pub(crate) fn check(page: &RenderPage, region: Rect) -> DltResult<()> {
     Ok(())
 }
 
-/// Whether `p` (turned by `map`, if its node is turned) can draw into `area` (page EMU).
-pub(crate) fn reaches(p: &Primitive, map: Option<Affine>, area: Rect) -> bool { overlaps(ink(p, map), area) }
+/// Whether `p` (cut to `clip` and turned by `map`, if its node is clipped or turned) can draw into `area` (page EMU).
+pub(crate) fn reaches(p: &Primitive, map: Option<Affine>, clip: Option<Rect>, area: Rect) -> bool { ink(p, map, clip).is_some_and(|r| overlaps(r, area)) }
 
 fn overlaps(a: Rect, b: Rect) -> bool { a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height }
 
-/// `region` (page EMU) of `page` as a page `region` in size: primitives and source regions moved by
-/// −(region.x, region.y), primitives that cannot draw into the region dropped. INVALID_ARGUMENT
+/// `region` (page EMU) of `page` as a page `region` in size: primitives, source regions, node turns and node clips moved
+/// by −(region.x, region.y), primitives that cannot draw into the region dropped. INVALID_ARGUMENT
 /// unless the region has a positive size and lies inside the page.
 pub fn page_region(page: &RenderPage, region: Rect) -> DltResult<RenderPage> {
     check(page, region)?;
@@ -68,7 +73,8 @@ pub fn page_region(page: &RenderPage, region: Rect) -> DltResult<RenderPage> {
     let mv = |r: Rect| Rect { x: r.x - dx, y: r.y - dy, ..r };
     let pt = |p: Point| Point { x: p.x - dx, y: p.y - dy };
     let turns = Turns::new(page);
-    let primitives = page.primitives.iter().filter(|p| overlaps(ink(p, turns.of(p)), region)).map(|p| match p.clone() {
+    let clips = Clips::new(page);
+    let primitives = page.primitives.iter().filter(|p| reaches(p, turns.of(p), clips.of(p), region)).map(|p| match p.clone() {
         Primitive::Text { node_id, bounds, origin, text, style, shaped } => Primitive::Text { node_id, bounds: mv(bounds), origin: pt(origin), text, style, shaped },
         Primitive::Shape { node_id, bounds, shape, style } => Primitive::Shape { node_id, bounds: mv(bounds), shape, style },
         Primitive::Line { node_id, from, to, style, arrow } => Primitive::Line { node_id, from: pt(from), to: pt(to), style, arrow },
@@ -77,7 +83,8 @@ pub fn page_region(page: &RenderPage, region: Rect) -> DltResult<RenderPage> {
     }).collect();
     let source_map = page.source_map.iter().filter(|s| overlaps(turns.of_source(s).map_or(s.bounds, |m| m.bounds(s.bounds)), region)).map(|s| SourceRegion { bounds: mv(s.bounds), grapheme_rects: s.grapheme_rects.iter().map(|r| mv(*r)).collect(), ..s.clone() }).collect();
     let node_transforms = page.node_transforms.iter().map(|t| NodeTransform { bounds: mv(t.bounds), ..t.clone() }).collect();
-    Ok(RenderPage { id: page.id.clone(), page_index: page.page_index, size: Size { width: region.width, height: region.height }, primitives, source_map, node_transforms })
+    let node_clips = page.node_clips.iter().map(|c| NodeClip { rect: mv(c.rect), ..c.clone() }).collect();
+    Ok(RenderPage { id: page.id.clone(), page_index: page.page_index, size: Size { width: region.width, height: region.height }, primitives, source_map, node_transforms, node_clips })
 }
 
 #[cfg(test)]
@@ -93,7 +100,26 @@ mod tests {
         let map = Affine::of(&turn, false);
         // Above the layout box (y < 0) but inside the drawn box.
         let area = Rect { x: 30, y: -22, width: 10, height: 5 };
-        assert!(!reaches(&shape, None, area));
-        assert!(reaches(&shape, Some(map), area));
+        assert!(!reaches(&shape, None, None, area));
+        assert!(reaches(&shape, Some(map), None, area));
+    }
+
+    #[test]
+    fn a_clipped_primitive_reaches_only_through_its_clip_and_the_clip_moves_with_the_region() {
+        let bounds = Rect { x: 0, y: 0, width: 100, height: 100 };
+        let shape = Primitive::Shape { node_id: "n".into(), bounds, shape: "rect".into(), style: Style { stroke_width: 0, ..Style::default() } };
+        let clip = Rect { x: 0, y: 0, width: 100, height: 50 };
+        let below = Rect { x: 10, y: 60, width: 10, height: 10 };
+        assert!(reaches(&shape, None, None, below));
+        assert!(!reaches(&shape, None, Some(clip), below), "the clip keeps the shape out of the area below it");
+        assert!(!reaches(&shape, None, Some(Rect { x: 0, y: 0, width: 0, height: 0 }), Rect { x: 0, y: 0, width: 200, height: 200 }), "an empty clip hides the shape");
+        let page = RenderPage {
+            id: "p".into(), page_index: 0, size: Size { width: 1000, height: 1000 }, primitives: vec![shape], source_map: vec![], node_transforms: vec![],
+            node_clips: vec![NodeClip { node_id: "n".into(), rect: clip }],
+        };
+        let part = page_region(&page, Rect { x: 10, y: 20, width: 200, height: 200 }).unwrap();
+        assert_eq!(part.node_clips, vec![NodeClip { node_id: "n".into(), rect: Rect { x: -10, y: -20, width: 100, height: 50 } }]);
+        assert_eq!(part.primitives.len(), 1);
+        assert!(page_region(&page, below).unwrap().primitives.is_empty(), "a region below the clip drops the shape");
     }
 }

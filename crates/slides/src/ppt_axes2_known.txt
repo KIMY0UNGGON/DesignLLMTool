@@ -1,0 +1,240 @@
+# Known differences of the second PowerPoint slice (crates/slides/src/ppt_axes2.rs). One line per difference or invariant break;
+# the default test fails on any line that no longer occurs and on any difference not listed. Rewrite with DLT_WRITE_KNOWN=1 after review.
+ppt geometry/add/line-reversed new ends
+ppt inherit/1/layout/open scene SH2 p0 rgb
+ppt inherit/1/master/open scene SH2 p0 rgb
+ppt inherit/1/none/open scene SH2 p0 rgb
+ppt inherit/1/none/theme_colors scene SH2 p0 rgb
+ppt inherit/1/none/theme_fonts scene Body p0 name_ea
+ppt inherit/1/none/theme_fonts scene Body p1 name_ea
+ppt inherit/1/none/theme_fonts scene SH p0 name_ea
+ppt inherit/1/none/theme_fonts scene SH2 p0 name_ea
+ppt inherit/1/none/theme_fonts scene SH2 p0 rgb
+ppt inherit/1/none/theme_fonts scene TB p0 name_ea
+ppt inherit/1/none/theme_fonts scene Title p0 name_ea
+ppt inherit/1/slide/open scene Body p0 name_ea
+ppt inherit/1/slide/open scene SH2 p0 rgb
+ppt inherit/1/slide/theme_colors scene Body p0 name_ea
+ppt inherit/1/slide/theme_colors scene SH2 p0 rgb
+ppt inherit/1/slide/theme_fonts scene Body p0 name_ea
+ppt inherit/1/slide/theme_fonts scene Body p1 name_ea
+ppt inherit/1/slide/theme_fonts scene SH p0 name_ea
+ppt inherit/1/slide/theme_fonts scene SH2 p0 name_ea
+ppt inherit/1/slide/theme_fonts scene SH2 p0 rgb
+ppt inherit/1/slide/theme_fonts scene TB p0 name_ea
+ppt inherit/1/slide/theme_fonts scene Title p0 name_ea
+ppt inherit/1/theme_colors/open scene SH2 p0 rgb
+ppt inherit/1/theme_fonts/open scene Body p0 name_ea
+ppt inherit/1/theme_fonts/open scene Body p1 name_ea
+ppt inherit/1/theme_fonts/open scene SH p0 name_ea
+ppt inherit/1/theme_fonts/open scene SH2 p0 name_ea
+ppt inherit/1/theme_fonts/open scene SH2 p0 rgb
+ppt inherit/1/theme_fonts/open scene TB p0 name_ea
+ppt inherit/1/theme_fonts/open scene Title p0 name_ea
+ppt inherit/2/layout/open scene SH2 p0 rgb
+ppt inherit/2/master/open scene SH2 p0 rgb
+ppt inherit/2/none/open scene SH2 p0 rgb
+ppt inherit/2/none/theme_colors scene SH2 p0 rgb
+ppt inherit/2/none/theme_fonts scene Body p0 name_ea
+ppt inherit/2/none/theme_fonts scene Body p1 name_ea
+ppt inherit/2/none/theme_fonts scene SH p0 name_ea
+ppt inherit/2/none/theme_fonts scene SH2 p0 name_ea
+ppt inherit/2/none/theme_fonts scene SH2 p0 rgb
+ppt inherit/2/none/theme_fonts scene TB p0 name_ea
+ppt inherit/2/none/theme_fonts scene Title p0 name_ea
+ppt inherit/2/slide/open scene Body p0 name_ea
+ppt inherit/2/slide/open scene SH2 p0 rgb
+ppt inherit/2/slide/theme_colors scene Body p0 name_ea
+ppt inherit/2/slide/theme_colors scene SH2 p0 rgb
+ppt inherit/2/slide/theme_fonts scene Body p0 name_ea
+ppt inherit/2/slide/theme_fonts scene Body p1 name_ea
+ppt inherit/2/slide/theme_fonts scene SH p0 name_ea
+ppt inherit/2/slide/theme_fonts scene SH2 p0 name_ea
+ppt inherit/2/slide/theme_fonts scene SH2 p0 rgb
+ppt inherit/2/slide/theme_fonts scene TB p0 name_ea
+ppt inherit/2/slide/theme_fonts scene Title p0 name_ea
+ppt inherit/2/theme_colors/open scene SH2 p0 rgb
+ppt inherit/2/theme_fonts/open scene Body p0 name_ea
+ppt inherit/2/theme_fonts/open scene Body p1 name_ea
+ppt inherit/2/theme_fonts/open scene SH p0 name_ea
+ppt inherit/2/theme_fonts/open scene SH2 p0 name_ea
+ppt inherit/2/theme_fonts/open scene SH2 p0 rgb
+ppt inherit/2/theme_fonts/open scene TB p0 name_ea
+ppt inherit/2/theme_fonts/open scene Title p0 name_ea
+ppt notes/none/clear slide 0 notes slide
+ppt notes/none/long slide 0 notes slide
+ppt notes/none/paras slide 0 notes slide
+ppt notes/none/set slide 0 notes slide
+ppt runs/face/textbox/korean/delete/b23 p0 level/bullet
+ppt runs/face/textbox/korean/insert/b12 p0 level/bullet
+ppt runs/face/textbox/korean/insert/b23 p0 level/bullet
+ppt runs/face/textbox/korean/insert/b34 p0 level/bullet
+ppt runs/face/textbox/korean/insert/end p0 level/bullet
+ppt runs/face/textbox/korean/insert/end p0 runs
+ppt runs/face/textbox/korean/replace/run3 p0 level/bullet
+ppt runs/face/textbox/latin/delete/b23 p0 level/bullet
+ppt runs/face/textbox/latin/insert/b12 p0 level/bullet
+ppt runs/face/textbox/latin/insert/b23 p0 level/bullet
+ppt runs/face/textbox/latin/insert/b34 p0 level/bullet
+ppt runs/face/textbox/latin/insert/end p0 level/bullet
+ppt runs/face/textbox/latin/insert/end p0 runs
+ppt runs/face/textbox/latin/replace/run3 p0 level/bullet
+ppt runs/main/bullets/korean/insert/end p0 runs
+ppt runs/main/bullets/korean/replace/end p0 runs
+ppt runs/main/bullets/korean/split/b23 p1 runs
+ppt runs/main/bullets/latin/insert/end p0 runs
+ppt runs/main/bullets/latin/replace/end p0 runs
+ppt runs/main/bullets/latin/split/b23 p1 runs
+ppt runs/main/placeholder/korean/delete/b12 p0 level/bullet
+ppt runs/main/placeholder/korean/delete/b34 p0 level/bullet
+ppt runs/main/placeholder/korean/delete/end p0 level/bullet
+ppt runs/main/placeholder/korean/delete/mid2 p0 level/bullet
+ppt runs/main/placeholder/korean/delete/run3 p0 level/bullet
+ppt runs/main/placeholder/korean/delete/start p0 level/bullet
+ppt runs/main/placeholder/korean/insert/b12 p0 level/bullet
+ppt runs/main/placeholder/korean/insert/b23 p0 level/bullet
+ppt runs/main/placeholder/korean/insert/b34 p0 level/bullet
+ppt runs/main/placeholder/korean/insert/end p0 level/bullet
+ppt runs/main/placeholder/korean/insert/end p0 runs
+ppt runs/main/placeholder/korean/insert/mid1 p0 level/bullet
+ppt runs/main/placeholder/korean/insert/mid2 p0 level/bullet
+ppt runs/main/placeholder/korean/insert/mid4 p0 level/bullet
+ppt runs/main/placeholder/korean/insert/start p0 level/bullet
+ppt runs/main/placeholder/korean/replace/b12 p0 level/bullet
+ppt runs/main/placeholder/korean/replace/b34 p0 level/bullet
+ppt runs/main/placeholder/korean/replace/end p0 level/bullet
+ppt runs/main/placeholder/korean/replace/end p0 runs
+ppt runs/main/placeholder/korean/replace/mid2 p0 level/bullet
+ppt runs/main/placeholder/korean/replace/run2 p0 level/bullet
+ppt runs/main/placeholder/korean/replace/start p0 level/bullet
+ppt runs/main/placeholder/korean/split/b23 p0 level/bullet
+ppt runs/main/placeholder/korean/split/b23 p1 level/bullet
+ppt runs/main/placeholder/korean/split/b23 p1 runs
+ppt runs/main/placeholder/latin/delete/b12 p0 level/bullet
+ppt runs/main/placeholder/latin/delete/b34 p0 level/bullet
+ppt runs/main/placeholder/latin/delete/end p0 level/bullet
+ppt runs/main/placeholder/latin/delete/mid2 p0 level/bullet
+ppt runs/main/placeholder/latin/delete/run3 p0 level/bullet
+ppt runs/main/placeholder/latin/delete/start p0 level/bullet
+ppt runs/main/placeholder/latin/insert/b12 p0 level/bullet
+ppt runs/main/placeholder/latin/insert/b23 p0 level/bullet
+ppt runs/main/placeholder/latin/insert/b34 p0 level/bullet
+ppt runs/main/placeholder/latin/insert/end p0 level/bullet
+ppt runs/main/placeholder/latin/insert/end p0 runs
+ppt runs/main/placeholder/latin/insert/mid1 p0 level/bullet
+ppt runs/main/placeholder/latin/insert/mid2 p0 level/bullet
+ppt runs/main/placeholder/latin/insert/mid4 p0 level/bullet
+ppt runs/main/placeholder/latin/insert/start p0 level/bullet
+ppt runs/main/placeholder/latin/replace/b12 p0 level/bullet
+ppt runs/main/placeholder/latin/replace/b34 p0 level/bullet
+ppt runs/main/placeholder/latin/replace/end p0 level/bullet
+ppt runs/main/placeholder/latin/replace/end p0 runs
+ppt runs/main/placeholder/latin/replace/mid2 p0 level/bullet
+ppt runs/main/placeholder/latin/replace/run2 p0 level/bullet
+ppt runs/main/placeholder/latin/replace/start p0 level/bullet
+ppt runs/main/placeholder/latin/split/b23 p0 level/bullet
+ppt runs/main/placeholder/latin/split/b23 p1 level/bullet
+ppt runs/main/placeholder/latin/split/b23 p1 runs
+ppt runs/main/textbox/korean/delete/b12 p0 level/bullet
+ppt runs/main/textbox/korean/delete/b34 p0 level/bullet
+ppt runs/main/textbox/korean/delete/end p0 level/bullet
+ppt runs/main/textbox/korean/delete/mid2 p0 level/bullet
+ppt runs/main/textbox/korean/delete/run3 p0 level/bullet
+ppt runs/main/textbox/korean/delete/start p0 level/bullet
+ppt runs/main/textbox/korean/insert/b12 p0 level/bullet
+ppt runs/main/textbox/korean/insert/b23 p0 level/bullet
+ppt runs/main/textbox/korean/insert/b34 p0 level/bullet
+ppt runs/main/textbox/korean/insert/end p0 level/bullet
+ppt runs/main/textbox/korean/insert/end p0 runs
+ppt runs/main/textbox/korean/insert/mid1 p0 level/bullet
+ppt runs/main/textbox/korean/insert/mid2 p0 level/bullet
+ppt runs/main/textbox/korean/insert/mid4 p0 level/bullet
+ppt runs/main/textbox/korean/insert/start p0 level/bullet
+ppt runs/main/textbox/korean/replace/b12 p0 level/bullet
+ppt runs/main/textbox/korean/replace/b34 p0 level/bullet
+ppt runs/main/textbox/korean/replace/end p0 level/bullet
+ppt runs/main/textbox/korean/replace/end p0 runs
+ppt runs/main/textbox/korean/replace/mid2 p0 level/bullet
+ppt runs/main/textbox/korean/replace/run2 p0 level/bullet
+ppt runs/main/textbox/korean/replace/start p0 level/bullet
+ppt runs/main/textbox/korean/split/b23 p0 level/bullet
+ppt runs/main/textbox/korean/split/b23 p1 level/bullet
+ppt runs/main/textbox/korean/split/b23 p1 runs
+ppt runs/main/textbox/latin/delete/b12 p0 level/bullet
+ppt runs/main/textbox/latin/delete/b34 p0 level/bullet
+ppt runs/main/textbox/latin/delete/end p0 level/bullet
+ppt runs/main/textbox/latin/delete/mid2 p0 level/bullet
+ppt runs/main/textbox/latin/delete/run3 p0 level/bullet
+ppt runs/main/textbox/latin/delete/start p0 level/bullet
+ppt runs/main/textbox/latin/insert/b12 p0 level/bullet
+ppt runs/main/textbox/latin/insert/b23 p0 level/bullet
+ppt runs/main/textbox/latin/insert/b34 p0 level/bullet
+ppt runs/main/textbox/latin/insert/end p0 level/bullet
+ppt runs/main/textbox/latin/insert/end p0 runs
+ppt runs/main/textbox/latin/insert/mid1 p0 level/bullet
+ppt runs/main/textbox/latin/insert/mid2 p0 level/bullet
+ppt runs/main/textbox/latin/insert/mid4 edit lines
+ppt runs/main/textbox/latin/insert/mid4 open lines
+ppt runs/main/textbox/latin/insert/mid4 p0 level/bullet
+ppt runs/main/textbox/latin/insert/start p0 level/bullet
+ppt runs/main/textbox/latin/replace/b12 p0 level/bullet
+ppt runs/main/textbox/latin/replace/b34 p0 level/bullet
+ppt runs/main/textbox/latin/replace/end p0 level/bullet
+ppt runs/main/textbox/latin/replace/end p0 runs
+ppt runs/main/textbox/latin/replace/mid2 p0 level/bullet
+ppt runs/main/textbox/latin/replace/run2 p0 level/bullet
+ppt runs/main/textbox/latin/replace/start p0 level/bullet
+ppt runs/main/textbox/latin/split/b23 p0 level/bullet
+ppt runs/main/textbox/latin/split/b23 p1 level/bullet
+ppt runs/main/textbox/latin/split/b23 p1 runs
+ppt slides/none/duplicate/2 slide 2 comments
+ppt slides/none/duplicate/2 slide 2 notes
+ppt slides/none/duplicate/4 slide 4 notes
+ppt slides/two/duplicate/2 slide 2 comments
+ppt slides/two/duplicate/2 slide 2 notes
+ppt slides/two/duplicate/4 slide 4 notes
+ppt slides/two/reorder/1-to-4 sections
+ppt slides/two/reorder/4-to-1 sections
+ppt slides/two/reorder/reverse sections
+refused geometry/crop/CROP
+reopen geometry/add/line-reversed failed
+reopen runs/face/textbox/korean/insert/end runs
+reopen runs/face/textbox/latin/insert/end runs
+reopen runs/main/bullets/korean/insert/end runs
+reopen runs/main/bullets/korean/replace/end runs
+reopen runs/main/bullets/korean/split/b23 runs
+reopen runs/main/bullets/latin/insert/end runs
+reopen runs/main/bullets/latin/replace/end runs
+reopen runs/main/bullets/latin/split/b23 runs
+reopen runs/main/placeholder/korean/insert/end runs
+reopen runs/main/placeholder/korean/replace/end runs
+reopen runs/main/placeholder/korean/split/b23 runs
+reopen runs/main/placeholder/latin/insert/end runs
+reopen runs/main/placeholder/latin/replace/end runs
+reopen runs/main/placeholder/latin/split/b23 runs
+reopen runs/main/textbox/korean/insert/end runs
+reopen runs/main/textbox/korean/replace/end runs
+reopen runs/main/textbox/korean/split/b23 runs
+reopen runs/main/textbox/latin/insert/end runs
+reopen runs/main/textbox/latin/replace/end runs
+reopen runs/main/textbox/latin/split/b23 runs
+reopen slides/none/duplicate/2 failed
+reopen slides/two/duplicate/2 failed
+reopen slides/two/reorder/4-to-1 sections
+reopen slides/two/reorder/reverse sections
+unsupported geometry/adjust/RR
+unsupported geometry/delete/GA
+unsupported geometry/flip_h/G
+unsupported geometry/flip_h/GA
+unsupported geometry/move/G
+unsupported geometry/move/GA
+unsupported geometry/resize/G
+unsupported geometry/resize/GA
+unsupported geometry/rotate/G
+unsupported geometry/rotate/GA
+unsupported slides/none/hide/2
+unsupported slides/none/section/add
+unsupported slides/none/unhide/3
+unsupported slides/two/hide/2
+unsupported slides/two/section/rename
+unsupported slides/two/unhide/3

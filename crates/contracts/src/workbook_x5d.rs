@@ -13,6 +13,8 @@ pub struct WorkbookEvaluateStep {
     pub cell: String,
     /// Steps already made on this formula; 0 is the formula as written.
     #[serde(default)] pub step: u32,
+    /// When present, calculate this unsaved formula on a temporary workbook copy and return its display value.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub formula: Option<String>,
 }
 
 /// The answer to [`WorkbookEvaluateStep`].

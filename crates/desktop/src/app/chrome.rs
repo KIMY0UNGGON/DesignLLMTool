@@ -140,7 +140,7 @@ impl DesktopApp {
         let view = self.view_ref();
         let geometry = frame::editor_frame(screen, view.left_open, view.left_width, view.right_open, view.right_width);
         self.draw_top_bar(ctx, &palette);
-        if self.view_ref().ribbon_open && self.active.is_some() {
+        if self.view_ref().ribbon_open && self.ribbon_available() {
             self.draw_ribbon(ctx, &palette);
         }
         let mut left_rect = None;
@@ -165,8 +165,13 @@ impl DesktopApp {
                 // A selected chart panel puts its data sheet under the board (figure-board); the floating groups stay
                 // on the board part.
                 let (board, sheet) = self.split_for_sheet(ctx, ui.max_rect());
+                // 보기 > 눈금자 (record 472): the rulers take a strip at the top and the left of the board.
+                let (board, rulers) = self.ruler_split(board);
                 let mut board_ui = ui.new_child(egui::UiBuilder::new().max_rect(board));
                 self.draw_board(ctx, &mut board_ui);
+                if let Some(strips) = rulers {
+                    self.draw_rulers(ui.painter(), &palette, board, strips);
+                }
                 if let Some(sheet) = sheet {
                     let mut sheet_ui = ui.new_child(egui::UiBuilder::new().max_rect(sheet));
                     self.draw_data_sheet(&mut sheet_ui, &palette, sheet);
@@ -225,9 +230,11 @@ impl DesktopApp {
         if self.icon(ui, palette, "home", "nav.home").clicked() {
             self.invoke_ui("nav.home", json!({}));
         }
-        let expanded = self.view_ref().ribbon_open;
-        let toggle = widgets::labeled_button_with(ui, palette,
-            Some(if expanded { "chev-up" } else { "chev-down" }), "리본", false, expanded, false)
+        // Without an open work there is no ribbon: the button is off (`ribbon_available`).
+        let available = self.ribbon_available();
+        let expanded = available && self.view_ref().ribbon_open;
+        let toggle = ui.add_enabled_ui(available, |ui| widgets::labeled_button_with(ui, palette,
+            Some(if expanded { "chev-up" } else { "chev-down" }), "리본", false, expanded, false)).inner
             .on_hover_text(crate::i18n::tr(&tooltip_for("nav.toggle_ribbon")));
         if toggle.clicked() { self.invoke_ui("nav.toggle_ribbon", json!({})); }
         let title_response = self.title_button(ui, palette);
@@ -668,8 +675,10 @@ impl DesktopApp {
             if widgets::icon_button(ui, palette, "panel-left", &tooltip_for("nav.toggle_left"), view.left_open).clicked() {
                 self.invoke_ui("nav.toggle_left", json!({}));
             }
-            if widgets::icon_button(ui, palette, if view.ribbon_open { "chev-up" } else { "chev-down" },
-                &tooltip_for("nav.toggle_ribbon"), view.ribbon_open).clicked() {
+            let ribbon = self.ribbon_available();
+            let ribbon_open = ribbon && view.ribbon_open;
+            if ui.add_enabled_ui(ribbon, |ui| widgets::icon_button(ui, palette, if ribbon_open { "chev-up" } else { "chev-down" },
+                &tooltip_for("nav.toggle_ribbon"), ribbon_open)).inner.clicked() {
                 self.invoke_ui("nav.toggle_ribbon", json!({}));
             }
             if widgets::icon_button(ui, palette, "panel-right", &tooltip_for("nav.toggle_right"), view.right_open).clicked() {

@@ -205,7 +205,7 @@ pub fn operation_v12_with(op: &Operation, paragraph: ParagraphSupport) -> Vec<V1
         // A slides theme: no flow node carries it.
         Operation::SetTheme { .. } => whole(&mut out, "set_theme", None),
         Operation::SetParagraphFormat { paragraph_id, format } => push(&mut out, Some(paragraph_id), paragraph_v12(format, paragraph)),
-        Operation::ReplaceText { .. } | Operation::SetText { .. } | Operation::SetGeometry { .. } | Operation::RemoveNode { .. }
+        Operation::ReplaceText { .. } | Operation::UpdateFields | Operation::SetStoryText { .. } | Operation::InsertSectionBreak { .. } | Operation::InsertFootnote { .. } | Operation::InsertEndnote { .. } | Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. } | Operation::SetParagraphStyle { .. } | Operation::SetTrackChanges { .. } | Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::CopyText { .. } | Operation::JoinList { .. } | Operation::ApplyListTemplate { .. } | Operation::ListIndent { .. } | Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. } | Operation::SetText { .. } | Operation::SetGeometry { .. } | Operation::RemoveNode { .. }
         | Operation::SetPageSetup { .. } | Operation::EditOfficeObject { .. } | Operation::SetTableDimensions { .. }
         | Operation::RemovePage { .. } | Operation::DuplicatePage { .. } | Operation::ReorderPages { .. } | Operation::SetPageNotes { .. } | Operation::RemovePanel { .. }
         | Operation::ReorderPanels { .. } | Operation::SetCaption { .. } | Operation::PutEvidence { .. } | Operation::SetPlot { .. } | Operation::SetPlotDisplay { .. }
@@ -296,6 +296,25 @@ mod paragraph_support_tests {
     #[test]
     fn a_default_paragraph_format_is_not_refused() {
         assert!(refuse_v12_operations("Flow documents", &set(ParagraphFormat::default())).is_ok());
+    }
+
+    /// Negative left and right indents stay refused where indents are: HWP checks each operation with
+    /// `refuse_v12_operations` and HWPX applies its paragraph formats with `apply_flow_operations`, and neither declares
+    /// indents. Only DOCX, which writes `w:ind` itself, takes them (bugs/docx-negative-indent-edit.md).
+    #[test]
+    fn a_negative_left_or_right_indent_is_refused_where_indents_are() {
+        for (field, format) in [
+            ("format.left_indent", ParagraphFormat { left_indent: -457_200, ..ParagraphFormat::default() }),
+            ("format.right_indent", ParagraphFormat { right_indent: -457_200, ..ParagraphFormat::default() }),
+        ] {
+            let err = refuse_v12_operations("HWP documents", &set(format.clone())).unwrap_err();
+            assert!(err.message.contains(field), "{}", err.message);
+            let mut document = FlowDocument::default();
+            let before = serde_json::to_value(&document).unwrap();
+            let err = crate::apply_flow_operations(&mut document, &set(format)).unwrap_err();
+            assert!(err.message.contains(field), "{}", err.message);
+            assert_eq!(serde_json::to_value(&document).unwrap(), before, "the document is not changed");
+        }
     }
 }
 

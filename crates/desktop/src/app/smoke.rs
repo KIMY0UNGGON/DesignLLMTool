@@ -204,6 +204,12 @@ impl DesktopApp {
         // `DESIGNLLM_SMOKE_PAGE=<n>` takes the nodes of page `n` (0-based) and shows that page as the current one.
         let page = std::env::var("DESIGNLLM_SMOKE_PAGE").ok().and_then(|value| value.parse::<usize>().ok()).unwrap_or(0);
         self.smoke_open = std::env::var("DESIGNLLM_SMOKE_OPEN").ok();
+        // `DESIGNLLM_SMOKE_RIBBON_TAB=<tab id>` opens that ribbon tab (`nav.ribbon_tab`), e.g. `page_layout`.
+        if let Ok(tab) = std::env::var("DESIGNLLM_SMOKE_RIBBON_TAB") {
+            if let Err(error) = self.invoke("nav.ribbon_tab", serde_json::json!({ "tab": tab })) {
+                self.smoke_failure = Some(error);
+            }
+        }
         // `DESIGNLLM_SMOKE_SELECT_IDS=a,b,c` selects those node ids (any depth, e.g. siblings of one stack).
         if let Ok(list) = std::env::var("DESIGNLLM_SMOKE_SELECT_IDS") {
             let ids: Vec<String> = list.split(',').map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned).collect();

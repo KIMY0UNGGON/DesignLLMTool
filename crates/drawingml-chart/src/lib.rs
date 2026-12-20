@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 pub mod write;
 pub use write::{ChartCache, SeriesCache};
 
-use designllm_contracts::{DltResult, FillRule, Id, PathCommand, PathSpec, Point, Primitive, Rect, RenderProvider, Style, WorkbookChartSeries, WorkbookChartSpec, WorkbookChartType, EMU_PER_PT};
+use designllm_contracts::{DltResult, FillRule, Id, NodeTransform, PathCommand, PathSpec, Point, Primitive, Rect, RenderProvider, Style, WorkbookChartSeries, WorkbookChartSpec, WorkbookChartType, EMU_PER_PT};
 use roxmltree::Node;
 
 /// The DrawingML chart namespace (the `a:graphicData` URI of a chart and the `c:` prefix of its parts).
@@ -40,6 +40,13 @@ const DEFAULT_SERIES_LINE: i64 = 28_575;
 const MARKER_SIZE: i64 = 5;
 const TITLE_SIZE: i64 = 14 * EMU_PER_PT;
 const AXIS_SIZE: i64 = 10 * EMU_PER_PT;
+const AXIS_TITLE_SIZE: i64 = 10 * EMU_PER_PT;
+/// The most major intervals an automatic value axis takes (X10). The one Excel export compared (S5, visual, not COM) drew data
+/// up to 4.5 as 0 to 5 by 0.5: ten intervals.
+const MAX_INTERVALS: f64 = 10.0;
+/// The room one tick label of an automatic value axis needs along the axis, in label heights: fewer intervals fit a short axis.
+/// Not fitted to Excel yet (needs the COM readback of MajorUnit at several chart heights).
+const TICK_ROOM: f64 = 1.5;
 /// Padding inside the chart area, the gap between an axis label and its axis, between the title and the plot, and between
 /// the plot and the legend, and the gap between a data label and its bar or point (EMU). Measured against Word's rendering.
 const PAD: i64 = 8 * EMU_PER_PT;
@@ -138,6 +145,11 @@ pub struct ValueAxis {
     pub format: Option<String>,
     /// The axis title's text, when the axis has one.
     pub title: Option<String>,
+    /// The axis line (X10): colour and width (EMU) when the axis's `c:spPr` gives a line; None: no line.
+    pub line: Option<(String, i64)>,
+    /// The font of the title (None: the default, 10 pt #595959) and the turn of its `a:bodyPr rot` (60 000ths of a degree).
+    pub title_style: Option<TextStyle>,
+    pub title_rotation: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,6 +160,9 @@ pub struct CategoryAxis {
     pub line: Option<(String, i64)>,
     /// The axis title's text, when the axis has one.
     pub title: Option<String>,
+    /// The font of the title and the turn of its `a:bodyPr rot`, as on [`ValueAxis`].
+    pub title_style: Option<TextStyle>,
+    pub title_rotation: Option<i64>,
 }
 
 /// A chart read from its part: the kind, the categories, the series, and the layout options.
@@ -199,8 +214,8 @@ struct RawSeries<'a, 'i> {
     ser: Node<'a, 'i>,
 }
 
-/// The spec of a chart the workbook edits (X5-F): its type, its sheet ranges, titles, legend and data labels. None when the chart
-/// is not one of the types the spec names (a combined chart), or when a series has no sheet range (literal values).
+/// The spec of a chart the workbook edits (X5-F): its type, its sheet ranges, titles, legend and data labels. A combined chart
+/// gives its other series their own type (X10). None when a series has no sheet range (literal values).
 pub fn spec_of(chart: &Chart) -> Option<WorkbookChartSpec> {
     let chart_type = match chart.kind {
         Kind::Bar { horizontal: false, stacked: false } => WorkbookChartType::ColumnClustered,
@@ -213,12 +228,30 @@ pub fn spec_of(chart: &Chart) -> Option<WorkbookChartSpec> {
         Kind::Scatter => WorkbookChartType::Scatter,
         Kind::Pie => WorkbookChartType::Pie,
         Kind::Doughnut { .. } => WorkbookChartType::Doughnut,
-        Kind::Combo => return None,
+        // X10: a combination chart is the type of its columns (else its lines, else its areas), and each series of another
+        // type names its own.
+        Kind::Combo => {
+            let has = |drawn: Drawn| chart.series.iter().any(|s| s.drawn == drawn);
+            if has(Drawn::Bar) {
+                WorkbookChartType::ColumnClustered
+            } else if has(Drawn::Line) {
+                WorkbookChartType::Line
+            } else {
+                WorkbookChartType::Area
+            }
+        }
     };
     let mut series = Vec::with_capacity(chart.series.len());
     for item in &chart.series {
         let values = item.value_ref.clone()?;
+        let own = match item.drawn {
+            Drawn::Bar => WorkbookChartType::ColumnClustered,
+            Drawn::Line => WorkbookChartType::Line,
+            Drawn::Area => WorkbookChartType::Area,
+            Drawn::Scatter | Drawn::Pie => chart_type,
+        };
         series.push(WorkbookChartSeries {
+            chart_type: (chart.kind == Kind::Combo && own != chart_type).then_some(own),
             name_ref: item.name_ref.clone(),
             name: if item.name_ref.is_some() { None } else { Some(item.name.clone()) },
             values,
@@ -346,7 +379,7 @@ pub fn parse(chart_xml: &[u8], theme_xml: Option<&[u8]>) -> Option<Chart> {
     };
     let category_axis = match cat_axis {
         Some(axis) => category_axis_of(axis, &scheme),
-        None => CategoryAxis { reversed: false, deleted: pie_like || scatter, line: None, title: None },
+        None => CategoryAxis { reversed: false, deleted: pie_like || scatter, line: None, title: None, title_style: None, title_rotation: None },
     };
     let axis_text = text_style(
         axis_text_node.or_else(|| cat_axis.and_then(|a| kid(a, NS_C, "txPr"))),
@@ -568,7 +601,10 @@ fn value_axis_of(axis: Node<'_, '_>, scheme: &Scheme) -> Option<ValueAxis> {
         deleted: flag(kid(axis, NS_C, "delete"), false),
         gridlines: kid(axis, NS_C, "majorGridlines").and_then(|grid| outline_of(kid(grid, NS_C, "spPr"), scheme, Some((DEFAULT_GRID.to_string(), DEFAULT_LINE)), DEFAULT_LINE)),
         format,
-        title: kid(axis, NS_C, "title").and_then(text_of),
+        title: kid(axis, NS_C, "title").and_then(|title| kid(title, NS_C, "tx")).and_then(text_of),
+        line: outline_of(kid(axis, NS_C, "spPr"), scheme, None, DEFAULT_LINE),
+        title_style: kid(axis, NS_C, "title").map(|t| axis_title_style(t, scheme)),
+        title_rotation: kid(axis, NS_C, "title").and_then(title_rotation_of),
     })
 }
 
@@ -578,8 +614,25 @@ fn category_axis_of(axis: Node<'_, '_>, scheme: &Scheme) -> CategoryAxis {
         reversed: val(scaling.and_then(|s| kid(s, NS_C, "orientation"))) == Some("maxMin"),
         deleted: flag(kid(axis, NS_C, "delete"), false),
         line: outline_of(kid(axis, NS_C, "spPr"), scheme, Some((DEFAULT_GRID.to_string(), DEFAULT_LINE)), DEFAULT_LINE),
-        title: kid(axis, NS_C, "title").and_then(text_of),
+        title: kid(axis, NS_C, "title").and_then(|title| kid(title, NS_C, "tx")).and_then(text_of),
+        title_style: kid(axis, NS_C, "title").map(|t| axis_title_style(t, scheme)),
+        title_rotation: kid(axis, NS_C, "title").and_then(title_rotation_of),
     }
+}
+
+/// The font of an axis title (`c:title`): its rich text's run or paragraph default, else its `c:txPr`; 10 pt, not bold, #595959
+/// when neither sets one (the Office 2013 chart style).
+fn axis_title_style(title: Node<'_, '_>, scheme: &Scheme) -> TextStyle {
+    let rich = kid(title, NS_C, "tx").and_then(|tx| kid(tx, NS_C, "rich"));
+    text_style(rich.or_else(|| kid(title, NS_C, "txPr")), scheme, AXIS_TITLE_SIZE, false, DEFAULT_TEXT)
+}
+
+/// The `rot` of a title's `a:bodyPr` (in its rich text or its `c:txPr`), in 60 000ths of a degree.
+fn title_rotation_of(title: Node<'_, '_>) -> Option<i64> {
+    title
+        .descendants()
+        .find(|n| is_ns(*n, NS_A, "bodyPr") && n.attribute("rot").is_some())
+        .and_then(|body| body.attribute("rot")?.trim().parse::<i64>().ok())
 }
 
 /// The number format of a `c:numFmt` that does not take the source format (`sourceLinked` not 1, and not General).
@@ -1056,8 +1109,15 @@ fn nice_step(raw: f64) -> f64 {
 /// The scale of a value axis over the data range `lo..=hi`. The axis starts at zero unless the data sit well above it, and
 /// its top is five percent above the data, rounded up to the step; the step is about a sixth of the range.
 pub fn scale_of(lo: f64, hi: f64, axis: &ValueAxis) -> Scale {
+    let (low, high) = padded(lo, hi);
+    scale_with(low, high, nice_step((high - low) / 6.0), axis)
+}
+
+/// The data range `lo..=hi` as the automatic axis pads it: from zero unless the data sit well above it, and five percent of the
+/// range past the data.
+fn padded(lo: f64, hi: f64) -> (f64, f64) {
     let starts_at_zero = lo >= 0.0 && (hi <= 0.0 || (hi - lo) / hi > 1.0 / 6.0);
-    let mut low = if starts_at_zero {
+    let low = if starts_at_zero {
         0.0
     } else if lo >= 0.0 {
         (lo - 0.5 * (hi - lo)).max(0.0)
@@ -1068,7 +1128,31 @@ pub fn scale_of(lo: f64, hi: f64, axis: &ValueAxis) -> Scale {
     if high <= low {
         high = low + 1.0;
     }
-    let auto_step = nice_step((high - low) / 6.0);
+    (low, high)
+}
+
+/// The scale of a value axis whose length leaves room for at most `max_intervals` major intervals (X10): the padded range of
+/// [`scale_of`] with the smallest 1, 2 or 5 step (times a power of ten) that covers it in that many intervals, and never more
+/// than [`MAX_INTERVALS`]. A minimum, maximum or major unit the file gives is kept.
+pub fn scale_fit(lo: f64, hi: f64, axis: &ValueAxis, max_intervals: f64) -> Scale {
+    let intervals = if max_intervals.is_finite() { max_intervals.floor().clamp(1.0, MAX_INTERVALS) } else { MAX_INTERVALS };
+    let (low, high) = padded(lo, hi);
+    let (fit_low, fit_high) = (axis.min.unwrap_or(low), axis.max.unwrap_or(high).max(axis.min.unwrap_or(low)));
+    let mut step = axis.major.unwrap_or_else(|| nice_step((fit_high - fit_low) / intervals));
+    for _ in (0..8).filter(|_| axis.major.is_none()) {
+        let first = ((fit_low / step) + 1e-9).floor();
+        let last = ((fit_high / step) - 1e-9).ceil();
+        if last - first <= intervals + 1e-9 {
+            break;
+        }
+        step = nice_step(step * 1.01);
+    }
+    let fixed = ValueAxis { major: axis.major.or(Some(step)), ..axis.clone() };
+    scale_with(low, high, step, &fixed)
+}
+
+/// The scale from the padded range `low..high` and the automatic step, with the minimum, maximum and major unit of `axis`.
+fn scale_with(mut low: f64, mut high: f64, auto_step: f64, axis: &ValueAxis) -> Scale {
     let auto_min = ((low / auto_step) + 1e-9).floor() * auto_step;
     let auto_max = ((high / auto_step) - 1e-9).ceil() * auto_step;
     low = axis.min.unwrap_or(auto_min);
@@ -1134,8 +1218,21 @@ fn extent(chart: &Chart) -> (f64, f64) {
 // ------------------------------------------------------------------------------------------------ drawing
 
 /// The painted primitives of a chart in `bounds` (page EMU), all owned by `node_id`. The chart's text is shaped by `renderer`.
+/// The axis titles are not drawn: a title along a vertical axis needs a turn that a list of primitives cannot carry. See
+/// [`paint_turned`].
 pub fn paint(chart: &Chart, bounds: Rect, node_id: &Id, renderer: &dyn RenderProvider) -> DltResult<Vec<Primitive>> {
-    let mut painter = Painter { renderer, family: chart.font_family.as_str(), node: node_id, out: Vec::new() };
+    Ok(paint_parts(chart, bounds, node_id, renderer, false)?.0)
+}
+
+/// [`paint`] with the axis titles (X10). A title along a vertical axis is drawn as a horizontal line of text that its node
+/// transform turns a quarter about its centre (counter-clockwise for Excel's default `rot="-5400000"`): the caller adds the
+/// returned transforms to the page (`RenderPage.node_transforms`). The turned titles are owned by `<node_id>-axis-title-<n>`.
+pub fn paint_turned(chart: &Chart, bounds: Rect, node_id: &Id, renderer: &dyn RenderProvider) -> DltResult<(Vec<Primitive>, Vec<NodeTransform>)> {
+    paint_parts(chart, bounds, node_id, renderer, true)
+}
+
+fn paint_parts(chart: &Chart, bounds: Rect, node_id: &Id, renderer: &dyn RenderProvider, axis_titles: bool) -> DltResult<(Vec<Primitive>, Vec<NodeTransform>)> {
+    let mut painter = Painter { renderer, family: chart.font_family.as_str(), node: node_id, out: Vec::new(), turns: Vec::new() };
     painter.shape(bounds, &chart.area_fill, chart.area_line.as_ref());
     let mut area = inset(bounds, PAD);
     if let Some((text, style)) = &chart.title {
@@ -1147,12 +1244,86 @@ pub fn paint(chart: &Chart, bounds: Rect, node_id: &Id, renderer: &dyn RenderPro
     if let Some((position, style)) = &chart.legend {
         area = legend(&mut painter, chart, position, style, area)?;
     }
+    if axis_titles {
+        area = draw_axis_titles(&mut painter, chart, area)?;
+    }
     match chart.kind {
         Kind::Pie | Kind::Doughnut { .. } => pie(&mut painter, chart, area)?,
         Kind::Scatter => scatter(&mut painter, chart, area)?,
         _ => cartesian(&mut painter, chart, area)?,
     }
-    Ok(painter.out)
+    Ok((painter.out, painter.turns))
+}
+
+/// An axis title to draw: its text, its font and its turn (`a:bodyPr rot`, 60 000ths of a degree).
+struct AxisTitleDraw<'c> {
+    text: &'c str,
+    style: TextStyle,
+    rotation: Option<i64>,
+}
+
+fn title_draw<'c>(text: Option<&'c String>, style: Option<&TextStyle>, rotation: Option<i64>, deleted: bool) -> Option<AxisTitleDraw<'c>> {
+    let text = text.map(String::as_str).filter(|t| !t.trim().is_empty() && !deleted)?;
+    let style = style.cloned().unwrap_or(TextStyle { size: AXIS_TITLE_SIZE, color: DEFAULT_TEXT.to_string(), bold: false });
+    Some(AxisTitleDraw { text, style, rotation })
+}
+
+/// The axis titles of a chart with axes (X10): the title of the horizontal axis below the plot, the title of the vertical axis at
+/// its left, as Excel places them. Returns the area left for the plot and its labels.
+fn draw_axis_titles(painter: &mut Painter<'_>, chart: &Chart, mut area: Rect) -> DltResult<Rect> {
+    let category = &chart.category_axis;
+    let value = &chart.value_axis;
+    let (bottom, left) = match chart.kind {
+        Kind::Pie | Kind::Doughnut { .. } => return Ok(area),
+        Kind::Scatter => {
+            let x = chart.x_axis.as_ref();
+            (
+                x.and_then(|x| title_draw(x.title.as_ref(), x.title_style.as_ref(), x.title_rotation, x.deleted)),
+                title_draw(value.title.as_ref(), value.title_style.as_ref(), value.title_rotation, value.deleted),
+            )
+        }
+        Kind::Bar { horizontal: true, .. } => (
+            title_draw(value.title.as_ref(), value.title_style.as_ref(), value.title_rotation, value.deleted),
+            title_draw(category.title.as_ref(), category.title_style.as_ref(), category.title_rotation, category.deleted),
+        ),
+        _ => (
+            title_draw(category.title.as_ref(), category.title_style.as_ref(), category.title_rotation, category.deleted),
+            title_draw(value.title.as_ref(), value.title_style.as_ref(), value.title_rotation, value.deleted),
+        ),
+    };
+    if let Some(title) = bottom {
+        let measure = painter.measure(title.text, &title.style)?;
+        let height = measure.ascent + measure.descent;
+        painter.text(title.text, &title.style, area.x + area.width / 2, area.y + area.height - measure.descent, Anchor::Centre)?;
+        area = Rect { height: (area.height - height - AXIS_GAP).max(0), ..area };
+    }
+    if let Some(title) = left {
+        let measure = painter.measure(title.text, &title.style)?;
+        let height = measure.ascent + measure.descent;
+        let middle = area.y + area.height / 2;
+        let turn = match title.rotation {
+            Some(0) => 0,
+            Some(rot) if rot > 0 => 90_000,
+            _ => -90_000,
+        };
+        if turn == 0 {
+            painter.text(title.text, &title.style, area.x, middle + (measure.ascent - measure.descent) / 2, Anchor::Left)?;
+            let used = measure.width + AXIS_GAP;
+            area = Rect { x: area.x + used, width: (area.width - used).max(0), ..area };
+        } else {
+            // The line is laid out centred on the point the turned title is centred on, then turned about that centre.
+            let centre_x = area.x + height / 2;
+            painter.text(title.text, &title.style, centre_x, middle - height / 2 + measure.ascent, Anchor::Centre)?;
+            let id = format!("{}-axis-title-{}", painter.node, painter.turns.len());
+            if let Some(Primitive::Text { node_id, bounds, .. }) = painter.out.last_mut() {
+                *node_id = id.clone();
+                painter.turns.push(NodeTransform { node_id: id, bounds: *bounds, rotation_millidegrees: turn, flip_h: false, flip_v: false });
+            }
+            let used = height + AXIS_GAP;
+            area = Rect { x: area.x + used, width: (area.width - used).max(0), ..area };
+        }
+    }
+    Ok(area)
 }
 
 fn inset(area: Rect, by: i64) -> Rect {
@@ -1179,6 +1350,8 @@ struct Painter<'a> {
     family: &'a str,
     node: &'a Id,
     out: Vec<Primitive>,
+    /// The turns of the vertical axis titles (X10), for the page's node transforms.
+    turns: Vec<NodeTransform>,
 }
 
 fn outline_parts(outline: Option<&(String, i64)>) -> (String, i64) {
@@ -1443,12 +1616,38 @@ impl Geometry {
     }
 }
 
+/// The room one tick label of the value axis takes along the axis, and the axis's length (EMU), before the scale is known (X10):
+/// a label height on a vertical axis and the widest end label on a horizontal one, each times [`TICK_ROOM`]. The length leaves
+/// out the category labels (the first 50 are measured).
+fn tick_room(painter: &Painter<'_>, chart: &Chart, format: &str, (lo, hi): (f64, f64), horizontal: bool, area: Rect) -> DltResult<(i64, i64)> {
+    let mut height = 0;
+    let mut widest_value = 0;
+    for value in [lo, hi, 0.0] {
+        let measure = painter.measure(&format_number(value, format), &chart.axis_text)?;
+        height = height.max(measure.ascent + measure.descent);
+        widest_value = widest_value.max(measure.width);
+    }
+    let shown = !chart.category_axis.deleted;
+    if horizontal {
+        let mut widest_category = 0;
+        for name in chart.categories.iter().take(50).filter(|_| shown) {
+            widest_category = widest_category.max(painter.measure(name, &chart.axis_text)?.width);
+        }
+        let per_tick = ((widest_value + AXIS_GAP) as f64 * TICK_ROOM) as i64;
+        Ok((per_tick, area.width - if shown { widest_category + AXIS_GAP } else { 0 }))
+    } else {
+        let per_tick = (height as f64 * TICK_ROOM) as i64;
+        Ok((per_tick, area.height - height / 2 - if shown { height + AXIS_GAP } else { 0 }))
+    }
+}
+
 fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<()> {
     let count = chart.categories.len();
     let horizontal = matches!(chart.kind, Kind::Bar { horizontal: true, .. });
     let (lo, hi) = extent(chart);
-    let scale = scale_of(lo, hi, &chart.value_axis);
     let format = chart.value_axis.format.clone().unwrap_or_else(|| chart.source_format.clone());
+    let (per_tick, length) = tick_room(painter, chart, &format, (lo, hi), horizontal, area)?;
+    let scale = scale_fit(lo, hi, &chart.value_axis, length as f64 / per_tick.max(1) as f64);
     let tick_values = ticks(scale);
     let tick_labels: Vec<String> = tick_values.iter().map(|v| format_number(*v, &format)).collect();
     let mut tick_metrics = Vec::with_capacity(tick_labels.len());
@@ -1503,6 +1702,14 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
             painter.line(Point { x: zero, y: plot.y }, Point { x: zero, y: plot.y + plot.height }, colour, *width);
         } else {
             painter.line(Point { x: plot.x, y: zero }, Point { x: plot.x + plot.width, y: zero }, colour, *width);
+        }
+    }
+    // The value axis line (X10), where the category axis starts: the left edge of columns, the bottom edge of bars.
+    if let Some((colour, width)) = chart.value_axis.line.as_ref().filter(|_| value_shown) {
+        if horizontal {
+            painter.line(Point { x: plot.x, y: plot.y + plot.height }, Point { x: plot.x + plot.width, y: plot.y + plot.height }, colour, *width);
+        } else {
+            painter.line(Point { x: plot.x, y: plot.y }, Point { x: plot.x, y: plot.y + plot.height }, colour, *width);
         }
     }
 
@@ -1723,12 +1930,22 @@ fn scatter(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<()
     let (xlo, xhi) = if xlo > xhi { (0.0, 0.0) } else { (xlo, xhi) };
     let (ylo, yhi) = if ylo > yhi { (0.0, 0.0) } else { (ylo, yhi) };
     let x_axis = chart.x_axis.clone().unwrap_or_default();
-    let x_scale = scale_of(xlo, xhi, &x_axis);
-    let y_scale = scale_of(ylo, yhi, &chart.value_axis);
-    let x_ticks = ticks(x_scale);
-    let y_ticks = ticks(y_scale);
     let x_format = x_axis.format.clone().unwrap_or_else(|| chart.source_format.clone());
     let y_format = chart.value_axis.format.clone().unwrap_or_else(|| chart.source_format.clone());
+    // X10: as many intervals as the labels leave room for, as on the value axis of a column chart.
+    let mut label_height = 0;
+    let mut x_widest = 0;
+    for value in [xlo, xhi, 0.0] {
+        let measure = painter.measure(&format_number(value, &x_format), &chart.axis_text)?;
+        label_height = label_height.max(measure.ascent + measure.descent);
+        x_widest = x_widest.max(measure.width);
+    }
+    let y_room = (label_height as f64 * TICK_ROOM).max(1.0);
+    let x_room = ((x_widest + AXIS_GAP) as f64 * TICK_ROOM).max(1.0);
+    let x_scale = scale_fit(xlo, xhi, &x_axis, area.width as f64 / x_room);
+    let y_scale = scale_fit(ylo, yhi, &chart.value_axis, (area.height - 2 * label_height) as f64 / y_room);
+    let x_ticks = ticks(x_scale);
+    let y_ticks = ticks(y_scale);
     let x_labels: Vec<String> = x_ticks.iter().map(|v| format_number(*v, &x_format)).collect();
     let y_labels: Vec<String> = y_ticks.iter().map(|v| format_number(*v, &y_format)).collect();
     let mut x_metrics = Vec::with_capacity(x_labels.len());
@@ -2117,6 +2334,37 @@ mod tests {
         assert!(zero.min.abs() < 1e-9 && (zero.max - 1.0).abs() < 1e-9 && (zero.step - 0.2).abs() < 1e-9, "an all-zero axis is 0 to 1: {zero:?}");
         let fixed = ValueAxis { min: Some(0.0), max: Some(10.0), major: Some(2.5), ..ValueAxis::default() };
         assert_eq!(ticks(scale_of(1.0, 9.0, &fixed)), vec![0.0, 2.5, 5.0, 7.5, 10.0]);
+    }
+
+    fn close(scale: Scale, min: f64, max: f64, step: f64) -> bool {
+        (scale.min - min).abs() < 1e-9 && (scale.max - max).abs() < 1e-9 && (scale.step - step).abs() < 1e-9
+    }
+
+    #[test]
+    fn a_fitted_scale_takes_the_finest_step_the_axis_has_room_for() {
+        let axis = ValueAxis::default();
+        // X10: the S5 comparison, data up to 4.5 on a tall axis: Excel drew 0 to 5 by 0.5.
+        let tall = scale_fit(0.0, 4.5, &axis, 12.0);
+        assert!(close(tall, 0.0, 5.0, 0.5), "{tall:?}");
+        assert_eq!(ticks(tall).len(), 11);
+        let short = scale_fit(0.0, 4.5, &axis, 5.0);
+        assert!(close(short, 0.0, 5.0, 1.0), "a short axis has room for five intervals: {short:?}");
+        let hundred = scale_fit(10.0, 100.0, &axis, 10.0);
+        assert!(close(hundred, 0.0, 120.0, 20.0), "{hundred:?}");
+        let zero = scale_fit(0.0, 0.0, &axis, 10.0);
+        assert!(close(zero, 0.0, 1.0, 0.1), "{zero:?}");
+        assert!(close(scale_fit(0.0, 4.5, &axis, f64::NAN), 0.0, 5.0, 0.5), "no measured length: at most ten intervals");
+        assert!(close(scale_fit(0.0, 4.5, &axis, 0.2), 0.0, 5.0, 5.0), "at least one interval");
+    }
+
+    #[test]
+    fn a_fitted_scale_keeps_the_bounds_and_the_unit_the_file_gives() {
+        let bounded = ValueAxis { min: Some(0.0), max: Some(10.0), ..ValueAxis::default() };
+        assert!(close(scale_fit(1.0, 9.0, &bounded, 10.0), 0.0, 10.0, 1.0));
+        let unit = ValueAxis { major: Some(2.0), ..ValueAxis::default() };
+        assert!(close(scale_fit(0.0, 4.5, &unit, 10.0), 0.0, 6.0, 2.0), "the major unit is kept and the top rounds up to it");
+        let negative = scale_fit(-3.0, 4.0, &ValueAxis::default(), 10.0);
+        assert!(negative.min <= -3.0 && negative.max >= 4.0 && (negative.max - negative.min) / negative.step <= 10.0 + 1e-9, "{negative:?}");
     }
 
     #[test]

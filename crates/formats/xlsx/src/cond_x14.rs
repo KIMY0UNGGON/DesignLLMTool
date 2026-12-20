@@ -2,7 +2,6 @@
 //! bar, in the worksheet `extLst` (`x14:conditionalFormattings`). The XML here is Excel 16's, captured with COM
 //! (target/agile/x5/c/x14_truth.json and x14_truth2.json): the attributes and children come in Excel's order, and an x14 data
 //! bar has no `showValue` (the main part carries it).
-#[cfg(test)]
 use crate::color::hex_of_argb;
 use super::cond_format::{argb_of_hex, X14, XM};
 use super::*;
@@ -86,7 +85,6 @@ fn data_bar_xml(min: &WorkbookCfPoint, max: &WorkbookCfPoint, options: &Workbook
 }
 
 /// The options of an `x14:dataBar` element, read the way Excel writes them. A missing `axisPosition` is `auto`.
-#[cfg(test)]
 pub(super) fn read_options(bar: Node) -> WorkbookDataBarOptions {
     let child = |name: &str| bar.children().find(|n| n.has_tag_name((X14, name))).and_then(|n| n.attribute("rgb")).and_then(hex_of_argb);
     let axis = match bar.attribute("axisPosition") {
@@ -159,6 +157,10 @@ mod tests {
             (
                 WorkbookDataBarOptions { axis: WorkbookDataBarAxis::Automatic, axis_color: Some("#000000".into()), ..Default::default() },
                 r#"<x14:dataBar minLength="0" maxLength="100" negativeBarColorSameAsPositive="1"><x14:cfvo type="min"/><x14:cfvo type="max"/><x14:axisColor rgb="FF000000"/></x14:dataBar>"#,
+            ),
+            (
+                WorkbookDataBarOptions { axis: WorkbookDataBarAxis::Midpoint, axis_color: Some("#000000".into()), ..Default::default() },
+                r#"<x14:dataBar minLength="0" maxLength="100" negativeBarColorSameAsPositive="1" axisPosition="middle"><x14:cfvo type="min"/><x14:cfvo type="max"/><x14:axisColor rgb="FF000000"/></x14:dataBar>"#,
             ),
             (
                 WorkbookDataBarOptions { axis: WorkbookDataBarAxis::Midpoint, negative_fill_color: Some("#00B050".into()), axis_color: Some("#000000".into()), ..Default::default() },
@@ -265,17 +267,20 @@ mod tests {
         let bar = WorkbookCfRule {
             priority: 1,
             stop_if_true: false,
-            kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true },
+            kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true, options: None },
             format: None,
         };
         let (added, _) = apply(&sheet(""), &styles, &OfficeEdit::AddConditionalFormat { range: "A1:A5".into(), rule: bar.clone() }).unwrap();
         let options = WorkbookDataBarOptions { gradient: false, border_color: Some("#FF0000".into()), ..Default::default() };
         let (set, _) = apply(&added, &styles, &OfficeEdit::SetDataBarOptions { priority: 1, options: options.clone() }).unwrap();
         assert_eq!(crate::cond_format::data_bar_options(&set, 1).unwrap(), Some(options.clone()));
+        let blocks = view(&set, &styles).unwrap();
+        let WorkbookCfKind::DataBar { options: shown, .. } = &blocks[0].rules[0].kind else { panic!("not a data bar") };
+        assert_eq!(shown.as_ref(), Some(&options));
         let text = String::from_utf8(set.clone()).unwrap();
         assert_eq!(text.matches("x14:dataBar ").count(), 1, "the old entry is replaced, not duplicated: {text}");
         // Editing the bar's colour gives it a new GUID; the options follow the bar.
-        let edited = WorkbookCfRule { kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#FF0000".into(), show_value: true }, ..bar };
+        let edited = WorkbookCfRule { kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#FF0000".into(), show_value: true, options: None }, ..bar };
         let (after, _) = apply(&set, &styles, &OfficeEdit::EditConditionalFormat { priority: 1, range: None, rule: edited }).unwrap();
         assert_eq!(crate::cond_format::data_bar_options(&after, 1).unwrap(), Some(options));
         let text = String::from_utf8(after).unwrap();

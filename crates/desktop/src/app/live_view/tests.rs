@@ -200,6 +200,7 @@ fn a_flow_text_change_highlights_only_the_changed_glyphs_on_its_page() {
         size: Size::a4(),
         primitives: vec![],
         node_transforms: vec![],
+        node_clips: vec![],
         source_map: vec![designllm_contracts::SourceRegion {
             node_id: "run".into(),
             bounds: Bounds { width: 24, ..glyph(0) },

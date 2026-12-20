@@ -1,7 +1,7 @@
 //! Excel's prefixes for the functions added after Excel 2007 ([MS-XLSX] 2.2.2, "future functions"). The file stores
 //! `XLOOKUP(...)` as `_xlfn.XLOOKUP(...)`, and the worksheet-only FILTER and SORT as `_xlfn._xlws.FILTER(...)`. Without
 //! the prefix Excel reads the name as an unknown one and the cell shows #NAME?. The engine reads both forms (IronCalc's
-//! parser drops the prefix), so the prefix is added only where a formula is written.
+//! parser drops most prefixes). When restoring a formula from the file, hide its storage prefixes in the input bar.
 
 /// Future functions written with `_xlfn.`.
 const FUTURE: &[&str] = &[
@@ -56,19 +56,64 @@ fn prefix_of(name: &str) -> Option<&'static str> {
 /// strings, quoted sheet names and brackets (structured and external references), and a name that is not called, stay as
 /// they are.
 pub(crate) fn with_prefixes(formula: &str) -> String {
+    rewrite_calls(formula, false, |out, name| {
+        if let Some(prefix) = prefix_of(name) {
+            out.push_str(prefix);
+        }
+        out.push_str(name);
+    })
+}
+
+/// Preserve inputs changed by the special evaluator or the calculation model's table expansion.
+pub(crate) fn preserved_input(formula: &str) -> Option<String> {
+    let mut rest = formula;
+    let mut special = false;
+    while let Some(c) = rest.chars().next() {
+        let len = match c {
+            '"' | '\'' => quoted_len(rest, c),
+            '[' => { special = true; break; }
+            _ => c.len_utf8(),
+        };
+        rest = &rest[len..];
+    }
+    if !special && !formula.contains('(') { return None; }
+    let body = rewrite_calls(formula, false, |out, name| {
+        special |= crate::special::handles(name);
+        let unprefixed = bare(name);
+        out.push_str(if name != unprefixed && prefix_of(unprefixed).is_some() { unprefixed } else { name });
+    });
+    special.then(|| format!("={body}"))
+}
+
+/// Only newly typed numeric literals lose digits. Never round a value read from an existing file.
+pub(crate) fn typed_formula(formula: &str) -> String {
+    rewrite_calls(formula, true, |out, name| out.push_str(name))
+}
+
+fn rewrite_calls(formula: &str, typed: bool, mut write_name: impl FnMut(&mut String, &str)) -> String {
     let mut out = String::with_capacity(formula.len());
     let mut rest = formula;
     while let Some(c) = rest.chars().next() {
         let len = match c {
             '"' | '\'' => quoted_len(rest, c),
             '[' => bracket_len(rest),
+            c if typed && (c.is_ascii_digit() || c == '.') => {
+                let len = rest.find(|ch: char| !ch.is_ascii_digit() && ch != '.').unwrap_or(rest.len());
+                let mut digits = 0;
+                for ch in rest[..len].chars() {
+                    if ch != '.' && (digits != 0 || ch != '0') { digits += 1; }
+                    out.push(if digits > 15 && ch != '.' { '0' } else { ch });
+                }
+                rest = &rest[len..];
+                continue;
+            }
             c if c.is_ascii_digit() => rest.find(|ch: char| !(ch.is_alphanumeric() || ch == '.')).unwrap_or(rest.len()),
             c if c.is_alphabetic() || c == '_' || c == '\\' => {
                 let len = rest.find(|ch: char| !(ch.is_alphanumeric() || matches!(ch, '_' | '.' | '\\'))).unwrap_or(rest.len());
                 if rest[len..].starts_with('(') {
-                    if let Some(prefix) = prefix_of(&rest[..len]) {
-                        out.push_str(prefix);
-                    }
+                    write_name(&mut out, &rest[..len]);
+                    rest = &rest[len..];
+                    continue;
                 }
                 len
             }
@@ -148,5 +193,13 @@ mod tests {
         assert_eq!(bare("_XLFN._XLWS.FILTER"), "FILTER");
         assert_eq!(bare("DOLLAR"), "DOLLAR");
         assert_eq!(bare("_xl"), "_xl");
+    }
+
+    #[test]
+    fn restores_structured_references_but_not_brackets_in_strings() {
+        assert_eq!(preserved_input("SUM(Table1[Sales])").as_deref(), Some("=SUM(Table1[Sales])"));
+        assert_eq!(preserved_input("_xlfn.XLOOKUP(A1,Table1[Code],Table1[Sales])").as_deref(), Some("=XLOOKUP(A1,Table1[Code],Table1[Sales])"));
+        assert_eq!(preserved_input("IF(A1=\"[Sales]\",1,0)"), None);
+        assert_eq!(preserved_input("'[Book.xlsx]Sheet1'!A1"), None);
     }
 }

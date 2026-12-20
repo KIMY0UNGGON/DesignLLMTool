@@ -37,7 +37,7 @@ fn set_row(pkg: &mut Package, part: &str, index: u32, hidden: bool) -> DltResult
     let bytes = pkg.part(part)?.to_vec();
     let doc = document(&bytes)?;
     let root = doc.root_element();
-    if child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
+    if !crate::protect::allows(root, "formatRows") { return Err(DltError::unsupported("worksheet is protected")); }
     let data = child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
     let mut before = None;
     let mut found = None;
@@ -78,7 +78,7 @@ fn set_column(pkg: &mut Package, part: &str, index: u32, hidden: bool) -> DltRes
     let bytes = pkg.part(part)?.to_vec();
     let doc = document(&bytes)?;
     let root = doc.root_element();
-    if child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
+    if !crate::protect::allows(root, "formatColumns") { return Err(DltError::unsupported("worksheet is protected")); }
     let Some(cols) = child(root, "cols") else {
         if !hidden { return Ok(()); }
         let data = child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;

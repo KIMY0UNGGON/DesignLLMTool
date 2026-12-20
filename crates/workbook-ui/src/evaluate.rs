@@ -23,6 +23,12 @@ pub struct EvaluateDialog {
     pub result: Option<WorkbookEvaluateStepResult>,
 }
 
+impl EvaluateDialog {
+    pub fn would_cycle(&self, target: &designllm_contracts::WorkbookEvaluateTarget) -> bool {
+        self.frames.iter().any(|frame| frame.sheet == target.sheet && frame.cell.eq_ignore_ascii_case(&target.cell))
+    }
+}
+
 /// Labels of the 수식 계산 dialog, as Korean keys (`tr` gives the English). The first step button is `step_button_label`.
 pub const TITLE: &str = "수식 계산";
 pub const ENTER_LABEL: &str = "들어가기";
@@ -68,4 +74,18 @@ pub fn formula_text(ui: &egui::Ui, result: &WorkbookEvaluateStepResult) -> egui:
         None => job.append(text, 0.0, plain),
     }
     job
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use designllm_contracts::WorkbookEvaluateTarget;
+
+    #[test]
+    fn entering_an_ancestor_would_repeat_a_cycle() {
+        let dialog = EvaluateDialog { frames: vec![Frame { sheet: 1, cell: "A1".into(), step: 0 }, Frame { sheet: 1, cell: "B1".into(), step: 2 }], result: None };
+        assert!(dialog.would_cycle(&WorkbookEvaluateTarget { sheet: 1, cell: "a1".into() }));
+        assert!(!dialog.would_cycle(&WorkbookEvaluateTarget { sheet: 2, cell: "A1".into() }));
+        assert!(!dialog.would_cycle(&WorkbookEvaluateTarget { sheet: 1, cell: "C1".into() }));
+    }
 }

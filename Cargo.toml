@@ -33,7 +33,7 @@ exclude = ["third_party"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.7"
+version = "0.1.8"
 edition = "2021"
 rust-version = "1.93.1"
 
@@ -68,9 +68,10 @@ designllm-runtimes = { path = "crates/runtimes" }
 designllm-desktop = { path = "crates/desktop" }
 designllm-application = { path = "crates/application", default-features = false }
 
-# IronCalc engine, patched in this repository (third_party/ironcalc_base/FORK.md).
+# IronCalc engine and ttf-parser, patched in this repository (third_party/ironcalc_base/FORK.md, third_party/ttf-parser/FORK.md).
 [patch.crates-io]
 ironcalc_base = { path = "third_party/ironcalc_base" }
+ttf-parser = { path = "third_party/ttf-parser" }
 
 [profile.dev]
 debug = 0

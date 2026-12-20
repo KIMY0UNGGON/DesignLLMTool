@@ -25,6 +25,7 @@ pub use geometry::{parse_range, Span};
 pub use header::{print_date, print_time};
 pub use picture::picture_info;
 pub use table_style::{builtin, TableStyleSpec};
+pub use table_look::TableLooks;
 pub use conditional::{evaluate, evaluate_detailed, CfEvaluation, CfGrid, CfOverride, CfValue, DataBarMark, IconMark};
 
 use designllm_contracts::{
@@ -65,19 +66,32 @@ pub fn layout(sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &Lay
     let mut truncated = false;
     for (sheet_no, ws) in sheets.iter().enumerate().filter(|(_, ws)| ws.visible && !ws.very_hidden) {
         let setup: WorkbookPageSetup = ws.page_setup.clone().unwrap_or_default();
-        let Some(grid) = geometry::Grid::new_measured(ws, &setup, renderer) else { continue };
-        let plan = paginate::plan(&grid, &setup, room);
-        room -= plan.tiles.len();
-        truncated |= plan.truncated;
-        planned.push(SheetPlan { sheet_no, ws, setup, grid, plan });
+        let Some(mut grid) = geometry::Grid::new_measured(ws, &setup, renderer) else {
+            if setup.print_area.is_some() {
+                return Err(designllm_contracts::DltError::unsupported(format!("cannot lay out the print area of {}", ws.name)));
+            }
+            continue;
+        };
+        let mut plans = Vec::new();
+        for area in std::mem::take(&mut grid.areas) {
+            if room == 0 { truncated = true; break; }
+            grid.print = area;
+            let plan = paginate::plan(&grid, &setup, room);
+            room -= plan.tiles.len();
+            truncated |= plan.truncated;
+            plans.push((area, plan));
+        }
+        planned.push(SheetPlan { sheet_no, ws, setup, grid, plans });
     }
-    let job_total: u32 = planned.iter().map(|sheet| sheet.plan.tiles.len() as u32).sum();
+    let job_total = (paginate::MAX_PAGES - room) as u32;
     let mut pages: Vec<RenderPage> = Vec::new();
-    let mut before = 0u32;
-    for sheet in &planned {
-        let numbering = Numbering { before, job_total };
-        pages.append(&mut sheet_pages(sheet, sheets, renderer, options, numbering)?);
-        before += sheet.plan.tiles.len() as u32;
+    for sheet in &mut planned {
+        let before = pages.len() as u32;
+        for (area, plan) in &sheet.plans {
+            sheet.grid.print = *area;
+            let numbering = Numbering { before, job_total, on_sheet: pages.len() as u32 - before };
+            pages.append(&mut sheet_pages(sheet, plan, sheets, renderer, options, numbering)?);
+        }
     }
     for (index, page) in pages.iter_mut().enumerate() {
         page.page_index = index as u32;
@@ -104,17 +118,27 @@ struct SheetPlan<'a> {
     ws: &'a Worksheet,
     setup: WorkbookPageSetup,
     grid: geometry::Grid<'a>,
-    plan: paginate::Plan,
+    plans: Vec<(Span, paginate::Plan)>,
 }
 
 /// The page boundaries of one sheet under its page setup, for the page-break preview: the first rows and first columns of the
 /// pages after the first. Empty when the sheet has no printable cells. The print range is extended by the overflowing text
 /// measured with `renderer`, as the printed pages are.
 pub fn page_breaks(sheet: &Worksheet, setup: &WorkbookPageSetup, renderer: &dyn RenderProvider) -> (Vec<u32>, Vec<u32>) {
-    match geometry::Grid::new_measured(sheet, setup, renderer) {
-        Some(grid) => paginate::page_breaks(&grid, setup),
-        None => (Vec::new(), Vec::new()),
+    let (mut rows, mut cols) = (Vec::new(), Vec::new());
+    if let Some(mut grid) = geometry::Grid::new_measured(sheet, setup, renderer) {
+        for area in std::mem::take(&mut grid.areas) {
+            grid.print = area;
+            let (r, c) = paginate::page_breaks(&grid, setup);
+            rows.extend(r);
+            cols.extend(c);
+        }
+        for axis in [&mut rows, &mut cols] {
+            axis.sort_unstable();
+            axis.dedup();
+        }
     }
+    (rows, cols)
 }
 
 /// The scene restricted to `page_indices` (every page when `None`), in the order given.
@@ -138,10 +162,11 @@ fn emu(pt: f64) -> i64 {
 struct Numbering {
     before: u32,
     job_total: u32,
+    on_sheet: u32,
 }
 
-fn sheet_pages(sheet: &SheetPlan<'_>, sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions, numbering: Numbering) -> DltResult<Vec<RenderPage>> {
-    let SheetPlan { sheet_no, ws, setup, grid, plan } = sheet;
+fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions, numbering: Numbering) -> DltResult<Vec<RenderPage>> {
+    let SheetPlan { sheet_no, ws, setup, grid, .. } = sheet;
     let sheet_no = *sheet_no;
     let scale = plan.scale;
     let paper = plan.paper;
@@ -172,10 +197,11 @@ fn sheet_pages(sheet: &SheetPlan<'_>, sheets: &[Worksheet], renderer: &dyn Rende
         painter.paint(&tb, &mut primitives, &mut node_transforms)?;
         painter.masks(&tb, paper.width, &mut primitives);
         let charts = charts::ChartSource { parts: &options.charts, sheets };
-        objects::draw(&grid, tile, (x + head_w, y + head_h), scale, sheet_no, n, renderer, &options.images, &charts, &mut primitives)?;
+        objects::draw(&grid, tile, (x + head_w, y + head_h), scale, sheet_no, n, renderer, &options.images, &charts, &mut primitives, &mut node_transforms)?;
         painter.headings(&tb, (x, y), &mut primitives)?;
+        let on_sheet = numbering.on_sheet + n as u32;
         let fields = header::Fields {
-            page: first_number + n as u32,
+            page: first_number.saturating_add(on_sheet),
             pages: total,
             date: &options.print_date,
             time: &options.print_time,
@@ -184,12 +210,13 @@ fn sheet_pages(sheet: &SheetPlan<'_>, sheets: &[Worksheet], renderer: &dyn Rende
         };
         header_footer(&mut primitives, sheet_no, paper, &setup, &grid, &fields, renderer)?;
         pages.push(RenderPage {
-            id: format!("sheet{sheet_no}-page{}", n + 1),
+            id: format!("sheet{sheet_no}-page{}", on_sheet + 1),
             page_index: 0,
             size: Size { width: emu(paper.width), height: emu(paper.height) },
             primitives,
             source_map: Vec::new(),
             node_transforms,
+            node_clips: Vec::new(),
         });
     }
     Ok(pages)

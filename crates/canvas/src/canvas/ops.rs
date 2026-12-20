@@ -932,7 +932,7 @@ pub(super) fn node_targets(operation: &Operation) -> Vec<&str> {
         | ReorderPanels { .. } | ArrangePanels { .. } | SetPanelLabel { .. } | SetCaption { .. } | PutEvidence { .. } | PutDataset { .. }
         | SetPlot { .. } | SetPlotDisplay { .. } | SetAxisLabel { .. } | SetAxisTicks { .. } | SetCommonLegend { .. }
         | SetFigureImageTransform { .. } | SetFigureImageCalibration { .. } | SetFigureVisualReview { .. }
-        | ReplaceWebSource { .. } | MappedWebEdit { .. } | SetTheme { .. } => Vec::new(),
+        | ReplaceWebSource { .. } | MappedWebEdit { .. } | SetTheme { .. } | UpdateFields | SetStoryText { .. } | InsertSectionBreak { .. } | InsertFootnote { .. } | InsertEndnote { .. } | InsertBookmark { .. } | InsertCrossReference { .. } | InsertCaption { .. } | InsertTextBox { .. } | SetWatermark { .. } | InsertShape { .. } | SetEndnotePosition { .. } | SetPageBorders { .. } | SetPageColor { .. } | SetParagraphStyle { .. } | SetTrackChanges { .. } | InsertComment { .. } | RemoveComment { .. } | InsertTableOfContents { .. } | ResolveAllRevisions { .. } | SetBordersShading { .. } | InsertHyperlink { .. } | CopyText { .. } | JoinList { .. } | ApplyListTemplate { .. } | ListIndent { .. } | SplitParagraph { .. } | MergeParagraphs { .. } => Vec::new(),
     }
 }
 
@@ -1365,6 +1365,7 @@ fn drop_value(patch: &mut StylePatch, field: designllm_contracts::StyleField) {
         StyleField::StrokeStart => patch.stroke_start = None,
         StyleField::StrokeEnd => patch.stroke_end = None,
         StyleField::Baseline => patch.baseline = None,
+        StyleField::EastAsiaFamily => patch.east_asia_family = None,
     }
 }
 
@@ -1911,6 +1912,29 @@ fn rename_page(doc: &mut CanvasDocument, page_id: &str, name: Option<String>) ->
 mod tests {
     use super::*;
     use designllm_contracts::{AssetRef, CanvasBoardMemoKind, ImageFit, Interaction, NodeExt, PageRole, PixelRect, Style, StylePatch};
+
+    #[test]
+    fn update_fields_is_refused_without_changing_the_canvas() {
+        struct NoAssets;
+        impl AssetStore for NoAssets {
+            fn put(&self, _: &[u8], _: &str) -> DltResult<AssetRef> {
+                Err(DltError::unsupported("no assets in this test"))
+            }
+            fn read(&self, _: &AssetRef) -> DltResult<Vec<u8>> {
+                Err(DltError::unsupported("no assets in this test"))
+            }
+            fn lookup(&self, _: &str) -> DltResult<AssetRef> {
+                Err(DltError::unsupported("no assets in this test"))
+            }
+        }
+        let mut doc = CanvasDocument::default();
+        let before = serde_json::to_value(&doc).unwrap();
+        let error = apply(&mut doc, &mut Vec::new(), &NoAssets, &[Operation::UpdateFields])
+            .expect_err("Field updates are a DOCX operation");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains("update_fields"));
+        assert_eq!(serde_json::to_value(&doc).unwrap(), before);
+    }
 
     struct ReplacementAssets {
         canonical: AssetRef,

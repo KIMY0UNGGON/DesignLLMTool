@@ -62,8 +62,9 @@ impl DesktopApp {
                 }
             }
             Action::Enter => match enter {
-                Some(target) => dialog.frames.push(Frame { sheet: target.sheet, cell: target.cell, step: 0 }),
+                Some(target) if !dialog.would_cycle(&target) => dialog.frames.push(Frame { sheet: target.sheet, cell: target.cell, step: 0 }),
                 None => return,
+                Some(_) => return,
             },
             Action::Exit if dialog.frames.len() > 1 => {
                 dialog.frames.pop();
@@ -86,6 +87,7 @@ impl DesktopApp {
         let id = active.id.clone();
         let Some(dialog) = self.workbook_grids.get(&id).and_then(|g| g.evaluate.as_ref()) else { return };
         let result = dialog.result.clone();
+        let circular = result.as_ref().and_then(|r| r.enter.as_ref()).is_some_and(|target| dialog.would_cycle(target));
         let depth = dialog.frames.len();
         let restartable = depth > 1 || dialog.frames.last().is_some_and(|f| f.step > 0);
         let mut open = true;
@@ -98,8 +100,9 @@ impl DesktopApp {
                 if let Some(result) = &result {
                     ui.label(formula_text(ui, result));
                 }
+                if circular { ui.label(crate::i18n::tr("순환 참조로 들어갈 수 없습니다")); }
                 let stepped = result.as_ref().is_some_and(|r| r.underline.is_some());
-                let entered = result.as_ref().is_some_and(|r| r.enter.is_some());
+                let entered = !circular && result.as_ref().is_some_and(|r| r.enter.is_some());
                 ui.horizontal(|ui| {
                     if ui.add_enabled(stepped, egui::Button::new(step_button_label())).clicked() {
                         action = Some(Action::Step);

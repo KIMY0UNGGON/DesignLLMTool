@@ -265,7 +265,7 @@ impl Harness {
             id: "instance-snapshot-1".into(), artifact_id: "a1".into(), revision: 1,
             profile: RenderProfile::default(),
             scene: RenderScene {
-                pages: vec![RenderPage { id: regular.id, page_index: 0, size: Size::slide(), primitives: Vec::new(), source_map, node_transforms: Vec::new() }],
+                pages: vec![RenderPage { id: regular.id, page_index: 0, size: Size::slide(), primitives: Vec::new(), source_map, node_transforms: Vec::new(), node_clips: Vec::new() }],
                 font_fingerprint: "fixture".into(), diagnostics: Vec::new(),
                 metadata: [("node_frames".into(), serde_json::to_value(frames).expect("instance frames"))].into_iter().collect(),
                 links: Vec::new(),
@@ -293,6 +293,7 @@ fn snapshot(page: &Page, revision: u64, include_cell_frame: bool) -> RenderSnaps
     };
     let rendered_page = RenderPage {
         id: page.id.clone(), page_index: 0, size: page.size, primitives: Vec::new(), source_map, node_transforms: Vec::new(),
+        node_clips: Vec::new(),
     };
     RenderSnapshot {
         id: format!("snapshot-{revision}"), artifact_id: "a1".into(), revision,

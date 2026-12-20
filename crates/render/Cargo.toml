@@ -10,6 +10,7 @@ designllm-contracts.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-segmentation.workspace = true
+unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
 # XML parsing of the bundled preset shape definitions (MIT OR Apache-2.0; the same version the OOXML readers use).
 roxmltree = "0.21.2"
 # GIF/WebP decoding (MIT OR Apache-2.0, MSRV 1.88; pure Rust, no codec DLLs; defaults disabled).

@@ -124,10 +124,9 @@ pub fn prompt_text(spec: &LaunchSpec) -> String {
     } else {
         "Before the first change, read what the request needs. When it only changes the text of the target nodes or the values of target cells, call artifact_inspect once with node_ids set to all of them. When it changes a colour, size or other style value, design tokens or bindings, or anything outside those nodes' own text, call artifact_inspect without node_ids (with node_ids it returns those nodes with their own style, but not the design tokens, token bindings or named styles that decide which value to use). The allowed intents do not tell these cases apart (inserting a page is content too); decide from the request. Reading more never widens what you may change. If a target node id is not found, call artifact_inspect without node_ids to check the current revision, change no other node in its place, and report the missing id in your progress text."
     };
-    // The check after editing (bug 15 and its review): WebCode, XLSX and XLSM have no page layout, so render_get refuses them;
-    // a job has no artifact_export.
+    // Job connections cannot export. A workbook preview depends on printable content.
     let after_editing = match spec.artifact_kind {
-        ArtifactKind::Xlsx | ArtifactKind::Xlsm => "After editing, call artifact_validate and read the edited cells back with artifact_inspect (node_ids such as 1!B2 or a range such as 1!A1:C9); a workbook has no pages, so do not call render_get",
+        ArtifactKind::Xlsx | ArtifactKind::Xlsm => "After editing, call artifact_validate and read the edited cells back with artifact_inspect (node_ids such as 1!B2 or a range such as 1!A1:C9); use render_get only for print preview with printable content. Empty workbooks return UNSUPPORTED_OPERATION",
         ArtifactKind::WebCode => "After editing, call artifact_validate and check the edited text in the source (artifact_inspect with node_ids set to the file paths); a web project has no pages, so do not call render_get",
         _ => "After editing, call artifact_validate and render_get on the changed pages",
     };
@@ -616,7 +615,7 @@ mod tests {
             assert!(line.contains("operation_schema") && line.contains(ops), "{line}");
         }
         assert!(!canvas.contains("operation_schema") && !slides.contains("operation_schema"), "Canvas and Slides edits are listed whole");
-        assert!(!line_starting_with(&workbook_text, "- Design quality").contains("artifact_validate and render_get"), "a workbook has no pages to render");
+        assert!(!line_starting_with(&workbook_text, "- Design quality").contains("artifact_validate and render_get"), "workbooks require cell checks");
         assert!(!line_starting_with(&webcode_text, "- Design quality").contains("artifact_validate and render_get"), "a web project has no pages to render");
 
         let quality = line_starting_with(&canvas_text, "- Design quality");
@@ -722,8 +721,7 @@ mod tests {
         }
     }
 
-    /// Bug 15: WebCode, XLSX and XLSM have no page layout (render_get refuses them), so their job is told
-    /// to check the result through artifact_validate and its cells or source; the formats with pages are still told to render.
+    /// Bug 15: workbook print previews need printable content. WebCode has no pages.
     /// A job has no artifact_export, so it is not sent to an exported HTML.
     #[test]
     fn only_formats_with_pages_are_told_to_render_after_editing() {
@@ -735,13 +733,17 @@ mod tests {
             for target_ids in [Vec::new(), vec!["1!B2".to_string()]] {
                 let mut launch = spec_for_kind(kind, "m", "max");
                 launch.request.target_ids = target_ids.clone();
-                // A request that asks for a visual check does not bring render_get back.
+                // A visual check still depends on the format.
                 launch.request.prompt = "Run the macro, fix the asset path and check how it looks.".into();
                 let text = prompt_text(&launch);
                 let quality = line_starting_with(&text, "- Design quality");
                 assert!(quality.contains("After editing, call artifact_validate") && quality.contains(check), "{kind:?}: {quality}");
-                assert!(quality.contains("so do not call render_get"), "{kind:?}: {quality}");
-                assert_eq!(text.matches("render_get").count(), 1, "{kind:?}: render_get is named only to rule it out: {text}");
+                if kind == ArtifactKind::WebCode {
+                    assert!(quality.contains("so do not call render_get"));
+                } else {
+                    assert!(quality.contains("printable content") && quality.contains("UNSUPPORTED_OPERATION"));
+                }
+                assert_eq!(text.matches("render_get").count(), 1, "{kind:?}: {text}");
                 assert!(!text.contains("exported HTML") && !text.contains("artifact_export"), "{kind:?}: {text}");
             }
         }

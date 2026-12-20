@@ -331,9 +331,11 @@ pub(crate) fn slots(package: &Package, sheet_part: &str) -> DltResult<Vec<Slot>>
     let text = std::str::from_utf8(package.part(&drawing_part)?).map_err(invalid)?;
     let doc = Document::parse(text).map_err(invalid)?;
     let ctx = Context { package, part: &drawing_part, rels: &rels, theme: &theme };
+    // X10: a chart sheet's chart sits in an absolute anchor, listed as `chart_sheet_view` lists it.
+    let absolute = sheet_doc.root_element().tag_name().name() == "chartsheet";
     let mut out = Vec::new();
     for anchor in doc.root_element().children().filter(|n| n.is_element()) {
-        if anchor_view(&ctx, anchor, false).is_none() {
+        if anchor_view(&ctx, anchor, absolute).is_none() {
             continue;
         }
         let chart_rel = object_of(anchor)

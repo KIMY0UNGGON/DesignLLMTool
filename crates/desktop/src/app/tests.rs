@@ -362,6 +362,7 @@ fn inline_text_harness() -> Harness {
             logical_range: Some(designllm_contracts::TextRange { paragraph_id: "text-1".into(), start: 0, end: 1 }),
             grapheme_rects: Vec::new(),
         }],
+        node_clips: Vec::new(),
     };
     let snapshot = designllm_contracts::RenderSnapshot {
         id: "text-snapshot".into(),
@@ -3117,6 +3118,7 @@ mod ui_channel_tests {
                     logical_range: Some(TextRange { paragraph_id: "c12".into(), start: 0, end: 12 }),
                     grapheme_rects: Vec::new(),
                 }],
+                node_clips: Vec::new(),
             };
             let snapshot = RenderSnapshot {
                 id: "covered-text-snapshot".into(),
@@ -3245,6 +3247,7 @@ mod ui_channel_tests {
             primitives: Vec::new(),
             source_map,
             node_transforms: Vec::new(),
+            node_clips: Vec::new(),
         };
         let snapshot = RenderSnapshot {
             id: "table-inline-snapshot".into(),

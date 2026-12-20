@@ -209,6 +209,11 @@ fn command_scope(id: &str) -> Option<CommandScope> {
 }
 
 impl DesktopApp {
+    /// Whether the editor has a ribbon to show: an open work (`draw_frame` draws the ribbon only over one).
+    pub(super) fn ribbon_available(&self) -> bool {
+        self.screen_is_editor() && self.active.is_some()
+    }
+
     pub(super) fn command_enabled_for_current_kind(&self, id: &str) -> bool {
         if id == "view.live_view" && !self.live.can_toggle() { return false; }
         let editor = self.screen_is_editor();
@@ -228,6 +233,7 @@ impl DesktopApp {
             Some(CommandScope::Web) => editor && kind == Some(ArtifactKind::WebCode),
             Some(CommandScope::Slides) => editor && kind == Some(ArtifactKind::Slides),
             Some(CommandScope::Flow) => editor && matches!(kind, Some(ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)),
+            Some(CommandScope::Docx) => editor && kind == Some(ArtifactKind::Docx),
             Some(CommandScope::Figure) => editor && kind == Some(ArtifactKind::Figure),
             Some(CommandScope::Workbook) => editor && kind.is_some_and(ArtifactKind::is_workbook),
             Some(CommandScope::DesignSystemLink) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::WebCode | ArtifactKind::Docx | ArtifactKind::Hwpx)),
@@ -244,6 +250,8 @@ impl DesktopApp {
         let table_editable = table_context_current && self.feature_edit_supported(Feature::Tables);
         let selected_table = table_editable && self.selected_canvas_table_node().is_some();
         match id {
+            // The ribbon is drawn only over an open work (`draw_frame`); without one its buttons would open nothing.
+            "nav.toggle_ribbon" | "nav.ribbon_tab" => self.ribbon_available(),
             "workbook.add_sheet" => self.can_add_workbook_sheet(),
             "edit.lock" | "edit.unlock" | "edit.hide" | "edit.show" | "canvas.open_url" | "canvas.interaction.set" | "canvas.interaction.remove" => canvas_editor,
             "canvas.guides.set" | "canvas.guides.clear" => canvas_editor,
@@ -257,7 +265,12 @@ impl DesktopApp {
             // engine's answer. The selection does not enable these commands, so the published registry does not follow it.
             "repeat.create" | "repeat.bind" | "repeat.clear" | "repeat.condition_set" | "repeat.condition_clear" => canvas_editor,
             "add.table" => flow_editor,
-            "add.page_break" => flow_editor && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Docx),
+            // Word's breaks, notes, fields, headers and theme fonts: the DOCX engine's operations (other flow engines refuse them).
+            "add.page_break" | "doc.section_break" | "doc.footnote" | "doc.endnote" | "doc.bookmark" | "doc.cross_reference" | "doc.caption" | "doc.text_box" | "doc.watermark" | "doc.shape" | "doc.endnote_position" | "doc.page_borders" | "doc.page_color" | "doc.update_fields" | "doc.header_footer" | "doc.theme_fonts"
+            | "doc.paragraph_style" | "doc.track_changes" | "doc.copy" | "doc.cut" | "doc.paste" | "doc.comment" | "doc.comment_delete"
+            | "doc.toc" | "doc.revisions" | "doc.borders" | "doc.shading" | "doc.hyperlink" | "doc.change_case" | "doc.format_painter" | "doc.list_template" | "doc.list_indent" => {
+                flow_editor && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Docx)
+            }
             // The popover is drawn for these kinds only (`replace_popover`), so a request elsewhere would wait unseen.
             "edit.find" | "edit.replace" => {
                 self.active.as_ref().is_some_and(|active| matches!(active.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Slides))
@@ -423,7 +436,7 @@ impl DesktopApp {
             }),
         };
         if self.screen_is_editor() {
-            state.panels.push(UiPanel { id: "ribbon".into(), open: view.ribbon_open, tab: Some(view.ribbon_tab.id().into()), width_px: None });
+            state.panels.push(UiPanel { id: "ribbon".into(), open: view.ribbon_open && self.ribbon_available(), tab: Some(view.ribbon_tab.id().into()), width_px: None });
         }
         if self.ui_test.is_some() {
             // The state tells an agent that this window takes synthetic input (task 69).
@@ -761,7 +774,11 @@ impl DesktopApp {
     fn ui_run_uses_context_selection(&self, run: &UiRun) -> bool {
         let has_arg = |key: &str| run.args.get(key).and_then(Value::as_str).is_some();
         match run.command_id.as_str() {
-            "text.replace" | "text.style_range" | "doc.paragraph_format" => !has_arg("paragraph_id"),
+            "text.replace" | "text.style_range" | "doc.paragraph_format" | "doc.section_break" | "doc.footnote" | "doc.endnote" | "doc.bookmark" | "doc.cross_reference" | "doc.caption" | "doc.text_box" | "doc.header_footer"
+            | "doc.paragraph_style" | "doc.copy" | "doc.cut" | "doc.paste" | "doc.comment" | "doc.toc" | "doc.borders" | "doc.shading"
+            | "doc.hyperlink" | "doc.change_case" | "doc.list_template" | "doc.list_indent" => {
+                !has_arg("paragraph_id")
+            }
             "canvas.token.bind" | "canvas.token.unbind" | "canvas.image.replace" | "file.export_selection" => true,
             "doc.page_setup" => {
                 let section_id = run.args.get("section_id").and_then(Value::as_str);
@@ -1138,6 +1155,7 @@ mod tests {
                     Some(super::CommandScope::Web) => kind == ArtifactKind::WebCode,
                     Some(super::CommandScope::Slides) => kind == ArtifactKind::Slides,
                     Some(super::CommandScope::Flow) => matches!(kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp),
+                    Some(super::CommandScope::Docx) => kind == ArtifactKind::Docx,
                     Some(super::CommandScope::Figure) => kind == ArtifactKind::Figure,
                     _ => true,
                 };

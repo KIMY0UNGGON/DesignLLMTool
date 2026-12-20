@@ -1700,6 +1700,7 @@ mod layer_find_tests {
                 logical_range: Some(logical_range),
                 grapheme_rects: Vec::new(),
             }).collect(),
+            node_clips: Vec::new(),
         };
         assert!(!page(0, Some(TextRange { paragraph_id: "p1".into(), start: 0, end: 4 })).source_map.iter().any(|region| {
             region.logical_range.as_ref().is_some_and(|range| range.paragraph_id == hit.paragraph_id && range.start <= hit.range.start && hit.range.start < range.end)

@@ -10,7 +10,7 @@
 //! character shape (font, size, colour, bold, italic), paragraph format (alignment, spacing,
 //! indent), named style definitions, page setup, block tables (cell text, column widths, new
 //! tables), block pictures (new pictures, resizing, and figure link updates from PNG renders), and
-//! same-format save. Not supported: removing blocks other than a picture that is the sole content of
+//! same-format save. Not supported: removing blocks other than a paragraph a join takes away and a picture that is the sole content of
 //! its paragraph, reordering blocks, tables' structure, inline objects in new text, and floating
 //! objects (kept byte for byte, never edited or drawn). A paragraph whose runs carry unmodeled markup
 //! keeps its runs: text and character-style edits to it are refused.
@@ -24,6 +24,9 @@ mod figure;
 mod guard;
 mod header;
 mod ops;
+mod paragraph_split;
+#[cfg(test)]
+mod paragraph_split_tests;
 pub mod package;
 mod section;
 mod template;
@@ -31,6 +34,10 @@ pub mod text;
 mod verify;
 mod writer;
 pub mod xmlx;
+#[cfg(test)]
+mod hangul_axes;
+#[cfg(test)]
+mod hangul_axes2;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -149,13 +156,13 @@ impl EngineAdapter for HwpxEngine {
         let mut lines = native_lines(artifact)?;
         let locked = native_id_set(artifact, "regen_locked");
         let source = native_id_set(artifact, "source_blocks");
-        let removable = removable_pictures(artifact);
+        let removable = removable_objects(artifact);
         let inputs = ops::ChangeInputs {
             assets: context.assets,
             figure_links: &artifact.figure_links,
             locked_paragraphs: &locked,
             source_blocks: &source,
-            removable_pictures: &removable,
+            removable_objects: &removable,
             loaded: &loaded,
         };
         let prepared = ops::prepare(body(artifact)?, operations, &inputs, &mut lines)?;
@@ -331,7 +338,11 @@ fn native_source(asset: AssetRef, loaded: &doc::Loaded) -> NativeSource {
                 section::PBlock::Image(_) => "image",
                 section::PBlock::Opaque(_) => "opaque",
             };
-            let sole = matches!(block, section::PBlock::Image(picture) if picture.sole_content);
+            let sole = match block {
+                section::PBlock::Image(picture) => picture.sole_content,
+                section::PBlock::Table(table) => table.sole_content,
+                _ => false,
+            };
             mappings.insert(block.id().to_string(), json!({ "anchor": block.host_key(), "kind": kind, "sole": sole }));
         }
     }
@@ -363,21 +374,14 @@ fn native_id_set(artifact: &Artifact, key: &str) -> HashSet<String> {
         .unwrap_or_default()
 }
 
-/// Pictures of the source that a change may remove: each is the sole content of its paragraph, and its
-/// paragraph anchor is unique among the top-level blocks, so removing it renumbers no other anchor.
-fn removable_pictures(artifact: &Artifact) -> HashSet<String> {
+/// Pictures and tables of the source that a change may remove: each is the sole content of its top-level paragraph, which
+/// goes with it as a paragraph that a join removed does (record 451; the anchors after it shift, `verify::removal_shifts`).
+fn removable_objects(artifact: &Artifact) -> HashSet<String> {
     let Some(native) = artifact.native.as_ref() else { return HashSet::new() };
-    let mut per_base: BTreeMap<String, usize> = BTreeMap::new();
-    for value in native.mappings.values() {
-        if let Some(anchor) = value["anchor"].as_str() {
-            *per_base.entry(verify::base_anchor(anchor).to_string()).or_default() += 1;
-        }
-    }
     native
         .mappings
         .iter()
-        .filter(|(_, value)| value["kind"] == "image" && value["sole"] == true)
-        .filter(|(_, value)| value["anchor"].as_str().map(|a| per_base.get(verify::base_anchor(a)) == Some(&1)).unwrap_or(false))
+        .filter(|(_, value)| (value["kind"] == "image" || value["kind"] == "table") && value["sole"] == true)
         .map(|(id, _)| id.clone())
         .collect()
 }

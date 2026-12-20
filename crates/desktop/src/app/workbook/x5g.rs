@@ -61,7 +61,7 @@ impl DesktopApp {
                 Some(revision) => a.revision >= revision,
                 None => g.revision == a.revision,
             };
-            self.workbook_selection_key().is_some() && !g.has_edits() && settled
+            self.workbook_selection_key().is_some() && !g.has_edits() && g.function_dialog.is_none() && settled
         })
     }
 

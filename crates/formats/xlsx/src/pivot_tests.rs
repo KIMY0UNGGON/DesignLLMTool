@@ -2,6 +2,8 @@
 //! measured with COM in `target/agile/x5/p/p_exp2.py` and `p_exp3.py` (cases c01..c18 and d01..d10).
 use super::pivot_layout::{compute, number_text, Cell, Key, Out, Source};
 use super::*;
+#[path = "pivot_regression_tests.rs"]
+mod regression;
 use designllm_contracts::{
     OfficeEdit, WorkbookPivotFilter, WorkbookPivotFunction, WorkbookPivotLayout, WorkbookPivotPage, WorkbookPivotShowAs, WorkbookPivotSort,
     WorkbookPivotSource, WorkbookPivotSpec, WorkbookPivotTable, WorkbookPivotValue,
@@ -96,7 +98,7 @@ fn c03_column_field_with_two_values_nests_values_and_grand_per_value() {
 #[test]
 fn c04_two_values_without_columns_caption_in_header_row() {
     let s = spec(&["지역"], &[], vec![value("매출", WorkbookPivotFunction::Sum), value("수량", WorkbookPivotFunction::Sum)]);
-    expect(grid(&s), &["행 레이블 | 합계 : 매출 | 합계 : 수량", "부산 | 35 | 7", "서울 | 37 | 8", "총합계 | 72 | 15"]);
+    expect(grid(&s), &[". | 값 | .", "행 레이블 | 합계 : 매출 | 합계 : 수량", "부산 | 35 | 7", "서울 | 37 | 8", "총합계 | 72 | 15"]);
 }
 
 #[test]
@@ -506,12 +508,58 @@ fn sales(assets: &Assets) -> Artifact {
 }
 
 fn region_sales(cell: &str) -> OfficeEdit {
+    by_region("A1:C6", cell, false)
+}
+
+/// Sums the sales of the source range on sheet 0 by region, at `cell` (of the source sheet, or of a new sheet when `new_sheet`).
+fn by_region(range: &str, cell: &str, new_sheet: bool) -> OfficeEdit {
     OfficeEdit::PivotCreate {
-        source: WorkbookPivotSource { sheet: 0, range: "A1:C6".into() },
+        source: WorkbookPivotSource { sheet: 0, range: range.into() },
         cell: cell.into(),
         name: None,
         spec: WorkbookPivotSpec { rows: vec!["지역".into()], values: vec![value("매출", WorkbookPivotFunction::Sum)], ..Default::default() },
+        new_sheet,
     }
+}
+
+/// The region sums with a built-in pivot style (`None` keeps the default style).
+fn styled(style: Option<&str>) -> OfficeEdit {
+    OfficeEdit::PivotCreate {
+        source: WorkbookPivotSource { sheet: 0, range: "A1:C6".into() },
+        cell: "E3".into(),
+        name: None,
+        spec: WorkbookPivotSpec { rows: vec!["지역".into()], values: vec![value("매출", WorkbookPivotFunction::Sum)], style: style.map(str::to_owned), ..Default::default() },
+        new_sheet: false,
+    }
+}
+
+/// The input of a cell of the worksheet at `sheet` (zero-based).
+fn input_on(artifact: &Artifact, sheet: usize, cell: &str) -> String {
+    match &artifact.body {
+        ArtifactBody::Workbook(sheets) => sheets[sheet].cells.get(cell).map(|c| c.input.clone()).unwrap_or_default(),
+        _ => panic!("not a workbook"),
+    }
+}
+
+fn sheet_names(artifact: &Artifact) -> Vec<String> {
+    match &artifact.body {
+        ArtifactBody::Workbook(sheets) => sheets.iter().map(|s| s.name.clone()).collect(),
+        _ => panic!("not a workbook"),
+    }
+}
+
+fn tables_on(artifact: &Artifact, sheet: usize) -> Vec<WorkbookPivotTable> {
+    match &artifact.body {
+        ArtifactBody::Workbook(sheets) => sheets[sheet].pivot_tables.clone(),
+        _ => panic!("not a workbook"),
+    }
+}
+
+/// The XML of the worksheet part at `index` (zero-based).
+fn sheet_xml(artifact: &Artifact, assets: &Assets, index: usize) -> String {
+    let package = package_of(artifact, assets);
+    let parts = sheet::parts(&package).unwrap();
+    String::from_utf8(package.part(&parts[index]).unwrap().to_vec()).unwrap()
 }
 
 #[test]
@@ -580,6 +628,177 @@ fn delete_clears_the_cells_and_removes_the_table_parts() {
 #[test]
 fn create_refuses_a_destination_that_already_has_content() {
     let assets = Assets::default();
-    let grid = typed(&sales(&assets), &assets, &[("F5", "x")]);
-    assert!(edit(&grid, &assets, region_sales("E3")).is_err());
+    for content in ["x", "=\"\""] {
+        let grid = typed(&sales(&assets), &assets, &[("F5", content)]);
+        assert!(edit(&grid, &assets, region_sales("E3")).is_err());
+    }
+}
+
+#[test]
+fn moving_a_pivot_source_is_refused_even_when_the_table_is_on_another_sheet() {
+    let assets = Assets::default();
+    let book = edit(&sales(&assets), &assets, by_region("A1:C6", "A3", true)).unwrap();
+    for op in [
+        OfficeEdit::InsertRows { row: 0, count: 1 },
+        OfficeEdit::DeleteColumns { column: 0, count: 1 },
+        OfficeEdit::InsertCells { range: "A2".into(), shift: InsertShift::Down },
+    ] {
+        let err = edit(&book, &assets, op).unwrap_err();
+        assert!(err.message.contains("pivot source"), "{}", err.message);
+    }
+    edit(&book, &assets, OfficeEdit::InsertRows { row: 20, count: 1 }).unwrap();
+}
+
+#[test]
+fn create_on_a_new_sheet_appends_the_sheet_and_puts_the_table_there() {
+    let assets = Assets::default();
+    let created = edit(&sales(&assets), &assets, by_region("A1:C6", "A3", true)).unwrap();
+    assert_eq!(sheet_names(&created).len(), 2);
+    assert_eq!(sheet_names(&created)[1], "Sheet2");
+    assert_eq!(input_on(&created, 1, "A3"), "행 레이블");
+    assert_eq!(input_on(&created, 1, "B3"), "합계 : 매출");
+    assert_eq!(input_on(&created, 1, "A4"), "부산");
+    assert_eq!(input_on(&created, 1, "B4"), "35");
+    assert_eq!(input_on(&created, 1, "B6"), "72");
+    assert_eq!(input_on(&created, 0, "E3"), "", "the source sheet gets no table cells");
+    assert!(tables_on(&created, 0).is_empty());
+    let on_new = tables_on(&created, 1);
+    assert_eq!(on_new.len(), 1);
+    assert_eq!((on_new[0].name.as_str(), on_new[0].range.as_str()), ("PivotTable1", "A3:B6"));
+    assert_eq!(on_new[0].source_sheet, sheet_names(&created)[0]);
+}
+
+#[test]
+fn a_new_sheet_name_is_the_first_free_number_after_the_sheet_count() {
+    assert_eq!(pivot::new_sheet_name(&["Sheet1".to_string()]), "Sheet2");
+    assert_eq!(pivot::new_sheet_name(&["Sheet1".to_string(), "Sheet3".to_string()]), "Sheet4");
+    assert_eq!(pivot::new_sheet_name(&["Sheet1".to_string(), "sheet2".to_string()]), "Sheet3");
+}
+
+#[test]
+fn a_table_on_another_sheet_does_not_block_the_same_cells() {
+    let assets = Assets::default();
+    let first = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();
+    let created = edit(&first, &assets, by_region("A1:C6", "E3", true)).unwrap();
+    assert_eq!(tables_on(&created, 0).len(), 1);
+    assert_eq!(tables_on(&created, 1).len(), 1);
+    assert_eq!(input_on(&created, 1, "E3"), "행 레이블");
+    assert!(edit(&first, &assets, by_region("A1:C6", "F4", false)).is_err(), "a table on the same sheet still blocks its cells");
+}
+
+#[test]
+fn a_source_change_refreshes_the_table_without_a_refresh_command() {
+    let assets = Assets::default();
+    let created = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();
+    let created = typed(&created, &assets, &[("I1", "=F6*2")]);
+    let changed = typed(&created, &assets, &[("C2", "100")]);
+    assert_eq!(input(&changed, "F5"), "127");
+    assert_eq!(input(&changed, "F6"), "162");
+    let xml = sheet_xml(&changed, &assets, 0);
+    let doc = sheet::document(xml.as_bytes()).unwrap();
+    let cell = doc.descendants().find(|n| n.attribute("r") == Some("I1")).unwrap();
+    assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some("324"));
+}
+
+#[test]
+fn a_change_on_the_source_sheet_refreshes_a_table_on_a_new_sheet() {
+    let assets = Assets::default();
+    let created = edit(&sales(&assets), &assets, by_region("A1:C6", "A3", true)).unwrap();
+    let changed = typed(&created, &assets, &[("C3", "50")]);
+    assert_eq!(input_on(&changed, 1, "B5"), "67");
+    assert_eq!(input_on(&changed, 1, "B6"), "102");
+}
+
+#[test]
+fn a_formula_source_refreshes_when_a_cell_it_reads_changes() {
+    let assets = Assets::default();
+    let book = typed(&book(&assets), &assets, &[("A1", "지역"), ("B1", "원가"), ("C1", "매출"), ("A2", "서울"), ("B2", "10"), ("C2", "=B2*2"), ("A3", "부산"), ("B3", "30"), ("C3", "=B3*2")]);
+    let created = edit(&book, &assets, by_region("A1:C3", "E3", false)).unwrap();
+    assert_eq!(input(&created, "F5"), "20");
+    let changed = typed(&created, &assets, &[("B2", "100")]);
+    assert_eq!(input(&changed, "F5"), "200");
+    assert_eq!(input(&changed, "F6"), "260");
+}
+
+#[test]
+fn an_edit_that_leaves_the_source_values_alone_does_not_rebuild_the_table() {
+    let assets = Assets::default();
+    let created = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();
+    let typed_into = typed(&created, &assets, &[("F5", "999")]);
+    assert_eq!(input(&typed_into, "F5"), "999");
+    let unrelated = typed(&typed_into, &assets, &[("H9", "memo")]);
+    assert_eq!(input(&unrelated, "F5"), "999");
+}
+
+#[test]
+fn a_source_that_no_longer_fits_the_table_is_reported_and_the_table_keeps_its_cells() {
+    let assets = Assets::default();
+    let created = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();
+    let prepared = WorkbookEngine.prepare_change(&created, &[Operation::SetText { node_id: "1!A1".into(), text: "구역".into() }], &ctx(&assets)).unwrap();
+    let codes: Vec<String> = prepared.diagnostics.iter().map(|d| d.code.clone()).collect();
+    assert!(codes.iter().any(|code| code == "PIVOT_REFRESH_FAILED"), "{codes:?}");
+    assert_eq!(input(&prepared.artifact, "A1"), "구역");
+    assert_eq!(input(&prepared.artifact, "F5"), "37");
+}
+
+#[test]
+fn a_new_table_keeps_the_existing_table_and_the_sheet_data_validation() {
+    let assets = Assets::default();
+    let rule = designllm_contracts::WorkbookValidation {
+        kind: designllm_contracts::WorkbookValidationKind::Whole { operator: "between".into(), formulas: vec!["1".into(), "10".into()] },
+        ignore_blank: true,
+        in_cell_dropdown: true,
+        input: None,
+        alert: None,
+    };
+    let validated = edit(&sales(&assets), &assets, OfficeEdit::SetDataValidation { range: "D2:D6".into(), rule }).unwrap();
+    let first = edit(&validated, &assets, region_sales("E3")).unwrap();
+    let second = edit(&first, &assets, by_region("A1:C6", "A3", true)).unwrap();
+    assert_eq!(tables_on(&second, 0).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["PivotTable1"]);
+    assert_eq!(tables_on(&second, 1)[0].name, "PivotTable2");
+    assert_eq!(input_on(&second, 0, "F5"), "37");
+    assert!(sheet_xml(&second, &assets, 0).contains("dataValidation"), "the validation of the source sheet survives");
+}
+
+#[test]
+fn a_table_that_would_grow_over_a_value_is_refused_and_nothing_is_written() {
+    let assets = Assets::default();
+    let created = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();
+    let blocked = typed(&created, &assets, &[("G4", "x")]);
+    let spec = WorkbookPivotSpec {
+        rows: vec!["지역".into()],
+        columns: vec!["제품".into()],
+        values: vec![value("매출", WorkbookPivotFunction::Sum)],
+        ..Default::default()
+    };
+    let error = edit(&blocked, &assets, OfficeEdit::PivotSetSpec { name: "PivotTable1".into(), spec }).unwrap_err();
+    assert!(error.message.contains("G4"), "{}", error.message);
+    assert_eq!(input(&blocked, "G4"), "x");
+    assert_eq!(input(&blocked, "E4"), "부산");
+}
+
+/// Bold, font colour and fill of a cell of the first sheet, the colours in upper case ("" when none).
+fn look_of_cell(artifact: &Artifact, cell: &str) -> (bool, String, String) {
+    match &artifact.body {
+        ArtifactBody::Workbook(sheets) => {
+            let found = sheets[0].cells.get(cell).expect("a styled cell");
+            (found.bold, found.color.clone().unwrap_or_default().to_ascii_uppercase(), found.fill.clone().unwrap_or_default().to_ascii_uppercase())
+        }
+        _ => panic!("not a workbook"),
+    }
+}
+
+#[test]
+fn a_built_in_style_writes_the_header_and_total_cells() {
+    let assets = Assets::default();
+    let light = edit(&sales(&assets), &assets, styled(None)).unwrap();
+    let (bold, colour, _) = look_of_cell(&light, "E3");
+    assert!(bold && colour.ends_with("4472C4"), "{bold} {colour}");
+    let medium = edit(&sales(&assets), &assets, styled(Some("PivotStyleMedium9"))).unwrap();
+    let (bold, colour, fill) = look_of_cell(&medium, "E3");
+    assert!(bold && colour.ends_with("FFFFFF") && fill.ends_with("4472C4"), "{bold} {colour} {fill}");
+    let (bold, _, fill) = look_of_cell(&medium, "F6");
+    assert!(bold && fill.ends_with("B4C7E7"), "{bold} {fill}");
+    let plain = edit(&sales(&assets), &assets, styled(Some("TableStyleLight1"))).unwrap();
+    assert!(!look_of_cell(&plain, "E3").0, "a name that is not a built-in pivot style writes no look");
 }

@@ -337,26 +337,32 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// An Excel 2010 data bar: a gradient from the bar colour (left) to a tint of it (right), 1 pt inside the cell at the top,
-    /// 1.8 pt above the bottom, and `fraction` of the cell width less 1 pt on each side. Excel's PDF bars (`icons` calibration)
-    /// have these insets and this gradient, with no border under the default settings.
+    /// A data bar and optional axis, inset to match the workbook's print layout.
     fn data_bar(&self, r: u32, c: u32, (l, t, right, b): (f64, f64, f64, f64), bar: &crate::conditional::DataBarMark, out: &mut Vec<Primitive>) {
         let k = self.scale;
-        let width = (right - l - 2.0 * k) * bar.fraction.clamp(0.0, 1.0);
-        if width <= 0.0 {
-            return;
+        let available = (right - l - 2.0 * k).max(0.0);
+        let start = l + k + available * bar.start.clamp(0.0, 1.0);
+        let width = available * bar.fraction.clamp(0.0, 1.0);
+        if width > 0.0 {
+            let mut prim = rect_shape(self.node(r, c, "databar"), (start, t + k, start + width, b - 1.8 * k), &bar.color);
+            if let Primitive::Shape { style, .. } = &mut prim {
+                if bar.gradient {
+                    style.gradient = Some(Gradient {
+                        angle_millideg: 90_000,
+                        stops: vec![
+                            GradientStop { pos_milli: 0, color: bar.color.clone() },
+                            GradientStop { pos_milli: 1000, color: tint_towards_white(&bar.color, 0.86) },
+                        ],
+                    });
+                }
+                if let Some(border) = &bar.border_color { style.stroke = border.clone(); style.stroke_width = emu(k); }
+            }
+            out.push(prim);
         }
-        let mut prim = rect_shape(self.node(r, c, "databar"), (l + k, t + k, l + k + width, b - 1.8 * k), &bar.color);
-        if let Primitive::Shape { style, .. } = &mut prim {
-            style.gradient = Some(Gradient {
-                angle_millideg: 90_000,
-                stops: vec![
-                    GradientStop { pos_milli: 0, color: bar.color.clone() },
-                    GradientStop { pos_milli: 1000, color: tint_towards_white(&bar.color, 0.86) },
-                ],
-            });
+        if let Some((position, color)) = &bar.axis {
+            let x = l + k + available * position.clamp(0.0, 1.0);
+            out.push(line_shape(self.node(r, c, "databar-axis"), (x, t + k), (x, b - 1.8 * k), k, color, None));
         }
-        out.push(prim);
     }
 
     /// An icon of an icon set, 12 pt square at the cell's left edge (1.56 pt in) and 1.38 pt below the middle of the cell.
@@ -383,7 +389,8 @@ impl Painter<'_, '_> {
     /// The interior gridlines of a tile: the line on the right of each cell and the line under it. The edges of the body are the
     /// frame (`frame`), and a line under overflowing text is not printed.
     fn grid_lines(&self, tb: &TileBox, out: &mut Vec<Primitive>) {
-        let width = HAIRLINE_PT * self.scale;
+        // The PDF grid has both a hairline and its ink band at 600 dpi.
+        let width = 2.0 * HAIRLINE_PT * self.scale;
         let shift = HAIRLINE_OFFSET_PT * self.scale;
         let (Some(&(last_row, _, _)), Some(&(last_col, _, _))) = (tb.rows.last(), tb.cols.last()) else { return };
         for &(r, _, _) in &tb.rows {
@@ -585,7 +592,10 @@ impl Painter<'_, '_> {
             // The inner padding here is the 0.48 pt border offset (not measured for wrapped text).
             let visible = |line_h: f64| ((b - t - 2.0 * GRID_ORIGIN_PT * self.scale) / line_h).ceil().max(1.0) as usize;
             // With the normal font the line height is known before wrapping, so the text is wrapped only as far as it shows.
-            let lines = wrap_lines(self.renderer, text, &style, emu(hi - lo), normal_h.map_or(usize::MAX, visible))?;
+            // Merged headers wrap inside the outer edges of the merged area.
+            let edges = if self.grid.merge_at(r, c).is_some() { 2.0 * GRID_ORIGIN_PT * self.scale } else { 0.0 };
+            let inner = (hi - lo - edges).max(0.0);
+            let lines = wrap_lines(self.renderer, text, &style, emu(inner), normal_h.map_or(usize::MAX, visible))?;
             let mut shaped_lines = Vec::with_capacity(lines.len());
             for line in &lines {
                 shaped_lines.push(shape(self.renderer, line, &style)?);
@@ -814,8 +824,17 @@ pub(crate) fn text_shape(
     baseline: f64,
     text: String,
     style: Style,
-    shaped: ShapedText,
+    mut shaped: ShapedText,
 ) -> Primitive {
+    // Measured 600 dpi PDF origins drift by about 0.2 pt per 1000 pt from the page origin.
+    let x = x * 1.0002 + 0.02;
+    let top = top + placement::DEVICE_PT / 2.0;
+    // In Arial 10 pt the printed run contracts by 0.4 pt per 1000 pt, visible across horizontal page breaks.
+    if style.font_family.eq_ignore_ascii_case("Arial") && style.font_size == emu(device_scaled(10.0, 1.0)) {
+        for glyph in &mut shaped.glyphs {
+            glyph.position.x = (glyph.position.x as f64 * 0.9996).round() as i64;
+        }
+    }
     Primitive::Text {
         node_id: node,
         bounds: Rect { x: emu(x), y: emu(top), width: emu(width), height: emu(height) },

@@ -12,6 +12,8 @@ designllm-quality.workspace = true
 designllm-package.workspace = true
 designllm-flow.workspace = true
 designllm-drawingml-chart = { path = "../../drawingml-chart" }
+# Preset shape geometry (`preset_shape`) for the shapes of a SmartArt's stored drawing (`diagram.rs`), as the PPTX engine draws them.
+designllm-render.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 # MIT OR Apache-2.0, MSRV 1.60. Read-only XML tree with byte ranges (feature `positions`, default).
@@ -19,7 +21,6 @@ roxmltree = "=0.21.2"
 unicode-segmentation.workspace = true
 
 [dev-dependencies]
-designllm-render.workspace = true
 # The core workspace drives `flow.styles` end to end in tests/flow_styles_core.rs. Core does not depend on DOCX.
 designllm-core.workspace = true
 # MIT, MSRV 1.88. Independent ZIP reader for tests (deflate only, zlib-rs backend).

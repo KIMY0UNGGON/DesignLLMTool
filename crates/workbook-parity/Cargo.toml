@@ -12,3 +12,11 @@ designllm-render.workspace = true
 designllm-xlsx.workspace = true
 designllm-workbook-render = { path = "../workbook-render" }
 serde_json.workspace = true
+
+# Test-only (tests/excel_print_axes.rs, tests/excel_cf_axes.rs): builds the input workbooks, reads the product's PDF text, page
+# count and images, and the chart XML of saved workbooks. All are workspace crates or versions already in the lock.
+[dev-dependencies]
+designllm-package.workspace = true
+designllm-sources.workspace = true
+lopdf = { version = "0.47", default-features = false }
+roxmltree = "0.21.2"

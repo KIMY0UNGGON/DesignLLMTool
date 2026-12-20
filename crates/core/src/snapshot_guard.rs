@@ -414,15 +414,21 @@ fn style(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "Style", &[
         "font_family", "east_asia_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
         "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
-        "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline",
+        "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline", "position",
+        "shaping",
     ])?;
     field(value, "shadows", path, |v, p| array(v, p, shadow))?;
-    field(value, "gradient", path, gradient)
+    field(value, "gradient", path, gradient)?;
+    field(value, "shaping", path, text_shaping)
+}
+
+fn text_shaping(value: &Value, path: &str) -> DltResult<()> {
+    keys(value, path, "TextShaping", &["kern_from", "standard_ligatures", "contextual_alternates", "historical_ligatures", "discretional_ligatures", "spacing", "east_asian_letter_spacing", "east_asian_digit_spacing", "word_fonts", "balanced_spaces"])
 }
 
 fn style_patch(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "StylePatch", &[
-        "font_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
+        "font_family", "east_asia_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
         "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
         "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline", "clear",
     ])?;
@@ -539,7 +545,7 @@ fn text_run(value: &Value, path: &str) -> DltResult<()> {
     field(value, "style", path, style)
 }
 fn paragraph_format(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "ParagraphFormat", &["align", "space_before", "space_after", "line_spacing", "indent", "page_break_before", "line_spacing_percent", "left_indent", "right_indent", "list"])?;
+    keys(value, path, "ParagraphFormat", &["align", "space_before", "space_after", "line_spacing", "indent", "page_break_before", "line_spacing_percent", "line_rule", "left_indent", "right_indent", "list"])?;
     field(value, "list", path, paragraph_list)
 }
 
@@ -561,7 +567,12 @@ fn cell_padding(value: &Value, path: &str) -> DltResult<()> {
 }
 
 fn worksheet(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "Worksheet", &["name", "sheet_kind", "visible", "very_hidden", "rows", "columns", "cells", "merges", "column_widths", "row_heights", "frozen_panes", "default_column_width", "default_row_height", "hidden_rows", "auto_filter", "page_setup", "normal_font_family", "normal_font_size", "conditional_formats", "data_validations", "tables", "drawings", "pivot_tables", "show_grid_lines", "show_headers", "zoom_scale", "split_panes", "cell_styles", "ignored_errors"])?;
+    keys(value, path, "Worksheet", &["name", "sheet_kind", "visible", "very_hidden", "rows", "columns", "cells", "notes", "threads", "merges", "column_widths", "row_heights", "frozen_panes", "default_column_width", "default_row_height", "hidden_rows", "auto_filter", "page_setup", "normal_font_family", "normal_font_size", "conditional_formats", "data_validations", "tables", "drawings", "pivot_tables", "show_grid_lines", "show_headers", "zoom_scale", "split_panes", "cell_styles", "ignored_errors"])?;
+    field(value, "notes", path, |v, p| map_values(v, p, |note, at| keys(note, at, "WorkbookNote", &["author", "text", "visible"])))?;
+    field(value, "threads", path, |v, p| map_values(v, p, |thread, at| {
+        keys(thread, at, "WorkbookThread", &["resolved", "messages"])?;
+        field(thread, "messages", at, |v, p| array(v, p, |message, at| keys(message, at, "WorkbookThreadMessage", &["id", "author", "text", "timestamp"])))
+    }))?;
     field(value, "split_panes", path, |v, p| keys(v, p, "WorkbookSplitPanes", &["x_split", "y_split", "top_left_cell", "active_pane", "view_top_left_cell"]))?;
     field(value, "cell_styles", path, |v, p| array(v, p, workbook_cell_style))?;
     field(value, "ignored_errors", path, |v, p| array(v, p, |item, at| keys(item, at, "WorkbookIgnoredError", &["sqref", "rules"])))?;
@@ -632,7 +643,7 @@ fn workbook_chart_spec(value: &Value, path: &str) -> DltResult<()> {
 }
 
 fn workbook_chart_series(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "WorkbookChartSeries", &["name_ref", "name", "values", "x_values", "color"])
+    keys(value, path, "WorkbookChartSeries", &["name_ref", "name", "values", "x_values", "color", "chart_type"])
 }
 
 fn conditional_format(value: &Value, path: &str) -> DltResult<()> {
@@ -647,6 +658,9 @@ fn cf_rule(value: &Value, path: &str) -> DltResult<()> {
 fn cf_kind(value: &Value, path: &str) -> DltResult<()> {
     match value.get("type").and_then(Value::as_str) {
         Some("data_bar") => {
+            field(value, "options", path, |options, at| keys(options, at, "WorkbookDataBarOptions", &[
+                "gradient", "border_color", "axis", "axis_color", "negative_fill_color", "negative_border_color",
+            ]))?;
             field(value, "min", path, cf_point)?;
             field(value, "max", path, cf_point)
         }
@@ -1476,7 +1490,7 @@ mod tests {
 
     fn complete_patch() -> Value {
         json!({
-            "font_family": null, "font_size": null, "color": null, "fill": null, "stroke": null, "stroke_width": null,
+            "font_family": null, "east_asia_family": null, "font_size": null, "color": null, "fill": null, "stroke": null, "stroke_width": null,
             "bold": null, "italic": null, "align": null, "corner_radius": null, "opacity_milli": null,
             "shadows": null, "gradient": null, "line_height_milli": null, "letter_spacing": null,
             "vertical_align": null, "font_weight": null, "stroke_dash": null, "stroke_cap": null,

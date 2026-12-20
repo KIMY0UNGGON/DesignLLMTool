@@ -71,7 +71,7 @@ fn skip_quoted(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Index of the parenthesis closing the one at `open`.
-fn closing(bytes: &[u8], open: usize) -> Option<usize> {
+pub(super) fn closing(bytes: &[u8], open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
     while i < bytes.len() {
@@ -95,7 +95,7 @@ fn closing(bytes: &[u8], open: usize) -> Option<usize> {
 }
 
 /// Argument spans between `from` and `to`, split at commas outside nested brackets and strings.
-fn arguments(bytes: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+pub(super) fn arguments(bytes: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
     if from == to {
         return Vec::new();
     }

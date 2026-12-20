@@ -207,6 +207,42 @@ pub(super) fn set_index(pkg: &mut Package, part: &str, range: ((i32, i32), (i32,
     })
 }
 
+/// Inherited format for a newly inserted, still-empty cell; the structural edit already checked its permission.
+pub(super) fn set_index_for_insert(pkg: &mut Package, part: &str, pos: (i32, i32), index: usize) -> DltResult<()> {
+    let document = sheet::document(pkg.part(part)?)?;
+    let address = format!("{}{}", number_to_column(pos.1).ok_or_else(|| invalid("invalid column"))?, pos.0);
+    if document.descendants().any(|node| node.has_tag_name((NS, "c")) && node.attribute("r") == Some(address.as_str())) {
+        return Err(invalid("inserted formatting would overwrite an existing cell"));
+    }
+    apply_with_inner(pkg, part, (pos, pos), true, |styles, _| {
+        record(doc(styles)?.root_element(), "cellXfs", index)?;
+        Ok(index)
+    })
+}
+
+/// Keeps a cell's previous protection while retaining the format written by a permitted pivot edit.
+pub(super) fn restore_pivot_protection(pkg: &mut Package, part: &str, pos: (i32, i32), previous: usize) -> DltResult<()> {
+    apply_with(pkg, part, (pos, pos), |styles, current| {
+        let (xf_id, applied, protection) = {
+            let d = doc(styles)?;
+            let old = record(d.root_element(), "cellXfs", previous)?;
+            let protection = child(old, "protection").map(|n| std::str::from_utf8(&styles[n.range()]).map(str::to_owned).map_err(invalid)).transpose()?;
+            (old.attribute("xfId").unwrap_or("0").to_owned(), old.attribute("applyProtection").map(str::to_owned), protection)
+        };
+        let mut work = styles.clone();
+        set_attr(&mut work, "cellXfs", current, "xfId", &xf_id)?;
+        if let Some(applied) = applied { set_attr(&mut work, "cellXfs", current, "applyProtection", &applied)?; }
+        else {
+            let range = record(doc(&work)?.root_element(), "cellXfs", current)?.range();
+            if let Some(edit) = crate::filter::remove_attribute(&work, &range, "applyProtection")? { work = xml::apply(&work, vec![edit])?; }
+        }
+        change_child(&mut work, "cellXfs", current, "protection", protection.as_deref())?;
+        let restored = append_record(styles, &work, "cellXfs", current)?;
+        if !crate::protect::same_style_protection(styles, previous, restored)? { return Err(invalid("could not preserve pivot cell protection")); }
+        Ok(restored)
+    })
+}
+
 /// Line styles Excel treats as heavier than thin.
 fn heavy(style: &str) -> bool {
     matches!(style, "medium" | "mediumDashed" | "mediumDashDot" | "mediumDashDotDot" | "slantDashDot" | "thick" | "double")
@@ -414,6 +450,27 @@ fn number_format_id(styles: &mut Vec<u8>, code: &str) -> DltResult<i32> {
     Ok(id)
 }
 
+pub(super) fn ensure_number_format(pkg: &mut Package, code: &str) -> DltResult<i32> {
+    let mut styles = pkg.part(STYLES)?.to_vec();
+    let id = number_format_id(&mut styles, code)?;
+    pkg.set_part(STYLES, styles)?;
+    Ok(id)
+}
+
+pub(super) fn number_format_code(styles: &[u8], id: i32) -> DltResult<String> {
+    if !styles.is_empty() {
+        let d = doc(styles)?;
+        if let Some(code) = d.descendants().find(|n| n.has_tag_name((NS, "numFmt")) && n.attribute("numFmtId").and_then(|v| v.parse::<i32>().ok()) == Some(id)).and_then(|n| n.attribute("formatCode")) {
+            return Ok(code.to_owned());
+        }
+    }
+    if id < 0 || id >= 164 { return Err(invalid(format!("missing pivot number format {id}"))); }
+    if let Some(code) = crate::builtin_formats::builtin_code(id as u32) { return Ok(code.to_owned()); }
+    let code = ironcalc::base::number_format::get_num_fmt(id, &[]);
+    if id != 0 && code.eq_ignore_ascii_case("general") { return Err(invalid(format!("unsupported pivot number format {id}"))); }
+    Ok(code)
+}
+
 /// Removes the merges that lie inside `range`: Excel's Clear All unmerges the cells it clears.
 pub(super) fn unmerge_inside(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32))) -> DltResult<()> {
     let bytes = pkg.part(part)?.to_vec();
@@ -442,7 +499,11 @@ pub(super) fn unmerge_inside(pkg: &mut Package, part: &str, range: ((i32, i32), 
     pkg.set_part(part, xml::apply_checked(&bytes, edits)?)
 }
 
-pub(super) fn apply_with(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32)), mut make_xf: impl FnMut(&mut Vec<u8>, usize) -> DltResult<usize>) -> DltResult<()> {
+pub(super) fn apply_with(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32)), make_xf: impl FnMut(&mut Vec<u8>, usize) -> DltResult<usize>) -> DltResult<()> {
+    apply_with_inner(pkg, part, range, false, make_xf)
+}
+
+fn apply_with_inner(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32)), inserted: bool, mut make_xf: impl FnMut(&mut Vec<u8>, usize) -> DltResult<usize>) -> DltResult<()> {
     if !pkg.has_part(STYLES) {
         let rels_part = opc::rels_part_for("xl/workbook.xml");
         let rels = opc::parse_rels(pkg.part(&rels_part)?)?;
@@ -475,11 +536,13 @@ pub(super) fn apply_with(pkg: &mut Package, part: &str, range: ((i32, i32), (i32
     ensure_collections(&mut styles)?;
     let mut sheet = pkg.part(part)?.to_vec();
     let mut cache = BTreeMap::new();
+    let mut checked_protection = BTreeSet::new();
     for row in range.0.0..=range.1.0 {
         for col in range.0.1..=range.1.1 {
             let address = format!("{}{row}", number_to_column(col).ok_or_else(|| invalid("invalid column"))?);
             let d = doc(&sheet)?; let root = d.root_element();
-            if child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
+            let protected = child(root, "sheetProtection").is_some();
+            if !inserted && !crate::protect::allows(root, "formatCells") { return Err(DltError::unsupported("worksheet is protected")); }
             let data = child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
             let mut found_row = None; let mut next_row = None;
             for n in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
@@ -495,8 +558,9 @@ pub(super) fn apply_with(pkg: &mut Package, part: &str, range: ((i32, i32), (i32
                     if c == col { found = Some(n); break; } if c > col { next = Some(n.range().start); break; }
                 }
             }
-            let old = found.map(|n| attr_index(n, "s")).transpose()?.unwrap_or(0);
+            let old = crate::protect::effective_style(root, found_row, found, col)?;
             let new = if let Some(id) = cache.get(&old) { *id } else { let id = make_xf(&mut styles, old)?; cache.insert(old, id); id };
+            if protected && !inserted && checked_protection.insert(old) && !crate::protect::same_style_protection(&styles, old, new)? { return Err(DltError::unsupported("cell protection cannot be changed on a protected worksheet")); }
             let edit = if let Some(cell) = found { xml::set_attribute(&sheet, &cell.range(), "s", &new.to_string())? }
             else if let Some(r) = found_row { xml::insert_child(&sheet, &r.range(), next, &format!("<c xmlns=\"{NS}\" r=\"{address}\" s=\"{new}\"/>"))? }
             else { xml::insert_child(&sheet, &data.range(), next_row, &format!("<row xmlns=\"{NS}\" r=\"{row}\"><c r=\"{address}\" s=\"{new}\"/></row>"))? };

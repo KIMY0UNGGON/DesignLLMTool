@@ -9,11 +9,14 @@
 //!   Editability::Objects), `svg-outline` (one page, glyph paths, `text_outlined`,
 //!   Editability::Vector), `pdf` (all pages, embedded subset fonts, Editability::Vector).
 //! - Queries take page EMU; core validates snapshot ids and view transforms first.
+mod clip;
 pub mod content_icons;
 mod effects;
 mod encode;
 mod fonts;
 mod icon;
+mod math;
+mod outline;
 mod paint;
 mod pdf;
 mod query;
@@ -66,6 +69,7 @@ pub fn bundled_font_directory() -> DltResult<PathBuf> {
         })
 }
 pub use shape::mul_div_round;
+pub use shape::balance_neighbor;
 
 /// Formats accepted by [`RenderProvider::encode`].
 pub const FORMATS: &[&str] = &["png", "svg", "svg-outline", "pdf"];
@@ -78,7 +82,7 @@ pub struct RendererOptions {
 impl Default for RendererOptions { fn default() -> Self { Self { system_fonts: true } } }
 
 /// Shaping inputs: text, family, east-asia family, size, weight, italic, letter spacing, line height.
-type ShapeKey = (String, String, Option<String>, i64, u16, bool, Option<i64>, Option<u32>);
+type ShapeKey = (String, String, Option<String>, i64, u16, bool, Option<i64>, Option<u32>, Option<TextShaping>);
 const SHAPE_CACHE_LIMIT: usize = 50_000;
 
 pub(crate) fn requested_font_weight(style: &Style) -> u16 {
@@ -193,6 +197,7 @@ impl RenderProvider for Renderer {
             style.italic,
             style.letter_spacing,
             style.line_height_milli,
+            style.shaping,
         );
         if let Some(hit) = self.cache.lock().ok().and_then(|c| c.get(&key).cloned()) { return Ok(hit); }
         let shaped = shape::shape(&self.book, text, style)?;
@@ -223,6 +228,16 @@ impl RenderProvider for Renderer {
     fn caret_rect(&self, page: &RenderPage, position: &TextPosition) -> DltResult<Rect> { query::caret_rect(page, position) }
 
     fn selection_rects(&self, page: &RenderPage, range: &TextRange) -> DltResult<Vec<Rect>> { query::selection_rects(page, range) }
+
+    fn math_font(&self, style: &Style) -> Option<MathFont> { math::math_font(&self.book, style) }
+
+    fn ink_extent(&self, shaped: &ShapedText, style: &Style) -> Option<(i64, i64)> { math::ink_extent(&self.book, shaped, style) }
+
+    fn math_variant(&self, text: &str, style: &Style, min_height: i64) -> Option<ShapedText> {
+        math::variant(&self.book, self.shape_text(text, style).ok()?, style, min_height)
+    }
+
+    fn glyph_outlines(&self, shaped: &ShapedText, style: &Style) -> Option<Vec<PathCommand>> { outline::glyph_outlines(&self.book, shaped, style) }
 }
 
 /// Text primitive for one shaped line at a baseline origin (page EMU).
@@ -266,7 +281,7 @@ pub fn png_from_rgba(width: u32, height: u32, rgba: &[u8]) -> DltResult<Vec<u8>>
 
 #[cfg(test)]
 mod turn_tests {
-    use designllm_contracts::{AssetRef, AssetStore, DltError, DltResult, FillRule, NodeTransform, PathCommand, PathSpec, Primitive, Rect, RenderPage, RenderProfile, RenderScene, Shadow, Size, Style, EMU_PER_INCH};
+    use designllm_contracts::{AssetRef, AssetStore, DltError, DltResult, FillRule, NodeTransform, PathCommand, PathSpec, Primitive, Rect, RenderPage, RenderProfile, RenderScene, Shadow, Size, Style, TextShaping, EMU_PER_INCH, EMU_PER_PT, RenderProvider};
 
     use crate::{decode_image, Renderer};
 
@@ -288,6 +303,7 @@ mod turn_tests {
             id: "p".into(), page_index: 0, size: Size { width: 4 * inch, height: 4 * inch },
             primitives: vec![Primitive::Shape { node_id: "n".into(), bounds, shape: "rect".into(), style }],
             source_map: vec![], node_transforms,
+            node_clips: Vec::new(),
         };
         RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(), links: vec![] }
     }
@@ -314,6 +330,7 @@ mod turn_tests {
             id: "p".into(), page_index: 0, size: Size { width: 4 * inch, height: 4 * inch },
             primitives: vec![Primitive::Path { node_id: "n".into(), bounds, path, style }],
             source_map: vec![], node_transforms,
+            node_clips: Vec::new(),
         };
         RenderScene { pages: vec![page], font_fingerprint: String::new(), diagnostics: vec![], metadata: Default::default(), links: vec![] }
     }
@@ -328,6 +345,134 @@ mod turn_tests {
     fn renderer() -> Renderer {
         let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         Renderer::bundled_only(&fonts).expect("bundled fonts")
+    }
+
+    /// A format's own shaping (`Style::shaping`, DOCX) leaves out OpenType kerning and the default ligatures and contextual
+    /// alternates: Pretendard has GPOS kerning and no legacy `kern` table, so its pairs then take their plain advances, kerned or
+    /// not (each glyph's width rounds to whole EMU, hence one EMU a glyph).
+    #[test]
+    fn a_format_shaping_leaves_out_opentype_kerning() {
+        let renderer = renderer();
+        let plain = Style { font_size: 24 * EMU_PER_PT, ..Style::default() };
+        let word = |shaping: TextShaping| Style { shaping: Some(shaping), ..plain.clone() };
+        let width = |text: &str, style: &Style| renderer.shape_text(text, style).unwrap().size.width;
+        let sum = |text: &str, style: &Style| text.chars().map(|c| width(&c.to_string(), style)).sum::<i64>();
+        let pairs = "AVAWTo";
+        assert!(width(pairs, &plain) < sum(pairs, &plain), "OpenType kerning by default");
+        let kerned = word(TextShaping { kern_from: Some(0), ..TextShaping::default() });
+        let near = |a: i64, b: i64| (a - b).abs() <= pairs.len() as i64;
+        assert!(near(width(pairs, &kerned), sum(pairs, &kerned)), "no legacy kern table: no kerning");
+        assert!(near(width(pairs, &word(TextShaping::default())), sum(pairs, &plain)), "no kerning");
+    }
+
+    /// Glyph ids above 32767 reached through a cmap format 4 `idRangeOffset` (the Han ideographs of Batang: U+4E00 is glyph 34704)
+    /// are found, so Han in a Batang run is drawn in Batang (third_party/ttf-parser/FORK.md, record 227). Needs Batang installed.
+    #[test]
+    fn han_glyphs_above_32767_are_found() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = Renderer::new(&fonts).unwrap();
+        let style = Style { font_family: "Batang".into(), font_size: 12 * EMU_PER_PT, ..Style::default() };
+        let hangul = renderer.shape_text("가", &style).unwrap();
+        if !hangul.fonts_used.iter().any(|f| f.family == "Batang") {
+            return;
+        }
+        let han = renderer.shape_text("一漢", &style).unwrap();
+        assert_eq!(han.fonts_used.iter().map(|f| f.family.as_str()).collect::<Vec<_>>(), ["Batang"], "Han in Batang");
+        assert!(han.missing_glyphs.is_empty());
+        assert_eq!(han.glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>(), [34704, 35904]);
+    }
+
+    /// Word's substitutes for the characters of a DOCX run its font lacks (docs/office/word-font-model.md §4.3).
+    #[test]
+    fn word_substitutes_follow_the_script() {
+        let of = crate::shape::word_fallbacks;
+        assert_eq!(of("가"), ["Batang"]);
+        assert_eq!(of("漢"), ["Batang"]);
+        assert_eq!(of("か"), ["Batang"]);
+        assert_eq!(of("ｱ"), ["Batang", "MS Gothic"]);
+        assert_eq!(of("A"), ["Cambria"]);
+        assert_eq!(of("ά"), ["Cambria"]);
+        assert_eq!(of("Ж"), ["Cambria"]);
+        assert_eq!(of("ภ"), ["Leelawadee UI"]);
+        assert_eq!(of("हि"), ["Nirmala UI"]);
+        assert_eq!(of("★"), ["Segoe UI Symbol", "Segoe UI Emoji"]);
+        assert_eq!(of("✓"), ["Segoe UI Symbol", "Segoe UI Emoji"]);
+        assert_eq!(of("☎"), ["Segoe UI Emoji", "Segoe UI Symbol"], "an emoji character");
+    }
+
+    /// A DOCX run (`TextShaping::word_fonts`) of a font that is not installed is drawn in Cambria, its Hangul in Batang, and a font
+    /// with a Hangul name all in Batang; other runs keep the renderer's fallbacks (word-font-model.md §4.2). Needs Cambria and Batang.
+    #[test]
+    fn word_runs_of_missing_fonts_take_word_substitutes() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = Renderer::new(&fonts).unwrap();
+        let style = |family: &str, word_fonts: bool| Style {
+            font_family: family.into(),
+            font_size: 12 * EMU_PER_PT,
+            shaping: word_fonts.then(|| TextShaping { word_fonts, ..TextShaping::default() }),
+            ..Style::default()
+        };
+        let faces = |text: &str, style: &Style| renderer.shape_text(text, style).unwrap().fonts_used.iter().map(|f| f.family.clone()).collect::<Vec<_>>();
+        if faces("A", &style("Cambria", false)) != ["Cambria"] || faces("가", &style("Batang", false)) != ["Batang"] {
+            return;
+        }
+        assert_eq!(faces("Ab 가", &style("Zq Missing Face", true)), ["Cambria", "Batang"]);
+        assert_eq!(faces("Ab 가", &style("Zq 없는글꼴", true)), ["Batang"]);
+        assert_eq!(faces("Ab", &style("Zq Missing Face", false)), [crate::BUNDLED_FAMILY], "the renderer's own fallback");
+    }
+
+    /// Word's line of a face claiming an East Asian code page (docs/office/word-ealine-model.md §4.1): 1.3 times its Windows height,
+    /// rounded up in font units, with half the added space under the baseline. The bundled Pretendard claims the Korean code pages
+    /// and is 1949 + 494 units of 2048 high: 3176 units, 494 + 733/2 under the baseline. It counts when the run names it or it draws
+    /// East Asian characters, not when it stands in for a missing Latin font.
+    #[test]
+    fn east_asian_faces_report_word_line() {
+        let renderer = renderer();
+        let size = 10 * EMU_PER_PT;
+        let line = crate::mul_div_round(size, 3176, 2048);
+        let depth = crate::mul_div_round(size, 2 * 494 + 733, 2 * 2048);
+        let shape = |text: &str, family: &str, east: Option<&str>| {
+            let style = Style { font_family: family.into(), east_asia_family: east.map(Into::into), font_size: size, ..Style::default() };
+            let shaped = renderer.shape_text(text, &style).unwrap();
+            (shaped.east_asian_line, shaped.east_asian_depth)
+        };
+        assert_eq!(shape("Line", "Pretendard", None), (line, depth), "the run's own face");
+        assert_eq!(shape("", "Pretendard", None), (line, depth), "an empty run");
+        assert_eq!(shape("Line", "Times New Roman", None), (0, 0), "a fallback for a missing Latin font");
+        assert_eq!(shape("Line 가", "Times New Roman", None), (line, depth), "a fallback drawing Hangul");
+        assert_eq!(shape("Line", "Times New Roman", Some("Pretendard")), (0, 0), "the East Asian face of a Latin line");
+        assert_eq!(shape("가나", "Times New Roman", Some("Pretendard")), (line, depth), "the East Asian face drawing Hangul");
+        let own = renderer.shape_text("Line", &Style { font_family: "Pretendard".into(), font_size: size, ..Style::default() }).unwrap();
+        assert!(own.size.height < line, "the renderer's own line is unchanged: {} EMU", own.size.height);
+    }
+
+    /// Word's East Asian-Latin space (docs/office/word-autospace-model.md §4.1-§4.2): after the left grapheme of a Hangul-letter or
+    /// Hangul-digit pair, half the average width of its face. Pretendard has Hangul, so it counts half an em: a quarter of the size.
+    /// None next to punctuation or a space, and none for a pair whose switch is off.
+    #[test]
+    fn east_asian_text_is_spaced_from_latin_letters_and_digits() {
+        let renderer = renderer();
+        let size = 24 * EMU_PER_PT;
+        let style = |letters: bool, digits: bool| Style {
+            font_size: size,
+            shaping: Some(TextShaping { east_asian_letter_spacing: letters, east_asian_digit_spacing: digits, ..TextShaping::default() }),
+            ..Style::default()
+        };
+        let width = |text: &str, style: &Style| renderer.shape_text(text, style).unwrap().size.width;
+        let sum = |text: &str, style: &Style| text.chars().map(|c| width(&c.to_string(), style)).sum::<i64>();
+        let gap = |text: &str, style: &Style| width(text, style) - sum(text, style);
+        let on = style(true, true);
+        let near = |a: i64, b: i64| (a - b).abs() <= 3;
+        assert!(near(gap("가A", &on), size / 4) && near(gap("A가", &on), size / 4), "{} {}", gap("가A", &on), gap("A가", &on));
+        assert!(near(gap("가1", &on), size / 4) && near(gap("1가", &on), size / 4));
+        assert!(near(gap("가A가", &on), size / 2), "both pairs");
+        for text in ["가(", ")가", "가.", "가 A", "가나", "AB", "A1"] {
+            assert!(near(gap(text, &on), 0), "{text}: {}", gap(text, &on));
+        }
+        assert!(near(gap("가A", &style(false, true)), 0) && near(gap("가1", &style(false, true)), size / 4), "letters off");
+        assert!(near(gap("가1", &style(true, false)), 0) && near(gap("가A", &style(true, false)), size / 4), "digits off");
+        let shaped = renderer.shape_text("가A", &on).unwrap();
+        assert!(near(shaped.caret_x[1], width("가", &on) + size / 4), "the space follows the left grapheme: caret {:?}", shaped.caret_x);
     }
 
     #[test]

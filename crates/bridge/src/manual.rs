@@ -43,7 +43,7 @@ pub const OPERATION_INTENTS: &[(&str, &[&str])] = &[
     (
         "design",
         &[
-            "set_style", "set_text_style_range", "set_named_style", "set_geometry", "set_paragraph_format",
+            "set_style", "set_text_style_range", "set_named_style", "set_paragraph_style", "set_borders_shading", "set_geometry", "set_paragraph_format", "join_list", "apply_list_template", "list_indent",
             "set_page_setup", "set_table_dimensions", "set_canvas_table_column_widths", "arrange_panels", "set_layout", "set_axis_ticks",
             "put_token", "remove_token", "set_token_mode", "bind_token", "unbind_token",
             "set_variant_style", "set_page_size", "set_node_appearance", "set_node_transform", "set_figure_image_transform",
@@ -53,7 +53,7 @@ pub const OPERATION_INTENTS: &[(&str, &[&str])] = &[
     (
         "content",
         &[
-            "replace_text", "set_text", "add_node", "remove_node", "insert_flow_block", "insert_page", "remove_page", "duplicate_page",
+            "replace_text", "update_fields", "set_story_text", "insert_section_break", "insert_footnote", "insert_endnote", "insert_bookmark", "insert_cross_reference", "insert_caption", "insert_text_box", "set_watermark", "insert_shape", "set_endnote_position", "set_page_borders", "set_page_color", "set_track_changes", "insert_comment", "remove_comment", "insert_table_of_contents", "insert_hyperlink", "resolve_all_revisions", "set_text", "add_node", "remove_node", "insert_flow_block", "split_paragraph", "merge_paragraphs", "copy_text", "insert_page", "remove_page", "duplicate_page",
             "reorder_pages", "set_page_notes", "connect_diagram", "add_diagram_node", "add_panel", "remove_panel",
             "reorder_panels", "set_caption", "put_evidence", "set_axis_label", "set_panel_label", "update_figure_link",
             "set_interaction", "set_interactions", "set_canvas_table_structure", "replace_web_source", "mapped_web_edit", "move_node", "set_z_order", "set_node_info", "set_node_list", "set_node_path", "rename_page",
@@ -103,7 +103,7 @@ const INDEX: Page = Page {
         "To take back one change batch by its change_id (the request_id of that change), use history_undo_change. history_undo reverts the most recent one.",
         "Before you use a v1.2 field or operation, read the refusals page, and use artifact_validate to see what this engine supports.",
         "Sizes are EMU: 1 px = 9525, 1 mm = 36000, 1 in = 914400, 1 pt = 12700. See the presets page.",
-        "Check the result with render_get (a PNG of one page), then finish with artifact_export or artifact_save. WebCode, XLSX and XLSM have no pages and refuse render_get: check them with artifact_validate and the edited source or cells (artifact_inspect with node_ids).",
+        "Check the result with render_get (a PNG of one page), then finish with artifact_export or artifact_save. Check WebCode source and workbook cells with artifact_validate and artifact_inspect. WebCode has no pages. XLSX and XLSM require printable content for render_get.",
         "asset_lookup returns the metadata of an asset by its sha256. asset_read reads its bytes in verified chunks and returns images as image content.",
     ],
     examples: &[("workspace_list", "{}")],
@@ -144,7 +144,7 @@ const INTENTS: Page = Page {
         "changes_apply lists the common Canvas and Slides operations with their fields and the others by name only; call operation_schema(ops=[...]) for the fields of those before sending one.",
         "edit_office_object takes design intent for cell_format, cell_indent, cell_underline, column_width and row_height; data intent for chart_value; and content intent for table_text, merge, split and run_macro.",
         "Table edits that write cells also need content intent: create_table with header true, resize_table, rename_table, set_table_calculated_column, set_table_totals_row, set_table_total, convert_table_to_range, set_table_header_row, and set_table_filter_button with visible true. The workbook-edit page gives each table action's intents.",
-        "For a workbook, edit_office_object with design intent takes insert_chart (data: the A1 range whose first row names the series and first column holds the categories when they are text; place: the A1 range to draw the chart over; chart_type: column_clustered, column_stacked, bar_clustered, bar_stacked, line, area, area_stacked, pie, doughnut or scatter), edit_chart (index, spec: the chart spec fields), set_chart_data (index, data: an A1 range), set_drawing_anchor (index, from, to) and delete_drawing (index). index is the drawing's zero-based position among the sheet's drawings.",
+        "For a workbook, edit_office_object with design intent takes insert_chart (data: the A1 range whose first row names the series and first column holds the categories when they are text; place: the A1 range to draw the chart over; chart_type: column_clustered, column_stacked, bar_clustered, bar_stacked, line, area, area_stacked, pie, doughnut or scatter), edit_chart (index, spec: the chart spec fields; a series chart_type of column_clustered, line or area makes a combination chart), set_chart_data (index, data: an A1 range), set_drawing_anchor (index, from, to), delete_drawing (index) and insert_chart_sheet (data, chart_type, optional name, adds a sheet at the end and also requires content intent). index is the drawing's zero-based position among the sheet's drawings.",
         "allowed_intents is a set of design, content and data. A change set is refused when one of its operations needs an intent that is not in the set.",
         "For jobs, the job's allowed_intents limit what its agent may change.",
         "Canvas set_canvas_table_structure is a content operation that replaces one table's ordered row and cell ids. AddNode or RemoveNode operations for changed cells must be in the same ChangeSet; one ChangeSet may replace each table only once. This build supports equal-width columns without merged cells. Engines without Canvas table support refuse this operation.",
@@ -731,20 +731,23 @@ fn slides_example_text() -> String {
 }
 
 const WORKBOOK_EDIT: Page = Page {
-    slug: "workbook-edit", title: "Edit a workbook", description: "Edit cells in an XLSX workbook and keep its formatting.", task: true,
-    tools: &["artifact_create", "artifact_open", "artifact_inspect", "operation_schema", "changes_validate", "changes_apply", "artifact_validate", "artifact_save"],
+    slug: "workbook-edit", title: "Edit a workbook", description: "Edit XLSX or XLSM cells and keep their formatting.", task: true,
+    tools: &["artifact_create", "artifact_open", "artifact_inspect", "operation_schema", "changes_validate", "changes_apply", "artifact_validate", "render_get", "artifact_save"],
     steps: &[
         "changes_apply lists edit_office_object by name only: call operation_schema(ops=[\"edit_office_object\"]) once for its actions and fields before the first one.",
-        "Check an edit with artifact_validate and by reading the edited cells back with artifact_inspect (node_ids such as 1!B3). A workbook has no page layout, so render_get is refused with UNSUPPORTED_OPERATION. To check the saved file, open the saved copy and read the same cells; save an XLSM workbook as .xlsm.",
+        "Check an edit with artifact_validate and by reading the edited cells back with artifact_inspect (node_ids such as 1!B3). Use render_get for a print preview only when the workbook has printable content. An empty workbook returns UNSUPPORTED_OPERATION. To check the saved file, open the saved copy and read the same cells; save an XLSM workbook as .xlsm.",
         "For an XLSM workbook, artifact_inspect with office_objects=true lists public no-argument Subs in standard VBA modules. Use edit_office_object with the module object_id and edit {action: run_macro, procedure, sheet} (zero-based worksheet; content intent). The in-process VBA interpreter supports workbook ranges, cell values, formulas and local VBA control flow. Save as XLSM to retain the native VBA project. Opening alone does not execute a macro.",
         "Create kind xlsx or open a .xlsx file. Inspect the workbook for sheet names, cell inputs and displayed results.",
+        "For cell annotations, use content intent and the one-based sheet object_id. set_cell_note takes cell, author and text. delete_cell_note takes cell. threaded_comment takes cell and change. Set change.kind to create or reply with author and text, edit with id and text, delete with id, or resolve with resolved. Read the cell with artifact_inspect for note, thread and message IDs.",
+        "Use content and data intents for pivot edits. Call pivot_create with source (zero-based sheet and A1 range), destination cell and spec. Set new_sheet to true for a separate worksheet. Check pivot results after editing the source. PIVOT_REFRESH_FAILED means the previous table was kept.",
+        "Use content and design intents for insert_chart_sheet with data, chart_type and an optional name. In edit_chart use the series chart_type to combine column_clustered, line and area on one pair of axes. Use a sheet-qualified range with set_chart_data on a chart sheet.",
         "Use set_text with node_id <one-based sheet number>!<A1 address>, such as 1!B3. A leading = enters a formula. A leading apostrophe forces literal text. Apply with changes_apply against the inspected revision with content intent.",
         "Use edit_office_object with design intent, object_id as the one-based sheet number, and edit {action: cell_format, range: A1:B2, number_format: 0.00, wrap_text: true}. Omit either format field to preserve it. Indent with {action: cell_indent, range, delta} (each delta adds levels; the result stays within 0 to 250) and underline with {action: cell_underline, range, kind: none, single or double}; both use design intent. Column widths and row heights use column_width and row_height with zero-based indices.",
         "Format cells with set_style: node_ids accepts one-based sheet and cell or range addresses such as 1!B2 and 1!B2:D7 (up to 100000 cells per range). Set bold, italic, underline, strikethrough, font_family, font_size (EMU; 12700 per point), color, fill, align, vertical_align, stroke or stroke_width in patch; use clear to reset fields. Use design intent.",
         "Set a column width or row height with edit_office_object and the one-based sheet object_id: {action: column_width, column, width} or {action: row_height, row, height}. Indices are zero-based; width is in Excel character units and height in points. Use design intent.",
         "Freeze rows and columns with edit_office_object, design intent, the one-based sheet object_id, and {action: freeze_panes, row, column}. Indices are zero-based; use 0, 0 to unfreeze.",
         "Filter rows with edit_office_object, data intent, the one-based sheet object_id, and {action: set_auto_filter, range, enabled}; range includes the header row. Add a criterion with {action: apply_filter, range, column, criteria}; column is zero-based and absolute (B is 1). criteria is {kind: custom, first: {operator, value}, second: null or {operator, value}, and: false} (operators such as equal, not_equal, greater_than, less_than, begins_with, contains, not_contains), {kind: values, values: [...], blanks: false}, {kind: top10, top: true, percent: false, value}, or {kind: average, above: true}. Remove one column's criterion with {action: clear_filter, range, column}, or all with {action: clear_filter, range}; {action: reapply_filter, range} evaluates the criteria again. Filtered rows are hidden, and SUBTOTAL skips them. Use data intent.",
-        "Format and view the workbook with edit_office_object and the one-based sheet object_id. Formats: {action: paint_formats, source, from, to} copies the formats of range from on the one-based sheet number source onto range to (design intent). {action: apply_cell_style, range, name}, {action: add_cell_style, name, patch}, {action: edit_cell_style, name, patch}, {action: delete_cell_style, name} and {action: rename_cell_style, name, new_name} use cell styles (design intent); patch takes font_name, font_size, bold, italic, font_color, fill, number_format, halign, wrap, border_color (a thin box in that colour, none for no border), locked and hidden (protection), and includes (booleans number, font, alignment, border, fill and protection, all on by default; a style applies only the groups it includes, and an edit reaches styled cells only for the groups it includes); omitted patch fields are not changed. Sheet view: {action: set_sheet_view, show_grid_lines, show_headers, zoom_scale} (design intent; zoom_scale in percent; omitted fields are not changed) and {action: set_window_split, row, column, x, y, view_row, view_column, active} (design intent; x and y are the split positions in twips, 0 means no split on that axis; row and column are the zero-based top-left cells of the bottom and right panes, which may be scrolled past the split and must be 0 on an axis whose x or y is 0; view_row and view_column are the window's top-left cell; 0, 0 removes the split; the active cell is in the bottom pane when its row is at or below row, and in the right pane when its column is at or right of column; optional selections {top_right, bottom_left, bottom_right} are A1 addresses of each pane's active cell, and a pane without one keeps its existing selection). Tables: {action: create_table, range, header, name, style} (data intent; content intent too when header is true; name is optional), {action: resize_table, name, range} (data intent and content intent) and {action: rename_table, name, new_name} (data intent and content intent), {action: set_table_calculated_column, name, column, formula} (data intent and content intent; column is the zero-based table column, and formula is the formula as the file stores it without the leading equals sign, for example Table1[[#This Row],[Sales]]*2; every data cell of the column takes it, and a resize fills the rows the table gains with it), {action: set_table_style, name, style, show_first_column, show_last_column, show_row_stripes, show_column_stripes} (design intent), {action: set_table_totals_row, name, visible} (design intent and content intent), {action: set_table_total, name, column, function} (data intent and content intent; function is none, average, count, count_numbers, max, min, std_dev, sum or var). {action: convert_table_to_range, name} (data intent and content intent) converts the table to a plain range: values and formats stay, structured references become absolute A1 references, and the table style is kept as direct formats. {action: set_table_header_row, name, visible} (design intent and content intent) shows or hides the header row; the column names stay. {action: set_table_filter_button, name, visible} (design intent; content intent too when visible is true) shows or hides the filter buttons; showing them with the header row off also shows the header row, and hiding them removes the filter criteria and shows the rows they hid. Find and replace: {action: replace_text, range, find, replace, options} (content intent; without range the whole sheet is searched; options takes match_case, entire_cell, look_in as formulas or values, and search as by_rows or by_columns).",
+        "Format and view the workbook with edit_office_object and the one-based sheet object_id. Formats: {action: paint_formats, source, from, to} copies the formats of range from on the one-based sheet number source onto range to (design intent). {action: apply_cell_style, range, name}, {action: add_cell_style, name, patch}, {action: edit_cell_style, name, patch}, {action: delete_cell_style, name} and {action: rename_cell_style, name, new_name} use cell styles (design intent); patch takes font_name, font_size, bold, italic, font_color, fill, number_format, halign, wrap, border_color (a thin box in that colour, none for no border), locked and hidden (protection), and includes (booleans number, font, alignment, border, fill and protection, all on by default; a style applies only the groups it includes, and an edit reaches styled cells only for the groups it includes); omitted patch fields are not changed. Sheet view: {action: set_sheet_view, show_grid_lines, show_headers, zoom_scale} (design intent; zoom_scale in percent; omitted fields are not changed) and {action: set_window_split, row, column, x, y, view_row, view_column, active} (design intent; x and y are the split positions in twips, 0 means no split on that axis; row and column are the zero-based top-left cells of the bottom and right panes, which may be scrolled past the split and must be 0 on an axis whose x or y is 0; view_row and view_column are the window's top-left cell; 0, 0 removes the split; the active cell is in the bottom pane when its row is at or below row, and in the right pane when its column is at or right of column; optional selections {top_right, bottom_left, bottom_right} are A1 addresses of each pane's active cell, and a pane without one keeps its existing selection). Tables: {action: create_table, range, header, name, style} (data intent; content intent too when header is true; name is optional), {action: resize_table, name, range} (data intent and content intent) and {action: rename_table, name, new_name} (data intent and content intent), {action: set_table_calculated_column, name, column, formula} (data intent and content intent; column is the zero-based table column, and formula is the formula as the file stores it without the leading equals sign, for example Table1[[#This Row],[Sales]]*2; every data cell of the column takes it, and a resize fills the rows the table gains with it), {action: set_table_style, name, style, show_first_column, show_last_column, show_row_stripes, show_column_stripes} (design intent), {action: set_table_totals_row, name, visible} (design intent and content intent), {action: set_table_total, name, column, function} (data intent and content intent; function is none, average, count, count_numbers, max, min, std_dev, sum or var). {action: convert_table_to_range, name} (data intent and content intent) converts the table to a plain range: values and formats stay, structured references become absolute A1 references, and the table style is kept as direct formats. {action: set_table_header_row, name, visible} (design intent and content intent) shows or hides the header row; the column names stay. {action: set_table_filter_button, name, visible} (design intent; content intent too when visible is true) shows or hides the filter buttons; showing them with the header row off also shows the header row, and hiding them removes the filter criteria and shows the rows they hid. Find and replace: {action: replace_text, range, find, replace, options} (content intent; without range the whole sheet is searched; options takes match_case, entire_cell, look_in as formulas, values or notes, and search as by_rows or by_columns). Value replacement skips formulas. Notes exclude threaded comments. Read WORKBOOK_REPLACE_COUNT for the direct count. changed_ids can also include dependent formulas.",
         "Merge worksheet cells with edit_office_object, object_id set to the one-based sheet number, and edit {action: merge, row, column, row_span, column_span}; coordinates start at zero. Split with {action: split, row, column} at the merged range's top-left cell. Both use content intent.",
         "Insert or delete rows, columns or cells with edit_office_object and content intent. Set object_id to the one-based sheet number and edit to {action: insert_rows, row, count}, {action: delete_rows, row, count}, {action: insert_columns, column, count}, or {action: delete_columns, column, count}. Cells in a range move with {action: insert_cells, range, shift: right or down} and {action: delete_cells, range, shift: left or up}: the cells in the shift direction open or fill the gap. Row and column indices are zero-based and count must be positive. References and merges move with the cells; unsupported worksheet features cause a refusal.",
         "These structural changes can update formulas on other sheets, so they require whole-workbook job scope and cannot run while another user or job reserves part of the workbook. Tables, conditional formatting, validation, filters, hyperlinks, shared or array formulas, charts referencing the sheet, and frozen panes are not yet supported for these changes.",
@@ -1116,7 +1119,7 @@ const DESIGN_QUALITY: Page = Page {
         "TEXT_EYEBROW (opt-in taste advisory): a short upper-case or letter-spaced kicker right above a heading. TEXT_SECTION_NUMBER (opt-in taste advisory): decorative zero-padded section numbers 01, 02, 03.",
         "The warnings do not refuse an edit. Fix them where the request allows, and keep a choice that the request asks for.",
         "Check the result: after the last change, call artifact_validate on the Canvas artifact or the deck. Its diagnostics list each design-quality warning with its node_id. Keep choices explicitly requested by the user and fix the other warnings with changes_apply, then call artifact_validate again. Look at the page with render_get.",
-        "Every Canvas and every slide deck gets these checks regardless of whether v1.2 fields are used. Figure, DOCX, HWPX, HWP and WebCode also run format-specific checks in artifact_validate: FIGURE_CONTRAST_LOW (low figure text/series/swatch contrast; axis units and legend separation are enforced directly by the Figure plot/layout engine), SKIPPED_HEADING (DOCX/HWPX/HWP heading level jump such as Heading 1 to Heading 3), DOC_EXCESS_EMPTY_PARAGRAPHS (4+ consecutive empty paragraphs, excluding page breaks), DOC_TABLE_CELL_CROWDED (excessive prose in a narrow table column), and WebCode static checks (TEXT_PLACEHOLDER, TEXT_TINY, CONTRAST_LOW, capped at warning).",
+        "Every Canvas and every slide deck gets these checks regardless of whether v1.2 fields are used. Figure, DOCX, HWPX, HWP and WebCode also run format-specific checks in artifact_validate: FIGURE_CONTRAST_LOW (low figure text/series/swatch contrast; axis units and legend separation are enforced directly by the Figure plot/layout engine), SKIPPED_HEADING (DOCX/HWPX/HWP heading level jump such as Heading 1 to Heading 3), DOC_EXCESS_EMPTY_PARAGRAPHS (4+ consecutive empty paragraphs, excluding page breaks), DOC_TABLE_CELL_CROWDED (excessive prose in a narrow table column), DOC_CONTENT_CLIPPED (DOCX warning, one per cell or text box: an exact-height table row, a cell box or a text box hides part of its text, as Word does without telling; let the row grow with height rule atLeast, or enlarge the box; it never blocks an export), and WebCode static checks (TEXT_PLACEHOLDER, TEXT_TINY, CONTRAST_LOW, capped at warning).",
         "Quantitative metrics, waivers, and export safety: render_get attaches structured quality_metrics (whitespace_ratio, min_contrast_ratio, font_sizes_pt, overlap_count, clipped_count, counts_by_severity) and artifact_validate attaches quality_summary. To suppress an intentional user-requested exception without alert fatigue, call design_quality_waive with action add, artifact_id, rule_code, optional target_id, and reason; once the underlying defect is fixed, UNUSED_WAIVER flags stale waivers for removal. artifact_export attaches export_safety noting any unresolved error-severity defects or missing render_get verification (and blocks when DESIGNLLM_STRICT_EXPORT=1).",
     ],
     examples: &[("artifact_validate", r#"{"artifact_id":"<artifact_id>"}"#)],
@@ -1180,7 +1183,7 @@ pub const DESIGN_QUALITY_CODES: &[&str] = &[
     "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS", "COLOR_STOCK_DEFAULT", "ACCENT_BAR",
     "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
     "SLIDE_TOPIC_TITLES", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
-    "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED",
+    "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED", "DOC_CONTENT_CLIPPED",
 ];
 
 /// English words and phrases that mark a title or a request as a paper figure (an architecture, a pipeline, a method
@@ -1309,11 +1312,10 @@ pub fn compact_guide_for(kind: ArtifactKind, hint: &str) -> Guide {
 pub fn compact_guide_with_mode(kind: ArtifactKind, hint: &str, mode: DesignMode) -> Guide {
     let Guide { key, mut text } = compact_rules(kind, hint, mode, false);
     // changes_apply checks and applies atomically, and the window shows the result (changes_validate is the optional dry
-    // run); WebCode, XLSX and XLSM have no page layout, so render_get refuses them and they are checked through their
-    // source or cells (bugs 13 and 15).
+    // run). Check workbook cells even when there is no printable page.
     text.push_str(EDITS_LINE);
     text.push_str(match kind {
-        ArtifactKind::Xlsx | ArtifactKind::Xlsm => "- Verification: call artifact_validate, fix error/warning diagnostics, and read the edited cells back with artifact_inspect (node_ids such as \"1!B2\" or a range \"1!A1:C9\"). A workbook has no pages, so render_get is refused.\n",
+        ArtifactKind::Xlsx | ArtifactKind::Xlsm => "- Verification: call artifact_validate, fix error/warning diagnostics, and read the edited cells back with artifact_inspect (node_ids such as \"1!B2\" or a range \"1!A1:C9\"). Use render_get for a print preview only when the workbook has printable content. An empty workbook returns UNSUPPORTED_OPERATION.\n",
         ArtifactKind::WebCode => "- Verification: call artifact_validate, fix error/warning diagnostics (or record intentional exceptions via design_quality_waive), and check the edited text in the source (artifact_inspect with node_ids set to file paths) or the exported HTML. A web project has no pages, so render_get is refused.\n",
         // Bug 14 review: a deck's diagnostics cover every page; an edit fixes those of what it changed.
         _ => "- Verification: fix error/warning diagnostics on what you changed (or record intentional exceptions via design_quality_waive) and report the others to the user instead of reworking them; visually inspect the changed pages with render_get before export/save.\n",
@@ -1338,22 +1340,23 @@ pub fn compact_mode_difference(kind: ArtifactKind, hint: &str, mode: DesignMode,
 /// How an MCP client sends an edit (the managed job's prompt states its own rule).
 const EDITS_LINE: &str = "- Edits: send each ChangeSet once with changes_apply (it validates and applies all operations or none, and the DesignLLMTool window shows the result at once). Call changes_validate first only for a dry check. A refused change set uses up its request_id: send the corrected one with a new UUID; reuse an id only to retry the identical call after a timeout.\n";
 
-/// Whether the engine of `kind` lays out pages that render_get draws. WebCode, XLSX and XLSM do not:
-/// render_get refuses them (the strict export gate in `mcp.rs` exempts the same kinds).
-pub fn has_pages(kind: ArtifactKind) -> bool {
+/// Whether a guide can request page previews unconditionally. Workbook pages depend on printable content.
+pub fn requires_page_check(kind: ArtifactKind) -> bool {
     !matches!(kind, ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm)
 }
 
 /// The design-workflow step that checks the result. A format without pages gets [`DESIGN_WORKFLOW_CHECK_PAGELESS`].
-const DESIGN_WORKFLOW_CHECK: &str = "Apply every change to the artifact directly, so the DesignLLMTool window shows it as it lands, and check the result: render_get for formats with pages; artifact_validate and the edited cells or source for WebCode, XLSX and XLSM, which have none.";
+const DESIGN_WORKFLOW_CHECK: &str = "Apply every change to the artifact directly, so the DesignLLMTool window shows it as it lands, and check the result: render_get for formats with pages; artifact_validate and the edited WebCode source or workbook cells. XLSX and XLSM require printable content for render_get.";
 const DESIGN_WORKFLOW_CHECK_PAGELESS: &str = "Apply every change to the artifact directly, so the DesignLLMTool window shows it as it lands, and check the result with artifact_validate and the edited cells or source (this format has no pages, so render_get is refused).";
 
-/// A guide for a kind without pages (`has_pages`) with every page render turned into the check that format supports: the
-/// shared direction texts and the design-workflow step name render_get for every kind, and the
-/// "Tools used" lists drop it.
+/// Adapt the shared page check to the checks this format supports.
 fn for_format(kind: ArtifactKind, text: String) -> String {
-    if has_pages(kind) {
+    if requires_page_check(kind) {
         return text;
+    }
+    if matches!(kind, ArtifactKind::Xlsx | ArtifactKind::Xlsm) {
+        return text.replace("`artifact_validate` + `render_get`", "`artifact_validate` + `artifact_inspect`")
+            .replace(DESIGN_WORKFLOW_CHECK, "Apply changes directly with changes_apply. Check cells with artifact_validate and artifact_inspect. Use render_get for a print preview only when the workbook has printable content. An empty workbook returns UNSUPPORTED_OPERATION.");
     }
     let replacements = [
         (DESIGN_WORKFLOW_CHECK, DESIGN_WORKFLOW_CHECK_PAGELESS.to_owned()),
@@ -1425,7 +1428,7 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
         (ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp, _) => {
             text.push_str(&format!(
                 "- {DOCUMENT_LAYOUT}\n\
-                 - Edit named styles via set_named_style and add blocks via insert_flow_block (fields: operation_schema(ops=[\"set_named_style\", \"insert_flow_block\"])); keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping.\n\
+                 - Edit named styles via set_named_style and add blocks via insert_flow_block (fields: operation_schema(ops=[\"set_named_style\", \"insert_flow_block\"])); keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping. To refresh the contents, SEQ, REF, PAGEREF and PAGE results, send update_fields (operation_schema(ops=[\"update_fields\"])). To edit the text of one header or footer paragraph, send set_story_text (operation_schema(ops=[\"set_story_text\"])): section (0-based), kind (default, first or even), part (header or footer), paragraph (0-based) and text; unlink true first gives the section its own copy of an inherited header; a section with no header or footer gets a new one; fields true writes {{PAGE}} and {{NUMPAGES}} in text as page number and page count fields. To start a new section (for example a landscape page), send insert_section_break (section_id, index of the first block of the new section), then set_page_setup on the new section id. To add a footnote, send insert_footnote (paragraph_id, offset in the paragraph text, text of the note). To give a paragraph a style (heading 1, title), send set_paragraph_style (paragraph_id, style); to turn Track Changes on or off, send set_track_changes (on). To comment on characters of a paragraph, send insert_comment (range, text); remove_comment (comment_id) deletes one (the comments are listed under native.preserved[\"docx.comments\"]). To insert Word's automatic table of contents before a top-level block, send insert_table_of_contents (section_id, index). To accept or reject every tracked change, send resolve_all_revisions (accept). To give paragraphs Word's borders or shading, send set_borders_shading (paragraph_ids, borders [top, bottom, left, right], border_mode add/toggle/replace, shading #RRGGBB or none); with a range instead of paragraph_ids it boxes or shades characters. To link characters, send insert_hyperlink (range, url, tooltip). Each of these six goes alone in its change set.\n\
                  - Deep references: topic=\"document-edit\", \"design-system\", \"glossary\".\n"
             ));
         }
@@ -1478,10 +1481,11 @@ pub fn guide_for_stage_with_picks(
                      - Then call design_guide(artifact_id, stage=\"build\"). Full refs: topic=\"slides-planning\", \"slides-styles\".\n",
                 );
             } else {
-                body.push_str(if has_pages(kind) {
+                body.push_str(if requires_page_check(kind) {
                     "Explore stage rules: select a coherent visual direction, state it to the user and apply it directly with changes_apply, so the DesignLLMTool window shows it at once; check page 0 with render_get. Only when the user asks to compare looks: on Canvas build each direction as its own page with real content (insert_page), let the user pick in the window and remove_page the others; in other formats apply one look at a time. Then call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n"
+                } else if matches!(kind, ArtifactKind::Xlsx | ArtifactKind::Xlsm) {
+                    "Explore stage rules: choose one direction and apply it directly with changes_apply. To compare looks on request, apply one look at a time. Check cells with artifact_validate and artifact_inspect. Use render_get for a print preview only when the workbook has printable content. An empty workbook returns UNSUPPORTED_OPERATION. Then call design_guide(artifact_id, stage=\"build\").\n"
                 } else {
-                    // Bug 15: no pages, so render_get refuses this format.
                     "Explore stage rules: select a coherent visual direction, state it to the user and apply it directly with changes_apply, so the DesignLLMTool window shows it at once; when the user asks to compare looks, apply one look at a time. This format has no pages, so render_get is refused: check edits with artifact_validate and the edited source or cells (artifact_inspect with node_ids). Then call design_guide(artifact_id, stage=\"build\") for implementation and quality checks.\n"
                 });
             }
@@ -1539,7 +1543,7 @@ pub fn compact_index() -> String {
          1. Call `workspace_list` for `workspace_id`, artifacts, and revisions.\n\
          2. Call `artifact_create` / `artifact_open` / `artifact_inspect` (auto-attaches a compact artifact guide and unlocks edits) or `design_guide(artifact_id, stage=\"explore\"|\"build\")`.\n\
          3. Apply each edit once with `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; all or nothing); call `changes_validate` first only for a dry check. The DesignLLMTool window shows each applied change at once. Sizes use EMU: 1 px = 9525, 1 mm = 36000, 1 pt = 12700, 1 in = 914400.\n\
-         4. Fix quality warnings (or waive intentional choices with `design_quality_waive`), verify with `render_get` (WebCode, XLSX, XLSM have no pages: `artifact_validate` and the edited source or cells), and deliver with `artifact_export` or `artifact_save`.\n\n\
+         4. Fix quality warnings (or waive intentional choices with `design_quality_waive`), verify with `render_get` (XLSX and XLSM require printable content, WebCode has no pages. Check edited source or cells with `artifact_validate` and `artifact_inspect`), and deliver with `artifact_export` or `artifact_save`.\n\n\
          Task topics: {}\n\
          Reference topics: {}, shapes-json, paper-diagram-example, slides-example\n\
          Resources: {MANUAL_PREFIX}<topic>, {PRESETS_URI}, {SHAPES_URI}\n",
@@ -2162,7 +2166,7 @@ mod tests {
             // Tools a page names only to say they are refused for some state.
             let refused: &[&str] = match page.slug {
                 "paper-figure" => &["history_undo", "history_redo", "history_undo_change"],
-                "workbook-edit" | "web-code" => &["render_get"],
+                "web-code" => &["render_get"],
                 _ => &[],
             };
             for name in &names {
@@ -2673,14 +2677,11 @@ mod tests {
         }
     }
 
-    /// Bug 15 and its review: WebCode, XLSX and XLSM have no page layout, so render_get refuses them.
-    /// Every guide those formats receive (the compact guide attached on create/open/inspect, a managed job's guidance, the full
-    /// guide, both stage guides) names render_get only to rule it out, does not list it under
-    /// "Tools used", and gives the supported check; the formats with pages are still told to render.
+    /// Bug 15: check workbook cells even when an empty sheet has no printable page.
     #[test]
-    fn formats_without_pages_are_given_a_supported_check_instead_of_render_get() {
+    fn workbook_previews_require_printable_content_and_webcode_has_no_pages() {
         for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm, ArtifactKind::WebCode] {
-            assert!(!has_pages(kind));
+            assert!(!requires_page_check(kind));
             for hint in ["", "Quarterly macro report", "Admin dashboard", "Photography portfolio landing page with assets", "Art exhibition showcase"] {
                 let compact = compact_guide_for(kind, hint).text;
                 assert!(compact.len() <= 4_000, "{kind:?} compact guide exceeded 4 KB: {} bytes", compact.len());
@@ -2694,9 +2695,11 @@ mod tests {
                     ("build", guide_for_stage(kind, hint, None, GuideStage::Build, &[]).text),
                 ];
                 for (name, text) in guides {
-                    assert!(!text.replace("render_get is refused", "").contains("render_get"), "{kind:?} {name} guide ({hint:?}) tells the agent to call render_get:\n{text}");
-                    for line in text.lines().filter(|line| line.starts_with("Tools used:")) {
-                        assert!(!line.contains("render_get"), "{kind:?} {name}: {line}");
+                    if kind == ArtifactKind::WebCode {
+                        assert!(!text.replace("render_get is refused", "").contains("render_get"), "{kind:?} {name}: {text}");
+                    } else if name != "job" {
+                        assert!(text.contains("printable content") && text.contains("render_get") && text.contains("artifact_inspect"), "{kind:?} {name}: {text}");
+                        assert!(!text.contains("render_get is refused") && !text.contains("workbook has no pages"));
                     }
                     if name == "job" {
                         // A job's check after editing is its prompt's rule.
@@ -2714,7 +2717,7 @@ mod tests {
             }
         }
         for kind in [ArtifactKind::Canvas, ArtifactKind::Slides, ArtifactKind::Figure, ArtifactKind::Docx, ArtifactKind::Hwpx, ArtifactKind::Hwp] {
-            assert!(has_pages(kind));
+            assert!(requires_page_check(kind));
             let compact = compact_guide_for(kind, "").text;
             assert!(compact.contains("visually inspect the changed pages with render_get before export/save"), "{kind:?}: {compact}");
             assert!(compact.contains("fix error/warning diagnostics on what you changed") && compact.contains("report the others"), "{kind:?}: {compact}");
@@ -2725,15 +2728,19 @@ mod tests {
         assert!(landing.contains("check page 0 with render_get") && landing.contains("on Canvas build each direction as its own page"), "{landing}");
         for page in [&WORKBOOK_EDIT, &WEB_CODE] {
             let body = page_body(page);
-            assert!(body.contains("render_get is refused with UNSUPPORTED_OPERATION") && body.contains("artifact_validate"), "{}", page.slug);
+            assert!(body.contains("UNSUPPORTED_OPERATION") && body.contains("artifact_validate"), "{}", page.slug);
             // The MCP prompt of the page carries the design workflow; it is given the same format check.
             let prompt = get_prompt(&prompt_name(page), None).expect("prompt");
             let text = prompt["messages"][0]["content"]["text"].as_str().unwrap();
-            assert!(!text.replace("render_get is refused", "").contains("render_get"), "{}: {text}", page.slug);
-            assert!(text.contains(DESIGN_WORKFLOW_CHECK_PAGELESS), "{}", page.slug);
+            if page.slug == "web-code" {
+                assert!(!text.replace("render_get is refused", "").contains("render_get"), "{}: {text}", page.slug);
+                assert!(text.contains(DESIGN_WORKFLOW_CHECK_PAGELESS));
+            } else {
+                assert!(text.contains("printable content") && !text.contains("render_get is refused"));
+            }
         }
-        assert!(page_body(&INDEX).contains("WebCode, XLSX and XLSM have no pages and refuse render_get"));
-        assert!(compact_index().contains("WebCode, XLSX, XLSM have no pages"));
+        assert!(page_body(&INDEX).contains("XLSX and XLSM require printable content"));
+        assert!(compact_index().contains("XLSX and XLSM require printable content"));
     }
 
     /// Bug 13: every guide makes one atomic changes_apply the default for an ordinary edit, keeps changes_validate for a dry

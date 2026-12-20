@@ -32,7 +32,8 @@ const MAX_METADATA_NODES: usize = 100_000;
 
 /// Every XML comment and processing instruction of the package's XML parts, in part and document order.
 pub(crate) fn xml_metadata(bytes: &[u8]) -> designllm_contracts::DltResult<Vec<MetadataNode>> {
-    let package = Package::open(bytes)?;
+    // A numbering or footnotes part that is not well-formed is read as Word repairs it, as every reader reads it (record 403).
+    let package = crate::guard::open_input_package(bytes)?;
     let mut result = Vec::new();
     for name in package.names().into_iter().filter(|n| n.ends_with(".xml") || n.ends_with(".rels")) {
         let payload = package.part(&name)?;
@@ -101,6 +102,20 @@ pub(crate) fn metadata_difference(before: &[MetadataNode], after: &[MetadataNode
 }
 
 /// Verifies the output bytes of `artifact`.
+/// The main document part of written bytes, read as the check below reads it.
+pub(crate) fn read_written(bytes: &[u8]) -> designllm_contracts::DltResult<parse::Parsed> {
+    let package = Package::open(bytes)?;
+    let doc_part = main_document_part(&package)?;
+    let doc_bytes = package.part(&doc_part)?.to_vec();
+    let rels = read_rels(&package, &doc_part).unwrap_or_default();
+    let rels_map: BTreeMap<String, String> = rels.iter().map(|r| (r.id.clone(), opc::resolve_target(&doc_part, &r.target).unwrap_or_default())).collect();
+    let styles_bytes = package.part(&crate::write::styles_part(&rels, &doc_part)).ok().map(|b| b.to_vec());
+    let theme_bytes = written_theme_bytes(&package, &doc_part, &rels);
+    let styles = StyleTable::parse_with_theme(styles_bytes.as_deref(), theme_bytes.as_deref())?;
+    let read = |name: &str| package.part(name).ok().map(|b| b.to_vec());
+    parse::parse_document(&doc_bytes, &styles, &rels_map, &read)
+}
+
 pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerification {
     let mut result = PreservationVerification::default();
     let Some(native) = artifact.native.as_ref() else {
@@ -185,11 +200,11 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
     let records = model::records_from_mappings(&native.mappings).ok();
     let tracked = records.as_ref().is_some_and(has_tracked_changes);
     let model_view: Cow<'_, FlowDocument> = match (&records, tracked) {
-        (Some(records), true) => Cow::Owned(read_back_form(model_document, Some(records))),
+        (Some(_), true) => Cow::Owned(read_back_form(model_document)),
         _ => Cow::Borrowed(model_document),
     };
     let out_view: Cow<'_, FlowDocument> = if tracked {
-        Cow::Owned(read_back_form(&parsed.document, None))
+        Cow::Owned(read_back_form(&parsed.document))
     } else {
         Cow::Borrowed(&parsed.document)
     };
@@ -271,36 +286,27 @@ fn has_tracked_changes(records: &model::Records) -> bool {
     records.values().any(|rec| matches!(rec, model::Rec::Run { revision: Some(_), .. }))
 }
 
-/// The document as the written file reads it back, for a document with tracked changes. The reader keeps a tracked
-/// insertion as a protected run, so the model's inserted runs are protected here. A tracked deletion has no text and
-/// reads back as an empty run; empty runs are left out on both sides, so both sides compare the same runs.
-fn read_back_form(document: &FlowDocument, inserted: Option<&model::Records>) -> FlowDocument {
+/// The document as the written file reads it back, for a document with tracked changes. The reader keeps the text of a
+/// tracked insertion as ordinary runs (184), and a tracked deletion has no text and reads back as an empty run. Empty runs
+/// are left out on both sides, so both sides compare the same runs.
+fn read_back_form(document: &FlowDocument) -> FlowDocument {
     let mut view = document.clone();
     for section in view.sections.iter_mut() {
-        normalize_read_back(&mut section.blocks, inserted);
+        normalize_read_back(&mut section.blocks);
     }
     view
 }
 
-fn normalize_read_back(blocks: &mut [FlowBlock], inserted: Option<&model::Records>) {
+fn normalize_read_back(blocks: &mut [FlowBlock]) {
     for block in blocks.iter_mut() {
         match block {
             FlowBlock::Paragraph(p) => {
-                for run in p.runs.iter_mut() {
-                    let is_insertion = matches!(
-                        inserted.and_then(|records| records.get(&run.id)),
-                        Some(model::Rec::Run { revision: Some(model::Revision::Inserted { .. }), .. })
-                    );
-                    if is_insertion {
-                        run.protected = true;
-                    }
-                }
                 p.runs.retain(|run| !run.text.is_empty());
             }
             FlowBlock::Table(table) => {
                 for row in table.rows.iter_mut() {
                     for cell in row.iter_mut() {
-                        normalize_read_back(&mut cell.blocks, inserted);
+                        normalize_read_back(&mut cell.blocks);
                     }
                 }
             }
@@ -444,19 +450,19 @@ mod tests {
         document
     }
 
-    /// A tracked replacement reads back the same as the model: the inserted run is protected in the model's view, and
-    /// the deleted run (empty) is left out on both sides.
+    /// A tracked replacement reads back the same as the model: the inserted run is plain text on both sides, and the
+    /// deleted run (empty) is left out on both sides.
     #[test]
     fn a_tracked_change_compares_as_the_file_reads_it_back() {
         let model = one_paragraph(vec![run("a", "Hello ", false), run("d", "", false), run("i", "there", false)]);
         let mut records = model::Records::new();
-        records.insert("d".into(), model::Rec::Run { origin: None, atom: false, direct: Default::default(), rstyle: None, lead: Vec::new(), revision: Some(model::Revision::Deleted { date: "2026-01-01T00:00:00Z".into(), text: "world".into() }) });
-        records.insert("i".into(), model::Rec::Run { origin: None, atom: false, direct: Default::default(), rstyle: None, lead: Vec::new(), revision: Some(model::Revision::Inserted { date: "2026-01-01T00:00:00Z".into() }) });
-        // The file reads the deletion as an empty protected run and the insertion as a protected run.
-        let written = one_paragraph(vec![run("a", "Hello ", false), run("x", "", true), run("y", "there", true)]);
+        records.insert("d".into(), model::Rec::Run { origin: None, atom: false, direct: Default::default(), rstyle: None, lead: Vec::new(), range_starts: Vec::new(), range_ends: Vec::new(), revision: Some(model::Revision::Deleted { date: "2026-01-01T00:00:00Z".into(), text: "world".into(), within: None, id: None }), note: None, link: None, from: None });
+        records.insert("i".into(), model::Rec::Run { origin: None, atom: false, direct: Default::default(), rstyle: None, lead: Vec::new(), range_starts: Vec::new(), range_ends: Vec::new(), revision: Some(model::Revision::Inserted { date: "2026-01-01T00:00:00Z".into(), author: model::REVISION_AUTHOR.into(), source: None }), note: None, link: None, from: None });
+        // The file reads the deletion as an empty run and the insertion as a plain run (184).
+        let written = one_paragraph(vec![run("a", "Hello ", false), run("x", "", false), run("y", "there", false)]);
         assert!(has_tracked_changes(&records));
-        let model_view = read_back_form(&model, Some(&records));
-        let written_view = read_back_form(&written, None);
+        let model_view = read_back_form(&model);
+        let written_view = read_back_form(&written);
         assert_eq!(model::flatten(&model_view), model::flatten(&written_view));
     }
 

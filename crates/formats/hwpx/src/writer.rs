@@ -184,13 +184,6 @@ fn moved_cell(cell: &PCell, (row, col): (usize, usize), (cs, rs): (usize, usize)
     Ok(out)
 }
 
-/// True when no other top-level block of the section shares the paragraph anchor's base (`hp:p[id=…]`),
-/// so removing this paragraph does not renumber the occurrence suffix of any other anchor.
-fn anchor_is_unique(orig: &PSection, host_key: &str) -> bool {
-    let base = crate::verify::base_anchor(host_key);
-    orig.blocks.iter().filter(|b| crate::verify::base_anchor(b.host_key()) == base).count() == 1
-}
-
 fn atom_display(kind: AtomKind) -> &'static str {
     match kind {
         AtomKind::Tab => TAB_CHAR,
@@ -299,6 +292,10 @@ struct Planner<'a> {
     planned_assets: Vec<(String, String)>,
     /// Pictures that a figure link may update: block id to the render hash the link names.
     figure_targets: &'a BTreeMap<String, String>,
+    /// The tabs, line breaks and inline objects of the section being planned that moved to another paragraph (Enter before
+    /// them, record 412): run id to the bytes of the object and of the hidden items after it, each with whether it goes
+    /// inside `hp:t`.
+    moved_atoms: HashMap<String, Vec<MovedPiece>>,
 }
 
 impl<'a> Planner<'a> {
@@ -395,24 +392,52 @@ impl<'a> Planner<'a> {
     }
 
     fn inline_runs(&mut self, orig: &PPara, art: &Paragraph) -> DltResult<Vec<InlineRun>> {
-        let protected: Vec<&TextRun> = art.runs.iter().filter(|r| r.protected).collect();
-        if protected.len() != orig.atoms.len() {
-            return Err(diag::unsupported("inline objects cannot be added or removed inside an existing paragraph"));
-        }
-        for (run, atom) in protected.iter().zip(&orig.atoms) {
-            if run.text != atom_display(atom.kind) {
+        // The paragraph's objects by run id, in the file's order. The paragraph keeps them in that order; one that Enter moved
+        // to the next paragraph (`moved_atoms`) leaves it, and the ones of the next paragraph that a join brought
+        // (`moved_atoms` too) come after them.
+        let own: HashMap<String, usize> = orig
+            .runs
+            .iter()
+            .enumerate()
+            .filter(|(_, run)| run.protected)
+            .enumerate()
+            .map(|(atom, (index, _))| (crate::section::flow_run_id(&orig.id, index), atom))
+            .collect();
+        let mut kept = Vec::new();
+        let mut joined = false;
+        for run in art.runs.iter().filter(|r| r.protected) {
+            let Some(&atom) = own.get(&run.id) else {
+                if self.moved_atoms.contains_key(&run.id) {
+                    joined = true;
+                    continue;
+                }
+                return Err(diag::unsupported("inline objects cannot be added or removed inside an existing paragraph"));
+            };
+            if joined || kept.last().is_some_and(|last| *last >= atom) {
+                return Err(diag::unsupported("inline objects cannot be reordered inside an existing paragraph in HWPX"));
+            }
+            if run.text != atom_display(orig.atoms[atom].kind) {
                 return Err(diag::unsupported("inline objects cannot be changed inside a text paragraph"));
             }
+            kept.push(atom);
+        }
+        if own.iter().any(|(id, atom)| !kept.contains(atom) && !self.moved_atoms.contains_key(id)) {
+            return Err(diag::unsupported("inline objects cannot be added or removed inside an existing paragraph"));
         }
         let mut items: Vec<(u32, Item)> = Vec::new();
         for h in &orig.hidden_start {
             items.push((orig.base_char_pr, hidden_item(h)));
         }
-        let mut atom_no = 0usize;
+        let mut kept = kept.into_iter();
         for run in &art.runs {
-            if run.protected {
-                let atom = &orig.atoms[atom_no];
-                atom_no += 1;
+            if run.protected && !own.contains_key(&run.id) {
+                // An object a join brought from the next paragraph (record 412), written from the file by its anchor.
+                let cp = self.char_for(orig, &run.style, None)?;
+                for piece in self.moved_atoms.get(&run.id).expect("checked above") {
+                    items.push((cp, if piece.in_t { Item::TAtom(piece.key.clone()) } else { Item::RAtom(piece.key.clone()) }));
+                }
+            } else if run.protected {
+                let atom = &orig.atoms[kept.next().expect("counted above")];
                 let cp = self.char_for(orig, &run.style, Some(atom.char_pr))?;
                 items.push((cp, atom_item(atom)));
                 for h in &atom.hidden_after {
@@ -555,14 +580,6 @@ impl<'a> Planner<'a> {
             .flat_map(|(r, row)| row.iter().enumerate().map(move |(i, cell)| (cell.id.as_str(), (r, i))))
             .collect();
         let orig_cells: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|cell| (cell.id.as_str(), cell)).collect();
-        // Blocks of the covered cells: a merge moves their paragraphs into the top-left cell, which writes them again.
-        let moved: HashSet<&str> = orig
-            .rows
-            .iter()
-            .flatten()
-            .filter(|cell| !art_at.contains_key(cell.id.as_str()))
-            .flat_map(|cell| cell.blocks.iter().map(|block| block.id()))
-            .collect();
         // A file row is as high as its first cell that spans one row.
         let row_height = |r: usize| -> i64 {
             orig.rows[r].iter().find(|cell| cell.row_span == 1 && cell.height_hu > 0).map_or(GENERATED_ROW_HU, |cell| cell.height_hu)
@@ -630,7 +647,7 @@ impl<'a> Planner<'a> {
         for orow in &orig.rows {
             for ocell in orow {
                 if let Some(&(ar, ai)) = art_at.get(ocell.id.as_str()) {
-                    changed |= self.plan_cell(ocell, &art.rows[ar][ai], &moved, ov, ids)?;
+                    changed |= self.plan_cell(ocell, &art.rows[ar][ai], ov, ids)?;
                 }
             }
         }
@@ -715,13 +732,6 @@ impl<'a> Planner<'a> {
         }
 
         // Cells the file has: in place, or moved; and the cells the file no longer has.
-        let moved_blocks: HashSet<&str> = orig
-            .rows
-            .iter()
-            .flatten()
-            .filter(|cell| !at.contains_key(cell.id.as_str()))
-            .flat_map(|cell| cell.blocks.iter().map(|block| block.id()))
-            .collect();
         let mut anchors: Vec<Vec<(usize, String)>> = vec![Vec::new(); orig.rows.len()];
         let mut items: Vec<Vec<(usize, String)>> = vec![Vec::new(); rows_n];
         for (r, cells) in orig.rows.iter().enumerate() {
@@ -732,7 +742,7 @@ impl<'a> Planner<'a> {
                 };
                 let art_cell = &art.rows[a][i];
                 let (c, cs, rs) = grid[a][i];
-                let content = self.plan_cell(ocell, art_cell, &moved_blocks, ov, ids)?;
+                let content = self.plan_cell(ocell, art_cell, ov, ids)?;
                 if matched[a] != Some(r) {
                     if content {
                         return Err(diag::unsupported("a table cell that moves to another row cannot change its content in HWPX"));
@@ -826,50 +836,53 @@ impl<'a> Planner<'a> {
         Ok(true)
     }
 
-    fn plan_cell(&mut self, orig: &PCell, art: &TableCell, moved: &HashSet<&str>, ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
-        let known = orig.blocks.len();
-        if art.blocks.len() < known {
-            return Err(diag::unsupported("removing content inside a table cell is not supported in HWPX"));
-        }
-        let (head, added) = art.blocks.split_at(known);
-        let mut changed = self.plan_nested(&orig.blocks, head, ov, ids)?;
-        if added.is_empty() {
-            return Ok(changed);
-        }
-        let Some(last) = orig.blocks.last().filter(|block| matches!(block, PBlock::Para(_))) else {
-            return Err(diag::unsupported("adding content after a table or picture in a table cell is not supported in HWPX"));
-        };
-        for block in added {
-            if !moved.contains(block_id(block)) {
-                return Err(diag::unsupported("adding content inside a table cell is not supported in HWPX"));
-            }
-            let FlowBlock::Paragraph(_) = block else {
-                return Err(diag::unsupported("moving a table or picture into a table cell is not supported in HWPX"));
-            };
-            let bytes = self.new_block(block, None, ids)?;
-            ov.after.entry(last.host_key().to_string()).or_default().push(bytes);
-            changed = true;
-        }
-        Ok(changed)
+    /// Whether paragraph `p` of the file can be left out: it holds nothing the model does not carry (`PPara::removable`), or
+    /// its tabs, line breaks and inline objects all went to the paragraph a join brought them to (`PPara::joinable`,
+    /// `moved_atoms`; record 412).
+    fn leaves_nothing(&self, p: &PPara) -> bool {
+        p.removable
+            || (p.joinable
+                && p.runs.iter().enumerate().filter(|(_, run)| run.protected).all(|(index, _)| self.moved_atoms.contains_key(&crate::section::flow_run_id(&p.id, index))))
     }
 
-    /// Blocks inside a table cell: same ids and order, changes only inside existing blocks.
-    fn plan_nested(
-        &mut self,
-        orig: &[PBlock],
-        art: &[FlowBlock],
-        ov: &mut Overrides,
-        ids: &mut Ids,
-    ) -> DltResult<bool> {
-        if orig.len() != art.len() {
-            return Err(diag::unsupported("adding or removing content inside a table cell is not supported in HWPX"));
-        }
+    fn plan_cell(&mut self, orig: &PCell, art: &TableCell, ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
+        let orig_pos: HashMap<&str, usize> = orig.blocks.iter().enumerate().map(|(i, b)| (b.id(), i)).collect();
+        let art_ids: HashSet<&str> = art.blocks.iter().map(block_id).collect();
         let mut changed = false;
-        for (ob, ab) in orig.iter().zip(art) {
-            if ob.id() != block_id(ab) {
-                return Err(diag::unsupported("replacing content inside a table cell is not supported in HWPX"));
+        // A paragraph that a join removed (record 412) goes; the cell keeps at least the paragraph it joined.
+        for block in orig.blocks.iter().filter(|block| !art_ids.contains(block.id())) {
+            match block {
+                PBlock::Para(p) if !art.blocks.is_empty() && self.leaves_nothing(p) => {
+                    ov.drop.insert(p.key.clone());
+                    changed = true;
+                }
+                _ => return Err(diag::unsupported("removing content inside a table cell is not supported in HWPX")),
             }
-            changed |= self.plan_block(ob, ab, ov, ids)?;
+        }
+        let mut last: Option<usize> = None;
+        for block in &art.blocks {
+            match orig_pos.get(block_id(block)) {
+                Some(&oi) => {
+                    if last.is_some_and(|l| oi <= l) {
+                        return Err(diag::unsupported("reordering content inside a table cell is not supported in HWPX"));
+                    }
+                    last = Some(oi);
+                    changed |= self.plan_block(&orig.blocks[oi], block, ov, ids)?;
+                }
+                // A paragraph that Enter made (record 412), or one of a covered cell that a merge moved here: written after
+                // the file's paragraph before it.
+                None => {
+                    let FlowBlock::Paragraph(_) = block else {
+                        return Err(diag::unsupported("adding or moving a table or picture into a table cell is not supported in HWPX"));
+                    };
+                    let Some(prev) = last.map(|l| &orig.blocks[l]).filter(|b| matches!(b, PBlock::Para(p) if !p.page_break_carrier)) else {
+                        return Err(diag::unsupported("adding content before the first paragraph, or after a table or picture, in a table cell is not supported in HWPX"));
+                    };
+                    let bytes = self.new_block(block, None, ids)?;
+                    ov.after.entry(prev.host_key().to_string()).or_default().push(bytes);
+                    changed = true;
+                }
+            }
         }
         Ok(changed)
     }
@@ -894,23 +907,30 @@ impl<'a> Planner<'a> {
     ) -> DltResult<(bool, Option<usize>)> {
         let orig_pos: HashMap<&str, usize> = orig.blocks.iter().enumerate().map(|(i, b)| (b.id(), i)).collect();
         let art_ids: HashSet<&str> = art.blocks.iter().map(block_id).collect();
-        // Only a picture that is the sole content of its paragraph can be removed, and only when its
-        // paragraph anchor is unique in the section: removing it renumbers no other anchor.
+        // A picture or a table that is the sole content of its paragraph goes with that paragraph, as a paragraph that a
+        // join removed does (record 451; the anchors after it shift, `verify::removal_shifts`). A paragraph can be removed
+        // when it holds nothing the model does not carry (`PPara::removable`).
         let mut first: Option<usize> = None;
         for (oi, block) in orig.blocks.iter().enumerate() {
             if art_ids.contains(block.id()) {
                 continue;
             }
             match block {
-                PBlock::Image(picture) if picture.sole_content && anchor_is_unique(orig, &picture.host_key) => {
-                    ov.drop.insert(picture.host_key.clone());
+                PBlock::Image(PImage { sole_content: true, host_key, .. }) | PBlock::Table(PTable { sole_content: true, host_key, .. }) => {
+                    ov.drop.insert(host_key.clone());
                     first = Some(first.map_or(oi, |f| f.min(oi)));
                 }
-                PBlock::Image(picture) => {
+                PBlock::Image(_) | PBlock::Table(_) => {
                     return Err(diag::unsupported(format!(
-                        "removing picture {} is not supported in HWPX: only a top-level picture that is the sole content of its paragraph, with a unique paragraph anchor and no page break, can be removed",
-                        picture.id
+                        "removing {} is not supported in HWPX: only a top-level picture or table that is the sole content of its paragraph, with no page break, can be removed",
+                        block.id()
                     )));
+                }
+                // A paragraph that a join removed (record 412). The paragraphs after it with the same `hp:p` id renumber
+                // (`verify::removal_shifts`).
+                PBlock::Para(paragraph) if self.leaves_nothing(paragraph) => {
+                    ov.drop.insert(paragraph.key.clone());
+                    first = Some(first.map_or(oi, |f| f.min(oi)));
                 }
                 other => return Err(diag::unsupported(format!("removing block {} is not supported in HWPX", other.id()))),
             }
@@ -1022,7 +1042,17 @@ impl<'a> Planner<'a> {
         let mut items: Vec<(u32, Item)> = Vec::new();
         for run in &p.runs {
             if run.protected {
-                return Err(diag::unsupported("inline objects can only be inserted as separate blocks in HWPX"));
+                // An object that Enter moved here from the paragraph before (record 412), written as the file had it; its
+                // bytes go inside `hp:t` (a tab, a line break) or straight inside `hp:run` (`Item::Raw`).
+                let Some(pieces) = self.moved_atoms.get(&run.id) else {
+                    return Err(diag::unsupported("inline objects can only be inserted as separate blocks in HWPX"));
+                };
+                let cp = self.hplan.char_pr_for(self.hxml, self.header, base_char, &run.style).map_err(diag::malformed)?;
+                for piece in pieces {
+                    let bytes = piece.bytes.clone();
+                    items.push((cp, if piece.in_t { Item::TAtom(String::from_utf8(bytes).map_err(|e| diag::malformed(e.to_string()))?) } else { Item::Raw(bytes) }));
+                }
+                continue;
             }
             if run.text.is_empty() {
                 continue;
@@ -1035,19 +1065,43 @@ impl<'a> Planner<'a> {
         }
         let runs = group_items(items);
         let body = if runs.is_empty() {
-            format!("<hp:run charPrIDRef=\"{}\"/>", base_char.id)
+            // An empty paragraph keeps the shape of its empty run (Enter at a paragraph's end, record 412).
+            let empty = match p.runs.first() {
+                Some(run) => self.hplan.char_pr_for(self.hxml, self.header, base_char, &run.style).map_err(diag::malformed)?,
+                None => base_char.id,
+            };
+            format!("<hp:run charPrIDRef=\"{}\"/>", empty)
         } else {
             runs.iter()
                 .map(|run| {
-                    let text: String = run
-                        .items
-                        .iter()
-                        .filter_map(|i| match i {
-                            Item::Text(t) => Some(t.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    Ok(format!("<hp:run charPrIDRef=\"{}\"><hp:t>{}</hp:t></hp:run>", run.char_pr, esc_text(&text)?))
+                    // Text and the moved tabs and line breaks (their bytes in `Item::TAtom`) share `hp:t`; a moved object
+                    // (`Item::Raw`) stands in `hp:run`.
+                    let mut out = format!("<hp:run charPrIDRef=\"{}\">", run.char_pr);
+                    let mut t_open = false;
+                    for item in &run.items {
+                        match item {
+                            Item::Text(_) | Item::TAtom(_) if !t_open => {
+                                out.push_str("<hp:t>");
+                                t_open = true;
+                            }
+                            Item::Raw(_) | Item::RAtom(_) if t_open => {
+                                out.push_str("</hp:t>");
+                                t_open = false;
+                            }
+                            _ => {}
+                        }
+                        match item {
+                            Item::Text(text) => out.push_str(&esc_text(text)?),
+                            Item::TAtom(bytes) => out.push_str(bytes),
+                            Item::Raw(bytes) => out.push_str(std::str::from_utf8(bytes).map_err(|e| e.to_string())?),
+                            Item::RAtom(_) => return Err("an object of the file cannot be written by its anchor in a new paragraph".to_owned()),
+                        }
+                    }
+                    if t_open {
+                        out.push_str("</hp:t>");
+                    }
+                    out.push_str("</hp:run>");
+                    Ok(out)
                 })
                 .collect::<Result<String, String>>()
                 .map_err(designllm_contracts::DltError::invalid)?
@@ -1421,6 +1475,67 @@ pub fn encode(
     Ok(Written { bytes, diagnostics })
 }
 
+/// A tab, line break or inline object that moved to another paragraph, or a hidden item after it: whether it goes inside
+/// `hp:t`, its bytes as the file has them (for a new paragraph), and its anchor key (for a paragraph of the file).
+#[derive(Clone)]
+struct MovedPiece {
+    in_t: bool,
+    bytes: Vec<u8>,
+    key: String,
+}
+
+/// The tabs, line breaks and inline objects of `orig`, body and cells, that the target has in another paragraph than the
+/// file's (Enter before them, or a join that brought them to the paragraph before, record 412): run id to the object and the
+/// hidden items after it.
+fn moved_atoms(xml: &Xml<'_>, orig: &PSection, art: &Section) -> DltResult<HashMap<String, Vec<MovedPiece>>> {
+    fn file_paragraphs<'b>(blocks: &'b [PBlock], out: &mut Vec<&'b PPara>) {
+        for block in blocks {
+            match block {
+                PBlock::Para(p) => out.push(p),
+                PBlock::Table(t) => t.rows.iter().flatten().for_each(|cell| file_paragraphs(&cell.blocks, out)),
+                _ => {}
+            }
+        }
+    }
+    fn paragraphs<'b>(blocks: &'b [FlowBlock], out: &mut Vec<&'b Paragraph>) {
+        for block in blocks {
+            match block {
+                FlowBlock::Paragraph(p) => out.push(p),
+                FlowBlock::Table(t) => t.rows.iter().flatten().for_each(|cell| paragraphs(&cell.blocks, out)),
+                _ => {}
+            }
+        }
+    }
+    let mut file = Vec::new();
+    file_paragraphs(&orig.blocks, &mut file);
+    let mut owners: HashMap<String, (&str, &PAtom)> = HashMap::new();
+    for p in file {
+        for (index, atom) in p.runs.iter().enumerate().filter(|(_, run)| run.protected).map(|(index, _)| index).zip(&p.atoms) {
+            owners.insert(crate::section::flow_run_id(&p.id, index), (p.id.as_str(), atom));
+        }
+    }
+    let mut target = Vec::new();
+    paragraphs(&art.blocks, &mut target);
+    let mut moved = HashMap::new();
+    for p in target {
+        for run in p.runs.iter().filter(|run| run.protected) {
+            let Some((owner, atom)) = owners.get(&run.id) else { continue };
+            if *owner == p.id {
+                continue;
+            }
+            let piece = |in_t: bool, key: &str| -> DltResult<MovedPiece> {
+                Ok(MovedPiece { in_t, bytes: render_key(xml, key, &Overrides::default()).map_err(diag::malformed)?, key: key.to_owned() })
+            };
+            let mut pieces = vec![piece(atom.in_t, &atom.key)?];
+            for hidden in &atom.hidden_after {
+                pieces.push(piece(hidden.in_t, &hidden.key)?);
+            }
+            moved.insert(run.id.clone(), pieces);
+        }
+    }
+    Ok(moved)
+}
+
 fn plan_and_render(
     pkg: &Package,
     loaded: &Loaded,
@@ -1447,6 +1562,7 @@ fn plan_and_render(
         new_bins: Vec::new(),
         planned_assets: Vec::new(),
         figure_targets,
+        moved_atoms: HashMap::new(),
     };
     planner.plan_styles(target)?;
 
@@ -1466,6 +1582,7 @@ fn plan_and_render(
         let xml = Xml::parse(src).map_err(diag::malformed)?;
         let mut ids = Ids(max_numeric_id(&xml) + 1);
         let mut ov = Overrides::default();
+        planner.moved_atoms = moved_atoms(&xml, orig, art)?;
         let (mut changed, mut first) = planner.plan_section(orig, art, &mut ov, &mut ids)?;
         if !setup_eq(&orig.setup, &art.setup) {
             let page_key = orig.page_key.clone();

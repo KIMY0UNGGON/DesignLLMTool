@@ -1213,6 +1213,7 @@ mod table_span_render_guard_tests {
                 }],
                 source_map: Vec::new(),
                 node_transforms: Vec::new(),
+                node_clips: Vec::new(),
             }],
             font_fingerprint: String::new(), diagnostics: Vec::new(), metadata: Default::default(), links: Vec::new(),
         };

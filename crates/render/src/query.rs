@@ -9,6 +9,7 @@
 //! caret sticks to the end of the preceding grapheme (end of a visual line at a wrap boundary).
 use designllm_contracts::*;
 
+use crate::clip::Clips;
 use crate::transform::Turns;
 
 struct TextRegion<'a> { region: &'a SourceRegion, range: &'a TextRange, rects: Vec<Rect> }
@@ -89,7 +90,9 @@ pub fn hit_test(page: &RenderPage, point: Point) -> DltResult<Option<HitTestResu
         .filter(|r| r.logical_range.is_none() && r.bounds.contains(layout(*r)))
         .min_by_key(|r| i128::from(r.bounds.width) * i128::from(r.bounds.height));
     if let Some(r) = hit { return Ok(Some(HitTestResult { node_id: r.node_id.clone(), position: None })); }
-    // 4. Primitives without regions (engines that only emit primitives).
+    // 4. Primitives without regions (engines that only emit primitives). A clipped node is hit only inside its clip. A primitive
+    // with an empty node id belongs to no node (a DOCX page colour) and is never hit.
+    let clips = Clips::new(page);
     for primitive in page.primitives.iter().rev() {
         let (id, bounds) = match primitive {
             Primitive::Text { node_id, bounds, .. } | Primitive::Shape { node_id, bounds, .. } | Primitive::Image { node_id, bounds, .. } | Primitive::Path { node_id, bounds, .. } => (node_id, *bounds),
@@ -98,8 +101,13 @@ pub fn hit_test(page: &RenderPage, point: Point) -> DltResult<Option<HitTestResu
                 (node_id, Rect { x: from.x.min(to.x) - pad, y: from.y.min(to.y) - pad, width: (from.x - to.x).abs() + 2 * pad, height: (from.y - to.y).abs() + 2 * pad })
             }
         };
+        if id.is_empty() {
+            continue;
+        }
         let p = turns.of(primitive).map_or(point, |m| m.invert_point(point));
-        if bounds.contains(p) { return Ok(Some(HitTestResult { node_id: id.clone(), position: None })); }
+        if bounds.contains(p) && clips.of(primitive).is_none_or(|clip| crate::clip::shows(clip, p)) {
+            return Ok(Some(HitTestResult { node_id: id.clone(), position: None }));
+        }
     }
     Ok(None)
 }
@@ -176,6 +184,7 @@ mod tests {
             primitives: vec![Primitive::Shape { node_id: "n".into(), bounds, shape: "rect".into(), style: Style::default() }],
             source_map: if with_region { vec![SourceRegion { node_id: "n".into(), bounds, logical_range: None, grapheme_rects: vec![] }] } else { vec![] },
             node_transforms: vec![NodeTransform { node_id: "n".into(), bounds, rotation_millidegrees: 90_000, flip_h: false, flip_v: false }],
+            node_clips: Vec::new(),
         }
     }
 
@@ -193,5 +202,45 @@ mod tests {
         let page = turned_box(false);
         assert_eq!(hit_test(&page, Point { x: 50, y: -10 }).unwrap().map(|h| h.node_id), Some("n".to_string()));
         assert!(hit_test(&page, Point { x: 10, y: 10 }).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_clipped_primitive_is_not_hit_outside_its_clip() {
+        // A 100 x 100 box under a second box "m"; "n" is clipped to its top half.
+        let bounds = Rect { x: 0, y: 0, width: 100, height: 100 };
+        let shape = |id: &str, bounds: Rect| Primitive::Shape { node_id: id.into(), bounds, shape: "rect".into(), style: Style::default() };
+        let page = RenderPage {
+            id: "p".into(),
+            page_index: 0,
+            size: Size { width: 1000, height: 1000 },
+            primitives: vec![shape("m", Rect { x: 0, y: 0, width: 200, height: 200 }), shape("n", bounds)],
+            source_map: vec![],
+            node_transforms: vec![],
+            node_clips: vec![NodeClip { node_id: "n".into(), rect: Rect { x: 0, y: 0, width: 100, height: 50 } }],
+        };
+        assert_eq!(hit_test(&page, Point { x: 50, y: 20 }).unwrap().map(|h| h.node_id), Some("n".to_string()));
+        // Below the clip the point passes "n" and hits the box under it.
+        assert_eq!(hit_test(&page, Point { x: 50, y: 80 }).unwrap().map(|h| h.node_id), Some("m".to_string()));
+        // A turned clipped node: the clip turns with it. Turned a half turn about (50, 50), the kept top half is drawn at the bottom.
+        let turned = RenderPage { node_transforms: vec![NodeTransform { node_id: "n".into(), bounds, rotation_millidegrees: 180_000, flip_h: false, flip_v: false }], ..page };
+        assert_eq!(hit_test(&turned, Point { x: 50, y: 80 }).unwrap().map(|h| h.node_id), Some("n".to_string()));
+        assert_eq!(hit_test(&turned, Point { x: 50, y: 20 }).unwrap().map(|h| h.node_id), Some("m".to_string()));
+    }
+
+    #[test]
+    fn a_primitive_without_a_node_is_not_hit() {
+        // A page-size rectangle with an empty node id (a DOCX page colour) under a box "n".
+        let shape = |id: &str, bounds: Rect| Primitive::Shape { node_id: id.into(), bounds, shape: "rect".into(), style: Style::default() };
+        let page = RenderPage {
+            id: "p".into(),
+            page_index: 0,
+            size: Size { width: 1000, height: 1000 },
+            primitives: vec![shape("", Rect { x: 0, y: 0, width: 1000, height: 1000 }), shape("n", Rect { x: 0, y: 0, width: 100, height: 100 })],
+            source_map: vec![],
+            node_transforms: vec![],
+            node_clips: vec![],
+        };
+        assert_eq!(hit_test(&page, Point { x: 50, y: 50 }).unwrap().map(|h| h.node_id), Some("n".to_string()));
+        assert!(hit_test(&page, Point { x: 500, y: 500 }).unwrap().is_none());
     }
 }

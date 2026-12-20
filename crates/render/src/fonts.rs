@@ -20,6 +20,46 @@ pub const SYSTEM_FALLBACKS: &[&str] = &[
     "Microsoft Himalaya", "Mongolian Baiti", "Microsoft Yi Baiti", "Segoe UI Historic", "Cambria Math", "Arial",
 ];
 
+const WGHT: ttf_parser::Tag = ttf_parser::Tag::from_bytes(b"wght");
+
+/// A named instance of a variable font (OpenType `fvar`): its subfamily name, PostScript name and axis coordinates.
+struct NamedInstance { subfamily: String, postscript: Option<String>, coords: Vec<(ttf_parser::Tag, f32)> }
+
+/// The named instances of a variable face, read from the raw `fvar` table (ttf-parser reads its axes only).
+fn named_instances(ttf: &ttf_parser::Face<'_>) -> Vec<NamedInstance> {
+    let Some(fvar) = ttf.raw_face().table(ttf_parser::Tag::from_bytes(b"fvar")) else { return Vec::new() };
+    let u16_at = |at: usize| fvar.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let (Some(axes_offset), Some(axis_count), Some(axis_size), Some(count), Some(size)) = (u16_at(4), u16_at(8), u16_at(10), u16_at(12), u16_at(14)) else { return Vec::new() };
+    let axes: Vec<ttf_parser::Tag> = ttf.variation_axes().into_iter().map(|axis| axis.tag).collect();
+    let (axis_count, size) = (usize::from(axis_count), usize::from(size));
+    if axes.len() != axis_count || size < 4 + 4 * axis_count {
+        return Vec::new();
+    }
+    let english = |id: u16| {
+        let names = || ttf.names().into_iter().filter(move |n| n.name_id == id && n.is_unicode());
+        names().find(|n| n.language() == ttf_parser::Language::English_UnitedStates).or_else(|| names().next()).and_then(|n| n.to_string())
+    };
+    let start = usize::from(axes_offset) + axis_count * usize::from(axis_size);
+    (0..usize::from(count))
+        .filter_map(|k| {
+            let at = start + k * size;
+            let subfamily = english(u16_at(at)?)?;
+            let coords = (0..axis_count)
+                .map(|a| fvar.get(at + 4 + 4 * a..at + 8 + 4 * a).map(|b| (axes[a], i32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f32 / 65536.0)))
+                .collect::<Option<Vec<_>>>()?;
+            let postscript = if size >= 6 + 4 * axis_count { u16_at(at + 4 + 4 * axis_count).filter(|id| *id != 0xFFFF).and_then(english) } else { None };
+            Some(NamedInstance { subfamily, postscript, coords })
+        })
+        .collect()
+}
+
+/// Windows' font substitutes without a character set (registry `FontSubstitutes`): names a document may give for which Word draws
+/// the substitute (`Times`, `Helvetica`: docs/office/word-font-model.md §4.1). Used when no installed font has the name.
+const FONT_SUBSTITUTES: &[(&str, &str)] = &[
+    ("Times", "Times New Roman"), ("Helvetica", "Arial"), ("Helv", "MS Sans Serif"), ("Tms Rmn", "MS Serif"),
+    ("MS Shell Dlg", "Microsoft Sans Serif"), ("MS Shell Dlg 2", "Tahoma"), ("Arabic Transparent", "Arial"), ("Tahoma Armenian", "Tahoma"),
+];
+
 pub(crate) struct Face {
     pub key: String,
     pub family: String,
@@ -33,7 +73,30 @@ pub(crate) struct Face {
     pub ascender: i16,
     pub descender: i16,
     pub line_gap: i16,
+    /// OS/2 `usWinDescent` (positive): the descent Word puts under the baseline. The hhea descender when the font has no OS/2 table.
+    pub win_descent: i16,
+    /// OS/2 `usWinAscent`: with `win_descent`, the height Word gives a line of an East Asian face. The hhea ascender when the font
+    /// has no OS/2 table.
+    pub win_ascent: i16,
+    /// OS/2 `fsSelection` USE_TYPO_METRICS (bit 7): `ascender`, `descender` and `line_gap` are then the typo values, and Word lays
+    /// out a Latin line by them alone, not by the Windows height (docs/office/word-ealine-model.md §6.1).
+    pub typo_metrics: bool,
+    /// Whether the font claims an East Asian code page (OS/2 `ulCodePageRange1` bits 17 to 21: Japanese, simplified and
+    /// traditional Chinese, Korean Wansung and Johab). Word lays out a line of such a face 1.3 times as high as the font's own
+    /// Windows height, whatever glyphs it has (docs/office/word-ealine-model.md §4.1).
+    pub east_asian: bool,
+    /// OS/2 `ySuperscriptYSize`, `ySuperscriptYOffset`, `ySubscriptYSize`, `ySubscriptYOffset` (font units); `None` without an OS/2
+    /// table. Word sizes and places a `w:vertAlign` run by them (docs/office/word-vertalign-model.md).
+    pub scripts: Option<[i16; 4]>,
     pub cap_height: i16,
+    /// The average character width in font units as Word takes it for the space between East Asian and Latin text, half of which
+    /// follows a character of this face (docs/office/word-autospace-model.md §4.2): half an em for a face with Hangul, Han or kana
+    /// glyphs, else the OS/2 `xAvgCharWidth` (half an em without an OS/2 table).
+    pub average_width: i32,
+    /// A double-byte face as Word's balanced single-byte widths take it: it has Hangul, Han or kana glyphs and its OS/2
+    /// `xAvgCharWidth` is half its em (Batang, Gulim, MS Gothic, SimSun; not Malgun Gothic, 함초롬바탕, Noto Sans KR;
+    /// docs/office/word-balance-model.md §8).
+    pub double_byte: bool,
     pub bbox: [i16; 4],
     pub weight: u16,
     pub italic: bool,
@@ -43,18 +106,33 @@ pub(crate) struct Face {
     pub color_glyphs: bool,
     /// Bundled OFL face shipped with the application (embeddable in exported SVG).
     pub bundled: bool,
+    /// The axis coordinates of an instance of a variable font (`wght` = `400` …), empty for the font's default instance.
+    pub variations: BTreeMap<String, String>,
 }
 
 impl Face {
     fn parse(data: &'static [u8], file_sha256: String, index: u32, family_hint: Option<String>) -> DltResult<Face> {
-        let ttf = ttf_parser::Face::parse(data, index).map_err(|e| DltError::invalid(format!("Font face {index} cannot be parsed: {e}")))?;
-        let hb = rustybuzz::Face::from_slice(data, index).ok_or_else(|| DltError::invalid("Font face cannot be used for shaping"))?;
+        Self::parse_instance(data, file_sha256, index, family_hint, &[], None)
+    }
+
+    /// The face at the axis coordinates `coords` of a variable font (its default instance when empty), named `postscript` when given.
+    fn parse_instance(data: &'static [u8], file_sha256: String, index: u32, family_hint: Option<String>, coords: &[(ttf_parser::Tag, f32)], postscript: Option<String>) -> DltResult<Face> {
+        let mut ttf = ttf_parser::Face::parse(data, index).map_err(|e| DltError::invalid(format!("Font face {index} cannot be parsed: {e}")))?;
+        let mut hb = rustybuzz::Face::from_slice(data, index).ok_or_else(|| DltError::invalid("Font face cannot be used for shaping"))?;
+        let mut variations = BTreeMap::new();
+        for (tag, value) in coords {
+            ttf.set_variation(*tag, *value).ok_or_else(|| DltError::invalid(format!("Font face {index} has no axis {tag}")))?;
+            variations.insert(tag.to_string(), format!("{value}"));
+        }
+        if !coords.is_empty() {
+            hb.set_variations(&coords.iter().map(|(tag, value)| rustybuzz::Variation { tag: *tag, value: *value }).collect::<Vec<_>>());
+        }
         let name = |id: u16| -> Option<String> {
             ttf.names().into_iter().filter(|n| n.name_id == id && n.is_unicode()).find_map(|n| {
                 if n.language() == ttf_parser::Language::English_UnitedStates { n.to_string() } else { None }
             }).or_else(|| ttf.names().into_iter().filter(|n| n.name_id == id && n.is_unicode()).find_map(|n| n.to_string()))
         };
-        let postscript_name = name(ttf_parser::name_id::POST_SCRIPT_NAME).unwrap_or_else(|| "Unknown".into());
+        let postscript_name = postscript.or_else(|| name(ttf_parser::name_id::POST_SCRIPT_NAME)).unwrap_or_else(|| "Unknown".into());
         let family = family_hint
             .or_else(|| name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY))
             .or_else(|| name(ttf_parser::name_id::FAMILY))
@@ -65,10 +143,13 @@ impl Face {
         let bb = ttf.global_bounding_box();
         let fs_type = ttf.tables().os2.map(|os2| os2.permissions());
         let tables = ttf.tables();
-        // Restricted licenses forbid embedding; CFF2 (variable OpenType) is not subset here.
-        let embeddable = !matches!(fs_type, Some(Some(ttf_parser::Permissions::Restricted))) && tables.cff2.is_none();
+        // Restricted licenses forbid embedding; CFF2 (variable OpenType) is not subset here, and a subset of a variable font keeps
+        // its default instance, so another instance is drawn as outlines.
+        let embeddable = !matches!(fs_type, Some(Some(ttf_parser::Permissions::Restricted))) && tables.cff2.is_none() && coords.is_empty();
+        let instance: Vec<String> = variations.iter().map(|(tag, value)| format!("{tag}={value}")).collect();
+        let weight = coords.iter().find(|(tag, _)| *tag == WGHT).map_or_else(|| ttf.weight().to_number(), |(_, value)| value.round() as u16);
         Ok(Face {
-            key: format!("{}-{}", &file_sha256[..16], index),
+            key: if instance.is_empty() { format!("{}-{}", &file_sha256[..16], index) } else { format!("{}-{}~{}", &file_sha256[..16], index, instance.join(",")) },
             family,
             postscript_name,
             index,
@@ -76,14 +157,25 @@ impl Face {
             ascender: ttf.ascender(),
             descender: ttf.descender(),
             line_gap: ttf.line_gap(),
+            win_descent: ttf.tables().os2.map(|os2| -os2.windows_descender()).unwrap_or(-ttf.descender()),
+            win_ascent: ttf.tables().os2.map(|os2| os2.windows_ascender()).unwrap_or(ttf.ascender()),
+            typo_metrics: ttf.tables().os2.is_some_and(|os2| os2.use_typographic_metrics()),
+            east_asian: east_asian_code_page(&ttf),
+            scripts: ttf.tables().os2.map(|os2| {
+                let (sup, sub) = (os2.superscript_metrics(), os2.subscript_metrics());
+                [sup.y_size, sup.y_offset, sub.y_size, sub.y_offset]
+            }),
             cap_height: ttf.capital_height().unwrap_or(ttf.ascender()),
+            average_width: average_width(&ttf),
+            double_byte: double_byte(&ttf),
             bbox: [bb.x_min, bb.y_min, bb.x_max, bb.y_max],
-            weight: ttf.weight().to_number(),
+            weight,
             italic: ttf.is_italic() || ttf.is_oblique(),
             embeddable,
             is_cff: tables.cff.is_some(),
             color_glyphs: tables.colr.is_some() || tables.sbix.is_some() || tables.cbdt.is_some() || tables.svg.is_some(),
             bundled: false,
+            variations,
             file_sha256,
             data,
             ttf,
@@ -92,7 +184,7 @@ impl Face {
     }
 
     pub fn face_ref(&self) -> FontFaceRef {
-        FontFaceRef { key: self.key.clone(), file_sha256: self.file_sha256.clone(), face_index: self.index, postscript_name: self.postscript_name.clone(), family: self.family.clone(), variations: BTreeMap::new() }
+        FontFaceRef { key: self.key.clone(), file_sha256: self.file_sha256.clone(), face_index: self.index, postscript_name: self.postscript_name.clone(), family: self.family.clone(), variations: self.variations.clone() }
     }
 
     /// Every non-ignorable scalar of the grapheme has a glyph in this face.
@@ -101,6 +193,76 @@ impl Face {
     }
 
     pub fn has_char(&self, c: char) -> bool { self.ttf.glyph_index(c).is_some() }
+
+    /// The ascent, descent and external leading in pixels that Windows GDI gives this face at `ppem` pixels per em
+    /// (`tmAscent`, `tmDescent`, `tmExternalLeading`): the VDMX `yMax` and `-yMin` of a 1:1 ratio record for the Windows ANSI
+    /// subset below 255 ppem, else `usWinAscent` and `usWinDescent` scaled and rounded; the leading is the hhea line height past
+    /// the Windows height, scaled and rounded. Word 16 raises a superscript and lowers a subscript by these at 600 dpi
+    /// (docs/office/word-vertalign-model.md §8).
+    pub fn gdi_metrics(&self, ppem: u32) -> [i64; 3] {
+        let upm = i64::from(self.units_per_em.max(1));
+        let scaled = |v: i64| (v * i64::from(ppem) * 2 + upm).div_euclid(2 * upm);
+        let (win_ascent, win_descent) = (i64::from(self.win_ascent), i64::from(self.win_descent));
+        let hhea = self.ttf.tables().hhea;
+        let hhea_height = i64::from(hhea.ascender) - i64::from(hhea.descender) + i64::from(hhea.line_gap);
+        let leading = scaled((hhea_height - win_ascent - win_descent).max(0));
+        let (ascent, descent) = vdmx_entry(&self.ttf, ppem).unwrap_or_else(|| (scaled(win_ascent), scaled(win_descent)));
+        [ascent, descent, leading]
+    }
+}
+
+/// The VDMX `yMax` and `-yMin` (pixels) GDI takes for `ppem` (below 255): the group of the first ratio record of the Windows ANSI
+/// subset (`bCharSet` 1) that covers a 1:1 aspect ratio. GDI passes over the other records (Tahoma's only record is of subset 0).
+fn vdmx_entry(ttf: &ttf_parser::Face<'_>, ppem: u32) -> Option<(i64, i64)> {
+    if ppem >= 255 {
+        return None;
+    }
+    let data = ttf.raw_face().table(ttf_parser::Tag::from_bytes(b"VDMX"))?;
+    let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let ratios = usize::from(u16_at(4)?);
+    let record = (0..ratios).find(|&k| {
+        let r = data.get(6 + 4 * k..10 + 4 * k).unwrap_or(&[0; 4]);
+        let (charset, x, y_start, y_end) = (r[0], r[1], r[2], r[3]);
+        charset == 1 && (x == 0 && y_start == 0 && y_end == 0 || x != 0 && y_start <= x && x <= y_end)
+    })?;
+    let group = usize::from(u16_at(6 + 4 * ratios + 2 * record)?);
+    let recs = usize::from(u16_at(group)?);
+    (0..recs).find_map(|k| {
+        let at = group + 4 + 6 * k;
+        (u32::from(u16_at(at)?) == ppem).then(|| Some((i64::from(u16_at(at + 2)? as i16), -i64::from(u16_at(at + 4)? as i16))))?
+    })
+}
+
+/// [`Face::average_width`] of `ttf`.
+fn average_width(ttf: &ttf_parser::Face<'_>) -> i32 {
+    let half = i32::from(ttf.units_per_em()) / 2;
+    if ['\u{AC00}', '\u{4E00}', '\u{3042}'].iter().any(|c| ttf.glyph_index(*c).is_some()) {
+        return half;
+    }
+    // OS/2 xAvgCharWidth: the int16 after the version.
+    ttf.raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+        .and_then(|os2| os2.get(2..4))
+        .map(|b| i32::from(i16::from_be_bytes([b[0], b[1]])))
+        .filter(|avg| *avg > 0)
+        .unwrap_or(half)
+}
+
+/// [`Face::double_byte`] of `ttf`.
+fn double_byte(ttf: &ttf_parser::Face<'_>) -> bool {
+    let cjk = ['\u{AC00}', '\u{4E00}', '\u{3042}'].iter().any(|c| ttf.glyph_index(*c).is_some());
+    let average = ttf.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).and_then(|os2| os2.get(2..4)).map(|b| i32::from(i16::from_be_bytes([b[0], b[1]])));
+    cjk && average.is_some_and(|avg| 2 * avg == i32::from(ttf.units_per_em()))
+}
+
+/// Whether the OS/2 `ulCodePageRange1` (OS/2 version 1 and later, at byte 78) claims code page 932, 936, 949, 950 or 1361
+/// (bits 17 to 21).
+fn east_asian_code_page(ttf: &ttf_parser::Face<'_>) -> bool {
+    ttf.raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+        .filter(|os2| os2.get(0..2).is_some_and(|v| u16::from_be_bytes([v[0], v[1]]) >= 1))
+        .and_then(|os2| os2.get(78..82))
+        .is_some_and(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) & (0x1F << 17) != 0)
 }
 
 /// Family names of every face parsed in this process, by (file sha256, face index). Content-derived,
@@ -263,6 +425,20 @@ impl FontBook {
             if found.file_sha256 == face.file_sha256 { return Ok(found); }
         }
         if let Some(db) = &self.db {
+            if !face.variations.is_empty() {
+                // An instance of a variable font: the installed face of the same file, at the scene's coordinates.
+                let coords: Vec<(ttf_parser::Tag, f32)> = face.variations.iter().filter_map(|(tag, value)| Some((ttf_parser::Tag::from_bytes_lossy(tag.as_bytes()), value.parse().ok()?))).collect();
+                let ids: Vec<fontdb::ID> = db.faces().filter(|info| info.index == face.face_index && info.families.iter().any(|(name, _)| *name == face.family)).map(|info| info.id).collect();
+                for id in ids {
+                    let Some(loaded) = self.load_system(id) else { continue };
+                    let base = self.face(loaded);
+                    if base.file_sha256 == face.file_sha256 {
+                        if let Some(instance) = self.instance(&base, coords.clone(), Some(face.postscript_name.clone())) {
+                            return Ok(self.face(instance));
+                        }
+                    }
+                }
+            }
             let ids: Vec<fontdb::ID> = db.faces().filter(|info| info.post_script_name == face.postscript_name && info.index == face.face_index).map(|info| info.id).collect();
             for id in ids {
                 if let Some(loaded) = self.load_system(id) {
@@ -319,6 +495,40 @@ impl FontBook {
             return None;
         }
         self.query_family(fontdb::Family::Name(family), weight, italic)
+            .or_else(|| self.query_legacy_family(family, weight, italic))
+            .or_else(|| {
+                let substitute = FONT_SUBSTITUTES.iter().find(|(name, _)| name.eq_ignore_ascii_case(family.trim()))?.1;
+                self.query_family(fontdb::Family::Name(substitute), weight, italic)
+            })
+    }
+
+    /// The installed face one of whose font family names (name ID 1, any language) is `family`, where `fontdb` knows the face only
+    /// by its typographic family (name ID 16): `Arial Black`, `Segoe UI Semibold` and `Malgun Gothic Semilight` are faces of the
+    /// typographic families Arial, Segoe UI and Malgun Gothic. Word finds a font by these names (docs/office/word-font-model.md §4.1).
+    /// Only faces whose `fontdb` family begins the requested name are read. Of several, the face nearest the requested style.
+    fn query_legacy_family(&self, family: &str, weight: u16, italic: bool) -> Option<fontdb::ID> {
+        let db = self.db.as_ref()?;
+        let want = family.trim().to_lowercase();
+        let mut best: Option<(u32, fontdb::ID)> = None;
+        for info in db.faces() {
+            if !info.families.iter().any(|(name, _)| { let name = name.to_lowercase(); want.len() > name.len() && want.starts_with(&name) }) {
+                continue;
+            }
+            let found = db.with_face_data(info.id, |data, index| {
+                ttf_parser::Face::parse(data, index).ok().is_some_and(|ttf| {
+                    ttf.names().into_iter().any(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode() && n.to_string().is_some_and(|s| s.trim().to_lowercase() == want))
+                })
+            });
+            if found != Some(true) {
+                continue;
+            }
+            let slanted = info.style != fontdb::Style::Normal;
+            let score = u32::from(slanted != italic) * 10_000 + u32::from(info.weight.0.abs_diff(weight));
+            if best.is_none_or(|(b, _)| score < b) {
+                best = Some((score, info.id));
+            }
+        }
+        best.map(|(_, id)| id)
     }
 
     /// Requested family (or comma-separated CSS stack) as a candidate (bundled first, then installed), or None (`MCP-04`).
@@ -336,7 +546,7 @@ impl FontBook {
             } else if trimmed.eq_ignore_ascii_case("Pretendard Bold") {
                 Some(Candidate::Loaded(self.bold))
             } else {
-                self.query(trimmed, weight, italic).map(Candidate::System)
+                self.query(trimmed, weight, italic).map(|id| self.at_weight(id, weight)).or_else(|| self.query_named_instance(trimmed).map(Candidate::Loaded))
             };
             if candidate.is_some() {
                 result = candidate;
@@ -349,6 +559,51 @@ impl FontBook {
             cache.insert(key, result);
         }
         result
+    }
+
+    /// The installed face `id`, or for a variable font with a weight axis whose default is not `weight`, its instance at `weight`
+    /// (clamped to the axis): Word draws `Noto Sans KR` (default instance Thin) at Regular (docs/office/word-font-model.md §4.1).
+    fn at_weight(&self, id: fontdb::ID, weight: u16) -> Candidate {
+        let Some(base) = self.load_system(id) else { return Candidate::System(id) };
+        let face = self.face(base);
+        let Some(axis) = face.ttf.variation_axes().into_iter().find(|axis| axis.tag == WGHT) else { return Candidate::System(id) };
+        let value = f32::from(weight).clamp(axis.min_value, axis.max_value);
+        if (value - axis.def_value).abs() < 0.5 {
+            return Candidate::System(id);
+        }
+        let coords = vec![(WGHT, value)];
+        let named = named_instances(&face.ttf).into_iter().find(|instance| instance.coords.iter().all(|(tag, v)| if *tag == WGHT { (v - value).abs() < 0.5 } else { face.ttf.variation_axes().into_iter().any(|axis| axis.tag == *tag && (axis.def_value - v).abs() < 0.5) }));
+        let postscript = named.map(|instance| instance.postscript.unwrap_or_else(|| format!("{}-{}", face.family.replace(' ', ""), instance.subfamily.replace(' ', ""))));
+        self.instance(&face, coords, postscript).map_or(Candidate::System(id), Candidate::Loaded)
+    }
+
+    /// The named instance of an installed variable font whose family and subfamily names make `family` (`Bahnschrift Light`,
+    /// `Noto Sans KR Medium`). Only faces whose `fontdb` family begins the requested name are read.
+    fn query_named_instance(&self, family: &str) -> Option<usize> {
+        let db = self.db.as_ref()?;
+        let want = family.trim().to_lowercase();
+        let ids: Vec<fontdb::ID> = db.faces().filter(|info| info.families.iter().any(|(name, _)| { let name = name.to_lowercase(); want.len() > name.len() && want.starts_with(&name) })).map(|info| info.id).collect();
+        for id in ids {
+            let Some(base) = self.load_system(id) else { continue };
+            let face = self.face(base);
+            if !face.ttf.is_variable() {
+                continue;
+            }
+            let families = face_family_names(&face.face_ref());
+            for instance in named_instances(&face.ttf) {
+                if families.iter().any(|name| format!("{} {}", name.trim(), instance.subfamily.trim()).to_lowercase() == want) {
+                    let postscript = instance.postscript.clone().unwrap_or_else(|| format!("{}-{}", face.family.replace(' ', ""), instance.subfamily.replace(' ', "")));
+                    return self.instance(&face, instance.coords, Some(postscript));
+                }
+            }
+        }
+        None
+    }
+
+    /// The instance of the variable face `base` at `coords`, loaded once.
+    fn instance(&self, base: &Face, coords: Vec<(ttf_parser::Tag, f32)>, postscript: Option<String>) -> Option<usize> {
+        let face = Face::parse_instance(base.data, base.file_sha256.clone(), base.index, Some(base.family.clone()), &coords, postscript).ok()?;
+        Some(self.register(face))
     }
 
     /// Fallback candidates after the requested family: bundled Pretendard, then system list.
@@ -400,5 +655,57 @@ mod tests {
         }
         assert!(book.resolve_cache.lock().unwrap().len() <= RESOLVE_CACHE_LIMIT);
         assert_eq!(book.resolve("Pretendard", 400, false), Some(Candidate::Loaded(book.regular)), "resolution is unchanged");
+    }
+
+    /// A face is found by its font family name (name ID 1) where `fontdb` lists its typographic family (name ID 16), and a Windows
+    /// font substitute name by its substitute (docs/office/word-font-model.md §4.1). Checks the installed fonts that exist.
+    #[test]
+    fn faces_are_found_by_their_family_names_and_substitutes() {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let book = FontBook::new(&fonts, true).expect("fonts");
+        let postscript = |family: &str, weight: u16| book.resolve(family, weight, false).and_then(|c| book.load(c)).map(|id| book.face(id).postscript_name.clone());
+        for (family, base, expected) in [
+            ("Arial Black", "Arial", "Arial-Black"),
+            ("Segoe UI Semibold", "Segoe UI", "SegoeUI-Semibold"),
+            ("Malgun Gothic Semilight", "Malgun Gothic", "MalgunGothic-Semilight"),
+            ("맑은 고딕 Semilight", "Malgun Gothic", "MalgunGothic-Semilight"),
+            ("Times", "Times New Roman", "TimesNewRomanPSMT"),
+            ("Helvetica", "Arial", "ArialMT"),
+        ] {
+            if postscript(base, 400).is_none() || (family != "Times" && family != "Helvetica" && !book.db.as_ref().unwrap().faces().any(|f| f.post_script_name == expected)) {
+                continue;
+            }
+            if book.db.as_ref().unwrap().faces().any(|f| f.families.iter().any(|(n, _)| n == family)) {
+                continue; // A host whose fontdb lists the name itself (Times on macOS).
+            }
+            assert_eq!(postscript(family, 400).as_deref(), Some(expected), "{family}");
+        }
+        assert_eq!(book.resolve("Arial Blackish", 400, false), None, "a longer name is not a family name");
+    }
+
+    /// A variable font is drawn at the run's weight (`Noto Sans KR`, default instance Thin, at 400) or at the named instance its
+    /// name gives (`Noto Sans KR Light`), and a scene's instance is found again by a renderer that has not loaded it
+    /// (docs/office/word-font-model.md §4.1, F2). Needs Noto Sans KR installed as a variable font.
+    #[test]
+    fn variable_fonts_are_drawn_at_the_requested_instance() {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let book = FontBook::new(&fonts, true).expect("fonts");
+        let Some(Candidate::System(base)) = book.resolve("Noto Sans KR", 100, false) else { return };
+        let base = book.face(book.load_system(base).unwrap());
+        if !base.ttf.is_variable() {
+            return;
+        }
+        let at = |family: &str, weight: u16| book.face(book.load(book.resolve(family, weight, false).unwrap()).unwrap());
+        let regular = at("Noto Sans KR", 400);
+        assert_eq!((regular.weight, regular.postscript_name.as_str(), regular.embeddable), (400, "NotoSansKR-Regular", false));
+        assert_eq!(regular.variations.get("wght").map(String::as_str), Some("400"));
+        let a = |face: &Face| face.ttf.glyph_hor_advance(face.ttf.glyph_index('A').unwrap()).unwrap();
+        assert_eq!((a(&base), a(&regular)), (574, 608), "the advance of A at Thin and at Regular");
+        let light = at("Noto Sans KR Light", 400);
+        assert_eq!((light.weight, light.postscript_name.as_str()), (300, "NotoSansKR-Light"));
+        assert_eq!(at("noto sans kr medium", 700).weight, 500, "a named instance keeps its weight");
+        let fresh = FontBook::new(&fonts, true).expect("fonts");
+        let again = fresh.face_for_ref(&light.face_ref()).expect("the instance is found again");
+        assert_eq!((again.key.as_str(), again.weight), (light.key.as_str(), 300));
     }
 }

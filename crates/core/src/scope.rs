@@ -175,6 +175,7 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
             | designllm_contracts::OfficeEdit::CopyRange{..} | designllm_contracts::OfficeEdit::MoveRange{..} | designllm_contracts::OfficeEdit::AutoFill{..}
             | designllm_contracts::OfficeEdit::InsertCells{..} | designllm_contracts::OfficeEdit::DeleteCells{..}, ..} => return None,
         EditOfficeObject {object_id, edit: designllm_contracts::OfficeEdit::CellFormat { range, .. } | designllm_contracts::OfficeEdit::ClearCells { range, .. } | designllm_contracts::OfficeEdit::SortRange { range, .. } | designllm_contracts::OfficeEdit::SetBorders { range, .. } | designllm_contracts::OfficeEdit::CellIndent { range, .. } | designllm_contracts::OfficeEdit::CellUnderline { range, .. }} => (vec![format!("{object_id}!{range}")], BTreeSet::new()),
+        EditOfficeObject {object_id, edit: designllm_contracts::OfficeEdit::SetCellNote { cell, .. } | designllm_contracts::OfficeEdit::DeleteCellNote { cell } | designllm_contracts::OfficeEdit::ThreadedComment { cell, .. }} => (vec![format!("{object_id}!{cell}")], BTreeSet::new()),
         EditOfficeObject {object_id,..} => (vec![object_id.clone()], BTreeSet::new()),
         SetCanvasBoardMemos { page_id, expected, memos } => {
             let mut targets = vec![page_id.clone()];
@@ -206,12 +207,18 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
         InsertPage { .. } | DuplicatePage { .. } | AddPanel { .. } | SetCaption { .. } => return None,
         // A theme change restyles every slide: a whole-document change. op_targets still reserves "theme".
         SetTheme { .. } => return None,
+        // The body fields of a DOCX document are updated across the whole document: a whole-document change.
+        UpdateFields => return None,
+        // A header or footer edit names no node: a whole-document change, as for UpdateFields.
+        SetStoryText { .. } => return None,
+        // A comment is named by its w:id, not a node; accepting or rejecting the changes reaches the whole document.
+        RemoveComment { .. } | ResolveAllRevisions { .. } => return None,
         // Each of these addresses what op_targets lists and creates nothing. Listed, not `_`: an Operation added to the
         // enum must be placed here and in op_targets (both matches are exhaustive).
         ReplaceText { .. } | SetTextStyleRange { .. } | SetText { .. } | SetGeometry { .. } | RemoveNode { .. }
         | SetLayout { .. } | SetInteraction { .. } | SetInteractions { .. } | SetVariantStyle { .. }
         | ReplaceImageAsset { .. } | SetCanvasImageCrop { .. } | SetStyle { .. } | SetNamedStyle { .. }
-        | SetParagraphFormat { .. } | SetPageSetup { .. } | SetTableDimensions { .. } | RemovePage { .. }
+        | SetParagraphFormat { .. } | SetPageSetup { .. } | SetTableDimensions { .. } | RemovePage { .. } | InsertSectionBreak { .. } | InsertFootnote { .. } | InsertEndnote { .. } | InsertBookmark { .. } | InsertCrossReference { .. } | InsertCaption { .. } | InsertTextBox { .. } | SetWatermark { .. } | InsertShape { .. } | SetEndnotePosition { .. } | SetPageBorders { .. } | SetPageColor { .. } | SetParagraphStyle { .. } | SetBordersShading { .. } | InsertHyperlink { .. } | CopyText { .. } | JoinList { .. } | ApplyListTemplate { .. } | ListIndent { .. } | SplitParagraph { .. } | MergeParagraphs { .. } | SetTrackChanges { .. } | InsertComment { .. } | InsertTableOfContents { .. }
         | SetPageNotes { .. } | RemovePanel { .. } | SetPlot { .. } | SetPlotDisplay { .. } | SetAxisLabel { .. }
         | SetAxisTicks { .. } | SetPanelLabel { .. } | SetDiagramProvenance { .. } | SetFigureImageTransform { .. }
         | SetFigureImageCalibration { .. } | SetCommonLegend { .. } | SetFigureVisualReview { .. }
@@ -527,6 +534,19 @@ mod tests {
         let workbook = Artifact::new(ArtifactKind::Xlsx, "test", "workbook.xlsx.v1", ArtifactBody::Workbook(vec![]));
         let held = closed_ids(&workbook, &targets.into_iter().collect()).unwrap();
         assert!(held.contains("1!C3"));
+    }
+
+    #[test]
+    fn workbook_note_and_comment_edits_scope_the_target_cell() {
+        use designllm_contracts::{OfficeEdit, WorkbookThreadChange};
+        for edit in [
+            OfficeEdit::SetCellNote { cell: "B2".into(), author: "A".into(), text: "note".into() },
+            OfficeEdit::DeleteCellNote { cell: "B2".into() },
+            OfficeEdit::ThreadedComment { cell: "B2".into(), change: WorkbookThreadChange::Resolve { resolved: true } },
+        ] {
+            let op = Operation::EditOfficeObject { object_id: "1".into(), edit };
+            assert_eq!(op_scope(&op, &BTreeSet::new()).unwrap().0, ["1!B2"]);
+        }
     }
 
     #[test]

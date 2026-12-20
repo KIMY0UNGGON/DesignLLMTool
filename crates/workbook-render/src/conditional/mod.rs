@@ -30,7 +30,7 @@
 use crate::a1::{column_index, MAX_COLUMN, MAX_ROW};
 use crate::color::rgb_text as hex_string;
 use crate::geometry::{parse_range, Span};
-use designllm_contracts::{WorkbookCfKind, WorkbookCfPoint, WorkbookConditionalFormat, WorkbookDxf};
+use designllm_contracts::{WorkbookCfKind, WorkbookCfPoint, WorkbookConditionalFormat, WorkbookDataBarAxis, WorkbookDataBarOptions, WorkbookDxf};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -57,12 +57,16 @@ pub trait CfGrid {
     fn value(&self, row: u32, col: u32) -> CfValue;
 }
 
-/// A data bar on one cell: `fraction` of the cell width (0.0 to 1.0), and its colour as `#RRGGBB`.
+/// A data bar's position and length as fractions of the cell width, its colours, and an optional axis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DataBarMark {
+    pub start: f64,
     pub fraction: f64,
     pub color: String,
     pub show_value: bool,
+    pub gradient: bool,
+    pub border_color: Option<String>,
+    pub axis: Option<(f64, String)>,
 }
 
 /// An icon of an icon set on one cell. `index` 0 is the lowest of `count` icons.
@@ -428,7 +432,7 @@ mod tests {
             vec![
                 rule(1, cell_kind("containsBlanks", &["1"]), fill("#FF0000")),
                 rule(2, WorkbookCfKind::ColorScale { points: vec![point("min", ""), point("max", "")], colors: vec!["#GG0000".into(), "#000000".into()] }, None),
-                rule(3, WorkbookCfKind::DataBar { min: point("min", ""), max: point("nope", ""), color: "#638EC6".into(), show_value: true }, None),
+                rule(3, WorkbookCfKind::DataBar { min: point("min", ""), max: point("nope", ""), color: "#638EC6".into(), show_value: true, options: None }, None),
             ],
         )];
         let detail = evaluate_detailed(&formats, &grid, 10, 10);
@@ -613,7 +617,7 @@ mod tests {
     #[test]
     fn data_bar_defaults_to_lowest_and_highest_and_clamps() {
         let grid = sheet(vec![n(1, 1, 10.0), n(2, 1, 20.0), n(3, 1, 30.0), n(4, 1, 40.0)]);
-        let default_bar = WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "FF638EC6".into(), show_value: true };
+        let default_bar = WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "FF638EC6".into(), show_value: true, options: None };
         let formats = vec![block(&["A1:A4"], vec![rule(1, default_bar, None)])];
         let out = evaluate(&formats, &grid, 10, 5);
         let fractions: Vec<f64> = (1..=4).map(|r| out[&(r, 1)].data_bar.as_ref().unwrap().fraction).collect();
@@ -624,7 +628,7 @@ mod tests {
         assert_eq!(out[&(1, 1)].data_bar.as_ref().unwrap().color, "#638EC6");
         // Fixed bounds clamp: 30 with max 20 is full, -5 with min 0 is empty.
         let grid = sheet(vec![n(1, 1, 30.0), n(2, 1, -5.0)]);
-        let fixed = WorkbookCfKind::DataBar { min: point("num", "0"), max: point("num", "20"), color: "#638EC6".into(), show_value: false };
+        let fixed = WorkbookCfKind::DataBar { min: point("num", "0"), max: point("num", "20"), color: "#638EC6".into(), show_value: false, options: None };
         let formats = vec![block(&["A1:A2"], vec![rule(1, fixed, None)])];
         let out = evaluate(&formats, &grid, 10, 5);
         assert_close(out[&(1, 1)].data_bar.as_ref().unwrap().fraction, 1.0);
@@ -632,10 +636,36 @@ mod tests {
         assert!(!out[&(1, 1)].data_bar.as_ref().unwrap().show_value);
         // Equal bounds draw a half-width bar (Excel: 242 px of a 484 px full bar).
         let grid = sheet(vec![n(1, 1, 5.0), n(2, 1, 5.0)]);
-        let flat = WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true };
+        let flat = WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true, options: None };
         let formats = vec![block(&["A1:A2"], vec![rule(1, flat, None)])];
         let out = evaluate(&formats, &grid, 10, 5);
         assert_close(out[&(2, 1)].data_bar.as_ref().unwrap().fraction, 0.5);
+    }
+
+    #[test]
+    fn negative_data_bars_use_the_saved_axis_and_colors() {
+        let grid = sheet(vec![n(1, 1, -10.0), n(2, 1, 0.0), n(3, 1, 20.0)]);
+        let options = WorkbookDataBarOptions { axis: WorkbookDataBarAxis::Automatic, axis_color: Some("#010203".into()), negative_fill_color: Some("#FF0000".into()), gradient: false, ..Default::default() };
+        let kind = WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true, options: Some(options) };
+        let out = evaluate(&[block(&["A1:A3"], vec![rule(1, kind, None)])], &grid, 10, 5);
+        let negative = out[&(1, 1)].data_bar.as_ref().unwrap();
+        assert_close(negative.start, 0.0);
+        assert_close(negative.fraction, 1.0 / 3.0);
+        assert_eq!(negative.color, "#FF0000");
+        assert!(!negative.gradient);
+        assert_eq!(negative.axis.as_ref().unwrap().1, "#010203");
+        assert_close(out[&(2, 1)].data_bar.as_ref().unwrap().fraction, 0.0);
+        let positive = out[&(3, 1)].data_bar.as_ref().unwrap();
+        assert_close(positive.start, 1.0 / 3.0);
+        assert_close(positive.fraction, 2.0 / 3.0);
+        assert_eq!(positive.color, "#638EC6");
+        let options = WorkbookDataBarOptions { axis: WorkbookDataBarAxis::Midpoint, ..Default::default() };
+        let kind = WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true, options: Some(options) };
+        let out = evaluate(&[block(&["A1:A3"], vec![rule(1, kind, None)])], &grid, 10, 5);
+        assert_close(out[&(1, 1)].data_bar.as_ref().unwrap().start, 0.25);
+        assert_close(out[&(1, 1)].data_bar.as_ref().unwrap().fraction, 0.25);
+        assert_close(out[&(3, 1)].data_bar.as_ref().unwrap().start, 0.5);
+        assert_close(out[&(3, 1)].data_bar.as_ref().unwrap().fraction, 0.5);
     }
 
     #[test]

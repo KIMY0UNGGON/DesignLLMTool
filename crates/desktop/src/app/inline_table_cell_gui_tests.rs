@@ -97,7 +97,7 @@ fn office_table_cells_accept_input_on_the_page() {
         window.frame(&mut host, 1.0, vec![Event::Text("한글".into())]);
         let artifact = host.artifact(&id);
         let updated = super::doc_tree::find_paragraph(&artifact, &cell_id).expect("the original paragraph");
-        assert_eq!(super::doc_tree::paragraph_text(updated), "한글", "{kind}");
+        assert_eq!(super::doc_tree::paragraph_text(&updated), "한글", "{kind}");
         let revision = artifact.revision;
         let ArtifactBody::Flow(after) = artifact.body else { panic!("office document") };
         let edited = after.sections[0].blocks.iter().find_map(|block| match block {
@@ -135,7 +135,7 @@ fn office_table_cells_accept_input_on_the_page() {
         window.frame(&mut host, 1.0, vec![Event::Text("!".into())]);
         let artifact = host.artifact(reopened_id);
         let updated = super::doc_tree::find_paragraph(&artifact, &saved_cell.id).unwrap();
-        assert_eq!(super::doc_tree::paragraph_text(updated), "한!글");
+        assert_eq!(super::doc_tree::paragraph_text(&updated), "한!글");
     }
 }
 
@@ -167,7 +167,7 @@ fn a_paginated_flow_paragraph_keeps_its_full_editor_and_caret() {
     assert!(window.app.page_textures[&0].revision < revision, "the edit is acknowledged before its render");
     assert!(window.app.flow_uses_paragraph_editor(), "the editor stays open while rendering");
     let artifact = host.artifact(&id);
-    let result = super::doc_tree::paragraph_text(super::doc_tree::find_paragraph(&artifact, &paragraph_id).unwrap());
+    let result = super::doc_tree::paragraph_text(&super::doc_tree::find_paragraph(&artifact, &paragraph_id).unwrap());
     assert_eq!(result, "Line!".to_owned() + &original[4..]);
 }
 

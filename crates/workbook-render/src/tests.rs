@@ -17,7 +17,7 @@ impl RenderProvider for Stub {
         let chars = text.chars().count() as i64;
         let ascent = em * 9 / 10;
         let descent = em / 5;
-        Ok(ShapedText {
+        Ok(ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: chars * em / 2, height: ascent + descent },
             baseline: ascent,
             ascent,
@@ -66,6 +66,8 @@ fn sheet(name: &str) -> Worksheet {
         rows: 0,
         columns: 0,
         cells: BTreeMap::new(),
+        notes: BTreeMap::new(),
+        threads: BTreeMap::new(),
         merges: Vec::new(),
         column_widths: Vec::new(),
         row_heights: BTreeMap::new(),
@@ -237,6 +239,22 @@ fn indent_moves_left_aligned_text_and_rotation_adds_a_node_transform() {
 }
 
 #[test]
+fn print_break_reserves_the_grid_edges_above_and_below_the_rows() {
+    let mut ws = sheet("Data");
+    ws.normal_font_family = Some("Gulim".into());
+    ws.normal_font_size = Some(9.0);
+    ws.row_heights.insert("1".into(), 30.0);
+    ws.row_heights.insert("2".into(), 30.0);
+    for row in 1..=65 {
+        ws.cells.insert(format!("A{row}"), text_cell(&row.to_string()));
+    }
+    let pages = layout_one(&ws);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(texts(&pages[0]).last().unwrap(), "61");
+    assert_eq!(texts(&pages[1])[0], "62");
+}
+
+#[test]
 fn a_tall_sheet_splits_at_100_percent_and_fits_on_one_page_when_asked() {
     let mut ws = sheet("S");
     for row in 1..=60 {
@@ -269,6 +287,26 @@ fn a_hidden_sheet_and_an_empty_sheet_print_nothing() {
     hidden.cells.insert("A1".into(), text_cell("x"));
     assert!(layout_one(&hidden).is_empty());
     assert!(layout_one(&sheet("Empty")).is_empty());
+}
+
+#[test]
+fn separate_print_areas_have_distinct_pages_in_order_with_continuous_numbers() {
+    let mut ws = sheet("Areas");
+    for (address, label) in [("A1","TOP"), ("A5","GAP"), ("A8","BOTTOM"), ("D1","OUTSIDE")] {
+        ws.cells.insert(address.into(), text_cell(label));
+    }
+    ws.page_setup = Some(WorkbookPageSetup {
+        print_area: Some("A8:B10,A1:B3".into()),
+        use_first_page_number: true, first_page_number: 7,
+        footer: designllm_contracts::WorkbookHeaderFooter { left: String::new(), center: "&P of &N".into(), right: String::new() },
+        ..Default::default()
+    });
+    let scene = layout(std::slice::from_ref(&ws), &Stub, &LayoutOptions::default()).unwrap();
+    assert_eq!(scene.pages.iter().map(|p| texts(p).join("|")).collect::<Vec<_>>(), ["BOTTOM|7 of 2", "TOP|8 of 2"]);
+    assert_ne!(scene.pages[0].id, scene.pages[1].id);
+    assert_eq!(texts(&select_pages(&scene, Some(&[1])).pages[0])[0], "TOP");
+    ws.page_setup.as_mut().unwrap().print_area = Some("A1:B3,#REF!".into());
+    assert!(layout(&[ws], &Stub, &LayoutOptions::default()).is_err());
 }
 
 #[test]
@@ -449,7 +487,7 @@ fn a_data_bar_is_a_gradient_as_wide_as_its_share_of_the_cell() {
         ws.cells.insert(format!("A{}", row + 1), number_cell(&format!("{value}"), value));
     }
     let point = |kind: &str| WorkbookCfPoint { kind: kind.into(), value: String::new() };
-    let kind = WorkbookCfKind::DataBar { min: point("min"), max: point("max"), color: "#638EC6".into(), show_value: true };
+    let kind = WorkbookCfKind::DataBar { min: point("min"), max: point("max"), color: "#638EC6".into(), show_value: true, options: None };
     ws.conditional_formats.push(WorkbookConditionalFormat {
         ranges: vec!["A1:A4".into()],
         rules: vec![WorkbookCfRule { priority: 1, stop_if_true: false, kind, format: None }],
@@ -561,6 +599,76 @@ fn chart_fixture(spec: &designllm_contracts::WorkbookChartSpec) -> (Worksheet, B
     (ws, BTreeMap::from([("xl/charts/chart1.xml".to_string(), xml.into_bytes())]))
 }
 
+/// The printed page of a chart drawn from `spec` over the four quarters of `chart_fixture`.
+fn chart_page(spec: &designllm_contracts::WorkbookChartSpec) -> RenderPage {
+    let (mut ws, parts) = chart_fixture(spec);
+    ws.drawings.push(drawing((0, 6), (8, 24), designllm_contracts::WorkbookDrawingKind::Chart {
+        title: String::new(),
+        media: None,
+        part: "xl/charts/chart1.xml".into(),
+        spec: Some(spec.clone()),
+    }));
+    let options = LayoutOptions { charts: parts, ..LayoutOptions::default() };
+    let scene = layout(&[ws], &Stub, &options).expect("layout");
+    scene.pages.into_iter().next().expect("a page")
+}
+
+fn titled_spec(chart_type: designllm_contracts::WorkbookChartType) -> designllm_contracts::WorkbookChartSpec {
+    use designllm_contracts::WorkbookChartSeries;
+    designllm_contracts::WorkbookChartSpec {
+        chart_type,
+        series: vec![WorkbookChartSeries { chart_type: None, name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: None, color: None }],
+        categories: Some("Data!$A$2:$A$5".into()),
+        title: None,
+        x_axis_title: Some("Quarter".into()),
+        y_axis_title: Some("Units".into()),
+        legend: None,
+        data_labels: false,
+    }
+}
+
+/// The text primitive that shows `text`: its node and bounds.
+fn text_of<'p>(page: &'p RenderPage, text: &str) -> Option<(&'p str, Rect)> {
+    page.primitives.iter().find_map(|p| match p {
+        Primitive::Text { node_id, bounds, text: shown, .. } if shown == text => Some((node_id.as_str(), *bounds)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_column_charts_value_axis_title_is_turned_up_at_its_left_and_its_category_title_sits_below() {
+    let page = chart_page(&titled_spec(designllm_contracts::WorkbookChartType::ColumnClustered));
+    let (units_node, units) = text_of(&page, "Units").expect("the value axis title is drawn");
+    let turn = page.node_transforms.iter().find(|t| t.node_id == units_node).expect("the value axis title is turned");
+    assert_eq!(turn.rotation_millidegrees, -90_000, "read from bottom to top, as Excel's rot=-5400000");
+    assert_eq!(turn.bounds, units, "turned about the centre of its own line");
+    let (quarter_node, quarter) = text_of(&page, "Quarter").expect("the category axis title is drawn");
+    assert!(page.node_transforms.iter().all(|t| t.node_id != quarter_node), "the horizontal title is not turned");
+    let (_, q1) = text_of(&page, "Q1").expect("a category label");
+    assert!(quarter.y > q1.y, "the category title is below the category labels");
+    let (_, zero) = text_of(&page, "0").expect("the zero tick label");
+    assert!(units.x + units.width / 2 < zero.x, "the turned title is left of the tick labels");
+}
+
+#[test]
+fn a_bar_charts_category_title_is_the_turned_one() {
+    let page = chart_page(&titled_spec(designllm_contracts::WorkbookChartType::BarClustered));
+    let (quarter_node, _) = text_of(&page, "Quarter").expect("the category axis title is drawn");
+    assert!(page.node_transforms.iter().any(|t| t.node_id == quarter_node && t.rotation_millidegrees == -90_000));
+    let (units_node, _) = text_of(&page, "Units").expect("the value axis title is drawn");
+    assert!(page.node_transforms.iter().all(|t| t.node_id != units_node));
+}
+
+#[test]
+fn a_tall_chart_of_data_up_to_four_and_a_half_ticks_by_half_units() {
+    // X10: the S5 comparison (data up to 4.5, Excel drew 0 to 5 by 0.5); the fixture's top value is 4.5.
+    let page = chart_page(&designllm_contracts::WorkbookChartSpec { x_axis_title: None, y_axis_title: None, ..titled_spec(designllm_contracts::WorkbookChartType::ColumnClustered) });
+    for label in ["0", "0.5", "4.5", "5"] {
+        assert!(text_of(&page, label).is_some(), "tick {label} drawn: {:?}", texts(&page));
+    }
+    assert!(text_of(&page, "5.5").is_none());
+}
+
 #[test]
 #[ignore = "writes chart frames for the X5-F visual check"]
 fn chart_frames() {
@@ -585,11 +693,11 @@ fn chart_frames() {
         let scatter = chart_type == WorkbookChartType::Scatter;
         let pie = matches!(chart_type, WorkbookChartType::Pie | WorkbookChartType::Doughnut);
         let series = if pie {
-            vec![WorkbookChartSeries { name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: None, color: None }]
+            vec![WorkbookChartSeries { chart_type: None, name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: None, color: None }]
         } else {
             vec![
-                WorkbookChartSeries { name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: scatter.then(|| "Data!$B$2:$B$5".to_string()), color: None },
-                WorkbookChartSeries { name_ref: Some("Data!$C$1".into()), name: None, values: "Data!$C$2:$C$5".into(), x_values: scatter.then(|| "Data!$C$2:$C$5".to_string()), color: None },
+                WorkbookChartSeries { chart_type: None, name_ref: Some("Data!$B$1".into()), name: None, values: "Data!$B$2:$B$5".into(), x_values: scatter.then(|| "Data!$B$2:$B$5".to_string()), color: None },
+                WorkbookChartSeries { chart_type: None, name_ref: Some("Data!$C$1".into()), name: None, values: "Data!$C$2:$C$5".into(), x_values: scatter.then(|| "Data!$C$2:$C$5".to_string()), color: None },
             ]
         };
         let spec = WorkbookChartSpec {
@@ -658,7 +766,7 @@ impl RenderProvider for ExactArial {
         }
         let ascent = em * 9 / 10;
         let descent = em / 5;
-        Ok(ShapedText {
+        Ok(ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: x, height: ascent + descent },
             baseline: ascent,
             ascent,

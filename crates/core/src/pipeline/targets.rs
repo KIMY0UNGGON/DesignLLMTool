@@ -39,12 +39,21 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
             ids.push(node.id.clone());
             ids
         }
-        SetParagraphFormat { paragraph_id, .. } => vec![paragraph_id.clone()],
+        SetParagraphFormat { paragraph_id, .. } | InsertFootnote { paragraph_id, .. } | InsertEndnote { paragraph_id, .. } | InsertCrossReference { paragraph_id, .. } | SetParagraphStyle { paragraph_id, .. } | JoinList { paragraph_id, .. } | ApplyListTemplate { paragraph_id, .. } => vec![paragraph_id.clone()],
+        ListIndent { paragraph_id, selection, .. } => std::iter::once(paragraph_id).chain(selection).cloned().collect(),
+        SplitParagraph { paragraph_id, .. } => vec![paragraph_id.clone()],
+        MergeParagraphs { paragraph_id, next_id } => vec![paragraph_id.clone(), next_id.clone()],
+        InsertComment { range, .. } | InsertHyperlink { range, .. } | InsertBookmark { range, .. } => vec![range.paragraph_id.clone()],
+        CopyText { paragraph_id, .. } => vec![paragraph_id.clone()],
+        InsertCaption { target_id, .. } => vec![target_id.clone()],
+        InsertTextBox { paragraph_id, .. } | InsertShape { paragraph_id, .. } => vec![paragraph_id.clone()],
+        SetBordersShading { paragraph_ids, range, .. } => paragraph_ids.iter().cloned().chain(range.iter().map(|r| r.paragraph_id.clone())).collect(),
+        InsertTableOfContents { section_id, .. } => vec![section_id.clone()],
         SetPageSetup { section_id, .. } => vec![section_id.clone()],
         EditOfficeObject { object_id, edit: designllm_contracts::OfficeEdit::CellFormat { range, .. } | designllm_contracts::OfficeEdit::ClearCells { range, .. } | designllm_contracts::OfficeEdit::SortRange { range, .. } | designllm_contracts::OfficeEdit::SetBorders { range, .. } | designllm_contracts::OfficeEdit::CellIndent { range, .. } | designllm_contracts::OfficeEdit::CellUnderline { range, .. } } => vec![format!("{object_id}!{range}")],
         EditOfficeObject { object_id, .. } => vec![object_id.clone()],
         SetTableDimensions { table_id, .. } => vec![table_id.clone()],
-        InsertFlowBlock { section_id, .. } => vec![section_id.clone()],
+        InsertFlowBlock { section_id, .. } | InsertSectionBreak { section_id, .. } => vec![section_id.clone()],
         // A reorder addresses the pages or panels it lists (op_scope: the same ids).
         ReorderPages { page_ids } => page_ids.clone(),
         ReorderPanels { panel_ids } => panel_ids.clone(),
@@ -74,6 +83,10 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
         SetDiagramProvenance { panel_id, element_id, .. } => vec![panel_id.clone(), element_id.clone()],
         SetFigureImageTransform { panel_id, .. } | SetFigureImageCalibration { panel_id, .. } => vec![panel_id.clone()],
         SetCommonLegend { .. } | SetFigureVisualReview { .. } => vec![],
+        // The body fields of a DOCX document span the document: op_scope returns None, so no single id is addressed.
+        UpdateFields | SetTrackChanges { .. } | SetWatermark { .. } | SetEndnotePosition { .. } | SetPageBorders { .. } | SetPageColor { .. } | RemoveComment { .. } | ResolveAllRevisions { .. } => vec![],
+        // A header or footer part is not an addressed node: the change names no node id.
+        SetStoryText { .. } => vec![],
         // created when the id is new: an upsert (op_scope addresses an existing id and treats a new one as created).
         PutEvidence { evidence } => vec![evidence.id.clone()],
         PutDataset { dataset } => vec![dataset.id.clone()],

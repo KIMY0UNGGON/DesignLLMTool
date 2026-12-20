@@ -2,12 +2,16 @@ use super::*;
 pub(super) mod widgets;
 mod slides;
 mod docx;
+mod docx_tabs;
+pub(super) use docx::word_at as docx_word_at;
+pub(super) use widgets::east_asian_font;
 mod workbook_page;
 mod workbook_data;
 mod workbook_review;
 mod workbook_formulas;
 mod x5g;
 mod table_design;
+mod pivot_tools;
 #[cfg(test)]
 mod tests;
 use crate::{theme, widgets as app_widgets};
@@ -44,12 +48,16 @@ fn ribbon_group(ui: &mut Ui, p: &theme::Palette, label: &str, collapsed: bool, m
 pub(super) enum Tab {
     Home,
     Insert,
+    Design,
     PageLayout,
+    References,
     Formulas,
     Data,
     Review,
     View,
     TableDesign,
+    PivotAnalyze,
+    PivotDesign,
 }
 
 impl Tab {
@@ -57,12 +65,16 @@ impl Tab {
         match self {
             Self::Home => "home",
             Self::Insert => "insert",
+            Self::Design => "design",
             Self::PageLayout => "page_layout",
+            Self::References => "references",
             Self::Formulas => "formulas",
             Self::Data => "data",
             Self::Review => "review",
             Self::View => "view",
             Self::TableDesign => "table_design",
+            Self::PivotAnalyze => "pivot_analyze",
+            Self::PivotDesign => "pivot_design",
         }
     }
 
@@ -70,13 +82,29 @@ impl Tab {
         match value {
             "home" => Ok(Self::Home),
             "insert" => Ok(Self::Insert),
+            "design" => Ok(Self::Design),
             "page_layout" => Ok(Self::PageLayout),
+            "references" => Ok(Self::References),
             "formulas" => Ok(Self::Formulas),
             "data" => Ok(Self::Data),
             "review" => Ok(Self::Review),
             "view" => Ok(Self::View),
             "table_design" => Ok(Self::TableDesign),
+            "pivot_analyze" => Ok(Self::PivotAnalyze),
+            "pivot_design" => Ok(Self::PivotDesign),
             _ => Err("알 수 없는 리본 탭입니다".into()),
+        }
+    }
+
+    /// Whether a work of `kind` has the tab (the table and pivot tabs also need the active cell in a table).
+    pub(super) fn offered(self, kind: ArtifactKind) -> bool {
+        let word = kind == ArtifactKind::Docx;
+        match self {
+            Self::Home | Self::View => true,
+            Self::Insert => kind != ArtifactKind::WebCode,
+            Self::Design | Self::References => word,
+            Self::PageLayout | Self::Review => word || kind.is_workbook(),
+            Self::Formulas | Self::Data | Self::TableDesign | Self::PivotAnalyze | Self::PivotDesign => kind.is_workbook(),
         }
     }
 }
@@ -96,40 +124,50 @@ impl DesktopApp {
                 let outer = ui.max_rect().expand2(egui::vec2(12.0, 3.0));
                 let behind_tabs = ui.painter().add(egui::Shape::Noop);
                 let in_table = self.x5g_sheet().is_ok_and(|sheet| crate::app::workbook::table_tools::table_at(sheet.data, sheet.active).is_some());
+                let in_pivot = self.in_pivot_table();
                 let mut tab = self.view_ref().ribbon_tab;
                 if tab == Tab::TableDesign && !in_table {
                     tab = Tab::Home;
                 }
+                if matches!(tab, Tab::PivotAnalyze | Tab::PivotDesign) && !in_pivot {
+                    tab = Tab::Home;
+                }
+                if !tab.offered(kind) {
+                    tab = Tab::Home;
+                }
+                let word = kind == ArtifactKind::Docx;
+                let mut selected = None;
                 let row = ui.horizontal(|ui| {
+                    // Word's order is 홈, 삽입, 디자인, 레이아웃, 참조, 검토, 보기; Excel's is 홈, 삽입, 페이지 레이아웃, 수식, 데이터,
+                    // 검토, 보기. Each kind shows the tabs it offers, in this one order.
                     for (next, label, record) in [
                         (Tab::Home, "홈", "리본 홈"),
                         (Tab::Insert, "삽입", "리본 삽입"),
-                        (Tab::PageLayout, "페이지 레이아웃", "리본 페이지 레이아웃"),
+                        (Tab::Design, "디자인", "리본 디자인"),
+                        (Tab::PageLayout, if word { "레이아웃" } else { "페이지 레이아웃" }, if word { "리본 레이아웃" } else { "리본 페이지 레이아웃" }),
+                        (Tab::References, "참조", "리본 참조"),
                         (Tab::Formulas, "수식", "리본 수식"),
                         (Tab::Data, "데이터", "리본 데이터"),
                         (Tab::Review, "검토", "리본 검토"),
                         (Tab::View, "보기", "리본 보기"),
                         (Tab::TableDesign, "표 디자인", "리본 표 디자인"),
+                        (Tab::PivotAnalyze, "피벗 분석", "리본 피벗 분석"),
+                        (Tab::PivotDesign, "피벗 디자인", "리본 피벗 디자인"),
                     ] {
-                        if next == Tab::Data && !kind.is_workbook() {
-                            continue;
-                        }
-                        if next == Tab::Review && !kind.is_workbook() {
-                            continue;
-                        }
-                        if next == Tab::Insert && kind == ArtifactKind::WebCode {
-                            continue;
-                        }
-                        if next == Tab::PageLayout && !kind.is_workbook() {
-                            continue;
-                        }
-                        if next == Tab::Formulas && !kind.is_workbook() {
+                        if !next.offered(kind) {
                             continue;
                         }
                         if next == Tab::TableDesign && !in_table {
                             continue;
                         }
-                        if widgets::ribbon_tab(ui, label, next == tab, record).clicked() {
+                        if matches!(next, Tab::PivotAnalyze | Tab::PivotDesign) && !in_pivot {
+                            continue;
+                        }
+                        let response = widgets::ribbon_tab(ui, label, next == tab, record);
+                        if next == tab {
+                            selected = Some(response.rect);
+                        }
+                        if response.clicked() {
                             self.invoke_ui("nav.ribbon_tab", json!({"tab":next.id()}));
                             tab = self.view_ref().ribbon_tab;
                         }
@@ -137,19 +175,51 @@ impl DesktopApp {
                 }).response.rect;
                 // The band runs edge to edge down to the bottom of the tabs; the selected tab has the strip colour, so it joins the strip.
                 ui.painter().set(behind_tabs, egui::Shape::rect_filled(egui::Rect::from_min_max(outer.left_top(), egui::pos2(outer.right(), row.bottom())), egui::CornerRadius::ZERO, band.tabs));
+                // The border: the strip's outline, open under the selected tab, whose own outline joins it (Office's tab and strip).
+                let stroke = egui::Stroke::new(theme::hairline(ui.ctx()), band.separator);
+                let half = stroke.width / 2.0;
+                let strip = egui::Rect::from_min_max(egui::pos2(outer.left() + half, row.bottom()), egui::pos2(outer.right() - half, outer.bottom() - half));
+                let painter = ui.painter().clone();
+                match selected {
+                    Some(on) => {
+                        painter.hline(strip.left()..=on.left(), strip.top(), stroke);
+                        painter.hline(on.right()..=strip.right(), strip.top(), stroke);
+                        painter.vline(on.left(), on.top()..=strip.top(), stroke);
+                        painter.vline(on.right(), on.top()..=strip.top(), stroke);
+                        painter.hline(on.left()..=on.right(), on.top(), stroke);
+                    }
+                    None => {
+                        painter.hline(strip.x_range(), strip.top(), stroke);
+                    }
+                }
+                painter.vline(strip.left(), strip.y_range(), stroke);
+                painter.vline(strip.right(), strip.y_range(), stroke);
+                // The dividers that `ui.separator()` draws between the groups take the border colour too.
+                ui.visuals_mut().widgets.noninteractive.bg_stroke.color = band.separator;
                 let available = ui.available_width();
                 egui::ScrollArea::horizontal().id_salt(("ribbon-tools", tab.id())).auto_shrink([false, true]).show(ui, |ui| {
                     ui.horizontal_top(|ui| match tab {
                         Tab::Home => self.ribbon_home(ui, &ribbon, kind, available),
+                        Tab::Insert if word => self.docx_insert(ui, &ribbon, available),
                         Tab::Insert => self.ribbon_insert(ui, &ribbon, kind, available),
+                        Tab::Design => self.docx_design(ui, &ribbon, available),
+                        Tab::PageLayout if word => self.docx_layout(ui, &ribbon, available),
                         Tab::PageLayout => self.ribbon_page_layout(ui, available),
+                        Tab::References => self.docx_references(ui, &ribbon, available),
                         Tab::Formulas => self.ribbon_formulas(ui, available),
                         Tab::Data => self.ribbon_data(ui, available),
+                        Tab::Review if word => self.docx_review(ui, &ribbon, available),
                         Tab::Review => self.ribbon_review(ui, available),
+                        Tab::View if word => self.docx_view(ui, &ribbon, available),
                         Tab::View => self.ribbon_view(ui, &ribbon, kind, available),
                         Tab::TableDesign => self.ribbon_table_design(ui, palette, available),
+                        Tab::PivotAnalyze => self.ribbon_pivot_analyze(ui, palette),
+                        Tab::PivotDesign => self.ribbon_pivot_design(ui, palette, available),
                     });
                 });
+                if word {
+                    self.docx_dialogs(ui.ctx());
+                }
             });
         let rect = panel.response.rect;
         ctx.layer_painter(egui::LayerId::background()).hline(
@@ -476,7 +546,7 @@ impl DesktopApp {
         let style = if flow {
             range.and_then(|r| {
                 let para = super::doc_tree::find_paragraph(self.artifact.as_ref()?, &r.paragraph_id)?;
-                let text = designllm_flow::LogicalParagraph::new(para);
+                let text = designllm_flow::LogicalParagraph::new(&para);
                 let span = text.graphemes.get(r.start as usize..r.end as usize)?;
                 if span.iter().any(|g| g.protected) {
                     return None;

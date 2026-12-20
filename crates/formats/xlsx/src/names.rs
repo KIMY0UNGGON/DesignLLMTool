@@ -438,6 +438,11 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
         }
     }
     model.evaluate();
+    let special = live.iter().any(|probe| {
+        let formula = probe.formula.to_ascii_uppercase();
+        formula.contains("AGGREGATE(") || formula.contains("DOLLAR(")
+    });
+    if special { crate::special::apply_sheet(model, sheet); }
     let mut arrays: Vec<(Probe, i32, i32)> = Vec::new();
     for probe in live {
         let (height, width) = (count_at(model, sheet, probe.rows), count_at(model, sheet, probe.columns));
@@ -475,6 +480,7 @@ fn evaluate(model: &mut Model<'_>, rows: &mut [DefinedName], scratch: &mut Scrat
         return;
     }
     model.evaluate();
+    if special { crate::special::apply_sheet(model, sheet); }
     for (index, top, height, width) in areas {
         let lines: Vec<String> = (0..height)
             .map(|r| (0..width).map(|c| cell_text(model, sheet, top + r, ARRAY_COLUMN + c, true)).collect::<Vec<_>>().join(","))
@@ -492,6 +498,61 @@ fn expand_name(names: &[DefinedName], index: usize, sheets: &[String]) -> String
     let mut stack = vec![(names[index].scope, names[index].name.to_uppercase())];
     let mut budget = EXPANSIONS;
     expand(index, names, &targets, &mut stack, &mut budget)
+}
+
+/// Defined names that can introduce a special call into a cell's calculation formula.
+pub(crate) struct SpecialNames {
+    lookup: std::collections::HashMap<(Option<u32>, String), usize>,
+    sheets: Vec<String>,
+    expanded: Vec<Option<String>>,
+}
+
+pub(crate) fn special_names(package: &Package) -> DltResult<Option<SpecialNames>> {
+    let book = package.part(BOOK)?;
+    if ![b"AGGREGATE(".as_slice(), b"DOLLAR(".as_slice()].iter().any(|needle| book.windows(needle.len()).any(|text| text.eq_ignore_ascii_case(needle))) {
+        return Ok(None);
+    }
+    let names = list(package)?;
+    if !names.iter().any(|name| crate::special::has_calls(&name.refers_to)) { return Ok(None); }
+    let sheets = sheet_names(package)?;
+    let targets = targets(&names, &sheets);
+    let expanded = names.iter().enumerate().map(|(index, name)| {
+        let mut stack = vec![(name.scope, name.name.to_uppercase())];
+        let mut budget = EXPANSIONS;
+        let formula = expand(index, &names, &targets, &mut stack, &mut budget);
+        crate::special::has_calls(&formula).then_some(formula)
+    }).collect();
+    let lookup = names.iter().enumerate().map(|(index, name)| ((name.scope, name.name.to_ascii_uppercase()), index)).collect();
+    Ok(Some(SpecialNames { lookup, sheets, expanded }))
+}
+
+impl SpecialNames {
+    pub(crate) fn expand_cell(&self, formula: &str, sheet: u32, row: i32, column: i32) -> DltResult<Option<String>> {
+        let mut output = String::new();
+        let mut changed = false;
+        for piece in pieces(formula) {
+            match piece {
+                Piece::Text(text) => output.push_str(&text),
+                Piece::Name { sheet: qualifier, name, raw } => {
+                    let scope = match qualifier {
+                        Some(ref qualifier) => self.sheets.iter().position(|s| s.eq_ignore_ascii_case(qualifier)).map(|index| index as u32),
+                        None => Some(sheet),
+                    };
+                    let upper = name.to_ascii_uppercase();
+                    let found = scope.and_then(|scope| self.lookup.get(&(Some(scope), upper.clone())).or_else(|| self.lookup.get(&(None, upper))).copied());
+                    if let Some(expanded) = found.and_then(|index| self.expanded[index].as_ref()) {
+                        output.push('(');
+                        output.push_str(&crate::refshift::translate(expanded, i64::from(row - 1), i64::from(column - 1))?);
+                        output.push(')');
+                        changed = true;
+                    } else {
+                        output.push_str(&raw);
+                    }
+                }
+            }
+        }
+        Ok(changed.then_some(output))
+    }
 }
 
 /// The formula of the name `owner`, with the names it reads in place (see `expand_name`).

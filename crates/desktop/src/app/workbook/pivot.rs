@@ -5,7 +5,7 @@ pub use designllm_workbook_ui::pivot::*;
 
 use super::conditional::{area_text, range_bounds};
 use super::*;
-use designllm_contracts::{OfficeEdit, WorkbookPivotItems, WorkbookPivotSource, WorkbookPivotSpec};
+use designllm_contracts::{OfficeEdit, WorkbookPivotItems, WorkbookPivotSource, WorkbookPivotSpec, WorkbookPivotTable};
 use eframe::egui::{self, Id};
 use serde_json::{json, Value};
 
@@ -22,12 +22,14 @@ impl DesktopApp {
         match id {
             "workbook.pivot_new" => {
                 let (_, _, ((top, left), (bottom, right))) = self.pivot_grid_selection()?;
+                let source = area_text(top, left, bottom, right);
                 let dialog = PivotDialog::Create {
-                    source: area_text(top, left, bottom, right),
-                    destination: default_destination(top, right),
+                    destination: new_destination(true, &source),
+                    source,
                     name: String::new(),
                     spec: WorkbookPivotSpec::default(),
                     error: None,
+                    new_sheet: true,
                 };
                 return self.open_pivot_dialog(dialog);
             }
@@ -37,15 +39,7 @@ impl DesktopApp {
                 let ArtifactBody::Workbook(sheets) = &self.artifact.as_ref().filter(|a| a.id == active).ok_or("작업물을 아직 읽는 중입니다")?.body else {
                     return Err("통합 문서가 아닙니다".into());
                 };
-                let table = sheets
-                    .get(sheet)
-                    .and_then(|ws| {
-                        ws.pivot_tables.iter().find(|t| {
-                            range_bounds(&t.range).is_some_and(|((top, left), (bottom, right))| (top..=bottom).contains(&row) && (left..=right).contains(&col))
-                        })
-                    })
-                    .cloned()
-                    .ok_or("피벗 테이블 안의 셀을 선택해 주세요")?;
+                let table = sheets.get(sheet).and_then(|ws| pivot_table_at(&ws.pivot_tables, (row, col))).cloned().ok_or("피벗 테이블 안의 셀을 선택해 주세요")?;
                 let spec = table.spec.clone();
                 return self.open_pivot_dialog(PivotDialog::Fields { table, spec, error: None });
             }
@@ -58,8 +52,9 @@ impl DesktopApp {
                     None | Some(Value::Null) => WorkbookPivotSource { sheet: sheet as u32, range: area_text(top, left, bottom, right) },
                     Some(_) => source_arg(args)?,
                 };
-                let cell = optional_name(args, "cell").unwrap_or_else(|| default_destination(top, right));
-                OfficeEdit::PivotCreate { source, cell, name: optional_name(args, "name"), spec: spec_arg(args)? }
+                let new_sheet = args.get("new_sheet").and_then(Value::as_bool).unwrap_or(false);
+                let cell = optional_name(args, "cell").unwrap_or_else(|| if new_sheet { NEW_SHEET_CELL.to_owned() } else { default_destination(top, right) });
+                OfficeEdit::PivotCreate { source, cell, name: optional_name(args, "name"), spec: spec_arg(args)?, new_sheet }
             }
             "workbook.pivot_refresh" => OfficeEdit::PivotRefresh { name: optional_name(args, "name") },
             "workbook.pivot_refresh_all" => OfficeEdit::PivotRefresh { name: None },
@@ -71,11 +66,22 @@ impl DesktopApp {
         self.change_needed(vec![Operation::EditOfficeObject { object_id: (sheet + 1).to_string(), edit }])
     }
 
-    fn open_pivot_dialog(&mut self, dialog: PivotDialog) -> Result<(), String> {
+    pub(in crate::app) fn open_pivot_dialog(&mut self, dialog: PivotDialog) -> Result<(), String> {
         let active = self.active.as_ref().filter(|a| a.kind.is_workbook()).ok_or("통합 문서가 아닙니다")?.id.clone();
         let grid = self.workbook_grids.get_mut(&active).ok_or("셀을 선택해 주세요")?;
         grid.pivot_dialog = Some(dialog);
         Ok(())
+    }
+
+    /// Opens 피벗 테이블 원본 for `table` with the range it reads now, on the worksheet it names (the active sheet when that is gone).
+    pub(in crate::app) fn open_pivot_source_dialog(&mut self, table: &WorkbookPivotTable) -> Result<(), String> {
+        let (active_sheet, _, _) = self.pivot_grid_selection()?;
+        let active = self.active.as_ref().filter(|a| a.kind.is_workbook()).ok_or("통합 문서가 아닙니다")?.id.clone();
+        let ArtifactBody::Workbook(sheets) = &self.artifact.as_ref().filter(|a| a.id == active).ok_or("작업물을 아직 읽는 중입니다")?.body else {
+            return Err("통합 문서가 아닙니다".into());
+        };
+        let sheet = sheets.iter().position(|ws| ws.name == table.source_sheet).unwrap_or(active_sheet);
+        self.open_pivot_dialog(PivotDialog::Source { name: table.name.clone(), sheet: sheet as u32, range: table.source_range.clone(), error: None })
     }
 
     /// Draws the pivot window of the active workbook and sends what it asks for.
@@ -88,24 +94,34 @@ impl DesktopApp {
         let headers: Vec<String> = match &dialog {
             PivotDialog::Create { source, .. } => sheets.get(sheet).map(|ws| headers_of(ws, source)).unwrap_or_default(),
             PivotDialog::Fields { table, .. } => table.fields.clone(),
+            PivotDialog::Source { .. } => Vec::new(),
         };
         let items: Vec<WorkbookPivotItems> = match &dialog {
             PivotDialog::Fields { table, .. } => table.items.clone(),
-            PivotDialog::Create { .. } => Vec::new(),
+            PivotDialog::Create { .. } | PivotDialog::Source { .. } => Vec::new(),
         };
         let mut open = true;
         let mut action: Option<(&'static str, Value)> = None;
+        // A source change closes its window once sent; the other windows stay open for the next step.
+        let mut close = false;
         match &mut dialog {
-            PivotDialog::Create { source, destination, name, spec, error } => {
+            PivotDialog::Create { source, destination, name, spec, error, new_sheet } => {
                 egui::Window::new(crate::i18n::tr("피벗 테이블 만들기").as_ref())
                     .id(Id::new("workbook-pivot-create"))
                     .open(&mut open)
                     .collapsible(false)
                     .default_width(560.0)
                     .show(ctx, |ui| {
+                        let mut sheet_choice = *new_sheet;
                         egui::Grid::new("workbook-pivot-create-form").min_col_width(90.0).show(ui, |ui| {
                             ui.label(crate::i18n::tr("원본").as_ref());
                             ui.add(egui::TextEdit::singleline(source).desired_width(200.0));
+                            ui.end_row();
+                            ui.label("");
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut sheet_choice, true, crate::i18n::tr("새 워크시트").as_ref());
+                                ui.radio_value(&mut sheet_choice, false, crate::i18n::tr("기존 워크시트").as_ref());
+                            });
                             ui.end_row();
                             ui.label(crate::i18n::tr("위치").as_ref());
                             ui.add(egui::TextEdit::singleline(destination).desired_width(200.0));
@@ -114,6 +130,10 @@ impl DesktopApp {
                             ui.add(egui::TextEdit::singleline(name).hint_text("PivotTable1").desired_width(200.0));
                             ui.end_row();
                         });
+                        if sheet_choice != *new_sheet {
+                            *new_sheet = sheet_choice;
+                            *destination = new_destination(sheet_choice, source);
+                        }
                         ui.separator();
                         draw_spec(ui, spec, &headers, &items);
                         if let Some(message) = error.as_deref() {
@@ -133,6 +153,7 @@ impl DesktopApp {
                                         "workbook.pivot_create",
                                         json!({
                                             "source": { "sheet": sheet, "range": source },
+                                            "new_sheet": *new_sheet,
                                             "cell": destination,
                                             "name": if name.trim().is_empty() { Value::Null } else { Value::String(name.trim().to_owned()) },
                                             "spec": spec.clone(),
@@ -172,8 +193,39 @@ impl DesktopApp {
                         });
                     });
             }
+            PivotDialog::Source { name, sheet, range, error } => {
+                egui::Window::new(crate::i18n::tr("피벗 테이블 원본").as_ref())
+                    .id(Id::new("workbook-pivot-source"))
+                    .open(&mut open)
+                    .collapsible(false)
+                    .default_width(420.0)
+                    .show(ctx, |ui| {
+                        ui.label(format!("{}: {}", crate::i18n::tr("피벗 테이블").as_ref(), name));
+                        ui.horizontal(|ui| {
+                            ui.label(crate::i18n::tr("원본").as_ref());
+                            ui.add(egui::TextEdit::singleline(range).desired_width(200.0));
+                        });
+                        if let Some(message) = error.as_deref() {
+                            ui.colored_label(egui::Color32::from_rgb(190, 40, 40), message);
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button(crate::i18n::tr("확인").as_ref()).clicked() {
+                                if range_bounds(range).is_none() {
+                                    *error = Some("원본 범위를 읽을 수 없습니다".into());
+                                } else {
+                                    action = Some(("workbook.pivot_set_source", json!({ "name": name.as_str(), "source": { "sheet": *sheet, "range": range.as_str() } })));
+                                    close = true;
+                                }
+                            }
+                            if ui.button(crate::i18n::tr("취소").as_ref()).clicked() {
+                                action = Some(("", Value::Null));
+                            }
+                        });
+                    });
+            }
         }
-        let closed = !open || matches!(action, Some(("", _)));
+        let closed = !open || close || matches!(action, Some(("", _)));
         if let Some(grid) = self.workbook_grids.get_mut(&active) {
             if !closed {
                 grid.pivot_dialog = Some(dialog);

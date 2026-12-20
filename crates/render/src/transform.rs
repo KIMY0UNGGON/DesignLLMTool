@@ -131,7 +131,7 @@ impl<'a> Turns<'a> {
     }
 }
 
-fn node_id(primitive: &Primitive) -> &str {
+pub(crate) fn node_id(primitive: &Primitive) -> &str {
     match primitive {
         Primitive::Text { node_id, .. }
         | Primitive::Shape { node_id, .. }

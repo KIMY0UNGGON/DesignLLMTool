@@ -172,6 +172,7 @@ pub(crate) fn field_policy(field: StyleField, element: Element) -> FieldPolicy {
         StyleField::Underline | StyleField::Strikethrough => Refuse("planned for a later phase"),
         StyleField::StrokeStart | StyleField::StrokeEnd => Refuse("line end markers are not supported in paper figures"),
         StyleField::Baseline => Refuse("superscript and subscript are not supported in paper figures"),
+        StyleField::EastAsiaFamily => Refuse("an East Asian face apart from the font is a Word document field"),
     }
 }
 
@@ -531,6 +532,7 @@ fn operation(op: &Operation, out: &mut Refusals, kinds: &mut BTreeMap<String, El
         | Operation::InsertFlowBlock { .. }
         | Operation::RemovePage { .. }
         | Operation::DuplicatePage { .. }
+        | Operation::UpdateFields | Operation::SetStoryText { .. } | Operation::InsertSectionBreak { .. } | Operation::InsertFootnote { .. } | Operation::InsertEndnote { .. } | Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. } | Operation::SetParagraphStyle { .. } | Operation::SetTrackChanges { .. } | Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::CopyText { .. } | Operation::JoinList { .. } | Operation::ApplyListTemplate { .. } | Operation::ListIndent { .. } | Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. }
         | Operation::ReorderPages { .. }
         | Operation::SetPageNotes { .. }
         | Operation::RemovePanel { .. }

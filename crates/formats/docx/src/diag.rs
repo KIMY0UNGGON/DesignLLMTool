@@ -23,6 +23,20 @@ pub const XML_COMMENT_EDIT_REFUSED: &str = "docx.xml_comment_edit_refused";
 /// Refused before any change: a v1.2 field, operation, or variant that this engine does not support yet. The
 /// message and this diagnostic name it (docs/P0_CONTRACT_V1_2.md §4).
 pub const UNSUPPORTED_FIELD: &str = "docx.unsupported_field";
+
+/// Informational: an edited header or footer part is also the part of other sections (linked to previous), so the change
+/// shows in each of them; the message lists them (see `story.rs`).
+pub const STORY_SHARED: &str = "docx.story_shared";
+
+/// Informational: the package is Strict Open XML; it is read and saved as Transitional (`strict.rs`).
+pub const STRICT_PACKAGE_CONVERTED: &str = "docx.strict_package_converted";
+
+/// Informational: `unlink` gave a section its own copy of an inherited header or footer part.
+pub const STORY_UNLINKED: &str = "docx.story_unlinked";
+/// Informational: a section that neither defines nor inherits a header or footer part got a new one for the edit.
+pub const STORY_CREATED: &str = "docx.story_created";
+/// Informational: a body field that UpdateFields leaves as stored, with the reason (see `fields.rs`).
+pub const FIELD_NOT_UPDATED: &str = "docx.field_not_updated";
 /// Informational: a style whose `w:type` is not one of the four ST_StyleType values is left out of the style list. The
 /// message names the style id and the value.
 pub const UNKNOWN_STYLE_TYPE: &str = "docx.unknown_style_type";
@@ -47,6 +61,8 @@ pub const PACKAGE_STRUCTURE: &str = "docx.package_structure";
 pub const ENCODE_BLOCKED: &str = "docx.encode_blocked";
 /// Non-blocking: `word/numbering.xml` cannot be read. Its lists are not shown, and the file keeps them.
 pub const NUMBERING_MALFORMED: &str = "docx.numbering_malformed";
+/// Non-blocking: the numbering or footnotes part is not well-formed XML and is read as Word repairs it (`guard::repaired_parts`).
+pub const PART_REPAIRED: &str = "docx.part_repaired";
 
 pub fn info(code: &str, message: impl Into<String>, node_id: Option<&Id>) -> Diagnostic {
     Diagnostic { code: code.to_string(), message: message.into(), node_id: node_id.cloned(), blocking: false, params: Default::default() }

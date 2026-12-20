@@ -129,7 +129,8 @@ fn strips_for(grid: &Grid<'_>, setup: &WorkbookPageSetup, scale: f64, pw: f64, p
     let col_breaks: BTreeSet<u32> = setup.column_breaks.iter().copied().collect();
     let row_breaks: BTreeSet<u32> = setup.row_breaks.iter().copied().collect();
     let avail_w = pw - heading_w(grid) * scale;
-    let avail_h = ph - heading_h(grid) * scale;
+    // Leave the top and bottom edges of the printed grid inside the printable area.
+    let avail_h = ph - heading_h(grid) * scale - 2.0 * draw::GRID_ORIGIN_PT;
     let cols = strips(p.c0, p.c1, |c| draw::device_scaled(grid.col_pt[c as usize], scale), avail_w, &col_breaks, &col_titles);
     let rows = strips(p.r0, p.r1, |r| draw::device_scaled(grid.row_pt[r as usize], scale), avail_h, &row_breaks, &row_titles);
     (cols, rows)

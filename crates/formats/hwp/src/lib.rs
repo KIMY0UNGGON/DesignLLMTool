@@ -24,6 +24,10 @@ mod table_structure;
 pub mod convert;
 pub mod project;
 pub mod view;
+#[cfg(test)]
+mod hangul_axes;
+#[cfg(test)]
+mod paragraph_keys_tests;
 
 use designllm_contracts::*;
 use edit::{Core, NativeEdit};
@@ -419,7 +423,8 @@ impl HwpEngine {
         let mut targets: Vec<&str> = Vec::new();
         match op {
             Operation::ReplaceText { range, .. } | Operation::SetTextStyleRange { range, .. } => targets.push(&range.paragraph_id),
-            Operation::SetParagraphFormat { paragraph_id, .. } => targets.push(paragraph_id),
+            Operation::SetParagraphFormat { paragraph_id, .. } | Operation::SplitParagraph { paragraph_id, .. } => targets.push(paragraph_id),
+            Operation::MergeParagraphs { paragraph_id, next_id } => targets.extend([paragraph_id.as_str(), next_id.as_str()]),
             Operation::SetStyle { node_ids, .. } => targets.extend(node_ids.iter().map(|s| s.rsplit_once(".r").map(|x| x.0).unwrap_or(s))),
             Operation::SetNodeList { node_id, .. } | Operation::SetInteractions { node_id, .. } => targets.push(node_id),
             Operation::RemoveNode { node_id } | Operation::SetTableDimensions { table_id: node_id, .. } => targets.push(node_id),
@@ -508,6 +513,20 @@ fn shift_ids_for(ids: &mut IdMap, e: &NativeEdit, before: &[usize], core: &Core)
             ids.shift_paragraphs(*section, 0, delta, None);
         }
         NativeEdit::DeleteParagraph { section, para } => ids.shift_paragraphs(*section, *para + 1, -1, Some(*para)),
+        NativeEdit::SplitParagraph { at, .. } => match at.cell {
+            None => ids.shift_paragraphs(at.section, at.para + 1, 1, None),
+            Some([c, cell, cp]) => ids.shift_cell_paragraphs([at.section, at.para, c, cell], cp + 1, 1, None),
+        },
+        // As in the body: the first paragraph's id stays, or, when it had no text, the second's takes its place.
+        NativeEdit::JoinCellParagraphs { at, second_shape } => {
+            if let Some([c, cell, cp]) = at.cell {
+                let place = [at.section, at.para, c, cell];
+                if *second_shape { ids.shift_cell_paragraphs(place, cp + 1, -1, Some(cp)) } else { ids.shift_cell_paragraphs(place, cp + 2, -1, Some(cp + 1)) }
+            }
+        }
+        // A section's empty first paragraph that takes the next one's text and shapes takes its id too (the caret goes there).
+        NativeEdit::JoinParagraphs { section, para, second_shape: true } => ids.shift_paragraphs(*section, *para + 1, -1, Some(*para)),
+        NativeEdit::JoinParagraphs { section, para, second_shape: false } => ids.shift_paragraphs(*section, *para + 2, -1, Some(*para + 1)),
         _ => {}
     }
 }
@@ -873,7 +892,13 @@ impl HwpEngine {
         if bytes == original.as_slice() {
             let h = inspect::open(bytes).map_err(|e| DltError::invalid(format!("Original HWP unreadable: {e}")))?;
             let paragraphs: usize = h.section_paths().iter().map(|p| h.records[p].iter().filter(|r| r.level == 0 && r.tag == inspect::TAG_PARA_HEADER).count()).sum();
-            let diagnostics = if state.edits.is_empty() { vec![] } else { vec![diag("hwp_edits_missing", format!("The file is the unedited original but the document has {} native edits", state.edits.len()), true)] };
+            // Edits that cancel out (Enter, then Backspace at the same place; record 452) leave the original: the edited
+            // document must then read as the file does.
+            let cancelled = !state.edits.is_empty() && match (self.session(artifact, context), view::inspect_view(&h)) {
+                (Ok(s), Ok(iv)) => view::first_difference(&view::rhwp_view(s.core.document()), &iv).is_none(),
+                _ => false,
+            };
+            let diagnostics = if state.edits.is_empty() || cancelled { vec![] } else { vec![diag("hwp_edits_missing", format!("The file is the unedited original but the document has {} native edits", state.edits.len()), true)] };
             return Ok(PreservationVerification { checked_parts: h.streams.len() as u32, checked_regions: paragraphs as u32, diagnostics });
         }
         let mut s = self.session(artifact, context)?;

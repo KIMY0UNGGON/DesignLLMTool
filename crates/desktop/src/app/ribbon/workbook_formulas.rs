@@ -1,6 +1,6 @@
 //! The 수식 tab of a workbook, in Excel's groups. 자동 합계 runs the 홈 tab's commands, and 수식 표시 switches the grid between
 //! values and formulas. 정의된 이름 opens the name windows (`defined_names.rs`); 계산 옵션 sets the calculation mode. The other
-//! buttons keep Excel's layout and stay disabled until built: 수식에서 사용, 함수 더 보기 and 수식 계산.
+//! buttons expose the function library, name tools, and calculation tools.
 //! 수식 분석 traces and checks errors (`trace.rs`, `error_check.rs`); 함수 라이브러리 inserts functions (`functions.rs`).
 
 use super::*;
@@ -19,18 +19,24 @@ fn placeholder(ui: &mut Ui, id: &str, label: &str) {
 impl DesktopApp {
     pub(super) fn ribbon_formulas(&mut self, ui: &mut Ui, _available: f32) {
         let ready = self.ribbon_ready() && self.x5g_cells_ready();
+        let function_ready = self.ribbon_ready() && self.active.as_ref().and_then(|active| self.workbook_grids.get(&active.id).map(|grid| (active, grid))).is_some_and(|(active, grid)| {
+            let settled = grid.confirmed.map_or(grid.revision == active.revision, |revision| active.revision >= revision);
+            grid.row > 0 && grid.col > 0 && !grid.waiting() && grid.function_dialog.is_none() && settled
+        });
         let showing = self.active.as_ref().and_then(|a| self.workbook_grids.get(&a.id)).is_some_and(|g| g.show_formulas);
-        ui.add_enabled_ui(ready, |ui| {
+        ui.add_enabled_ui(function_ready, |ui| {
             RibbonGroup { label: &crate::i18n::tr("함수 라이브러리") }.show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         if small_button(ui, "formula-insert", crate::i18n::tr("함수 삽입...").as_ref(), false).clicked() {
                             self.invoke_ui("workbook.function_insert_dialog", json!({}));
                         }
-                        if let Some(action) = split_button(ui, "formula-sum", crate::i18n::tr("자동 합계").as_ref(), false, &["합계", "평균", "숫자 개수", "최대값", "최소값"]) {
-                            let command = match action { SplitAction::Main | SplitAction::Menu(0) => "workbook.sum", SplitAction::Menu(1) => "workbook.average", SplitAction::Menu(2) => "workbook.count", SplitAction::Menu(3) => "workbook.max", _ => "workbook.min" };
-                            self.invoke_ui(command, json!({}));
-                        }
+                        ui.add_enabled_ui(ready, |ui| {
+                            if let Some(action) = split_button(ui, "formula-sum", crate::i18n::tr("자동 합계").as_ref(), false, &["합계", "평균", "숫자 개수", "최대값", "최소값"]) {
+                                let command = match action { SplitAction::Main | SplitAction::Menu(0) => "workbook.sum", SplitAction::Menu(1) => "workbook.average", SplitAction::Menu(2) => "workbook.count", SplitAction::Menu(3) => "workbook.max", _ => "workbook.min" };
+                                self.invoke_ui(command, json!({}));
+                            }
+                        });
                         let recent: Vec<&'static str> = self.active.as_ref().and_then(|a| self.workbook_grids.get(&a.id)).map(|g| g.recent_functions.clone()).unwrap_or_default();
                         if recent.is_empty() {
                             placeholder(ui, "formula-recent", "최근 사용 항목");
@@ -50,16 +56,34 @@ impl DesktopApp {
                                 None => {}
                             }
                         }
-                        let more: Vec<String> = CATEGORIES[LIBRARY_CATEGORY_COUNT..].iter().map(|(label, _)| crate::i18n::tr(label).into_owned()).collect();
-                        let more: Vec<&str> = more.iter().map(String::as_str).collect();
-                        match split_button(ui, "formula-more", crate::i18n::tr("함수 더 보기").as_ref(), false, &more) {
-                            Some(SplitAction::Main) => self.invoke_ui("workbook.function_insert_dialog", json!({})),
-                            Some(SplitAction::Menu(item)) => self.invoke_ui("workbook.function_insert_dialog", json!({ "category": LIBRARY_CATEGORY_COUNT + item })),
-                            None => {}
-                        }
+                        let mut chosen = None;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            if small_button(ui, "formula-more", crate::i18n::tr("함수 더 보기").as_ref(), false).clicked() {
+                                self.invoke_ui("workbook.function_insert_dialog", json!({}));
+                            }
+                            let arrow = crate::widgets::split_chevron(ui, &crate::theme::ribbon_palette(ui.ctx()), "함수 더 보기");
+                            eframe::egui::Popup::from_toggle_button_response(&arrow).close_behavior(eframe::egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                                for (label, names) in &CATEGORIES[LIBRARY_CATEGORY_COUNT..] {
+                                    ui.menu_button(crate::i18n::tr(label), |ui| {
+                                        eframe::egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+                                            for name in *names {
+                                                if ui.button(*name).clicked() {
+                                                    chosen = Some(*name);
+                                                    ui.close();
+                                                }
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                        });
+                        if let Some(name) = chosen { self.invoke_ui("workbook.function_insert", json!({ "name": name })); }
                     });
                 });
             });
+        });
+        ui.add_enabled_ui(ready, |ui| {
             RibbonGroup { label: &crate::i18n::tr("정의된 이름") }.show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if small_button(ui, "name-manager", crate::i18n::tr("이름 관리자").as_ref(), false).clicked() {

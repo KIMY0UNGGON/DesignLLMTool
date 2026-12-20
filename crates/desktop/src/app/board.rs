@@ -112,6 +112,12 @@ pub(super) struct EditorView {
     pub sheet_hidden: bool,
     /// Canvas page guides are drawn over the artboards (`view.toggle_guides`). Drawing is never exported.
     pub guides_visible: bool,
+    /// 편집 기호 표시: a Word document's formatting marks are drawn over its pages (`view.formatting_marks`, record 382).
+    /// A view setting: never saved, rendered or exported.
+    pub formatting_marks: bool,
+    /// 보기 > 눈금자: a Word document's rulers take a strip at the board's top and left (`view.ruler`, record 472). A view
+    /// setting: never saved, rendered or exported.
+    pub ruler: bool,
     /// Moves, resizes and creations snap to the page guides (`view.toggle_snap`).
     pub snap_guides: bool,
     pub figure_export_dpi: u32,
@@ -138,6 +144,8 @@ impl Default for EditorView {
             panels_placed: false,
             sheet_hidden: false,
             guides_visible: true,
+            formatting_marks: false,
+            ruler: false,
             snap_guides: true,
             figure_export_dpi: 300,
             figure_output_profile: None,
@@ -506,6 +514,7 @@ impl DesktopApp {
             return;
         }
         self.tick_inline_cells(ctx);
+        self.tick_doc_painter(ctx, board_rect);
         if self.inline_text_edit.is_none()
             && !self.host_lost()
             && !self.key_dialog_open()
@@ -583,7 +592,9 @@ impl DesktopApp {
                 Some((page, pos)) => {
                     self.focus_page(page);
                     let double = board_double_click(ctx, pos, response.double_clicked());
-                    self.hit_test_page(page, pos, ctx.pixels_per_point(), super::multi::additive_modifier(ctx), double);
+                    if !self.take_story_shift_click(ctx, pos) {
+                        self.hit_test_page(page, pos, ctx.pixels_per_point(), super::multi::additive_modifier(ctx), double);
+                    }
                 }
                 None => self.select_clear(),
             }
@@ -683,6 +694,8 @@ impl DesktopApp {
         let shown = if board::pixel_exact(dpi, self.view_ref().zoom, ppp) { board::pixel_rect(rect.min, px, ppp) } else { rect };
         painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         self.draw_page_guides(&painter, palette, page_index, rect);
+        self.draw_story_selection(&painter, page_index, rect, palette.accent);
+        self.draw_formatting_marks(&painter, palette, page_index, rect);
         self.draw_page_region(&painter, page_index, rect, wanted_dpi, settled, revision);
         self.draw_drag_veils(ctx, &painter, palette, page_index, shown);
         // slides-board: the current slide has the selection outline (1.5 px accent, inside).
@@ -800,7 +813,9 @@ impl DesktopApp {
                 self.region_clicked = true;
                 self.focus_page(page_index);
                 self.perf_count("click_region");
-                self.hit_test_page(page_index, click.position, ctx.pixels_per_point(), super::multi::additive_modifier(ctx), click.double_clicked);
+                if !self.take_story_shift_click(ctx, click.position) {
+                    self.hit_test_page(page_index, click.position, ctx.pixels_per_point(), super::multi::additive_modifier(ctx), click.double_clicked);
+                }
             }
         }
         // A table's border band over its edge cells: the table itself (68 item 11).
@@ -935,16 +950,16 @@ impl DesktopApp {
         let default_style = designllm_contracts::Style::default();
         let (bounds, style, alignment) = if let Some(paragraph) = super::doc_tree::find_paragraph(artifact, &edit.node_id) {
             let Some(bounds) = frame() else { return };
-            (bounds, paragraph.runs.first().map_or(&default_style, |run| &run.style), paragraph.format.align.as_str())
+            (bounds, paragraph.runs.first().map_or_else(|| default_style.clone(), |run| run.style.clone()), paragraph.format.align.clone())
         } else if let Some(node) = super::doc_tree::find_node(artifact, &edit.node_id) {
             let bounds = if edit.kind == ArtifactKind::Canvas && node.kind == designllm_contracts::NodeKind::Rectangle { frame() } else { Some(node.bounds) };
             let Some(bounds) = bounds else { return };
-            (bounds, &node.style, node.style.align.as_str())
+            (bounds, node.style.clone(), node.style.align.clone())
         } else { return };
         let font_size = (style.font_size as f32 * page_rect.width() / page_size.width.max(1) as f32).clamp(1.0, 200.0);
         let color = crate::widgets::parse_hex(&style.color).unwrap_or(theme::palette(ctx).ink);
         let bold = style.bold;
-        let align = match alignment {
+        let align = match alignment.as_str() {
             "center" => egui::Align::Center,
             "right" => egui::Align::Max,
             _ => egui::Align::Min,
@@ -1000,6 +1015,8 @@ impl DesktopApp {
             edit.conflict.is_none() || edit.composing,
         );
         self.text_adapter.record_layout(&output);
+        self.reveal_story_caret_in_editor(ctx, &output);
+        let Some(edit) = self.inline_text_edit.as_ref() else { return };
         if edit.conflict.is_none() || edit.composing {
             self.text_editor_focused = true;
             output.response.request_focus();

@@ -51,6 +51,7 @@ pub fn lint_label(code: &str) -> Option<&'static str> {
         "SKIPPED_HEADING" => "제목 수준을 건너뜀",
         "DOC_EXCESS_EMPTY_PARAGRAPHS" => "빈 단락이 연속으로 많음",
         "DOC_TABLE_CELL_CROWDED" => "표 셀이 너무 좁고 과밀함",
+        "DOC_CONTENT_CLIPPED" => "행·글상자에 가려진 글",
         _ => return None,
     })
 }
@@ -72,7 +73,7 @@ mod tests {
             "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
             "SLIDE_TOPIC_TITLES", "GRAY_ON_COLOR", "TYPE_HIERARCHY_FLAT", "TEXT_TINY", "NODE_OVERLAP_TEXT", "PADDING_CRAMPED",
             "EDGE_FLUSH", "WHITESPACE_CROWDED", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
-            "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED",
+            "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED", "DOC_CONTENT_CLIPPED",
         ] {
             assert_eq!(lint_label(code), rules[code]["label"].as_str(), "{code}");
         }

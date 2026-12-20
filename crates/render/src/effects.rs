@@ -353,8 +353,8 @@ pub(crate) fn shadow_alpha(shadow: &Shadow, k: f32, visible: (f32, f32, f32, f32
 }
 
 /// Source-over a solid colour through a shadow raster whose origin is the pixmap pixel (x0, y0). A reduced raster is
-/// read back bilinearly, one sample per pixmap pixel.
-pub(crate) fn composite(pm: &mut Pixmap, x0: i32, y0: i32, shadow: &ShadowRaster, c: Rgba) {
+/// read back bilinearly, one sample per pixmap pixel. `mask` (pixmap-sized, a node's clip) scales the shadow's coverage.
+pub(crate) fn composite(pm: &mut Pixmap, x0: i32, y0: i32, shadow: &ShadowRaster, c: Rgba, mask: Option<&Mask>) {
     let (w, h, scale) = (shadow.width, shadow.height, shadow.scale.max(1));
     let alpha = &shadow.alpha;
     let at = |i: u32, j: u32| f32::from(alpha[(j * w + i) as usize]);
@@ -380,6 +380,7 @@ pub(crate) fn composite(pm: &mut Pixmap, x0: i32, y0: i32, shadow: &ShadowRaster
             let x = x0 + xx;
             if x < 0 || x >= pw { continue; }
             let a = alpha_at(xx as u32, yy as u32);
+            let a = match mask { Some(m) => (a * u32::from(m.data()[(y * pw + x) as usize]) + 127) / 255, None => a };
             if a == 0 { continue; }
             let i = ((y * pw + x) * 4) as usize;
             let inv = 255 - a;
@@ -426,10 +427,20 @@ mod shadow_tests {
     fn a_reduced_shadow_is_read_back_bilinearly() {
         let mut pm = Pixmap::new(4, 1).unwrap();
         let raster = ShadowRaster { x0: 0, y0: 0, width: 2, height: 1, scale: 2, alpha: vec![0, 255] };
-        composite(&mut pm, 0, 0, &raster, Rgba { r: 0, g: 0, b: 0, a: 255 });
+        composite(&mut pm, 0, 0, &raster, Rgba { r: 0, g: 0, b: 0, a: 255 }, None);
         let alphas: Vec<u8> = pm.pixels().iter().map(|p| p.alpha()).collect();
         // Pixel centres fall at -0.25, 0.25, 0.75 and 1.25 raster pixels; the ends clamp to the edge pixels.
         assert_eq!(alphas, vec![0, 64, 191, 255]);
+    }
+
+    #[test]
+    fn a_clip_mask_scales_the_shadow_coverage() {
+        let mut pm = Pixmap::new(4, 1).unwrap();
+        let raster = ShadowRaster { x0: 0, y0: 0, width: 4, height: 1, scale: 1, alpha: vec![255; 4] };
+        let mask = Mask::from_vec(vec![255, 0, 128, 0], tiny_skia::IntSize::from_wh(4, 1).unwrap()).unwrap();
+        composite(&mut pm, 0, 0, &raster, Rgba { r: 0, g: 0, b: 0, a: 255 }, Some(&mask));
+        let alphas: Vec<u8> = pm.pixels().iter().map(|p| p.alpha()).collect();
+        assert_eq!(alphas, vec![255, 0, 128, 0]);
     }
 }
 

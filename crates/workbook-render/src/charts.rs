@@ -25,9 +25,10 @@ pub fn chart_scene(sheets: &[Worksheet], sheet: usize, drawing: usize, parts: &B
     let size = Size { width: emu(x1 - x0), height: emu(y1 - y0) };
     let id = format!("chart-s{sheet}-d{drawing}");
     let bounds = Rect { x: 0, y: 0, width: size.width, height: size.height };
-    let primitives = designllm_drawingml_chart::paint(&chart, bounds, &id, renderer)?;
+    // X10: the axis titles too; a vertical title is turned by its node transform.
+    let (primitives, node_transforms) = designllm_drawingml_chart::paint_turned(&chart, bounds, &id, renderer)?;
     Ok(Some(RenderScene {
-        pages: vec![RenderPage { id: id.clone(), page_index: 0, size, primitives, source_map: Vec::new(), node_transforms: Vec::new() }],
+        pages: vec![RenderPage { id: id.clone(), page_index: 0, size, primitives, source_map: Vec::new(), node_transforms, node_clips: Vec::new() }],
         font_fingerprint: renderer.font_catalog_fingerprint(),
         diagnostics: Vec::new(),
         metadata: BTreeMap::new(),

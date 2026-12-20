@@ -40,7 +40,7 @@ wgpu = { version = "=27.0.1", default-features = false, features = ["dx12"] }
 # Win32_UI_Input_KeyboardAndMouse: the system double-click time a layer row's double click follows (GetDoubleClickTime).
 # Win32_System_Threading: the web page's keyboard focus is handed back with AttachThreadInput (web_preview.rs).
 # Win32_UI_Input_Ime: the IME is closed for an ASCII web field (web_preview/edit.rs keep_ascii_input).
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_System_Time", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Ime", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "=27.0.1", default-features = false, features = ["metal"] }
@@ -63,6 +63,8 @@ designllm-xlsx.workspace = true
 designllm-canvas.workspace = true
 designllm-core.workspace = true
 designllm-docx.workspace = true
+# Reads the saved DOCX's document part in the Enter tests (record 386).
+designllm-package.workspace = true
 designllm-figures.workspace = true
 designllm-hwp.workspace = true
 designllm-hwpx.workspace = true

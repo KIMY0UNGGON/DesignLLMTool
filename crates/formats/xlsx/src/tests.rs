@@ -1,5 +1,10 @@
 use super::*;
 
+#[path = "formula_preview_tests.rs"]
+mod formula_preview_tests;
+#[path = "protection_allowances_tests.rs"]
+mod protection_allowances_tests;
+
 #[derive(Default)]
 struct TestAssets(std::sync::Mutex<BTreeMap<String, Vec<u8>>>);
 impl AssetStore for TestAssets {
@@ -26,6 +31,34 @@ fn open_fixture(bytes: &[u8], assets: &TestAssets) -> Artifact {
     let ctx = EngineContext { assets, renderer: &NoRenderer };
     let asset = assets.put(bytes, MIME).unwrap();
     WorkbookEngine.open(&OpenInput { kind: ArtifactKind::Xlsx, title: "fixture".into(), asset }, &ctx).unwrap()
+}
+
+#[test]
+fn macro_table_bounds_reject_malformed_ref_and_preserve_vba_on_edit() {
+    let source = include_bytes!("../../../../fixtures/office/native-macro.xlsm");
+    let mut pkg = Package::open(source).unwrap();
+    let assets = TestAssets::default();
+    let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+    let kind = ArtifactKind::Xlsm;
+    let open = |bytes: &[u8]| {
+        let asset = assets.put(bytes, mime(kind)).unwrap();
+        WorkbookEngine.open(&OpenInput { kind, title: "macro".into(), asset }, &ctx).unwrap()
+    };
+    let original = open(source);
+    let ops = [set_text("1!B2", "17")];
+    let error = WorkbookEngine.prepare_change(&original, &ops, &ctx).err().expect("malformed table");
+    let part = "xl/tables/table1.xml";
+    assert!(error.message.contains(part) && error.message.contains("A1:C3'"), "{}", error.message);
+    assert_eq!(sheets(&original).unwrap()[0].cells["B2"].display, "20");
+
+    let xml = std::str::from_utf8(pkg.part(part).unwrap()).unwrap().replace("A1:C3'", "A1:C3");
+    pkg.set_part(part, xml.into_bytes()).unwrap();
+    let edited = apply_ops(&open(&pkg.encode().unwrap()), &assets, ops.to_vec());
+    let saved = WorkbookEngine.encode_native(&edited, &ctx).unwrap();
+    let reopened = open(&saved.bytes);
+    assert_eq!(sheets(&reopened).unwrap()[0].cells["B2"].display, "17");
+    let vba = "xl/vbaProject.bin";
+    assert_eq!(package_of(&reopened, &assets).part(vba).unwrap(), pkg.part(vba).unwrap());
 }
 
 fn edit_fixture(artifact: &Artifact, assets: &TestAssets, id: &str, text: &str) -> Artifact {
@@ -949,6 +982,183 @@ fn engine_hides_and_unhides_a_sheet_without_losing_its_cells() {
     let a = WorkbookEngine.prepare_change(&a, &[visibility("1", true)], &ctx).unwrap().artifact;
     assert!(sheets(&a).unwrap()[0].visible);
     assert_eq!(sheets(&a).unwrap()[0].cells["A1"].display, "42");
+}
+
+#[path = "replace_batch_tests.rs"]
+mod replace_batch_tests;
+
+#[path = "cell_entry_tests.rs"]
+mod cell_entry_tests;
+
+#[test]
+fn formula_preservation_value_replace_survives_save_and_reopen() {
+    use designllm_contracts::{FindLookIn, FindOptions};
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        for replacement in ["old", "new"] {
+            let assets = TestAssets::default();
+            let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+            let book = new_book_of_kind(&assets, kind);
+            let book = apply_ops(&book, &assets, vec![set_text("1!A1", "old"), set_text("1!A2", "=A1&\" text\"")]);
+            let book = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::ReplaceText {
+                range: Some("A1:A2".into()), find: "old".into(), replace: replacement.into(),
+                options: FindOptions { look_in: FindLookIn::Values, ..Default::default() },
+            })]);
+            let sheet = &sheets(&book).unwrap()[0];
+            assert_eq!(sheet.cells["A1"].display, replacement);
+            assert_eq!(sheet.cells["A2"].input, "=A1&\" text\"");
+            assert_eq!(sheet.cells["A2"].display, format!("{replacement} text"));
+            let book = apply_ops(&book, &assets, vec![set_text("1!A1", "changed")]);
+            let saved = WorkbookEngine.encode_native(&book, &ctx).unwrap();
+            let pkg = Package::open(&saved.bytes).unwrap();
+            let part = &sheet::parts(&pkg).unwrap()[0];
+            let doc = sheet::document(pkg.part(part).unwrap()).unwrap();
+            let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("A2")).unwrap();
+            assert_eq!(sheet::child(cell, "f").and_then(|n| n.text()), Some("A1&\" text\""));
+            assert_eq!(sheet::child(cell, "v").and_then(|n| n.text()), Some("changed text"));
+            let asset = assets.put(&saved.bytes, &saved.mime).unwrap();
+            let reopened = WorkbookEngine.open(&OpenInput { kind, title: "reopened".into(), asset }, &ctx).unwrap();
+            let sheet = &sheets(&reopened).unwrap()[0];
+            assert_eq!(sheet.cells["A2"].input, "=A1&\" text\"");
+            assert_eq!(sheet.cells["A2"].display, "changed text");
+        }
+    }
+}
+
+#[test]
+fn formula_preservation_replace_counts_and_keeps_text_types() {
+    use designllm_contracts::{FindLookIn, FindOptions};
+    let options = FindOptions { look_in: FindLookIn::Values, ..Default::default() };
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let book = new_book_of_kind(&assets, kind);
+        let book = apply_ops(&book, &assets, vec![set_text("1!A1", "old"), set_text("1!A2", "OLD"), set_text("1!A3", "old01")]);
+        let mut pkg = package_of(&book, &assets);
+        let part = sheet::parts(&pkg).unwrap().remove(0);
+        assert_eq!(replace::replace(&mut pkg, &part, None, "old", "old", &options).unwrap(), 1);
+        assert_eq!(replace::replace(&mut pkg, &part, None, "old", "0", &options).unwrap(), 3);
+        let doc = sheet::document(pkg.part(&part).unwrap()).unwrap();
+        let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("A3")).unwrap();
+        assert_eq!(cell.attribute("t"), Some("inlineStr"));
+        assert_eq!(sheet::child(cell, "is").map(sheet::string_item_text).as_deref(), Some("001"));
+        for replacement in ["42", "TRUE", "=1+1", "'quoted"] {
+            let mut copy = package_of(&book, &assets);
+            assert_eq!(replace::replace(&mut copy, &part, Some(((1, 1), (1, 1))), "old", replacement, &options).unwrap(), 1);
+            let doc = sheet::document(copy.part(&part).unwrap()).unwrap();
+            let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("A1")).unwrap();
+            assert_eq!(cell.attribute("t"), Some("inlineStr"));
+            assert_eq!(sheet::child(cell, "is").map(sheet::string_item_text).as_deref(), Some(replacement));
+            assert!(sheet::child(cell, "f").is_none());
+        }
+    }
+}
+
+#[test]
+fn formula_preservation_shared_formula_and_protection() {
+    use designllm_contracts::{FindLookIn, FindOptions};
+    let values = FindOptions { look_in: FindLookIn::Values, ..Default::default() };
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let book = new_book_of_kind(&assets, kind);
+        let mut pkg = package_of(&book, &assets);
+        let part = sheet::parts(&pkg).unwrap().remove(0);
+        let xml = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="str"><f t="shared" si="0" ref="A1:A2">"old"</f><v>old</v></c></row><row r="2"><c r="A2" t="str"><f t="shared" si="0"/><v>old</v></c></row></sheetData></worksheet>"#;
+        pkg.set_part(&part, xml.to_vec()).unwrap();
+        assert_eq!(replace::replace(&mut pkg, &part, None, "old", "new", &values).unwrap(), 0);
+        assert_eq!(pkg.part(&part).unwrap(), xml);
+
+        let protected = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>old</t></is></c></row></sheetData><sheetProtection sheet="1"/></worksheet>"#;
+        pkg.set_part(&part, protected.to_vec()).unwrap();
+        assert_eq!(replace::replace(&mut pkg, &part, None, "old", "old", &values).unwrap(), 0);
+        assert!(replace::replace(&mut pkg, &part, None, "old", "new", &values).is_err());
+        assert_eq!(pkg.part(&part).unwrap(), protected);
+    }
+}
+
+#[test]
+fn formula_preservation_formula_search_still_edits_formulas() {
+    use designllm_contracts::{FindLookIn, FindOptions};
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let book = new_book_of_kind(&assets, kind);
+        let book = apply_ops(&book, &assets, vec![set_text("1!A1", "1"), set_text("1!B1", "2"), set_text("1!C1", "=A1+1")]);
+        let book = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::ReplaceText {
+            range: Some("C1".into()), find: "A1".into(), replace: "B1".into(),
+            options: FindOptions { look_in: FindLookIn::Formulas, ..Default::default() },
+        })]);
+        let cell = &sheets(&book).unwrap()[0].cells["C1"];
+        assert_eq!(cell.input, "=B1+1");
+        assert_eq!(cell.display, "3");
+    }
+}
+
+#[test]
+fn formula_preservation_inspect_reentry_and_reopen() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        for (formula, before, after) in [
+            ("=AGGREGATE(9,6,A1:A2)", "3", "12"),
+            ("=DOLLAR(A1,2)", "₩1.00", "₩10.00"),
+            ("=SUM(A1:A2)", "3", "12"),
+            ("=IF(A1>0,AGGREGATE(9, 6, A1:A2),0)", "3", "12"),
+            ("=DOLLAR(AGGREGATE(9,6,A1:A2),2)", "₩3.00", "₩12.00"),
+            ("=AGGREGATE(9,6,A1:A2)&\"_xlfn.AGGREGATE(A1)\"", "3_xlfn.AGGREGATE(A1)", "12_xlfn.AGGREGATE(A1)"),
+        ] {
+            let assets = TestAssets::default();
+            let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+            let book = new_book_of_kind(&assets, kind);
+            let mut page = Page::new("second", Size::slide());
+            page.name = Some("Second".into());
+            let book = apply_ops(&book, &assets, vec![
+                Operation::InsertPage { index: 1, page },
+                set_text("1!A1", "1"), set_text("1!A2", "2"), set_text("1!B1", formula),
+                set_text("1!C1", "=\"AGGREGATE(9,6,A1:A2)\""),
+                set_text("2!A1", "20"), set_text("2!A2", "2"), set_text("2!B1", "=SUM(A1:A2)"),
+            ]);
+            let inspected = WorkbookEngine.inspect(&book, &["1!B1".into()]).unwrap();
+            let input = inspected[0]["cell"]["input"].as_str().unwrap();
+            assert_eq!(input, formula, "{kind:?}");
+            assert_eq!(inspected[0]["cell"]["display"], before, "{kind:?} {formula}");
+            let book = apply_ops(&book, &assets, vec![set_text("1!B1", input)]);
+            let book = apply_ops(&book, &assets, vec![set_text("1!A1", "10")]);
+            let saved = WorkbookEngine.encode_native(&book, &ctx).unwrap();
+            let pkg = Package::open(&saved.bytes).unwrap();
+            let parts = sheet::parts(&pkg).unwrap();
+            let doc = sheet::document(pkg.part(&parts[0]).unwrap()).unwrap();
+            let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("B1")).unwrap();
+            let stored = cell.children().find(|n| n.tag_name().name() == "f").and_then(|n| n.text()).unwrap();
+            let expected_stored = formula[1..].replacen("AGGREGATE(", "_xlfn.AGGREGATE(", 1);
+            assert_eq!(stored, expected_stored, "{kind:?}");
+            assert_eq!(cell.children().find(|n| n.tag_name().name() == "v").and_then(|n| n.text()), Some(after));
+
+            let asset = assets.put(&saved.bytes, &saved.mime).unwrap();
+            let reopened = WorkbookEngine.open(&OpenInput { kind, title: "Reopened".into(), asset }, &ctx).unwrap();
+            let cells = WorkbookEngine.inspect(&reopened, &["1!B1".into(), "2!B1".into(), "1!C1".into()]).unwrap();
+            assert_eq!(cells[0]["cell"]["input"], formula, "{kind:?}");
+            assert_eq!(cells[0]["cell"]["display"], after, "{kind:?} {formula}");
+            assert_eq!(cells[1]["cell"]["input"], "=SUM(A1:A2)");
+            assert_eq!(cells[1]["cell"]["display"], "22");
+            assert_eq!(cells[2]["cell"]["input"], "=\"AGGREGATE(9,6,A1:A2)\"");
+        }
+    }
+}
+
+#[test]
+fn formula_preservation_shared_inputs_follow_references_and_manual_cache() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c><c r="B1"><f t="shared" si="0" ref="B1:B2">_xlfn.AGGREGATE(9,6,A1:A2)</f><v>48</v></c></row>
+        <row r="2"><c r="A2"><v>2</v></c><c r="B2"><f t="shared" si="0"/><v>49</v></c></row>
+        <row r="3"><c r="A3"><v>3</v></c></row>
+    </sheetData></worksheet>"#;
+    pkg.set_part("xl/worksheets/sheet1.xml", sheet.to_vec()).unwrap();
+    for (mode, first, second) in [(WorkbookCalcMode::Automatic, "3", "5"), (WorkbookCalcMode::Manual, "48", "49")] {
+        calc::set_mode(&mut pkg, mode).unwrap();
+        let book = open_fixture(&pkg.encode().unwrap(), &TestAssets::default());
+        let cells = &sheets(&book).unwrap()[0].cells;
+        assert_eq!(cells["B1"].input, "=AGGREGATE(9,6,A1:A2)");
+        assert_eq!(cells["B2"].input, "=AGGREGATE(9,6,A2:A3)");
+        assert_eq!(cells["B1"].display, first);
+        assert_eq!(cells["B2"].display, second);
+    }
 }
 
 #[test]
@@ -1971,8 +2181,12 @@ fn inserted_cells_take_the_font_and_fill_of_the_cell_they_open_against_but_no_bo
 use designllm_contracts::{FilterCondition, FilterCriteria, FilterOperator};
 
 fn new_book(assets: &TestAssets) -> Artifact {
+    new_book_of_kind(assets, ArtifactKind::Xlsx)
+}
+
+fn new_book_of_kind(assets: &TestAssets, kind: ArtifactKind) -> Artifact {
     let ctx = EngineContext { assets, renderer: &NoRenderer };
-    WorkbookEngine.create(&CreateRequest { kind: ArtifactKind::Xlsx, title: "Test".into(), size: None, template: None }, &ctx).unwrap()
+    WorkbookEngine.create(&CreateRequest { kind, title: "Test".into(), size: None, template: None }, &ctx).unwrap()
 }
 
 fn apply_ops(artifact: &Artifact, assets: &TestAssets, ops: Vec<Operation>) -> Artifact {
@@ -2014,6 +2228,302 @@ fn hidden(artifact: &Artifact) -> Vec<u32> {
 
 fn package_of(artifact: &Artifact, assets: &TestAssets) -> Package {
     Package::open(&assets.read(&native(artifact).unwrap().asset).unwrap()).unwrap()
+}
+
+#[test]
+fn validation_reports_formula_errors_with_cell_addresses() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+        let normal = apply_ops(&new_book_of_kind(&assets, kind), &assets, vec![set_text("1!A1", "2"), set_text("1!B1", "=A1+1")]);
+        assert!(WorkbookEngine.validate(&normal, &ctx).is_empty());
+        let errors = apply_ops(&normal, &assets, vec![set_text("1!A2", "=1/0"), set_text("1!B2", "=NONEXISTENT(A1)"), set_text("1!C2", "'#DIV/0!")]);
+        let found = WorkbookEngine.validate(&errors, &ctx);
+        for (address, value) in [("1!A2", "#DIV/0!"), ("1!B2", "#NAME?")] {
+            assert!(found.iter().any(|d| d.node_id.as_deref() == Some(address) && d.message.contains(value)), "missing {address}: {found:?}");
+        }
+        assert_eq!(found.len(), 2, "{found:?}");
+    }
+}
+
+#[test]
+fn long_special_chain_preserves_independent_saved_results() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let mut ops = vec![set_text("1!A1", "1"), set_text("1!A2", "2"), set_text("1!B1", "=AGGREGATE(9,6,A1:A2)"), set_text("1!C2", "=IFERROR(B1,0)"), set_text("1!D1", "1")];
+        ops.extend((2..=39).map(|row| set_text(&format!("1!D{row}"), &format!("=AGGREGATE(9,4,D{}:D{})+1", row - 1, row - 1))));
+        let artifact = apply_ops(&new_book_of_kind(&assets, kind), &assets, ops);
+        let cells = &sheets(&artifact).unwrap()[0].cells;
+        for (address, expected) in [("B1", "3"), ("C2", "3"), ("D39", "39")] {
+            assert_eq!(cells[address].display, expected, "{address}");
+        }
+        let pkg = package_of(&artifact, &assets);
+        let part = &sheet::parts(&pkg).unwrap()[0];
+        let doc = sheet::document(pkg.part(part).unwrap()).unwrap();
+        for (address, expected) in [("B1", "3"), ("C2", "3"), ("D39", "39")] {
+            let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address)).unwrap();
+            assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some(expected), "{address}");
+        }
+    }
+}
+
+#[test]
+fn incomplete_special_calculation_keeps_saved_caches_and_reports_it() {
+    let assets = TestAssets::default();
+    let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+    let base = apply_ops(&new_book(&assets), &assets, vec![set_text("1!A1", "9"), set_text("1!B1", "=IFERROR(A1,7)"), set_text("1!C1", "=B1+1"), set_text("1!D1", "2"), set_text("1!D2", "=D1*2"), set_text("1!E1", "=AGGREGATE(9,6,A1:A1)"), set_text("1!F1", "=E1+1")]);
+    let prepared = WorkbookEngine.prepare_change(&base, &[set_text("1!A1", "=AGGREGATE(9,6,A1:A1)+1"), set_text("1!D1", "3")], &ctx).unwrap();
+    assert!(prepared.diagnostics.iter().any(|d| d.code == "CALCULATION_INCOMPLETE"));
+    let changed = prepared.artifact;
+    let pkg = package_of(&changed, &assets);
+    let part = &sheet::parts(&pkg).unwrap()[0];
+    let doc = sheet::document(pkg.part(part).unwrap()).unwrap();
+    for (address, expected) in [("B1", "9"), ("C1", "10"), ("D2", "6"), ("E1", "9"), ("F1", "10")] {
+        let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address)).unwrap();
+        assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some(expected), "{address}");
+    }
+    assert!(WorkbookEngine.validate(&changed, &ctx).iter().any(|d| d.code == "CALCULATION_INCOMPLETE"));
+}
+
+#[test]
+fn evaluate_steps_keep_special_formulas_and_calculate_their_results() {
+    let assets = TestAssets::default();
+    let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+    let artifact = apply_ops(&new_book(&assets), &assets, vec![set_text("1!A1", "1"), set_text("1!A2", "2"), set_text("1!B1", "=AGGREGATE(9,6,A1:A2)")]);
+    let request = WorkbookEvaluateStep { sheet: 1, cell: "B1".into(), step: 0, formula: None };
+    let first = WorkbookEngine.evaluate_step(&artifact, &ctx, &request).unwrap();
+    assert!(first.formula.contains("AGGREGATE"), "{}", first.formula);
+    let final_step = WorkbookEngine.evaluate_step(&artifact, &ctx, &WorkbookEvaluateStep { step: first.steps, ..request }).unwrap();
+    assert_eq!(final_step.value.as_deref(), Some("3"));
+}
+
+#[test]
+fn array_cycle_uses_cached_values_and_calculates_independent_cells() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><f t="array" ref="A1:A2">B1:B2+1</f><v>1</v></c><c r="B1"><f>A1</f><v>0</v></c><c r="C1"><f>1+2</f><v>999</v></c></row>
+        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>2</v></c></row></sheetData></worksheet>"#;
+    pkg.set_part(&part, xml.as_bytes().to_vec()).unwrap();
+    let (model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+    let actual: Vec<_> = [(1, 1), (2, 1), (1, 2), (1, 3)].into_iter().map(|(r, c)| model.get_formatted_cell_value(0, r, c).unwrap()).collect();
+    assert_eq!(actual, ["1", "3", "0", "3"]);
+    let assets = TestAssets::default();
+    let artifact = open_fixture(&pkg.encode().unwrap(), &assets);
+    let edited = edit_fixture(&artifact, &assets, "1!D1", "4");
+    let saved = package_of(&edited, &assets);
+    let doc = sheet::document(saved.part(&part).unwrap()).unwrap();
+    for (address, expected) in [("A1", "1"), ("A2", "3"), ("B1", "0"), ("C1", "3")] {
+        let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address)).unwrap();
+        assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some(expected), "{address}");
+    }
+    let changed = edit_fixture(&edited, &assets, "1!B2", "4");
+    assert_eq!(sheets(&changed).unwrap()[0].cells["A2"].display, "5");
+    let saved = assets.read(&native(&changed).unwrap().asset).unwrap();
+    let reopened = open_fixture(&saved, &assets);
+    assert_eq!(sheets(&reopened).unwrap()[0].cells["A2"].display, "5");
+}
+
+#[test]
+fn array_reading_a_cycle_recalculates_unaffected_elements() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><f>A1+1</f><v>0</v></c><c r="B1"><f t="array" ref="B1:B2">A1:A2+1</f><v>0</v></c></row>
+        <row r="2"><c r="A2"><v>4</v></c><c r="B2"><v>3</v></c></row></sheetData></worksheet>"#;
+    pkg.set_part(&part, xml.as_bytes().to_vec()).unwrap();
+    let (model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+    let actual: Vec<_> = [(1, 1), (2, 1), (1, 2), (2, 2)].into_iter().map(|(r, c)| model.get_formatted_cell_value(0, r, c).unwrap()).collect();
+    assert_eq!(actual, ["0", "4", "0", "5"]);
+    let assets = TestAssets::default();
+    let artifact = open_fixture(&pkg.encode().unwrap(), &assets);
+    let edited = edit_fixture(&artifact, &assets, "1!C1", "3");
+    let saved = assets.read(&native(&edited).unwrap().asset).unwrap();
+    let reopened = open_fixture(&saved, &assets);
+    assert_eq!(sheets(&reopened).unwrap()[0].cells["B2"].display, "5");
+    let saved = Package::open(&saved).unwrap();
+    let doc = sheet::document(saved.part(&part).unwrap()).unwrap();
+    for (address, expected) in [("B1", "0"), ("B2", "5")] {
+        let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address)).unwrap();
+        assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some(expected));
+    }
+}
+
+#[test]
+fn array_cycle_recovers_measured_row_column_and_abs_functions() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        for (formula, input, old, expected) in [
+            ("A1:A2+ROW(A1:A2)", "4", "4", "6"),
+            ("A1:A2+COLUMN(A1:A2)", "4", "3", "5"),
+            ("ABS(A1:A2)+1", "4", "3", "5"),
+            ("ABS(A1:A2)+1", "-4", "3", "5"),
+        ] {
+            let bytes = if kind == ArtifactKind::Xlsm { sheet::macro_enabled_blank(&blank().unwrap()).unwrap() } else { blank().unwrap() };
+            let mut pkg = Package::open(&bytes).unwrap();
+            let part = sheet::parts(&pkg).unwrap().remove(0);
+            let xml = format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+                <row r="1"><c r="A1"><f>A1+1</f><v>0</v></c><c r="B1"><f t="array" ref="B1:B2">{formula}</f><v>0</v></c></row>
+                <row r="2"><c r="A2"><v>{input}</v></c><c r="B2"><v>{old}</v></c></row></sheetData></worksheet>"#);
+            pkg.set_part(&part, xml.into_bytes()).unwrap();
+            let assets = TestAssets::default();
+            let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+            let asset = assets.put(&pkg.encode().unwrap(), mime(kind)).unwrap();
+            let book = WorkbookEngine.open(&OpenInput { kind, title: "array".into(), asset }, &ctx).unwrap();
+            let cells = &sheets(&book).unwrap()[0].cells;
+            assert_eq!((cells["B1"].display.as_str(), cells["B2"].display.as_str()), ("0", expected), "{formula}");
+            assert!(!WorkbookEngine.validate(&book, &ctx).iter().any(|d| d.code == "CALCULATION_INCOMPLETE"), "{formula}");
+            let edited = edit_fixture(&book, &assets, "1!C1", "1");
+            let asset = native(&edited).unwrap().asset.clone();
+            let saved = Package::open(&assets.read(&asset).unwrap()).unwrap();
+            let doc = sheet::document(saved.part(&part).unwrap()).unwrap();
+            let cell = |address: &str| doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address)).unwrap();
+            assert_eq!(sheet::child(cell("B1"), "f").and_then(|n| n.text()), Some(formula));
+            assert_eq!(sheet::child(cell("B2"), "v").and_then(|n| n.text()), Some(expected));
+            let reopened = WorkbookEngine.open(&OpenInput { kind, title: "array".into(), asset }, &ctx).unwrap();
+            assert_eq!(sheets(&reopened).unwrap()[0].cells["B2"].display, expected, "{formula}");
+        }
+    }
+}
+
+#[test]
+fn unresolved_array_cycle_warns_and_preserves_dependent_cache() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><f t="array" ref="A1:A2">IFERROR(B1:B2+1,0)</f><v>1</v></c><c r="B1"><f>A1</f><v>0</v></c><c r="C1"><f>IFERROR(A1,7)</f><v>42</v></c><c r="D1"><v>2</v></c></row>
+        <row r="2"><c r="A2"><v>3</v></c><c r="B2"><v>2</v></c><c r="D2"><f>D1*2</f><v>4</v></c></row></sheetData></worksheet>"#;
+    pkg.set_part(&part, xml.as_bytes().to_vec()).unwrap();
+    let assets = TestAssets::default();
+    let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+    let artifact = open_fixture(&pkg.encode().unwrap(), &assets);
+    assert!(WorkbookEngine.validate(&artifact, &ctx).iter().any(|d| d.code == "CALCULATION_INCOMPLETE"));
+    let change = WorkbookEngine.prepare_change(&artifact, &[set_text("1!D1", "3")], &ctx).unwrap();
+    assert!(change.diagnostics.iter().any(|d| d.code == "CALCULATION_INCOMPLETE"));
+    let saved = package_of(&change.artifact, &assets);
+    let doc = sheet::document(saved.part(&part).unwrap()).unwrap();
+    let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("C1")).unwrap();
+    assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some("42"));
+    let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("D2")).unwrap();
+    assert_eq!(sheet::child(cell, "v").and_then(|v| v.text()), Some("6"));
+}
+
+#[test]
+fn recovered_array_cycle_round_trips_as_xlsm() {
+    let bytes = sheet::macro_enabled_blank(&blank().unwrap()).unwrap();
+    let mut pkg = Package::open(&bytes).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    let xml = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><f>A1+1</f><v>0</v></c><c r="B1"><f t="array" ref="B1:B2">A1:A2+1</f><v>0</v></c></row>
+        <row r="2"><c r="A2"><v>4</v></c><c r="B2"><v>3</v></c></row></sheetData></worksheet>"#;
+    pkg.set_part(&part, xml.as_bytes().to_vec()).unwrap();
+    let assets = TestAssets::default();
+    let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+    let asset = assets.put(&pkg.encode().unwrap(), mime(ArtifactKind::Xlsm)).unwrap();
+    let book = WorkbookEngine.open(&OpenInput { kind: ArtifactKind::Xlsm, title: "array".into(), asset }, &ctx).unwrap();
+    let edited = edit_fixture(&book, &assets, "1!C1", "3");
+    let asset = native(&edited).unwrap().asset.clone();
+    let reopened = WorkbookEngine.open(&OpenInput { kind: ArtifactKind::Xlsm, title: "array".into(), asset }, &ctx).unwrap();
+    assert_eq!(sheets(&reopened).unwrap()[0].cells["B2"].display, "5");
+    assert_eq!(sheet::kind(&package_of(&reopened, &assets)).unwrap(), ArtifactKind::Xlsm);
+}
+
+#[test]
+fn manual_new_formula_reads_cached_dependencies_until_automatic_recalculation() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+        let original = apply_ops(&new_book_of_kind(&assets, kind), &assets, vec![set_text("1!A1", "1"), set_text("1!A2", "2"), set_text("1!C1", "=SUM(A1:A2)")]);
+        let manual = apply_ops(&original, &assets, vec![sheet_edit(OfficeEdit::SetCalcMode { mode: WorkbookCalcMode::Manual })]);
+        let changed = apply_ops(&manual, &assets, vec![set_text("1!A1", "10")]);
+        let changed = apply_ops(&changed, &assets, vec![set_text("1!B1", "=C1+1")]);
+        let cells = &sheets(&changed).unwrap()[0].cells;
+        assert_eq!((cells["C1"].display.as_str(), cells["B1"].display.as_str()), ("3", "4"));
+        let asset = native(&changed).unwrap().asset.clone();
+        let reopened = WorkbookEngine.open(&OpenInput { kind, title: "manual".into(), asset }, &ctx).unwrap();
+        let cells = &sheets(&reopened).unwrap()[0].cells;
+        assert_eq!((cells["C1"].display.as_str(), cells["B1"].display.as_str()), ("3", "4"));
+        let automatic = apply_ops(&reopened, &assets, vec![sheet_edit(OfficeEdit::SetCalcMode { mode: WorkbookCalcMode::Automatic })]);
+        let cells = &sheets(&automatic).unwrap()[0].cells;
+        assert_eq!((cells["C1"].display.as_str(), cells["B1"].display.as_str()), ("12", "13"));
+    }
+}
+
+#[test]
+fn manual_new_formula_reads_cached_error_values() {
+    let assets = TestAssets::default();
+    let book = apply_ops(&new_book(&assets), &assets, vec![set_text("1!A1", "0"), set_text("1!C1", "=1/A1")]);
+    let manual = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::SetCalcMode { mode: WorkbookCalcMode::Manual })]);
+    let changed = apply_ops(&manual, &assets, vec![set_text("1!A1", "1")]);
+    let changed = apply_ops(&changed, &assets, vec![set_text("1!B1", "=IFERROR(C1,7)")]);
+    let cells = &sheets(&changed).unwrap()[0].cells;
+    assert_eq!((cells["C1"].display.as_str(), cells["B1"].display.as_str()), ("#DIV/0!", "7"));
+    let automatic = apply_ops(&changed, &assets, vec![sheet_edit(OfficeEdit::SetCalcMode { mode: WorkbookCalcMode::Automatic })]);
+    let cells = &sheets(&automatic).unwrap()[0].cells;
+    assert_eq!((cells["C1"].display.as_str(), cells["B1"].display.as_str()), ("1", "1"));
+}
+
+#[test]
+fn formula_names_can_depend_on_special_function_names() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    for (address, row, value) in [("A1", 1, "1"), ("A2", 2, "2")] {
+        let updated = sheet::set_cell(&pkg, &part, address, row, 1, value).unwrap();
+        pkg.set_part(&part, updated).unwrap();
+    }
+    names::add(&mut pkg, "SpecialTotal", None, "AGGREGATE(9,6,Sheet1!$A$1:$A$2)", false, None).unwrap();
+    names::add(&mut pkg, "DoubleTotal", None, "SpecialTotal*2", false, None).unwrap();
+    let mut model = read_model(&pkg.encode().unwrap()).unwrap();
+    let mut rows = names::list(&pkg).unwrap();
+    names::engine_values(&mut model, &mut rows).unwrap();
+    assert_eq!(rows.iter().find(|name| name.name == "DoubleTotal").unwrap().value.as_deref(), Some("6"));
+}
+
+#[test]
+fn formula_cells_can_read_special_function_names() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    for (address, row, col, value) in [("A1", 1, 1, "1"), ("A2", 2, 1, "2"), ("B1", 1, 2, "=DoubleTotal")] {
+        let updated = sheet::set_cell(&pkg, &part, address, row, col, value).unwrap();
+        pkg.set_part(&part, updated).unwrap();
+    }
+    names::add(&mut pkg, "SpecialTotal", None, "AGGREGATE(9,6,Sheet1!$A$1:$A$2)", false, None).unwrap();
+    names::add(&mut pkg, "DoubleTotal", None, "SpecialTotal*2", false, None).unwrap();
+    let (model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+    assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "6");
+    let assets = TestAssets::default();
+    let original = open_fixture(&pkg.encode().unwrap(), &assets);
+    let changed = edit_fixture(&original, &assets, "1!A1", "10");
+    let saved = assets.read(&native(&changed).unwrap().asset).unwrap();
+    let reopened = open_fixture(&saved, &assets);
+    assert_eq!(sheets(&reopened).unwrap()[0].cells["B1"].input, "=DoubleTotal");
+    assert_eq!(sheets(&reopened).unwrap()[0].cells["B1"].display, "24");
+    let saved = Package::open(&saved).unwrap();
+    let doc = sheet::document(saved.part(&part).unwrap()).unwrap();
+    let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some("B1")).unwrap();
+    assert_eq!(sheet::child(cell, "f").and_then(|n| n.text()), Some("DoubleTotal"));
+    assert_eq!(sheet::child(cell, "v").and_then(|n| n.text()), Some("24"));
+}
+
+#[test]
+fn special_names_respect_sheet_scope_and_relative_references() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    tabs::insert(&mut pkg, 1, "Second").unwrap();
+    let parts = sheet::parts(&pkg).unwrap();
+    for (sheet_index, address, row, col, value) in [
+        (0, "A1", 1, 1, "1"), (0, "A2", 2, 1, "2"), (0, "B1", 1, 2, "=Total"),
+        (0, "B3", 3, 2, "4"), (0, "B4", 4, 2, "5"), (0, "B2", 2, 2, "=RelativeTotal"),
+        (1, "B1", 1, 2, "=Total"),
+    ] {
+        let updated = sheet::set_cell(&pkg, &parts[sheet_index], address, row, col, value).unwrap();
+        pkg.set_part(&parts[sheet_index], updated).unwrap();
+    }
+    names::add(&mut pkg, "Total", None, "AGGREGATE(9,6,Sheet1!$A$1:$A$2)", false, None).unwrap();
+    names::add(&mut pkg, "Total", Some(0), "7", false, None).unwrap();
+    names::add(&mut pkg, "RelativeTotal", None, "AGGREGATE(9,6,Sheet1!A2:A3)", false, None).unwrap();
+    let (model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+    assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "7");
+    assert_eq!(model.get_formatted_cell_value(1, 1, 2).unwrap(), "3");
+    assert_eq!(model.get_formatted_cell_value(0, 2, 2).unwrap(), "9");
 }
 
 #[test]
@@ -2188,6 +2698,7 @@ fn special_functions_write_computed_cache_and_never_write_unknown_results() {
         set_text("1!D2", "=DOLLAR(B2*1234.5,0)"),
         set_text("1!D3", "=AGGREGATE(9,6,LOG10(B2))"),
     ]);
+    assert_eq!(sheets(&book).unwrap()[0].cells["D3"].input, "=AGGREGATE(9,6,LOG10(B2))");
     let pkg = package_of(&book, &assets);
     let bytes = pkg.part(&sheet::parts(&pkg).unwrap()[0]).unwrap();
     assert!(!String::from_utf8_lossy(bytes).contains("#NAME?"));

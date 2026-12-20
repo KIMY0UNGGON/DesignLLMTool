@@ -7,6 +7,7 @@ Instructions for AI agents using and developing DesignLLMTool.
 - When investigating or fixing a bug, first check the [bug register](bugs/README.md) for an existing record. Keep repository bug records in `bugs/` so another session can continue from the same evidence.
 - For a new issue, add one Markdown file and link it from the register. Record the affected revision, trigger, expected and observed behavior, source locations, proposed fix, and how to verify it. Mark unmeasured costs and untested hypotheses explicitly.
 - Update the existing record as evidence changes. Include the record and register update with the corresponding fix in version control. Mark it resolved after verifying the original condition, and keep the record for future regressions.
+- Fix differences against the real Office apps (Word, Excel, PowerPoint, Hangul) found by oracle tests per area, not one known-list line at a time. First write an area analysis under `docs/office/` (for example `docs/office/word-layout-model.md`) detailing the app's rules from the file-format spec and one measurement matrix covering every unknown, the gaps in the product's model, and an implementation plan whose tests use the measured values. Then implement the plan step by step with one verified commit per step, rather than patching one difference, re-measuring, and patching the next.
 
 ## Install and connect
 
@@ -28,7 +29,7 @@ Quick start:
    - `design_guide(topic=...)` — reference pages (`directions`, `paper-diagram`, `paper-diagram-example`, `paper-figure`, `slides`, `slides-planning`, `slides-layouts`, `slides-styles`, `slides-example`, `shapes`, `shapes-json`, `document-edit`, `workbook-edit`, `web-code`, `design-quality`, `glossary`; topic-only calls do not unlock edits).
    - User instructions always override built-in defaults.
 4. Edit via `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; reuse `request_id` after timeouts); call `changes_validate` first only for a dry check. Every change lands on the artifact directly and the GUI shows it at once.
-5. Fix diagnostics, inspect with `render_get` (`quality_metrics`; WebCode, XLSX and XLSM have no pages, so check their source or cells), and deliver via `artifact_export` (`PDF`/`SVG`/`PNG`/`PPTX`/`HTML`/`ZIP`) or `artifact_save`.
+5. Fix diagnostics, inspect with `render_get` (`quality_metrics`; workbook previews require printable content. Check XLSX/XLSM cells and WebCode source with `artifact_inspect`), and deliver via `artifact_export` (`PDF`/`SVG`/`PNG`/`PPTX`/`HTML`/`ZIP`) or `artifact_save`.
 
 ### 4-Mode Design System & Quality Governance
 - **Four Modes**: `Persuade` (landing pages, posters, social posts, pitch decks — bold color/scale >= 2.5x), `Operate` (mobile/app UI, dashboards — neutral ground, >= 44 px targets, scanability), `Read` (DOCX/HWPX/HWP, paper figures, paper diagrams, reading-first decks — legibility, margins, objective color), and `Experience` (portfolios/showcases — subject-led, minimal chrome).
@@ -55,7 +56,7 @@ cargo +1.93.1 build --release -p designllm-application
 cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-quality -p designllm-canvas -p designllm-runtimes
 ```
 
-- Release binary: `target\release\DesignLLMTool.exe` (Windows; copy to `release\DesignLLMTool-0.1.7-mcp-win-x64\DesignLLMTool.exe`) or `target/release/DesignLLMTool` (macOS/Linux; requires `assets/fonts` alongside it).
+- Release binary: `target\release\DesignLLMTool.exe` (Windows; copy to `release\DesignLLMTool-0.1.8-mcp-win-x64\DesignLLMTool.exe`) or `target/release/DesignLLMTool` (macOS/Linux; requires `assets/fonts` alongside it).
 - Platform-specific code lives behind `cfg(windows)` with Unix counterparts (`pipe_unix.rs` in `designllm-bridge`, `unix.rs` in `designllm-runtimes`).
 - CI workflows: `.github/workflows/build.yml` (cross-platform build/test/release) and `.github/workflows/install-check.yml` (no-Rust install & MCP smoke test).
-- Third-party licenses: `release\DesignLLMTool-0.1.7-mcp-win-x64\THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`, and `assets\fonts\OFL-Pretendard.txt`.
+- Third-party licenses: `release\DesignLLMTool-0.1.8-mcp-win-x64\THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`, and `assets\fonts\OFL-Pretendard.txt`.

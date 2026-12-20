@@ -96,6 +96,7 @@ pub fn layout_slides(
             primitives: out.primitives,
             source_map: out.regions,
             node_transforms: out.transforms,
+            node_clips: Vec::new(),
         });
     }
     let faces: Vec<&FontFaceRef> = fonts.values().collect();

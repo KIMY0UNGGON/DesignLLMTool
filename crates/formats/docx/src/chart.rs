@@ -20,7 +20,7 @@ pub(crate) use designllm_drawingml_chart::{paint, Chart, NS_CHART};
 
 /// The flow's placeholder diagnostic for a protected run without a picture. The flow reports it as blocking.
 const FLOW_PLACEHOLDER: &str = "inline_object_placeholder";
-const CHART_MIME: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+pub(crate) const CHART_MIME: &str = "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
 
 /// A chart frame of a run. `Supported` carries the chart and the asset of the chart part (the flow reserves the frame with it);
 /// `Unsupported` is every other chart, a missing part and a part that does not parse.
@@ -74,12 +74,10 @@ pub(crate) fn inline_frames(artifact: &Artifact, context: &EngineContext<'_>) ->
     let read = |name: &str| package.part(name).ok().map(|bytes| bytes.to_vec());
     let mut out = Vec::new();
     flow::tree::for_each_paragraph(document, |p| {
-        let Some(Rec::Paragraph { path: Some(path), .. }) = records.get(&p.id) else { return };
-        let Some(node) = tree::node_at(tree.root(), path) else { return };
-        let kids = tree::elements(node);
+        let kids = crate::model::element_path(records.get(&p.id)).and_then(|path| tree::node_at(tree.root(), path)).map(tree::elements).unwrap_or_default();
         for run in p.runs.iter().filter(|r| r.protected) {
-            let Some(Rec::Run { origin: Some(index), atom: true, .. }) = records.get(&run.id) else { continue };
-            let Some(child) = kids.get(*index).copied() else { continue };
+            let Some(Rec::Run { atom: true, .. }) = records.get(&run.id) else { continue };
+            let Some(child) = crate::model::run_child(tree.root(), &kids, &records, &run.id) else { continue };
             if !is_w(child, "r") {
                 continue;
             }
@@ -101,13 +99,18 @@ pub(crate) fn draw_inline(scene: &mut RenderScene, artifact: &Artifact, context:
             Frame::Supported { chart, .. } => {
                 place_inline(scene, &run_id, chart, context.renderer)?;
             }
-            Frame::Unsupported => keep_placeholder(scene, &run_id),
+            Frame::Unsupported => {
+                outline_undrawn(scene, &run_id);
+                keep_placeholder(scene, &run_id);
+            }
         }
     }
     Ok(())
 }
 
-/// Replaces the picture box of an inline chart with the chart drawn in it. False when the layout has no such box.
+/// Replaces the picture box of an inline chart with the chart drawn in it. False when the layout has no such box. The chart's
+/// primitives keep the run's id (`paint`), so the clip of a table cell the box reaches outside of (`RenderPage::node_clips`) cuts
+/// the chart as it cut the box.
 fn place_inline(scene: &mut RenderScene, run_id: &Id, chart: &Chart, renderer: &dyn RenderProvider) -> DltResult<bool> {
     for page in scene.pages.iter_mut() {
         let Some(index) = page.primitives.iter().position(|p| matches!(p, Primitive::Image { node_id, .. } if node_id == run_id)) else {
@@ -122,6 +125,28 @@ fn place_inline(scene: &mut RenderScene, run_id: &Id, chart: &Chart, renderer: &
         return Ok(true);
     }
     Ok(false)
+}
+
+/// The stand-in asset of a chart the engine does not draw (`Frame::Unsupported`): the flow reserves the chart's extent with it, and
+/// [`outline_undrawn`] replaces its picture box by an outline. It is never stored or read.
+pub(crate) fn undrawn_asset(graphic: Node<'_, '_>) -> AssetRef {
+    let reference = graphic.descendants().find(|n| is_ns(*n, NS_CHART, "chart")).and_then(|c| c.attribute((NS_R, "id"))).unwrap_or_default();
+    AssetRef { sha256: designllm_contracts::sha256(reference.as_bytes()), mime: CHART_MIME.to_string(), bytes: 0 }
+}
+
+/// Replaces the picture box of a chart that is not drawn by an outline of the same box, the flow's placeholder style.
+fn outline_undrawn(scene: &mut RenderScene, run_id: &Id) {
+    for page in scene.pages.iter_mut() {
+        for primitive in page.primitives.iter_mut() {
+            if let Primitive::Image { node_id, bounds, .. } = primitive {
+                if node_id == run_id {
+                    let style = designllm_contracts::Style { fill: "none".into(), stroke: "#9AA3AF".into(), stroke_width: designllm_contracts::EMU_PER_PT / 2, ..Default::default() };
+                    *primitive = Primitive::Shape { node_id: node_id.clone(), bounds: *bounds, shape: "rect".into(), style };
+                    return;
+                }
+            }
+        }
+    }
 }
 
 /// A chart that is not drawn keeps its placeholder, and the flow's placeholder diagnostic for it is informational.
@@ -152,5 +177,30 @@ mod tests {
         let picture = format!(r#"<a:graphicData xmlns:a="{NS_A}" uri="http://schemas.openxmlformats.org/drawingml/2006/picture"/>"#);
         let other = tree::Tree::parse(picture.as_bytes()).unwrap();
         assert!(frame(other.root(), &rels, &read).is_none(), "a picture is not a chart frame");
+    }
+
+    #[test]
+    fn a_chart_the_engine_does_not_draw_keeps_its_extent_as_an_outline() {
+        // bugs/docx-corpus-page-count-objects.md: an undrawn 432 x 252 pt chart took one text line (poi chartex: 2 pages for Word's 3).
+        let product = crate::word_axes::Product::new();
+        let assets = crate::word_axes::Assets::default();
+        let mut package = designllm_package::Package::open(&crate::template::blank_package(None, "Test").unwrap()).unwrap();
+        let body = format!(
+            r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" {NS_DECL}><w:body><w:p><w:r><w:drawing><wp:inline><wp:extent cx="5486400" cy="3200400"/><wp:docPr id="1" name="Chart 1"/><a:graphic><a:graphicData uri="{NS_CHART}"><c:chart r:id="rIdMissing"/></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        );
+        package.set_part("word/document.xml", body.into_bytes()).unwrap();
+        let artifact = product.open(&package.encode().unwrap(), &assets).unwrap();
+        let scene = product.layout(&artifact, &assets).unwrap();
+        let page = &scene.pages[0];
+        assert!(!page.primitives.iter().any(|p| matches!(p, Primitive::Image { .. })), "no picture box is left");
+        let outline = page
+            .primitives
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Shape { bounds, style, .. } if style.fill == "none" => Some(*bounds),
+                _ => None,
+            })
+            .expect("the chart's outline");
+        assert_eq!((outline.width, outline.height), (5_486_400, 3_200_400));
     }
 }

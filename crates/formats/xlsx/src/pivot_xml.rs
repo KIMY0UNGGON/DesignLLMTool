@@ -61,7 +61,7 @@ fn spec_extension(spec: &WorkbookPivotSpec) -> DltResult<String> {
 }
 
 /// The `pivotTableDefinition` part of a computed pivot table.
-pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_names: &[String], spec: &WorkbookPivotSpec, name: &str, cache_id: u32, location_ref: &str) -> DltResult<String> {
+pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_names: &[String], spec: &WorkbookPivotSpec, name: &str, cache_id: u32, location_ref: &str, format_ids: &[Option<i32>], preserve_formatting: bool) -> DltResult<String> {
     let value_count = layout.value_fields.len();
     let multi = value_count > 1;
     let fields = shared.len();
@@ -151,7 +151,7 @@ pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_name
     };
 
     let mut data_fields = String::new();
-    for value in &layout.value_fields {
+    for (index, value) in layout.value_fields.iter().enumerate() {
         let subtotal = subtotal_name(value.function).map(|s| format!(r#" subtotal="{s}""#)).unwrap_or_default();
         let show_as = match value.show_as {
             WorkbookPivotShowAs::None => String::new(),
@@ -159,8 +159,9 @@ pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_name
             WorkbookPivotShowAs::PercentOfRow => r#" showDataAs="percentOfRow""#.into(),
             WorkbookPivotShowAs::PercentOfColumn => r#" showDataAs="percentOfCol""#.into(),
         };
+        let number_format = format_ids.get(index).copied().flatten().map(|id| format!(r#" numFmtId="{id}""#)).unwrap_or_default();
         data_fields.push_str(&format!(
-            r#"<dataField name="{}" fld="{}"{subtotal}{show_as} baseField="0" baseItem="0"/>"#,
+            r#"<dataField name="{}" fld="{}"{subtotal}{show_as}{number_format} baseField="0" baseItem="0"/>"#,
             xml::escape_attr(&value.name)?,
             value.field
         ));
@@ -180,16 +181,16 @@ pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_name
         if layout.column_grand { "" } else { r#" colGrandTotals="0""# }
     );
     let header_rows = layout.header_rows;
-    // Several values with no column field: their captions are the first row (Excel writes 0). Otherwise 1 (parity cases).
-    let first_header_row = if multi && layout.col_fields.is_empty() { 0 } else { 1 };
+    let first_header_row = 1;
     let label_columns = layout.label_columns;
     let row_count = layout.row_items.len();
     let row_fields_block = if layout.row_fields.is_empty() { String::new() } else { format!(r#"<rowFields count="{}">{row_fields}</rowFields>"#, layout.row_fields.len()) };
     let col_fields_block = if col_count == 0 { String::new() } else { format!(r#"<colFields count="{col_count}">{col_fields}</colFields>"#) };
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<pivotTableDefinition xmlns="{NS}" xmlns:r="{REL}" name="{name}" cacheId="{cache_id}" applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" dataCaption="{DATA_CAPTION}"{grand} updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" outline="{outline}" outlineData="{outline}"{layout_attrs} multipleFieldFilters="0"><location ref="{location_ref}" firstHeaderRow="{first_header_row}" firstDataRow="{header_rows}" firstDataCol="{label_columns}"{page_location}/><pivotFields count="{fields}">{pivot_fields}</pivotFields>{row_fields_block}<rowItems count="{row_count}">{row_items}</rowItems>{col_fields_block}<colItems count="{col_item_count}">{col_items}</colItems>{page_block}<dataFields count="{value_count}">{data_fields}</dataFields><pivotTableStyleInfo name="{style}" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>{ext}</pivotTableDefinition>"#,
+<pivotTableDefinition xmlns="{NS}" xmlns:r="{REL}" name="{name}" cacheId="{cache_id}" applyNumberFormats="0" applyBorderFormats="0" applyFontFormats="0" applyPatternFormats="0" applyAlignmentFormats="0" applyWidthHeightFormats="1" dataCaption="{DATA_CAPTION}"{grand}{preserve} updatedVersion="6" minRefreshableVersion="3" useAutoFormatting="1" itemPrintTitles="1" createdVersion="6" indent="0" outline="{outline}" outlineData="{outline}"{layout_attrs} multipleFieldFilters="0"><location ref="{location_ref}" firstHeaderRow="{first_header_row}" firstDataRow="{header_rows}" firstDataCol="{label_columns}"{page_location}/><pivotFields count="{fields}">{pivot_fields}</pivotFields>{row_fields_block}<rowItems count="{row_count}">{row_items}</rowItems>{col_fields_block}<colItems count="{col_item_count}">{col_items}</colItems>{page_block}<dataFields count="{value_count}">{data_fields}</dataFields><pivotTableStyleInfo name="{style}" showRowHeaders="1" showColHeaders="1" showRowStripes="0" showColStripes="0" showLastColumn="1"/>{ext}</pivotTableDefinition>"#,
         name = xml::escape_attr(name)?,
+        preserve = if preserve_formatting { "" } else { r#" preserveFormatting="0""# },
         ext = spec_extension(spec)?,
     ))
 }
@@ -203,6 +204,8 @@ pub(crate) struct Parsed {
     pub(crate) header_rows: usize,
     pub(crate) label_columns: usize,
     pub(crate) page_rows: usize,
+    pub(crate) preserve_formatting: bool,
+    pub(crate) row_keys: Vec<Option<String>>,
     pub(crate) spec: WorkbookPivotSpec,
     /// Cache field names, in cache order.
     pub(crate) fields: Vec<String>,
@@ -222,7 +225,7 @@ fn attr_bool(node: Node, name: &str, default: bool) -> bool {
 }
 
 /// Parses a pivot table part. `cache_fields` are the cache field names and `shared` their shared item labels (both from the cache).
-pub(crate) fn parse_table(bytes: &[u8], cache_fields: &[(String, Vec<String>)]) -> DltResult<Parsed> {
+pub(crate) fn parse_table(bytes: &[u8], cache_fields: &[(String, Vec<String>)], styles: &[u8]) -> DltResult<Parsed> {
     let text = std::str::from_utf8(bytes).map_err(|_| invalid("pivot table is not UTF-8"))?;
     let doc = Document::parse(text).map_err(|e| invalid(format!("pivot table is not valid XML: {e}")))?;
     let root = doc.root_element();
@@ -233,14 +236,26 @@ pub(crate) fn parse_table(bytes: &[u8], cache_fields: &[(String, Vec<String>)]) 
     let header_rows = attr_usize(location, "firstDataRow", 1);
     let label_columns = attr_usize(location, "firstDataCol", 1);
     let page_rows = if attr_usize(location, "rowPageCount", 0) > 0 { attr_usize(location, "rowPageCount", 0) + 1 } else { 0 };
+    let preserve_formatting = attr_bool(root, "preserveFormatting", true);
+    let row_keys = row_item_keys(root, cache_fields);
     let field_name = |x: usize| cache_fields.get(x).map(|(n, _)| n.clone()).unwrap_or_default();
 
     // The spec from our extension, when present.
     if let Some(ext) = root.descendants().find(|n| n.has_tag_name((NS, "ext")) && n.attribute("uri") == Some(SPEC_EXT_URI)) {
         if let Some(spec_node) = ext.children().find(|n| n.is_element()) {
             let json = spec_node.text().unwrap_or_default();
-            let spec: WorkbookPivotSpec = serde_json::from_str(json).map_err(|e| invalid(format!("pivot spec is not valid: {e}")))?;
-            return Ok(Parsed { name, cache_id, location_ref, header_rows, label_columns, page_rows, spec, fields: cache_fields.iter().map(|(n, _)| n.clone()).collect(), items: items_of(root, cache_fields) });
+            let mut spec: WorkbookPivotSpec = serde_json::from_str(json).map_err(|e| invalid(format!("pivot spec is not valid: {e}")))?;
+            let data_fields: Vec<_> = root.descendants().filter(|n| n.has_tag_name((NS, "dataField"))).collect();
+            if data_fields.len() != spec.values.len() { return Err(DltError::unsupported("pivot values were changed outside this application")); }
+            for (value, node) in spec.values.iter_mut().zip(data_fields) {
+                let expected = match value.show_as { WorkbookPivotShowAs::None => "normal", WorkbookPivotShowAs::PercentOfTotal => "percentOfTotal", WorkbookPivotShowAs::PercentOfRow => "percentOfRow", WorkbookPivotShowAs::PercentOfColumn => "percentOfCol" };
+                if node.attribute("showDataAs").unwrap_or("normal") != expected || node.attribute("subtotal").unwrap_or("sum") != subtotal_name(value.function).unwrap_or("sum") {
+                    return Err(DltError::unsupported("pivot value calculation was changed outside this application"));
+                }
+                if !cache_fields.is_empty() && field_name(attr_usize(node, "fld", 0)) != value.field { return Err(DltError::unsupported("pivot value field was changed outside this application")); }
+                if let Some(id) = node.attribute("numFmtId") { value.number_format = Some(crate::style::number_format_code(styles, id.parse().map_err(|e: std::num::ParseIntError| invalid(e.to_string()))?)?); }
+            }
+            return Ok(Parsed { name, cache_id, location_ref, header_rows, label_columns, page_rows, preserve_formatting, row_keys, spec, fields: cache_fields.iter().map(|(n, _)| n.clone()).collect(), items: items_of(root, cache_fields) });
         }
     }
 
@@ -291,24 +306,26 @@ pub(crate) fn parse_table(bytes: &[u8], cache_fields: &[(String, Vec<String>)]) 
                         Some("stdDevP") => WorkbookPivotFunction::StdDevP,
                         Some("var") => WorkbookPivotFunction::Var,
                         Some("varP") => WorkbookPivotFunction::VarP,
-                        Some(_) => WorkbookPivotFunction::Sum,
+                        Some(other) => return Err(DltError::unsupported(format!("unsupported pivot summary function {other}"))),
                     };
                     let show_as = match n.attribute("showDataAs") {
                         Some("percentOfTotal") => WorkbookPivotShowAs::PercentOfTotal,
                         Some("percentOfRow") => WorkbookPivotShowAs::PercentOfRow,
                         Some("percentOfCol") => WorkbookPivotShowAs::PercentOfColumn,
-                        _ => WorkbookPivotShowAs::None,
+                        None | Some("normal") => WorkbookPivotShowAs::None,
+                        Some(other) => return Err(DltError::unsupported(format!("unsupported pivot value calculation {other}"))),
                     };
-                    WorkbookPivotValue {
+                    Ok(WorkbookPivotValue {
                         field: field_name(attr_usize(n, "fld", 0)),
                         function,
                         name: n.attribute("name").map(str::to_owned),
-                        number_format: None,
+                        number_format: n.attribute("numFmtId").map(|id| id.parse::<i32>().map_err(|e| invalid(e.to_string())).and_then(|id| crate::style::number_format_code(styles, id))).transpose()?,
                         show_as,
-                    }
+                    })
                 })
-                .collect()
+                .collect::<DltResult<Vec<_>>>()
         })
+        .transpose()?
         .unwrap_or_default();
     let layout = if attr_bool(root, "compact", true) {
         WorkbookPivotLayout::Compact
@@ -354,7 +371,29 @@ pub(crate) fn parse_table(bytes: &[u8], cache_fields: &[(String, Vec<String>)]) 
         sorts,
         style: root.descendants().find(|n| n.has_tag_name((NS, "pivotTableStyleInfo"))).and_then(|n| n.attribute("name")).map(str::to_owned),
     };
-    Ok(Parsed { name, cache_id, location_ref, header_rows, label_columns, page_rows, spec, fields: cache_fields.iter().map(|(n, _)| n.clone()).collect(), items: items_of(root, cache_fields) })
+    Ok(Parsed { name, cache_id, location_ref, header_rows, label_columns, page_rows, preserve_formatting, row_keys, spec, fields: cache_fields.iter().map(|(n, _)| n.clone()).collect(), items: items_of(root, cache_fields) })
+}
+
+/// Stable row identities use field names and item labels, rather than their changing row coordinates.
+fn row_item_keys(root: Node, cache_fields: &[(String, Vec<String>)]) -> Vec<Option<String>> {
+    let fields: Vec<usize> = root.children().find(|n| n.has_tag_name((NS, "rowFields"))).into_iter().flat_map(|n| n.children().filter(|n| n.has_tag_name((NS, "field")))).filter_map(|n| n.attribute("x")?.parse().ok()).collect();
+    let items = items_of(root, cache_fields);
+    let Some(rows) = root.children().find(|n| n.has_tag_name((NS, "rowItems"))) else { return Vec::new() };
+    let mut previous = Vec::<usize>::new();
+    rows.children().filter(|n| n.has_tag_name((NS, "i"))).map(|row| {
+        let kind = row.attribute("t").unwrap_or("item");
+        if kind == "grand" { return Some("grand".to_owned()); }
+        let repeat = attr_usize(row, "r", 0);
+        if repeat > previous.len() { return None; }
+        let mut positions = previous[..repeat].to_vec();
+        positions.extend(row.children().filter(|n| n.has_tag_name((NS, "x"))).map(|n| attr_usize(n, "v", 0)));
+        let labels: Option<Vec<_>> = positions.iter().enumerate().map(|(level, &position)| {
+            let field = *fields.get(level)?;
+            Some((cache_fields.get(field)?.0.clone(), items.get(field)?.1.get(position)?.clone()))
+        }).collect();
+        previous = positions;
+        labels.and_then(|labels| serde_json::to_string(&(kind, labels)).ok())
+    }).collect()
 }
 
 /// The item labels of every field that has a `pivotField` with items: (field name, labels in display order, hidden labels).

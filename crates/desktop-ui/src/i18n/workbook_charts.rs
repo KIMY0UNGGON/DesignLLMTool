@@ -23,6 +23,8 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("분산형", "Scatter"),
     ("차트로 만들 데이터 범위를 선택하세요", "Select the data range to chart"),
     ("차트 시트", "Chart sheet"),
+    ("새 차트 시트", "New chart sheet"),
+    ("계열 차트 종류", "Series chart type"),
     ("대화 상자 시트", "Dialog sheet"),
     ("매크로 시트", "Macro sheet"),
 ];

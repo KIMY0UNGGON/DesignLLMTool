@@ -193,7 +193,7 @@ pub(super) fn diagnostic_words(code: &str) -> Option<Words> {
         "SAVE_UNREADABLE" => Refusal("저장한 파일을 다시 읽어 확인하지 못했습니다. 저장 결과를 확인해 주세요"),
         "SIZE" => Refusal("애니메이션 프레임 크기가 올바르지 않습니다"),
         "TEMPLATE" => Refusal("고른 템플릿을 쓸 수 없습니다"),
-        "original_bytes" | "no_effect" | "snapshot_large" | "hwp_save_verified" => Silent,
+        "original_bytes" | "no_effect" | "snapshot_large" | "hwp_save_verified" | "WORKBOOK_REPLACE_COUNT" => Silent,
         "PPTX_LOSS" => Warning("일부 요소를 저장 형식에서 완전히 표현하지 못했습니다. 결과를 확인해 주세요."),
         "PPTX_OPC_WARNING" => Warning("PowerPoint 파일 구조 일부를 확인하지 못했습니다. 결과를 확인해 주세요."),
         // The old lower-case values (LEGACY_*) can still be stored in an artifact saved before 49f.

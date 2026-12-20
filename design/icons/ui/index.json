@@ -910,6 +910,13 @@
       "used_by": "속성 › 문단·텍스트, 선택 도구줄 정렬 ▾"
     },
     {
+      "name": "text-align-distribute",
+      "group": "text",
+      "priority": 2,
+      "purpose": "균등 분할 (Word Ctrl+Shift+J)",
+      "used_by": "DOCX 홈 › 단락"
+    },
+    {
       "name": "text-valign-top",
       "group": "text",
       "priority": 1,

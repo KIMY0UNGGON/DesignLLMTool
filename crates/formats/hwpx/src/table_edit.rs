@@ -66,6 +66,7 @@ pub(crate) fn apply(
     removed: &mut HashSet<String>,
 ) -> DltResult<()> {
     match edit {
+        OfficeEdit::SetCellNote { .. } | OfficeEdit::DeleteCellNote { .. } | OfficeEdit::ThreadedComment { .. } => Err(diag::unsupported("cell notes and comments are not supported in HWPX tables")),
         OfficeEdit::TableText { row, column, text } => {
             let ops = text_operations(table_of(doc, object_id)?, *row, *column, text)?;
             changed.push(object_id.to_string());
@@ -87,7 +88,7 @@ pub(crate) fn apply(
         OfficeEdit::SetSheetVisibility { .. } | OfficeEdit::ColumnWidth { .. } | OfficeEdit::RowHeight { .. } | OfficeEdit::CellFormat { .. } | OfficeEdit::ClearCells { .. } | OfficeEdit::SortRange { .. } | OfficeEdit::SortRangeKeys { .. } | OfficeEdit::RemoveDuplicates { .. } | OfficeEdit::Subtotal { .. } | OfficeEdit::OutlineGroup { .. } | OfficeEdit::OutlineShowLevels { .. } | OfficeEdit::TextToColumns { .. } | OfficeEdit::ProtectSheet { .. } | OfficeEdit::UnprotectSheet { .. } | OfficeEdit::ProtectWorkbook { .. } | OfficeEdit::UnprotectWorkbook { .. } | OfficeEdit::CopyRange { .. } | OfficeEdit::MoveRange { .. } | OfficeEdit::AutoFill { .. } | OfficeEdit::SetBorders { .. } | OfficeEdit::FreezePanes { .. } | OfficeEdit::SetRowsHidden { .. } | OfficeEdit::SetColumnsHidden { .. } | OfficeEdit::SetAutoFilter { .. } | OfficeEdit::ApplyFilter { .. } | OfficeEdit::ClearFilter { .. } | OfficeEdit::ReapplyFilter { .. } | OfficeEdit::ChartValue { .. } | OfficeEdit::RunMacro { .. } => {
             Err(diag::unsupported("this table edit is not supported in HWPX; cell text, merge, split, and row or column insert and delete are"))
         }
-        OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. } | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. } => {
+        OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. } | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. } | OfficeEdit::InsertChartSheet { .. } => {
             Err(diag::unsupported("charts and drawings are XLSX worksheet objects and are not supported in HWPX tables"))
         }
         OfficeEdit::SetPageSetup { .. } | OfficeEdit::InsertPageBreak { .. } | OfficeEdit::RemovePageBreak { .. } | OfficeEdit::SetPrintArea { .. } | OfficeEdit::SetPrintTitles { .. } => {
@@ -580,7 +581,7 @@ mod tests {
             figure_links: &[],
             locked_paragraphs: &locked,
             source_blocks: &source_blocks,
-            removable_pictures: &removable,
+            removable_objects: &removable,
             loaded: &loaded,
         };
         let mut lines = NativeLines::new();

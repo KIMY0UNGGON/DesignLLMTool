@@ -14,8 +14,10 @@
 pub mod design_rules;
 mod digest;
 pub mod guard;
+mod frames;
 mod layout;
 pub mod line_spacing;
+pub mod painter;
 mod linebreak;
 mod ops;
 pub mod page_select;
@@ -25,7 +27,8 @@ pub mod tree;
 
 pub use designllm_contracts::{FlowDocument, RenderScene};
 pub use digest::{block_value, content_digest, CONTENT_DIGEST_VERSION};
-pub use layout::{ListMarker, face_identity, grapheme_bounds, is_page_break_carrier, layout_flow, layout_flow_with_carriers, layout_flow_with_links, layout_flow_with_options, scene_font_fingerprint, InlinePicture, LayoutOptions, TableInsets, CELL_PADDING_X, CELL_PADDING_Y, DEFAULT_TAB_STOP, LAYOUT_ENGINE, LAYOUT_VERSION};
+pub use frames::{FrameEdge, FrameSide, Frames, ParagraphFrame, RunFrame, FRAME, FRAME_OUTSET};
+pub use layout::{CharCells, LayoutModel, ListLayout, ListMarker, MarkerAlign, MarkerSuffix, TableRowFlags, face_identity, float_frame, grapheme_bounds, hidden_content, is_page_break_carrier, layout_flow, layout_flow_with_carriers, layout_flow_with_links, layout_flow_with_notes, layout_flow_with_options, lines_and_diagnostics_of, lines_of, scene_font_fingerprint, FloatAxis, FloatWrap, Hidden, HiddenText, InlinePicture, LaidLine, LayoutOptions, NoteSlice, RowHeight, RowHeightRule, TabAlign, TabLeader, TabSet, TabStop, TableBorders, TableInsets, WrapMode, WrapSides, CELL_PADDING_X, CELL_PADDING_Y, DEFAULT_TAB_STOP, DOC_CONTENT_CLIPPED, LAYOUT_ENGINE, LAYOUT_VERSION};
 pub use text_links::{grapheme_span, OBJECT_REPLACEMENT_BYTES, TextLinkSpan};
 
 /// Test support shared by the format crates' tests: the hyperlink targets their link tests run through each format.
@@ -34,7 +37,7 @@ pub use text_links::{grapheme_span, OBJECT_REPLACEMENT_BYTES, TextLinkSpan};
 pub mod test_support {
     pub use crate::text_links::{longest_accepted_link_target, refused_link_targets};
 }
-pub use linebreak::{break_between, is_space};
+pub use linebreak::{break_between, is_space, word_break_between, EastAsianLang, KinsokuLists, WordBreaks};
 pub use ops::{apply_flow_operations, valid_color, validate_paragraph_format};
 pub use text::{grapheme_count, is_forced_break, logical_text, validate_edit_text, LogicalGrapheme, LogicalParagraph, RunPiece, OBJECT_REPLACEMENT};
 pub use tree::{find_node, find_paragraph, validate_document, FlowNode};

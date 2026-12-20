@@ -466,7 +466,7 @@ pub(crate) fn compute(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<La
     let multi = value_count > 1;
     let compact = plan.layout == WorkbookPivotLayout::Compact;
     let label_columns = if compact { 1 } else { plan.rows.len() };
-    let header_rows = if has_cols { 1 + plan.cols.len() + usize::from(multi) } else { 1 };
+    let header_rows = if has_cols { 1 + plan.cols.len() + usize::from(multi) } else { 1 + usize::from(multi) };
     let last_header = header_rows - 1;
     let width = label_columns + col_list.len();
     let mut body: Vec<Vec<Cell>> = vec![vec![Cell::blank(); width]; header_rows];
@@ -480,8 +480,9 @@ pub(crate) fn compute(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<La
             body[0][label_columns + 1] = Cell::text(VALUES_CAPTION);
         }
     } else {
+        if multi { body[0][label_columns] = Cell::text(VALUES_CAPTION); }
         for (j, entry) in col_list.iter().enumerate() {
-            body[0][label_columns + j] = Cell::text(plan.values[entry.value].name.clone());
+            body[last_header][label_columns + j] = Cell::text(plan.values[entry.value].name.clone());
         }
     }
     if compact {

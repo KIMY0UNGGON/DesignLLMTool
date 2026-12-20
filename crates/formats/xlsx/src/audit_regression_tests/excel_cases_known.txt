@@ -1,0 +1,196 @@
+# Known differences of excel_cases.rs to Excel 16.0 build 10417 (exact set; see docs/office/excel-test-method.md).
+# Each line is "<format> <suite> <cell>". A line that no longer occurs must be removed so the fix cannot regress.
+Xlsm edge C1
+Xlsm edge C15
+Xlsm edge C16
+Xlsm edge C17
+Xlsm edge C2
+Xlsm edge C20
+Xlsm edge C21
+Xlsm edge C22
+Xlsm edge C23
+Xlsm edge C24
+Xlsm edge C25
+Xlsm edge C27
+Xlsm edge C28
+Xlsm edge C29
+Xlsm edge C4
+Xlsm edge C5
+Xlsm edge C9
+Xlsm extra C1
+Xlsm extra C19
+Xlsm extra C21
+Xlsm extra C22
+Xlsm extra C25
+Xlsm extra C27
+Xlsm extra C28
+Xlsm extra C3
+Xlsm extra C31
+Xlsm extra C33
+Xlsm extra C34
+Xlsm extra C37
+Xlsm extra C39
+Xlsm extra C4
+Xlsm extra C40
+Xlsm extra C44
+Xlsm extra C46
+Xlsm extra C49
+Xlsm extra C51
+Xlsm extra C52
+Xlsm extra C54
+Xlsm extra C55
+Xlsm extra C56
+Xlsm extra C58
+Xlsm extra C59
+Xlsm extra C70
+Xlsm extra C71
+Xlsm extra C73
+Xlsm extra C75
+Xlsm extra C76
+Xlsm extra C78
+Xlsm float C1
+Xlsm float C10
+Xlsm float C11
+Xlsm float C2
+Xlsm float C4
+Xlsm float C5
+Xlsm float C7
+Xlsm float C8
+Xlsm grid C119
+Xlsm grid C122
+Xlsm grid C123
+Xlsm grid C124
+Xlsm grid C125
+Xlsm grid C126
+Xlsm grid C127
+Xlsm grid C129
+Xlsm grid C130
+Xlsm grid C131
+Xlsm grid C177
+Xlsm subtotal filter H13
+Xlsm subtotal filter H23
+Xlsm subtotal filter H9
+Xlsm subtotal filter_no_criteria B7
+Xlsm subtotal filter_no_criteria H13
+Xlsm subtotal filter_no_criteria H14
+Xlsm subtotal filter_no_criteria H16
+Xlsm subtotal filter_no_criteria H19
+Xlsm subtotal filter_no_criteria H21
+Xlsm subtotal filter_no_criteria H22
+Xlsm subtotal filter_no_criteria H24
+Xlsm subtotal filter_no_criteria H3
+Xlsm subtotal manual H14
+Xlsm subtotal manual H19
+Xlsm subtotal manual H21
+Xlsm subtotal manual H24
+Xlsm subtotal mixed H13
+Xlsm subtotal mixed H9
+Xlsm subtotal none H14
+Xlsm subtotal none H19
+Xlsm subtotal none H21
+Xlsm subtotal none H24
+Xlsm variance filter_no_criteria H2
+Xlsm variance filter_no_criteria H4
+Xlsm variance filter_no_criteria H6
+Xlsm variance filter_no_criteria H8
+Xlsm variance manual H14
+Xlsm variance manual H15
+Xlsm variance manual H3
+Xlsm variance manual H5
+Xlsx edge C1
+Xlsx edge C15
+Xlsx edge C16
+Xlsx edge C17
+Xlsx edge C2
+Xlsx edge C20
+Xlsx edge C21
+Xlsx edge C22
+Xlsx edge C23
+Xlsx edge C24
+Xlsx edge C25
+Xlsx edge C27
+Xlsx edge C28
+Xlsx edge C29
+Xlsx edge C4
+Xlsx edge C5
+Xlsx edge C9
+Xlsx extra C1
+Xlsx extra C19
+Xlsx extra C21
+Xlsx extra C22
+Xlsx extra C25
+Xlsx extra C27
+Xlsx extra C28
+Xlsx extra C3
+Xlsx extra C31
+Xlsx extra C33
+Xlsx extra C34
+Xlsx extra C37
+Xlsx extra C39
+Xlsx extra C4
+Xlsx extra C40
+Xlsx extra C44
+Xlsx extra C46
+Xlsx extra C49
+Xlsx extra C51
+Xlsx extra C52
+Xlsx extra C54
+Xlsx extra C55
+Xlsx extra C56
+Xlsx extra C58
+Xlsx extra C59
+Xlsx extra C70
+Xlsx extra C71
+Xlsx extra C73
+Xlsx extra C75
+Xlsx extra C76
+Xlsx extra C78
+Xlsx float C1
+Xlsx float C10
+Xlsx float C11
+Xlsx float C2
+Xlsx float C4
+Xlsx float C5
+Xlsx float C7
+Xlsx float C8
+Xlsx grid C119
+Xlsx grid C122
+Xlsx grid C123
+Xlsx grid C124
+Xlsx grid C125
+Xlsx grid C126
+Xlsx grid C127
+Xlsx grid C129
+Xlsx grid C130
+Xlsx grid C131
+Xlsx grid C177
+Xlsx subtotal filter H13
+Xlsx subtotal filter H23
+Xlsx subtotal filter H9
+Xlsx subtotal filter_no_criteria B7
+Xlsx subtotal filter_no_criteria H13
+Xlsx subtotal filter_no_criteria H14
+Xlsx subtotal filter_no_criteria H16
+Xlsx subtotal filter_no_criteria H19
+Xlsx subtotal filter_no_criteria H21
+Xlsx subtotal filter_no_criteria H22
+Xlsx subtotal filter_no_criteria H24
+Xlsx subtotal filter_no_criteria H3
+Xlsx subtotal manual H14
+Xlsx subtotal manual H19
+Xlsx subtotal manual H21
+Xlsx subtotal manual H24
+Xlsx subtotal mixed H13
+Xlsx subtotal mixed H9
+Xlsx subtotal none H14
+Xlsx subtotal none H19
+Xlsx subtotal none H21
+Xlsx subtotal none H24
+Xlsx variance filter_no_criteria H2
+Xlsx variance filter_no_criteria H4
+Xlsx variance filter_no_criteria H6
+Xlsx variance filter_no_criteria H8
+Xlsx variance manual H14
+Xlsx variance manual H15
+Xlsx variance manual H3
+Xlsx variance manual H5

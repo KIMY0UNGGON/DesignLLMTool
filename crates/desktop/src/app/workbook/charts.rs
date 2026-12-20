@@ -24,8 +24,31 @@ impl DesktopApp {
                         ui.close();
                     }
                 }
+                ui.separator();
+                // X10: Excel's F11: a clustered column chart of the selection on a new chart sheet.
+                if ui.button(crate::i18n::tr("새 차트 시트")).clicked() {
+                    if let Err(message) = self.chart_insert_sheet(WorkbookChartType::ColumnClustered) {
+                        self.set_error(message);
+                    }
+                    ui.close();
+                }
             });
         });
+    }
+
+    /// Inserts a chart sheet after the last sheet with a chart of `chart_type` from the selected range (X10).
+    fn chart_insert_sheet(&mut self, chart_type: WorkbookChartType) -> Result<(), String> {
+        let (object_id, bounds) = {
+            let sheet = self.x5g_sheet()?;
+            let grid = self.x5g_grid()?;
+            (sheet.object_id.clone(), grid.selection_bounds())
+        };
+        let ((top, left), (bottom, right)) = bounds;
+        if top == bottom && left == right {
+            return Err(crate::i18n::tr("차트로 만들 데이터 범위를 선택하세요").to_string());
+        }
+        let data = super::x5g::a1_range(bounds);
+        self.x5g_send_needed(&object_id, vec![OfficeEdit::InsertChartSheet { data, chart_type, name: String::new() }])
     }
 
     /// Inserts a chart of `chart_type` from the selected range, placed to the right of the range.

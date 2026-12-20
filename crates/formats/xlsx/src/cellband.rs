@@ -193,6 +193,7 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, band: Band) -> DltRes
 
     // Refuse what cannot be moved safely before any part is changed.
     structural::refuse_unmovable(pkg, &parts, &target, "cell insert or delete")?;
+    super::pivot::check_source_move(pkg, &parts, &target_name, |range| Ok(band.touches(rect_of(range)?)))?;
     {
         let bytes = pkg.part(&target)?;
         let doc = sheet::document(bytes)?;

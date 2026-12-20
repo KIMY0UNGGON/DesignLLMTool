@@ -187,6 +187,11 @@ impl DesktopApp {
             let user_action = action.user_initiated();
             match reply.result {
                 Err(error) => {
+                    if let PendingAction::WorkbookReplace { artifact_id } = &action {
+                        if let Some(grid) = self.workbook_grids.get_mut(artifact_id) {
+                            grid.x5g.find.message = error.message.clone();
+                        }
+                    }
                     // A failure of a PDF import the window no longer waits for (replaced or discarded) shows nothing.
                     if matches!(action, PendingAction::PdfAssetImport { .. } | PendingAction::PdfEvidenceImport)
                         && !self.pdf_reply_is_current(reply.ticket)
@@ -194,6 +199,15 @@ impl DesktopApp {
                         continue;
                     }
                     match &action {
+                        PendingAction::FunctionPreview { artifact_id, formula, argument, target, .. } => {
+                            if let Some(arguments) = self.workbook_grids.get_mut(artifact_id).and_then(|grid| grid.function_dialog.as_mut()).and_then(|dialog| dialog.arguments.as_mut()) {
+                                if arguments.target != *target { continue; }
+                                if let Some(index) = argument {
+                                    if arguments.argument_requests.get(*index) == Some(formula) { arguments.argument_results[*index] = Some(user_error(&error)); }
+                                } else if arguments.requested == *formula { arguments.result = Some(user_error(&error)); }
+                            }
+                            continue;
+                        }
                         PendingAction::MaterializeWeb => {
                             self.web_load_failed(reply.ticket, &error);
                             continue;
@@ -417,7 +431,7 @@ impl DesktopApp {
                         PendingAction::PdfEvidenceImport => figure_tools::pdf_read_failure_message(&error),
                         _ => user_error(&error),
                     };
-                    if matches!(action, PendingAction::LinkApply | PendingAction::Apply | PendingAction::FigureProfile { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. })
+                    if matches!(action, PendingAction::LinkApply | PendingAction::Apply | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. })
                         && self.select_after_commit_ticket.is_none_or(|ticket| ticket == reply.ticket)
                     {
                         self.select_after_commit = None;
@@ -468,7 +482,7 @@ impl DesktopApp {
                     super::web_preview::discard_pending_play_files(&action);
                     // A reserved node refuses the edit: the callout names the node, and the status line stays clear.
                     let on_node = error.code == ErrorCode::TargetBusy;
-                    if matches!(action, PendingAction::Apply | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
+                    if matches!(action, PendingAction::Apply | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
                         let kind = self.active.as_ref().map_or(ArtifactKind::Canvas, |item| item.kind);
                         let (line, fixes) = selection::refusal_for(&error, &friendly, kind, self.artifact.as_ref());
                         self.refusal_fixes = if on_node { Vec::new() } else { fixes };
@@ -492,7 +506,7 @@ impl DesktopApp {
                     if self.state_moved_on(&error, user_action) {
                         continue;
                     }
-                    if on_node && matches!(action, PendingAction::Apply | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
+                    if on_node && matches!(action, PendingAction::Apply | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
                         continue;
                     }
                     if matches!(action, PendingAction::StopForEdit) {

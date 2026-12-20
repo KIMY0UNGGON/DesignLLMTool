@@ -1,6 +1,6 @@
 use super::*;
 use designllm_package::xml::{self, Splice};
-use ironcalc::base::{cell::CellValue, expressions::utils::column_to_number, types::{Cell, CellType, FormulaValue}};
+use ironcalc::base::{cell::CellValue, expressions::utils::column_to_number, types::{ArrayKind, Cell, CellType, FormulaValue}};
 use roxmltree::{Document, Node};
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
@@ -68,7 +68,7 @@ pub(super) fn shared_string(pkg: &Package, index: usize) -> DltResult<String> {
 
 /// DrawingML chart workbooks often omit the optional style collections. IronCalc needs them for its calculation model.
 /// The flag tells whether a sheet uses AGGREGATE or DOLLAR, which the calculation model computes itself.
-pub(super) fn calculation_copy(bytes: &[u8]) -> DltResult<(std::borrow::Cow<'_, [u8]>, bool)> {
+pub(super) fn calculation_copy(bytes: &[u8]) -> DltResult<(std::borrow::Cow<'_, [u8]>, bool, bool)> {
     let mut pkg = Package::open(bytes)?;
     let rel_path = opc::rels_part_for(BOOK);
     let mut rels = opc::parse_rels(pkg.part(&rel_path)?)?;
@@ -85,9 +85,23 @@ pub(super) fn calculation_copy(bytes: &[u8]) -> DltResult<(std::borrow::Cow<'_, 
     }
     if replaced { pkg.set_part(&rel_path, opc::rels_to_xml(&rels))?; }
     let mut special_functions = false;
+    let mut array_formulas = false;
+    let book = pkg.part(BOOK)?;
+    special_functions |= [b"AGGREGATE(".as_slice(), b"DOLLAR(".as_slice()].iter().any(|needle| book.windows(needle.len()).any(|text| text.eq_ignore_ascii_case(needle)));
     for part in parts(&pkg)? {
         let text = String::from_utf8_lossy(pkg.part(&part)?).to_ascii_uppercase();
         special_functions |= text.contains("AGGREGATE(") || text.contains("DOLLAR(");
+        array_formulas |= text.contains("ARRAY");
+        let rel_part = opc::rels_part_for(&part);
+        if pkg.has_part(&rel_part) {
+            let mut sheet_rels = opc::parse_rels(pkg.part(&rel_part)?)?;
+            let count = sheet_rels.len();
+            sheet_rels.retain(|rel| rel.rel_type != crate::notes::COMMENTS);
+            if sheet_rels.len() != count {
+                pkg.set_part(&rel_part, opc::rels_to_xml(&sheet_rels))?;
+                replaced = true;
+            }
+        }
     }
     let part = "xl/styles.xml";
     let empty = format!(r#"<styleSheet xmlns="{NS}"></styleSheet>"#);
@@ -108,13 +122,13 @@ pub(super) fn calculation_copy(bytes: &[u8]) -> DltResult<(std::borrow::Cow<'_, 
         }
     }
     if xml.is_empty() && !replaced {
-        return Ok((std::borrow::Cow::Borrowed(bytes), special_functions));
+        return Ok((std::borrow::Cow::Borrowed(bytes), special_functions, array_formulas));
     }
-    if xml.is_empty() { return Ok((std::borrow::Cow::Owned(pkg.encode()?), special_functions)); }
+    if xml.is_empty() { return Ok((std::borrow::Cow::Owned(pkg.encode()?), special_functions, array_formulas)); }
     let edit = xml::insert_child(styles, &root.range(), None, &xml)?;
     let updated = xml::apply_checked(styles, vec![edit])?;
     pkg.set_part(part, updated)?;
-    Ok((std::borrow::Cow::Owned(pkg.encode()?), special_functions))
+    Ok((std::borrow::Cow::Owned(pkg.encode()?), special_functions, array_formulas))
 }
 
 pub(super) fn kind(pkg: &Package) -> DltResult<ArtifactKind> {
@@ -314,10 +328,86 @@ fn cell_address(row: u32, column: u32) -> DltResult<String> {
 }
 
 pub(super) fn edit_dimensions(pkg: &mut Package, part: &str, edit: &OfficeEdit) -> DltResult<()> {
+    edit_dimensions_inner(pkg, part, edit, false)
+}
+
+/// The structural insertion path has already checked its row or column permission.
+pub(super) fn edit_dimensions_for_insert(pkg: &mut Package, part: &str, edit: &OfficeEdit) -> DltResult<()> {
+    edit_dimensions_inner(pkg, part, edit, true)
+}
+
+/// Inherits the protection and format of a row or column into an empty inserted band.
+pub(super) fn style_for_insert(pkg: &mut Package, part: &str, row: Option<u32>, column: Option<u32>, style: usize) -> DltResult<()> {
+    let bytes = pkg.part(part)?.to_vec();
+    let doc = document(&bytes)?;
+    let root = doc.root_element();
+    let data = child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
+    let target = |node: roxmltree::Node<'_, '_>| -> DltResult<bool> {
+        let address = node.attribute("r").ok_or_else(|| invalid("missing cell address"))?;
+        let (r, c) = coordinate(address)?;
+        Ok(row.is_some_and(|value| value as i32 == r) || column.is_some_and(|value| value as i32 == c))
+    };
+    for cell in data.children().filter(|n| n.has_tag_name((NS, "row"))).flat_map(|r| r.children().filter(|n| n.has_tag_name((NS, "c")))) {
+        if target(cell)? && cell.children().any(|n| n.is_element() && matches!(n.tag_name().name(), "v" | "f" | "is")) {
+            return Err(invalid("inserted formatting would overwrite an existing cell"));
+        }
+    }
+    let splice = if let Some(index) = row {
+        let mut next = None;
+        let mut found = None;
+        for node in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
+            let number: u32 = node.attribute("r").ok_or_else(|| invalid("missing row number"))?.parse().map_err(invalid)?;
+            if number == index { found = Some(node); break; }
+            if number > index { next = Some(node.range().start); break; }
+        }
+        if let Some(node) = found {
+            let original = &bytes[node.range()];
+            let edits = vec![xml::set_attribute(original, &(0..original.len()), "s", &style.to_string())?, xml::set_attribute(original, &(0..original.len()), "customFormat", "1")?];
+            Splice { range: node.range(), replacement: xml::apply_checked(original, edits)? }
+        } else {
+            xml::insert_child(&bytes, &data.range(), next, &format!(r#"<row xmlns="{NS}" r="{index}" s="{style}" customFormat="1"/>"#))?
+        }
+    } else if let Some(index) = column {
+        if let Some(cols) = child(root, "cols") {
+            let mut next = None;
+            let mut found = None;
+            for node in cols.children().filter(|n| n.has_tag_name((NS, "col"))) {
+                let min: u32 = node.attribute("min").ok_or_else(|| invalid("missing column min"))?.parse().map_err(invalid)?;
+                let max: u32 = node.attribute("max").ok_or_else(|| invalid("missing column max"))?.parse().map_err(invalid)?;
+                if min <= index && index <= max { found = Some((node, min, max)); break; }
+                if min > index { next = Some(node.range().start); break; }
+            }
+            if let Some((node, min, max)) = found {
+                let original = &bytes[node.range()];
+                let copy = |first: u32, last: u32, change: bool| -> DltResult<Vec<u8>> {
+                    let mut work = original.to_vec();
+                    for (name, value) in [("min", first.to_string()), ("max", last.to_string())].into_iter().chain(change.then_some(("style", style.to_string()))) {
+                        let edit = xml::set_attribute(&work, &(0..work.len()), name, &value)?;
+                        work = xml::apply(&work, vec![edit])?;
+                    }
+                    Ok(work)
+                };
+                let mut replacement = Vec::new();
+                if min < index { replacement.extend(copy(min, index - 1, false)?); }
+                replacement.extend(copy(index, index, true)?);
+                if index < max { replacement.extend(copy(index + 1, max, false)?); }
+                Splice { range: node.range(), replacement }
+            } else {
+                xml::insert_child(&bytes, &cols.range(), next, &format!(r#"<col xmlns="{NS}" min="{index}" max="{index}" style="{style}"/>"#))?
+            }
+        } else {
+            xml::insert_child(&bytes, &root.range(), Some(data.range().start), &format!(r#"<cols xmlns="{NS}"><col min="{index}" max="{index}" style="{style}"/></cols>"#))?
+        }
+    } else { return Err(invalid("missing inserted row or column")); };
+    pkg.set_part(part, xml::apply_checked(&bytes, vec![splice])?)
+}
+
+fn edit_dimensions_inner(pkg: &mut Package, part: &str, edit: &OfficeEdit, inserted: bool) -> DltResult<()> {
     let bytes = pkg.part(part)?;
     let doc = document(bytes)?;
     let root = doc.root_element();
-    if child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
+    let allowance = match edit { OfficeEdit::RowHeight { .. } => "formatRows", OfficeEdit::ColumnWidth { .. } => "formatColumns", _ => return Err(DltError::unsupported("unsupported worksheet edit")) };
+    if !inserted && !crate::protect::allows(root, allowance) { return Err(DltError::unsupported("worksheet is protected")); }
     let splice = match edit {
         OfficeEdit::RowHeight { row, height } => {
             let row = row.checked_add(1).filter(|v| *v <= 1_048_576).ok_or_else(|| invalid("invalid row"))?;
@@ -467,21 +557,21 @@ pub(super) fn edit_merge(pkg: &mut Package, part: &str, edit: &OfficeEdit) -> Dl
     pkg.set_part(part, updated)
 }
 
-fn cell_value(input: &str) -> DltResult<(&'static str, String)> {
+fn cell_value(input: &str, literal: bool) -> DltResult<(&'static str, String)> {
     if input.encode_utf16().count() > 32767 {
         return Err(invalid("cell exceeds 32767 characters"));
-    }
-    if let Some(formula) = input.strip_prefix('=') {
-        if formula.trim().is_empty() || formula.encode_utf16().count() > 8192 {
-            return Err(invalid("invalid formula length"));
-        }
-        return Ok(("n", format!(r#"<f xmlns="{NS}">{}</f>"#, xml::escape_text(&crate::xlfn::with_prefixes(formula))?)));
     }
     if input.is_empty() {
         return Ok(("n", String::new()));
     }
-    let literal = input.strip_prefix('\'');
-    if literal.is_none() {
+    let quoted = if literal { Some(input) } else { input.strip_prefix('\'') };
+    if quoted.is_none() {
+        if let Some(formula) = input.strip_prefix('=') {
+            if formula.trim().is_empty() || formula.encode_utf16().count() > 8192 {
+                return Err(invalid("invalid formula length"));
+            }
+            return Ok(("n", format!(r#"<f xmlns="{NS}">{}</f>"#, xml::escape_text(&crate::xlfn::with_prefixes(formula))?)));
+        }
         if input.eq_ignore_ascii_case("true") || input.eq_ignore_ascii_case("false") {
             return Ok(("b", format!(r#"<v xmlns="{NS}">{}</v>"#, u8::from(input.eq_ignore_ascii_case("true")))));
         }
@@ -493,11 +583,192 @@ fn cell_value(input: &str) -> DltResult<(&'static str, String)> {
     }
     Ok((
         "inlineStr",
-        format!(r#"<is xmlns="{NS}"><t xml:space="preserve">{}</t></is>"#, xml::escape_text(literal.unwrap_or(input))?),
+        format!(r#"<is xmlns="{NS}"><t xml:space="preserve">{}</t></is>"#, xml::escape_text(quoted.unwrap_or(input))?),
     ))
 }
 
+pub(super) struct UserInput {
+    pub text: String,
+    pub literal: bool,
+    pub number_format: Option<String>,
+}
+
+/// Interprets a newly typed entry; imported and copied cell values use `set_cell` directly.
+pub(super) fn user_input(input: &str, current_format: &str, date_offset: f64) -> DltResult<UserInput> {
+    if input.encode_utf16().count() > 32767 { return Err(invalid("cell exceeds 32767 characters")); }
+    if current_format == "@" {
+        return Ok(UserInput { text: input.strip_prefix('\'').unwrap_or(input).to_owned(), literal: true, number_format: None });
+    }
+    let unchanged = || UserInput { text: input.to_owned(), literal: false, number_format: None };
+    if input.starts_with('=') && input.len() > 15 {
+        return Ok(UserInput { text: xlfn::typed_formula(input), literal: false, number_format: None });
+    }
+    if input.is_empty() || input.starts_with('=') || input.starts_with('\'') || !input.bytes().any(|c| c.is_ascii_digit()) { return Ok(unchanged()); }
+    let recognizable = input.split(|c: char| !c.is_alphabetic()).filter(|word| !word.is_empty()).all(|word| {
+        matches!(word.to_ascii_lowercase().as_str(), "e" | "am" | "pm" | "jan" | "january" | "feb" | "february" | "mar" | "march" | "apr" | "april" | "may" | "jun" | "june" | "jul" | "july" | "aug" | "august" | "sep" | "sept" | "september" | "oct" | "october" | "nov" | "november" | "dec" | "december")
+    });
+    if !recognizable { return Ok(unchanged()); }
+    let mut significant = 0usize;
+    let mut seen_nonzero = false;
+    let mut exponent = false;
+    let mut normalized = String::with_capacity(input.len());
+    for c in input.chars() {
+        if matches!(c, 'e' | 'E') { exponent = true; }
+        if !exponent && c.is_ascii_digit() {
+            seen_nonzero |= c != '0';
+            if seen_nonzero { significant += 1; }
+            normalized.push(if significant > 15 { '0' } else { c });
+        } else {
+            normalized.push(c);
+        }
+    }
+    if significant <= 15 && !input.contains(['e', 'E']) && input.parse::<f64>().is_ok_and(f64::is_finite) { return Ok(unchanged()); }
+    let year = crate::text_values::current_year();
+    let parsed = match crate::text_values::entry_date(input, year) {
+        Some(crate::text_values::Stored::Text(_)) => return Ok(unchanged()),
+        Some(date) => date,
+        None => crate::text_values::stored(input, None, year),
+    };
+    if let crate::text_values::Stored::Date { serial, format } = &parsed {
+        if *serial < date_offset { return Ok(unchanged()); }
+        return Ok(UserInput { text: (serial - date_offset).to_string(), literal: false,
+            number_format: current_format.eq_ignore_ascii_case("general").then(|| (*format).to_owned()) });
+    }
+    let mut parser = ironcalc::base::Model::new_empty("input", "en", "UTC", "en").map_err(invalid)?;
+    let has_won = input.contains('₩');
+    parser.set_user_input(0, 1, 1, if has_won { input.replace('₩', "$") } else { input.to_owned() }).map_err(invalid)?;
+    if !matches!(parser.get_cell_value_by_index(0, 1, 1).map_err(invalid)?, CellValue::Number(_)) {
+        let (value, format) = match parsed {
+            crate::text_values::Stored::Number { value, format } => (value, format),
+            _ => return Ok(unchanged()),
+        };
+        return Ok(UserInput { text: value.to_string(), literal: false,
+            number_format: if current_format.eq_ignore_ascii_case("general") { format.map(str::to_owned) } else { None } });
+    }
+    if normalized != input { parser.set_user_input(0, 1, 1, if has_won { normalized.replace('₩', "$") } else { normalized }).map_err(invalid)?; }
+    let CellValue::Number(mut value) = parser.get_cell_value_by_index(0, 1, 1).map_err(invalid)? else { return Ok(unchanged()) };
+    if !value.is_finite() { return Ok(unchanged()); }
+    let mut format = parser.get_style_for_cell(0, 1, 1).map_err(invalid)?.num_fmt;
+    if has_won { format = format.replace('$', "₩"); }
+    if format.to_ascii_lowercase().contains(['y', 'd']) {
+        value -= date_offset;
+    }
+    let number_format = (current_format.eq_ignore_ascii_case("general") && !format.eq_ignore_ascii_case("general")).then_some(format);
+    Ok(UserInput { text: value.to_string(), literal: false, number_format })
+}
+
 pub(super) fn set_cell(pkg: &Package, part: &str, addr: &str, row: i32, col: i32, input: &str) -> DltResult<Vec<u8>> {
+    set_cell_with_mode(pkg, part, addr, row, col, input, false)
+}
+
+/// Fast path for ordinary cells without validation, protection, merges, or tables.
+pub(super) fn set_cells(pkg: &Package, part: &str, cells: &[(String, i32, i32, String)]) -> DltResult<Option<Vec<u8>>> {
+    let bytes = pkg.part(part)?;
+    let doc = document(bytes)?;
+    let root = doc.root_element();
+    let Some(data) = child(root, "sheetData") else { return Ok(None) };
+    if ["sheetProtection", "mergeCells", "dataValidations"].iter().any(|name| child(root, name).is_some())
+        || bytes.windows(b"dataValidations".len()).any(|w| w == b"dataValidations")
+        || data.children().any(|n| !(n.has_tag_name((NS, "row")) || n.is_text() && n.text().unwrap_or("").trim().is_empty()))
+        || root.descendants().any(|n| n.has_tag_name((NS, "f")) && n.attribute("t").is_some())
+        || !crate::table_create::sheet_tables(pkg, part)?.is_empty()
+    {
+        return Ok(None);
+    }
+    let mut values = std::collections::BTreeMap::new();
+    let mut extent = child(root, "dimension").map(|d| bounds(d.attribute("ref").ok_or_else(|| invalid("missing dimension"))?)).transpose()?;
+    let previous_extent = extent;
+    for (address, row, col, input) in cells {
+        let (ty, body) = cell_value(input, false)?;
+        if let Some(((r1, c1), (r2, c2))) = &mut extent {
+            *r1 = (*r1).min(*row); *c1 = (*c1).min(*col);
+            *r2 = (*r2).max(*row); *c2 = (*c2).max(*col);
+        }
+        values.insert((*row, *col), (address, ty, body));
+    }
+    let mut rows = std::collections::BTreeMap::new();
+    let mut last_row = 0;
+    for row in data.children().filter(Node::is_element) {
+        let number: i32 = row.attribute("r").ok_or_else(|| invalid("implicit row references are not editable"))?.parse().map_err(invalid)?;
+        if number <= last_row { return Ok(None); }
+        last_row = number;
+        rows.insert(number, row);
+    }
+    let row_numbers: std::collections::BTreeSet<i32> = rows.keys().copied().chain(values.keys().map(|(row, _)| *row)).collect();
+    let mut content = String::new();
+    for number in row_numbers {
+        let new_values: std::collections::BTreeMap<i32, _> = values.range((number, 0)..=(number, i32::MAX)).map(|((_, col), value)| (*col, value)).collect();
+        let Some(row) = rows.get(&number).copied() else {
+            content.push_str(&format!(r#"<row xmlns="{NS}" r="{number}">"#));
+            for (address, ty, body) in new_values.values().copied() {
+                content.push_str(&format!(r#"<c xmlns="{NS}" r="{address}" t="{ty}">{body}</c>"#));
+            }
+            content.push_str("</row>");
+            continue;
+        };
+        if new_values.is_empty() {
+            content.push_str(std::str::from_utf8(&bytes[row.range()]).map_err(invalid)?);
+            continue;
+        }
+        if row.children().any(|n| !(n.has_tag_name((NS, "c")) || n.is_text() && n.text().unwrap_or("").trim().is_empty())) { return Ok(None); }
+        let mut old_cells = std::collections::BTreeMap::new();
+        let mut last_col = 0;
+        for cell in row.children().filter(Node::is_element) {
+            let (r, col) = coordinate(cell.attribute("r").ok_or_else(|| invalid("implicit cell references are not editable"))?)?;
+            if r != number || col <= last_col { return Ok(None); }
+            last_col = col;
+            old_cells.insert(col, cell);
+        }
+        let columns: std::collections::BTreeSet<i32> = old_cells.keys().copied().chain(new_values.keys().copied()).collect();
+        let mut row_content = String::new();
+        for col in columns {
+            match (old_cells.get(&col), new_values.get(&col)) {
+                (Some(cell), Some((_, ty, body))) => {
+                    if cell.attribute("cm").is_some() || cell.attribute("vm").is_some() || cell.attribute("t") == Some("s")
+                        || child(*cell, "f").is_some() || child(*cell, "is").is_some_and(|n| child(n, "r").is_some())
+                        || cell.children().filter(Node::is_element).any(|n| !(n.has_tag_name((NS, "v")) || n.has_tag_name((NS, "is"))))
+                    { return Ok(None); }
+                    let original = &bytes[cell.range()];
+                    let mut updated = xml::apply(original, vec![xml::set_attribute(original, &(0..original.len()), "t", ty)?])?;
+                    let span = 0..updated.len();
+                    let edit = match xml::content_range(&updated, &span)? {
+                        Some(range) => Splice { range, replacement: body.as_bytes().to_vec() },
+                        None => xml::insert_child(&updated, &span, None, body)?,
+                    };
+                    updated = xml::apply(&updated, vec![edit])?;
+                    row_content.push_str(std::str::from_utf8(&updated).map_err(invalid)?);
+                }
+                (Some(cell), None) => row_content.push_str(std::str::from_utf8(&bytes[cell.range()]).map_err(invalid)?),
+                (None, Some((address, ty, body))) => row_content.push_str(&format!(r#"<c xmlns="{NS}" r="{address}" t="{ty}">{body}</c>"#)),
+                _ => unreachable!(),
+            }
+        }
+        let original = &bytes[row.range()];
+        let span = 0..original.len();
+        let edit = match xml::content_range(original, &span)? {
+            Some(range) => Splice { range, replacement: row_content.into_bytes() },
+            None => xml::insert_child(original, &span, None, &row_content)?,
+        };
+        let updated = xml::apply_checked(original, vec![edit])?;
+        content.push_str(std::str::from_utf8(&updated).map_err(invalid)?);
+    }
+    let mut edits = Vec::new();
+    if let Some(range) = xml::content_range(bytes, &data.range())? {
+        edits.push(Splice { range, replacement: content.into_bytes() });
+    } else if !content.is_empty() {
+        edits.push(xml::insert_child(bytes, &data.range(), None, &content)?);
+    }
+    if extent != previous_extent {
+        if let (Some(dim), Some(((r1, c1), (r2, c2)))) = (child(root, "dimension"), extent) {
+            let first = number_to_column(c1).ok_or_else(|| invalid("invalid dimension"))?;
+            let last = number_to_column(c2).ok_or_else(|| invalid("invalid dimension"))?;
+            edits.push(xml::set_attribute(bytes, &dim.range(), "ref", &format!("{first}{r1}:{last}{r2}"))?);
+        }
+    }
+    Ok(Some(xml::apply_checked(bytes, edits)?))
+}
+
+pub(super) fn set_cell_with_mode(pkg: &Package, part: &str, addr: &str, row: i32, col: i32, input: &str, literal: bool) -> DltResult<Vec<u8>> {
     let bytes = pkg.part(part)?;
     let sheet = document(bytes)?;
     let root = sheet.root_element();
@@ -519,7 +790,7 @@ pub(super) fn set_cell(pkg: &Package, part: &str, addr: &str, row: i32, col: i32
         }
     }
     let data = child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
-    let (ty, body) = cell_value(input)?;
+    let (ty, body) = cell_value(input, literal)?;
     let new_cell = format!(r#"<c xmlns="{NS}" r="{addr}" t="{ty}">{body}</c>"#);
     let mut changes = Vec::new();
     let mut later_row = None;
@@ -559,7 +830,7 @@ pub(super) fn set_cell(pkg: &Package, part: &str, addr: &str, row: i32, col: i32
             }
         }
         if let Some(c) = current {
-            if input.strip_prefix('=').is_some_and(|f| child(c, "f").is_some_and(|old| old.attribute("t").is_none() && old.text() == Some(crate::xlfn::with_prefixes(f).as_str()))) {
+            if !literal && input.strip_prefix('=').is_some_and(|f| child(c, "f").is_some_and(|old| old.attribute("t").is_none() && old.text() == Some(crate::xlfn::with_prefixes(f).as_str()))) {
                 return Ok(bytes.to_vec());
             }
             if c.attribute("cm").is_some()
@@ -758,6 +1029,41 @@ pub(super) fn rename_chart_header(pkg: &mut Package, sheet: &str, row: i32, colu
     Ok(())
 }
 
+/// Read formulas that the calculation model changes from the original file.
+pub(super) fn restore_formula_inputs(root: Node, target: &mut Worksheet, sheet_index: u32, names: Option<&crate::names::SpecialNames>) -> DltResult<()> {
+    let Some(data) = child(root, "sheetData") else { return Ok(()) };
+    let formulas = || data.descendants().filter(|n| n.has_tag_name((NS, "f")));
+    let mut masters = BTreeMap::new();
+    for f in formulas() {
+        let Some(address) = f.parent().and_then(|c| c.attribute("r")) else { continue };
+        let Some(text) = f.text() else { continue };
+        let mut input = xlfn::preserved_input(text);
+        if input.is_none() {
+            if let Some(names) = names {
+                let (row, column) = coordinate(address)?;
+                if !matches!(names.expand_cell(text, sheet_index, row, column), Ok(None)) { input = Some(format!("={text}")); }
+            }
+        }
+        let Some(input) = input else { continue };
+        if let Some(index) = f.attribute("si").filter(|_| f.attribute("t") == Some("shared")) {
+            masters.insert(index, (coordinate(address)?, input.clone()));
+        }
+        if let Some(output) = target.cells.get_mut(address) { output.input = input; }
+    }
+    // A shared follower stores only the group index. Its references are relative to the master cell.
+    if !masters.is_empty() {
+        for f in formulas().filter(|f| f.attribute("t") == Some("shared") && f.text().is_none()) {
+            let Some(((r, c), input)) = f.attribute("si").and_then(|index| masters.get(index)) else { continue };
+            let Some(address) = f.parent().and_then(|cell| cell.attribute("r")) else { continue };
+            if let Some(output) = target.cells.get_mut(address) {
+                let (row, col) = coordinate(address)?;
+                output.input = refshift::translate(input, i64::from(row - r), i64::from(col - c))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Writes the model's results into the cached `<v>` of the formula cells. In manual mode nothing else is written: the
 /// formulas keep their cached results (`fullCalcOnLoad` is not set either).
 pub(super) fn refresh_calculation(pkg: &mut Package, parts: &[String], model: &Model) -> DltResult<()> {
@@ -774,24 +1080,82 @@ pub(super) fn refresh_calculation_in(pkg: &mut Package, parts: &[String], model:
     let unsupported_names: Vec<String> = book.descendants().filter(|n| n.has_tag_name((NS, "definedName")))
         .filter_map(|n| n.attribute("name").filter(|name| !ironcalc::base::expressions::utils::is_valid_a1_identifier(name) || unsupported_reference(n.text().unwrap_or(""))))
         .map(|name| name.to_lowercase()).collect();
+    let arrays_resolved = !model.has_unresolved_fixed_array();
     for (s, part) in parts.iter().enumerate() {
         let bytes = pkg.part(part)?;
         let doc = document(bytes)?;
         if part_kind(pkg, part)? != "worksheet" { continue; }
+        let mut shared: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut arrays = BTreeMap::new();
+        for cell in doc.descendants().filter(|n| n.has_tag_name((NS, "c"))) {
+            let Some(f) = child(cell, "f") else { continue };
+            match f.attribute("t") {
+                Some("shared") if f.text().is_some_and(|text| !text.is_empty()) => {
+                    if let Some(id) = f.attribute("si") {
+                        let value = f.text().unwrap().to_owned();
+                        shared.entry(id.to_owned()).and_modify(|old| *old = None).or_insert(Some(value));
+                    }
+                }
+                Some("array") if cell.attribute("cm").is_none() && cell.attribute("vm").is_none() => {
+                    if let (Some(addr), Some(reference), Some(formula)) = (cell.attribute("r"), f.attribute("ref"), f.text()) {
+                        if let (Ok(anchor), Ok(bounds)) = (coordinate(addr), bounds(reference)) {
+                            if bounds.0 == anchor { arrays.insert(anchor, (bounds, formula.to_owned())); }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let model_sheet = model.workbook.worksheet(s as u32).map_err(invalid)?;
         let mut edits = Vec::new();
         for cell in doc
             .descendants()
-            .filter(|c| c.has_tag_name((NS, "c")) && child(*c, "f").is_some_and(|f| f.attribute("t").is_none()))
+            .filter(|c| c.has_tag_name((NS, "c")) && (!arrays.is_empty() || model.has_recovered_cse() || child(*c, "f").is_some()))
         {
             let (r, c) = coordinate(cell.attribute("r").ok_or_else(|| invalid("missing formula address"))?)?;
-            if only.is_some_and(|only| !only.contains(&(s, r, c))) {
+            let calculated = model_sheet.cell(r, c);
+            let original = child(cell, "f");
+            let mut array_anchor = None;
+            let formula = match original.and_then(|f| f.attribute("t")) {
+                None if original.is_some() => original.and_then(|f| f.text()).unwrap_or(""),
+                Some("shared") if calculated.as_ref().is_some_and(|v| matches!(v.as_ref(), Cell::CellFormula { .. })) => {
+                    let Some(text) = original.and_then(|f| f.attribute("si")).and_then(|id| shared.get(id)).and_then(Option::as_deref) else { continue };
+                    text
+                }
+                Some("array") if arrays_resolved && calculated.as_ref().is_some_and(|v| matches!(v.as_ref(), Cell::ArrayFormula { kind: ArrayKind::Cse, .. })) => {
+                    let Some((_, text)) = arrays.get(&(r, c)) else { continue };
+                    array_anchor = Some((r, c));
+                    text
+                }
+                None if original.is_none() && arrays_resolved => {
+                    let anchor = match calculated.as_deref() {
+                        Some(Cell::SpillCell { a, .. }) => Some(*a),
+                        _ if model.is_recovered_cse_cell(s as u32, r, c) => {
+                            let mut matches = arrays.iter().filter(|(_, (bounds, _))| (bounds.0.0..=bounds.1.0).contains(&r) && (bounds.0.1..=bounds.1.1).contains(&c));
+                            let first = matches.next().map(|(anchor, _)| *anchor);
+                            if matches.next().is_some() { None } else { first }
+                        }
+                        _ => None,
+                    };
+                    let Some(anchor) = anchor else { continue };
+                    let Some((bounds, text)) = arrays.get(&anchor) else { continue };
+                    if !(bounds.0.0..=bounds.1.0).contains(&r) || !(bounds.0.1..=bounds.1.1).contains(&c)
+                        || !model_sheet.cell(anchor.0, anchor.1).is_some_and(|v| matches!(v.as_ref(), Cell::ArrayFormula { kind: ArrayKind::Cse, .. })) { continue; }
+                    array_anchor = Some(anchor);
+                    text
+                }
+                _ => continue,
+            };
+            if model.is_uncertain_formula(s as u32, r, c) { continue; }
+            if array_anchor.is_some_and(|(ar, ac)| model.is_uncertain_formula(s as u32, ar, ac)) { continue; }
+            if only.is_some_and(|only| !only.contains(&(s, r, c)) && !array_anchor.is_some_and(|(ar, ac)| only.contains(&(s, ar, ac)))) {
                 continue;
             }
-            let formula = child(cell, "f").and_then(|f| f.text()).unwrap_or("");
             if unsupported_reference(formula) || unsupported_name(formula, &unsupported_names) { continue; }
-            if model.workbook.worksheet(s as u32).map_err(invalid)?.cell(r, c).is_some_and(|cell| matches!(cell.as_ref(), Cell::CellFormula { v: FormulaValue::Unevaluated, .. } | Cell::ArrayFormula { v: FormulaValue::Unevaluated, .. })) { continue; }
+            if calculated.is_some_and(|cell| matches!(cell.as_ref(), Cell::CellFormula { v: FormulaValue::Unevaluated, .. } | Cell::ArrayFormula { v: FormulaValue::Unevaluated, .. })) { continue; }
             let (ty, value) = match model.get_cell_value_by_index(s as u32, r, c).map_err(invalid)? {
-                CellValue::Number(v) => ("n", v.to_string()),
+                CellValue::Number(v) if v.is_finite() => ("n", v.to_string()),
+                CellValue::Number(_) => continue,
                 CellValue::Boolean(v) => ("b", u8::from(v).to_string()),
                 CellValue::String(v)
                     if model.get_cell_type(s as u32, r, c).map_err(invalid)? == CellType::ErrorValue =>
@@ -813,8 +1177,12 @@ pub(super) fn refresh_calculation_in(pkg: &mut Package, parts: &[String], model:
                     edits.push(xml::set_text(bytes, &v.range(), &value)?);
                 }
             } else {
-                let after = child(cell, "f").unwrap().range().end;
-                edits.push(xml::insert_at(after, &format!(r#"<v xmlns="{NS}">{}</v>"#, xml::escape_text(&value)?)));
+                let text = format!(r#"<v xmlns="{NS}">{}</v>"#, xml::escape_text(&value)?);
+                if let Some(formula) = child(cell, "f") {
+                    edits.push(xml::insert_at(formula.range().end, &text));
+                } else {
+                    edits.push(xml::insert_child(bytes, &cell.range(), None, &text)?);
+                }
             }
         }
         if !edits.is_empty() {
@@ -878,6 +1246,62 @@ fn excel_error(value: &str) -> bool {
     matches!(value, "#NULL!" | "#DIV/0!" | "#VALUE!" | "#REF!" | "#NAME?" | "#NUM!" | "#N/A" | "#GETTING_DATA" | "#SPILL!" | "#CALC!" | "#FIELD!" | "#BLOCKED!" | "#CONNECT!" | "#BUSY!" | "#UNKNOWN!")
 }
 
+/// Grouped formulas without a supported source cannot safely feed other saved results.
+pub(super) fn grouped_sources_complete(pkg: &Package, model: &Model) -> DltResult<bool> {
+    let book = document(pkg.part(BOOK)?)?;
+    let unsupported_names: Vec<String> = book.descendants().filter(|n| n.has_tag_name((NS, "definedName")))
+        .filter_map(|n| n.attribute("name").filter(|name| !ironcalc::base::expressions::utils::is_valid_a1_identifier(name) || unsupported_reference(n.text().unwrap_or(""))))
+        .map(str::to_lowercase).collect();
+    for (sheet_index, part) in parts(pkg)?.into_iter().enumerate() {
+        if part_kind(pkg, &part)? != "worksheet" { continue; }
+        let doc = document(pkg.part(&part)?)?;
+        let mut present = None;
+        let mut masters = BTreeMap::new();
+        let mut followers = Vec::new();
+        for formula in doc.descendants().filter(|n| n.has_tag_name((NS, "f"))) {
+            match formula.attribute("t") {
+                Some("shared") => {
+                    let Some(id) = formula.attribute("si") else { return Ok(false) };
+                    let Some(address) = formula.parent().and_then(|cell| cell.attribute("r")) else { return Ok(false) };
+                    let Ok(cell) = coordinate(address) else { return Ok(false) };
+                    if let Some(text) = formula.text().filter(|text| !text.is_empty()) {
+                        if unsupported_reference(text) || unsupported_name(text, &unsupported_names) { return Ok(false); }
+                        let Some(reference) = formula.attribute("ref") else { return Ok(false) };
+                        let Ok(range) = bounds(reference) else { return Ok(false) };
+                        if !(range.0.0..=range.1.0).contains(&cell.0) || !(range.0.1..=range.1.1).contains(&cell.1)
+                            || masters.insert(id.to_owned(), range).is_some() { return Ok(false); }
+                    } else { followers.push((id.to_owned(), cell)); }
+                }
+                Some("array") => {
+                    let Some(text) = formula.text().filter(|text| !text.is_empty()) else { return Ok(false) };
+                    if unsupported_reference(text) || unsupported_name(text, &unsupported_names) { return Ok(false); }
+                    let Some(address) = formula.parent().and_then(|cell| cell.attribute("r")) else { return Ok(false) };
+                    let (Ok(anchor), Some(reference)) = (coordinate(address), formula.attribute("ref")) else { return Ok(false) };
+                    let Ok(range) = bounds(reference) else { return Ok(false) };
+                    if range.0 != anchor { return Ok(false); }
+                    let worksheet = model.workbook.worksheet(sheet_index as u32).map_err(invalid)?;
+                    if worksheet.cell(anchor.0, anchor.1).is_some_and(|cell| matches!(cell.as_ref(), Cell::ArrayFormula { kind: ArrayKind::Cse, .. })) {
+                        let size = i64::from(range.1.0 - range.0.0 + 1) * i64::from(range.1.1 - range.0.1 + 1);
+                        // shortcut: arrays over 100,000 cells keep their caches, use bounded streaming verification to extend this limit.
+                        if range.0.0 > range.1.0 || range.0.1 > range.1.1 || !(1..=100_000).contains(&size) { return Ok(false); }
+                        let present = present.get_or_insert_with(|| doc.descendants().filter(|n| n.has_tag_name((NS, "c")))
+                            .filter_map(|cell| cell.attribute("r").and_then(|address| coordinate(address).ok())).collect::<BTreeSet<_>>());
+                        for row in range.0.0..=range.1.0 {
+                            for col in range.0.1..=range.1.1 {
+                                if !present.contains(&(row, col)) && !matches!(model.get_cell_value_by_index(sheet_index as u32, row, col), Ok(CellValue::None)) { return Ok(false); }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if followers.iter().any(|(id, cell)| !masters.get(id).is_some_and(|range|
+            (range.0.0..=range.1.0).contains(&cell.0) && (range.0.1..=range.1.1).contains(&cell.1))) { return Ok(false); }
+    }
+    Ok(true)
+}
+
 fn unsupported_name(formula: &str, names: &[String]) -> bool {
     let mut quoted = false;
     let mut word = String::new();
@@ -905,7 +1329,7 @@ fn unsupported_reference(formula: &str) -> bool {
         if ch == '!' && token.contains(':') { return true; }
         if ch == '(' && !sheet_quoted {
             let name = token.rsplit(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')).next().unwrap_or("");
-            if !name.is_empty() && ironcalc::base::language::get_default_language().functions.lookup(name).is_none() && !crate::special::handles(name) { return true; }
+            if !name.is_empty() && ironcalc::base::language::get_default_language().functions.lookup(crate::xlfn::bare(name)).is_none() && !crate::special::handles(name) { return true; }
         }
         if !sheet_quoted && matches!(ch, '(' | ')' | ',' | ';' | '+' | '-' | '*' | '/' | '^' | '=' | '<' | '>' | '&' | ' ') { token.clear(); } else { token.push(ch); }
     }

@@ -85,6 +85,14 @@ pub struct PPara {
     /// carried. The host's shape is shared with that object, so the carrier's format and style cannot be
     /// edited, and its break cannot be cleared.
     pub page_break_carrier: bool,
+    /// The paragraph can be left out of the saved file without losing anything the model does not carry (record 412): it
+    /// has no tab, line break or inline object, no control or other unmodeled child, no markup on `hp:p` or its runs and no
+    /// column break; the section's first paragraph may hold the section's head (`hp:secPr` and its column control), which
+    /// moves to the next first paragraph (`writer::relocate_section_head`).
+    pub removable: bool,
+    /// The paragraph can be left out when its tabs, line breaks and inline objects move, written as the file had them with
+    /// the hidden items after them, to the paragraph it joins (Backspace at its start, record 412): `removable` but for them.
+    pub joinable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +144,9 @@ pub struct PTable {
     pub host_cache: Option<String>,
     /// Set for a table that is the only content of its host, which has no page break.
     pub host_shape: Option<HostShape>,
+    /// The host paragraph holds nothing but this table (and its caches), as for a picture (`PImage::sole_content`):
+    /// removing the table removes that paragraph and nothing else (record 451).
+    pub sole_content: bool,
     pub id: String,
     pub sz_key: Option<String>,
     pub widths_hu: Vec<i64>,
@@ -442,6 +453,8 @@ impl<'x, 'h> Parser<'x, 'h> {
             regen_locked,
             page_break_attr,
             page_break_carrier: false,
+            removable: false,
+            joinable: false,
         })
     }
 
@@ -470,6 +483,8 @@ impl<'x, 'h> Parser<'x, 'h> {
             regen_locked: true,
             page_break_attr: host.page_break_attr.clone(),
             page_break_carrier: true,
+            removable: false,
+            joinable: false,
         })
     }
 
@@ -495,7 +510,20 @@ impl<'x, 'h> Parser<'x, 'h> {
     /// only content is a picture or a table, with a page break, gives its carrier paragraph in front of the object.
     fn parse_block(&mut self, p: XNode<'x, 'x>, is_section_head: bool) -> Result<Vec<PBlock>, String> {
         let mark = self.opaque.len();
-        let para = self.parse_para(p)?;
+        let mut para = self.parse_para(p)?;
+        {
+            let head_keys = if is_section_head { section_head_keys(self.xml, p) } else { Vec::new() };
+            let under_head = |key: &str| head_keys.iter().any(|h| key == h || key.strip_prefix(h.as_str()).is_some_and(|rest| rest.starts_with('/')));
+            // What moves with an inline object: the object and the hidden items after it, with everything under them.
+            let moving: Vec<&str> = para.atoms.iter().flat_map(|a| std::iter::once(a.key.as_str()).chain(a.hidden_after.iter().map(|h| h.key.as_str()))).collect();
+            let under = |key: &str, of: &str| key == of || key.strip_prefix(of).is_some_and(|rest| rest.starts_with('/'));
+            para.joinable = p.attribute("columnBreak") != Some("1")
+                && !carries_unmodeled_markup(self.xml, p, &["id", "paraPrIDRef", "styleIDRef", "pageBreak", "columnBreak", "merged"])
+                && !para.regen_locked
+                && para.hidden_start.iter().all(|h| head_keys.contains(&h.key))
+                && self.opaque[mark..].iter().all(|r| under_head(&r.key) || moving.iter().any(|m| under(&r.key, m)));
+            para.removable = para.joinable && para.atoms.is_empty() && self.opaque[mark..].iter().all(|r| under_head(&r.key));
+        }
         let text_present = para.runs.iter().any(|r| !r.protected && !r.text.is_empty());
         if !text_present && para.atoms.len() == 1 && para.atoms[0].kind == AtomKind::Object {
             let atom = &para.atoms[0];
@@ -537,6 +565,7 @@ impl<'x, 'h> Parser<'x, 'h> {
                         let table_key = atom.key.clone();
                         self.opaque.retain(|r| r.key != table_key);
                         table.host_cache = host_cache;
+                        table.sole_content = sole_content;
                         let (carrier, host_shape) = self.host_break(&para)?;
                         table.host_shape = host_shape;
                         let mut blocks: Vec<PBlock> = carrier.into_iter().collect();
@@ -692,6 +721,7 @@ impl<'x, 'h> Parser<'x, 'h> {
             host_key: host_key.to_string(),
             host_cache: None,
             host_shape: None,
+            sole_content: false,
             sz_key,
             tbl_key: key.clone(),
             row_keys,

@@ -103,7 +103,7 @@ impl RenderProvider for StubRenderer {
                 variations: BTreeMap::new(),
             }]
         };
-        Ok(ShapedText {
+        Ok(ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: x, height: line_h },
             baseline: ascent,
             ascent,

@@ -30,7 +30,9 @@ pub(super) fn find_node_in_pages<'a>(pages: &'a [Page], id: &str) -> Option<&'a 
 pub(super) fn inline_text_target_node_ids(artifact: &Artifact, kind: ArtifactKind, page_index: u32, node_id: &str) -> Option<Vec<String>> {
     if matches!(artifact.body, ArtifactBody::Flow(_)) {
         let paragraph = find_paragraph(artifact, node_id)?;
-        return paragraph.runs.iter().all(|run| !run.protected).then(|| vec![node_id.to_owned()]);
+        // A Word paragraph opens with its pictures, fields, links and note references: each is one character of the edit
+        // (`inline_target_text`), typed around and deleted whole (record 410).
+        return (kind == ArtifactKind::Docx || paragraph.runs.iter().all(|run| !run.protected)).then(|| vec![node_id.to_owned()]);
     }
     let node = find_node(artifact, node_id)?;
     if node.kind == NodeKind::Text {
@@ -361,7 +363,8 @@ pub(super) fn find_node_in_flow<'a>(block: &'a FlowBlock, id: &str) -> Option<&'
     }
 }
 
-pub(super) fn find_paragraph<'a>(artifact: &'a Artifact, id: &str) -> Option<&'a Paragraph> {
+/// Paragraph `id` of the body, or of a text box (`story_box`, record 434).
+pub(super) fn find_paragraph<'a>(artifact: &'a Artifact, id: &str) -> Option<std::borrow::Cow<'a, Paragraph>> {
     let ArtifactBody::Flow(document) = &artifact.body else {
         return None;
     };
@@ -370,6 +373,8 @@ pub(super) fn find_paragraph<'a>(artifact: &'a Artifact, id: &str) -> Option<&'a
         .iter()
         .flat_map(|section| &section.blocks)
         .find_map(|block| find_paragraph_in_flow(block, id))
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| super::story_box::box_paragraph(artifact, id).map(std::borrow::Cow::Owned))
 }
 
 pub(super) fn find_paragraph_in_flow<'a>(block: &'a FlowBlock, id: &str) -> Option<&'a Paragraph> {
@@ -390,7 +395,9 @@ pub(super) fn paragraph_text(paragraph: &Paragraph) -> String {
 
 pub(super) fn inline_target_text<'a>(artifact: &'a Artifact, id: &str) -> Option<std::borrow::Cow<'a, str>> {
     if let Some(paragraph) = find_paragraph(artifact, id) {
-        return Some(std::borrow::Cow::Owned(paragraph_text(paragraph)));
+        // The edit's text counts as the engine does: one U+FFFC for each protected run (a picture, a field, a note
+        // reference), whatever it shows, so the editor's grapheme ranges are the engine's (record 410).
+        return Some(std::borrow::Cow::Owned(designllm_flow::LogicalParagraph::new(&paragraph).text));
     }
     find_node(artifact, id).map(|node| std::borrow::Cow::Borrowed(node.text.as_str()))
 }

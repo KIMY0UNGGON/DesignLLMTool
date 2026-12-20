@@ -224,7 +224,7 @@ pub fn rhwp_para_fmt(doc: &Document, id: u16) -> Option<ParaFmt> {
 
 /// The explicit page break bit the HWP writer stores: a non-zero raw break byte is written as it is. Otherwise the
 /// column type gives the byte, and a synthesized page break is not written (serializer/body_text.rs).
-fn explicit_page_break(p: &RParagraph) -> bool {
+pub(crate) fn explicit_page_break(p: &RParagraph) -> bool {
     if p.raw_break_type != 0 { p.raw_break_type & 0x04 != 0 } else { p.column_type == ColumnBreakType::Page && !p.page_break_synthesized }
 }
 

@@ -45,7 +45,12 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
     let mut not_embedded: BTreeSet<String> = BTreeSet::new();
     let mut ids = 0usize;
     let turns = crate::transform::Turns::new(page);
+    let clips = crate::clip::Clips::new(page);
+    // One clipPath per clip rectangle, shared by every primitive clipped to it.
+    let mut clip_ids: BTreeMap<(i64, i64, i64, i64), String> = BTreeMap::new();
     for primitive in &page.primitives {
+        let clip = clips.of(primitive);
+        if clip.is_some_and(crate::clip::hides) { continue; }
         let start = body.len();
         match primitive {
             Primitive::Path { node_id, bounds, path, style } => fx::path(&mut body, &mut defs, &mut ids, diags, node_id, *bounds, path, style),
@@ -178,6 +183,18 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
                     let _ = writeln!(body, "<line data-node-id=\"{id}\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\"{stroke} stroke-width=\"{width}\"/>", from.x, from.y, to.x, to.y);
                 }
             }
+        }
+        // A clipped node's primitives, and their shadows, are drawn in a group clipped to the node's clip. The clip is in the
+        // node's layout frame, so the group sits inside the turn group below.
+        if let Some(r) = clip {
+            let n = clip_ids.len();
+            let id = clip_ids.entry((r.x, r.y, r.width, r.height)).or_insert_with(|| {
+                let id = format!("dlt-clip{n}");
+                let _ = writeln!(defs, "<clipPath id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath>", r.x, r.y, r.width, r.height);
+                id
+            });
+            body.insert_str(start, &format!("<g clip-path=\"url(#{id})\">\n"));
+            body.push_str("</g>\n");
         }
         // A turned node's primitives, and their shadows, are drawn in the node's frame and turned together as one group.
         if let Some(turn) = turns.of(primitive) {

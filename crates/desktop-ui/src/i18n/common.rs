@@ -58,6 +58,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("제목 수준을 건너뜀", "Skipped heading level"),
     ("빈 단락이 연속으로 많음", "Excessive empty paragraphs"),
     ("표 셀이 너무 좁고 과밀함", "Crowded table cell"),
+    ("행·글상자에 가려진 글", "Text hidden by a row or text box"),
     ("1 줄이기", "Decrease by 1"),
     ("1 늘리기", "Increase by 1"),
 ];

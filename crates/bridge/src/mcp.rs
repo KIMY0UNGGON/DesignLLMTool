@@ -934,7 +934,7 @@ impl McpServer {
                     "title": "DesignLLMTool",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect pages with render_get before export (WebCode, XLSX and XLSM have no pages: check their source or cells).",
+                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect pages with render_get before export (XLSX and XLSM previews require printable content. Check workbook cells and WebCode source with artifact_inspect).",
             }),
         ))
     }
@@ -1632,8 +1632,13 @@ impl McpServer {
                             Some(codes) => Ok(codes),
                             None => self.export_error_codes(artifact_id, expected_rev, false),
                         };
-                        let (rendered, render_required, rendered_pages, error_codes, safety_warnings) =
+                        let (rendered, render_required, rendered_pages, error_codes, mut safety_warnings) =
                             self.export_safety_report(artifact_id, expected_rev, errors);
+                        let formula_warnings = value["diagnostics"].as_array().into_iter().flatten()
+                            .filter(|d| matches!(d["code"].as_str(), Some("FORMULA_ERROR" | "CALCULATION_INCOMPLETE"))).count();
+                        if formula_warnings > 0 {
+                            safety_warnings.push(format!("{formula_warnings} workbook calculation warning(s). See diagnostics for the affected cells."));
+                        }
                         value["export_safety"] = json!({
                             "rendered": rendered,
                             "render_required": render_required,
@@ -2796,7 +2801,7 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\nfake".to_vec();
         let sha = sha256(&png);
         let px = EMU_PER_CSS_PX;
-        let shaped = ShapedText {
+        let shaped = ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
             size: Size { width: 120 * px, height: 24 * px },
             baseline: 0, ascent: 0, descent: 0, line_gap: 0, cap_height: 0,
             glyphs: vec![], caret_x: vec![], grapheme_rects: vec![], fonts_used: vec![], missing_glyphs: vec![],
@@ -2816,6 +2821,7 @@ mod tests {
                 }],
                 source_map: vec![],
                 node_transforms: vec![],
+                node_clips: vec![],
             }],
             font_fingerprint: String::new(),
             diagnostics: vec![],
@@ -3358,7 +3364,9 @@ mod tests {
         assert_eq!(refused["structuredContent"]["code"], "INVALID_ARGUMENT");
         // Oversized input (bug 19 review, fix 5): too many names, or a long name, is refused without echoing it whole.
         let long = format!("set_{}", "x".repeat(5_000));
-        for ops in [json!([long.clone()]), json!(vec!["set_text"; 73])] {
+        // One name more than there are exposed operations; the count moves when an operation is exposed.
+        let too_many = crate::catalog::exposed_operation_tags().len() + 1;
+        for ops in [json!([long.clone()]), json!(vec!["set_text"; too_many])] {
             let refused = run_tool(&server, "operation_schema", json!({ "ops": ops }));
             assert_eq!(refused["isError"], true, "{refused}");
             assert_eq!(refused["structuredContent"]["code"], "INVALID_ARGUMENT", "{refused}");
@@ -3405,7 +3413,8 @@ mod tests {
 
         // Xlsx export succeeds in strict_export mode without render_get.
         fake.answers.lock().unwrap().push_back(clean("xl1", 1));
-        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"sheet.pdf","sha256":"b".repeat(64)})));
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"sheet.pdf","sha256":"b".repeat(64),
+            "diagnostics":[{"code":"FORMULA_ERROR","node_id":"1!E1","blocking":false}]})));
         let xl_exp = run_tool(&s, "artifact_export", json!({
             "request_id":"req-xl",
             "options":{"artifact_id":"xl1","expected_revision":1,"format":"pdf","required_editability":"none","allowed_losses":[]},
@@ -3414,6 +3423,7 @@ mod tests {
         }));
         assert_eq!(xl_exp["isError"], false, "Xlsx strict export must not deadlock: {xl_exp}");
         assert_eq!(xl_exp["structuredContent"]["export_safety"]["render_required"], false);
+        assert!(xl_exp["structuredContent"]["export_safety"]["warnings"][0].as_str().unwrap().contains("workbook calculation"));
 
         // Canvas still requires render_get and reports rendered_pages once rendered.
         fake.answers.lock().unwrap().push_back(clean("cv1", 2));
@@ -3439,6 +3449,47 @@ mod tests {
         }));
         assert_eq!(ok["isError"], false, "{ok}");
         assert_eq!(ok["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
+    }
+
+    /// D2 (bugs/docx-clipped-content-diagnostic.md): the DOCX report of content hidden by an exact row or a text box is a warning.
+    /// artifact_validate counts it as one, the strict export gate lets the export through (it blocks errors only), and a waiver
+    /// can name it.
+    #[test]
+    fn hidden_docx_content_is_a_warning_that_strict_export_does_not_block_and_a_waiver_can_name() {
+        let fake = Fake::default();
+        fake.answers.lock().unwrap().push_back(listing("docx", "Report"));
+        let (fake, s) = server_with(fake, Scope::Workspace);
+        let s = s.with_strict_export(true);
+        ready(&s);
+        assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
+        let clipped = || json!({"artifact_id":"a1","revision":2,"diagnostics":[
+            {"code":"DOC_CONTENT_CLIPPED","message":"Row 1 of table t: the exact row height of 26 pt hides part of the content of cell c","node_id":"c","blocking":false}
+        ],"capabilities":{}});
+        fake.answers.lock().unwrap().push_back(Ok(clipped()));
+        let validated = run_tool(&s, "artifact_validate", json!({"artifact_id":"a1"}));
+        assert_eq!(validated["structuredContent"]["quality_summary"]["counts_by_severity"]["warning"], 1, "{validated}");
+        assert_eq!(validated["structuredContent"]["quality_summary"]["counts_by_severity"]["error"], 0);
+
+        fake.answers.lock().unwrap().push_back(Ok(json!({"revision":2,"preview":null})));
+        assert_eq!(run_tool(&s, "render_get", json!({"artifact_id":"a1","expected_revision":2,"page_index":0,"profile":{"dpi":72,"zoom_milli":1000,"quality":"draft"}}))["isError"], false);
+        fake.answers.lock().unwrap().push_back(Ok(json!({"target_path":"report.pdf","sha256":"d".repeat(64)})));
+        let exported = run_tool(&s, "artifact_export", json!({
+            "request_id":"req-docx",
+            "options":{"artifact_id":"a1","expected_revision":2,"format":"pdf","required_editability":"none","allowed_losses":[]},
+            "target_path":"C:\\temp\\report.pdf",
+            "overwrite":false
+        }));
+        assert_eq!(exported["isError"], false, "strict export is not blocked by hidden content: {exported}");
+        assert_eq!(exported["structuredContent"]["export_safety"]["unresolved_errors"], 0);
+
+        let waived = run_tool(&s, "design_quality_waive", json!({
+            "action":"add","artifact_id":"a1","rule_code":"DOC_CONTENT_CLIPPED","target_id":"c","reason":"the row is cut on purpose"
+        }));
+        assert_eq!(waived["isError"], false, "{waived}");
+        fake.answers.lock().unwrap().push_back(Ok(clipped()));
+        let after = run_tool(&s, "artifact_validate", json!({"artifact_id":"a1"}));
+        assert!(!after["structuredContent"]["diagnostics"].as_array().unwrap().iter().any(|d| d["code"] == "DOC_CONTENT_CLIPPED"), "{after}");
+        assert_eq!(after["structuredContent"]["quality_summary"]["waived_count"], 1);
     }
 
     #[test]
@@ -3520,8 +3571,9 @@ mod tests {
         assert!(full_size < FULL_CHANGE_SCHEMA_LIST_BUDGET, "tools/list with the full change schema grew to {full_size} bytes");
     }
     /// Measured 2026-12-11 (bug 19 review): 138,724 bytes, the compact list with every operation whole and OfficeEdit in
-    /// full (before fix 2 the default was 122,919 with OfficeEdit collapsed); ~2 % margin.
-    const FULL_CHANGE_SCHEMA_LIST_BUDGET: usize = 141_500;
+    /// full (before fix 2 the default was 122,919 with OfficeEdit collapsed); ~2 % margin. Record 437 adds `set_page_borders`
+    /// and its `PageBorder` (the operations up to it measure 141,644).
+    const FULL_CHANGE_SCHEMA_LIST_BUDGET: usize = 143_000;
 
     /// Bug 19 review, fix 1: an INVALID_ARGUMENT refusal of a change set names its name-only operations with the lookup.
     #[test]

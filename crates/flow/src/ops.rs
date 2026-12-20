@@ -132,6 +132,17 @@ mod canvas_only_operation_tests {
         assert!(error.message.contains("set_canvas_image_crop"));
         assert_eq!(serde_json::to_value(&document).unwrap(), before);
     }
+
+    #[test]
+    fn update_fields_is_rejected_without_changing_flow_data() {
+        let mut document = FlowDocument::default();
+        let before = serde_json::to_value(&document).unwrap();
+        let error = apply_flow_operations(&mut document, &[Operation::UpdateFields])
+            .expect_err("Field updates are a DOCX operation");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains("update_fields"));
+        assert_eq!(serde_json::to_value(&document).unwrap(), before);
+    }
 }
 
 /// Validate a paragraph format value.

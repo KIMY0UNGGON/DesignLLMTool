@@ -172,6 +172,20 @@ impl DesktopApp {
             (PendingAction::InlineTextCloseReservationCheck { session_id, view_id, actor, node_id, artifact_id }, RpcPayload::Json(value)) => {
                 self.complete_close_reservation_check(ctx, session_id, &view_id, &actor, &node_id, &artifact_id, &value);
             }
+            (PendingAction::WorkbookReplace { artifact_id }, RpcPayload::Json(value)) => {
+                if let Some(grid) = self.workbook_grids.get_mut(&artifact_id) {
+                    let count = value.get("diagnostics").and_then(Value::as_array).and_then(|items| items.iter().find(|item| item["code"] == "WORKBOOK_REPLACE_COUNT"))
+                        .and_then(|item| item["params"]["count"].as_u64());
+                    grid.x5g.find.message = count.map(|count| format!("{count}개 셀을 바꿨습니다"))
+                        .unwrap_or_else(|| "바꾼 셀 수를 확인할 수 없습니다".into());
+                }
+                if let Some(request_id) = value.get("request_id").and_then(Value::as_str) {
+                    self.remember_window_commit(request_id.to_owned(), ticket);
+                }
+                if self.active.as_ref().is_some_and(|active| active.id == artifact_id) {
+                    self.committed(&value);
+                }
+            }
             (
                 PendingAction::Apply
                 | PendingAction::PathAdd { .. }
@@ -260,6 +274,15 @@ impl DesktopApp {
             (PendingAction::EvaluateStep { artifact_id, revision, sheet, cell, step }, RpcPayload::Json(value))=>{
                 if !self.shows_revision(&artifact_id, revision) { return; }
                 self.evaluate_read(&artifact_id, sheet, &cell, step, value);
+            }
+            (PendingAction::FunctionPreview { artifact_id, revision, target, formula, argument }, RpcPayload::Json(value))=>{
+                if !self.shows_revision(&artifact_id, revision) { return; }
+                if let Some(arguments) = self.workbook_grids.get_mut(&artifact_id).and_then(|grid| grid.function_dialog.as_mut()).and_then(|dialog| dialog.arguments.as_mut()) {
+                    if arguments.target != target { return; }
+                    if let Some(index) = argument {
+                        if arguments.argument_requests.get(index) == Some(&formula) { arguments.argument_results[index] = value["value"].as_str().map(str::to_owned); }
+                    } else if arguments.requested == formula { arguments.result = value["value"].as_str().map(str::to_owned); }
+                }
             }
             (PendingAction::OfficeEdit {artifact_id},RpcPayload::Json(value))=>{
                 self.committed(&value);
@@ -504,6 +527,7 @@ impl DesktopApp {
                 self.view_id = snapshot.view_id.clone();
                 self.context = Some(snapshot);
                 self.perf_mark("context_applied");
+                self.resume_select_all();
                 self.resync_edit_state();
                 self.resume_held_edits();
                 self.reconcile_video_insert_after_refresh();

@@ -1652,6 +1652,7 @@ pub(crate) fn layout_pages(doc: &CanvasDocument, renderer: &dyn RenderProvider, 
             primitives: painter.primitives,
             source_map: painter.regions,
             node_transforms: Vec::new(),
+            node_clips: Vec::new(),
         });
     }
     // Node-level diagnostics are unique per node and code, so repeated shaping does not repeat them.
@@ -2170,7 +2171,7 @@ mod tests {
     impl RenderProvider for UnitRenderer {
         fn shape_text(&self, text: &str, _style: &Style) -> DltResult<ShapedText> {
             let count = text.graphemes(true).count() as i64;
-            Ok(ShapedText {
+            Ok(ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
                 size: designllm_contracts::Size { width: count * 1000, height: 1200 },
                 baseline: 1000,
                 ascent: 1000,

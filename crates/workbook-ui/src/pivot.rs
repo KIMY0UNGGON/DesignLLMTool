@@ -52,22 +52,24 @@ const SHOW_AS: [(WorkbookPivotShowAs, &str); 4] = [
     (WorkbookPivotShowAs::PercentOfColumn, "열 합계에 대한 비율"),
 ];
 
-const LAYOUTS: [(WorkbookPivotLayout, &str); 3] = [
+pub const LAYOUTS: [(WorkbookPivotLayout, &str); 3] = [
     (WorkbookPivotLayout::Compact, "압축 형식으로 표시"),
     (WorkbookPivotLayout::Outline, "개요 형식으로 표시"),
     (WorkbookPivotLayout::Tabular, "테이블 형식으로 표시"),
 ];
 
-fn label_of<T: Copy + PartialEq>(table: &[(T, &'static str)], value: T) -> &'static str {
+pub fn label_of<T: Copy + PartialEq>(table: &[(T, &'static str)], value: T) -> &'static str {
     table.iter().find(|(v, _)| *v == value).map_or("", |(_, label)| label)
 }
 
-/// A pivot window: 피벗 테이블 만들기 (`Create`, the source and destination are typed) or 피벗 테이블 필드 of `table` (`Fields`).
+/// A pivot window: 피벗 테이블 만들기 (`Create`: the source and destination are typed; `new_sheet` puts the table on a new worksheet),
+/// 피벗 테이블 필드 of `table` (`Fields`), or 피벗 테이블 원본 of the table `name` (`Source`: a new range on worksheet `sheet`).
 /// `spec` is the layout being edited; `error` is the last refusal of the window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PivotDialog {
-    Create { source: String, destination: String, name: String, spec: WorkbookPivotSpec, error: Option<String> },
+    Create { source: String, destination: String, name: String, spec: WorkbookPivotSpec, error: Option<String>, new_sheet: bool },
     Fields { table: WorkbookPivotTable, spec: WorkbookPivotSpec, error: Option<String> },
+    Source { name: String, sheet: u32, range: String, error: Option<String> },
 }
 
 /// The area of a field in a spec.
@@ -179,6 +181,23 @@ pub fn name_arg(args: &Value) -> Result<String, String> {
 /// The destination cell of a new table when none is given: two columns right of the source, on its top row.
 pub fn default_destination(top: u32, right: u32) -> String {
     format!("{}{top}", super::column_name((right + 2).min(16_384)))
+}
+
+/// The cell where a table on a new worksheet starts: row 3 leaves room for the page fields above the body.
+pub const NEW_SHEET_CELL: &str = "A3";
+
+/// The destination of a new table: `A3` on a new worksheet, else the cell `default_destination` gives for `source`
+/// (empty when `source` is not a range, so the window reports it).
+pub fn new_destination(new_sheet: bool, source: &str) -> String {
+    if new_sheet {
+        return NEW_SHEET_CELL.to_owned();
+    }
+    range_bounds(source).map_or_else(String::new, |((top, _), (_, right))| default_destination(top, right))
+}
+
+/// The pivot table whose body holds the cell `(row, column)`, if any.
+pub fn pivot_table_at(tables: &[WorkbookPivotTable], (row, col): (u32, u32)) -> Option<&WorkbookPivotTable> {
+    tables.iter().find(|t| range_bounds(&t.range).is_some_and(|((top, left), (bottom, right))| (top..=bottom).contains(&row) && (left..=right).contains(&col)))
 }
 
 /// The field list, the value settings, the row options, the page items, the hidden items and the layout of a spec.
@@ -371,5 +390,22 @@ mod tests {
         assert_eq!(spec.layout, WorkbookPivotLayout::Tabular);
         assert!(spec.row_grand_totals && spec.column_grand_totals);
         assert_eq!(spec_arg(&json!({})).unwrap(), WorkbookPivotSpec::default());
+    }
+
+    #[test]
+    fn new_tables_start_at_a3_on_a_new_sheet_and_beside_the_source_otherwise() {
+        assert_eq!(new_destination(true, "A1:B3"), "A3");
+        assert_eq!(new_destination(false, "A1:B3"), "D1");
+        assert_eq!(new_destination(false, "nonsense"), "");
+    }
+
+    #[test]
+    fn pivot_table_at_finds_the_table_whose_body_holds_the_cell() {
+        let table = WorkbookPivotTable { name: "Sales".into(), source_sheet: "Sheet1".into(), source_range: "A1:B3".into(), range: "D3:E6".into(), fields: Vec::new(), spec: WorkbookPivotSpec::default(), items: Vec::new() };
+        let tables = [table];
+        assert_eq!(pivot_table_at(&tables, (3, 4)).map(|t| t.name.as_str()), Some("Sales"));
+        assert_eq!(pivot_table_at(&tables, (6, 5)).map(|t| t.name.as_str()), Some("Sales"));
+        assert!(pivot_table_at(&tables, (2, 4)).is_none());
+        assert!(pivot_table_at(&tables, (3, 6)).is_none());
     }
 }

@@ -79,11 +79,15 @@ fn guard(pkg: &Package, part: &str, range: ((i32, i32), (i32, i32))) -> DltResul
     let ((top, left), (bottom, right)) = range;
     let doc = sheet::document(pkg.part(part)?)?;
     let root = doc.root_element();
-    if sheet::child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
+    if sheet::child(root, "sheetProtection").is_some()
+        && (!crate::protect::allows(root, "sort") || !crate::protect::range_is_unlocked(pkg, part, range)?) {
+        return Err(DltError::unsupported("sorting a protected worksheet requires unlocked cells and sort permission"));
+    }
     // These features attach information to cell addresses rather than the cell XML.
-    if root.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "hyperlink" | "dataValidation" | "conditionalFormatting" | "tablePart" | "legacyDrawing")) {
+    if root.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "hyperlink" | "conditionalFormatting" | "tablePart")) {
         return Err(DltError::unsupported("sorting sheets with merged cells or address-bound metadata is not supported"));
     }
+    crate::metadata_guard::disjoint(pkg, part, &[range], false)?;
     let mut merges = Vec::new();
     for merge in root.descendants().filter(|n| n.has_tag_name((NS, "mergeCell"))) {
         let bounds = sheet::bounds(merge.attribute("ref").ok_or_else(|| invalid("missing merge ref"))?)?;
@@ -93,10 +97,6 @@ fn guard(pkg: &Package, part: &str, range: ((i32, i32), (i32, i32))) -> DltResul
     let merged = !merges.is_empty();
     // With merges, each unit of the sort is one band of rows (Excel); without merges a unit is one row.
     let band = if merged { merge_band(&merges, top, left, bottom, right)? } else { 1 };
-    let rels_part = opc::rels_part_for(part);
-    if pkg.has_part(&rels_part) && opc::parse_rels(pkg.part(&rels_part)?)?.iter().any(|r| r.rel_type.to_ascii_lowercase().contains("comments")) {
-        return Err(DltError::unsupported("sorting sheets with comments is not supported"));
-    }
     Ok(Layout { band, merged })
 }
 
@@ -158,6 +158,11 @@ fn permute(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32)), band:
     let root = doc.root_element();
     let destinations: BTreeMap<i32, i32> = order.iter().enumerate().flat_map(|(i, row)| (0..band).map(move |k| (*row + k, top + i as i32 * band + k))).collect();
     let data = sheet::child(root, "sheetData").ok_or_else(|| invalid("missing sheetData"))?;
+    let mut row_nodes = BTreeMap::new();
+    for row in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
+        let index: i32 = row.attribute("r").ok_or_else(|| invalid("implicit row references are not editable"))?.parse().map_err(invalid)?;
+        if row_nodes.insert(index, row).is_some() { return Err(invalid("duplicate worksheet row")); }
+    }
     let mut cells: BTreeMap<i32, Vec<(i32, Vec<u8>)>> = BTreeMap::new();
     for cell in data.children().filter(|n| n.has_tag_name((NS, "row"))).flat_map(|row| row.children().filter(|n| n.has_tag_name((NS, "c")))) {
         let address = cell.attribute("r").ok_or_else(|| invalid("implicit cell references are not editable"))?;
@@ -178,6 +183,14 @@ fn permute(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32)), band:
             let content = xml::content_range(&raw, &span)?.ok_or_else(|| invalid("empty formula"))?;
             raw = xml::apply(&raw, vec![Splice { range: content, replacement: xml::escape_text(&translated)?.into_bytes() }])?;
         }
+        if cell.attribute("s").is_none() {
+            let source_style = crate::protect::effective_style(root, row_nodes.get(&row).copied(), Some(cell), col)?;
+            let destination_style = crate::protect::effective_style(root, row_nodes.get(&destination).copied(), None, col)?;
+            if source_style != destination_style {
+                let edit = xml::set_attribute(&raw, &(0..raw.len()), "s", &source_style.to_string())?;
+                raw = xml::apply(&raw, vec![edit])?;
+            }
+        }
         cells.entry(row).or_default().push((col, raw));
     }
     let mut incoming: BTreeMap<i32, String> = BTreeMap::new();
@@ -194,11 +207,6 @@ fn permute(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32)), band:
             }
             if !fragments.is_empty() { incoming.insert(destination, fragments); }
         }
-    }
-    let mut row_nodes = BTreeMap::new();
-    for row in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
-        let index: i32 = row.attribute("r").ok_or_else(|| invalid("implicit row references are not editable"))?.parse().map_err(invalid)?;
-        if row_nodes.insert(index, row).is_some() { return Err(invalid("duplicate worksheet row")); }
     }
     let mut edits = Vec::new();
     for (&index, row) in row_nodes.range(top..=bottom) {

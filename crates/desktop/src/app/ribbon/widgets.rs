@@ -131,6 +131,44 @@ fn system_fonts() -> &'static fontdb::Database {
     FONTS.get_or_init(|| { let mut db = fontdb::Database::new(); db.load_system_fonts(); db })
 }
 
+/// Whether Word takes `family` for an East Asian font: one whose OS/2 code pages hold Japanese, Chinese or Korean
+/// (`ulCodePageRange1` bits 17–21). Its 글꼴 box writes such a font to the East Asian slot as well; a Latin font leaves Korean
+/// text its own face (bugs/docx-font-slots.md). The system's fonts are looked up first, then the bundled ones; a
+/// family found in neither counts as East Asian when its name is written in Hangul or CJK.
+pub fn east_asian_font(family: &str) -> bool {
+    static BUNDLED: OnceLock<fontdb::Database> = OnceLock::new();
+    let bundled = BUNDLED.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        if let Ok(dir) = designllm_render::bundled_font_directory() {
+            db.load_fonts_dir(dir);
+        }
+        db
+    });
+    let families = [fontdb::Family::Name(family)];
+    let query = fontdb::Query { families: &families, ..Default::default() };
+    let pages = [system_fonts(), bundled]
+        .into_iter()
+        .find_map(|db| db.query(&query).and_then(|id| db.with_face_data(id, os2_code_pages)).flatten());
+    match pages {
+        Some(pages) => pages & (0b1_1111 << 17) != 0,
+        None => family.chars().any(|c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3040}'..='\u{30FF}' | '\u{3130}'..='\u{318F}' | '\u{4E00}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}' | '\u{FF00}'..='\u{FFEF}')),
+    }
+}
+
+/// `ulCodePageRange1` of the face's OS/2 table (version 1 and later), from the font file or collection.
+fn os2_code_pages(data: &[u8], index: u32) -> Option<u32> {
+    let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let start = if data.get(0..4) == Some(b"ttcf".as_slice()) { u32_at(12 + 4 * index as usize)? as usize } else { 0 };
+    let tables = u16_at(start + 4)? as usize;
+    let record = (0..tables).map(|i| start + 12 + 16 * i).find(|&record| data.get(record..record + 4) == Some(b"OS/2".as_slice()))?;
+    let table = u32_at(record + 8)? as usize;
+    if u16_at(table)? < 1 {
+        return None;
+    }
+    u32_at(table + 78)
+}
+
 fn font_names() -> &'static Vec<String> {
     static NAMES: OnceLock<Vec<String>> = OnceLock::new();
     NAMES.get_or_init(|| {

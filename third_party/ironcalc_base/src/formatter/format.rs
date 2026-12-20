@@ -60,6 +60,11 @@ fn use_group_separator(use_thousands: bool, digit_index: i32, group_sizes: &str)
 }
 
 pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Formatted {
+    format_number_with_date_offset(value_original, format, locale, 0)
+}
+
+/// Format calendar fields using the workbook epoch while preserving the original number and elapsed time.
+pub fn format_number_with_date_offset(value_original: f64, format: &str, locale: &Locale, date_offset: i64) -> Formatted {
     let mut parser = Parser::new(format);
     parser.parse();
     let parts = parser.parts;
@@ -174,7 +179,9 @@ pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Form
             let hours = (time_fract * 24.0).floor();
             let minutes = ((time_fract * 24.0 - hours) * 60.0).floor();
             let seconds = ((((time_fract * 24.0 - hours) * 60.0) - minutes) * 60.0).round();
-            let date = from_excel_date(value as i64).ok();
+            let date = if date_offset != 0 && value_original < 0.0 { None } else {
+                (value as i64).checked_add(date_offset).and_then(|serial| from_excel_date(serial).ok())
+            };
             for token in tokens {
                 match token {
                     TextToken::Literal(c) => {

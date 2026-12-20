@@ -27,7 +27,7 @@ use crate::{
         utils::{self, is_valid_column_number, is_valid_identifier, is_valid_row},
     },
     formatter::{
-        format::{format_number, parse_formatted_number},
+        format::{format_number, format_number_with_date_offset, parse_formatted_number},
         lexer::is_likely_date_number_format,
     },
     implicit_intersection::implicit_intersection,
@@ -3126,7 +3126,7 @@ impl<'a> Model<'a> {
                 let format = self.get_style_for_cell(sheet_index, row, column)?.num_fmt;
                 let formatted_value =
                     cell.formatted_value(&self.workbook.shared_strings, self.language, |value| {
-                        format_number(value, &format, self.locale).text
+                        format_number_with_date_offset(value, &format, self.locale, self.evaluation.date_offset).text
                     });
                 Ok(formatted_value)
             }
@@ -3189,7 +3189,7 @@ impl<'a> Model<'a> {
                     if is_likely_date_number_format(&style.num_fmt) {
                         let value = cell.value(&self.workbook.shared_strings, self.language);
                         if let CellValue::Number(n) = value {
-                            let formatted = format_number(n, &style.num_fmt, self.locale);
+                            let formatted = format_number_with_date_offset(n, &style.num_fmt, self.locale, self.evaluation.date_offset);
                             if formatted.error.is_none() {
                                 return Ok(formatted.text);
                             }

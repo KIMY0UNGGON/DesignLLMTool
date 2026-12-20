@@ -76,14 +76,18 @@ pub(super) fn expand_shared(pkg: &mut Package, part: &str) -> DltResult<()> {
 
 const REL_PIVOT_TABLE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/pivotTable";
 /// Worksheet elements whose positions a move does not carry yet.
-const UNMOVABLE: [&str; 8] = ["sheetProtection", "rowBreaks", "colBreaks", "drawing", "legacyDrawing", "legacyDrawingHF", "oleObjects", "controls"];
+const UNMOVABLE: [&str; 9] = ["sheetProtection", "protectedRanges", "rowBreaks", "colBreaks", "drawing", "legacyDrawing", "legacyDrawingHF", "oleObjects", "controls"];
 
 /// Refuses a move of cells on worksheet `target` that would leave part of the workbook at the wrong cells: an element of
 /// `UNMOVABLE`, a pivot table on the sheet (linked through the sheet's relationships, not an element), and a data-table
 /// formula on any sheet. `what` names the move in the message.
 pub(super) fn refuse_unmovable(pkg: &Package, parts: &[String], target: &str, what: &str) -> DltResult<()> {
+    refuse_unmovable_inner(pkg, parts, target, what, false)
+}
+
+fn refuse_unmovable_inner(pkg: &Package, parts: &[String], target: &str, what: &str, allow_protection: bool) -> DltResult<()> {
     let doc = sheet::document(pkg.part(target)?)?;
-    if let Some(n) = doc.descendants().find(|n| n.is_element() && UNMOVABLE.contains(&n.tag_name().name())) {
+    if let Some(n) = doc.descendants().find(|n| n.is_element() && UNMOVABLE.contains(&n.tag_name().name()) && !(allow_protection && n.tag_name().name() == "sheetProtection")) {
         return Err(DltError::unsupported(format!("{what}: worksheet {} is not supported yet", n.tag_name().name())));
     }
     let rels = opc::rels_part_for(target);
@@ -313,14 +317,34 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
     let target = &parts[sheet_index];
     let bytes = pkg.part(target)?;
     let doc = sheet::document(bytes)?;
+    let root = doc.root_element();
+    let protected = sheet::child(root, "sheetProtection").is_some();
+    if protected {
+        let action = match (axis, insert) {
+            (Axis::Row, true) => "insertRows", (Axis::Row, false) => "deleteRows",
+            (Axis::Column, true) => "insertColumns", (Axis::Column, false) => "deleteColumns",
+        };
+        if !protect::allows(root, action) { return Err(DltError::unsupported("worksheet is protected")); }
+        if !insert {
+            let first = at as i32 + 1;
+            let last = (at + count) as i32;
+            let range = match axis { Axis::Row => ((first, 1), (last, 16_384)), Axis::Column => ((1, first), (1_048_576, last)) };
+            if !protect::range_is_unlocked(pkg, target, range)? { return Err(DltError::unsupported("deleting a protected row or column requires every affected cell to be unlocked")); }
+        }
+    }
     let mut inherited = Vec::new();
     let mut inherited_height = None;
     let mut inherited_width = None;
+    let mut inherited_row_style = None;
+    let mut inherited_column_style = None;
     if insert && at > 0 {
         for row in doc.descendants().filter(|n| n.has_tag_name((NS, "row"))) {
             let row_number = attr_u32(row, "r")?;
             if axis == Axis::Row && row_number == at {
                 inherited_height = row.attribute("ht").and_then(|v| v.parse::<f64>().ok());
+                if matches!(row.attribute("customFormat"), Some("1" | "true")) {
+                    inherited_row_style = Some(row.attribute("s").map_or(Ok(0), str::parse::<usize>).map_err(invalid)?);
+                }
             }
             for cell in row.children().filter(|n| n.has_tag_name((NS, "c"))) {
                 let (r, c) = sheet::coordinate(cell.attribute("r").ok_or_else(|| invalid("missing cell address"))?)?;
@@ -335,12 +359,16 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
             for col in doc.descendants().filter(|n| n.has_tag_name((NS, "col"))) {
                 if attr_u32(col, "min")? <= at && at <= attr_u32(col, "max")? {
                     inherited_width = col.attribute("width").and_then(|v| v.parse::<f64>().ok()).map(|v| (v - sheet::normal_width_padding(pkg)).max(0.0));
+                    inherited_column_style = col.attribute("style").map(str::parse::<usize>).transpose().map_err(invalid)?;
                 }
             }
         }
-        if inherited.len().saturating_mul(count as usize) > 100_000 { return Err(invalid("inserted formatting exceeds 100000 cells")); }
+        let inherited_per_band = inherited.len() + usize::from(inherited_height.is_some()) + usize::from(inherited_width.is_some())
+            + usize::from(protected && inherited_row_style.is_some()) + usize::from(protected && inherited_column_style.is_some());
+        if inherited_per_band.saturating_mul(count as usize) > 100_000 { return Err(invalid("inserted formatting exceeds 100000 cells")); }
     }
-    refuse_unmovable(pkg, &parts, target, "row/column changes")?;
+    refuse_unmovable_inner(pkg, &parts, target, "row/column changes", protected)?;
+    pivot::check_source_move(pkg, &parts, name, |range| Ok(shift_range(range, change)?.as_deref() != Some(range)))?;
     for f in doc.descendants().filter(|n| n.has_tag_name((NS, "f")) && n.attribute("t") == Some("array")) {
         let range = f.attribute("ref").ok_or_else(|| invalid("array formula missing range"))?;
         let (a, b) = range.split_once(':').unwrap_or((range, range));
@@ -522,17 +550,24 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
         }
         if !edits.is_empty() { pkg.set_part(&path, xml::apply_checked(bytes, edits)?)?; }
     }
-    if insert && at > 0 && (!inherited.is_empty() || inherited_height.is_some() || inherited_width.is_some()) {
+    if insert && at > 0 && (!inherited.is_empty() || inherited_height.is_some() || inherited_width.is_some() || (protected && (inherited_row_style.is_some() || inherited_column_style.is_some()))) {
         for offset in 0..count {
+            if protected {
+                if let Some(style) = inherited_row_style { sheet::style_for_insert(pkg, target, Some(at + offset + 1), None, style)?; }
+                if let Some(style) = inherited_column_style { sheet::style_for_insert(pkg, target, None, Some(at + offset + 1), style)?; }
+            }
             for &(r, c, index) in &inherited {
                 let pos = if axis == Axis::Row { ((at + offset + 1) as i32, c) } else { (r, (at + offset + 1) as i32) };
-                style::set_index(pkg, target, (pos, pos), index)?;
+                if protected { style::set_index_for_insert(pkg, target, pos, index)?; }
+                else { style::set_index(pkg, target, (pos, pos), index)?; }
             }
             if let Some(height) = inherited_height {
-                sheet::edit_dimensions(pkg, target, &OfficeEdit::RowHeight { row: at + offset, height })?;
+                let edit = OfficeEdit::RowHeight { row: at + offset, height };
+                if protected { sheet::edit_dimensions_for_insert(pkg, target, &edit)?; } else { sheet::edit_dimensions(pkg, target, &edit)?; }
             }
             if let Some(width) = inherited_width {
-                sheet::edit_dimensions(pkg, target, &OfficeEdit::ColumnWidth { column: at + offset, width })?;
+                let edit = OfficeEdit::ColumnWidth { column: at + offset, width };
+                if protected { sheet::edit_dimensions_for_insert(pkg, target, &edit)?; } else { sheet::edit_dimensions(pkg, target, &edit)?; }
             }
         }
     }
@@ -600,7 +635,7 @@ mod tests {
         let part = &parts[0];
         set_sheet(&mut pkg, part, "<sheetData/>");
         let point = |kind: &str, value: &str| WorkbookCfPoint { kind: kind.into(), value: value.into() };
-        let bar = WorkbookCfRule { priority: 1, stop_if_true: false, kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true }, format: None };
+        let bar = WorkbookCfRule { priority: 1, stop_if_true: false, kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true, options: None }, format: None };
         let stars = WorkbookCfRule { priority: 2, stop_if_true: false, kind: WorkbookCfKind::IconSet { set: "3Stars".into(), points: vec![point("percent", "0"), point("formula", "$C$3"), point("percent", "67")], reverse: false, show_value: true }, format: None };
         for (range, rule) in [("A3:A5", bar), ("B3:B4", stars)] {
             let (bytes, _) = crate::cond_format::apply(pkg.part(part).unwrap(), &[], &OfficeEdit::AddConditionalFormat { range: range.into(), rule }).unwrap();

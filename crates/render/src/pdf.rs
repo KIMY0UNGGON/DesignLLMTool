@@ -299,12 +299,22 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
         let h = pt(page.size.height);
         let mut c = Content::new();
         let turns = crate::transform::Turns::new(page);
+        let clips = crate::clip::Clips::new(page);
         for (qi, primitive) in page.primitives.iter().enumerate() {
+            let clip = clips.of(primitive);
+            if clip.is_some_and(crate::clip::hides) { continue; }
             // The rotation or mirror of a turned node covers all of its primitives: each sits inside one q/Q pair.
             let turn = turns.of(primitive).map(|turn| turn.pdf(page.size.height));
             if let Some(matrix) = turn {
                 c.save_state();
                 c.transform(matrix);
+            }
+            // A clipped node's clip, inside its turn (the rectangle is in the node's layout frame): one more q/Q pair.
+            if let Some(r) = clip {
+                c.save_state();
+                c.rect(pt(r.x), h - pt(r.y + r.height), pt(r.width), pt(r.height));
+                c.clip_nonzero();
+                c.end_path();
             }
             'draw: {
             match primitive {
@@ -477,6 +487,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                 }
             }
             }
+            if clip.is_some() { c.restore_state(); }
             if turn.is_some() { c.restore_state(); }
         }
         contents.push(c.finish());

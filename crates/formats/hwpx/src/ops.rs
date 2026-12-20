@@ -39,8 +39,8 @@ pub struct ChangeInputs<'a> {
     /// Every block id of the source file, nested ones included (see `section::block_ids_of`). Blocks
     /// added in the session are not in it and may be removed by the operations that remove them.
     pub source_blocks: &'a HashSet<String>,
-    /// Pictures of the source that a change may remove (see `lib::removable_pictures`).
-    pub removable_pictures: &'a HashSet<String>,
+    /// Pictures and tables of the source that a change may remove (see `lib::removable_objects`).
+    pub removable_objects: &'a HashSet<String>,
     pub loaded: &'a Loaded,
 }
 
@@ -134,7 +134,11 @@ impl<'a> LineContext<'a> {
         if inherit || line.kind == "PERCENT" || line.approximated() {
             let base = match source {
                 Some(op) => op.orig_cps.first().and_then(|id| self.header.char_pr(*id)).map_or(DEFAULT_FONT_SIZE, |c| c.style.font_size),
-                None => self.new_base_size,
+                // A new empty paragraph's one run is its base shape, as the reader takes it (Enter at the end, record 412).
+                None => match p.runs.as_slice() {
+                    [run] if run.text.is_empty() => run.style.font_size,
+                    _ => self.new_base_size,
+                },
             };
             let size = paragraph_font_size(&p.runs, Some(base));
             p.format.line_spacing_percent = line.percent();
@@ -419,13 +423,16 @@ fn precheck(body: &FlowDocument, operations: &[Operation], assets: &dyn AssetSto
             // Applied in order by `prepare`, against the candidate state.
             Operation::UpdateFigureLink { .. } => {}
             Operation::EditOfficeObject { object_id, edit } => table_edit::check(body, object_id, edit)?,
+            Operation::SplitParagraph { paragraph_id, offset, .. } => crate::paragraph_split::check(body, paragraph_id, *offset)?,
+            Operation::MergeParagraphs { paragraph_id, next_id } => {
+                crate::paragraph_split::check_merge(body, paragraph_id, next_id)?;
+            }
             Operation::RemoveNode { node_id } => {
-                let is_picture = all_blocks(body).into_iter().any(|b| matches!(b, FlowBlock::Image(n) if n.id == *node_id));
-                let inserted_here = operations
-                    .iter()
-                    .any(|o| matches!(o, Operation::InsertFlowBlock { block: FlowBlock::Image(n), .. } if n.id == *node_id));
-                if !is_picture && !inserted_here {
-                    return Err(diag::unsupported("remove_node is supported for pictures only in HWPX"));
+                let object = |b: &FlowBlock| matches!(b, FlowBlock::Image(n) if n.id == *node_id) || matches!(b, FlowBlock::Table(t) if t.id == *node_id);
+                let present = all_blocks(body).into_iter().any(object);
+                let inserted_here = operations.iter().any(|o| matches!(o, Operation::InsertFlowBlock { block, .. } if object(block)));
+                if !present && !inserted_here {
+                    return Err(diag::unsupported("remove_node is supported for pictures and tables only in HWPX"));
                 }
             }
             other => return Err(unsupported_op(other)),
@@ -624,11 +631,24 @@ fn normalize_new_tables(doc: &mut FlowDocument, original: &HashSet<String>) {
     }
 }
 
+/// The paragraph `id` of a section's body as the file has it.
+/// Paragraph `id` of the file, in a section's body or a table cell at any depth.
+fn source_paragraph<'a>(loaded: &'a Loaded, id: &str) -> Option<&'a PPara> {
+    fn find<'a>(blocks: &'a [PBlock], id: &str) -> Option<&'a PPara> {
+        blocks.iter().find_map(|b| match b {
+            PBlock::Para(p) if p.id == id => Some(p),
+            PBlock::Table(t) => t.rows.iter().flatten().find_map(|cell| find(&cell.blocks, id)),
+            _ => None,
+        })
+    }
+    loaded.sections.iter().find_map(|s| find(&s.blocks, id))
+}
+
 /// Refusal for a block that the change would remove and HWPX cannot remove.
 fn removal_refused(body: &FlowDocument, id: &str) -> DltError {
-    if all_blocks(body).into_iter().any(|b| matches!(b, FlowBlock::Image(n) if n.id == id)) {
+    if all_blocks(body).into_iter().any(|b| matches!(b, FlowBlock::Image(n) if n.id == id) || matches!(b, FlowBlock::Table(t) if t.id == id)) {
         diag::unsupported(format!(
-            "removing picture {id} is not supported in HWPX: only a top-level picture that is the sole content of its paragraph, with a unique paragraph anchor, can be removed"
+            "removing {id} is not supported in HWPX: only a top-level picture or table that is the sole content of its paragraph, with no page break, can be removed"
         ))
     } else {
         diag::unsupported(format!("the change would remove {id}, which HWPX cannot remove"))
@@ -723,8 +743,11 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
     let mut diagnostics = Vec::new();
     let mut settled_ids = None;
     // Resolve an insertion before a later operation can change its predecessor. Forward insertions
-    // in the same section can be resolved together in document order.
-    let mut batches = operations.chunk_by(|previous, next| match previous {
+    // in the same section can be resolved together in document order. A split or a join is checked
+    // against the state the operations before it leave, and the operations after it against the
+    // state it leaves (a selection across paragraphs joins them one by one, record 439).
+    let structural = |op: &Operation| matches!(op, Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. });
+    let mut batches = operations.chunk_by(|previous, next| !structural(previous) && !structural(next) && match previous {
         Operation::InsertFlowBlock { section_id, index, .. } => matches!(next, Operation::InsertFlowBlock {
             section_id: next_section, index: next_index, ..
         } if section_id == next_section && index < next_index),
@@ -746,6 +769,30 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
                     start = index + 1;
                     table_edit::apply(&mut doc, object_id, edit, &mut changed_ids, &mut removed_ids)?;
                 }
+                Operation::SplitParagraph { paragraph_id, offset, new_paragraph_id } => {
+                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    crate::paragraph_split::split(&mut doc, paragraph_id, *offset, new_paragraph_id, &mut changed_ids)?;
+                }
+                Operation::MergeParagraphs { paragraph_id, next_id } => {
+                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    let mut gone = HashSet::new();
+                    crate::paragraph_split::merge(&mut doc, paragraph_id, next_id, &mut changed_ids, &mut gone)?;
+                    // A paragraph of the file goes only when the writer can leave it out (`PPara::removable`), or when its
+                    // tabs, line breaks and inline objects move to the paragraph it joins (`PPara::joinable`).
+                    for id in &gone {
+                        if let Some(p) = source_paragraph(inputs.loaded, id) {
+                            let moved = p.joinable && id == next_id;
+                            if !p.removable && !moved {
+                                return Err(diag::unsupported(format!(
+                                    "paragraph {id} cannot be joined with the paragraph next to it in HWPX: it holds a control, an object, section properties or markup that would be lost"
+                                )));
+                            }
+                        }
+                    }
+                    removed_ids.extend(gone);
+                }
                 _ => {}
             }
         }
@@ -764,13 +811,27 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
     let mut seen = HashSet::new();
     changed_ids.retain(|id| seen.insert(id.clone()));
 
-    // Every block of the source must survive the change, except a picture the change removed on purpose
-    // (the removable set admits only pictures that can be removed without renumbering other anchors).
+    // Every block of the source must survive the change, except a picture or a table the change removed on purpose
+    // (the removable set admits only those that are the sole content of their paragraph).
     let after_ids = block_ids(&doc);
+    // The blocks in the cells of a table that went go with it (record 451).
+    let within_removed: HashSet<&str> = all_blocks(body)
+        .into_iter()
+        .filter_map(|b| match b {
+            FlowBlock::Table(t) if inputs.removable_objects.contains(&t.id) && !after_ids.contains(&t.id) => Some(t),
+            _ => None,
+        })
+        .flat_map(|t| t.rows.iter().flatten().flat_map(|cell| all_blocks_of(&cell.blocks)))
+        .map(block_id)
+        .collect();
     if let Some(lost) = original_ids
         .iter()
         .find(|id| {
-            inputs.source_blocks.contains(*id) && !after_ids.contains(*id) && !inputs.removable_pictures.contains(*id) && !removed_ids.contains(*id)
+            inputs.source_blocks.contains(*id)
+                && !after_ids.contains(*id)
+                && !inputs.removable_objects.contains(*id)
+                && !removed_ids.contains(*id)
+                && !within_removed.contains(id.as_str())
         })
     {
         return Err(removal_refused(body, lost));

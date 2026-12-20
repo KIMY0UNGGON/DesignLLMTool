@@ -96,6 +96,15 @@ pub(super) enum CellEditFollow {
     AwaitHit { artifact_id: String },
     /// Select the table.
     SelectTable { artifact_id: String, table_id: String },
+    /// Put the caret where a key left a Word paragraph for (record 385, `story_caret`).
+    Story { artifact_id: String, target: super::story_caret::StoryTarget },
+    /// Select from `anchor` to where a Shift+caret key left a Word paragraph for (record 387, `story_range`).
+    StoryExtend { artifact_id: String, anchor: super::story_range::StoryPoint, target: super::story_caret::StoryTarget },
+    /// Send the change of Enter, Backspace or Delete in a Word paragraph (record 386, `story_enter`).
+    StoryEdit { artifact_id: String, edit: super::story_enter::ParagraphEdit },
+    /// Its change was sent as request `ticket` against `revision`: once the reply is in, the caret goes to `target`, or back
+    /// to `fallback` (where it was) when the change was not made.
+    StoryApplied { artifact_id: String, ticket: u64, revision: u64, target: super::story_caret::StoryTarget, fallback: super::story_caret::StoryTarget },
 }
 
 /// Where a key moves the edit to.
@@ -109,7 +118,7 @@ pub(super) enum CellStep {
     Down,
 }
 
-fn is_keyboard(event: &egui::Event) -> bool {
+pub(super) fn is_keyboard(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) | egui::Event::Cut | egui::Event::Copy
         | egui::Event::Key { .. })
 }
@@ -214,13 +223,25 @@ impl DesktopApp {
         (view.zoom, view.pan)
     }
 
-    fn set_cell_follow(&mut self, ctx: &Context, kind: CellEditFollow) {
+    /// Whether something waits to follow an ended edit.
+    pub(super) fn cell_follow_pending(&self) -> bool {
+        self.cell_nav.follow.is_some()
+    }
+
+    pub(super) fn set_cell_follow(&mut self, ctx: &Context, kind: CellEditFollow) {
         let since = ctx.input(|input| input.time);
         let view = self.view_now();
         self.cell_nav.follow = Some(Follow { kind, since, view });
     }
 
-    fn hold_keys(&mut self, keys: impl IntoIterator<Item = egui::Event>) {
+    /// Keys given to the next frame, before its own. Each step of a frame's input that defers keys defers the tail of what
+    /// the steps before it left, so its keys go before the ones already deferred (record 416: a paragraph key's tail, then a
+    /// caret key's before it).
+    pub(super) fn cell_nav_replay(&mut self, keys: Vec<egui::Event>) {
+        self.cell_nav.replay.splice(0..0, keys);
+    }
+
+    pub(super) fn hold_keys(&mut self, keys: impl IntoIterator<Item = egui::Event>) {
         for key in keys {
             if self.cell_nav.held.len() < HELD_EVENTS {
                 self.cell_nav.held.push(key);
@@ -425,6 +446,11 @@ impl DesktopApp {
                     .is_some_and(|frame| super::page_to_screen(*frame, page.page.size, rect).contains(pos)))) {
                 return;
             }
+            // Shift+click elsewhere selects across paragraphs (record 387).
+            if session.kind == ArtifactKind::Docx && at.is_some_and(|(_, pos, _)| self.take_story_shift_click_in_edit(ctx, pos)) {
+                return;
+            }
+            let Some(session) = self.inline_text_edit.as_ref() else { return };
             let artifact_id = session.artifact_id.clone();
             if let Some((page_index, ..)) = at { self.focus_page(page_index); }
             self.set_cell_follow(ctx, CellEditFollow::Click { artifact_id,
@@ -628,7 +654,10 @@ impl DesktopApp {
         let (artifact_id, page_index) = match &follow.kind {
             CellEditFollow::Cell { artifact_id, page_index, .. } => (artifact_id, Some(*page_index)),
             CellEditFollow::Click { artifact_id, at, .. } => (artifact_id, at.map(|(page, _)| page)),
-            CellEditFollow::AwaitHit { artifact_id } | CellEditFollow::SelectTable { artifact_id, .. } => (artifact_id, None),
+            CellEditFollow::AwaitHit { artifact_id } | CellEditFollow::SelectTable { artifact_id, .. }
+                | CellEditFollow::Story { artifact_id, .. } | CellEditFollow::StoryEdit { artifact_id, .. }
+                | CellEditFollow::StoryExtend { artifact_id, .. }
+                | CellEditFollow::StoryApplied { artifact_id, .. } => (artifact_id, None),
         };
         let stale = now - follow.since > FOLLOW_EXPIRY
             || self.active.as_ref().is_none_or(|active| active.id != *artifact_id)
@@ -673,6 +702,67 @@ impl DesktopApp {
                 self.release_held_keys();
             }
             CellEditFollow::AwaitHit { .. } => {}
+            CellEditFollow::Story { artifact_id, target } => match self.resolve_story_target(&target) {
+                super::story_caret::StoryResolved::Begin { paragraph_id, page_index, at, caret } => {
+                    let position = TextPosition { paragraph_id: paragraph_id.clone(), grapheme_index: at, trailing: false };
+                    if self.begin_inline_text_edit(ctx, &paragraph_id, page_index, Some(position)) {
+                        self.focus_page(page_index);
+                        self.reveal_story_caret(page_index, caret);
+                        self.release_held_keys();
+                    } else {
+                        self.drop_cell_follow();
+                    }
+                }
+                super::story_caret::StoryResolved::Wait(target) => {
+                    self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Story { artifact_id, target }, since: follow.since, view: follow.view });
+                }
+                super::story_caret::StoryResolved::Drop => self.drop_cell_follow(),
+            },
+            CellEditFollow::StoryExtend { artifact_id, anchor, target } => match self.resolve_story_target(&target) {
+                super::story_caret::StoryResolved::Begin { paragraph_id, page_index, at, caret } => {
+                    self.set_story_range(ctx, anchor, super::story_range::StoryPoint { paragraph_id, at }, page_index);
+                    self.reveal_story_caret(page_index, caret);
+                    self.release_held_keys();
+                }
+                super::story_caret::StoryResolved::Wait(target) => {
+                    self.cell_nav.follow =
+                        Some(Follow { kind: CellEditFollow::StoryExtend { artifact_id, anchor, target }, since: follow.since, view: follow.view });
+                }
+                super::story_caret::StoryResolved::Drop => self.drop_cell_follow(),
+            },
+            CellEditFollow::StoryEdit { artifact_id, edit } => {
+                let fallback = super::story_caret::StoryTarget::Paragraph {
+                    paragraph_id: edit.paragraph_id.clone(),
+                    at: Some(match edit.key {
+                        super::story_enter::ParagraphKey::Enter { start, .. }
+                        | super::story_enter::ParagraphKey::Paste { start, .. }
+                        | super::story_enter::ParagraphKey::Cut { start, .. } => start,
+                        super::story_enter::ParagraphKey::Back => 0,
+                        super::story_enter::ParagraphKey::Forward => u32::MAX,
+                    }),
+                    near_page: edit.page_index,
+                };
+                match self.send_paragraph_edit(&edit) {
+                    // The key moves the caret only (Backspace right after a deleted mark).
+                    Some(Err(target)) => self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Story { artifact_id, target }, since: now, view: follow.view }),
+                    Some(Ok((ticket, revision, target))) => {
+                        self.cell_nav.follow =
+                            Some(Follow { kind: CellEditFollow::StoryApplied { artifact_id, ticket, revision, target, fallback }, since: now, view: follow.view });
+                    }
+                    // The paragraph changed meanwhile: the caret goes back to it.
+                    None => self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Story { artifact_id, target: fallback }, since: now, view: follow.view }),
+                }
+            }
+            CellEditFollow::StoryApplied { artifact_id, ticket, revision, target, fallback } => {
+                if self.request_pending(ticket) {
+                    self.cell_nav.follow =
+                        Some(Follow { kind: CellEditFollow::StoryApplied { artifact_id, ticket, revision, target, fallback }, since: follow.since, view: follow.view });
+                } else {
+                    let made = self.active.as_ref().is_some_and(|active| active.revision > revision);
+                    let target = if made { target } else { fallback };
+                    self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Story { artifact_id, target }, since: now, view: follow.view });
+                }
+            }
         }
     }
 

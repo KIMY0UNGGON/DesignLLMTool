@@ -1,6 +1,6 @@
 //! 찾기 및 바꾸기 and 이동 (홈 > 편집 > 찾기 및 선택). 모두 찾기 and 다음 찾기 search the cells the grid holds (formula text
 //! or displayed value, with 대/소문자 구분 and 전체 셀 내용 일치). 바꾸기 changes the active cell and 모두 바꾸기 changes the
-//! selection (or the sheet when one cell is selected) through the engine's `ReplaceText` edit. Cell notes are not searched.
+//! selection (or the sheet when one cell is selected) through the engine's `ReplaceText` edit.
 
 
 use super::x5g::*;
@@ -16,8 +16,8 @@ pub struct Dialog {
     pub replace: String,
     pub match_case: bool,
     pub entire_cell: bool,
-    /// Search the displayed values (true) or the formula text (false, 찾는 위치: 수식).
-    pub in_values: bool,
+    /// Search formula inputs, displayed values, or legacy notes.
+    pub look_in: FindLookIn,
     /// Search column by column (true) or row by row (false, 검색: 행).
     pub by_columns: bool,
     /// The results of 모두 찾기: one-based (row, column) of each matching cell, in search order.
@@ -47,8 +47,8 @@ pub enum FindAction {
     Goto,
 }
 
-fn cell_text(cell: &WorkbookCell, in_values: bool) -> &str {
-    if in_values {
+fn cell_text(cell: &WorkbookCell, look_in: FindLookIn) -> &str {
+    if look_in == FindLookIn::Values {
         &cell.display
     } else {
         &cell.input
@@ -59,28 +59,31 @@ pub fn hits(text: &str, dialog: &Dialog) -> bool {
     if dialog.find.is_empty() {
         return false;
     }
-    let fold = |text: &str| if dialog.match_case { text.to_owned() } else { text.to_lowercase() };
-    let (text, find) = (fold(text), fold(&dialog.find));
+    let text: Vec<char> = text.chars().collect();
+    let find: Vec<char> = dialog.find.chars().collect();
+    let matches = |candidate: &[char]| candidate.iter().zip(&find).all(|(a, b)| if dialog.match_case { a == b } else { a.to_lowercase().eq(b.to_lowercase()) });
     if dialog.entire_cell {
-        text == find
+        text.len() == find.len() && matches(&text)
     } else {
-        text.contains(&find)
+        text.windows(find.len()).any(matches)
     }
 }
 
 /// The matching cells in search order (by rows, or by columns), one-based. `within` limits the search to a range.
 pub fn matching_cells(data: &Worksheet, dialog: &Dialog, within: Option<((u32, u32), (u32, u32))>) -> Vec<(u32, u32)> {
-    let mut found: Vec<(u32, u32)> = data
-        .cells
-        .iter()
-        .filter_map(|(address, cell)| {
+    let matching = |address: &String, text: &str| {
             let at = parse_area(address)?.0;
             if within.is_some_and(|bounds| !inside(bounds, at)) {
                 return None;
             }
-            hits(cell_text(cell, dialog.in_values), dialog).then_some(at)
-        })
-        .collect();
+            hits(text, dialog).then_some(at)
+        };
+    let mut found: Vec<(u32, u32)> = if dialog.look_in == FindLookIn::Notes {
+        data.notes.iter().filter(|(address, note)| !data.threads.contains_key(*address) && !note.author.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("tc=")))
+            .filter_map(|(address, note)| matching(address, &note.text)).collect()
+    } else {
+        data.cells.iter().filter_map(|(address, cell)| matching(address, cell_text(cell, dialog.look_in))).collect()
+    };
     if dialog.by_columns {
         found.sort_by_key(|(row, column)| (*column, *row));
     } else {
@@ -102,7 +105,7 @@ pub fn options(dialog: &Dialog) -> FindOptions {
     FindOptions {
         match_case: dialog.match_case,
         entire_cell: dialog.entire_cell,
-        look_in: if dialog.in_values { FindLookIn::Values } else { FindLookIn::Formulas },
+        look_in: dialog.look_in,
         search: if dialog.by_columns { FindSearch::ByColumns } else { FindSearch::ByRows },
     }
 }
@@ -123,6 +126,7 @@ mod tests {
         assert!(hits("AB", &whole));
         assert!(!hits("ABC", &whole));
         assert!(!hits("anything", &dialog("")));
+        assert!(!hits("İ", &dialog("i\u{307}")), "search and replacement compare the same characters");
     }
 
     #[test]
@@ -133,7 +137,7 @@ mod tests {
 
     #[test]
     fn x5g_find_options_map_the_dialog_flags() {
-        let found = options(&Dialog { in_values: true, by_columns: true, match_case: true, entire_cell: true, ..Dialog::default() });
+        let found = options(&Dialog { look_in: FindLookIn::Values, by_columns: true, match_case: true, entire_cell: true, ..Dialog::default() });
         assert!(found.match_case && found.entire_cell);
         assert!(matches!(found.look_in, FindLookIn::Values));
         assert!(matches!(found.search, FindSearch::ByColumns));

@@ -34,6 +34,18 @@ pub enum NativeEdit {
     /// section definition controls stay with the new (empty) first paragraph; the old text follows in the next one.
     InsertLeadingParagraph { section: usize },
     DeleteParagraph { section: usize, para: usize },
+    /// Enter (record 412): top-level paragraph `at` ends at native scalar `offset`, and the characters after it go to a new
+    /// paragraph right after it with the same paragraph shape and style but no page break, as Hangul's Enter does.
+    SplitParagraph { at: ParaAt, offset: usize },
+    /// Backspace at the start of top-level paragraph `para + 1`, or Delete at the end of `para` (record 412): its characters
+    /// join the end of `para`, which keeps its shapes, and it goes. An empty `para` is deleted instead (`DeleteParagraph`),
+    /// so that the next one keeps its own shapes, as in Hangul; only a section's empty first paragraph, which holds the
+    /// section definition, stays and takes the next paragraph's paragraph shape, style and page break (`second_shape`).
+    JoinParagraphs { section: usize, para: usize, #[serde(default)] second_shape: bool },
+    /// Paragraph `at.cell[2] + 1` of a table cell joins the end of paragraph `at` of that cell, which keeps its shapes, as in
+    /// Hangul (measured, record 452: `tests/hangul-oracle/cell_keys.py`); when `at` has no text it takes the next one's
+    /// paragraph shape and style (`second_shape`).
+    JoinCellParagraphs { at: ParaAt, second_shape: bool },
     /// Table host paragraph at `para` plus the empty paragraph HWP keeps after a table.
     InsertTable { section: usize, para: usize, rows: u16, cols: u16 },
     /// New paragraph at `para` holding one inline (treat-as-character) picture of `asset`,
@@ -206,7 +218,7 @@ fn shift_pictures(plan: &mut Plan, section: usize, from: usize, delta: isize, re
 
 fn plan_insert(plan: &mut Plan, section: usize, at: usize) {
     if let Some(o) = plan.origin.get_mut(section) { o.insert(at.min(o.len()), None); }
-    for set in [&mut plan.edited, &mut plan.subtree_edited, &mut plan.table_resized, &mut plan.page_break_edited] { shift(set, section, at, 1); }
+    for set in [&mut plan.edited, &mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.page_break_edited, &mut plan.style_edited] { shift(set, section, at, 1); }
     shift_pictures(plan, section, at, 1, None);
 }
 
@@ -216,7 +228,7 @@ fn plan_delete(plan: &mut Plan, section: usize, at: usize) {
             if let Some(orig) = o.remove(at) { plan.deleted.insert((section, orig)); }
         }
     }
-    for set in [&mut plan.edited, &mut plan.subtree_edited, &mut plan.table_resized, &mut plan.page_break_edited] {
+    for set in [&mut plan.edited, &mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.page_break_edited, &mut plan.style_edited] {
         set.remove(&(section, at));
         shift(set, section, at + 1, -1);
     }
@@ -293,7 +305,7 @@ fn restore_table_wraps(core: &mut Core, section: usize, tables: &[(usize, usize)
 
 /// Apply one native edit to rhwp and record the permitted changes in `plan`.
 pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore, plan: &mut Plan) -> DltResult<()> {
-    let pages_before = matches!(edit, NativeEdit::InsertParagraph { .. } | NativeEdit::InsertLeadingParagraph { .. } | NativeEdit::DeleteParagraph { .. } | NativeEdit::InsertTable { .. } | NativeEdit::InsertPicture { .. })
+    let pages_before = matches!(edit, NativeEdit::InsertParagraph { .. } | NativeEdit::InsertLeadingParagraph { .. } | NativeEdit::DeleteParagraph { .. } | NativeEdit::SplitParagraph { .. } | NativeEdit::JoinParagraphs { .. } | NativeEdit::JoinCellParagraphs { .. } | NativeEdit::InsertTable { .. } | NativeEdit::InsertPicture { .. })
         .then(|| page_def_digests(core.document()));
     match edit {
         NativeEdit::Text { at, offset, delete, text } => {
@@ -368,6 +380,54 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
         NativeEdit::DeleteParagraph { section, para } => {
             core.delete_paragraph_native(*section, *para).map_err(|e| native_err("paragraph delete", e))?;
             plan_delete(plan, *section, *para);
+        }
+        NativeEdit::SplitParagraph { at, offset } => match at.cell {
+            None => {
+                core.split_paragraph_native(at.section, at.para, *offset, None).map_err(|e| native_err("paragraph split", e))?;
+                mark_paragraph(plan, at);
+                plan_insert(plan, at.section, at.para + 1);
+            }
+            // A cell's paragraphs are written with their host paragraph (record 452).
+            Some([c, cell, cp]) => {
+                core.split_paragraph_in_cell_native(at.section, at.para, c, cell, cp, *offset, None).map_err(|e| native_err("cell paragraph split", e))?;
+                mark_paragraph(plan, at);
+                plan.cells_restructured.insert((at.section, at.para));
+            }
+        },
+        NativeEdit::JoinCellParagraphs { at, second_shape } => {
+            let [c, cell, cp] = at.cell.ok_or_else(|| mismatch("A cell join without its cell"))?;
+            let (shape, style) = {
+                let (paras, index) = native_list(core.document(), at)?;
+                let next = paras.get(index + 1).ok_or_else(|| mismatch("The cell paragraph to join is missing"))?;
+                (next.para_shape_id, next.style_id)
+            };
+            core.merge_paragraph_in_cell_native(at.section, at.para, c, cell, cp + 1).map_err(|e| native_err("cell paragraph join", e))?;
+            if *second_shape {
+                core.set_cell_para_shape_id_native(at.section, at.para, c, cell, cp, shape).map_err(|e| native_err("joined cell paragraph shape", e))?;
+                if let Some(Control::Table(t)) = core.document_mut().sections[at.section].paragraphs[at.para].controls.get_mut(c) {
+                    if let Some(q) = t.cells.get_mut(cell).and_then(|x| x.paragraphs.get_mut(cp)) {
+                        q.style_id = style;
+                    }
+                }
+            }
+            mark_paragraph(plan, at);
+            plan.cells_restructured.insert((at.section, at.para));
+        }
+        NativeEdit::JoinParagraphs { section, para, second_shape } => {
+            let next = core.document().sections.get(*section).and_then(|s| s.paragraphs.get(*para + 1)).map(|q| (q.para_shape_id, q.style_id, view::explicit_page_break(q)));
+            let (shape, style, page_break) = next.ok_or_else(|| mismatch("The paragraph to join is missing"))?;
+            core.merge_paragraph_native(*section, *para + 1).map_err(|e| native_err("paragraph join", e))?;
+            mark_paragraph(plan, &ParaAt { section: *section, para: *para, cell: None });
+            plan_delete(plan, *section, *para + 1);
+            if *second_shape {
+                core.set_para_shape_id_native(*section, *para, shape).map_err(|e| native_err("joined paragraph shape", e))?;
+                core.document_mut().sections[*section].paragraphs[*para].style_id = style;
+                plan.style_edited.insert((*section, *para));
+                if page_break {
+                    core.mark_page_break_at_paragraph_start_native(*section, *para).map_err(|e| native_err("joined paragraph page break", e))?;
+                    plan.page_break_edited.insert((*section, *para));
+                }
+            }
         }
         NativeEdit::InsertTable { section, para, rows, cols } => {
             core.insert_paragraph_native(*section, *para).map_err(|e| native_err("table host paragraph", e))?;
@@ -707,6 +767,17 @@ fn is_inline_object(c: &Control) -> bool {
 }
 
 fn is_field(c: &Control) -> bool { matches!(c, Control::Field(_)) }
+
+/// Why paragraph `p` is not split or joined (record 412). Only text moves between paragraphs: the section and column
+/// definitions a section's first paragraph holds stay where they are, and any other control, a range tag or an inline mark
+/// would have to move, which the save check does not allow (`guard::check` compares an edited paragraph's controls as they
+/// were).
+fn split_join_refusal(p: &rhwp::model::paragraph::Paragraph) -> Option<&'static str> {
+    if p.controls.iter().any(|c| !matches!(c, Control::SectionDef(_) | Control::ColumnDef(_))) { return Some("holds an object, a field or another control"); }
+    if !p.range_tags.is_empty() { return Some("holds range tags"); }
+    if !view::native_marks(p).is_empty() { return Some("holds inline marks"); }
+    None
+}
 
 /// The refusal of a page break on a table cell paragraph (an existing one or one of a new table).
 fn cell_page_break_refused() -> DltError { unsupported("A page break cannot be set on a paragraph inside a table cell in HWP") }
@@ -1217,16 +1288,87 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                     if !native.controls.is_empty() { return Err(unsupported("This paragraph anchors objects; removing it would remove them too")); }
                     vec![NativeEdit::DeleteParagraph { section: *s, para: *p }]
                 }
-                (LocKind::Image, [s, p, _]) => {
-                    // A picture alone in its paragraph (a block picture) goes with that paragraph.
-                    let native = core.document().sections.get(*s).and_then(|x| x.paragraphs.get(*p)).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "HWP picture mapping points past the document"))?;
+                (kind @ (LocKind::Image | LocKind::Table), [s, p, _]) => {
+                    // A picture or a table alone in its paragraph (a block object) goes with that paragraph, as Hangul removes
+                    // it with a selection over that paragraph (record 451).
+                    let what = if kind == LocKind::Table { "table" } else { "picture" };
+                    let native = core.document().sections.get(*s).and_then(|x| x.paragraphs.get(*p)).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, format!("HWP {what} mapping points past the document")))?;
                     if *p == 0 || native.controls.len() != 1 || !native.text.is_empty() {
-                        return Err(unsupported("This picture shares its paragraph with text or other objects; HWP removes only pictures that stand alone in a paragraph"));
+                        return Err(unsupported(format!("This {what} shares its paragraph with text or other objects; HWP removes only pictures and tables that stand alone in a paragraph")));
                     }
                     if core.document().sections[*s].paragraphs.len() <= 1 { return Err(unsupported("A section needs at least one paragraph")); }
                     vec![NativeEdit::DeleteParagraph { section: *s, para: *p }]
                 }
-                _ => return Err(unsupported("HWP supports removing whole text paragraphs and stand-alone pictures only")),
+                _ => return Err(unsupported("HWP supports removing whole text paragraphs and stand-alone pictures and tables only")),
+            }
+        }
+        Operation::SplitParagraph { paragraph_id, offset, new_paragraph_id } => {
+            let at = para_at(ids, paragraph_id)?;
+            if ids.loc(new_paragraph_id).is_some() || designllm_flow::find_node(body, new_paragraph_id).is_some() {
+                return Err(DltError::invalid(format!("{new_paragraph_id} already names a node of the document")));
+            }
+            let fp = find_paragraph(body, paragraph_id).ok_or_else(|| not_found("Paragraph", paragraph_id))?;
+            let lp = LogicalParagraph::new(fp);
+            lp.check_range(*offset, *offset)?;
+            let a = scalar_of(&lp, *offset);
+            let p = native_para(core.document(), &at)?;
+            if let Some(why) = split_join_refusal(p) { return Err(unsupported(format!("Paragraph {paragraph_id} {why}; Enter there is not supported for HWP"))); }
+            if a > p.text.chars().count() { return Err(DltError::new(ErrorCode::IntegrityError, format!("Offset {offset} is past the text of HWP paragraph {paragraph_id}"))); }
+            // The first part keeps its paragraph header; a tab or line break that would leave it changes its control mask.
+            let mut kept = p.clone();
+            kept.split_at(a);
+            if kept.control_mask != p.control_mask {
+                return Err(unsupported(format!("Enter in {paragraph_id} would move its only tabs or line breaks to the new paragraph; this is not supported for HWP")));
+            }
+            let path = match at.cell { None => vec![at.section, at.para + 1], Some([c, cell, cp]) => vec![at.section, at.para, c, cell, cp + 1] };
+            new_ids.push((new_paragraph_id.clone(), NodeLoc { kind: LocKind::Paragraph, path }));
+            vec![NativeEdit::SplitParagraph { at, offset: a }]
+        }
+        Operation::MergeParagraphs { paragraph_id, next_id } => {
+            let (first, second) = (para_at(ids, paragraph_id)?, para_at(ids, next_id)?);
+            // Two paragraphs of one table cell (record 452): the join keeps the first's shapes, or the second's when the first
+            // has no text, as in the body.
+            if let (Some([c, cell, cp]), Some(next)) = (first.cell, second.cell) {
+                if (first.section, first.para, c, cell, cp + 1) != (second.section, second.para, next[0], next[1], next[2]) {
+                    return Err(unsupported(format!("{paragraph_id} and {next_id} are not neighbouring paragraphs of one HWP table cell")));
+                }
+                let doc = core.document();
+                let (p, q) = (native_para(doc, &first)?, native_para(doc, &second)?);
+                for (id, x) in [(paragraph_id, p), (next_id, q)] {
+                    if let Some(why) = split_join_refusal(x) { return Err(unsupported(format!("Paragraph {id} {why}; joining it is not supported for HWP"))); }
+                }
+                let mut joined = p.clone();
+                joined.merge_from(q);
+                if joined.control_mask != p.control_mask {
+                    return Err(unsupported(format!("Joining {next_id} would bring tabs or line breaks to {paragraph_id}; this is not supported for HWP")));
+                }
+                return Ok(Translation { edits: vec![NativeEdit::JoinCellParagraphs { at: first, second_shape: p.text.is_empty() }], diagnostics: diags, new_ids });
+            }
+            if first.cell.is_some() || second.cell.is_some() { return Err(unsupported(format!("{paragraph_id} and {next_id} are not neighbouring paragraphs of one HWP section or table cell"))); }
+            if first.section != second.section || second.para != first.para + 1 {
+                return Err(unsupported(format!("{paragraph_id} and {next_id} are not neighbouring paragraphs of one HWP section")));
+            }
+            let doc = core.document();
+            let (p, q) = (native_para(doc, &first)?, native_para(doc, &second)?);
+            for (id, x) in [(paragraph_id, p), (next_id, q)] {
+                if let Some(why) = split_join_refusal(x) { return Err(unsupported(format!("Paragraph {id} {why}; joining it is not supported for HWP"))); }
+            }
+            if !q.controls.is_empty() { return Err(unsupported(format!("Paragraph {next_id} holds the section or column definition; joining it is not supported for HWP"))); }
+            // Hangul keeps the second paragraph's shapes when the first has no text (measured, record 412): the first goes, or,
+            // when it holds the section definition, stays with the second's shapes.
+            let second_shape = p.text.is_empty();
+            if second_shape && p.controls.is_empty() {
+                vec![NativeEdit::DeleteParagraph { section: first.section, para: first.para }]
+            } else {
+                if second_shape && view::explicit_page_break(p) && !view::explicit_page_break(q) {
+                    return Err(unsupported(format!("Empty paragraph {paragraph_id} starts a page and {next_id} does not; joining them is not supported for HWP")));
+                }
+                let mut joined = p.clone();
+                joined.merge_from(q);
+                if joined.control_mask != p.control_mask {
+                    return Err(unsupported(format!("Joining {next_id} would bring tabs or line breaks to {paragraph_id}; this is not supported for HWP")));
+                }
+                vec![NativeEdit::JoinParagraphs { section: first.section, para: first.para, second_shape }]
             }
         }
         Operation::UpdateFigureLink { link } => return translate_figure_link(link, body, ids, core, assets),
@@ -1403,6 +1545,35 @@ fn same_host(before: &ParaView, after: &ParaView, cell_target: Option<(usize, (u
     match view::para_difference(&x, &y) { Some(d) => Err(mismatch(format!("Table host paragraph changed unexpectedly: {d}"))), None => Ok(()) }
 }
 
+/// The paragraph list that a split or a join at `at` changes, before and after, and the paragraph's index in it: the
+/// section's paragraphs, or a table cell's (record 452) once nothing else is seen to change: the other sections, the other
+/// top-level paragraphs, and the host paragraph but that cell's paragraphs and the cells' heights, which follow their content.
+fn split_join_lists<'a>(before: &'a DocView, after: &'a DocView, at: &ParaAt, doc_after: &rhwp::model::document::Document) -> DltResult<(&'a [ParaView], &'a [ParaView], usize)> {
+    same_other_sections_and_page(before, after, at.section)?;
+    let (bs, as_) = (&before.sections[at.section].paras, &after.sections[at.section].paras);
+    let Some([c, cell, cp]) = at.cell else { return Ok((bs, as_, at.para)) };
+    if bs.len() != as_.len() { return Err(mismatch("The section's paragraph count changed with a table cell edit")); }
+    for (k, (x, y)) in bs.iter().zip(as_).enumerate() {
+        if k != at.para {
+            if let Some(d) = view::para_difference(x, y) { return Err(mismatch(format!("Paragraph {k} changed unexpectedly: {d}"))); }
+        }
+    }
+    let host = doc_after.sections[at.section].paragraphs.get(at.para).ok_or_else(|| mismatch("Host paragraph missing after"))?;
+    let ordinal = host.controls.iter().take(c).filter(|x| matches!(x, Control::Table(_))).count();
+    let place = match host.controls.get(c) { Some(Control::Table(t)) => t.cells.get(cell).map(|x| (x.row, x.col)), _ => None }.ok_or_else(|| mismatch("Edited cell missing"))?;
+    let cell_of = |v: &'a ParaView| v.tables.get(ordinal).and_then(|t| t.cells.iter().find(|x| (x.row, x.col) == place));
+    let strip = |v: &ParaView| {
+        let mut q = v.clone();
+        for t in q.tables.iter_mut() { for x in t.cells.iter_mut() { x.height = 0; } }
+        if let Some(x) = q.tables.get_mut(ordinal).and_then(|t| t.cells.iter_mut().find(|x| (x.row, x.col) == place)) { x.paras.clear(); }
+        q
+    };
+    let (host_b, host_a) = (&bs[at.para], &as_[at.para]);
+    if let Some(d) = view::para_difference(&strip(host_b), &strip(host_a)) { return Err(mismatch(format!("Table host paragraph changed unexpectedly: {d}"))); }
+    let (cb, ca) = (cell_of(host_b).ok_or_else(|| mismatch("Edited cell missing before"))?, cell_of(host_a).ok_or_else(|| mismatch("Edited cell missing after"))?);
+    Ok((&cb.paras, &ca.paras, cp))
+}
+
 /// Verify that a native edit did exactly what it was asked to do.
 pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_after: &rhwp::model::document::Document, plan: &Plan) -> DltResult<()> {
     match edit {
@@ -1543,6 +1714,53 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             if insert && as_[*para].page_break != new_break { return Err(mismatch("The inserted paragraph's page break is not the one of its place")); }
             Ok(())
         }
+        NativeEdit::SplitParagraph { at, offset } => {
+            let (bs, as_, index) = split_join_lists(before, after, at, doc_after)?;
+            if as_.len() != bs.len() + 1 { return Err(mismatch("Paragraph count did not change as requested")); }
+            let old = bs.get(index).ok_or_else(|| mismatch("Split paragraph missing before"))?;
+            let (head, tail) = (&as_[index], &as_[index + 1]);
+            let chars: Vec<char> = old.text.chars().collect();
+            let styles = per_char(old);
+            if *offset > chars.len() { return Err(mismatch("Split offset past the paragraph's text")); }
+            if head.text != chars[..*offset].iter().collect::<String>() || tail.text != chars[*offset..].iter().collect::<String>() {
+                return Err(mismatch("Splitting the paragraph did not divide its text at the caret"));
+            }
+            if per_char(head) != styles[..*offset] || per_char(tail) != styles[*offset..] {
+                return Err(mismatch("Splitting the paragraph changed character shapes"));
+            }
+            if head.ctrls != old.ctrls || head.marks != old.marks || head.format != old.format || head.page_break != old.page_break
+                || head.tables != old.tables || head.pictures != old.pictures || head.unverifiable != old.unverifiable
+            {
+                return Err(mismatch("The first part of the split paragraph changed its controls, shape or page break"));
+            }
+            if !tail.ctrls.is_empty() || !tail.marks.is_empty() || !tail.tables.is_empty() || !tail.pictures.is_empty() || tail.unverifiable.is_some()
+                || tail.format != old.format || tail.page_break
+            {
+                return Err(mismatch("The new paragraph does not have the split paragraph's shape without its page break"));
+            }
+            same_paragraphs_around(bs, as_, index..index + 1, 1)
+        }
+        NativeEdit::JoinParagraphs { section, para, second_shape } | NativeEdit::JoinCellParagraphs { at: ParaAt { section, para, .. }, second_shape } => {
+            let at = match edit { NativeEdit::JoinCellParagraphs { at, .. } => at.clone(), _ => ParaAt { section: *section, para: *para, cell: None } };
+            let (bs, as_, para) = split_join_lists(before, after, &at, doc_after)?;
+            let para = &para;
+            if as_.len() + 1 != bs.len() { return Err(mismatch("Paragraph count did not change as requested")); }
+            let (p, q) = (bs.get(*para).ok_or_else(|| mismatch("Joined paragraph missing before"))?, bs.get(*para + 1).ok_or_else(|| mismatch("Next paragraph missing before"))?);
+            let joined = as_.get(*para).ok_or_else(|| mismatch("Joined paragraph missing after"))?;
+            let mut styles = per_char(p);
+            styles.extend(per_char(q));
+            if joined.text != format!("{}{}", p.text, q.text) || per_char(joined) != styles {
+                return Err(mismatch("Joining did not append the next paragraph's text with its character shapes"));
+            }
+            // The shapes are the first paragraph's, or the second's when the first has no text.
+            let shaped = if *second_shape { q } else { p };
+            if joined.ctrls != p.ctrls || joined.marks != p.marks || joined.format != shaped.format || joined.page_break != shaped.page_break
+                || joined.tables != p.tables || joined.pictures != p.pictures || joined.unverifiable != p.unverifiable
+            {
+                return Err(mismatch("The joined paragraph did not keep the controls of the first paragraph and the shape and page break it should"));
+            }
+            same_paragraphs_around(bs, as_, *para..*para + 2, -1)
+        }
         NativeEdit::InsertTable { section, para, rows, cols } => {
             same_other_sections_and_page(before, after, *section)?;
             let (bs, as_) = (&before.sections[*section].paras, &after.sections[*section].paras);
@@ -1641,6 +1859,16 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
 /// `bs`) and that of the new paragraph. At position 0 rhwp moves the break marks of the displaced first paragraph to the new
 /// first paragraph (`insert_paragraph_native`: the marks belong to the start of the section). Anywhere else the new
 /// paragraph has none and the kept paragraphs keep theirs. `translate` does not insert at position 0 (`native_insert_index`).
+/// The paragraphs of `bs` outside `edited` are those of `as_`: the same before it, `delta` places later after it.
+fn same_paragraphs_around(bs: &[ParaView], as_: &[ParaView], edited: std::ops::Range<usize>, delta: isize) -> DltResult<()> {
+    for (k, pb) in bs.iter().enumerate() {
+        if edited.contains(&k) { continue; }
+        let j = if k < edited.start { Some(k) } else { k.checked_add_signed(delta) };
+        if j.and_then(|j| as_.get(j)) != Some(pb) { return Err(mismatch(format!("Paragraph {k} changed when paragraphs were split or joined"))); }
+    }
+    Ok(())
+}
+
 fn breaks_after_insert(bs: &[ParaView], para: usize) -> (Vec<bool>, bool) {
     let at_start = para == 0;
     let kept = bs.iter().enumerate().map(|(k, p)| p.page_break && !(at_start && k == 0)).collect();

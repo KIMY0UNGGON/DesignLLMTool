@@ -9,6 +9,7 @@ pub mod trace;
 pub mod error_check;
 pub mod evaluate;
 pub mod functions;
+mod function_help;
 pub mod pivot;
 pub mod fill;
 pub mod conditional;

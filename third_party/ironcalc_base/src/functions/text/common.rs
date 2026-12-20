@@ -7,7 +7,7 @@ use crate::{
         token::Error,
         types::CellReferenceIndex,
     },
-    formatter::format::{format_number, parse_formatted_number},
+    formatter::format::{format_number_with_date_offset, parse_formatted_number},
     functions::{
         text::util::{substitute, text_after, text_before, Case},
         util::from_wildcard_to_regex,
@@ -402,7 +402,7 @@ impl<'a> Model<'a> {
                     for node in row {
                         let out = match node {
                             ArrayNode::Number(f) => {
-                                let d = format_number(f, &format_code, locale);
+                                let d = format_number_with_date_offset(f, &format_code, locale, self.evaluation.date_offset);
                                 if d.error.is_some() {
                                     ArrayNode::Error(Error::VALUE)
                                 } else {
@@ -410,7 +410,7 @@ impl<'a> Model<'a> {
                                 }
                             }
                             ArrayNode::Empty => {
-                                let d = format_number(0.0, &format_code, locale);
+                                let d = format_number_with_date_offset(0.0, &format_code, locale, self.evaluation.date_offset);
                                 if d.error.is_some() {
                                     ArrayNode::Error(Error::VALUE)
                                 } else {
@@ -451,7 +451,7 @@ impl<'a> Model<'a> {
                         unreachable!()
                     }
                 };
-                let d = format_number(value, &format_code, self.locale);
+                let d = format_number_with_date_offset(value, &format_code, self.locale, self.evaluation.date_offset);
                 if let Some(_e) = d.error {
                     return CalcResult::Error {
                         error: Error::VALUE,

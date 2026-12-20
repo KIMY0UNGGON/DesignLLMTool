@@ -14,37 +14,58 @@ mod scan;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}};
 
 use expr::{Sheets, Value};
 use ironcalc::base::{cell::CellValue, types::CellType, Model};
 use scan::{Call, Name};
 
-/// Passes before the cells are marked unknown. Each pass resolves one more level of dependency.
-const MAX_PASSES: usize = 32;
+/// shortcut: chains beyond 256 passes stay incomplete, replace with dependency-directed evaluation for deeper chains.
+const MAX_PASSES: usize = 256;
 const UNKNOWN: &str = "#NAME?";
+// shortcut: stop tracking after 100,000 reads, use a compact dependency graph for larger workbooks.
+const MAX_TRACKED_READS: usize = 100_000;
 
 /// Whether this module computes `name` (a function name, with or without the `_xlfn.` prefix).
 pub(crate) fn handles(name: &str) -> bool {
     matches!(crate::xlfn::bare(name).to_ascii_uppercase().as_str(), "AGGREGATE" | "DOLLAR")
 }
 
-/// Recomputes the AGGREGATE and DOLLAR cells of `model`, the calculation copy, and leaves it evaluated.
-pub(crate) fn apply(model: &mut Model<'_>) {
-    let targets = targets(model);
+pub(crate) fn has_calls(formula: &str) -> bool {
+    !scan::find(formula).is_empty()
+}
+
+/// Recomputes the special cells and reports whether every call was resolved at a fixed point.
+pub(crate) fn apply(model: &mut Model<'_>) -> bool {
+    apply_in(model, None, None)
+}
+
+pub(crate) fn apply_with_names(model: &mut Model<'_>, names: Option<&crate::names::SpecialNames>) -> bool {
+    apply_in(model, None, names)
+}
+
+pub(crate) fn apply_sheet(model: &mut Model<'_>, sheet: u32) -> bool {
+    apply_in(model, Some(sheet), None)
+}
+
+fn apply_in(model: &mut Model<'_>, sheet: Option<u32>, names: Option<&crate::names::SpecialNames>) -> bool {
+    let (targets, unresolved) = targets(model, sheet, names);
     if targets.is_empty() {
-        return;
+        return !unresolved;
     }
     let extents = extents(model);
     let mut previous: Option<Vec<Vec<Option<Value>>>> = None;
     let mut applied: Vec<Option<String>> = vec![None; targets.len()];
-    for _ in 0..MAX_PASSES {
+    // A chain can need one pass per special cell; cap the cost of cycles.
+    for _ in 0..targets.len().saturating_add(32).min(MAX_PASSES) {
         let values: Vec<Vec<Option<Value>>> = {
             let book = Book::new(&*model, &targets, &extents);
             targets.iter().map(|target| target.evaluate(&book)).collect()
         };
         if previous.as_ref() == Some(&values) {
-            return;
+            let complete = !unresolved && values.iter().flatten().all(|value| value.as_ref().is_some_and(|value| !matches!(value, Value::Error(error) if error == UNKNOWN)));
+            if !complete { record_dependencies(model, &targets, &extents); }
+            return complete;
         }
         for (index, target) in targets.iter().enumerate() {
             let text = target.rewrite(&values[index]);
@@ -56,13 +77,45 @@ pub(crate) fn apply(model: &mut Model<'_>) {
         model.evaluate();
         previous = Some(values);
     }
-    // No fixed point: nothing computed here can be trusted.
+    let values: Vec<_> = {
+        let book = Book::new(&*model, &targets, &extents);
+        targets.iter().map(|target| target.evaluate(&book)).collect()
+    };
+    if previous.as_ref() == Some(&values) {
+        let complete = !unresolved && values.iter().flatten().all(|value| value.as_ref().is_some_and(|value| !matches!(value, Value::Error(error) if error == UNKNOWN)));
+        if !complete { record_dependencies(model, &targets, &extents); }
+        return complete;
+    }
+    // Keep stable cells visible; none of the computed caches are saved without a fixed point.
     for (index, target) in targets.iter().enumerate() {
-        if applied[index].as_deref() != Some(UNKNOWN) {
+        if previous.as_ref().is_some_and(|previous| previous[index] != values[index]) {
             target.set(model, UNKNOWN);
         }
     }
     model.evaluate();
+    record_dependencies(model, &targets, &extents);
+    false
+}
+
+fn record_dependencies(model: &mut Model<'_>, targets: &[Target], extents: &[(i32, i32)]) {
+    let (edges, complete) = {
+        let mut book = Book::new(model, targets, extents);
+        book.reads = Some(RefCell::new(HashSet::new()));
+        let mut edges = Vec::new();
+        let mut total = 0;
+        let mut complete = true;
+        for target in targets {
+            let reads = book.reads.as_ref().unwrap();
+            reads.borrow_mut().clear();
+            target.evaluate(&book);
+            let values: Vec<_> = reads.borrow().iter().copied().collect();
+            total += values.len();
+            if book.overflow.get() || total > MAX_TRACKED_READS { complete = false; break; }
+            edges.push(((target.sheet, target.row, target.column), values));
+        }
+        (edges, complete)
+    };
+    model.set_uncertain_dependencies(edges, complete);
 }
 
 /// A formula cell that contains at least one call.
@@ -157,11 +210,19 @@ fn literal(value: &Value) -> String {
     }
 }
 
-fn targets(model: &Model<'_>) -> Vec<Target> {
+fn targets(model: &Model<'_>, sheet: Option<u32>, names: Option<&crate::names::SpecialNames>) -> (Vec<Target>, bool) {
     let mut found = Vec::new();
+    let mut unresolved = false;
     for pos in model.get_all_cells() {
+        if sheet.is_some_and(|sheet| sheet != pos.index) { continue; }
+        if model.is_cached_formula(pos.index, pos.row, pos.column) { continue; }
         let Ok(Some(formula)) = model.get_cell_formula(pos.index, pos.row, pos.column) else { continue };
         let body = formula.strip_prefix('=').unwrap_or(&formula);
+        let expanded = match names.map(|names| names.expand_cell(body, pos.index, pos.row, pos.column)).transpose() {
+            Ok(expanded) => expanded.flatten(),
+            Err(_) => { unresolved = true; continue; }
+        };
+        let body = expanded.as_deref().unwrap_or(body);
         let calls = scan::find(body);
         if calls.is_empty() {
             continue;
@@ -169,7 +230,7 @@ fn targets(model: &Model<'_>) -> Vec<Target> {
         let Ok(style) = model.get_cell_style_index(pos.index, pos.row, pos.column) else { continue };
         found.push(Target { sheet: pos.index, row: pos.row, column: pos.column, style, body: body.to_owned(), calls });
     }
-    found
+    (found, unresolved)
 }
 
 /// Largest used row and column of each sheet.
@@ -189,6 +250,8 @@ struct Book<'m, 'a> {
     names: Vec<String>,
     extents: Vec<(i32, i32)>,
     bodies: HashMap<(u32, i32, i32), String>,
+    reads: Option<RefCell<HashSet<(u32, i32, i32)>>>,
+    overflow: Cell<bool>,
 }
 
 impl<'m, 'a> Book<'m, 'a> {
@@ -198,6 +261,16 @@ impl<'m, 'a> Book<'m, 'a> {
             names: model.get_worksheets_properties().into_iter().map(|properties| properties.name).collect(),
             extents: extents.to_vec(),
             bodies: targets.iter().map(|target| ((target.sheet, target.row, target.column), target.body.clone())).collect(),
+            reads: None,
+            overflow: Cell::new(false),
+        }
+    }
+
+    fn record_read(&self, cell: (u32, i32, i32)) {
+        if let Some(reads) = &self.reads {
+            let mut reads = reads.borrow_mut();
+            if reads.len() < MAX_TRACKED_READS { reads.insert(cell); }
+            else if !reads.contains(&cell) { self.overflow.set(true); }
         }
     }
 }
@@ -212,6 +285,7 @@ impl Sheets for Book<'_, '_> {
     }
 
     fn value(&self, sheet: u32, row: i32, column: i32) -> Option<Value> {
+        self.record_read((sheet, row, column));
         Some(match self.model.get_cell_value_by_index(sheet, row, column).ok()? {
             CellValue::Number(n) => Value::Number(n),
             CellValue::Boolean(b) => Value::Bool(b),
@@ -227,6 +301,7 @@ impl Sheets for Book<'_, '_> {
     }
 
     fn formula(&self, sheet: u32, row: i32, column: i32) -> Option<String> {
+        self.record_read((sheet, row, column));
         if let Some(body) = self.bodies.get(&(sheet, row, column)) {
             return Some(body.clone());
         }

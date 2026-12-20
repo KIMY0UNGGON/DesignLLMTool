@@ -74,6 +74,7 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("오류 검사...", "Error Checking..."),
     ("오류 추적", "Trace Error"),
     ("순환 참조", "Circular References"),
+    ("순환 참조로 들어갈 수 없습니다", "Cannot enter a circular reference"),
     ("수식 계산", "Evaluate Formula"),
     // The 수식 계산 buttons: English from Microsoft Support (Evaluate a nested formula one step at a time). The first button,
     // 계산, is picked in evaluate.rs (step_button_label), because 계산 is also the ribbon group's key below.

@@ -252,28 +252,29 @@ pub struct Band {
     pub pressed: Color32,
     /// Group labels, split chevrons, and disabled text and icons.
     pub muted: Color32,
-    /// The 1 px line under the band, and the dividers between groups.
+    /// The border of the command strip (its outline and the selected tab's outline), and the dividers between groups.
     pub separator: Color32,
 }
 
-/// Light: neutrals tinted towards the accent's blue, so the band reads against the white title row and the grey board.
+/// Light: a white tab row (the title row's colour), a light grey strip just darker than white, as Word's light ribbon,
+/// and black borders, which separate the strip from the white title row and the grey board.
 pub const BAND_LIGHT: Band = Band {
-    tabs: rgb(0xC7D0E0),
-    strip: rgb(0xD2DCEE),
-    hover: rgb(0xEEF2F9),
-    pressed: rgb(0xB9C6DC),
-    muted: rgb(0x4F5769),
-    separator: rgb(0xB3BDCF),
+    tabs: rgb(0xFFFFFF),
+    strip: rgb(0xF3F3F3),
+    hover: rgb(0xE1E1E1),
+    pressed: rgb(0xD2D2D2),
+    muted: rgb(0x4A4A4A),
+    separator: rgb(0x000000),
 };
 
-/// Dark: the same tint at the dark surfaces' lightness.
+/// Dark: the dark surfaces' tint; the borders are a light grey, as black would not show on the dark strip.
 pub const BAND_DARK: Band = Band {
     tabs: rgb(0x313746),
     strip: rgb(0x3A414F),
     hover: rgb(0x4A5162),
     pressed: rgb(0x262B36),
     muted: rgb(0xC3CAD6),
-    separator: rgb(0x4B5263),
+    separator: rgb(0xAEB5C2),
 };
 
 /// The band tones in effect for this frame.
@@ -724,16 +725,21 @@ mod tests {
 
     #[test]
     fn the_ribbon_band_is_distinct_from_the_title_row_and_the_board_and_is_a_tinted_neutral() {
+        // Light: the strip is a grey just darker than the white title row (Word's light ribbon), drawn with black borders.
+        assert!(lab(BAND_LIGHT.strip)[0] < lab(LIGHT.surface)[0], "the light strip is darker than white");
+        let off_white = delta_e(BAND_LIGHT.strip, LIGHT.surface);
+        assert!((2.0..8.0).contains(&off_white), "the light strip is only slightly darker than white: {off_white:.1}");
+        assert_eq!(BAND_LIGHT.separator, Color32::BLACK, "the light ribbon's borders are black");
+        // Dark: light borders, as black would not show on the dark strip.
+        assert!(lab(BAND_DARK.separator)[0] > lab(BAND_DARK.strip)[0] + 30.0, "the dark ribbon's borders are light");
         for (theme, base, band) in [("light", LIGHT, BAND_LIGHT), ("dark", DARK, BAND_DARK)] {
-            // The title row is `surface`, the board is `board`: the tab row and the strip both stand off from each.
-            for (name, colour) in [("tab row", band.tabs), ("strip", band.strip)] {
-                assert!(delta_e(colour, base.surface) >= 8.0, "{theme} {name} against the title row: {:.1}", delta_e(colour, base.surface));
-                assert!(delta_e(colour, base.board) >= 8.0, "{theme} {name} against the board: {:.1}", delta_e(colour, base.board));
-            }
-            // The selected tab (strip) differs from the tab row, the hover differs from the strip, and the 1 px line shows on the board.
+            // The selected tab (strip) differs from the tab row, the hover differs from the strip, and the borders show on the
+            // strip, the tab row and the board.
             assert!(delta_e(band.strip, band.tabs) >= 3.0, "{theme} strip against the tab row");
             assert!(delta_e(band.hover, band.strip) >= 6.0, "{theme} hover against the strip");
-            assert!(delta_e(band.separator, base.board) >= 8.0, "{theme} separator against the board");
+            for (name, colour) in [("strip", band.strip), ("tab row", band.tabs), ("board", base.board)] {
+                assert!(delta_e(band.separator, colour) >= 30.0, "{theme} border against the {name}");
+            }
             // A tinted neutral, not a stock colour: the channels of each tone lie within 40 of each other (the accent spans 209).
             for colour in [band.tabs, band.strip, band.hover, band.pressed, band.muted, band.separator] {
                 let spread = colour.r().max(colour.g()).max(colour.b()) - colour.r().min(colour.g()).min(colour.b());

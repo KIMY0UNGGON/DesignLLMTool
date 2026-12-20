@@ -1,0 +1,315 @@
+# Known differences of ppt_axes.rs against docs/office/ppt-axes.jsonl (PowerPoint 16.0 build 10417 ko-KR).
+# One key per line. Rewrite with DLT_WRITE_KNOWN=1 after review; see docs/office/ppt-axes.md.
+ppt deck/16x9/duplicate/2 slide 2 notes
+ppt deck/16x9/pdf pdf page 2 text
+ppt deck/4x3/duplicate/2 slide 2 notes
+ppt deck/4x3/pdf pdf page 2 text
+ppt group/flat/0/h leaf A box
+ppt group/flat/0/h leaf B box
+ppt group/flat/0/v leaf A box
+ppt group/flat/0/v leaf B box
+ppt group/flat/30/h leaf A box
+ppt group/flat/30/h leaf A rotation
+ppt group/flat/30/h leaf B box
+ppt group/flat/30/h leaf B rotation
+ppt group/flat/30/none leaf A box
+ppt group/flat/30/none leaf A rotation
+ppt group/flat/30/none leaf B box
+ppt group/flat/30/none leaf B rotation
+ppt group/flat/30/v leaf A box
+ppt group/flat/30/v leaf A rotation
+ppt group/flat/30/v leaf B box
+ppt group/flat/30/v leaf B rotation
+ppt group/flat/90/h leaf A box
+ppt group/flat/90/h leaf A rotation
+ppt group/flat/90/h leaf B box
+ppt group/flat/90/h leaf B rotation
+ppt group/flat/90/none leaf A box
+ppt group/flat/90/none leaf A rotation
+ppt group/flat/90/none leaf B box
+ppt group/flat/90/none leaf B rotation
+ppt group/flat/90/v leaf A box
+ppt group/flat/90/v leaf A rotation
+ppt group/flat/90/v leaf B box
+ppt group/flat/90/v leaf B rotation
+ppt group/nested/0/h leaf A box
+ppt group/nested/0/h leaf B box
+ppt group/nested/0/h leaf C box
+ppt group/nested/0/v leaf A box
+ppt group/nested/0/v leaf B box
+ppt group/nested/0/v leaf C box
+ppt group/nested/30/h leaf A box
+ppt group/nested/30/h leaf A rotation
+ppt group/nested/30/h leaf B box
+ppt group/nested/30/h leaf B rotation
+ppt group/nested/30/h leaf C box
+ppt group/nested/30/h leaf C rotation
+ppt group/nested/30/none leaf A box
+ppt group/nested/30/none leaf A rotation
+ppt group/nested/30/none leaf B box
+ppt group/nested/30/none leaf B rotation
+ppt group/nested/30/none leaf C box
+ppt group/nested/30/none leaf C rotation
+ppt group/nested/30/v leaf A box
+ppt group/nested/30/v leaf A rotation
+ppt group/nested/30/v leaf B box
+ppt group/nested/30/v leaf B rotation
+ppt group/nested/30/v leaf C box
+ppt group/nested/30/v leaf C rotation
+ppt group/nested/90/h leaf A box
+ppt group/nested/90/h leaf A rotation
+ppt group/nested/90/h leaf B box
+ppt group/nested/90/h leaf B rotation
+ppt group/nested/90/h leaf C box
+ppt group/nested/90/h leaf C rotation
+ppt group/nested/90/none leaf A box
+ppt group/nested/90/none leaf A rotation
+ppt group/nested/90/none leaf B box
+ppt group/nested/90/none leaf B rotation
+ppt group/nested/90/none leaf C box
+ppt group/nested/90/none leaf C rotation
+ppt group/nested/90/v leaf A box
+ppt group/nested/90/v leaf A rotation
+ppt group/nested/90/v leaf B box
+ppt group/nested/90/v leaf B rotation
+ppt group/nested/90/v leaf C box
+ppt group/nested/90/v leaf C rotation
+ppt layout/16x9/1-2/all placeholders
+ppt layout/16x9/1-2/title placeholders
+ppt layout/16x9/1-3/all placeholders
+ppt layout/16x9/1-3/title placeholders
+ppt layout/16x9/1-4/all placeholders
+ppt layout/16x9/1-4/title placeholders
+ppt layout/16x9/1-5/all placeholders
+ppt layout/16x9/1-5/title placeholders
+ppt layout/16x9/1-6/all placeholders
+ppt layout/16x9/1-6/title placeholders
+ppt layout/16x9/1-7/all placeholders
+ppt layout/16x9/1-7/title placeholders
+ppt layout/16x9/1-8/all placeholders
+ppt layout/16x9/1-8/title placeholders
+ppt layout/16x9/1-9/all placeholders
+ppt layout/16x9/1-9/title placeholders
+ppt layout/16x9/2-1/all placeholders
+ppt layout/16x9/2-1/title placeholders
+ppt layout/16x9/2-3/all placeholders
+ppt layout/16x9/2-3/title placeholders
+ppt layout/16x9/2-4/all placeholders
+ppt layout/16x9/2-4/title placeholders
+ppt layout/16x9/2-5/all placeholders
+ppt layout/16x9/2-5/title placeholders
+ppt layout/16x9/2-6/all placeholders
+ppt layout/16x9/2-6/title placeholders
+ppt layout/16x9/2-7/all placeholders
+ppt layout/16x9/2-7/title placeholders
+ppt layout/16x9/2-8/all placeholders
+ppt layout/16x9/2-8/title placeholders
+ppt layout/16x9/2-9/all placeholders
+ppt layout/16x9/2-9/title placeholders
+ppt layout/16x9/4-1/all placeholders
+ppt layout/16x9/4-1/title placeholders
+ppt layout/16x9/4-2/all placeholders
+ppt layout/16x9/4-2/title placeholders
+ppt layout/16x9/4-3/all placeholders
+ppt layout/16x9/4-3/title placeholders
+ppt layout/16x9/4-5/all placeholders
+ppt layout/16x9/4-5/all text -/2
+ppt layout/16x9/4-5/title placeholders
+ppt layout/16x9/4-6/all placeholders
+ppt layout/16x9/4-6/title placeholders
+ppt layout/16x9/4-7/all placeholders
+ppt layout/16x9/4-7/title placeholders
+ppt layout/16x9/4-8/all placeholders
+ppt layout/16x9/4-8/title placeholders
+ppt layout/16x9/4-9/all placeholders
+ppt layout/16x9/4-9/title placeholders
+ppt layout/16x9/6-1/all placeholders
+ppt layout/16x9/6-1/title placeholders
+ppt layout/16x9/6-2/all placeholders
+ppt layout/16x9/6-2/title placeholders
+ppt layout/16x9/6-3/all placeholders
+ppt layout/16x9/6-3/title placeholders
+ppt layout/16x9/6-4/all placeholders
+ppt layout/16x9/6-4/title placeholders
+ppt layout/16x9/6-5/all placeholders
+ppt layout/16x9/6-5/title placeholders
+ppt layout/16x9/6-7/all placeholders
+ppt layout/16x9/6-7/title placeholders
+ppt layout/16x9/6-8/all placeholders
+ppt layout/16x9/6-8/title placeholders
+ppt layout/16x9/6-9/all placeholders
+ppt layout/16x9/6-9/title placeholders
+ppt layout/4x3/1-2/all placeholders
+ppt layout/4x3/1-3/all placeholders
+ppt layout/4x3/1-4/all placeholders
+ppt layout/4x3/1-5/all placeholders
+ppt layout/4x3/1-6/all placeholders
+ppt layout/4x3/1-7/all placeholders
+ppt layout/4x3/1-8/all placeholders
+ppt layout/4x3/1-9/all placeholders
+ppt layout/4x3/2-1/all placeholders
+ppt layout/4x3/2-3/all placeholders
+ppt layout/4x3/2-4/all placeholders
+ppt layout/4x3/2-5/all placeholders
+ppt layout/4x3/2-6/all placeholders
+ppt layout/4x3/2-7/all placeholders
+ppt layout/4x3/2-8/all placeholders
+ppt layout/4x3/2-9/all placeholders
+ppt layout/4x3/4-1/all placeholders
+ppt layout/4x3/4-2/all placeholders
+ppt layout/4x3/4-3/all placeholders
+ppt layout/4x3/4-5/all placeholders
+ppt layout/4x3/4-5/all text -/2
+ppt layout/4x3/4-6/all placeholders
+ppt layout/4x3/4-7/all placeholders
+ppt layout/4x3/4-8/all placeholders
+ppt layout/4x3/4-9/all placeholders
+ppt layout/4x3/6-1/all placeholders
+ppt layout/4x3/6-2/all placeholders
+ppt layout/4x3/6-3/all placeholders
+ppt layout/4x3/6-4/all placeholders
+ppt layout/4x3/6-5/all placeholders
+ppt layout/4x3/6-7/all placeholders
+ppt layout/4x3/6-8/all placeholders
+ppt layout/4x3/6-9/all placeholders
+ppt table/3x3/delete_col/1 refused
+ppt table/3x3/delete_row/1 refused
+ppt table/3x3/insert_col/1 refused
+ppt table/3x3/insert_row/1 refused
+ppt table/3x3/merge-split/1-1-2x2 row heights
+ppt table/3x3/merge-split/1-1-2x2 shape
+ppt table/4x4/delete_col/1 refused
+ppt table/4x4/delete_row/1 refused
+ppt table/4x4/insert_col/1 refused
+ppt table/4x4/insert_row/1 refused
+ppt table/4x4/merge-split/1-1-2x2 row heights
+ppt table/4x4/merge-split/1-1-2x2 shape
+ppt text/edit/placeholder/shape/korean/18/long xfrm
+ppt text/edit/placeholder/shape/korean/18/paras xfrm
+ppt text/edit/placeholder/shape/korean/32/long xfrm
+ppt text/edit/placeholder/shape/korean/32/paras xfrm
+ppt text/edit/placeholder/shape/latin/18/long xfrm
+ppt text/edit/placeholder/shape/latin/18/paras xfrm
+ppt text/edit/placeholder/shape/latin/32/long xfrm
+ppt text/edit/placeholder/shape/latin/32/paras xfrm
+ppt text/edit/textbox/none/korean/18/paras edit height
+ppt text/edit/textbox/none/korean/18/paras edit lines
+ppt text/edit/textbox/none/korean/18/paras open height
+ppt text/edit/textbox/none/korean/18/paras open lines
+ppt text/edit/textbox/none/korean/18/paras runs
+ppt text/edit/textbox/none/latin/18/paras runs
+ppt text/edit/textbox/shape/korean/18/long xfrm
+ppt text/edit/textbox/shape/korean/18/paras edit height
+ppt text/edit/textbox/shape/korean/18/paras edit lines
+ppt text/edit/textbox/shape/korean/18/paras open height
+ppt text/edit/textbox/shape/korean/18/paras open lines
+ppt text/edit/textbox/shape/korean/18/paras runs
+ppt text/edit/textbox/shape/korean/18/paras xfrm
+ppt text/edit/textbox/shape/korean/32/long xfrm
+ppt text/edit/textbox/shape/korean/32/paras xfrm
+ppt text/edit/textbox/shape/latin/18/long xfrm
+ppt text/edit/textbox/shape/latin/18/paras runs
+ppt text/edit/textbox/shape/latin/18/paras xfrm
+ppt text/edit/textbox/shape/latin/32/long xfrm
+ppt text/edit/textbox/shape/latin/32/paras xfrm
+ppt text/edit/textbox/shape/latin/32/short xfrm
+ppt text/para/placeholder/korean/exact30 open height
+ppt text/para/placeholder/korean/spacing150 open height
+ppt text/para/placeholder/latin/exact30 open height
+ppt text/para/placeholder/latin/spacing150 open height
+ppt text/para/textbox/korean/before_after open height
+ppt text/para/textbox/korean/before_after open lines
+ppt text/para/textbox/korean/exact30 open height
+ppt text/para/textbox/korean/exact30 open lines
+ppt text/para/textbox/korean/levels open height
+ppt text/para/textbox/korean/levels open lines
+ppt text/para/textbox/korean/spacing150 open height
+ppt text/para/textbox/korean/spacing150 open lines
+ppt text/para/textbox/latin/exact30 open height
+ppt text/para/textbox/latin/spacing150 open height
+ppt text/shrink/placeholder/korean/18/62500-20000 open height
+ppt text/shrink/placeholder/korean/18/62500-20000 open lines
+ppt text/shrink/placeholder/korean/18/85000-10000 open height
+ppt text/shrink/placeholder/korean/18/85000-10000 open lines
+ppt text/shrink/placeholder/korean/32/62500-20000 open height
+ppt text/shrink/placeholder/korean/32/62500-20000 open lines
+ppt text/shrink/placeholder/korean/32/85000-10000 open height
+ppt text/shrink/placeholder/korean/32/85000-10000 open lines
+ppt text/shrink/placeholder/latin/18/62500-20000 open height
+ppt text/shrink/placeholder/latin/18/62500-20000 open lines
+ppt text/shrink/placeholder/latin/18/85000-10000 open height
+ppt text/shrink/placeholder/latin/18/85000-10000 open lines
+ppt text/shrink/placeholder/latin/32/62500-20000 open height
+ppt text/shrink/placeholder/latin/32/62500-20000 open lines
+ppt text/shrink/placeholder/latin/32/85000-10000 open height
+ppt text/shrink/placeholder/latin/32/85000-10000 open lines
+ppt text/shrink/textbox/korean/18/62500-20000 open height
+ppt text/shrink/textbox/korean/18/62500-20000 open lines
+ppt text/shrink/textbox/korean/18/85000-10000 open height
+ppt text/shrink/textbox/korean/18/85000-10000 open lines
+ppt text/shrink/textbox/korean/32/62500-20000 open height
+ppt text/shrink/textbox/korean/32/62500-20000 open lines
+ppt text/shrink/textbox/korean/32/85000-10000 open height
+ppt text/shrink/textbox/korean/32/85000-10000 open lines
+ppt text/shrink/textbox/latin/18/62500-20000 open height
+ppt text/shrink/textbox/latin/18/62500-20000 open lines
+ppt text/shrink/textbox/latin/18/85000-10000 open height
+ppt text/shrink/textbox/latin/18/85000-10000 open lines
+ppt text/shrink/textbox/latin/32/62500-20000 open height
+ppt text/shrink/textbox/latin/32/62500-20000 open lines
+ppt text/shrink/textbox/latin/32/85000-10000 open height
+ppt text/shrink/textbox/latin/32/85000-10000 open lines
+reopen layout/16x9/1-6/all box P2 텍스트
+reopen layout/16x9/1-7/all box P1 텍스트
+reopen layout/16x9/1-7/all box P2 텍스트
+reopen layout/16x9/1-7/title box P1 텍스트
+reopen layout/16x9/1-9/all box P2 텍스트
+reopen layout/16x9/1-9/all slide 0 texts
+reopen layout/16x9/2-5/all box P2 텍스트
+reopen layout/16x9/2-6/all box P2 텍스트
+reopen layout/16x9/2-7/all box P1 텍스트
+reopen layout/16x9/2-7/all box P2 텍스트
+reopen layout/16x9/2-7/title box P1 텍스트
+reopen layout/16x9/2-9/all box P2 텍스트
+reopen layout/16x9/2-9/all slide 0 texts
+reopen layout/16x9/4-1/all box P3 텍스트
+reopen layout/16x9/4-2/all box P3 텍스트
+reopen layout/16x9/4-3/all box P3 텍스트
+reopen layout/16x9/4-5/all box P2 텍스트
+reopen layout/16x9/4-5/all box P3 텍스트
+reopen layout/16x9/4-6/all box P2 텍스트
+reopen layout/16x9/4-6/all box P3 텍스트
+reopen layout/16x9/4-7/all box P1 텍스트
+reopen layout/16x9/4-7/all box P2 텍스트
+reopen layout/16x9/4-7/all box P3 텍스트
+reopen layout/16x9/4-7/title box P1 텍스트
+reopen layout/16x9/4-9/all box P2 텍스트
+reopen layout/16x9/4-9/all box P3 텍스트
+reopen layout/16x9/4-9/all slide 0 texts
+reopen layout/16x9/6-7/all box P1 텍스트
+reopen layout/16x9/6-7/title box P1 텍스트
+reopen layout/4x3/1-6/all box P2 텍스트
+reopen layout/4x3/1-7/all box P1 텍스트
+reopen layout/4x3/1-7/all box P2 텍스트
+reopen layout/4x3/1-9/all box P2 텍스트
+reopen layout/4x3/1-9/all slide 0 texts
+reopen layout/4x3/2-5/all box P2 텍스트
+reopen layout/4x3/2-6/all box P2 텍스트
+reopen layout/4x3/2-7/all box P1 텍스트
+reopen layout/4x3/2-7/all box P2 텍스트
+reopen layout/4x3/2-9/all box P2 텍스트
+reopen layout/4x3/2-9/all slide 0 texts
+reopen layout/4x3/4-1/all box P3 텍스트
+reopen layout/4x3/4-2/all box P3 텍스트
+reopen layout/4x3/4-3/all box P3 텍스트
+reopen layout/4x3/4-5/all box P2 텍스트
+reopen layout/4x3/4-5/all box P3 텍스트
+reopen layout/4x3/4-6/all box P2 텍스트
+reopen layout/4x3/4-6/all box P3 텍스트
+reopen layout/4x3/4-7/all box P1 텍스트
+reopen layout/4x3/4-7/all box P2 텍스트
+reopen layout/4x3/4-7/all box P3 텍스트
+reopen layout/4x3/4-9/all box P2 텍스트
+reopen layout/4x3/4-9/all box P3 텍스트
+reopen layout/4x3/4-9/all slide 0 texts
+reopen layout/4x3/6-7/all box P1 텍스트

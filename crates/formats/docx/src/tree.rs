@@ -124,6 +124,196 @@ pub fn malformed(message: impl Into<String>) -> DltError {
     DltError::new(ErrorCode::InvalidArgument, message.into())
 }
 
+/// A [`malformed`] XML error of opening, named by its part (record 401): the first part of the package, the main document
+/// part first, that [`Tree::parse`] refuses with the same message. Word 16 refuses a package whose main document part is not
+/// well-formed, also when asked to repair it, and opens one with another such part (styles, settings, theme) only by repairing
+/// it (tests/word-oracle/malformed_part_cases.py). Any other error, or one that no part reproduces, comes back unchanged.
+pub(crate) fn name_malformed_part(error: DltError, package_bytes: &[u8]) -> DltError {
+    let Some(detail) = error.message.strip_prefix("malformed XML: ") else { return error };
+    let Ok(package) = designllm_package::Package::open(package_bytes) else { return error };
+    let main = crate::write::main_document_part(&package).ok();
+    let mut names = package.names();
+    names.sort_by_key(|name| Some(name) != main.as_ref());
+    for name in names {
+        let Ok(bytes) = package.part(&name) else { continue };
+        if !matches!(Tree::parse(bytes), Err(e) if e.message == error.message) {
+            continue;
+        }
+        let word = if Some(&name) == main.as_ref() {
+            "Word does not open it either, even when asked to repair it"
+        } else {
+            "Word opens it only by repairing it"
+        };
+        let message = format!("the document cannot be opened: its part {name} is not well-formed XML ({detail}); {word}");
+        return designllm_package::package::error(ErrorCode::InvalidArgument, designllm_package::package::DIAG_MALFORMED, message);
+    }
+    error
+}
+
+/// A part that is not well-formed XML read as Word 16 repairs it (OpenAndRepair, record 403; malformed_part_cases.py `kept`): an
+/// attribute written twice keeps its first value, and at any other error the part ends before the tag in error with its open elements
+/// closed, so everything well-formed before it is kept. `None` when nothing is left (an error in the root's start tag) or the part is
+/// well-formed already.
+pub(crate) fn repaired(bytes: &[u8]) -> Option<Vec<u8>> {
+    use std::hash::{Hash, Hasher};
+    // Every reader opens the package again; a part found well-formed once is not parsed again (keyed by a hash of its bytes).
+    static WELL_FORMED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let key = hasher.finish();
+    if WELL_FORMED.lock().ok().is_some_and(|set| set.as_ref().is_some_and(|set| set.contains(&key))) {
+        return None;
+    }
+    let (text, _) = bx::text_and_offset(bytes).ok()?;
+    if Document::parse(text).is_ok() {
+        if let Ok(mut set) = WELL_FORMED.lock() {
+            let set = set.get_or_insert_with(Default::default);
+            if set.len() > 4096 {
+                set.clear();
+            }
+            set.insert(key);
+        }
+        return None;
+    }
+    let mut text = text.to_string();
+    for _ in 0..64 {
+        let error = match Document::parse(&text) {
+            Ok(_) => return Some(text.into_bytes()),
+            Err(e) => e,
+        };
+        let at = byte_offset(&text, error.pos());
+        let tag_start = text[..(at + 1).min(text.len())].rfind('<')?;
+        match error {
+            roxmltree::Error::DuplicatedAttribute(..) | roxmltree::Error::DuplicatedNamespace(..) => {
+                let end = tag_start + tag_end(&text[tag_start..])?;
+                let tag = without_repeated_attributes(&text[tag_start..end]);
+                if tag == text[tag_start..end] {
+                    return None;
+                }
+                text.replace_range(tag_start..end, &tag);
+            }
+            _ => {
+                let mut prefix = text[..tag_start].to_string();
+                let open = open_elements(&prefix);
+                if open.is_empty() {
+                    return None;
+                }
+                for name in open.iter().rev() {
+                    prefix.push_str(&format!("</{name}>"));
+                }
+                if prefix == text {
+                    return None;
+                }
+                text = prefix;
+            }
+        }
+    }
+    None
+}
+
+/// The byte offset of a roxmltree position (1-based row and column in characters).
+fn byte_offset(text: &str, pos: roxmltree::TextPos) -> usize {
+    let mut offset = 0;
+    for (row, line) in text.split_inclusive('\n').enumerate() {
+        if row + 1 == pos.row as usize {
+            return offset + line.char_indices().nth((pos.col as usize).saturating_sub(1)).map(|(i, _)| i).unwrap_or(line.len());
+        }
+        offset += line.len();
+    }
+    text.len()
+}
+
+/// The length of the tag that starts `text` (through its `>`), quotes respected.
+fn tag_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(q), _) if c == q => quote = None,
+            (None, '>') => return Some(i + 1),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A start tag with each attribute name kept at its first occurrence.
+fn without_repeated_attributes(tag: &str) -> String {
+    let mut out = String::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let bytes: Vec<char> = tag.chars().collect();
+    let mut i = 0;
+    // The element name.
+    while i < bytes.len() && !bytes[i].is_whitespace() && bytes[i] != '>' && !(bytes[i] == '/' && i > 1) {
+        out.push(bytes[i]);
+        i += 1;
+    }
+    while i < bytes.len() {
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len() && bytes[i] != '=' && !bytes[i].is_whitespace() && bytes[i] != '>' && bytes[i] != '/' {
+            i += 1;
+        }
+        let name: String = bytes[name_start..i].iter().collect();
+        if name.is_empty() {
+            out.extend(&bytes[ws_start..]);
+            break;
+        }
+        while i < bytes.len() && (bytes[i].is_whitespace() || bytes[i] == '=') {
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == '"' || bytes[i] == '\'') {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() && bytes[i] != q {
+                i += 1;
+            }
+            i += 1;
+        }
+        if seen.insert(name) {
+            out.extend(&bytes[ws_start..i.min(bytes.len())]);
+        }
+    }
+    out
+}
+
+/// The names of the elements open at the end of `prefix` (start tags without their end tag), outermost first.
+fn open_elements(prefix: &str) -> Vec<String> {
+    let mut open: Vec<String> = Vec::new();
+    let mut rest = prefix;
+    while let Some(lt) = rest.find('<') {
+        rest = &rest[lt..];
+        let skip = |end: &str, r: &str| r.find(end).map(|i| i + end.len()).unwrap_or(r.len());
+        let n = if rest.starts_with("<?") {
+            skip("?>", rest)
+        } else if rest.starts_with("<!--") {
+            skip("-->", rest)
+        } else if rest.starts_with("<![CDATA[") {
+            skip("]]>", rest)
+        } else if rest.starts_with("<!") {
+            skip(">", rest)
+        } else {
+            let Some(end) = tag_end(rest) else { break };
+            let tag = &rest[..end];
+            if let Some(name) = tag.strip_prefix("</") {
+                let name = name.trim_end_matches('>').trim();
+                if let Some(k) = open.iter().rposition(|o| o == name) {
+                    open.truncate(k);
+                }
+            } else if !tag.ends_with("/>") {
+                let name: String = tag[1..].chars().take_while(|c| !c.is_whitespace() && *c != '>' && *c != '/').collect();
+                open.push(name);
+            }
+            end
+        };
+        rest = &rest[n.min(rest.len())..];
+    }
+    open
+}
+
 /// SHA-256 hex of the bytes of an element.
 pub fn span_sha(bytes: &[u8], range: &Range<usize>) -> String {
     sha256(&bytes[range.clone()])
@@ -349,6 +539,105 @@ pub fn qname_at(bytes: &[u8], start: usize) -> DltResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blank package with `part` replaced by `xml`.
+    fn package_with_part(part: &str, xml: &str) -> Vec<u8> {
+        let mut package = designllm_package::Package::open(&crate::template::blank_package(None, "Test").unwrap()).unwrap();
+        package.set_part(part, xml.as_bytes().to_vec()).unwrap();
+        package.encode().unwrap()
+    }
+
+    /// The error of opening `bytes` as the application does, and its diagnostic codes.
+    fn open_error(bytes: &[u8]) -> (String, Vec<String>) {
+        use designllm_contracts::{ArtifactKind, AssetStore, EngineAdapter, EngineContext, OpenInput};
+        let product = crate::word_axes::Product::new();
+        let assets = crate::word_axes::Assets::default();
+        let asset = assets.put(bytes, crate::template::DOCX_MIME).unwrap();
+        let ctx = EngineContext { assets: &assets, renderer: &product.renderer };
+        let input = OpenInput { kind: ArtifactKind::Docx, title: "t".into(), asset };
+        let error = crate::engine::DocxEngine.open(&input, &ctx).expect_err("a malformed part refuses the open");
+        (error.message, error.diagnostics.into_iter().map(|d| d.code).collect())
+    }
+
+    /// The corpus files `lo_core__tdf165348_broken_package` (`w:val` twice) and `lo_import__math-malformed_xml` (`<m:t>` closed
+    /// by `</m:sPre>`): Word 16 refuses both, with and without OpenAndRepair. A malformed styles part Word opens only by
+    /// repairing it (tests/word-oracle/malformed_part_cases.py `word_styles__end`). Record 401.
+    #[test]
+    fn a_part_that_is_not_well_formed_refuses_the_open_with_its_name_and_what_word_does() {
+        let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let dup = format!(r#"<w:document {w}><w:body><w:p><w:pPr><w:jc w:val="center" w:val="center"/></w:pPr></w:p></w:body></w:document>"#);
+        let (message, codes) = open_error(&package_with_part("word/document.xml", &dup));
+        assert_eq!(
+            message,
+            "the document cannot be opened: its part word/document.xml is not well-formed XML (attribute 'val' at 1:125 is already defined); Word does not open it either, even when asked to repair it"
+        );
+        assert_eq!(codes, ["PACKAGE_MALFORMED"]);
+
+        let math = format!(
+            r#"<w:document {w}><w:body><w:p><m:oMath xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"><m:r><m:t>a</m:sPre></m:r></m:oMath></w:p></w:body></w:document>"#
+        );
+        let (message, _) = open_error(&package_with_part("word/document.xml", &math));
+        assert!(message.starts_with("the document cannot be opened: its part word/document.xml is not well-formed XML (expected 'm:t' tag, not 'm:sPre'"), "{message}");
+
+        let styles = format!(r#"<w:styles {w}><w:style w:type="paragraph" w:styleId="Normal"/></w:stylesX>"#);
+        let (message, codes) = open_error(&package_with_part("word/styles.xml", &styles));
+        assert!(message.starts_with("the document cannot be opened: its part word/styles.xml is not well-formed XML ("), "{message}");
+        assert!(message.ends_with("; Word opens it only by repairing it"), "{message}");
+        assert_eq!(codes, ["PACKAGE_MALFORMED"]);
+    }
+
+    #[test]
+    fn a_part_that_is_not_well_formed_is_repaired_keeping_what_comes_before_the_error() {
+        let end = r#"<?xml version="1.0"?><a:x xmlns:a="u"><a:p n="1"><a:t>one</a:t></a:p><a:p><a:t>two</a:t></a:p></a:xX>"#;
+        let fixed = String::from_utf8(repaired(end.as_bytes()).unwrap()).unwrap();
+        assert_eq!(fixed, r#"<?xml version="1.0"?><a:x xmlns:a="u"><a:p n="1"><a:t>one</a:t></a:p><a:p><a:t>two</a:t></a:p></a:x>"#);
+        let cut = r#"<a:x xmlns:a="u"><a:p><a:t>one</a:t></a:p><a:p><a:t>two</a:q></a:p></a:x>"#;
+        let fixed = String::from_utf8(repaired(cut.as_bytes()).unwrap()).unwrap();
+        assert_eq!(fixed, r#"<a:x xmlns:a="u"><a:p><a:t>one</a:t></a:p><a:p><a:t>two</a:t></a:p></a:x>"#);
+        let dup = r#"<a:x xmlns:a="u" xmlns:a="u"><a:p v="1" v="2"/></a:x>"#;
+        let fixed = String::from_utf8(repaired(dup.as_bytes()).unwrap()).unwrap();
+        assert_eq!(fixed, r#"<a:x xmlns:a="u"><a:p v="1"/></a:x>"#);
+        assert_eq!(repaired(b"<a/>"), None);
+    }
+
+    /// malformed_part_cases.py `kept`: Word 16 opens a package whose numbering part's root end tag is misspelt, or whose footnotes part's
+    /// end tag is, only by repairing it, and keeps the list ("1.") and the note ("Note text"). The product opened such a package but
+    /// its layout failed with `malformed XML` (record 403).
+    #[test]
+    fn a_numbering_or_footnotes_part_that_is_not_well_formed_is_read_as_word_repairs_it() {
+        use crate::composer_clip_tests::{package_with_parts, Part};
+        use designllm_contracts::Primitive;
+        let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+        let document = format!(
+            r#"<w:document {w}><w:body><w:p><w:r><w:t>Body one</w:t></w:r><w:r><w:rPr><w:vertAlign w:val="superscript"/></w:rPr><w:footnoteReference w:id="1"/></w:r></w:p><w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Body three</w:t></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr></w:body></w:document>"#
+        );
+        let numbering = format!(
+            r#"<w:numbering {w}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numberingX>"#
+        );
+        let footnotes = format!(
+            r#"<w:footnotes {w}><w:footnote w:type="separator" w:id="-1"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type="continuationSeparator" w:id="0"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space="preserve"> Note text</w:t></w:r></w:p></w:footnote></w:footnotesX>"#
+        );
+        let ct = |t: &str| format!("application/vnd.openxmlformats-officedocument.wordprocessingml.{t}+xml");
+        let parts = [
+            Part { name: "word/numbering.xml", content_type: ct("numbering"), rel_type: "numbering", rel_id: "rIdNum", xml: numbering },
+            Part { name: "word/footnotes.xml", content_type: ct("footnotes"), rel_type: "footnotes", rel_id: "rIdFn", xml: footnotes },
+        ];
+        let bytes = package_with_parts(&crate::template::blank_package(None, "Test").unwrap(), &document, &parts, None);
+        let product = crate::word_axes::Product::new();
+        let assets = crate::word_axes::Assets::default();
+        let artifact = product.open(&bytes, &assets).unwrap();
+        let repaired: Vec<&str> = artifact.diagnostics.iter().filter(|d| d.code == crate::diag::PART_REPAIRED).map(|d| d.message.as_str()).collect();
+        assert_eq!(repaired.len(), 2, "{repaired:?}");
+        let scene = product.layout(&artifact, &assets).expect("the repaired parts lay out");
+        let texts: Vec<String> = scene.pages[0].primitives.iter().filter_map(|p| if let Primitive::Text { text, .. } = p { Some(text.clone()) } else { None }).collect();
+        assert!(texts.iter().any(|t| t == "1."), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("Note text")), "{texts:?}");
+        let saved = product.save(&artifact, &assets).expect("an unchanged save");
+        let package = designllm_package::Package::open(&saved).unwrap();
+        for part in ["word/numbering.xml", "word/footnotes.xml"] {
+            assert!(Tree::parse(package.part(part).unwrap()).is_ok(), "{part} is written repaired");
+        }
+    }
 
     #[test]
     fn element_range_starts_at_the_tag_and_includes_the_end_tag() {

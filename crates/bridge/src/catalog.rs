@@ -141,6 +141,12 @@ fn compact_change_definitions(schema: &mut Value, collapse_office: bool) {
     fn walk(value: &mut Value) {
         match value {
             Value::Object(map) => {
+                // A string enum already constrains the type, including every office action tag.
+                if map.get("type").and_then(Value::as_str) == Some("string")
+                    && map.get("enum").and_then(Value::as_array).is_some_and(|items| !items.is_empty() && items.iter().all(Value::is_string))
+                {
+                    map.remove("type");
+                }
                 if map.get("additionalProperties") == Some(&Value::Bool(false)) {
                     map.remove("additionalProperties");
                 }
@@ -1179,7 +1185,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("history_undo", "history.undo", "Undo", "Reverts the last committed transaction of the artifact.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_history),
         t("history_redo", "history.redo", "Redo", "Re-applies the transaction most recently undone.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_history),
         t("history_undo_change", "history.undo_change", "Undo change", "Takes back one committed change batch, named by change_id (the request_id of that change), even when later changes exist, if no later change still in effect changed the same ids. Repeating the same request_id returns the stored receipt.", CHANGE_NOT_IDEMPOTENT, Post::None, schema_history_undo_change),
-        t("render_get", "render.get", "Render page", "Renders one page of an artifact at the given revision. The PNG preview is returned as image content. WebCode, XLSX and XLSM have no pages and are refused with UNSUPPORTED_OPERATION.", READ, Post::RenderPreview, schema_render_request),
+        t("render_get", "render.get", "Render page", "Renders one page of an artifact at the given revision. The PNG preview is returned as image content. XLSX and XLSM use print layout. Empty workbooks and WebCode return UNSUPPORTED_OPERATION.", READ, Post::RenderPreview, schema_render_request),
         t("render_hit_test", "render.hit_test", "Hit test", "Maps a point in a render snapshot to a node and a text position.", READ, Post::None, schema_render_query),
         t("render_caret_rect", "render.caret_rect", "Caret rectangle", "Returns the caret rectangle for a text position in a render snapshot.", READ, Post::None, schema_render_query),
         t("render_selection_rects", "render.selection_rects", "Selection rectangles", "Returns the rectangles covering a text range in a render snapshot.", READ, Post::None, schema_render_query),
@@ -1970,7 +1976,10 @@ mod tests {
     /// Bug 19, fix 2: all 58 tools with `background` in a JSON-RPC reply (86,423 measured), `changes_apply` (22,133) and the
     /// `operation_schema(["edit_office_object"])` answer (33,980), each with ~2 %.
     const TOTAL_CAP: usize = 88_000;
-    const APPLY_CAP: usize = 22_600;
+    /// Record 364 adds `StylePatch.east_asia_family` (Word's East Asian font slot): 22,608 measured.
+    /// Record 395 adds `copy_text`: 22,705 measured. Record 431 adds `insert_bookmark` and `insert_cross_reference`: 22,765.
+    /// Records 433–437 add `insert_text_box`, `set_watermark`, `set_page_color` and `set_page_borders`: 22,852.
+    const APPLY_CAP: usize = 22_950;
     const OFFICE_CAP: usize = 34_700;
 
     #[test]

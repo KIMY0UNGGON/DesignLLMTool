@@ -36,6 +36,7 @@ const SCALES: [(&str, &[&str]); 4] = [
 ];
 /// The icon sets the dialog offers: the Excel 2007 sets, then the three Excel 2010 sets (written as x14 entries).
 pub const ICON_SETS: [&str; 7] = ["3TrafficLights1", "3Arrows", "3Symbols2", "3Flags", "3Stars", "3Triangles", "5Boxes"];
+const ICON_LABELS: [&str; 7] = ["3색 원", "화살표 3개", "기호 3개", "깃발 3개", "별 3개", "삼각형 3개", "상자 5개"];
 const DEFAULT_BAR: &str = "#638EC6";
 
 /// The axis positions of a data bar, in the order the dialog lists them (Automatic, Cell midpoint, None).
@@ -66,6 +67,21 @@ impl BarStyle {
         Self {
             gradient: true, border: false, border_color: DEFAULT_BAR.into(), axis: 2, axis_color: "#000000".into(),
             negative_fill: false, negative_fill_color: "#FF0000".into(), negative_border: false, negative_border_color: "#FF0000".into(),
+            touched: false,
+        }
+    }
+
+    fn from_options(options: &WorkbookDataBarOptions) -> Self {
+        Self {
+            gradient: options.gradient,
+            border: options.border_color.is_some(),
+            border_color: options.border_color.clone().unwrap_or_else(|| DEFAULT_BAR.into()),
+            axis: BAR_AXES.iter().position(|(_, axis)| *axis == options.axis).unwrap_or(2),
+            axis_color: options.axis_color.clone().unwrap_or_else(|| "#000000".into()),
+            negative_fill: options.negative_fill_color.is_some(),
+            negative_fill_color: options.negative_fill_color.clone().unwrap_or_else(|| "#FF0000".into()),
+            negative_border: options.negative_border_color.is_some(),
+            negative_border_color: options.negative_border_color.clone().unwrap_or_else(|| "#FF0000".into()),
             touched: false,
         }
     }
@@ -217,10 +233,11 @@ impl CfDraft {
                 draft.kind = 7;
                 draft.scale = SCALES.iter().position(|(_, c)| c.len() == colors.len() && c.first().copied() == colors.first().map(String::as_str)).unwrap_or(0);
             }
-            WorkbookCfKind::DataBar { color, show_value, .. } => {
+            WorkbookCfKind::DataBar { color, show_value, options, .. } => {
                 draft.kind = 8;
                 draft.bar_color = color.clone();
                 draft.show_value = *show_value;
+                if let Some(options) = options { draft.bar = BarStyle::from_options(options); }
             }
             WorkbookCfKind::IconSet { set, show_value, .. } => {
                 draft.kind = 9;
@@ -269,6 +286,7 @@ impl CfDraft {
                     max: WorkbookCfPoint { kind: "max".into(), value: String::new() },
                     color: self.bar_color.clone(),
                     show_value: self.show_value,
+                    options: None,
                 }
             }
             _ => WorkbookCfKind::IconSet {
@@ -324,7 +342,10 @@ pub fn describe(kind: &WorkbookCfKind) -> String {
         WorkbookCfKind::Duplicate { unique } => designllm_desktop_ui::i18n::tr(if *unique { "고유 값" } else { "중복 값" }).into_owned(),
         WorkbookCfKind::ColorScale { .. } => designllm_desktop_ui::i18n::tr("색조").into_owned(),
         WorkbookCfKind::DataBar { .. } => designllm_desktop_ui::i18n::tr("데이터 막대").into_owned(),
-        WorkbookCfKind::IconSet { set, .. } => format!("{} {set}", designllm_desktop_ui::i18n::tr("아이콘 집합")),
+        WorkbookCfKind::IconSet { set, .. } => {
+            let label = ICON_SETS.iter().position(|name| name == set).map_or(set.as_str(), |index| ICON_LABELS[index]);
+            format!("{} {}", designllm_desktop_ui::i18n::tr("아이콘 집합"), designllm_desktop_ui::i18n::tr(label))
+        }
         WorkbookCfKind::TimePeriod { period } => format!("{} {}", designllm_desktop_ui::i18n::tr("날짜"), designllm_desktop_ui::i18n::tr(label_of(&PERIODS, period))),
     }
 }
@@ -457,9 +478,9 @@ pub fn rule_form(ui: &mut Ui, draft: &mut CfDraft) {
             ui.checkbox(&mut draft.show_value, designllm_desktop_ui::i18n::tr("값 표시"));
         }),
         _ => ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("workbook-cf-icons").selected_text(ICON_SETS[draft.icon_set]).show_ui(ui, |ui| {
-                for (index, name) in ICON_SETS.iter().enumerate() {
-                    ui.selectable_value(&mut draft.icon_set, index, *name);
+            egui::ComboBox::from_id_salt("workbook-cf-icons").selected_text(designllm_desktop_ui::i18n::tr(ICON_LABELS[draft.icon_set])).show_ui(ui, |ui| {
+                for (index, name) in ICON_LABELS.iter().enumerate() {
+                    ui.selectable_value(&mut draft.icon_set, index, designllm_desktop_ui::i18n::tr(name));
                 }
             });
             ui.checkbox(&mut draft.show_value, designllm_desktop_ui::i18n::tr("값 표시"));
@@ -553,11 +574,36 @@ pub fn cf_fill(overrides: &CfOverride) -> Option<Color32> {
     overrides.fill.as_deref().or(overrides.scale_fill.as_deref()).and_then(widgets::parse_hex)
 }
 
-/// The data bar of a cell: a bar from the left edge, `fraction` of the cell width.
+/// The data bar and its optional zero axis.
 pub fn paint_data_bar(painter: &egui::Painter, rect: Rect, bar: &DataBarMark) {
     let color = widgets::parse_hex(&bar.color).unwrap_or(Color32::from_rgb(0x63, 0x8E, 0xC6));
-    let width = rect.width() * bar.fraction.clamp(0.0, 1.0) as f32;
-    painter.rect_filled(Rect::from_min_size(rect.left_top() + egui::vec2(1.0, 1.0), egui::vec2((width - 2.0).max(0.0), rect.height() - 2.0)), 0.0, color.gamma_multiply(0.75));
+    let inside = rect.shrink(1.0);
+    let start = inside.left() + inside.width() * bar.start.clamp(0.0, 1.0) as f32;
+    let width = inside.width() * bar.fraction.clamp(0.0, 1.0) as f32;
+    if width > 0.0 {
+        let area = Rect::from_min_size(egui::pos2(start, inside.top()), egui::vec2(width, inside.height()));
+        if bar.gradient {
+            let tint = |channel: u8| (f32::from(channel) + (255.0 - f32::from(channel)) * 0.86).round() as u8;
+            let light = Color32::from_rgb(tint(color.r()), tint(color.g()), tint(color.b()));
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(area.left_top(), color);
+            mesh.colored_vertex(area.right_top(), light);
+            mesh.colored_vertex(area.right_bottom(), light);
+            mesh.colored_vertex(area.left_bottom(), color);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+        } else {
+            painter.rect_filled(area, 0.0, color);
+        }
+        if let Some(border) = bar.border_color.as_deref().and_then(widgets::parse_hex) {
+            painter.rect_stroke(area, 0.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+        }
+    }
+    if let Some((position, color)) = &bar.axis {
+        let x = inside.left() + inside.width() * position.clamp(0.0, 1.0) as f32;
+        painter.vline(x, inside.y_range(), Stroke::new(1.0, widgets::parse_hex(color).unwrap_or(Color32::BLACK)));
+    }
 }
 
 /// An icon of an icon set, drawn as a coloured dot from red (lowest) to green (highest).
@@ -622,6 +668,22 @@ mod tests {
     }
 
     #[test]
+    fn data_bar_paints_a_gradient_only_when_requested() {
+        let draw = |gradient| {
+            let ctx = egui::Context::default();
+            ctx.run(egui::RawInput::default(), |ctx| {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+                let bar = DataBarMark { start: 0.0, fraction: 0.5, color: "#638EC6".into(), show_value: true, gradient, border_color: None, axis: None };
+                paint_data_bar(&painter, Rect::from_min_size(Pos2::ZERO, egui::vec2(100.0, 20.0)), &bar);
+            }).shapes
+        };
+        let gradient = draw(true);
+        let mesh = gradient.iter().find_map(|shape| match &shape.shape { egui::Shape::Mesh(mesh) => Some(mesh), _ => None }).unwrap();
+        assert_ne!(mesh.vertices[0].color, mesh.vertices[1].color);
+        assert!(draw(false).iter().all(|shape| !matches!(&shape.shape, egui::Shape::Mesh(_))));
+    }
+
+    #[test]
     fn a_data_bar_colour_must_be_hex_and_the_options_follow_the_dialog() {
         let mut draft = CfDraft::new("A1:A5".into());
         draft.kind = 8;
@@ -637,9 +699,14 @@ mod tests {
         draft.bar.negative_fill_color = "#FF0000".into();
         let options = draft.bar.options().unwrap();
         assert_eq!(
-            (options.gradient, options.border_color.as_deref(), options.axis, options.axis_color.as_deref(), options.negative_fill_color.as_deref(), options.negative_border_color),
+            (options.gradient, options.border_color.as_deref(), options.axis, options.axis_color.as_deref(), options.negative_fill_color.as_deref(), options.negative_border_color.as_deref()),
             (false, Some("#1E78D2"), WorkbookDataBarAxis::Midpoint, Some("#202020"), Some("#FF0000"), None)
         );
+        let rule = WorkbookCfRule { priority: 1, stop_if_true: false, kind: WorkbookCfKind::DataBar {
+            min: WorkbookCfPoint { kind: "min".into(), value: String::new() }, max: WorkbookCfPoint { kind: "max".into(), value: String::new() },
+            color: "#638EC6".into(), show_value: true, options: Some(options.clone()),
+        }, format: None };
+        assert_eq!(CfDraft::from_rule("A1:A5".into(), &rule).bar.options().unwrap(), options);
         draft.bar.axis = 2;
         assert_eq!(draft.bar.options().unwrap().axis_color, None);
         assert!(draft.rule().is_ok());

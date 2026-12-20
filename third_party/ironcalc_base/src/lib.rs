@@ -53,6 +53,7 @@ mod conditional_formatting;
 mod constants;
 mod cut_paste;
 mod evaluation;
+mod cse_recovery;
 mod functions;
 mod implicit_intersection;
 pub mod links;

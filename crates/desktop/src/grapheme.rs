@@ -82,6 +82,16 @@ impl GraphemeAdapter {
         self.selection = Some((char_index, char_index));
     }
 
+    /// Selects graphemes `anchor` to `focus` of `text` in the editor (the caret at `focus`).
+    pub fn set_selection_at_graphemes(&mut self, ctx: &Context, editor_id: Id, text: &str, anchor: u32, focus: u32) {
+        let chars = |index: u32| text.graphemes(true).take(index as usize).map(|grapheme| grapheme.chars().count()).sum::<usize>();
+        let (anchor, focus) = (chars(anchor), chars(focus));
+        let mut state = TextEditState::load(ctx, editor_id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange { primary: CCursor::new(focus), secondary: CCursor::new(anchor), h_pos: None }));
+        state.store(ctx, editor_id);
+        self.selection = Some((focus, anchor));
+    }
+
     pub fn is_ime_active(&self) -> bool {
         self.ime_active
     }

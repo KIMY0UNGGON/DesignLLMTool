@@ -616,7 +616,8 @@ pub(crate) fn rename(pkg: &mut Package, part: &str, name: &str, new_name: &str) 
         ]
     };
     pkg.set_part(&table, xml::apply_checked(&bytes, splices)?)?;
-    table_refs::rewrite_package(pkg, &tables, &table_refs::Mode::RenameTable { old: name, new: new_name })
+    table_refs::rewrite_package(pkg, &tables, &table_refs::Mode::RenameTable { old: name, new: new_name })?;
+    crate::pivot::rename_table_source(pkg, name, new_name)
 }
 
 /// Renames the column `old` of table `name` to `new` (a header cell was edited): the column name, and every
@@ -647,11 +648,15 @@ pub(crate) fn rename_column(pkg: &mut Package, part: &str, name: &str, old: &str
 /// Writes `text` into the cell (`row`, `column`) of the sheet `part`. A table header cell renames its column, and every
 /// structured reference to the column follows.
 pub(crate) fn write_cell_text(pkg: &mut Package, part: &str, address: &str, row: i32, column: i32, text: &str) -> DltResult<()> {
+    write_cell_text_with_mode(pkg, part, address, row, column, text, false)
+}
+
+pub(crate) fn write_cell_text_with_mode(pkg: &mut Package, part: &str, address: &str, row: i32, column: i32, text: &str, literal: bool) -> DltResult<()> {
     let header = header_cell(pkg, part, row, column)?;
     if header.is_some() && text.trim().is_empty() {
         return Err(invalid("a table header cell must not be empty"));
     }
-    let updated = sheet::set_cell(pkg, part, address, row, column, text)?;
+    let updated = sheet::set_cell_with_mode(pkg, part, address, row, column, text, literal)?;
     pkg.set_part(part, updated)?;
     if let Some((table, old)) = header {
         if old != text {

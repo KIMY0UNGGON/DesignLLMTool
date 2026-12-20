@@ -675,7 +675,10 @@ pub(super) fn apply(pkg: &mut Package, sheet: usize, part: &str, edit: &OfficeEd
     let bytes = pkg.part(part)?.to_vec();
     let doc = sheet::document(&bytes)?;
     let root = doc.root_element();
-    if sheet::child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
+    if sheet::child(root, "sheetProtection").is_some()
+        && (!crate::protect::allows(root, "autoFilter") || matches!(edit, OfficeEdit::SetAutoFilter { .. })) {
+        return Err(DltError::unsupported("worksheet is protected"));
+    }
     let current = read(root, &bytes)?;
     let hidden_now = hidden_rows(root);
     let existing = root.children().find(|n| n.is_element() && n.has_tag_name((NS, "autoFilter")));

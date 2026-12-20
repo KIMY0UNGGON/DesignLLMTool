@@ -68,9 +68,10 @@ impl<'a> Model<'a> {
                     currencies.push(currency);
                 }
                 // Try to parse as a formatted number (e.g., dates, currencies, percentages)
-                if let Ok((v, _number_format)) = parse_formatted_number(s, &currencies, self.locale)
+                if let Ok((v, number_format)) = parse_formatted_number(s, &currencies, self.locale)
                 {
-                    return Some(v);
+                    let date = number_format.as_deref().is_some_and(crate::formatter::lexer::is_likely_date_number_format);
+                    return Some(if date { v - self.evaluation.date_offset as f64 } else { v });
                 }
                 // Or as a time of the day ("12:00", "3:30 PM")
                 parse_time_of_day(s)

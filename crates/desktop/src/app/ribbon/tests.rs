@@ -110,6 +110,26 @@ fn ribbon_toggle_is_reachable_in_both_states_and_leaves_the_side_panels_alone() 
 }
 
 #[test]
+fn ribbon_buttons_are_off_without_an_open_work() {
+    let mut host = Host::start();
+    let id = host.create("slides", "Ribbon");
+    let mut w = Window::open(&mut host, &id);
+    w.draw(&mut host, 1.0);
+    // The editor with no work open: no ribbon to show.
+    w.app.active = None;
+    w.draw(&mut host, 1.0);
+    let before = w.app.view_ref().ribbon_open;
+    let toggle = text_position(&w, &["리본", "Ribbon"], 0., theme::TOP_BAR_HEIGHT);
+    w.click(&mut host, 1.0, toggle, false);
+    w.draw(&mut host, 1.0);
+    assert_eq!(w.app.view_ref().ribbon_open, before);
+    assert!(w.app.invoke("nav.toggle_ribbon", json!({})).is_err());
+    assert!(w.app.invoke("nav.ribbon_tab", json!({"tab": "insert"})).is_err());
+    assert_eq!(w.app.view_ref().ribbon_open, before);
+    assert!(!w.app.command_enabled_for_current_kind("nav.toggle_ribbon"));
+}
+
+#[test]
 fn workbook_insert_tab_adds_a_real_sheet_and_ctrl_f1_restores_the_ribbon() {
     let mut host = Host::start();
     let id = host.create("xlsx", "Workbook");
@@ -385,7 +405,7 @@ fn the_cell_commands_are_enabled_in_the_first_frame_after_a_sheet_rename() {
 }
 
 /// Every ribbon tab. `Tab::id` matches each variant, so a new variant is listed here by hand when it is added.
-const EVERY_TAB: [Tab; 8] = [Tab::Home, Tab::Insert, Tab::PageLayout, Tab::Formulas, Tab::Data, Tab::Review, Tab::View, Tab::TableDesign];
+const EVERY_TAB: [Tab; 12] = [Tab::Home, Tab::Insert, Tab::Design, Tab::PageLayout, Tab::References, Tab::Formulas, Tab::Data, Tab::Review, Tab::View, Tab::TableDesign, Tab::PivotAnalyze, Tab::PivotDesign];
 
 #[test]
 fn every_ribbon_tab_id_is_in_the_nav_ribbon_tab_schema() {
@@ -396,6 +416,46 @@ fn every_ribbon_tab_id_is_in_the_nav_ribbon_tab_schema() {
         assert!(listed.contains(&tab.id()), "the schema refuses the ribbon tab {}: it lists {listed:?}", tab.id());
     }
     assert_eq!(listed.len(), EVERY_TAB.len(), "the schema lists something that is not a ribbon tab: {listed:?}");
+}
+
+#[test]
+fn the_pivot_tabs_are_on_only_while_the_active_cell_is_in_a_pivot_table() {
+    let mut host = Host::start();
+    let id = host.create("xlsx", "Pivot tabs");
+    let ops = [("A1", "지역"), ("B1", "매출"), ("A2", "서울"), ("B2", "10")]
+        .into_iter()
+        .map(|(cell, text)| designllm_contracts::Operation::SetText { node_id: format!("1!{cell}"), text: text.into() })
+        .collect();
+    host.apply(&id, ops, [designllm_contracts::Intent::Content].into()).unwrap();
+    let values = vec![designllm_contracts::WorkbookPivotValue {
+        field: "매출".into(),
+        function: designllm_contracts::WorkbookPivotFunction::Sum,
+        name: None,
+        number_format: None,
+        show_as: designllm_contracts::WorkbookPivotShowAs::None,
+    }];
+    let spec = designllm_contracts::WorkbookPivotSpec { rows: vec!["지역".into()], values, ..Default::default() };
+    let edit = designllm_contracts::OfficeEdit::PivotCreate {
+        source: designllm_contracts::WorkbookPivotSource { sheet: 0, range: "A1:B2".into() },
+        cell: "D2".into(),
+        name: Some("Sales".into()),
+        spec,
+        new_sheet: false,
+    };
+    let op = designllm_contracts::Operation::EditOfficeObject { object_id: "1".into(), edit };
+    let intents = op.intents();
+    host.apply(&id, vec![op], intents).unwrap();
+    let mut window = Window::open(&mut host, &id);
+    window.draw(&mut host, 1.0);
+    // Cells are one-based (row, column): D2 is inside the table, A1 is not.
+    window.app.workbook_grids.get_mut(&id).expect("the workbook has a grid").destination_for_test((2, 4), (2, 4));
+    window.draw(&mut host, 1.0);
+    assert!(window.app.in_pivot_table(), "D2 is in the table");
+    window.step(&mut host, "nav.ribbon_tab", json!({"tab": "pivot_design"})).expect("the nav command accepts the pivot design tab");
+    assert_eq!(window.app.view_ref().ribbon_tab, Tab::PivotDesign);
+    window.app.workbook_grids.get_mut(&id).expect("the workbook has a grid").destination_for_test((1, 1), (1, 1));
+    window.draw(&mut host, 1.0);
+    assert!(!window.app.in_pivot_table(), "A1 is outside the table");
 }
 
 #[test]

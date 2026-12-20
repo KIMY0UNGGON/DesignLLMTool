@@ -23,14 +23,36 @@ pub(crate) fn open_input_package(bytes: &[u8]) -> DltResult<Package> {
             "DOCX input uses the OLE Compound File container, not DOCX ZIP; it may be password-encrypted Office or a legacy binary Word document, neither is supported",
         ));
     }
-    let package = Package::open(bytes)?;
+    let mut package = Package::open(bytes)?;
     if opc::has_digital_signature(&package)? {
         return Err(refuse_input(
             diag::DIGITAL_SIGNATURE_UNSUPPORTED,
             "DOCX package has OPC digital-signature markers; this engine cannot validate or renew signatures, so it is refused",
         ));
     }
+    for (name, bytes) in repaired_parts(&package) {
+        package.set_part(&name, bytes)?;
+    }
     Ok(package)
+}
+
+/// The numbering and footnotes parts of the package that are not well-formed, as Word 16 repairs them (`tree::repaired`, record 403):
+/// Word opens such a package only by repairing it and keeps the lists and notes written before the error. Every reader of the package
+/// sees the repaired part, so the document opens and lays out. A part that cannot be repaired is not listed (its readers refuse as before).
+pub(crate) fn repaired_parts(package: &Package) -> Vec<(String, Vec<u8>)> {
+    let Ok(doc_part) = crate::write::main_document_part(package) else { return Vec::new() };
+    let Ok(rels) = crate::write::read_rels(package, &doc_part) else { return Vec::new() };
+    let mut names = vec![crate::write::numbering_part(&rels, &doc_part)];
+    if let Some(name) = crate::write::related_part(&rels, &doc_part, crate::footnote::REL_FOOTNOTES) {
+        names.push(name);
+    }
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let bytes = package.part(&name).ok()?;
+            crate::tree::repaired(bytes).map(|fixed| (name, fixed))
+        })
+        .collect()
 }
 
 fn refuse_input(code: &str, message: &str) -> DltError {
@@ -135,12 +157,36 @@ fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
         | Operation::SetGeometry { .. }
         | Operation::RemoveNode { .. }
         | Operation::SetParagraphFormat { .. }
+        | Operation::JoinList { .. }
+        | Operation::ApplyListTemplate { .. }
+        | Operation::ListIndent { .. }
+        | Operation::SplitParagraph { .. }
+        | Operation::MergeParagraphs { .. }
         | Operation::SetPageSetup { .. }
         | Operation::EditOfficeObject { .. } | Operation::SetTableDimensions { .. }
         | Operation::RemovePage { .. }
         | Operation::DuplicatePage { .. }
         | Operation::ReorderPages { .. }
         | Operation::SetPageNotes { .. }
+        | Operation::UpdateFields
+        | Operation::SetStoryText { .. }
+        | Operation::InsertSectionBreak { .. }
+        | Operation::InsertFootnote { .. }
+        | Operation::InsertEndnote { .. }
+        | Operation::InsertBookmark { .. }
+        | Operation::InsertCrossReference { .. }
+        | Operation::InsertCaption { .. }
+        | Operation::InsertTextBox { .. }
+        | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. }
+        | Operation::SetParagraphStyle { .. }
+        | Operation::SetTrackChanges { .. }
+        | Operation::InsertComment { .. }
+        | Operation::RemoveComment { .. }
+        | Operation::InsertTableOfContents { .. }
+        | Operation::ResolveAllRevisions { .. }
+        | Operation::SetBordersShading { .. }
+        | Operation::InsertHyperlink { .. }
+        | Operation::CopyText { .. }
         | Operation::ConnectDiagram { .. }
         | Operation::RemovePanel { .. }
         | Operation::ReorderPanels { .. }
@@ -184,13 +230,13 @@ fn check_patch(patch: &StylePatch, scope: &str, index: usize, node_id: Option<&I
     }
 }
 
-/// The run fields a text-range patch may clear: the direct formatting that `apply_run_patch` resets.
-const RUN_CLEARABLE: [StyleField; 8] = [
+/// The run fields a text-range patch may clear: the direct formatting that `apply_run_patch` resets (`Fill` is the highlight).
+const RUN_CLEARABLE: [StyleField; 10] = [
     StyleField::FontFamily, StyleField::FontSize, StyleField::Color, StyleField::Bold, StyleField::Italic,
-    StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline,
+    StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline, StyleField::Fill, StyleField::EastAsiaFamily,
 ];
 
-/// A text-range patch: underline, strikethrough and baseline are written to runs, and the run fields in
+/// A text-range patch: underline, strikethrough, baseline and the East Asian face are written to runs, and the run fields in
 /// `RUN_CLEARABLE` may be cleared. Every other v1.2 field, and a clear of any other field, is refused.
 fn check_run_patch(patch: &StylePatch, index: usize, node_id: Option<&Id>, out: &mut Refusals) {
     for field in &patch.clear {
@@ -199,7 +245,7 @@ fn check_run_patch(patch: &StylePatch, index: usize, node_id: Option<&Id>, out: 
         }
     }
     for field in patch.set_fields() {
-        if field.is_v12() && !matches!(field, StyleField::Baseline | StyleField::Underline | StyleField::Strikethrough) {
+        if field.is_v12() && !matches!(field, StyleField::Baseline | StyleField::Underline | StyleField::Strikethrough | StyleField::EastAsiaFamily) {
             out.add(index, format!("StylePatch.{}", style_key(field)), node_id);
         }
     }
@@ -259,7 +305,12 @@ fn check_block(block: &FlowBlock, index: usize, out: &mut Refusals) {
     match block {
         FlowBlock::Paragraph(paragraph) => {
             for run in &paragraph.runs {
-                check_style(&run.style, index, Some(&run.id), out);
+                // A new run keeps underline, strikethrough and baseline, as the reader gives them (ops.rs, prepare_new_block).
+                for field in run.style.non_default_v12_fields() {
+                    if !matches!(field, StyleField::Baseline | StyleField::Underline | StyleField::Strikethrough) {
+                        out.add(index, format!("Style.{}", style_key(field)), Some(&run.id));
+                    }
+                }
                 check_run_v11(&run.style, index, Some(&run.id), out);
             }
         }
@@ -419,5 +470,6 @@ fn style_key(field: StyleField) -> &'static str {
         F::StrokeStart => "stroke_start",
         F::StrokeEnd => "stroke_end",
         F::Baseline => "baseline",
+        F::EastAsiaFamily => "east_asia_family",
     }
 }

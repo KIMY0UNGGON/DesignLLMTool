@@ -483,7 +483,11 @@ pub(crate) fn read_table(pkg: &Package, part: &str, sheet_name: &str) -> DltResu
     let doc = sheet::document(pkg.part(part)?)?;
     let root = doc.root_element();
     let name = root.attribute("displayName").or_else(|| root.attribute("name")).unwrap_or("").to_string();
-    let bounds = sheet::bounds(root.attribute("ref").unwrap_or("A1"))?;
+    let reference = root.attribute("ref").ok_or_else(|| crate::invalid(format!("{part}: missing table ref")))?;
+    let bounds = sheet::bounds(reference).map_err(|mut error| {
+        error.message = format!("{} ({part}, table ref {reference:?})", error.message);
+        error
+    })?;
     let header = root.attribute("headerRowCount").is_none_or(|v| v != "0");
     let totals = root.attribute("totalsRowCount").is_some_and(|v| v != "0");
     let columns = root

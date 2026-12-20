@@ -16,6 +16,8 @@ pub use pdf_diag::{PDF_INTERNAL_PANIC, PDF_MEMORY_LIMIT, PDF_REQUEST_BUDGET, PDF
 pub use pdf_diag::{PDF_EDIT_APPROXIMATE, PDF_EDIT_FAILED, PDF_EDIT_NO_TEXT, PDF_EDIT_WORD_REQUIRED};
 pub mod pdf_coverage;
 mod engine_rules;
+mod math_font;
+pub use math_font::MathFont;
 pub use engine_rules::{CONTRAST_MIN, MAX_BREAKPOINTS, MAX_GRID_COLUMNS, TOUCH_MIN_PX};
 pub mod layout_guides;
 pub mod figure_rules;
@@ -365,6 +367,12 @@ pub struct WorkbookPaneSelections {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
 pub enum OfficeEdit {
+    /// Creates or replaces the plain text of a legacy cell note.
+    SetCellNote { cell: String, author: String, text: String },
+    /// Deletes a legacy cell note.
+    DeleteCellNote { cell: String },
+    /// Edits a cell's conversation without changing its value.
+    ThreadedComment { cell: String, change: WorkbookThreadChange },
     SetSheetVisibility { visible: bool },
     /// Inserts a chart (X5-F) of `chart_type` from the sheet range `data`: its first row names the series and its first column
     /// holds the categories when those cells are text (Excel's insert from selection). It is placed over the A1 range `place`.
@@ -378,6 +386,10 @@ pub enum OfficeEdit {
     SetDrawingAnchor { index: u32, from: WorkbookAnchor, to: WorkbookAnchor },
     /// Deletes drawing `index` (a picture, shape, line or chart) from the sheet.
     DeleteDrawing { index: u32 },
+    /// Inserts a chart sheet (X10, Excel's F11 or Move Chart > New sheet) holding a chart of `chart_type` from the range `data` of
+    /// this worksheet, read as `InsertChart` reads it. The sheet is added after the last sheet and named `name`, or `Chart<n>`
+    /// when `name` is empty.
+    InsertChartSheet { data: String, chart_type: WorkbookChartType, #[serde(default, skip_serializing_if = "String::is_empty")] name: String },
     ClearCells { range: String, what: ClearCellsWhat },
     /// Sort rows in an A1 range by the worksheet's one-based column number.
     SortRange { range: String, key_column: u32, descending: bool, #[serde(default, skip_serializing_if = "bool_is_false")] header: bool },
@@ -494,7 +506,8 @@ pub enum OfficeEdit {
     CreateNamesFromSelection { range: String, top: bool, left: bool, bottom: bool, right: bool },
     /// Creates a pivot table (삽입 > 피벗 테이블) on the worksheet `object_id` (one-based), its body's top-left cell at `cell` (A1).
     /// `name` must be unique in the workbook; absent gives `PivotTable1`, `PivotTable2`, ... The table is computed at once.
-    PivotCreate { source: WorkbookPivotSource, cell: String, #[serde(default, skip_serializing_if = "Option::is_none")] name: Option<String>, #[serde(default)] spec: WorkbookPivotSpec },
+    /// `new_sheet` (새 워크시트) puts it on a worksheet appended at the end, named `Sheet{n}`; `cell` is then its place on that sheet.
+    PivotCreate { source: WorkbookPivotSource, cell: String, #[serde(default, skip_serializing_if = "Option::is_none")] name: Option<String>, #[serde(default)] spec: WorkbookPivotSpec, #[serde(default)] new_sheet: bool },
     /// Replaces the layout of the pivot table `name` (fields, value functions, filters, sorts, report layout, totals, style), then refreshes it.
     PivotSetSpec { name: String, spec: WorkbookPivotSpec },
     /// Points the pivot table `name` at another source range (its header row names the fields), then refreshes it.
@@ -564,10 +577,36 @@ pub enum OfficeEdit {
 #[serde(rename_all = "snake_case")]
 pub enum WorkbookCalcMode { Automatic, AutomaticExceptTables, Manual }
 
-/// Key under `NativeSource::preserved` that carries the workbook calculation state: `{"mode": WorkbookCalcMode, "pending": bool}`.
+/// Key under `NativeSource::preserved` that carries calculation mode, pending status and special/array completion flags.
 pub const WORKBOOK_CALC_KEY: &str = "workbook_calc";
 /// Key under `NativeSource::preserved` that carries the user-visible defined names: `[{name, scope, refers_to, hidden, comment}]`.
 pub const WORKBOOK_NAMES_KEY: &str = "workbook_names";
+/// Key under `NativeSource::preserved` that is `true` while a DOCX document tracks changes (`w:trackRevisions`); left out while
+/// it does not (`Operation::SetTrackChanges`).
+pub const DOCX_TRACK_REVISIONS_KEY: &str = "docx.track_revisions";
+/// Key under `NativeSource::preserved` that lists the comments of a DOCX document in the order of their range starts:
+/// `[{id, author, initials, date, text, anchor}]`, `anchor` being the text the comment covers. Left out while there are none.
+pub const DOCX_COMMENTS_KEY: &str = "docx.comments";
+/// Key under `NativeSource::preserved` that is the number of tracked changes of a DOCX document (insertions, deletions,
+/// moves and formatting changes, each element once); left out while there are none.
+pub const DOCX_REVISION_COUNT_KEY: &str = "docx.revision_count";
+/// Key under `NativeSource::preserved` that maps each DOCX paragraph holding Word's own fields (`w:fldChar`) to the grapheme
+/// ranges `[[start, end], ...]` of their results, for the keys of the paragraph's edit (410b); left out while there are none.
+pub const DOCX_FIELDS_KEY: &str = "docx.fields";
+/// Key under `NativeSource::preserved` that lists the bookmarks of a DOCX document's body that Word's Bookmark dialog lists (names
+/// not starting with `_`), in the order of their starts: `[{name, text}]`, `text` being the text the bookmark covers. Left out
+/// while there are none.
+pub const DOCX_BOOKMARKS_KEY: &str = "docx.bookmarks";
+/// Key under `NativeSource::preserved` that lists the text boxes of a DOCX document's body whose text can be edited, in document
+/// order: `[{run, paragraph, paragraphs}]`, `run` being the box's run, `paragraph` the body paragraph holding it and `paragraphs`
+/// the box's own paragraphs (`Paragraph`), named `{run}#text#p{n}` by their place. `replace_text` edits such a paragraph,
+/// `split_paragraph` names its new paragraph by the next place and `merge_paragraphs` joins it with the next one; the page's
+/// source map has their lines. Left out while there are none.
+pub const DOCX_TEXT_BOXES_KEY: &str = "docx.text_boxes";
+
+/// Key under `NativeSource::preserved` that is `true` while a DOCX document puts its endnotes at the end of each section (the
+/// settings' `w:endnotePr/w:pos w:val="sectEnd"`, 참조 > 각주 > 미주 위치, record 440). Left out at the end of the document.
+pub const DOCX_ENDNOTES_SECTION_END_KEY: &str = "docx.endnotes_section_end";
 
 pub fn artifact_native_extension(kind: ArtifactKind) -> &'static str {
     match kind {
@@ -678,9 +717,26 @@ pub struct Artifact {
 /// The `NativeSource::preserved` keys that [`Artifact::public_view`] keeps. The desktop window refreshes its artifact only from
 /// `artifact.inspect`, so a key the window reads has to survive that answer. The rest of `native` stays hidden: raw package
 /// parts, mappings and password-bearing state can be large, and the window does not read them. Each key has a reader in the window:
-/// - `WORKBOOK_CALC_KEY`: the calculation mode and the manual-recalculation flag (계산 옵션 and the status bar); two fields.
+/// - `WORKBOOK_CALC_KEY`: calculation mode, manual-recalculation flag, and calculation completion flags.
 /// - `WORKBOOK_NAMES_KEY`: the defined names (이름 관리자, 이름 편집 and the reference trace); one small object per name.
-pub const PUBLIC_NATIVE_KEYS: [&str; 2] = [WORKBOOK_CALC_KEY, WORKBOOK_NAMES_KEY];
+/// - `DOCX_TRACK_REVISIONS_KEY`: whether the Word document tracks changes (검토 > 변경 내용 추적).
+/// - `DOCX_COMMENTS_KEY`: the Word document's comments (검토 > 메모); one small object per comment.
+/// - `DOCX_REVISION_COUNT_KEY`: how many tracked changes the Word document holds (검토 > 변경 내용 > 모두 적용/모두 거절).
+/// - `DOCX_FIELDS_KEY`: where the results of Word's own fields are in each paragraph (Backspace and Delete at a field's edge).
+/// - `DOCX_BOOKMARKS_KEY`: the Word document's bookmarks (참조 > 상호 참조); one small object per bookmark.
+/// - `DOCX_TEXT_BOXES_KEY`: the text boxes whose text the window edits; one small object per box.
+/// - `DOCX_ENDNOTES_SECTION_END_KEY`: whether the endnotes go at the end of each section (참조 > 각주 > 미주 위치).
+pub const PUBLIC_NATIVE_KEYS: [&str; 9] = [
+    WORKBOOK_CALC_KEY,
+    WORKBOOK_NAMES_KEY,
+    DOCX_TRACK_REVISIONS_KEY,
+    DOCX_COMMENTS_KEY,
+    DOCX_REVISION_COUNT_KEY,
+    DOCX_FIELDS_KEY,
+    DOCX_BOOKMARKS_KEY,
+    DOCX_TEXT_BOXES_KEY,
+    DOCX_ENDNOTES_SECTION_END_KEY,
+];
 
 impl NativeSource {
     /// The part of `native` that `public_view` keeps: the asset reference (the window parses the artifact back into this struct,
@@ -743,6 +799,8 @@ pub struct Worksheet {
     pub rows: u32,
     pub columns: u32,
     pub cells: BTreeMap<String, WorkbookCell>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub notes: BTreeMap<String, WorkbookNote>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub threads: BTreeMap<String, WorkbookThread>,
     #[serde(default)] pub merges: Vec<String>,
     #[serde(default)] pub column_widths: Vec<WorkbookColumnWidth>,
     #[serde(default)] pub row_heights: BTreeMap<String, f64>,
@@ -775,6 +833,25 @@ pub struct Worksheet {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub cell_styles: Vec<WorkbookCellStyle>,
     /// The ignored errors of the sheet (오류 무시, Excel's `ignoredErrors`). Empty = none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub ignored_errors: Vec<WorkbookIgnoredError>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookNote { pub author: String, pub text: String, pub visible: bool }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookThread { pub resolved: bool, pub messages: Vec<WorkbookThreadMessage> }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkbookThreadMessage { pub id: String, pub author: String, pub text: String, pub timestamp: Option<String> }
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkbookThreadChange {
+    Create { author: String, text: String },
+    Reply { author: String, text: String },
+    Edit { id: String, text: String },
+    Delete { id: String },
+    Resolve { resolved: bool },
 }
 
 /// Default of the sheet view flags: gridlines and headings are shown unless the file hides them.
@@ -862,6 +939,9 @@ pub struct WorkbookChartSeries {
     /// The fill of columns, areas and the line colour of lines and scatter points, as `#RRGGBB`. None: the theme colour for the
     /// series' position.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub color: Option<String>,
+    /// The type of this series in a combination chart (X10): `column_clustered`, `line` or `area` on the chart's one pair of
+    /// axes. None: the chart's `chart_type`.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub chart_type: Option<WorkbookChartType>,
 }
 
 /// A chart of a worksheet (X5-F): its type, data, titles, legend and data labels. Editing a chart rewrites its chart part from
@@ -980,18 +1060,60 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub strikethrough: Option<bool>,
     /// Superscript or subscript. Unset = on the baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub baseline: Option<TextBaseline>,
+    /// DOCX `w:position`: the run's raise above the baseline in EMU (negative lowers). Word grows the line by it. Zero is left out of JSON.
+    #[serde(default, skip_serializing_if = "is_zero_i64")] pub position: i64,
     /// Line marker at `from`. Unset = no start marker.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_start: Option<LineEnd>,
     /// Line marker at `to`. Unset = legacy `Primitive::Line.arrow` behavior, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_end: Option<LineEnd>,
+    /// The kerning and ligatures a format sets for its text (DOCX `w:kern` and `w14:ligatures`). None = the renderer's default
+    /// shaping (OpenType kerning, standard ligatures and contextual alternates).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub shaping: Option<TextShaping>,
+}
+
+/// The kerning and ligatures of a text run as Word sets them (docs/office/word-kern-model.md): pair kerning from the font's legacy
+/// `kern` table from a font size on (OpenType GPOS kerning is not used) and the OpenType ligature features `w14:ligatures` turns on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TextShaping {
+    /// The smallest font size, in EMU, kerned with the font's `kern` table pairs. None = no kerning.
+    #[serde(skip_serializing_if = "Option::is_none")] pub kern_from: Option<i64>,
+    /// `liga` and `clig`.
+    #[serde(skip_serializing_if = "bool_is_false")] pub standard_ligatures: bool,
+    /// `calt`.
+    #[serde(skip_serializing_if = "bool_is_false")] pub contextual_alternates: bool,
+    /// `hlig`.
+    #[serde(skip_serializing_if = "bool_is_false")] pub historical_ligatures: bool,
+    /// `dlig`.
+    #[serde(skip_serializing_if = "bool_is_false")] pub discretional_ligatures: bool,
+    /// EMU added after every character (DOCX `w:spacing`; negative narrows), as `Style::letter_spacing` adds it, which it stands in for
+    /// when that is unset.
+    #[serde(skip_serializing_if = "is_zero_i64")] pub spacing: i64,
+    /// Space between East Asian text (Hangul, Han, kana) and Latin letters next to it, either way (DOCX `w:autoSpaceDE`): after the
+    /// left character, half the average character width of its font (docs/office/word-autospace-model.md §1).
+    #[serde(skip_serializing_if = "bool_is_false")] pub east_asian_letter_spacing: bool,
+    /// The same space between East Asian text and ASCII digits (DOCX `w:autoSpaceDN`).
+    #[serde(skip_serializing_if = "bool_is_false")] pub east_asian_digit_spacing: bool,
+    /// Word's font substitutes (DOCX): a font that is not installed, and the characters a font lacks, are drawn in Batang (Hangul,
+    /// Han, kana), Cambria (Latin, Greek, Cyrillic), Leelawadee UI (Thai), Nirmala UI (Devanagari) or Segoe UI Symbol and Emoji
+    /// (symbols) before the renderer's own fallbacks (docs/office/word-font-model.md §4.2, §4.3).
+    #[serde(skip_serializing_if = "bool_is_false")] pub word_fonts: bool,
+    /// Word's balanced single-byte width (DOCX `w:compat/w:balanceSingleByteDoubleByteWidth`, docs/office/word-balance-model.md): a
+    /// run of spaces (U+0020) next to East Asian text is half the font size wide per space, and the space between a Latin letter
+    /// and the East Asian text after it is a quarter of the font size.
+    #[serde(default, skip_serializing_if = "bool_is_false")] pub balanced_spaces: bool,
+}
+impl TextShaping {
+    /// Whether text of `font_size` EMU is kerned.
+    pub fn kerns(&self, font_size: i64) -> bool { self.kern_from.is_some_and(|from| font_size >= from) }
 }
 impl Default for Style {
     fn default() -> Self {
         Self {
             font_family: "Pretendard".into(), east_asia_family: None, font_size: 12 * EMU_PER_PT, color: "#20252D".into(), fill: "#FFFFFF".into(), stroke: "#566479".into(), stroke_width: EMU_PER_PT, bold: false, italic: false, align: "left".into(),
             corner_radius: None, opacity_milli: None, shadows: Vec::new(), gradient: None, line_height_milli: None, letter_spacing: None, vertical_align: None,
-            font_weight: None, stroke_dash: None, stroke_cap: None, stroke_join: None, underline: None, strikethrough: None, baseline: None,
-            stroke_start: None, stroke_end: None,
+            font_weight: None, stroke_dash: None, stroke_cap: None, stroke_join: None, underline: None, strikethrough: None, baseline: None, position: 0,
+            stroke_start: None, stroke_end: None, shaping: None,
         }
     }
 }
@@ -1038,10 +1160,14 @@ impl Style {
             StyleField::StrokeStart => self.stroke_start = None,
             StyleField::StrokeEnd => self.stroke_end = None,
             StyleField::Baseline => self.baseline = None,
+            StyleField::EastAsiaFamily => self.east_asia_family = None,
         }
     }
 }
 /// A null (or missing) field means "no change"; `clear` resets fields (applied before the sets).
+// In a DOCX run `font_family` is the Latin face (`w:ascii`, `w:hAnsi`, and `w:cs` when the patch sets no East Asian face)
+// and `east_asia_family` the face of Hangul and CJK text (`w:eastAsia`): Word's 글꼴 box sets both for a Korean font and
+// only the Latin face for a Latin font, so Korean text keeps its face (bugs/docx-font-slots.md).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StylePatch {
     pub font_family: Option<String>, pub font_size: Option<i64>, pub color: Option<String>,
@@ -1063,6 +1189,8 @@ pub struct StylePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub baseline: Option<TextBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_start: Option<LineEnd>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_end: Option<LineEnd>,
+    /// DOCX: Hangul/CJK face; font_family is then Latin only.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub east_asia_family: Option<String>,
     /// Fields reset to their default before the sets. A field may not be set and cleared at once.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")] pub clear: BTreeSet<StyleField>,
 }
@@ -1095,6 +1223,7 @@ impl StylePatch {
         if let Some(v) = self.stroke_start { style.stroke_start = Some(v); }
         if let Some(v) = self.stroke_end { style.stroke_end = Some(v); }
         if let Some(v) = self.baseline { style.baseline = Some(v); }
+        if let Some(v) = &self.east_asia_family { style.east_asia_family = Some(v.clone()); }
     }
     /// Fields the patch sets (non-null).
     pub fn set_fields(&self) -> BTreeSet<StyleField> {
@@ -1107,7 +1236,7 @@ impl StylePatch {
             (F::VerticalAlign, self.vertical_align.is_some()), (F::FontWeight, self.font_weight.is_some()), (F::StrokeDash, self.stroke_dash.is_some()),
             (F::StrokeCap, self.stroke_cap.is_some()), (F::StrokeJoin, self.stroke_join.is_some()), (F::Underline, self.underline.is_some()),
             (F::Strikethrough, self.strikethrough.is_some()), (F::StrokeStart, self.stroke_start.is_some()), (F::StrokeEnd, self.stroke_end.is_some()),
-            (F::Baseline, self.baseline.is_some()),
+            (F::Baseline, self.baseline.is_some()), (F::EastAsiaFamily, self.east_asia_family.is_some()),
         ]
         .into_iter().filter(|(_, set)| *set).map(|(f, _)| f).collect()
     }
@@ -1132,7 +1261,7 @@ pub enum StyleField {
     #[serde(rename = "line_height_milli")] LineHeight,
     LetterSpacing, VerticalAlign,
     FontWeight, StrokeDash, StrokeCap, StrokeJoin, Underline, Strikethrough, StrokeStart, StrokeEnd,
-    Baseline,
+    Baseline, EastAsiaFamily,
 }
 impl StyleField {
     /// Added in v1.2 (everything after `Align`).
@@ -1147,6 +1276,7 @@ impl StyleField {
             Self::LetterSpacing => "letter_spacing", Self::VerticalAlign => "vertical_align", Self::FontWeight => "font_weight", Self::StrokeDash => "stroke_dash",
             Self::StrokeCap => "stroke_cap", Self::StrokeJoin => "stroke_join", Self::Underline => "underline", Self::Strikethrough => "strikethrough",
             Self::StrokeStart => "stroke_start", Self::StrokeEnd => "stroke_end", Self::Baseline => "baseline",
+            Self::EastAsiaFamily => "east_asia_family",
         }
     }
 }
@@ -1381,6 +1511,15 @@ pub struct CanvasTableRow { pub id: Id, pub cell_ids: Vec<Id> }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PageRole { Component }
+/// Which header or footer of a DOCX section (`w:headerReference` or `w:footerReference` type): the default, the first-page
+/// (`w:titlePg`) or the even-page (`w:evenAndOddHeaders`) one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StoryKind { Default, First, Even }
+/// Whether a DOCX story is a header or a footer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StoryPart { Header, Footer }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Page {
     pub id: Id, pub size: Size, pub nodes: Vec<Node>, #[serde(default)] pub notes: String,
@@ -1790,6 +1929,11 @@ pub struct ParagraphFormat {
     /// take 1..=1000; Slides refuses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_spacing_percent: Option<u32>,
+    /// How `line_spacing` (an exact or at-least pitch in EMU) is read: DOCX `w:lineRule="exact"` or `"atLeast"`. `None`
+    /// is left out of JSON and means an exact pitch, as before (HWP, HWPX and the other formats; DOCX `auto` takes
+    /// `line_spacing_percent`). `AtLeast` gives at least the natural single-line height of the line (Word's model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_rule: Option<LineRule>,
     /// Left indent in EMU, from the left margin to the text. `0` is left out of JSON.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub left_indent: i64,
@@ -1801,8 +1945,12 @@ pub struct ParagraphFormat {
     pub list: Option<ParagraphList>,
 }
 impl Default for ParagraphFormat {
-    fn default() -> Self { Self { align: "left".into(), space_before: 0, space_after: 6 * EMU_PER_PT, line_spacing: 0, indent: 0, page_break_before: false, line_spacing_percent: None, left_indent: 0, right_indent: 0, list: None } }
+    fn default() -> Self { Self { align: "left".into(), space_before: 0, space_after: 6 * EMU_PER_PT, line_spacing: 0, indent: 0, page_break_before: false, line_spacing_percent: None, line_rule: None, left_indent: 0, right_indent: 0, list: None } }
 }
+/// The meaning of `ParagraphFormat.line_spacing` when it is a pitch (`ParagraphFormat.line_rule`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum LineRule { Exact, AtLeast }
 /// Serde skip test for the zero indents (`ParagraphFormat.left_indent`, `right_indent`).
 fn is_zero_i64(value: &i64) -> bool { *value == 0 }
 fn is_zero_u32(value: &u32) -> bool { *value == 0 }
@@ -1965,8 +2113,40 @@ pub struct FigureDocument {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FigureLink { pub figure_id: Id, pub figure_revision: Revision, pub target_node_id: Id, pub representation: String, pub render_hash: String }
 
+/// A page border box as Word's 페이지 테두리 dialog writes it (record 437): the same line on the four sides of every page.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PageBorder {
+    /// `single` or `double`.
+    pub style: String,
+    /// The width of a line in eighths of a point, 2 to 96 (Word's ½ pt is 4).
+    pub size: u32,
+    /// `RRGGBB`; automatic (black) when absent.
+    #[serde(default)]
+    pub color: Option<String>,
+    /// The distance in points (0 to 31) of each line from the page edge, or from the text margins when `from_text`; Word's
+    /// dialog starts at 24.
+    #[serde(default = "PageBorder::word_space")]
+    pub space: u32,
+    /// Measured from the text margins rather than the page edge.
+    #[serde(default)]
+    pub from_text: bool,
+}
+impl PageBorder {
+    fn word_space() -> u32 { 24 }
+}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TextRange { pub paragraph_id: Id, pub start: u32, pub end: u32 }
+/// A side of a paragraph border (`Operation::SetBordersShading`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderSide { Top, Bottom, Left, Right }
+/// How `Operation::SetBordersShading` treats the borders already there: `add` the sides, `toggle` them (Word's Home > Borders
+/// buttons: the sides go when every paragraph already has them, else they are added), or `replace` the borders with exactly
+/// the sides (none: 테두리 없음).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BorderMode { #[default] Add, Toggle, Replace }
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Selection { pub node_ids: Vec<Id>, pub text_range: Option<TextRange> }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2164,6 +2344,279 @@ pub enum Operation {
     /// Sets theme colours and fonts of a slides deck (the theme of its slide master). Values not in `patch` keep their
     /// current value; an empty patch is refused. Slides only; other engines refuse it. Intent: design.
     SetTheme { patch: ThemePatch },
+    /// Re-computes the results of the body fields of a DOCX document, as Word's Update Fields does on the whole document:
+    /// the table of contents, SEQ, REF, PAGEREF and PAGE. Runs after the other operations of the change set. Only the result
+    /// text changes; the field characters and instructions stay. DOCX only; other engines refuse it. Intent: content.
+    UpdateFields,
+    /// Replaces the text of one paragraph of a DOCX header or footer. `section` is the 0-based section index, `kind` the
+    /// default, first-page or even-page part, and `paragraph` the 0-based index of the paragraph among the part's top-level
+    /// paragraphs. A section that links to the previous one edits the part it inherits, which every section that shows it
+    /// shares; the result reports them. `unlink: true` first gives the section its own copy of the inherited part (Word's
+    /// "Link to Previous" off). A section with no such part and none to inherit gets a new one, as Word's Insert > Header
+    /// does (paragraph 0). `fields: true` writes each `{PAGE}` and `{NUMPAGES}` of `text` as Word's PAGE and NUMPAGES field
+    /// (page number, page count); without it braces are plain text. With track changes on, the text is written as a tracked
+    /// change (fields are then refused). Refused when the section does not show the kind (first-page needs `w:titlePg`,
+    /// even-page needs `w:evenAndOddHeaders`). DOCX only. Intent: content.
+    SetStoryText {
+        section: u32,
+        kind: StoryKind,
+        part: StoryPart,
+        paragraph: u32,
+        text: String,
+        #[serde(default)] unlink: bool,
+        #[serde(default)] fields: bool,
+    },
+    /// Splits a DOCX section before its block `index` (0-based, at least 1 and below the block count), as Word's Insert >
+    /// Breaks > Next Page: `section_id` keeps the blocks before `index`, and the blocks from `index` go to a new section with
+    /// the same page setup, which shows the headers and footers of the section before it (Word's "Link to Previous"). The new
+    /// section's id is the first changed id; change its size, orientation, margins, columns or start with set_page_setup.
+    /// When the block before `index` is a table, an empty paragraph after it carries the break, as in Word. Header and
+    /// footer edits (set_story_text) see the new section after the document is saved and reopened. DOCX only. Intent: content.
+    InsertSectionBreak { section_id: Id, index: u32 },
+    /// Inserts a footnote at character `offset` (0-based, in the paragraph's text as replace_text counts it) of a DOCX body
+    /// paragraph, as Word's References > Insert Footnote: the reference mark goes there (style "footnote reference") and the
+    /// note, one paragraph of `text` (style "footnote text"), goes to the footnotes part, which is made when the document has
+    /// none. Footnotes are numbered in document order, so the notes after it take the next numbers. While the
+    /// document tracks changes the reference and the note's text are tracked insertions, as Word writes them. DOCX only. Intent:
+    /// content.
+    InsertFootnote { paragraph_id: Id, offset: u32, text: String },
+    /// Inserts an endnote at character `offset` (0-based, in the paragraph's text as replace_text counts it) of a DOCX body
+    /// paragraph, as Word's References > Insert Endnote: the reference mark goes there (style "endnote reference") and the
+    /// note, one paragraph of `text` (style "endnote text"), goes to the endnotes part, which is made when the document has
+    /// none. Endnotes are numbered i, ii, iii, ... in document order, apart from the footnotes, and are shown at the end of the
+    /// document. While the document tracks changes the reference and the note's text are tracked insertions. DOCX only.
+    /// Intent: content.
+    InsertEndnote { paragraph_id: Id, offset: u32, text: String },
+    /// Adds a bookmark named `name` on characters `range.start`..`range.end` of a DOCX paragraph (a point when they are equal),
+    /// as Word's Insert > Bookmark > Add: a `w:bookmarkStart` before the range and a `w:bookmarkEnd` after it, with the id after
+    /// the highest annotation id. A name starts with a letter and holds letters, digits and `_`; Word keeps its first 40
+    /// characters. A bookmark of the same name moves here, as in Word. The document's bookmarks are listed in the artifact's
+    /// native state under `docx.bookmarks`. Track Changes does not record it (as in Word). Alone in its change set. DOCX only.
+    /// Intent: content.
+    InsertBookmark { range: TextRange, name: String },
+    /// Inserts a cross-reference to the text of the DOCX bookmark `bookmark` at character `offset` of a paragraph, as Word's
+    /// References > Cross-reference (reference type Bookmark, insert reference to Bookmark text): a `REF bookmark \h` field
+    /// whose result is the bookmark's text in the formatting of its first run; without `hyperlink` (default true, Word's "Insert
+    /// as hyperlink") a `w:fldSimple` of `REF bookmark`. The bookmark lies in one paragraph of the body. While the
+    /// document tracks changes the field is a tracked insertion, as Word writes it (a field of the code, with or without `\h`).
+    /// Alone in its change set. DOCX only. Intent: content.
+    InsertCrossReference {
+        paragraph_id: Id,
+        offset: u32,
+        bookmark: String,
+        #[serde(default = "cross_reference_hyperlink")]
+        hyperlink: bool,
+    },
+    /// Word's References > Insert Caption (record 432): the caption `label n` (then `title`) in a new paragraph of the caption
+    /// style below the table or picture `target_id` (above it with `above`), or, for a paragraph `target_id`, at `offset` of
+    /// that paragraph, which then takes the caption style (Word's caption at a caret, no object selected). `n` is the field
+    /// `SEQ label \* ARABIC`; the captions of the label are numbered again in document order. `exclude_label` leaves the label
+    /// out. The label is one word (Word's 그림, 표, 수식). A table or picture caption is for a block of the body. While the
+    /// document tracks changes the caption is a tracked insertion, as Word writes it (record 425). A package operation: it
+    /// goes alone in its change set.
+    InsertCaption {
+        target_id: Id,
+        #[serde(default)]
+        offset: u32,
+        label: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        above: bool,
+        #[serde(default)]
+        exclude_label: bool,
+        /// Word's caption numbering format, the `\*` switch of the label's `SEQ` fields (record 441): `ARABIC`, `ROMAN`, `roman`,
+        /// `ALPHABETIC`, `alphabetic`, `CIRCLENUM`, `GANADA` or `CHOSUNG`. Given, the label's captions already in the document
+        /// take it too, as in Word; absent, the new caption takes the format of the label's first caption, else `ARABIC`.
+        #[serde(default)]
+        number_format: Option<String>,
+    },
+    /// Word's Insert > Text Box (records 433, 438): a text box of `width` x `height` EMU (default 144 x 36 pt) holding `text`,
+    /// one paragraph per line, anchored at `offset` of the paragraph `paragraph_id`, as Word 16 writes it: a `wps:wsp` text
+    /// box with a 0.5 pt black line and Word's insets, and its VML for older readers. Without `wrap` the box sits in the
+    /// line (`wp:inline`); with `wrap` it floats (`wp:anchor`) `left` EMU right of the column and `top` EMU below the top of
+    /// the paragraph, and text wraps around it as `wrap` says. While the document tracks changes the box and its text are
+    /// tracked insertions, as Word writes them (record 425). A package operation: it goes alone in its change set.
+    InsertTextBox {
+        paragraph_id: Id,
+        offset: u32,
+        text: String,
+        #[serde(default = "text_box_width")]
+        width: i64,
+        #[serde(default = "text_box_height")]
+        height: i64,
+        #[serde(default)]
+        wrap: Option<TextBoxWrap>,
+        #[serde(default)]
+        left: i64,
+        #[serde(default)]
+        top: i64,
+    },
+    /// Applies the paragraph style `style` (a `styleId` or a display name such as "heading 1") to a DOCX paragraph, as Word's
+    /// Home > Styles gallery: the paragraph takes the style's formatting, its direct paragraph formatting (alignment,
+    /// spacing, indents, page break before, list) goes, and the direct formatting of its characters stays. Refused for a
+    /// character, table or numbering style. DOCX only. Intent: design.
+    SetParagraphStyle { paragraph_id: Id, style: String },
+    /// Turns Word's Track Changes on or off for the DOCX document (`w:trackRevisions` in the settings part, made when the
+    /// document has none), as Word's Review > Track Changes. While it is on, later text edits are written as tracked changes;
+    /// the changes already in the document stay. DOCX only. Intent: content.
+    SetTrackChanges { on: bool },
+    /// Word's 디자인 > 워터마크 (record 435): `text` is one of the strings of Word's watermark gallery (기밀, 복사 금지, 초안,
+    /// 예제, 급함, 긴급), diagonal unless `horizontal`, put in every header part a page shows as Word's gallery entry writes it
+    /// (a `Watermarks` content control holding a VML WordArt `v:shape`, silver, 50 % opaque, centred on the margins); a
+    /// watermark already there is replaced. Without `text`, Word's 워터마크 제거: the watermarks go from every header. A package
+    /// operation: it goes alone in its change set and is refused while Track Changes is on.
+    SetWatermark {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        horizontal: bool,
+    },
+    /// Word's Insert > Shapes for the gallery's rectangle, oval, line and arrow (record 470): a shape `width` x `height` EMU
+    /// anchored at `offset` of the paragraph `paragraph_id`, in front of the text, `left` EMU right of the column and `top` EMU
+    /// below the top of the paragraph, as Word 16 writes it: a `wps:wsp` with Word's `wps:style` (theme accent 1) and its VML
+    /// for older readers. A line runs from the top left to the bottom right of its box; an arrow is a line with an arrowhead at
+    /// its end. A package operation: it goes alone in its change set and is refused while Track Changes is on.
+    InsertShape {
+        paragraph_id: Id,
+        offset: u32,
+        shape: ShapeKind,
+        width: i64,
+        height: i64,
+        #[serde(default)]
+        left: i64,
+        #[serde(default)]
+        top: i64,
+    },
+    /// Word's 각주 및 미주 > 미주 위치 (record 440): with `section_end` the settings' `w:endnotePr` takes Word's
+    /// `<w:pos w:val="sectEnd"/>` and the endnotes go at the end of each section; without it the `w:pos` goes and the endnotes are
+    /// at the end of the document. A package operation: it goes alone in its change set and is refused while Track Changes is on.
+    SetEndnotePosition {
+        #[serde(default)]
+        section_end: bool,
+    },
+    /// Word's 디자인 > 페이지 테두리 상자 (record 437): every section's `w:pgBorders` becomes `border` on all four sides, as
+    /// Word's dialog writes it; without `border`, Word's 없음 takes the element out of every section. A package operation:
+    /// it goes alone in its change set and is refused while Track Changes is on.
+    SetPageBorders {
+        #[serde(default)]
+        border: Option<PageBorder>,
+    },
+    /// Word's 디자인 > 페이지 색 (record 436): `color` (`RRGGBB`) becomes the document's `w:background w:color`, the first
+    /// child of `w:document`; without `color`, Word's 색 없음 takes the element out. The settings part is left as it is. A
+    /// package operation: it goes alone in its change set and is refused while Track Changes is on.
+    SetPageColor {
+        #[serde(default)]
+        color: Option<String>,
+    },
+    /// Adds a comment on characters `range.start`..`range.end` of a DOCX paragraph, as Word's Review > New Comment: a
+    /// `w:commentRangeStart` before the range, a `w:commentRangeEnd` and a reference run (style "annotation reference") after
+    /// it, and a `w:comment` of `text` (a paragraph per line, style "annotation text") by `author` (default "DesignLLMTool")
+    /// with `initials` (default: the first letter of each word of the author) and the time of the edit. The comments part, its
+    /// relationship, its content type and the two styles are made when the document has none; the comments already there
+    /// keep their bytes and the new one takes the id after the highest. Alone in its change set. DOCX only. Intent: content.
+    InsertComment {
+        range: TextRange,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initials: Option<String>,
+    },
+    /// Deletes the DOCX comment whose `w:id` is `comment_id`, as Word's Review > Delete: its range marks, its reference and its
+    /// entry leave, with the entries of the comment parts beside it. The document's comments are listed in the artifact's
+    /// native state under `docx.comments`. Alone in its change set. DOCX only. Intent: content.
+    RemoveComment { comment_id: String },
+    /// Inserts Word's References > Table of Contents > Automatic Table 1 before top-level block `index` (0-based) of section
+    /// `section_id`: a "목차" heading (style "TOC Heading") and the field `TOC \o "1-3" \h \z \u` in a table-of-contents
+    /// content control, whose entries are filled at once from the headings of levels 1 to 3 with their pages (styles "toc 1"
+    /// to "toc 3"), as update_fields fills them. Missing styles are added. Refused with track changes on. Alone in its change
+    /// set. DOCX only. Intent: content.
+    InsertTableOfContents { section_id: Id, index: u32 },
+    /// Accepts (`accept` true) or rejects every tracked change of the DOCX document, as Word's Review > Accept All Changes /
+    /// Reject All Changes: insertions, deletions, moves, paragraph marks, table rows and formatting changes of runs,
+    /// paragraphs, sections and tables, in the body, headers, footers, notes and comments. A kind whose result is not
+    /// measured against Word (cell insertions, deletions and merges, custom XML ranges, numbering changes, changes inside
+    /// equations, a removed paragraph mark before a table or a section break) refuses the whole operation. Alone in its
+    /// change set. DOCX only. Intent: content.
+    ResolveAllRevisions { accept: bool },
+    /// Word's Home > Borders and Home > Shading (테두리 및 음영) on DOCX paragraphs or on characters of one paragraph, written
+    /// as Word 16 writes them (measured 2026-12-19). On whole paragraphs (`paragraph_ids`): `borders` gives sides of `w:pBdr`
+    /// (single, 1/2 pt, automatic colour; 1 pt from the text above and below, 4 pt beside it) changed by `border_mode`, and
+    /// `shading` a `w:shd` fill. On characters (`range`, not empty): any side gives the characters Word's box border
+    /// (`w:bdr`), an empty `borders` takes it away, and `shading` fills the characters (`w:shd` in the run properties).
+    /// `shading` is `#RRGGBB`, or `none` to take the fill away. Give `paragraph_ids` or `range`, and `borders` or `shading`.
+    /// Refused with track changes on. Alone in its change set. DOCX only. Intent: design.
+    SetBordersShading {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        paragraph_ids: Vec<Id>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<TextRange>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        borders: Option<Vec<BorderSide>>,
+        #[serde(default)]
+        border_mode: BorderMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shading: Option<String>,
+    },
+    /// Word's Insert > Link on characters `range.start`..`range.end` of a DOCX paragraph: the runs go into a `w:hyperlink` to
+    /// `url` (an external relationship; `w:history` on, `tooltip` as Word's ScreenTip) and take the character style
+    /// "Hyperlink", which is added as Word defines it when the document lacks it. Refused with track changes on, for an empty
+    /// range, and for a range that is not in plain runs of the paragraph (inside a link, field or content control). Alone in
+    /// its change set. DOCX only. Intent: content.
+    InsertHyperlink {
+        range: TextRange,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tooltip: Option<String>,
+    },
+    /// Paste of a copy from the same DOCX: `source`'s characters go in at grapheme `at` of `paragraph_id` with their formatting,
+    /// links and pictures (docx `copy_text.rs`). Intent: content.
+    CopyText { source: TextRange, paragraph_id: Id, at: u32 },
+    /// Word's format painter carrying a list item: paragraph `paragraph_id` becomes an item of the list of paragraph
+    /// `list_of`, at its level, so it numbers on from it (the same `w:numId` and `w:ilvl`). Refused when `list_of` is not a
+    /// list item. DOCX only, from the desktop's painter. Intent: design.
+    JoinList { paragraph_id: Id, list_of: Id },
+    /// Home > 다단계 목록 on a DOCX paragraph. With `template` (Word's Korean gallery entries 1 to 4: "1 / 1.1", "1. / 1.1.",
+    /// "１ / １-１", "１ / 가)"), the paragraph becomes the item at `level` (0 to 8) of a new list of that definition, or of the
+    /// list just above when that list is the same entry; without it, a list item moves to `level` of its own list (목록 수준
+    /// 변경), keeping its `w:numId`. The level's number pattern and indents then apply. DOCX only. Intent: design.
+    ApplyListTemplate {
+        paragraph_id: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template: Option<u8>,
+        #[serde(default)]
+        level: u8,
+    },
+    /// Word's Home > 들여쓰기 늘림 (`step` 1) / 줄임 (-1), as Tab / Shift+Tab at the start of a list item: an item after the first
+    /// of its list moves a level down or up, nothing past level 1 or 9; any other paragraph's left indent moves by 0.5 inch,
+    /// stopping at the margin. `selection` holds the other paragraphs of a selection that starts at `paragraph_id`, in document
+    /// order; Word's button then acts on the selection as a whole (record 384, measured): a selection that starts at a list's
+    /// first item moves that list only, any other selection moves each of its list items a level (first items too) and leaves
+    /// its other paragraphs, and a selection without list items moves each paragraph's left indent. DOCX only. Intent: design.
+    ListIndent {
+        paragraph_id: Id,
+        step: i8,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        selection: Vec<Id>,
+    },
+    /// Word's Enter (record 386): the paragraph keeps its text before grapheme `offset`, and a new paragraph `new_paragraph_id`
+    /// after it takes the rest. Both keep the paragraph's style, properties and list, except at the end of a paragraph whose
+    /// style names another style to follow (`w:next`): the new paragraph then has that style and no direct properties.
+    /// `new_paragraph_id` must not be in use. DOCX, and HWPX for a paragraph of a section's body or of a table cell, whose tabs,
+    /// line breaks and inline objects after `offset` move to the new paragraph (Hangul's Enter: the new paragraph takes no page
+    /// break, record 412), and HWP for a section's body paragraph with no control but the section and column definitions,
+    /// no range tag or inline mark, whose tabs and line breaks do not all lie after `offset` (record 412). Intent: content.
+    SplitParagraph { paragraph_id: Id, offset: u32, new_paragraph_id: Id },
+    /// Word's Backspace at the start of `next_id` / Delete at the end of `paragraph_id` (record 386): the two paragraphs, next
+    /// to each other in one body or cell, become one with the text of both. It keeps the properties of `paragraph_id`, or of
+    /// `next_id` when `paragraph_id` has no text (measured); the paragraph that does not keep them is removed. DOCX, and HWPX
+    /// for next paragraphs of a section's body, where Hangul's rule is the same (record 412); HWPX refuses a join that would
+    /// move a tab, line break or inline object, or drop a paragraph holding a control or markup. HWP joins two body
+    /// paragraphs of one section that hold no control (the first may hold the section and column definitions when it has
+    /// text), range tag or inline mark, and refuses a join that would add a kind of tab or line break to the first one
+    /// (record 412). Intent: content.
+    MergeParagraphs { paragraph_id: Id, next_id: Id },
 }
 impl Operation {
     /// Every variant is listed (no wildcard): a new operation must choose its intent.
@@ -2174,7 +2627,8 @@ impl Operation {
             | Self::ArrangePanels { .. } | Self::SetLayout { .. } | Self::SetAxisTicks { .. } | Self::SetVariantStyle { .. }
             | Self::SetPageSize { .. } | Self::SetNodeAppearance { .. } | Self::SetNodeTransform { .. } | Self::SetCanvasImageCrop { .. }
             | Self::SetCanvasTableColumnWidths { .. } | Self::SetPlotDisplay { .. } | Self::SetCanvasPageGuides { .. }
-            | Self::SetFigureImageTransform { .. } | Self::SetTheme { .. } => Intent::Design,
+            | Self::SetFigureImageTransform { .. } | Self::SetTheme { .. } | Self::SetParagraphStyle { .. } | Self::SetBordersShading { .. }
+            | Self::JoinList { .. } | Self::ApplyListTemplate { .. } | Self::ListIndent { .. } => Intent::Design,
             Self::PutToken { .. } | Self::RemoveToken { .. } | Self::SetTokenMode { .. }
             | Self::BindToken { .. } | Self::UnbindToken { .. } => Intent::Design,
             Self::SetPlot { .. } | Self::PutDataset { .. } | Self::SetFigureImageCalibration { .. } => Intent::Data,
@@ -2195,7 +2649,7 @@ impl Operation {
                 | OfficeEdit::TableText { .. } | OfficeEdit::Merge { .. } | OfficeEdit::Split { .. } | OfficeEdit::InsertRows { .. }
                 | OfficeEdit::DeleteRows { .. } | OfficeEdit::InsertColumns { .. } | OfficeEdit::DeleteColumns { .. }
                 | OfficeEdit::InsertCells { .. } | OfficeEdit::DeleteCells { .. } | OfficeEdit::RunMacro { .. }, .. } => Intent::Content,
-            Self::EditOfficeObject { edit: OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. } | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. }, .. } => Intent::Design,
+            Self::EditOfficeObject { edit: OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. } | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. } | OfficeEdit::InsertChartSheet { .. }, .. } => Intent::Design,
             Self::EditOfficeObject { edit: OfficeEdit::SetPageSetup { .. } | OfficeEdit::InsertPageBreak { .. } | OfficeEdit::RemovePageBreak { .. }
                 | OfficeEdit::SetPrintArea { .. } | OfficeEdit::SetPrintTitles { .. }, .. } => Intent::Design,
             Self::EditOfficeObject { edit: OfficeEdit::SetSheetView { .. } | OfficeEdit::SetWindowSplit { .. } | OfficeEdit::PaintFormats { .. }
@@ -2215,8 +2669,9 @@ impl Operation {
             // workbookProtection). Cells and data stay as they are (see ProtectSheet): Design, like the other sheet settings.
             Self::EditOfficeObject { edit: OfficeEdit::OutlineGroup { .. } | OfficeEdit::OutlineShowLevels { .. } | OfficeEdit::ProtectSheet { .. }
                 | OfficeEdit::UnprotectSheet { .. } | OfficeEdit::ProtectWorkbook { .. } | OfficeEdit::UnprotectWorkbook { .. }, .. } => Intent::Design,
-            Self::EditOfficeObject { edit: OfficeEdit::ReplaceText { .. }, .. } => Intent::Content,
-            Self::ReplaceText { .. } | Self::SetText { .. } | Self::AddNode { .. } | Self::RemoveNode { .. } | Self::InsertFlowBlock { .. }
+            Self::EditOfficeObject { edit: OfficeEdit::ReplaceText { .. } | OfficeEdit::SetCellNote { .. } | OfficeEdit::DeleteCellNote { .. } | OfficeEdit::ThreadedComment { .. }, .. } => Intent::Content,
+            Self::ReplaceText { .. } | Self::UpdateFields | Self::SetText { .. } | Self::AddNode { .. } | Self::RemoveNode { .. } | Self::InsertFlowBlock { .. }
+            | Self::SplitParagraph { .. } | Self::MergeParagraphs { .. }
             | Self::InsertPage { .. } | Self::RemovePage { .. } | Self::DuplicatePage { .. } | Self::ReorderPages { .. } | Self::SetPageNotes { .. }
             | Self::SetCanvasBoardMemos { .. }
             | Self::SetCanvasPageSections { .. }
@@ -2227,7 +2682,10 @@ impl Operation {
             | Self::SetCanvasTableStructure { .. } | Self::RenamePage { .. } | Self::SetPageRole { .. } | Self::SetPageLayout { .. }
             | Self::InstantiateComponent { .. } | Self::DetachInstance { .. }
             | Self::SetDiagramProvenance { .. } | Self::SetCommonLegend { .. } | Self::SetFigureVisualReview { .. }
-            | Self::SetNodePath { .. } | Self::SetGroupRepeat { .. } | Self::SetGroupCondition { .. } => Intent::Content,
+            | Self::SetNodePath { .. } | Self::SetGroupRepeat { .. } | Self::SetGroupCondition { .. } | Self::SetStoryText { .. }
+            | Self::InsertSectionBreak { .. } | Self::InsertFootnote { .. } | Self::InsertEndnote { .. } | Self::InsertBookmark { .. } | Self::InsertCrossReference { .. } | Self::InsertCaption { .. } | Self::InsertTextBox { .. } | Self::SetWatermark { .. } | Self::InsertShape { .. } | Self::SetEndnotePosition { .. } | Self::SetPageBorders { .. } | Self::SetPageColor { .. } | Self::SetTrackChanges { .. } | Self::InsertComment { .. }
+            | Self::RemoveComment { .. } | Self::InsertTableOfContents { .. } | Self::ResolveAllRevisions { .. } | Self::InsertHyperlink { .. }
+            | Self::CopyText { .. } => Intent::Content,
         }
     }
     /// Every intent a change set must allow for this operation: `intent()`, plus the further intents of the edit (see
@@ -2255,7 +2713,9 @@ impl OfficeEdit {
             OfficeEdit::SortRangeKeys { .. } | OfficeEdit::Subtotal { .. } | OfficeEdit::RemoveDuplicates { .. } | OfficeEdit::TextToColumns { .. } => &[Intent::Content, Intent::Design],
             OfficeEdit::SetTableHeaderRow { .. } | OfficeEdit::SetTableTotalsRow { .. } | OfficeEdit::SetTableTotal { .. }
             | OfficeEdit::ResizeTable { .. } | OfficeEdit::ConvertTableToRange { .. } | OfficeEdit::RenameTable { .. }
-            | OfficeEdit::SetTableCalculatedColumn { .. }
+            | OfficeEdit::SetTableCalculatedColumn { .. } | OfficeEdit::InsertChartSheet { .. }
+            | OfficeEdit::PivotCreate { .. } | OfficeEdit::PivotSetSpec { .. } | OfficeEdit::PivotSetSource { .. }
+            | OfficeEdit::PivotRefresh { .. } | OfficeEdit::PivotDelete { .. }
             | OfficeEdit::SetTableFilterButton { visible: true, .. } | OfficeEdit::CreateTable { header: true, .. } => &[Intent::Content],
             OfficeEdit::SetSheetVisibility { .. } | OfficeEdit::InsertChart { .. } | OfficeEdit::EditChart { .. }
             | OfficeEdit::SetChartData { .. } | OfficeEdit::SetDrawingAnchor { .. } | OfficeEdit::DeleteDrawing { .. }
@@ -2277,12 +2737,10 @@ impl OfficeEdit {
             | OfficeEdit::SetDataValidation { .. } | OfficeEdit::ClearDataValidation { .. } | OfficeEdit::SetCellText { .. }
             | OfficeEdit::SetCalcMode { .. } | OfficeEdit::Recalculate { .. } | OfficeEdit::AddDefinedName { .. }
             | OfficeEdit::EditDefinedName { .. } | OfficeEdit::DeleteDefinedName { .. } | OfficeEdit::CreateNamesFromSelection { .. }
-            | OfficeEdit::PivotCreate { .. } | OfficeEdit::PivotSetSpec { .. } | OfficeEdit::PivotSetSource { .. }
-            | OfficeEdit::PivotRefresh { .. } | OfficeEdit::PivotDelete { .. }
             | OfficeEdit::SetSheetView { .. } | OfficeEdit::SetWindowSplit { .. } | OfficeEdit::PaintFormats { .. }
             | OfficeEdit::ApplyCellStyle { .. } | OfficeEdit::AddCellStyle { .. } | OfficeEdit::EditCellStyle { .. }
             | OfficeEdit::DeleteCellStyle { .. } | OfficeEdit::RenameCellStyle { .. } | OfficeEdit::SetTableStyle { .. }
-            | OfficeEdit::ReplaceText { .. } | OfficeEdit::IgnoreErrors { .. } | OfficeEdit::ResetIgnoredErrors { .. }
+            | OfficeEdit::ReplaceText { .. } | OfficeEdit::SetCellNote { .. } | OfficeEdit::DeleteCellNote { .. } | OfficeEdit::ThreadedComment { .. } | OfficeEdit::IgnoreErrors { .. } | OfficeEdit::ResetIgnoredErrors { .. }
             | OfficeEdit::SetTableFilterButton { visible: false, .. } | OfficeEdit::CreateTable { header: false, .. } => &[],
         }
     }
@@ -2427,6 +2885,16 @@ pub struct RenderPage {
     /// Nodes rotated or mirrored about the centre of their bounds. Empty (left out of JSON) on a page without them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub node_transforms: Vec<NodeTransform>,
+    /// Nodes whose primitives are drawn only inside a rectangle. Empty (left out of JSON) on a page without them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_clips: Vec<NodeClip>,
+}
+/// What a node's primitives draw outside `rect` is not shown. `rect` is page EMU in the node's layout frame (before its
+/// `node_transforms` turn). Several entries for one node intersect; an empty rect hides the node's primitives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeClip {
+    pub node_id: Id,
+    pub rect: Rect,
 }
 /// Rotation and mirroring of one node's primitives. The renderer applies the mirror first, then the clockwise rotation, both
 /// about the centre of `bounds` (page EMU). A node with neither has no entry.
@@ -2496,7 +2964,39 @@ pub struct GlyphMetric { pub glyph_id: u32, pub font_key: String, pub position: 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FontFaceRef { pub key: String, pub file_sha256: String, pub face_index: u32, pub postscript_name: String, pub family: String, pub variations: BTreeMap<String, String> }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct ShapedText { pub size: Size, pub baseline: i64, pub ascent: i64, pub descent: i64, pub line_gap: i64, pub cap_height: i64, pub glyphs: Vec<GlyphMetric>, pub caret_x: Vec<i64>, pub grapheme_rects: Vec<Rect>, pub fonts_used: Vec<FontFaceRef>, pub missing_glyphs: Vec<String> }
+pub struct ShapedText { pub size: Size, pub baseline: i64, pub ascent: i64, pub descent: i64, pub line_gap: i64, pub cap_height: i64, pub glyphs: Vec<GlyphMetric>, pub caret_x: Vec<i64>, pub grapheme_rects: Vec<Rect>, pub fonts_used: Vec<FontFaceRef>, pub missing_glyphs: Vec<String>,
+    /// OS/2 `usWinDescent` (the largest of the faces used): the descent Word puts under the baseline of a DOCX line. 0 when
+    /// unknown, which keeps the layout's own rule.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub win_descent: i64,
+    /// Word's line height for the faces used when one of them is East Asian (claims a Japanese, Chinese or Korean code page): 1.3
+    /// times its OS/2 Windows height, or the other faces' own line height when larger; and for a Word run (`TextShaping::word_fonts`)
+    /// drawn in several faces, the largest of their own lines, or in a Latin face whose Word line is not its own (the larger of its
+    /// Windows height and its own line; its typo line with USE_TYPO_METRICS). 0 otherwise. Only DOCX layout takes it
+    /// (docs/office/word-ealine-model.md §4.1, §6.1, word-font-model.md §4.3).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub east_asian_line: i64,
+    /// The depth under the baseline of that line: the font's `usWinDescent` and half the added space (the typo descender of a Latin
+    /// face with USE_TYPO_METRICS). 0 with `east_asian_line`.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub east_asian_depth: i64,
+    /// The superscript and subscript values of the text's first face (OS/2), at the shaped size: what Word draws a
+    /// `w:vertAlign` run with (docs/office/word-vertalign-model.md). None when the face has no OS/2 table or is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scripts: Option<ScriptMetrics>,
+    /// The space Word puts between East Asian and Latin text after each grapheme (`TextShaping::east_asian_letter_spacing`,
+    /// `east_asian_digit_spacing`), already in `caret_x`; empty when the text has none. A squeezed DOCX line gives part of it up
+    /// (docs/office/word-justify-model.md §3.4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub east_asian_spacing: Vec<i64> }
+/// A face's OS/2 superscript and subscript values scaled to a font size (EMU): the vertical size and the offset from the
+/// baseline (up for the superscript, down for the subscript), and `usWinAscent`. `device`: the face's Windows GDI ascent,
+/// descent and external leading at 600 dpi for the font size (pixels per em the size in 1/600 in, half up), in EMU of 1/600 in;
+/// Word 16 raises and lowers a script run by them (docs/office/word-vertalign-model.md §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptMetrics { pub superscript_size: i64, pub superscript_offset: i64, pub subscript_size: i64, pub subscript_offset: i64, pub win_ascent: i64,
+    #[serde(default)]
+    pub device: [i64; 3] }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSnapshot { pub id: Id, pub artifact_id: Id, pub revision: Revision, pub profile: RenderProfile, pub scene: RenderScene, pub preview: Option<AssetRef>, pub preview_transform: Option<ViewTransform> }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2566,6 +3066,16 @@ pub trait RenderProvider: Send + Sync {
     fn hit_test(&self, page: &RenderPage, point: Point) -> DltResult<Option<HitTestResult>>;
     fn caret_rect(&self, page: &RenderPage, position: &TextPosition) -> DltResult<Rect>;
     fn selection_rects(&self, page: &RenderPage, range: &TextRange) -> DltResult<Vec<Rect>>;
+    /// DOCX equations: the OpenType MATH data of the face `style` names. None when the face has none (the default).
+    fn math_font(&self, _style: &Style) -> Option<MathFont> { None }
+    /// The ink of the glyphs of `shaped` (shaped in `style`): how far it reaches above and below the baseline, EMU. None when not known.
+    fn ink_extent(&self, _shaped: &ShapedText, _style: &Style) -> Option<(i64, i64)> { None }
+    /// DOCX equations: the single glyph `text` in the face of `style`, as the first OpenType MATH vertical variant whose height reaches
+    /// `min_height` (EMU), or the largest one. None when the face has no variants for it (the default).
+    fn math_variant(&self, _text: &str, _style: &Style, _min_height: i64) -> Option<ShapedText> { None }
+    /// The outlines of the glyphs of `shaped` (shaped in `style`) at `style.font_size`, for text a format draws as a shape (DOCX VML
+    /// WordArt): EMU from the pen's start on the baseline, y down. None when not known (the default).
+    fn glyph_outlines(&self, _shaped: &ShapedText, _style: &Style) -> Option<Vec<PathCommand>> { None }
 }
 pub struct EngineContext<'a> { pub assets: &'a dyn AssetStore, pub renderer: &'a dyn RenderProvider }
 pub trait EngineAdapter: Send + Sync {
@@ -2876,6 +3386,23 @@ mod tests {
         invalid["unexpected"] = serde_json::json!(1);
         assert!(serde_json::from_value::<ParagraphFormat>(invalid).is_err());
     }
+    #[test]
+    fn node_clips_are_left_out_of_json_while_empty_and_round_trip() {
+        let plain = RenderPage { id: "p".into(), page_index: 0, size: Size { width: 100, height: 100 }, primitives: vec![], source_map: vec![], node_transforms: vec![], node_clips: vec![] };
+        let json = serde_json::to_value(&plain).unwrap();
+        assert_eq!(json.get("node_clips"), None, "a page without clips adds no JSON");
+        assert_eq!(json, serde_json::json!({"id": "p", "page_index": 0, "size": {"width": 100, "height": 100}, "primitives": [], "source_map": []}));
+        // JSON written before the field existed reads as a page without clips.
+        let old: RenderPage = serde_json::from_value(json.clone()).unwrap();
+        assert!(old.node_clips.is_empty());
+        assert_eq!(serde_json::to_value(&old).unwrap(), json);
+        let clipped = RenderPage { node_clips: vec![NodeClip { node_id: "n".into(), rect: Rect { x: 1, y: 2, width: 3, height: 4 } }], ..plain };
+        let json = serde_json::to_value(&clipped).unwrap();
+        assert_eq!(json["node_clips"], serde_json::json!([{"node_id": "n", "rect": {"x": 1, "y": 2, "width": 3, "height": 4}}]));
+        let back: RenderPage = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(back.node_clips, clipped.node_clips);
+        assert_eq!(serde_json::to_value(&back).unwrap(), json);
+    }
     #[test] fn unit_conversions_and_half_up_are_exact() {
         assert_eq!(pixels(EMU_PER_INCH, 300).unwrap(), 300);
         assert_eq!(pixels(EMU_PER_INCH / 2, 1).unwrap(), 1);
@@ -3136,7 +3663,7 @@ pub enum WorkbookCfKind {
     /// `colorScale`: 2 or 3 threshold `points` with their `colors` (`#RRGGBB`), in the same order.
     ColorScale { points: Vec<WorkbookCfPoint>, colors: Vec<String> },
     /// `dataBar`: a bar from `min` to `max` in `color`. `show_value` false hides the number.
-    DataBar { min: WorkbookCfPoint, max: WorkbookCfPoint, color: String, show_value: bool },
+    DataBar { min: WorkbookCfPoint, max: WorkbookCfPoint, color: String, show_value: bool, #[serde(default, skip_serializing_if = "Option::is_none")] options: Option<WorkbookDataBarOptions> },
     /// `iconSet`: the icon set name (such as `3TrafficLights1`), one threshold per icon (lowest first), `reverse` flips
     /// the icon order, `show_value` false hides the number. `3Stars`, `3Triangles` and `5Boxes` are Excel 2010 sets, written in
     /// the x14 part of the worksheet.
@@ -3215,6 +3742,41 @@ pub struct WorkbookValidation {
 }
 
 fn workbook_default_true() -> bool { true }
+
+/// Word's Cross-reference dialog inserts the reference as a hyperlink unless that box is cleared.
+fn cross_reference_hyperlink() -> bool { true }
+/// A shape of Word's Insert > Shapes gallery (record 470).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    /// 사각형 (`prst="rect"`).
+    Rectangle,
+    /// 타원 (`prst="ellipse"`).
+    Ellipse,
+    /// 선 (`prst="line"`).
+    Line,
+    /// 화살표: a line with an arrowhead at its end (`a:tailEnd type="triangle"`).
+    Arrow,
+}
+
+/// How text wraps around a floating text box (Word's Layout Options, record 438).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TextBoxWrap {
+    /// 정사각형: text on both sides of the box's rectangle.
+    Square,
+    /// 위/아래: text above and below the box only.
+    TopAndBottom,
+    /// 텍스트 앞: the box over the text, which does not wrap.
+    InFront,
+    /// 텍스트 뒤: the box under the text, which does not wrap.
+    Behind,
+}
+
+/// 144 pt, the width of the text box Insert > Text Box makes here.
+fn text_box_width() -> i64 { 1_828_800 }
+/// 36 pt.
+fn text_box_height() -> i64 { 457_200 }
 
 /// The rule type (`dataValidation/@type`). `Any` has no type and only carries an input message. Operators keep their OOXML
 /// spelling (`between`, `notBetween`, `equal`, `notEqual`, `greaterThan`, `lessThan`, `greaterThanOrEqual`, `lessThanOrEqual`).
@@ -3396,11 +3958,15 @@ mod office_edit_intent_table_tests {
     fn samples() -> Vec<Value> {
         vec![
             json!({"action": "set_sheet_visibility", "visible": true}),
+            json!({"action": "set_cell_note", "cell": "B2", "text": "Check", "author": "Tester"}),
+            json!({"action": "delete_cell_note", "cell": "B2"}),
+            json!({"action": "threaded_comment", "cell": "B2", "change": {"kind":"resolve", "resolved":true}}),
             json!({"action": "insert_chart", "data": "A1:B4", "place": "D2:J12", "chart_type": "column_clustered"}),
             json!({"action": "edit_chart", "index": 0, "spec": {"chart_type": "column_clustered", "series": [{"values": "Sheet1!$B$2:$B$4"}]}}),
             json!({"action": "set_chart_data", "index": 0, "data": "A1:B4"}),
             json!({"action": "set_drawing_anchor", "index": 0, "from": {"col": 0, "row": 0}, "to": {"col": 4, "row": 8}}),
             json!({"action": "delete_drawing", "index": 0}),
+            json!({"action": "insert_chart_sheet", "data": "A1:B4", "chart_type": "column_clustered"}),
             json!({"action": "clear_cells", "range": "A1:B4", "what": "all"}),
             json!({"action": "sort_range", "range": "A1:B4", "key_column": 2, "descending": true}),
             json!({"action": "sort_range_keys", "range": "A1:B4", "keys": [{"column": 2, "descending": true}], "header": true}),
@@ -3504,11 +4070,15 @@ mod office_edit_intent_table_tests {
     /// The table: `action: intent | every intent the operation needs`, one row per variant, the intents in alphabetical order.
     const EXPECTED: &str = "\
 set_sheet_visibility: content | content
+set_cell_note: content | content
+delete_cell_note: content | content
+threaded_comment: content | content
 insert_chart: design | design
 edit_chart: design | design
 set_chart_data: design | design
 set_drawing_anchor: design | design
 delete_drawing: design | design
+insert_chart_sheet: design | content design
 clear_cells: content | content design
 sort_range: content | content design
 sort_range_keys: data | content data design
@@ -3568,11 +4138,11 @@ add_defined_name: data | data
 edit_defined_name: data | data
 delete_defined_name: data | data
 create_names_from_selection: data | data
-pivot_create: data | data
-pivot_set_spec: data | data
-pivot_set_source: data | data
-pivot_refresh: data | data
-pivot_delete: data | data
+pivot_create: data | content data
+pivot_set_spec: data | content data
+pivot_set_source: data | content data
+pivot_refresh: data | content data
+pivot_delete: data | content data
 set_sheet_view: design | design
 set_window_split: design | design
 paint_formats: design | design
