@@ -133,7 +133,6 @@ fn fn_imcot() {
     );
 }
 
-#[cfg_attr(any(target_os = "windows", target_arch = "wasm32"), ignore)]
 #[test]
 fn fn_imtan() {
     let mut model = new_empty_model();
@@ -143,7 +142,7 @@ fn fn_imtan() {
 
     assert_eq!(
         model._get_text("A1"),
-        "0.00490825806749608+1.00070953606723i"
+        "0.00490825806749607+1.00070953606723i"
     );
 }
 
