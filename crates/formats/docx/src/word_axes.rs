@@ -597,6 +597,22 @@ impl Product {
         Product { renderer, layout_fonts }
     }
 
+    /// Whether every font in `families` is installed: a run in it is drawn with a face of that name, not a substitute or a
+    /// fallback. A test that compares the product with Word's measurements names the fonts its cases need and returns when
+    /// this is false: with other faces the product lays the cases out differently than Word did (bugs/release-ci-tests.md).
+    /// The missing fonts are printed.
+    pub(crate) fn has_fonts(&self, test: &str, families: &[&str]) -> bool {
+        let installed = |family: &str| {
+            let style = Style { font_family: family.into(), ..Style::default() };
+            self.renderer.shape_text("A", &style).is_ok_and(|shaped| shaped.fonts_used.iter().any(|face| designllm_render::face_matches_family(face, family)))
+        };
+        let missing: Vec<&str> = families.iter().copied().filter(|family| !installed(family)).collect();
+        if !missing.is_empty() {
+            eprintln!("{test}: skipped, the fonts Word drew its cases with are not installed: {}", missing.join(", "));
+        }
+        missing.is_empty()
+    }
+
     pub(crate) fn open(&self, bytes: &[u8], assets: &Assets) -> Result<Artifact, String> {
         let ctx = EngineContext { assets, renderer: &self.renderer };
         let asset = assets.put(bytes, DOCX_MIME).unwrap();

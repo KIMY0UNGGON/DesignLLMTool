@@ -219,7 +219,7 @@ fn section_xml(doc: &Value) -> String {
 /// The input file of a spec, and the hash of its header and section parts (what the oracle checks).
 fn build(doc: &Value) -> (Vec<u8>, String) {
     let page = &doc["page"];
-    let blank = crate::template::blank_package(int(page, "width"), int(page, "height"), (int(page, "left"), int(page, "right"), int(page, "top"), int(page, "bottom"))).unwrap();
+    let blank = crate::template::blank_package_as(crate::template::MEASURED_APP_VERSION, int(page, "width"), int(page, "height"), (int(page, "left"), int(page, "right"), int(page, "top"), int(page, "bottom"))).unwrap();
     let (header, section) = (header_xml(doc), section_xml(doc));
     let mut pkg = designllm_package::Package::open(&blank).unwrap();
     pkg.set_part(crate::package::HEADER, header.clone().into_bytes()).unwrap();

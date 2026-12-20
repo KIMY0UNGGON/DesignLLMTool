@@ -97,10 +97,34 @@ fn region(locale: &str) -> Option<&str> {
     })
 }
 
-/// The user's locale name, read once: `ko-KR` and so on, or empty when it cannot be read.
+/// The user's locale name, read once: `ko-KR` and so on, or empty when it cannot be read. In tests, the locale `with_locale`
+/// pins on this thread.
 fn locale_name() -> &'static str {
+    #[cfg(test)]
+    if let Some(pinned) = PINNED_LOCALE.with(std::cell::Cell::get) {
+        return pinned;
+    }
     static NAME: OnceLock<String> = OnceLock::new();
     NAME.get_or_init(|| user_locale().unwrap_or_default())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PINNED_LOCALE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` on this thread as if the user's locale were `locale`. A replay of Excel measurements pins the locale Excel was
+/// measured in, so its expected displays do not depend on the locale of the machine that runs the test.
+#[cfg(test)]
+pub(crate) fn with_locale<T>(locale: &'static str, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<&'static str>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PINNED_LOCALE.with(|pinned| pinned.set(self.0));
+        }
+    }
+    let _restore = Restore(PINNED_LOCALE.with(|pinned| pinned.replace(Some(locale))));
+    f()
 }
 
 /// The user's default locale name, such as `ko-KR`; `None` when it cannot be read. Windows asks the system; elsewhere the
@@ -147,6 +171,14 @@ mod tests {
         assert_eq!(paper_for_locale("es-DO"), 9);
         assert_eq!(paper_for_locale("pt-BR"), 9);
         assert_eq!(paper_for_locale(""), 1);
+    }
+
+    #[test]
+    fn a_pinned_locale_picks_the_table_on_its_thread_only() {
+        let (korean, english) = (with_locale("ko-KR", || builtin_code(14)), with_locale("en-US", || builtin_code(14)));
+        assert_eq!((korean, english), (Some("yyyy-mm-dd"), Some("m/d/yyyy")));
+        assert_eq!(with_locale("ko-KR", || std::thread::spawn(locale_name).join().unwrap()), user_locale().unwrap_or_default());
+        assert_eq!(locale_name(), user_locale().unwrap_or_default(), "the pin ends with the call");
     }
 
     #[test]

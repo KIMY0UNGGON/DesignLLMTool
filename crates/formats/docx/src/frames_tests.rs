@@ -148,6 +148,10 @@ fn product_rects(scene: &RenderScene) -> Vec<(f64, f64, f64, f64, &str)> {
 
 #[test]
 fn word_16_paragraph_borders_and_shading_lie_where_word_draws_them() {
+    const FONTS: &[&str] = &["Arial"];
+    if !Product::new().has_fonts("word_16_paragraph_borders_and_shading_lie_where_word_draws_them", FONTS) {
+        return;
+    }
     let product = Product::new();
     let assets = Assets::default();
     let artifact = product.open(&document(), &assets).expect("the product opens the document");

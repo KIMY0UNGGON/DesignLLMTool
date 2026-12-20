@@ -64,6 +64,10 @@ fn baselines(scene: &designllm_contracts::RenderScene) -> Vec<f64> {
 
 #[test]
 fn word_16_draws_hangul_no_font_names_in_its_fallback_face_and_sizes_the_line_by_it() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_draws_hangul_no_font_names_in_its_fallback_face_and_sizes_the_line_by_it", FONTS) {
+        return;
+    }
     // case, default w:lang, theme part, Word baselines of "Abc 가나다 Abc" and "Xyz".
     let cases: [(&str, &str, Option<String>, [f64; 2]); 7] = [
         // No theme part: 맑은 고딕, as if w:eastAsia named it; the language of the default run does not change it.

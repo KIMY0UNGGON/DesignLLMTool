@@ -2958,6 +2958,10 @@ mod word_template_tests {
 
     #[test]
     fn a_package_without_styles_or_section_takes_words_normal_template() {
+        const FONTS: &[&str] = &["Malgun Gothic"];
+        if !Product::new().has_fonts("a_package_without_styles_or_section_takes_words_normal_template", FONTS) {
+            return;
+        }
         // Word 16, Korean UI (tests/word-oracle/no_styles_defaults.py, bugs/docx-missing-styles-defaults.md): 맑은 고딕 10 pt, 8 pt after,
         // 1.08 lines; without a w:sectPr A4 with a 1701-twip top margin. The baselines of the two paragraphs (pt), 0.5 pt tolerance.
         let product = Product::new();

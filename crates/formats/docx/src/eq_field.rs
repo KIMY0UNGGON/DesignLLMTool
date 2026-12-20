@@ -733,6 +733,10 @@ mod tests {
     /// it (eq_field_cases.py `c01`–`c11`). Word 16: Z's x, and the distances from Before's baseline to Z's and from Z's to After's.
     #[test]
     fn word_16_lays_out_the_corpus_eq_fields_as_tall_and_wide_as_word() {
+        const FONTS: &[&str] = &["Arial"];
+        if !crate::word_axes::Product::new().has_fonts("word_16_lays_out_the_corpus_eq_fields_as_tall_and_wide_as_word", FONTS) {
+            return;
+        }
         use designllm_contracts::{Primitive, EMU_PER_PT};
         const WORD: [(&str, f64, f64, f64); 11] = [
             (r"eq \a\co3(1,2,3,2,3,1,3,1,2)", 100.10, 28.68, 26.52),
@@ -794,6 +798,10 @@ mod tests {
     /// style and ignored the superscript (c03 Z 176.21).
     #[test]
     fn word_16_draws_each_eq_field_character_in_its_own_instruction_runs_format() {
+        const FONTS: &[&str] = &["Arial"];
+        if !crate::word_axes::Product::new().has_fonts("word_16_draws_each_eq_field_character_in_its_own_instruction_runs_format", FONTS) {
+            return;
+        }
         use designllm_contracts::{Primitive, EMU_PER_PT};
         const SUP: &str = r#"<w:vertAlign w:val="superscript"/>"#;
         const BIG: &str = r#"<w:sz w:val="40"/>"#;

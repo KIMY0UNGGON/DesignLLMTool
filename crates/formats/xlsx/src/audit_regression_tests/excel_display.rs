@@ -657,21 +657,28 @@ fn cases() -> (Value, Vec<Value>) {
     (meta, cases)
 }
 
+/// The user locale of the PC Excel was measured on (Excel's UI language, `meta.language`, is 1042 there). Built-in number
+/// formats follow the user's locale (`builtin_formats`), so the replay runs in this locale, not the locale of the machine.
+const MEASURED_LOCALE: &str = "ko-KR";
+
 fn replay() -> Found {
     let (meta, cases) = cases();
+    assert_eq!(meta["meta"]["language"], 1042, "the measured locale is {MEASURED_LOCALE}");
     let year = meta["meta"]["year"].as_i64().unwrap();
-    let mut found = Found::new();
-    for case in &cases {
-        let id = case["id"].as_str().unwrap();
-        let xlsx = observe(case, ArtifactKind::Xlsx, year);
-        let xlsm = observe(case, ArtifactKind::Xlsm, year);
-        if xlsx.excel != xlsm.excel || xlsx.invariants != xlsm.invariants {
-            found.insert(format!("format {id}"), "XLSX and XLSM observations differ".to_owned());
+    crate::builtin_formats::with_locale(MEASURED_LOCALE, || {
+        let mut found = Found::new();
+        for case in &cases {
+            let id = case["id"].as_str().unwrap();
+            let xlsx = observe(case, ArtifactKind::Xlsx, year);
+            let xlsm = observe(case, ArtifactKind::Xlsm, year);
+            if xlsx.excel != xlsm.excel || xlsx.invariants != xlsm.invariants {
+                found.insert(format!("format {id}"), "XLSX and XLSM observations differ".to_owned());
+            }
+            found.extend(xlsx.excel);
+            found.extend(xlsx.invariants);
         }
-        found.extend(xlsx.excel);
-        found.extend(xlsx.invariants);
-    }
-    found
+        found
+    })
 }
 
 /// The known list without the lines of year-less entries that cannot be compared this year (see `observe_input`).

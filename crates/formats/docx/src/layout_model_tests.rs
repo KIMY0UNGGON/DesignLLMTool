@@ -2287,6 +2287,10 @@ fn word_16_empty_paragraph_takes_the_document_defaults() {
 /// under an ascii-only 바탕; with ASCII text beside it the line stays 맑은 고딕.
 #[test]
 fn word_16_font_slots_a_run_does_not_name_come_from_its_style() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_font_slots_a_run_does_not_name_come_from_its_style", FONTS) {
+        return;
+    }
     let style = r#"<w:style w:type="paragraph" w:styleId="Mal"><w:name w:val="Mal"/><w:basedOn w:val="Normal"/><w:rPr><w:rFonts w:ascii="맑은 고딕" w:hAnsi="맑은 고딕" w:eastAsia="맑은 고딕" w:cs="맑은 고딕"/><w:sz w:val="20"/><w:szCs w:val="20"/></w:rPr></w:style>"#;
     let token = |text: &str| {
         let f = format!(r#"<w:rFonts w:ascii="{TNR}" w:hAnsi="{TNR}" w:eastAsia="{TNR}" w:cs="{TNR}"/><w:sz w:val="24"/><w:szCs w:val="24"/>"#);
@@ -2327,6 +2331,10 @@ fn word_16_font_slots_a_run_does_not_name_come_from_its_style() {
 /// Cambria Math, 25.58; the product's fallback for it differs and is not tested here.)
 #[test]
 fn word_16_hansi_text_takes_the_hansi_face_or_words_default() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_hansi_text_takes_the_hansi_face_or_words_default", FONTS) {
+        return;
+    }
     let sp = r#"<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/>"#;
     let token = |text: &str| {
         let f = format!(r#"<w:rFonts w:ascii="{TNR}" w:hAnsi="{TNR}" w:eastAsia="{TNR}" w:cs="{TNR}"/><w:sz w:val="24"/><w:szCs w:val="24"/>"#);
@@ -6497,6 +6505,12 @@ fn check_asp_case(id: &str, expected: &[(&str, f64, f64)]) {
 /// in Batang (record 227).
 #[test]
 fn word_16_spaces_east_asian_text_from_latin_letters_and_digits() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Arial", "Batang", "Calibri", "Cambria", "Courier New", "Georgia", "Gulim",
+    ];
+    if !Product::new().has_fonts("word_16_spaces_east_asian_text_from_latin_letters_and_digits", FONTS) {
+        return;
+    }
     let cases: &[(&str, &[(&str, f64, f64)])] = &[
         ("amt/mal10", &[("가", 72.02, 106.70), ("A", 84.50, 106.70), ("A", 94.60, 106.70), ("가", 103.70, 106.70), ("가", 117.14, 106.70), ("a", 129.62, 106.70), ("a", 138.38, 106.70), ("가", 146.06, 106.70), ("한", 159.62, 106.70), ("W", 182.09, 106.70), ("W", 210.65, 106.70), ("한", 238.25, 106.70), ("가", 261.77, 106.70), ("é", 274.27, 106.70), ("é", 283.16, 106.70), ("가", 291.07, 106.70), ("가", 304.63, 106.70), ("Ω", 317.11, 106.70), ("Ω", 328.27, 106.70), ("가", 338.59, 106.70), ("가", 352.03, 106.70), ("Ж", 364.63, 106.70), ("Ж", 376.87, 106.70), ("가", 388.18, 106.70), ("가", 401.74, 106.70), ("A", 414.22, 106.70), ("가", 423.46, 106.70), ("가", 72.02, 123.98), ("1", 84.50, 123.98), ("1", 93.52, 123.98), ("가", 101.54, 123.98), ("가", 114.98, 123.98), ("1", 127.46, 123.98), ("1", 141.98, 123.98), ("가", 155.54, 123.98), ("가", 169.01, 123.98), ("1", 181.49, 123.98), ("가", 189.65, 123.98), ("1", 203.09, 123.98), ("가", 211.13, 123.98), ("1", 223.61, 123.98), ("가", 232.61, 123.98), ("A", 245.09, 123.98), ("1", 260.70, 123.98), ("가", 275.35, 123.98), ("가", 72.02, 141.26), ("(", 81.98, 141.26), (")", 88.49, 141.26), ("가", 91.58, 141.26), ("가", 105.02, 141.26), (".", 115.10, 141.26), ("가", 120.74, 141.26), (",", 130.82, 141.26), ("가", 136.46, 141.26), ("!", 146.42, 141.26), ("가", 152.90, 141.26), ("%", 163.01, 141.26), ("%", 174.87, 141.26), ("가", 183.17, 141.26), ("가", 196.73, 141.26), ("$", 206.69, 141.26), ("$", 215.70, 141.26), ("가", 221.21, 141.26), ("가", 234.77, 141.26), ("-", 244.73, 141.26), ("-", 252.29, 141.26), ("가", 256.49, 141.26), ("가", 269.95, 141.26), ("/", 279.91, 141.26), ("/", 287.49, 141.26), ("가", 291.43, 141.26), ("가", 304.99, 141.26), ("&", 315.07, 141.26), ("가", 326.71, 141.26), ("@", 336.67, 141.26), ("가", 349.99, 141.26), ("#", 360.07, 141.26), ("가", 369.55, 141.26), (":", 379.54, 141.26), ("가", 385.30, 141.26), ("\"", 395.26, 141.26), ("\"", 402.70, 141.26), ("가", 406.78, 141.26), ("漢", 72.02, 158.54), ("A", 84.50, 158.54), ("A", 94.60, 158.54), ("漢", 103.70, 158.54), ("あ", 117.14, 158.54), ("A", 129.62, 158.54), ("A", 139.72, 158.54), ("あ", 148.82, 158.54), ("漢", 162.29, 158.54), ("1", 174.77, 158.54), ("가", 183.89, 158.54), ("가", 207.41, 158.54), ("Ａ", 217.37, 158.54), ("Ａ", 230.93, 158.54), ("가", 240.89, 158.54), ("ㄱ", 254.45, 158.54), ("A", 266.93, 158.54), ("A", 277.03, 158.54), ("ㄱ", 286.15, 158.54), ("A", 72.02, 174.14), ("l", 112.93, 174.14)]),
         ("amt/mix10", &[("가", 72.02, 106.70), ("A", 84.50, 106.70), ("A", 94.22, 106.70), ("가", 103.34, 106.70), ("가", 115.82, 106.70), ("a", 128.30, 106.70), ("a", 135.25, 106.70), ("가", 141.74, 106.70), ("한", 154.22, 106.70), ("W", 176.81, 106.70), ("W", 202.20, 106.70), ("한", 227.09, 106.70), ("가", 249.53, 106.70), ("é", 262.01, 106.70), ("é", 268.96, 106.70), ("가", 275.47, 106.70), ("가", 287.95, 106.70), ("Ω", 300.43, 106.70), ("Ω", 310.26, 106.70), ("가", 319.75, 106.70), ("가", 332.23, 106.70), ("Ж", 344.71, 106.70), ("Ж", 356.10, 106.70), ("가", 367.03, 106.70), ("가", 379.54, 106.70), ("A", 392.14, 106.70), ("가", 401.26, 106.70), ("가", 72.02, 123.98), ("1", 84.50, 123.98), ("1", 92.04, 123.98), ("가", 99.14, 123.98), ("가", 111.62, 123.98), ("1", 124.10, 123.98), ("1", 136.56, 123.98), ("가", 148.70, 123.98), ("가", 161.21, 123.98), ("1", 173.57, 123.98), ("가", 180.65, 123.98), ("1", 193.13, 123.98), ("가", 200.21, 123.98), ("1", 212.69, 123.98), ("가", 220.25, 123.98), ("A", 232.73, 123.98), ("1", 247.35, 123.98), ("가", 261.53, 123.98), ("가", 72.02, 141.26), ("(", 81.98, 141.26), (")", 87.84, 141.26), ("가", 91.22, 141.26), ("가", 103.70, 141.26), (".", 113.66, 141.26), ("가", 118.70, 141.26), (",", 128.66, 141.26), ("가", 133.70, 141.26), ("!", 143.66, 141.26), ("가", 149.42, 141.26), ("%", 159.50, 141.26), ("%", 170.29, 141.26), ("가", 178.61, 141.26), ("가", 191.21, 141.26), ("$", 201.17, 141.26), ("$", 208.71, 141.26), ("가", 213.77, 141.26), ("가", 226.25, 141.26), ("-", 236.21, 141.26), ("-", 241.97, 141.26), ("가", 245.33, 141.26), ("가", 257.81, 141.26), ("/", 267.77, 141.26), ("/", 273.03, 141.26), ("가", 275.83, 141.26), ("가", 288.43, 141.26), ("&", 298.39, 141.26), ("가", 308.71, 141.26), ("@", 318.67, 141.26), ("가", 330.31, 141.26), ("#", 340.27, 141.26), ("가", 347.83, 141.26), (":", 357.79, 141.26), ("가", 363.07, 141.26), ("\"", 373.03, 141.26), ("\"", 379.73, 141.26), ("가", 383.98, 141.26), ("漢", 72.02, 158.54), ("A", 84.50, 158.54), ("A", 94.22, 158.54), ("漢", 103.34, 158.54), ("あ", 115.82, 158.54), ("A", 128.42, 158.54), ("A", 138.13, 158.54), ("あ", 147.38, 158.54), ("漢", 159.86, 158.54), ("1", 172.37, 158.54), ("가", 179.93, 158.54), ("가", 202.49, 158.54), ("Ａ", 212.45, 158.54), ("Ａ", 224.93, 158.54), ("가", 234.89, 158.54), ("ㄱ", 247.37, 158.54), ("A", 259.97, 158.54), ("A", 269.68, 158.54), ("ㄱ", 278.95, 158.54), ("A", 72.02, 174.14), ("l", 112.93, 174.14)]),
@@ -6650,6 +6664,10 @@ fn asp_case23(id: &str, params: &serde_json::Value) -> Vec<u8> {
 /// U1), the x of every character of the test line.
 #[test]
 fn word_16_spaces_east_asian_text_in_marks_and_stories() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_spaces_east_asian_text_in_marks_and_stories", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-autospace-model.jsonl");
     let cases = ["mark/sup", "mark/sub", "mark/pos", "mark/ref_ko", "mark/ref_la", "story/header", "story/footnote", "story/textbox", "story/table",
         "between/bookmark", "between/hidden", "between/fld_simple", "between/fld", "mark/custom_la", "mark/custom_sup", "mark/custom_ko", "mark/ref_style", "mark/custom_num2", "mark/custom_num", "mark/custom_num3", "mark/order_ncn", "mark/order_cnn", "mark/order_nnc", "mark/order_c3nn",
@@ -6801,6 +6819,14 @@ fn eal_case14(id: &str) -> Vec<u8> {
 /// (Book Antiqua, Footlight MT Light ...); with USE_TYPO_METRICS the typo line and depth (Sitka Text, Gabriola). Within 0.35 pt.
 #[test]
 fn word_16_lays_out_latin_fonts_at_their_windows_height() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Baskerville Old Face", "Book Antiqua", "Calibri", "Cascadia Mono", "Corbel",
+        "Elephant", "Footlight MT Light", "Gabriola", "Georgia", "Ink Free", "Mistral", "Onyx", "Sitka Text", "Stencil",
+        "Wide Latin",
+    ];
+    if !Product::new().has_fonts("word_16_lays_out_latin_fonts_at_their_windows_height", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-ealine-model.jsonl");
     let mut differences = Vec::new();
     let mut compared = 0;
@@ -6838,6 +6864,14 @@ fn word_16_lays_out_latin_fonts_at_their_windows_height() {
 /// (`doc/grid_lines`) takes the line grid of word-docgrid-model.md.
 #[test]
 fn word_16_lays_out_east_asian_fonts_at_1_3_times_their_height() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Ami R", "Arial", "Batang", "Calibri", "Cambria", "Gulim", "HCR Batang", "HCR Dotum",
+        "HYGothic-Medium", "Hancom Gothic", "MS Gothic", "Microsoft JhengHei", "Microsoft YaHei", "MingLiU-ExtB", "New Gulim",
+        "Noto Sans KR", "Noto Serif KR", "Phetsarath OT", "Pyunji R", "SimSun", "Yu Gothic",
+    ];
+    if !Product::new().has_fonts("word_16_lays_out_east_asian_fonts_at_1_3_times_their_height", FONTS) {
+        return;
+    }
     let cases: &[(&str, &[f64])] = &[
         ("font/bat_la", &[83.16, 105.98, 121.58, 137.18, 152.78, 168.38, 183.98, 198.62]),
         ("font/bat_ea", &[83.16, 105.98, 121.58, 137.18, 152.78, 168.38, 183.98, 198.62]),
@@ -7259,6 +7293,13 @@ fn fs_differences15(skip: &[&str]) -> Option<Vec<String>> {
 /// Word's fallback, F3), within 0.35 pt.
 #[test]
 fn word_16_finds_fonts_by_their_family_names() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Arial", "Arial Black", "Arial Narrow", "Malgun Gothic Semilight",
+        "Segoe UI Semibold", "Yu Gothic", "Yu Gothic Light",
+    ];
+    if !Product::new().has_fonts("word_16_finds_fonts_by_their_family_names", FONTS) {
+        return;
+    }
     let Some(differences) = fs_differences15(&[]) else { return };
     let checked = ["name/malsl_en#", "name/malsl_ko#", "name/segsb#0", "name/ariblk#0", "name/arinar#0", "name/yugl#0", "name/yuguisb#0", "name/times#0", "name/helv#0"];
     let wrong: Vec<&String> = differences.iter().filter(|d| checked.iter().any(|c| d.starts_with(c))).collect();
@@ -7270,6 +7311,10 @@ fn word_16_finds_fonts_by_their_family_names() {
 /// §4.1, F2). Their lines (Bahnschrift's Hangul line takes Word's fallback, F3), within 0.35 pt.
 #[test]
 fn word_16_draws_variable_fonts_at_their_named_instances() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Bahnschrift", "Malgun Gothic Semilight", "Noto Sans KR"];
+    if !Product::new().has_fonts("word_16_draws_variable_fonts_at_their_named_instances", FONTS) {
+        return;
+    }
     let Some(differences) = fs_differences15(&[]) else { return };
     let checked = ["name/nsans#", "name/nsans_light#", "name/nsans_medium#", "name/nsans:", "name/nsans_light:", "name/nsans_medium:", "name/bahn_light#0", "name/bahn_sbc#0"];
     let wrong: Vec<&String> = differences.iter().filter(|d| checked.iter().any(|c| d.starts_with(c))).collect();
@@ -7284,6 +7329,15 @@ fn word_16_draws_variable_fonts_at_their_named_instances() {
 /// order) and Noto Sans KR Han (U7).
 #[test]
 fn word_16_draws_missing_fonts_and_glyphs_in_its_substitutes() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Ami R", "Arial", "Arial Black", "Arial Narrow", "Bahnschrift", "Batang", "Calibri",
+        "Cambria", "Gulim", "HCR Batang", "HYGothic-Medium", "Hancom Gothic", "Hancom MalangMalang", "Leelawadee UI",
+        "MS Gothic", "Malgun Gothic Semilight", "Microsoft YaHei", "Nirmala UI", "Noto Sans KR", "Segoe UI", "Segoe UI Emoji",
+        "Segoe UI Semibold", "Segoe UI Symbol", "SimSun", "Yu Gothic", "Yu Gothic Light",
+    ];
+    if !Product::new().has_fonts("word_16_draws_missing_fonts_and_glyphs_in_its_substitutes", FONTS) {
+        return;
+    }
     let skip = [
         // F5.
         "name/hcrb_en", "name/hgot_en", "name/malang_en", "name/malang_typo_en", "name/malang_typo_ko", "ftab/hcrb_alt_ko",
@@ -7606,6 +7660,10 @@ fn dg_differences16(cases: &[&str], skip_chars: &[&str]) -> Option<Vec<String>> 
 /// Left out: the superscript reference mark of `story/footnote`, raised half a point under Word's (U1 of word-vertalign-model.md).
 #[test]
 fn word_16_lines_take_the_document_grid() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang", "Calibri"];
+    if !Product::new().has_fonts("word_16_lines_take_the_document_grid", FONTS) {
+        return;
+    }
     let cases = [
         "pitch/tnr_200", "pitch/tnr_240", "pitch/tnr_276", "pitch/tnr_300", "pitch/tnr_312", "pitch/tnr_360", "pitch/tnr_400",
         "pitch/tnr_480", "pitch/tnr_600", "pitch/bat_240", "pitch/bat_312", "pitch/bat_360", "pitch/bat_400", "pitch/mal_240",
@@ -7645,6 +7703,10 @@ fn word_16_spacing_in_lines_follows_the_line_pitch() {
 /// nothing, whatever the document's font size. Left out: `snapToChars` (U2).
 #[test]
 fn word_16_characters_take_the_character_grid() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_characters_take_the_character_grid", FONTS) {
+        return;
+    }
     let cases = [
         "chars/lac0", "chars/lac2048", "chars/lacm2048", "chars/lac4096", "chars/lac0_def105", "chars/lac0_mal", "chars/lac0_snapoff",
         "chars/nogrid", "cross/lac_para_off", "cross/lac_run_off", "cross/lac_spacing20", "cross/lac_table", "cross/lac_header",
@@ -7865,6 +7927,15 @@ fn va_differences17(cases: &[&str], skip_lines: &[&str], relative: bool) -> Opti
 /// Style (the product's `H` is 1.7 pt wider at 72 pt).
 #[test]
 fn word_16_scripts_take_the_os2_size_and_offset() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Arial", "Bahnschrift", "Batang", "Book Antiqua", "Calibri", "Calisto MT", "Cambria",
+        "Century", "Comic Sans MS", "Consolas", "Constantia", "Courier New", "Franklin Gothic Book", "Garamond", "Georgia",
+        "Gulim", "Impact", "Lucida Sans", "MS Gothic", "Noto Sans KR", "Palatino Linotype", "Rockwell", "Segoe UI", "Sylfaen",
+        "Tahoma", "Trebuchet MS", "Verdana", "Yu Gothic",
+    ];
+    if !Product::new().has_fonts("word_16_scripts_take_the_os2_size_and_offset", FONTS) {
+        return;
+    }
     let mut cases: Vec<String> = VA_FIT17.iter().filter(|f| !["sim", "goudy"].contains(f)).map(|f| format!("fit/{f}")).collect();
     cases.extend(VA_SCAN17.iter().map(|f| format!("scan/{f}")));
     let cases: Vec<&str> = cases.iter().map(String::as_str).collect();
@@ -7886,6 +7957,15 @@ const VA_EAST_ASIAN17: &[&str] = &["bat", "gul", "mal", "yug", "msg", "nsans", "
 /// Sans KR (U6).
 #[test]
 fn word_16_script_runs_take_their_own_size_in_the_line() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Arial", "Bahnschrift", "Batang", "Book Antiqua", "Calibri", "Calisto MT", "Cambria",
+        "Century", "Comic Sans MS", "Consolas", "Constantia", "Courier New", "Franklin Gothic Book", "Garamond", "Georgia",
+        "Gulim", "Impact", "Lucida Sans", "Noto Sans KR", "Palatino Linotype", "Rockwell", "Segoe UI", "Sylfaen", "Tahoma",
+        "Trebuchet MS", "Verdana", "Yu Gothic",
+    ];
+    if !Product::new().has_fonts("word_16_script_runs_take_their_own_size_in_the_line", FONTS) {
+        return;
+    }
     let mut cases: Vec<String> = ["8", "9", "10", "10.5", "11", "12", "14", "16", "20", "24", "36"].iter().map(|s| format!("size/tnr{s}")).collect();
     cases.extend(["cal", "ari", "cam", "bat", "mal", "gul", "yug"].iter().flat_map(|f| [format!("font/{f}12"), format!("font/{f}24")]));
     cases.extend(["pos", "style", "spacing", "exact12", "exact24", "m2", "atleast24", "big", "hangul"].iter().map(|m| format!("mix/{m}")));
@@ -8160,6 +8240,10 @@ fn jus_print_case18() {
 /// rule's boundary (U3).
 #[test]
 fn word_16_squeezes_justified_lines_to_hold_one_more_word() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Arial", "Batang", "Calibri"];
+    if !Product::new().has_fonts("word_16_squeezes_justified_lines_to_hold_one_more_word", FONTS) {
+        return;
+    }
     let cases = jus_cases18(&["sweep", "cond", "space", "wl", "more", "u3", "brk"], &["brk/k3_m12_0"]);
     let cases: Vec<&str> = cases.iter().map(String::as_str).filter(|id| !id.contains("mix") && !id.ends_with("_distribute") && !id.starts_with("brk/hd")).collect();
     let Some(differences) = jus_differences18(&cases, 0.75) else { return };
@@ -8330,6 +8414,10 @@ fn dis_print_differences19() {
 /// line, within 0.75 pt across it (word-justify-model.md §6 U2), 1.1 pt in `extra/la_gap`.
 #[test]
 fn word_16_distributes_every_line() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_distributes_every_line", FONTS) {
+        return;
+    }
     let cases = dis_cases19();
     let cases: Vec<&str> = cases.iter().map(String::as_str).filter(|id| *id != "extra/la_gap").collect();
     let jsonl = include_str!("../../../../docs/office/word-distribute-model.jsonl");
@@ -8638,6 +8726,10 @@ fn sc_print_differences20() {
 /// Word raises TNR 12 superscript 4.5 pt, the rule 4.07 that the product rounds to 4.0 (word-vertalign-model.md U1).
 #[test]
 fn word_16_snaps_characters_to_the_character_grid() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_snaps_characters_to_the_character_grid", FONTS) {
+        return;
+    }
     let cases: Vec<String> = sc_cases20().into_iter().filter(|id| !["third/", "cut/", "lead/", "tail/", "ctx/"].iter().any(|family| id.starts_with(family))).collect();
     let raised = ["story/footnote", "second/sup"];
     let flat: Vec<&str> = cases.iter().map(String::as_str).filter(|id| !raised.contains(id)).collect();
@@ -8679,6 +8771,10 @@ fn sc_print_case21() {
 /// (word-vertalign-model.md U1).
 #[test]
 fn word_16_snaps_characters_in_columns_text_boxes_and_around_objects() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_snaps_characters_in_columns_text_boxes_and_around_objects", FONTS) {
+        return;
+    }
     let cases = ["third/long", "third/ref", "third/picture", "third/right", "third/cols2", "third/textbox", "cut/cs0", "cut/cs2048"];
     let jsonl = include_str!("../../../../docs/office/word-snapchars-model.jsonl");
     let Some(differences) = oracle_differences_skip21(jsonl, "sc/", &cases, (0.6, 0.5), sc_case20, &[]) else { return };
@@ -8860,6 +8956,10 @@ fn kin_print22() {
 /// Traditional Chinese its own. The text of every line on page 1 of all 100 cases (but U5's two lines and `ext/*`), and every character of the stories within 0.6 pt.
 #[test]
 fn word_breaks_east_asian_lines_like_word_16() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_breaks_east_asian_lines_like_word_16", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-kinsoku-model.jsonl");
     let mut differences = Vec::new();
     for record in jsonl.lines().skip(1) {
@@ -8966,6 +9066,12 @@ fn bal_case24(id: &str, _params: &serde_json::Value) -> Vec<u8> {
 /// character grid (word-snapchars-model.md U1).
 #[test]
 fn word_16_balances_spaces_next_to_east_asian_text() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Arial", "Batang", "Calibri", "Cambria", "MS Gothic", "Microsoft YaHei",
+    ];
+    if !Product::new().has_fonts("word_16_balances_spaces_next_to_east_asian_text", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-balance-model.jsonl");
     let both = |names: &[&str]| -> Vec<String> { names.iter().flat_map(|c| [format!("{c}/on"), format!("{c}/off")]).collect() };
     let mut differences = Vec::new();
@@ -9017,6 +9123,13 @@ fn hwp_form_ids(prefix: &str) -> Vec<String> {
 /// 0.5 pt.
 #[test]
 fn word_16_balanced_spaces_take_half_a_full_width_space_and_twice_the_spacing() {
+    const FONTS: &[&str] = &[
+        "Times New Roman", "Malgun Gothic", "Batang", "Gulim", "HCR Batang", "HCR Dotum", "Hancom Gothic", "MS Gothic",
+        "Noto Sans KR", "Noto Serif KR", "SimSun", "Yu Gothic",
+    ];
+    if !Product::new().has_fonts("word_16_balanced_spaces_take_half_a_full_width_space_and_twice_the_spacing", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-hwp-form-model.jsonl");
     let mut differences = Vec::new();
     for prefix in ["bsp/", "amb/", "amb2/"] {
@@ -9053,6 +9166,10 @@ fn word_16_balanced_spaces_take_half_a_full_width_space_and_twice_the_spacing() 
 /// `w:tblOverlap` change nothing. Within 0.5 pt.
 #[test]
 fn word_16_legacy_tables_move_left_only_with_an_indent_or_a_table_style() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "HCR Batang"];
+    if !Product::new().has_fonts("word_16_legacy_tables_move_left_only_with_an_indent_or_a_table_style", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-hwp-form-model.jsonl");
     let mut differences = Vec::new();
     for prefix in ["ltx/", "ltx2/", "ltx3/"] {
@@ -9101,6 +9218,10 @@ fn sr_case24(id: &str, _params: &serde_json::Value) -> Vec<u8> {
 /// Within 0.5 pt.
 #[test]
 fn word_16_leaves_spaces_out_of_line_height() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_leaves_spaces_out_of_line_height", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-spacerun-model.jsonl");
     let cases = ["mid", "start", "end", "three", "tab", "nbsp", "ideo", "letter", "alone", "batang", "big", "small", "two", "wrap", "atleast"];
     let Some(differences) = oracle_differences_skip21(jsonl, "sr/", &cases, (0.5, 0.5), sr_case24, &[]) else { return };
@@ -9115,6 +9236,10 @@ fn word_16_leaves_spaces_out_of_line_height() {
 /// paragraph, whose block with its balanced space before 하 Word does not fit in the 37 cells it fills to 0.2 pt.
 #[test]
 fn word_16_lays_out_cut_latin_lines_in_cells() {
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    if !Product::new().has_fonts("word_16_lays_out_cut_latin_lines_in_cells", FONTS) {
+        return;
+    }
     let jsonl = include_str!("../../../../docs/office/word-snapchars-model.jsonl");
     let cases: Vec<String> = jsonl
         .lines()

@@ -79,3 +79,12 @@ Changes from the published crate:
 - Uncached formula cells: crates/formats/xlsx/src/lib.rs `uncached_formulas_as_empty_text` marks a formula cell with no
   cached value as empty text in the calculation copy before the import, because the published importer gives `#ERROR!` for
   it. The engine is unchanged for this.
+- GAMMA.INV and GAMMAINV (src/functions/statistical/gamma.rs `quantile`): the quantile is found by safeguarded Newton steps
+  that end only on an exact hit, a Newton step or a bracket of at most 4 units in the last place. statrs' `Gamma::inverse_cdf`
+  ended once two iterates were within 1e-9, so a last-place difference in the platform's `exp`, `ln` or `pow` moved the result
+  by up to 1e-9 (GAMMA.INV(0.5,2,2): 3.3566939800333215 on Windows 11, 3.356693979317911 on Linux, macOS and Windows Server 2022).
+  Test: `functions::statistical::gamma::tests`.
+- Complex functions (src/functions/engineering/complex.rs): sin, cos, tan, sinh, cosh, tanh, exp, log, log10, log2, atan2 and pow
+  come from the pure-Rust `libm` crate instead of the platform libm, so the 15-digit result text is the same on every platform.
+- Cargo.lock is kept in the repository (CI runs `cargo test --locked` on this crate); it pins the versions of the workspace
+  Cargo.lock.

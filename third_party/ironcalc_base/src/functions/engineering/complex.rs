@@ -267,7 +267,7 @@ impl<'a> Model<'a> {
         if x == 0.0 && y == 0.0 {
             return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
         }
-        let angle = f64::atan2(y, x);
+        let angle = libm::atan2(y, x);
         CalcResult::Number(angle)
     }
     pub(crate) fn fn_imconjugate(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -295,8 +295,8 @@ impl<'a> Model<'a> {
         };
 
         let complex = Complex {
-            x: x.cos() * y.cosh(),
-            y: -x.sin() * y.sinh(),
+            x: libm::cos(x) * libm::cosh(y),
+            y: -libm::sin(x) * libm::sinh(y),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -315,8 +315,8 @@ impl<'a> Model<'a> {
         };
 
         let complex = Complex {
-            x: x.cosh() * y.cos(),
-            y: x.sinh() * y.sin(),
+            x: libm::cosh(x) * libm::cos(y),
+            y: libm::sinh(x) * libm::sin(y),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -337,21 +337,21 @@ impl<'a> Model<'a> {
         if x == 0.0 && y != 0.0 {
             let complex = Complex {
                 x: 0.0,
-                y: -1.0 / y.tanh(),
+                y: -1.0 / libm::tanh(y),
                 suffix,
             };
             return CalcResult::String(complex.to_string());
         } else if y == 0.0 {
             let complex = Complex {
-                x: 1.0 / x.tan(),
+                x: 1.0 / libm::tan(x),
                 y: 0.0,
                 suffix,
             };
             return CalcResult::String(complex.to_string());
         }
 
-        let x_cot = 1.0 / x.tan();
-        let y_coth = 1.0 / y.tanh();
+        let x_cot = 1.0 / libm::tan(x);
+        let y_coth = 1.0 / libm::tanh(y);
 
         let t = x_cot * x_cot + y_coth * y_coth;
         let x = (x_cot * y_coth * y_coth - x_cot) / t;
@@ -377,11 +377,11 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
         };
-        let x_cos = x.cos();
-        let x_sin = x.sin();
+        let x_cos = libm::cos(x);
+        let x_sin = libm::sin(x);
 
-        let y_cosh = y.cosh();
-        let y_sinh = y.sinh();
+        let y_cosh = libm::cosh(y);
+        let y_sinh = libm::sinh(y);
 
         let t = x_sin * x_sin * y_cosh * y_cosh + x_cos * x_cos * y_sinh * y_sinh;
 
@@ -405,11 +405,11 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
         };
-        let x_cosh = x.cosh();
-        let x_sinh = x.sinh();
+        let x_cosh = libm::cosh(x);
+        let x_sinh = libm::sinh(x);
 
-        let y_cos = y.cos();
-        let y_sin = y.sin();
+        let y_cos = libm::cos(y);
+        let y_sin = libm::sin(y);
 
         let t = x_sinh * x_sinh * y_cos * y_cos + x_cosh * x_cosh * y_sin * y_sin;
 
@@ -458,8 +458,8 @@ impl<'a> Model<'a> {
         };
 
         let complex = Complex {
-            x: x.exp() * y.cos(),
-            y: x.exp() * y.sin(),
+            x: libm::exp(x) * libm::cos(y),
+            y: libm::exp(x) * libm::sin(y),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -474,10 +474,10 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y);
-        let a = f64::atan2(y, x);
+        let a = libm::atan2(y, x);
 
         let complex = Complex {
-            x: r.ln(),
+            x: libm::log(r),
             y: a,
             suffix,
         };
@@ -493,11 +493,11 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y);
-        let a = f64::atan2(y, x);
+        let a = libm::atan2(y, x);
 
         let complex = Complex {
-            x: r.log10(),
-            y: a * f64::log10(f64::exp(1.0)),
+            x: libm::log10(r),
+            y: a * libm::log10(libm::exp(1.0)),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -512,11 +512,11 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y);
-        let a = f64::atan2(y, x);
+        let a = libm::atan2(y, x);
 
         let complex = Complex {
-            x: r.log2(),
-            y: a * f64::log2(f64::exp(1.0)),
+            x: libm::log2(r),
+            y: a * libm::log2(libm::exp(1.0)),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -555,10 +555,10 @@ impl<'a> Model<'a> {
         // };
 
         let r = f64::sqrt(x * x + y * y);
-        let a = f64::atan2(y, x);
+        let a = libm::atan2(y, x);
 
-        let x = r.powf(n) * f64::cos(a * n);
-        let y = r.powf(n) * f64::sin(a * n);
+        let x = libm::pow(r, n) * libm::cos(a * n);
+        let y = libm::pow(r, n) * libm::sin(a * n);
 
         if x.is_infinite() || y.is_infinite() || x.is_nan() || y.is_nan() {
             return CalcResult::new_error(Error::NUM, cell, "Invalid operation".to_string());
@@ -611,11 +611,11 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let x_cos = x.cos();
-        let x_sin = x.sin();
+        let x_cos = libm::cos(x);
+        let x_sin = libm::sin(x);
 
-        let y_cosh = y.cosh();
-        let y_sinh = y.sinh();
+        let y_cosh = libm::cosh(y);
+        let y_sinh = libm::sinh(y);
 
         let t = x_cos * x_cos * y_cosh * y_cosh + x_sin * x_sin * y_sinh * y_sinh;
 
@@ -634,11 +634,11 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let x_cosh = x.cosh();
-        let x_sinh = x.sinh();
+        let x_cosh = libm::cosh(x);
+        let x_sinh = libm::sinh(x);
 
-        let y_cos = y.cos();
-        let y_sin = y.sin();
+        let y_cos = libm::cos(y);
+        let y_sin = libm::sin(y);
 
         let t = x_cosh * x_cosh * y_cos * y_cos + x_sinh * x_sinh * y_sin * y_sin;
 
@@ -659,8 +659,8 @@ impl<'a> Model<'a> {
         };
 
         let complex = Complex {
-            x: x.sin() * y.cosh(),
-            y: x.cos() * y.sinh(),
+            x: libm::sin(x) * libm::cosh(y),
+            y: libm::cos(x) * libm::sinh(y),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -675,8 +675,8 @@ impl<'a> Model<'a> {
         };
 
         let complex = Complex {
-            x: x.sinh() * y.cos(),
-            y: x.cosh() * y.sin(),
+            x: libm::sinh(x) * libm::cos(y),
+            y: libm::cosh(x) * libm::sin(y),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -691,11 +691,11 @@ impl<'a> Model<'a> {
         };
 
         let r = f64::sqrt(x * x + y * y).sqrt();
-        let a = f64::atan2(y, x);
+        let a = libm::atan2(y, x);
 
         let complex = Complex {
-            x: r * f64::cos(a / 2.0),
-            y: r * f64::sin(a / 2.0),
+            x: r * libm::cos(a / 2.0),
+            y: r * libm::sin(a / 2.0),
             suffix,
         };
         CalcResult::String(complex.to_string())
@@ -755,8 +755,8 @@ impl<'a> Model<'a> {
             Err(error) => return error,
         };
 
-        let x_tan = x.tan();
-        let y_tanh = y.tanh();
+        let x_tan = libm::tan(x);
+        let y_tanh = libm::tanh(y);
 
         let t = 1.0 + x_tan * x_tan * y_tanh * y_tanh;
 

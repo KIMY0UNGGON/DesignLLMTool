@@ -9,6 +9,9 @@
 /release/DesignLLMTool-*-mcp-macos-*/
 /release/DesignLLMTool-*-mcp-linux-*/
 third_party/*/Cargo.lock
+# CI tests the IronCalc fork on its own with --locked (.github/workflows/build.yml), so its lock file is kept; it pins the
+# versions of the workspace Cargo.lock.
+!third_party/ironcalc_base/Cargo.lock
 # The Windows executable is published on the GitHub release (DesignLLMTool-<version>-mcp-win-x64.zip); install.ps1
 # downloads it into its release folder.
 /release/DesignLLMTool-*-mcp-win-x64/DesignLLMTool.exe

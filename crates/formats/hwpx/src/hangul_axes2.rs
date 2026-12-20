@@ -269,7 +269,7 @@ fn parts_sha(bytes: &[u8]) -> String {
 fn build(meta: &Value, doc: &Value) -> (Vec<u8>, String) {
     let page = &doc["page"];
     let g = |k: &str| int(&page[k]);
-    let blank = crate::template::blank_package(g("width"), g("height"), (g("left"), g("right"), g("top"), g("bottom"))).unwrap();
+    let blank = crate::template::blank_package_as(crate::template::MEASURED_APP_VERSION, g("width"), g("height"), (g("left"), g("right"), g("top"), g("bottom"))).unwrap();
     let mut pkg = designllm_package::Package::open(&blank).unwrap();
     pkg.set_part(crate::package::HEADER, header_xml(meta).into_bytes()).unwrap();
     pkg.set_part("Contents/section0.xml", section_xml(meta, doc).into_bytes()).unwrap();

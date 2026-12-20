@@ -6,6 +6,62 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
+/// The `x` whose `cdf` is `p`, for GAMMA.INV: Newton steps kept in a bracket, as in statrs' `Gamma::inverse_cdf`, but ending
+/// only on an exact hit, a Newton step of a few units in the last place, or a bracket that narrow.
+///
+/// statrs ends once two iterates lie within 1e-9 of each other, and bisects when a Newton step lands on an end of the bracket.
+/// A last-place difference in the platform's `exp`, `ln` or `pow` then picks between a Newton step onto the root and bisection
+/// steps that stop up to 1e-9 short of it: GAMMA.INV(0.5,2,2) gave Excel's 3.3566939800333215 on Windows 11 and
+/// 3.356693979317911 on Linux, macOS and Windows Server 2022 (bugs/release-ci-tests.md).
+fn gamma_quantile(dist: &Gamma, p: f64) -> f64 {
+    quantile(p, |x| dist.cdf(x), |x| dist.pdf(x))
+}
+
+/// The `x` in (0, inf) whose `cdf` is `p`, `pdf` being the derivative of `cdf` (`gamma_quantile`).
+pub(crate) fn quantile(p: f64, cdf: impl Fn(f64) -> f64, pdf: impl Fn(f64) -> f64) -> f64 {
+    if p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return f64::INFINITY;
+    }
+    // cdf(low) <= p <= cdf(high), found as statrs finds it.
+    let (mut low, mut high) = (1.0_f64, 2.0_f64);
+    while cdf(low) > p {
+        low /= 2.0;
+    }
+    while cdf(high) < p {
+        high *= 2.0;
+    }
+    let close = |a: f64, b: f64| (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs());
+    let mut x = (low + high) / 2.0;
+    // Bisection alone narrows [2^-1074, 2] to the last place in about 2100 steps.
+    for _ in 0..2200 {
+        let value = cdf(x);
+        if value == p {
+            return x;
+        }
+        if value < p {
+            low = x;
+        } else {
+            high = x;
+        }
+        let newton = x - (value - p) / pdf(x);
+        if newton.is_finite() && newton > low && newton < high {
+            if close(newton, x) {
+                return newton;
+            }
+            x = newton;
+        } else {
+            x = low + (high - low) / 2.0;
+            if close(low, high) {
+                return x;
+            }
+        }
+    }
+    x
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn fn_gamma(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
@@ -146,7 +202,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let x = dist.inverse_cdf(p);
+        let x = gamma_quantile(&dist, p);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -190,5 +246,27 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
     ) -> CalcResult {
         self.fn_gamma_ln(args, cell)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GAMMA.INV(0.5,2,2), Excel 3.3566939800333215, stays within a few units in the last place however the platform rounds
+    /// the last place of `cdf` and `pdf` (statrs' solver moved it by 7e-10 for one such difference).
+    #[test]
+    fn the_quantile_does_not_follow_last_place_differences() {
+        let dist = Gamma::new(2.0, 0.5).unwrap();
+        let excel = 3.3566939800333215_f64;
+        let nudge = |v: f64, k: i64| f64::from_bits((v.to_bits() as i64 + k) as u64);
+        for (a, b) in [(0, 0), (1, 0), (-1, 0), (0, 1), (2, -1), (-2, 1), (3, 2), (-3, -2)] {
+            // A nudge that changes from point to point, as another libm's rounding would.
+            let cdf = |x: f64| nudge(dist.cdf(x), a * ((x.to_bits() % 3) as i64 - 1));
+            let x = quantile(0.5, cdf, |x| nudge(dist.pdf(x), b));
+            assert!((x - excel).abs() <= 8.0 * f64::EPSILON * excel, "nudge ({a}, {b}): {x:?}");
+        }
+        assert_eq!(gamma_quantile(&dist, 0.0), 0.0);
+        assert_eq!(gamma_quantile(&dist, 1.0), f64::INFINITY);
     }
 }

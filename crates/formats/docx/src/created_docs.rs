@@ -1616,6 +1616,10 @@ fn endnote(paragraph_id: &str, offset: u32, text: &str) -> Operation {
 /// reopened file keeps the notes it had byte for byte (record 430, docs/office/word-endnote-insert.md).
 #[test]
 fn created_endnotes_number_in_roman_apart_from_footnotes_and_round_trip() {
+    const FONTS: &[&str] = &["Calibri"];
+    if !Product::new().has_fonts("created_endnotes_number_in_roman_apart_from_footnotes_and_round_trip", FONTS) {
+        return;
+    }
     let product = Product::new();
     let mut b = Builder::new(&product, "t", None);
     assert!(b.append("body", (0..3).map(|i| FlowBlock::Paragraph(para(&format!("b{i}"), &body(i, 1)))).collect()));
