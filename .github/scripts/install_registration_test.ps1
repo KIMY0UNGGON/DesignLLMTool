@@ -31,6 +31,12 @@ $source = Join-Path $T "version.cs"
 Set-Content -Encoding ASCII -Path $source -Value 'public static class Program { public static int Main() { System.Console.WriteLine(System.Environment.GetEnvironmentVariable("STUB_VERSION_TEXT") ?? "DesignLLMTool 9.9.9"); return 0; } }'
 & (Join-Path ([System.Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) "csc.exe") /nologo /target:exe "/out:$NEW" $source | Out-Null
 if (-not (Test-Path -LiteralPath $NEW)) { throw "could not build the stand-in DesignLLMTool.exe" }
+# An installed copy as the Windows setup lays it out: install.ps1 next to the executable, no Cargo.toml.
+$appDir = Join-Path $T "app"
+$APP = Join-Path $appDir "DesignLLMTool.exe"
+$appScript = Join-Path $appDir "install.ps1"
+New-Item -ItemType Directory -Force -Path $appDir | Out-Null
+Copy-Item $NEW $APP; Copy-Item (Join-Path $repo "install.ps1") $appScript
 
 # The `mcp` commands of Claude Code, Codex CLI and AGY, printing what those clients print (Claude Code 2.1, Codex CLI
 # 0.177, AGY 1.5). State: $env:MOCK_STATE\<client>.json with command, args, scope, disabled, meta (settings lines `mcp get`
@@ -173,12 +179,12 @@ function Start-Case([string]$name, [string]$client, [string]$command, [string[]]
     }
     if ($client -eq "agy" -or $client -eq "codex") { & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $bin "mock.ps1") $client mcp render }
 }
-function Invoke-Install([hashtable]$vars = @{}, [string[]]$extra = @()) {
+function Invoke-Install([hashtable]$vars = @{}, [string[]]$extra = @(), [string]$scriptPath = (Join-Path $root "install.ps1")) {
     foreach ($key in "MOCK_ADD_FAIL", "MOCK_ADD_LIE", "MOCK_ADD_DROP", "MOCK_ADD_MANGLE", "MOCK_ADD_FOREIGN", "MOCK_ADD_BREAK", "MOCK_REMOVE", "MOCK_CODEX_HIDE_MODE", "MOCK_CODEX_READONLY", "STUB_VERSION_TEXT") {
         [Environment]::SetEnvironmentVariable($key, $vars[$key])
     }
     $ErrorActionPreference = "Continue"
-    $script:out = (& $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "install.ps1") -Client $script:client @extra 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    $script:out = (& $powershell -NoProfile -ExecutionPolicy Bypass -File $scriptPath -Client $script:client @extra 2>&1 | ForEach-Object { "$_" }) -join "`n"
     $script:code = $LASTEXITCODE
 }
 function Fail([string]$why) { Write-Host "not ok - $($script:case): $why"; Write-Host (($script:out -split "`n" | ForEach-Object { "    $_" }) -join "`n"); $script:failures++ }
@@ -360,6 +366,54 @@ try {
 
     Start-Case "agy: a disabled entry is kept" agy $OLD -extra @{ disabled = $true }
     Invoke-Install; Expect-Code 0; Expect-Out "cannot carry over"; Expect-Entry $OLD; Done
+
+    # -Exe and -Unregister: an installed copy (the Windows setup) registered and removed again by install.ps1 next to it.
+    $GONE = Join-Path $T "removed\DesignLLMTool.exe"
+    foreach ($c in "claude", "codex", "agy") {
+        Start-Case "${c}: -Exe registers an installed copy without a clone" $c $null
+        Invoke-Install -extra @("-Exe", $APP) -scriptPath $appScript; Expect-Code 0; Expect-Out "Found DesignLLMTool 9.9.9 at $APP"
+        Expect-Out "Registered 'designllm' with: $c"; Expect-Entry $APP; Done
+
+        Start-Case "${c}: -Exe keeps an entry of the same copy, as after an upgrade in place" $c $APP -extra @{ toml = @('default_tools_approval_mode = "approve"') }
+        Invoke-Install -extra @("-Exe", $APP) -scriptPath $appScript; Expect-Code 0; Expect-Out "runs this copy; kept as it is"; Expect-Entry $APP
+        if (@(Get-Log | Where-Object { $_ -like "* mcp add*" -or $_ -like "* mcp remove*" }).Count -gt 0) { Fail "changed the entry" }; Done
+
+        Start-Case "${c}: -Exe keeps an entry of a clone" $c $OLD
+        Invoke-Install -extra @("-Exe", $APP) -scriptPath $appScript; Expect-Code 0; Expect-Out "kept as it is"; Expect-Entry $OLD; Expect-NoRemove; Done
+
+        Start-Case "${c}: -Unregister removes an entry of the copy, whatever its arguments" $c $APP @("--mcp", "--background")
+        Invoke-Install -extra @("-Exe", $APP, "-Unregister") -scriptPath $appScript; Expect-Code 0; Expect-Out "Removed 'designllm', which ran $APP, from: $c"; Expect-Entry $null
+        if ($c -eq "codex") { Expect-CodexMode $null }; Done
+
+        Start-Case "${c}: -Unregister removes an entry of a copy whose files are gone" $c $GONE
+        Invoke-Install -extra @("-Exe", $GONE, "-Unregister") -scriptPath $appScript; Expect-Code 0; Expect-Entry $null; Done
+
+        Start-Case "${c}: -Unregister keeps an entry of another program" $c $OTHER
+        Invoke-Install -extra @("-Exe", $APP, "-Unregister") -scriptPath $appScript; Expect-Code 0; Expect-Out "No client has a 'designllm' server that runs $APP"
+        Expect-Entry $OTHER; Expect-NoRemove; Done
+
+        Start-Case "${c}: -Unregister keeps an entry of a program whose path starts with the copy's" $c "$APP.old"
+        Invoke-Install -extra @("-Exe", $APP, "-Unregister") -scriptPath $appScript; Expect-Code 0; Expect-Entry "$APP.old"; Expect-NoRemove; Done
+
+        Start-Case "${c}: -Unregister reports an entry it could not remove" $c $APP
+        Invoke-Install @{ MOCK_REMOVE = "fail" } -extra @("-Exe", $APP, "-Unregister") -scriptPath $appScript; Expect-Code 1; Expect-Out "remove it by hand"; Expect-Entry $APP; Done
+
+        Start-Case "${c}: -Unregister does not change a client that cannot list its servers" $c $APP
+        New-Item -ItemType File -Path (Join-Path $stateDir "broken") | Out-Null
+        Invoke-Install -extra @("-Exe", $APP, "-Unregister") -scriptPath $appScript; Expect-Code 1; Expect-Out "did not report clearly whether"; Expect-Entry $APP; Done
+
+        Start-Case "${c}: -Exe with a program that is not DesignLLMTool changes nothing" $c $null
+        Invoke-Install @{ STUB_VERSION_TEXT = "Something 1.0" } -extra @("-Exe", $APP) -scriptPath $appScript; Expect-Code 1
+        Expect-Out "The -Exe program reports 'Something 1.0', not 'DesignLLMTool <version>'"; Expect-Entry $null
+        if (@(Get-Log).Count -gt 0) { Fail "ran a client command" }; Done
+    }
+
+    Start-Case "claude: -Unregister keeps an entry of the copy outside the user settings" claude $APP -extra @{ scope = "local" }
+    Invoke-Install -extra @("-Exe", $APP, "-Unregister") -scriptPath $appScript; Expect-Code 1; Expect-Out "outside its user settings"; Expect-Entry $APP; Expect-NoRemove; Done
+
+    Start-Case "-Unregister without -Exe stops before any client command" claude $OLD
+    Invoke-Install -extra @("-Unregister"); Expect-Code 1; Expect-Out "-Unregister needs -Exe"; Expect-Entry $OLD
+    if (@(Get-Log).Count -gt 0) { Fail "ran a client command" }; Done
 
     # The version check comes before any client command: an executable of another version changes nothing.
     foreach ($c in "claude", "codex", "agy") {

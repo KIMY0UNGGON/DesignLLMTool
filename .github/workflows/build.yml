@@ -116,6 +116,111 @@ jobs:
           python .github/scripts/mcp_probe.py "dist/$name/DesignLLMTool.exe" "$RUNNER_TEMP/probe-package-ws" probe/render-package.png
           "dist/$name/DesignLLMTool.exe" --command --workspace "$RUNNER_TEMP/probe-package-ws" <<< '{"method":"host.stop","params":{}}'
 
+      # The Windows setup DesignLLMTool-<version>-setup-win-x64.exe with its .sha256: the package folder zipped above (checked
+      # to hold exactly the zip's files) and install.ps1, built from packaging/windows/DesignLLMTool.iss with the Inno Setup
+      # 6 of the runner image.
+      - name: Build setup (Windows)
+        if: matrix.platform == 'win-x64'
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) { $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source }
+          if (-not $iscc) { Write-Output "::error::Inno Setup 6 (ISCC.exe) is not on this runner"; exit 1 }
+          $zip = (Resolve-Path $env:PACKAGE).Path
+          $dist = Split-Path $zip
+          $name = [IO.Path]::GetFileNameWithoutExtension($zip)
+          $package = Join-Path $dist $name
+          $version = $name -replace '^DesignLLMTool-(.+)-mcp-win-x64$', '$1'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+          try { $zipped = @($archive.Entries | Where-Object { $_.Name } | ForEach-Object { $_.FullName.Replace('\', '/') }) } finally { $archive.Dispose() }
+          $folder = @(Get-ChildItem -LiteralPath $package -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($dist.Length + 1).Replace('\', '/') })
+          $diff = @(Compare-Object ($zipped | Sort-Object) ($folder | Sort-Object))
+          if ($diff.Count -gt 0) { $diff | Out-String | Write-Output; Write-Output "::error::dist/$name no longer holds exactly the files of $name.zip"; exit 1 }
+          & $iscc /Qp "/DAppVersion=$version" "/DPackageDir=$package" "/O$dist" packaging\windows\DesignLLMTool.iss
+          if ($LASTEXITCODE -ne 0) { Write-Output "::error::ISCC failed with exit code $LASTEXITCODE"; exit 1 }
+          $setup = "DesignLLMTool-$version-setup-win-x64.exe"
+          $hash = (Get-FileHash -LiteralPath (Join-Path $dist $setup) -Algorithm SHA256).Hash.ToLowerInvariant()
+          # The format sha256sum writes for the zip above.
+          [IO.File]::WriteAllText((Join-Path $dist "$setup.sha256"), "$hash *$setup`n")
+          "SETUP=dist/$setup" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      # The setup as a user runs it, silently with its default tasks into a folder with a space: the installed files are the
+      # package folder and install.ps1, the Start menu shortcut and the uninstall entry exist and no desktop shortcut, the
+      # registration task ran install.ps1 -Exe on the installed executable, and an MCP session runs against it. A second run
+      # without /DIR upgrades the same folder. The uninstaller removes the registrations of that executable (install.ps1
+      # -Unregister), the folder, the shortcut and the HKCU uninstall entry. The setup logs go to probe/.
+      - name: Setup install and uninstall (Windows)
+        if: matrix.platform == 'win-x64'
+        shell: pwsh
+        run: |
+          $setup = (Resolve-Path $env:SETUP).Path
+          $zip = (Resolve-Path $env:PACKAGE).Path
+          $package = Join-Path (Split-Path $zip) ([IO.Path]::GetFileNameWithoutExtension($zip))
+          $version = (Split-Path $package -Leaf) -replace '^DesignLLMTool-(.+)-mcp-win-x64$', '$1'
+          $logs = (New-Item -ItemType Directory -Force probe).FullName
+          $dir = Join-Path $env:RUNNER_TEMP "setup test\DesignLLMTool"
+          $exe = Join-Path $dir "DesignLLMTool.exe"
+          $ws = Join-Path $env:RUNNER_TEMP "probe-setup-ws"
+          # AppId in packaging/windows/DesignLLMTool.iss.
+          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7120ED72-9989-4D1F-BF49-A7C1AED53C61}_is1"
+          $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "DesignLLMTool.lnk"
+          $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "DesignLLMTool.lnk"
+          function Invoke-Setup([string]$file, [string]$arguments) {
+            $process = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "$file $arguments exited with $($process.ExitCode)" }
+          }
+          function Get-Relative([string]$folder) {
+            @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Sort-Object)
+          }
+          function Assert-Registered([string]$log) {
+            Copy-Item -LiteralPath (Join-Path $dir "mcp-registration.log") (Join-Path $logs $log)
+            if (-not (Get-Content -Raw -LiteralPath (Join-Path $dir "mcp-registration.log")).Contains("Found DesignLLMTool $version at $exe")) { throw "the registration task did not run install.ps1 -Exe on $exe (see $log)" }
+          }
+          if (Test-Path -LiteralPath $key) { throw "$key exists before the install" }
+
+          Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`" /LOG=`"$logs\setup-install.log`""
+          $diff = @(Compare-Object (@(Get-Relative $package) + @("install.ps1", "mcp-registration.log", "unins000.dat", "unins000.exe") | Sort-Object) (Get-Relative $dir))
+          if ($diff.Count -gt 0) { $diff | Out-String | Write-Output; throw "the installed files are not the package folder and install.ps1" }
+          foreach ($file in Get-Relative $package) {
+            if ((Get-FileHash -LiteralPath (Join-Path $package $file)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $dir $file)).Hash) { throw "$file differs from the package" }
+          }
+          if (-not (Test-Path -LiteralPath $shortcut)) { throw "no Start menu shortcut $shortcut" }
+          if (Test-Path -LiteralPath $desktop) { throw "a desktop shortcut was made, though that task is off by default" }
+          $entry = Get-ItemProperty -LiteralPath $key
+          if ($entry.DisplayVersion -ne $version -or $entry.InstallLocation.TrimEnd('\') -ne $dir) { throw "uninstall entry: version '$($entry.DisplayVersion)', folder '$($entry.InstallLocation)'" }
+          Assert-Registered "mcp-registration-install.log"
+
+          python .github/scripts/mcp_probe.py $exe $ws probe/render-setup.png
+          if ($LASTEXITCODE -ne 0) { throw "the MCP probe of the installed executable failed" }
+          # The executable is a windowed app: Start-Process waits for it and gives it the request on standard input.
+          $request = Join-Path $env:RUNNER_TEMP "host-stop.json"
+          [IO.File]::WriteAllText($request, '{"method":"host.stop","params":{}}' + "`n")
+          $stop = Start-Process -FilePath $exe -ArgumentList "--command --workspace `"$ws`"" -RedirectStandardInput $request -RedirectStandardOutput "$logs\setup-host-stop.txt" -NoNewWindow -Wait -PassThru
+          if ($stop.ExitCode -ne 0) { throw "host.stop exited with $($stop.ExitCode)" }
+          # The uninstaller cannot delete an executable that still runs.
+          $deadline = (Get-Date).AddSeconds(60)
+          while (@(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) {
+            if ((Get-Date) -gt $deadline) { throw "a process from $dir still runs after host.stop" }
+            Start-Sleep -Milliseconds 500
+          }
+
+          Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$logs\setup-upgrade.log`""
+          if ((Get-ItemProperty -LiteralPath $key).InstallLocation.TrimEnd('\') -ne $dir) { throw "the second run did not install into $dir" }
+          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA "Programs\DesignLLMTool")) { throw "the second run installed into the default folder" }
+          if (Test-Path -LiteralPath (Join-Path $dir "unins001.exe")) { throw "the second run made a second uninstaller, so it did not find the installed copy" }
+          Assert-Registered "mcp-registration-upgrade.log"
+
+          Invoke-Setup (Join-Path $dir "unins000.exe") "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$logs\setup-uninstall.log`""
+          # The uninstaller finishes in a copy of itself that deletes the original after this exit code.
+          $deadline = (Get-Date).AddSeconds(60)
+          while (((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $key)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Recurse -Force | ForEach-Object { $_.FullName }; throw "the uninstaller left $dir" }
+          if (Test-Path -LiteralPath $key) { throw "the uninstaller left $key" }
+          if (Test-Path -LiteralPath $shortcut) { throw "the uninstaller left $shortcut" }
+          if (-not (Select-String -LiteralPath "$logs\setup-uninstall.log" -SimpleMatch "install.ps1 exit code: 0" -Quiet)) { throw "the uninstaller did not run install.ps1 -Unregister to the end" }
+          exit 0
+
       # The executable, the bundled fonts with their OFL text, and the third-party notices of this platform: the crates of
       # this target's dependency graph with the license texts kept in the Windows release folder of this version and, for
       # crates only macOS or Linux links, in .github/packaging/unix-license-texts (package_notices.py; a missing required
@@ -195,3 +300,19 @@ jobs:
           files: |
             ${{ env.PACKAGE }}
             ${{ env.PACKAGE }}.sha256
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'win-x64'
+        with:
+          name: DesignLLMTool-setup-win-x64
+          path: |
+            ${{ env.SETUP }}
+            ${{ env.SETUP }}.sha256
+
+      # The Windows setup next to the zip on the release of a pushed tag.
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v') && matrix.platform == 'win-x64'
+        with:
+          files: |
+            ${{ env.SETUP }}
+            ${{ env.SETUP }}.sha256

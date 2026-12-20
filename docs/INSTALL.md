@@ -4,12 +4,58 @@ Complete installation, manual registration, and update instructions for Windows,
 
 ## Requirements
 
-- **Windows**: Windows 10 or 11 (64-bit) and Git. Optional (Windows-only): Microsoft Word (only for opening a PDF as an editable DOCX copy) and Microsoft Edge WebView2 Runtime (included in Windows 11, for web-code preview and automatic video poster extraction).
+- **Windows**: Windows 10 or 11 (64-bit). Git only for [Clone & Install](#clone--install); the [Windows setup](#windows-setup) needs no Git. Optional (Windows-only): Microsoft Word (only for opening a PDF as an editable DOCX copy) and Microsoft Edge WebView2 Runtime (included in Windows 11, for web-code preview and automatic video poster extraction).
 - **macOS and Linux**: macOS 11 or later (Apple silicon and Intel) or Linux (`x64` and `arm64`) with an X11 or Wayland desktop, Git, plus `curl` or `wget`, `tar`, and `sha256sum` or `shasum`. Rust toolchain (`1.93.1`, from `https://rustup.rs`) and a C compiler (Xcode Command Line Tools on macOS via `xcode-select --install`, or `build-essential` on Linux) are needed only for a source build (`--build` or download fallback).
   - Linux downloaded executables require glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora 36+); on older systems use `./install.sh --build`.
   - Linux desktop windows require X11/Wayland with OpenGL/Vulkan, `zenity` or `kdialog`, and `libxkbcommon-x11` (`libxkbcommon-x11-0` on Debian/Ubuntu, plus `libxkbcommon` on Wayland); `--mcp --background` runs without a display server.
 
+## Windows setup
+
+The Windows setup installs DesignLLMTool for the current user without Git, a clone, or administrator rights. macOS and Linux have no setup program: use [Clone & Install](#clone--install).
+
+1. Download `DesignLLMTool-<version>-setup-win-x64.exe` and `DesignLLMTool-<version>-setup-win-x64.exe.sha256` from the [latest release](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/latest). To check the download, compare the output of this command with the first word of the `.sha256` file (letter case does not matter):
+
+```powershell
+(Get-FileHash .\DesignLLMTool-<version>-setup-win-x64.exe -Algorithm SHA256).Hash
+```
+
+2. Run the setup. It is not code-signed, so Windows SmartScreen can show "Windows protected your PC": choose "More info", then "Run anyway". The setup screens are in Korean or English, following the Windows display language.
+   - Folder: `%LOCALAPPDATA%\Programs\DesignLLMTool`, changeable on the destination folder page. The setup installs the files of the release zip (`DesignLLMTool.exe`, `assets`, licence texts and notices) and `install.ps1`.
+   - Shortcuts: a Start menu shortcut `DesignLLMTool`. A desktop shortcut is an option on the additional tasks page, unchecked by default.
+   - Registration: "Register DesignLLMTool with the AI clients found (Claude Code, Codex CLI, AGY)" on the same page, checked by default.
+
+3. Restart the AI client and ask it to call `design_guide`.
+
+### What the registration does
+
+At the end of the installation the setup runs the installed `install.ps1 -Exe "<install folder>\DesignLLMTool.exe"`, the same registration `install.ps1` does from a clone. It registers the MCP server `designllm` (arguments `--mcp`) with Claude Code (user settings), Codex CLI and AGY, whichever are installed, and adds `default_tools_approval_mode = "approve"` to the `[mcp_servers.designllm]` table of Codex CLI. An existing `designllm` entry that runs another program, for example a clone's `release\...\DesignLLMTool.exe`, is kept; to point it at the setup's copy, remove that entry and run the setup again.
+
+Gemini CLI, Claude Desktop, Cursor and VS Code are not registered. Everything the registration printed, including the JSON entries with the installed path to paste for those clients, is in `mcp-registration.log` in the install folder. The last page of the setup offers to open it (unchecked by default). When not every client was registered, the setup shows a message that names this log.
+
+To register again, or with other options (`-Project`, `-Background`, `-Client`, `-DryRun`), run in PowerShell (with your folder if you changed it):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\DesignLLMTool\install.ps1" -Exe "$env:LOCALAPPDATA\Programs\DesignLLMTool\DesignLLMTool.exe"
+```
+
+### Update and uninstall
+
+- **Update**: run the newer setup. It finds the installed copy and installs into the same folder, so the registrations keep pointing at the same `DesignLLMTool.exe`. When DesignLLMTool is running, also as a client's MCP server, the setup offers to close it. Restart the AI client afterwards.
+- **Uninstall**: uninstall DesignLLMTool in Windows Settings > Apps (Installed apps on Windows 11, Apps & features on Windows 10), or run `unins000.exe` in the install folder. It first removes the `designllm` entries of Claude Code (user settings), Codex CLI and AGY whose command is the installed `DesignLLMTool.exe`, whatever their arguments, and keeps every other entry. Then it deletes the installed files, `mcp-registration.log` and the shortcuts. Workspaces under `%LOCALAPPDATA%\DesignLLMTool` stay. Entries pasted by hand into Gemini CLI, Claude Desktop, Cursor or VS Code are not removed.
+
+### Silent install
+
+```powershell
+.\DesignLLMTool-<version>-setup-win-x64.exe /VERYSILENT /SUPPRESSMSGBOXES
+```
+
+- `/DIR="<folder>"`: install into another folder.
+- The tasks are `desktopicon` and `registermcp`: `/MERGETASKS="desktopicon"` adds the desktop shortcut, `/MERGETASKS="!registermcp"` skips the registration.
+- Silent uninstall: `& "$env:LOCALAPPDATA\Programs\DesignLLMTool\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES`.
+
 ## Clone & Install
+
+For macOS and Linux, and for Windows without the setup.
 
 1. Clone the repository:
 
@@ -40,6 +86,8 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
    - `-Background` / `--background`: run without opening the desktop window.
    - `-DryRun` / `--dry-run`: print commands without making changes.
    - `--build` (`install.sh` only): build from source into `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/`.
+   - `-Exe "<path>"` (`install.ps1` only): register that installed `DesignLLMTool.exe` instead of this clone's release package. It downloads nothing and does not read `Cargo.toml`; when the executable does not report `DesignLLMTool <version>`, no client is changed. The Windows setup uses it.
+   - `-Unregister` (`install.ps1` only, with `-Exe`): remove the `designllm` entries of Claude Code (user settings), Codex CLI and AGY whose command is that executable, whatever their arguments, and read each client back; every other entry is kept, and the executable need not exist any more. It exits with code `1` when an entry could not be removed or a client did not answer clearly. The setup's uninstaller uses it.
 
    Notes:
    - The installer updates earlier executables from this clone when arguments match and preserves entries from other clones or custom settings (`AGY` is checked in `~/.gemini/config/mcp_config.json`).
@@ -107,4 +155,4 @@ The setting applies to the whole server process; restart the client after changi
 ## Verify & Update
 
 - **Verify**: restart the AI client and call `design_guide` (no arguments) — it returns the guide index.
-- **Update**: run `git pull`, re-run `install.ps1` / `./install.sh` with your original flags (`-Project`/`--project`, `-Background`/`--background`), and restart the AI client.
+- **Update**: with the Windows setup, run the newer setup ([Update and uninstall](#update-and-uninstall)). From a clone, run `git pull`, re-run `install.ps1` / `./install.sh` with your original flags (`-Project`/`--project`, `-Background`/`--background`), and restart the AI client.

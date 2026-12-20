@@ -25,7 +25,19 @@
     config.toml, so that the tools that write files run without a per-call approval (also in codex exec); a mode that is
     already set is kept.
 
+    With -Exe it registers an executable that is already installed (the Windows setup passes its own) instead: nothing is
+    downloaded and no Cargo.toml is read, and the executable must report "DesignLLMTool <version>". -Exe with -Unregister
+    removes the registrations of that executable again.
+
     Windows 10/11 x64 only.
+
+.PARAMETER Exe
+    Optional path of an installed DesignLLMTool.exe to register instead of the release package of this clone.
+
+.PARAMETER Unregister
+    With -Exe: removes the "designllm" server of Claude Code (user settings), Codex CLI and AGY when its command is that
+    executable, whatever its arguments, and reads each client back. Any other entry is left as it is. The executable need
+    not exist any more. The uninstaller of the Windows setup runs this.
 
 .PARAMETER Project
     Optional existing folder. The workspace is kept in <Project>\.designllm and saved files go to <Project>\artifacts.
@@ -45,13 +57,17 @@
     powershell -ExecutionPolicy Bypass -File .\install.ps1
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client claude -Project "D:\papers\my-paper"
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\install.ps1 -Exe "$env:LOCALAPPDATA\Programs\DesignLLMTool\DesignLLMTool.exe"
 #>
 param(
     [string]$Project = "",
     [ValidateSet("auto", "claude", "codex", "gemini", "agy", "print")]
     [string]$Client = "auto",
     [switch]$Background,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [string]$Exe = "",
+    [switch]$Unregister
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,14 +91,21 @@ function Get-WorkspaceVersion([string]$cargoToml) {
     return ""
 }
 
-$version = Get-WorkspaceVersion (Join-Path $root "Cargo.toml")
-if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.+-]*$') { throw "cannot read the version from $(Join-Path $root 'Cargo.toml') (found '$version')." }
-$packageName = "DesignLLMTool-$version-mcp-win-x64"
-$packageDir = Join-Path $root "release\$packageName"
-$packaged = Join-Path $packageDir "DesignLLMTool.exe"
-$releaseTag = "v$version"
-# What `DesignLLMTool.exe --version` prints for this version (main.rs: "DesignLLMTool {CARGO_PKG_VERSION}").
-$expectedVersionText = "DesignLLMTool $version"
+if ($Unregister -and -not $Exe) { throw "-Unregister needs -Exe, the executable whose registrations it removes." }
+if ($Exe) {
+    # An installed copy: there is no clone, so no Cargo.toml, release folder or download. A relative path is read from the
+    # current folder.
+    $exePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Exe)
+} else {
+    $version = Get-WorkspaceVersion (Join-Path $root "Cargo.toml")
+    if ($version -notmatch '^[0-9A-Za-z][0-9A-Za-z.+-]*$') { throw "cannot read the version from $(Join-Path $root 'Cargo.toml') (found '$version')." }
+    $packageName = "DesignLLMTool-$version-mcp-win-x64"
+    $packageDir = Join-Path $root "release\$packageName"
+    $packaged = Join-Path $packageDir "DesignLLMTool.exe"
+    $releaseTag = "v$version"
+    # What `DesignLLMTool.exe --version` prints for this version (main.rs: "DesignLLMTool {CARGO_PKG_VERSION}").
+    $expectedVersionText = "DesignLLMTool $version"
+}
 
 # owner/repo of the GitHub repository this clone came from (its "origin" remote), or the public repository.
 function Get-ReleaseRepo {
@@ -174,17 +197,22 @@ function Install-ReleasePackage {
     }
 }
 
-$exePath = $packaged
 $preview = $DryRun -or $Client -eq "print"
-if (-not (Test-Path -LiteralPath $packaged -PathType Leaf)) {
-    if ($preview) {
-        Write-Host "$packaged is not there yet; install.ps1 downloads it from the GitHub release $releaseTag of $(Get-ReleaseRepo)."
-    } elseif (-not (Install-ReleasePackage)) {
-        throw "release\$packageName\DesignLLMTool.exe is missing and the release package could not be downloaded. Download $packageName.zip from https://github.com/$(Get-ReleaseRepo)/releases/tag/$releaseTag, check it against $packageName.zip.sha256, and unpack it into the release folder of this clone, then run this script again."
+if ($Exe) {
+    if (-not $Unregister -and -not (Test-Path -LiteralPath $exePath -PathType Leaf)) { throw "-Exe: there is no file $exePath." }
+} else {
+    $exePath = $packaged
+    if (-not (Test-Path -LiteralPath $packaged -PathType Leaf)) {
+        if ($preview) {
+            Write-Host "$packaged is not there yet; install.ps1 downloads it from the GitHub release $releaseTag of $(Get-ReleaseRepo)."
+        } elseif (-not (Install-ReleasePackage)) {
+            throw "release\$packageName\DesignLLMTool.exe is missing and the release package could not be downloaded. Download $packageName.zip from https://github.com/$(Get-ReleaseRepo)/releases/tag/$releaseTag, check it against $packageName.zip.sha256, and unpack it into the release folder of this clone, then run this script again."
+        }
     }
 }
 
-if ($preview) {
+# -Unregister does not start the executable: its registrations are removed even when it is broken or already gone.
+if ($preview -or $Unregister) {
     Write-Host "Using $exePath"
 } else {
     # The executable is a windowed app: run it with Start-Process so the version check waits and its output is captured.
@@ -197,8 +225,11 @@ if ($preview) {
     }
     if ($probe.ExitCode -ne 0 -or -not $reported) { throw "DesignLLMTool.exe did not start (exit code $($probe.ExitCode))." }
     $reported = "$reported".Trim()
+    # An installed copy has no Cargo.toml to compare with: it has to be DesignLLMTool of some version.
+    if ($Exe) {
+        if ($reported -cnotmatch '^DesignLLMTool [0-9A-Za-z][0-9A-Za-z.+-]*$') { throw "The -Exe program reports '$reported', not 'DesignLLMTool <version>'. No client was changed. Program: $exePath" }
     # Nothing is registered with an executable of another version (an older copy left in this folder, a stray build).
-    if (-not [string]::Equals($reported, $expectedVersionText, [System.StringComparison]::Ordinal)) {
+    } elseif (-not [string]::Equals($reported, $expectedVersionText, [System.StringComparison]::Ordinal)) {
         throw "$exePath reports '$reported', not '$expectedVersionText' (the version in Cargo.toml). No client was changed. Delete release\$packageName\DesignLLMTool.exe and run this script again to download the $releaseTag package."
     }
     Write-Host "Found $reported at $exePath"
@@ -330,6 +361,19 @@ function Test-RunsCommand($registration, [string]$command) {
 }
 
 function Test-RunsThisCopy($registration) { return (Test-RunsCommand $registration $exePath) }
+
+# Whether a registration's command is $command, whatever its arguments: the "Command:" line of `mcp get`, or an AGY row
+# whose command column is $command followed by nothing or a space.
+function Test-HasCommand($registration, [string]$command) {
+    if ($registration.State -ne "present") { return $false }
+    $commandLine = [regex]::Match($registration.Text, '(?im)^\s*command:\s*(.+?)\s*$')
+    if ($commandLine.Success) { return $commandLine.Groups[1].Value.Trim().Trim('"').Equals($command, [System.StringComparison]::OrdinalIgnoreCase) }
+    $row = [regex]::Match($registration.Text, '^\S+\s+(stdio|sse|http)\s+(enabled|disabled)\s+(.+?)\s*$')
+    if (-not $row.Success) { return $false }
+    $rest = $row.Groups[3].Value
+    if ($rest.Length -lt $command.Length -or -not $rest.Substring(0, $command.Length).Equals($command, [System.StringComparison]::OrdinalIgnoreCase)) { return $false }
+    return ($rest.Length -eq $command.Length -or $rest[$command.Length] -eq ' ')
+}
 
 # Whether $text starts with the executable of a package of this clone, <root>\release\DesignLLMTool-*-mcp-*\DesignLLMTool.exe
 # or <root>\target\package\DesignLLMTool-*-mcp-*\DesignLLMTool.exe (the package folder one path component, the path compared
@@ -652,6 +696,50 @@ $registrations = [ordered]@{
 }
 foreach ($steps in @($registrations.Values | Where-Object { $_ })) { $steps.Add = $steps.Prefix + @($exePath) + $serverArgs }
 
+# -Unregister: the '$ServerName' entry of a client is removed only when its command is this executable. Claude Code's only
+# from its user settings, where this script registers.
+if ($Unregister) {
+    $removed = @(); $failed = @()
+    $targets = if ($Client -eq "auto") { $registrations.Keys } else { @($Client) }
+    foreach ($name in $targets) {
+        $steps = $registrations[$name]
+        if (-not $steps) { continue }
+        $cli = Find-Cli $name
+        if (-not $cli) { continue }
+        if ($DryRun) {
+            Write-Host ("> " + (Format-Command $cli $steps.Remove) + " (only if its '$ServerName' server runs $exePath)")
+            continue
+        }
+        $current = Get-Registration $name $cli $ServerName
+        if ($current.State -eq "failed") {
+            Write-Warning "$name did not report clearly whether it has a '$ServerName' server, so nothing was changed for it. Check with: $(Format-Command $cli @('mcp', 'list'))"
+            $failed += $name
+            continue
+        }
+        if (-not (Test-HasCommand $current $exePath)) { continue }
+        if ($name -eq "claude" -and $current.Text -notmatch '(?im)^\s*Scope:\s*User(\s|$)') {
+            Write-Warning "$name has a '$ServerName' server that runs $exePath outside its user settings; kept as it is. Remove it where it is defined."
+            $failed += $name
+            continue
+        }
+        [void](Invoke-Cli $cli $steps.Remove)
+        $after = Get-Registration $name $cli $ServerName
+        if ($after.State -ne "failed" -and -not (Test-HasCommand $after $exePath)) {
+            $removed += $name
+        } else {
+            Write-Warning "$name may still have its '$ServerName' server that runs $exePath. Check with $(Format-Command $cli @('mcp', 'list')), and remove it by hand: $(Format-Command $cli $steps.Remove)"
+            $failed += $name
+        }
+    }
+    if ($removed.Count -gt 0) { Write-Host ("Removed '{0}', which ran {1}, from: {2}." -f $ServerName, $exePath, ($removed -join ", ")) }
+    elseif (-not $DryRun -and $failed.Count -eq 0) { Write-Host ("No client has a '{0}' server that runs {1}." -f $ServerName, $exePath) }
+    if ($failed.Count -gt 0) {
+        Write-Warning ("Not removed: {0}." -f ($failed -join ", "))
+        exit 1
+    }
+    exit 0
+}
+
 $done = @(); $updated = @(); $kept = @(); $failed = @(); $manual = @(); $codexToml = $false
 if ($Client -ne "print") {
     $targets = if ($Client -eq "auto") { $registrations.Keys } else { @($Client) }
@@ -841,3 +929,5 @@ if ($failed.Count -gt 0) {
     Write-Warning ("Not registered: {0}." -f ($failed -join ", "))
     exit 1
 }
+# The exit code of the last client command would otherwise be this script's when it is called with & (the Windows setup).
+exit 0

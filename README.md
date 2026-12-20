@@ -96,7 +96,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 
 - **Windows**:
   - Windows 10 or 11, 64-bit.
-  - Git, to clone the repository. The Windows executable is not in the repository: `install.ps1` downloads it from the GitHub release.
+  - Git, only to install from a clone with `install.ps1` (the Windows executable is not in the repository: `install.ps1` downloads it from the GitHub release). The Windows setup needs no Git.
   - Optional (Windows-only): Microsoft Word, only for opening a PDF as an editable DOCX copy.
   - Optional (Windows-only): Microsoft Edge WebView2 Runtime (included in Windows 11), for the web-code preview and automatic video poster extraction.
 - **macOS and Linux**:
@@ -107,14 +107,18 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 
 ## Quick start
 
-1. Clone the repository:
+1. Windows: download `DesignLLMTool-<version>-setup-win-x64.exe` from the [latest release](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/latest) and run it. It installs for the current user into `%LOCALAPPDATA%\Programs\DesignLLMTool` (changeable) without administrator rights, adds a Start menu shortcut, and, with the option checked by default, registers the MCP server `designllm` with every installed client among `Claude Code`, `Codex CLI`, and `AGY`. Then go to step 4. Checksum, update, uninstall, and silent install: [Windows setup](docs/INSTALL.md#windows-setup).
+
+   On macOS and Linux, and on Windows without the setup, follow steps 2 and 3.
+
+2. Clone the repository:
 
    ```powershell
    git clone https://github.com/KIMY0UNGGON/DesignLLMTool.git
    cd DesignLLMTool
    ```
 
-2. Run the installer:
+3. Run the installer:
 
    Windows (`install.ps1`):
 
@@ -132,7 +136,7 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 
    `install.sh` works without Rust: when `release/DesignLLMTool-0.1.8-mcp-<os>-<arch>/DesignLLMTool` (`<os>` is `macos` or `linux`; `<arch>` is `x64` or `arm64`) is not in the clone, it downloads `DesignLLMTool-0.1.8-mcp-<os>-<arch>.tar.gz` from the GitHub release [`v0.1.8`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.8) (with `curl`, or `wget`), checks it against `DesignLLMTool-0.1.8-mcp-<os>-<arch>.tar.gz.sha256`, refuses an archive with files outside the package folder, and unpacks it into `release/DesignLLMTool-0.1.8-mcp-<os>-<arch>/` (ignored by git; later runs reuse it without downloading; `DESIGNLLM_RELEASE_URL` replaces the download folder, defaulting to `https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>` where `<version>` is the version in `Cargo.toml`). Only when the download fails (no network, no release for that version, checksum mismatch), or with `--build`, `install.sh` builds from source with Rust `1.93.1` (through `rustup` when present, otherwise `cargo` on `PATH`) into `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/`; with `--client print`, a failed download prints the build hint instead of building. It verifies that it starts and registers the MCP server `designllm` with every installed client among `Claude Code`, `Codex CLI`, and `AGY`, exiting with code `1` when a requested registration fails. On Linux without `DISPLAY` or `WAYLAND_DISPLAY`, it warns to use `--background`.
 
-3. Restart your AI client and ask it to call the `design_guide` tool.
+4. Restart your AI client and ask it to call the `design_guide` tool.
 
 > [!TIP]
 > If `design_guide` returns the design guide index, the connection works.
@@ -154,6 +158,8 @@ Exports: `PDF`, `SVG`, `PNG`, `PPTX`, `HTML`, and `ZIP` (web code). An engine re
 | `-Background` | `--background` | Tools run without opening the window. |
 | `-DryRun` | `--dry-run` | Print the commands without running or changing anything (`--dry-run` downloads nothing). |
 | — | `--build` | Build from source into `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/` instead of downloading or reusing a packaged binary under `release/`. |
+| `-Exe "<path>"` | — | Register that installed `DesignLLMTool.exe` instead of this clone's release package, without downloading or reading `Cargo.toml`. The Windows setup uses it. |
+| `-Unregister` (with `-Exe`) | — | Remove only the `designllm` entries of `Claude Code` (user settings), `Codex CLI`, and `AGY` whose command is that executable, whatever their arguments. The setup's uninstaller uses it. |
 
 ### Client configuration overview
 
@@ -275,6 +281,8 @@ VS Code (`.vscode/mcp.json`):
 
 ### Updating
 
+With the Windows setup, run the newer setup: it installs into the same folder, so the registrations keep pointing at the same `DesignLLMTool.exe`; then restart the AI client.
+
 In the clone, run `git pull`, then run the installer again (`install.ps1` on Windows, `./install.sh` on macOS and Linux) with the same options used for the first install (for example the same `-Project` / `--project` and `-Background` / `--background`), then restart the AI client.
 
 ## Server options
@@ -328,7 +336,7 @@ cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-quali
 
 The release build outputs `target\release\DesignLLMTool.exe` on Windows (copy it over `release\DesignLLMTool-0.1.8-mcp-win-x64\DesignLLMTool.exe` to update the packaged build) and `target/release/DesignLLMTool` on macOS and Linux, which needs `assets/fonts` next to the executable (`install.sh --build`, or `install.sh` when the download fails, lays out `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/`).
 
-The GitHub Actions workflow (`.github/workflows/build.yml`) builds and tests on Windows, macOS (`arm64` and `x64`), and Linux (`x64` and `arm64`), uploads `DesignLLMTool-<version>-mcp-<platform>.tar.gz` packages as workflow artifacts, writes the `.sha256` file, and attaches both files to the GitHub release when a `v*` tag is pushed. Workflow `.github/workflows/install-check.yml` (run by hand, or when a release is published) installs from a fresh clone on macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) with `cargo` and `rustup` removed from `PATH`, checks that `install.sh` unpacked the release package and built nothing, and runs an MCP session against it with `DESIGNLLM_NO_UPDATE_CHECK=1`.
+The GitHub Actions workflow (`.github/workflows/build.yml`) builds and tests on Windows, macOS (`arm64` and `x64`), and Linux (`x64` and `arm64`), uploads `DesignLLMTool-<version>-mcp-<platform>.tar.gz` packages as workflow artifacts, writes the `.sha256` file, and attaches both files to the GitHub release when a `v*` tag is pushed. On Windows it also builds `DesignLLMTool-<version>-setup-win-x64.exe` and its `.sha256` with Inno Setup 6 from the same package folder as the zip, installs it silently on the runner, runs an MCP session against the installed executable, runs the setup again to check that it upgrades the same folder, and uninstalls it, checking that the folder, the Start menu shortcut, and the uninstall entry are gone; it uploads the setup as the artifact `DesignLLMTool-setup-win-x64` and attaches it with its `.sha256` to the release of a `v*` tag. Workflow `.github/workflows/install-check.yml` (run by hand, or when a release is published) installs from a fresh clone on macOS (`arm64`, `x64`) and Linux (`x64`, `arm64`) with `cargo` and `rustup` removed from `PATH`, checks that `install.sh` unpacked the release package and built nothing, and runs an MCP session against it with `DESIGNLLM_NO_UPDATE_CHECK=1`.
 
 ## Licences
 

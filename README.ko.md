@@ -96,7 +96,7 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 
 - **Windows**:
   - Windows 10 또는 11, 64비트.
-  - 저장소를 복제하기 위한 Git. Windows 실행 파일은 저장소에 없으며 `install.ps1`이 GitHub 릴리스에서 내려받습니다.
+  - Git은 클론에서 `install.ps1`로 설치할 때만 필요합니다(Windows 실행 파일은 저장소에 없으며 `install.ps1`이 GitHub 릴리스에서 내려받습니다). Windows 설치 프로그램에는 Git이 필요 없습니다.
   - 선택 사항(Windows 전용): Microsoft Word(PDF를 편집 가능한 DOCX 사본으로 여는 경우에만 필요).
   - 선택 사항(Windows 전용): Microsoft Edge WebView2 Runtime(Windows 11에 기본 포함, 웹 코드 미리 보기 및 자동 비디오 포스터 추출용).
 - **macOS 및 Linux**:
@@ -107,14 +107,18 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 
 ## 빠른 시작
 
-1. 저장소를 복제합니다:
+1. Windows: [최신 릴리스](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/latest)에서 `DesignLLMTool-<version>-setup-win-x64.exe`를 내려받아 실행합니다. 관리자 권한 없이 현재 사용자에게 `%LOCALAPPDATA%\Programs\DesignLLMTool`(바꿀 수 있음)로 설치하고 시작 메뉴 바로 가기를 만들며, 기본으로 켜진 옵션에 따라 `Claude Code`, `Codex CLI`, `AGY` 중 설치되어 있는 모든 클라이언트에 `designllm` MCP 서버를 등록합니다. 그다음 4단계로 갑니다. 체크섬 확인, 업데이트, 제거, 조용한 설치는 [Windows setup](docs/INSTALL.md#windows-setup)에 있습니다.
+
+   macOS 및 Linux, 그리고 설치 프로그램을 쓰지 않는 Windows에서는 2·3단계를 따릅니다.
+
+2. 저장소를 복제합니다:
 
    ```powershell
    git clone https://github.com/KIMY0UNGGON/DesignLLMTool.git
    cd DesignLLMTool
    ```
 
-2. 설치 프로그램을 실행합니다:
+3. 설치 프로그램을 실행합니다:
 
    Windows(`install.ps1`):
 
@@ -132,7 +136,7 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 
    `install.sh`는 Rust 없이 동작합니다. 복제한 폴더에 `release/DesignLLMTool-0.1.8-mcp-<os>-<arch>/DesignLLMTool`(`<os>`는 `macos` 또는 `linux`, `<arch>`는 `x64` 또는 `arm64`)이 없으면 GitHub 릴리스 [`v0.1.8`](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.1.8)에서 해당 플랫폼의 `DesignLLMTool-0.1.8-mcp-<os>-<arch>.tar.gz`를 `curl` 또는 `wget`으로 내려받고 `DesignLLMTool-0.1.8-mcp-<os>-<arch>.tar.gz.sha256` 파일로 검사한 뒤, 패키지 폴더 바깥의 파일이 포함된 아카이브는 거부하고 `release/DesignLLMTool-0.1.8-mcp-<os>-<arch>/`에 압축을 풉니다(내려받은 폴더는 git에서 무시되며 이후 실행 시에는 다시 내려받지 않고 재사용합니다. `DESIGNLLM_RELEASE_URL`로 다운로드 폴더 URL을 바꿀 수 있으며 기본값은 `https://github.com/KIMY0UNGGON/DesignLLMTool/releases/download/v<version>`이고 `<version>`은 `Cargo.toml`의 버전입니다). 다운로드에 실패한 경우(네트워크 없음, 해당 버전의 릴리스 없음, 체크섬 불일치) 또는 `--build`를 지정한 경우에만 이전처럼 Rust `1.93.1`(`rustup`이 있으면 이를 사용하고, 없으면 `PATH`의 `cargo` 사용)로 소스에서 빌드하여 `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/`에 생성합니다(`--client print`에서는 다운로드 실패 시 빌드하는 대신 빌드 안내를 출력합니다). 정상 실행 여부를 확인한 뒤 `Claude Code`, `Codex CLI`, `AGY` 중 설치되어 있는 모든 클라이언트에 `designllm` MCP 서버를 등록하며, 요청된 등록에 실패하면 종료 코드 `1`로 종료합니다. `DISPLAY`나 `WAYLAND_DISPLAY`가 없는 Linux 환경에서는 `--background`를 사용하라는 경고를 표시합니다.
 
-3. AI 클라이언트를 다시 시작하고 `design_guide` 도구를 호출하도록 요청합니다.
+4. AI 클라이언트를 다시 시작하고 `design_guide` 도구를 호출하도록 요청합니다.
 
 > [!TIP]
 > `design_guide`가 디자인 가이드 색인을 반환하면 연결이 정상 작동하는 것입니다.
@@ -154,6 +158,8 @@ PowerPoint에서는 차트나 표를 두 번 클릭하거나 **차트·표 편�
 | `-Background` | `--background` | 창을 열지 않고 도구를 실행합니다. |
 | `-DryRun` | `--dry-run` | 아무것도 실행하거나 변경하지 않고 명령어만 출력합니다(`--dry-run`은 아무것도 내려받지 않습니다). |
 | — | `--build` | 내려받거나 `release/` 아래의 패키지 바이너리를 재사용하는 대신 소스에서 `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/`로 빌드합니다. |
+| `-Exe "<path>"` | — | 이 클론의 릴리스 패키지 대신 설치된 그 `DesignLLMTool.exe`를 등록합니다. 내려받지 않고 `Cargo.toml`도 읽지 않습니다. Windows 설치 프로그램이 사용합니다. |
+| `-Unregister`(`-Exe`와 함께) | — | `Claude Code`(사용자 설정), `Codex CLI`, `AGY`의 `designllm` 항목 중 명령이 그 실행 파일인 것만 인수와 관계없이 지웁니다. 설치 프로그램의 제거 프로그램이 사용합니다. |
 
 ### 클라이언트 설정 개요
 
@@ -275,6 +281,8 @@ VS Code(`.vscode/mcp.json`):
 
 ### 업데이트
 
+Windows 설치 프로그램으로 설치했다면 새 버전의 설치 프로그램을 실행합니다. 같은 폴더에 설치하므로 등록은 같은 `DesignLLMTool.exe`를 계속 가리킵니다. 그다음 AI 클라이언트를 다시 시작합니다.
+
 복제한 폴더에서 `git pull`을 실행한 다음 처음 설치할 때 사용한 것과 같은 옵션(예: 같은 `-Project` / `--project` 및 `-Background` / `--background`)으로 설치 프로그램(Windows에서는 `install.ps1`, macOS 및 Linux에서는 `./install.sh`)을 다시 실행하고, AI 클라이언트를 다시 시작합니다.
 
 ## 서버 옵션
@@ -328,7 +336,7 @@ cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-canva
 
 릴리스 빌드는 Windows에서 `target\release\DesignLLMTool.exe`를 생성하며(패키지된 빌드를 업데이트하려면 `release\DesignLLMTool-0.1.8-mcp-win-x64\DesignLLMTool.exe`에 덮어씁니다), macOS 및 Linux에서는 `target/release/DesignLLMTool`을 생성합니다. 이 실행 파일은 같은 디렉터리에 `assets/fonts`가 필요합니다(`install.sh --build` 또는 다운로드 실패 시 `install.sh`가 `target/package/DesignLLMTool-0.1.8-mcp-<os>-<arch>/` 구성을 생성합니다).
 
-GitHub Actions 워크플로(`.github/workflows/build.yml`)는 Windows, macOS(`arm64` 및 `x64`), Linux(`x64` 및 `arm64`)에서 빌드와 테스트를 수행하고, 모든 빌드마다 각 `DesignLLMTool-<version>-mcp-<platform>.tar.gz` 패키지 옆에 `.sha256` 파일을 작성하고 두 파일을 모두 워크플로 아티팩트로 업로드하며, `v*` 태그를 푸시할 때는 두 파일을 GitHub 릴리스에 첨부합니다. `.github/workflows/install-check.yml` 워크플로(수동 실행 또는 릴리스 게시 시 실행)는 macOS(`arm64`, `x64`)와 Linux(`x64`, `arm64`)의 새 클론에서 `PATH`로부터 `cargo`와 `rustup`을 제거한 상태로 `install.sh`가 릴리스 패키지의 압축을 풀고 빌드는 수행하지 않았는지 확인한 뒤 `DESIGNLLM_NO_UPDATE_CHECK=1`로 MCP 세션을 실행합니다.
+GitHub Actions 워크플로(`.github/workflows/build.yml`)는 Windows, macOS(`arm64` 및 `x64`), Linux(`x64` 및 `arm64`)에서 빌드와 테스트를 수행하고, 모든 빌드마다 각 `DesignLLMTool-<version>-mcp-<platform>.tar.gz` 패키지 옆에 `.sha256` 파일을 작성하고 두 파일을 모두 워크플로 아티팩트로 업로드하며, `v*` 태그를 푸시할 때는 두 파일을 GitHub 릴리스에 첨부합니다. Windows에서는 zip과 같은 패키지 폴더로 Inno Setup 6을 써서 `DesignLLMTool-<version>-setup-win-x64.exe`와 `.sha256`도 만들고, 러너에 조용히 설치해 설치된 실행 파일로 MCP 세션을 실행하며, 설치 프로그램을 다시 실행해 같은 폴더에 덮어 올리는지 확인한 뒤 제거하고 폴더, 시작 메뉴 바로 가기, 제거 항목이 없어졌는지 확인합니다. 설치 프로그램은 `DesignLLMTool-setup-win-x64` 아티팩트로 업로드하고, `v*` 태그에서는 `.sha256`과 함께 릴리스에 첨부합니다. `.github/workflows/install-check.yml` 워크플로(수동 실행 또는 릴리스 게시 시 실행)는 macOS(`arm64`, `x64`)와 Linux(`x64`, `arm64`)의 새 클론에서 `PATH`로부터 `cargo`와 `rustup`을 제거한 상태로 `install.sh`가 릴리스 패키지의 압축을 풀고 빌드는 수행하지 않았는지 확인한 뒤 `DESIGNLLM_NO_UPDATE_CHECK=1`로 MCP 세션을 실행합니다.
 
 ## 라이선스
 
