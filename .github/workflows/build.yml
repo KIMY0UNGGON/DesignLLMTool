@@ -145,81 +145,55 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $dist "$setup.sha256"), "$hash *$setup`n")
           "SETUP=dist/$setup" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      # The setup as a user runs it, silently with its default tasks into a folder with a space: the installed files are the
-      # package folder and install.ps1, the Start menu shortcut and the uninstall entry exist and no desktop shortcut, the
-      # registration task ran install.ps1 -Exe on the installed executable, and an MCP session runs against it. A second run
-      # without /DIR upgrades the same folder. The uninstaller removes the registrations of that executable (install.ps1
-      # -Unregister), the folder, the shortcut and the HKCU uninstall entry. The setup logs go to probe/.
-      - name: Setup install and uninstall (Windows)
+      # The setup as a user runs it, one phase per step (.github/scripts/setup_test.ps1), so a phase that hangs or takes the
+      # runner down is the step left in progress. Each step has a time limit, and the script waits for every program with a
+      # shorter one: it prints the time, free memory and the processes the program started every 10 seconds, and on a
+      # time-out writes every process with its parent and command line, then fails.
+      # 1. A silent install with the default tasks into a folder with a space: the installed files are the package folder
+      #    and install.ps1, the Start menu shortcut and the uninstall entry exist and no desktop shortcut, and the
+      #    registration task ran install.ps1 -Exe on the installed executable.
+      # 2. An MCP session against the installed executable, then 3. host.stop, and no process from the folder runs.
+      # 4. A second run without /DIR upgrades the same folder.
+      # 5. The uninstaller removes the registrations of that executable (install.ps1 -Unregister), the folder, the shortcut
+      #    and the HKCU uninstall entry.
+      # The setup logs (with what Restart Manager did) and the program output go to probe/, uploaded whatever the result.
+      # The stop phase also writes which processes Restart Manager finds using the installed programs before the upgrade.
+      - name: Setup test 1 install (Windows)
         if: matrix.platform == 'win-x64'
+        timeout-minutes: 6
         shell: pwsh
-        run: |
-          $setup = (Resolve-Path $env:SETUP).Path
-          $zip = (Resolve-Path $env:PACKAGE).Path
-          $package = Join-Path (Split-Path $zip) ([IO.Path]::GetFileNameWithoutExtension($zip))
-          $version = (Split-Path $package -Leaf) -replace '^DesignLLMTool-(.+)-mcp-win-x64$', '$1'
-          $logs = (New-Item -ItemType Directory -Force probe).FullName
-          $dir = Join-Path $env:RUNNER_TEMP "setup test\DesignLLMTool"
-          $exe = Join-Path $dir "DesignLLMTool.exe"
-          $ws = Join-Path $env:RUNNER_TEMP "probe-setup-ws"
-          # AppId in packaging/windows/DesignLLMTool.iss.
-          $key = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{7120ED72-9989-4D1F-BF49-A7C1AED53C61}_is1"
-          $shortcut = Join-Path ([Environment]::GetFolderPath("Programs")) "DesignLLMTool.lnk"
-          $desktop = Join-Path ([Environment]::GetFolderPath("Desktop")) "DesignLLMTool.lnk"
-          function Invoke-Setup([string]$file, [string]$arguments) {
-            $process = Start-Process -FilePath $file -ArgumentList $arguments -Wait -PassThru
-            if ($process.ExitCode -ne 0) { throw "$file $arguments exited with $($process.ExitCode)" }
-          }
-          function Get-Relative([string]$folder) {
-            @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force | ForEach-Object { $_.FullName.Substring($folder.Length + 1) } | Sort-Object)
-          }
-          function Assert-Registered([string]$log) {
-            Copy-Item -LiteralPath (Join-Path $dir "mcp-registration.log") (Join-Path $logs $log)
-            if (-not (Get-Content -Raw -LiteralPath (Join-Path $dir "mcp-registration.log")).Contains("Found DesignLLMTool $version at $exe")) { throw "the registration task did not run install.ps1 -Exe on $exe (see $log)" }
-          }
-          if (Test-Path -LiteralPath $key) { throw "$key exists before the install" }
+        run: .github/scripts/setup_test.ps1 -Phase install -Setup $env:SETUP -Package ($env:PACKAGE -replace '\.zip$', '') -Root $env:RUNNER_TEMP -Logs probe
 
-          Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dir`" /LOG=`"$logs\setup-install.log`""
-          $diff = @(Compare-Object (@(Get-Relative $package) + @("install.ps1", "mcp-registration.log", "unins000.dat", "unins000.exe") | Sort-Object) (Get-Relative $dir))
-          if ($diff.Count -gt 0) { $diff | Out-String | Write-Output; throw "the installed files are not the package folder and install.ps1" }
-          foreach ($file in Get-Relative $package) {
-            if ((Get-FileHash -LiteralPath (Join-Path $package $file)).Hash -ne (Get-FileHash -LiteralPath (Join-Path $dir $file)).Hash) { throw "$file differs from the package" }
-          }
-          if (-not (Test-Path -LiteralPath $shortcut)) { throw "no Start menu shortcut $shortcut" }
-          if (Test-Path -LiteralPath $desktop) { throw "a desktop shortcut was made, though that task is off by default" }
-          $entry = Get-ItemProperty -LiteralPath $key
-          if ($entry.DisplayVersion -ne $version -or $entry.InstallLocation.TrimEnd('\') -ne $dir) { throw "uninstall entry: version '$($entry.DisplayVersion)', folder '$($entry.InstallLocation)'" }
-          Assert-Registered "mcp-registration-install.log"
+      - name: Setup test 2 MCP probe (Windows)
+        if: matrix.platform == 'win-x64'
+        timeout-minutes: 5
+        shell: pwsh
+        run: .github/scripts/setup_test.ps1 -Phase probe -Setup $env:SETUP -Package ($env:PACKAGE -replace '\.zip$', '') -Root $env:RUNNER_TEMP -Logs probe
 
-          python .github/scripts/mcp_probe.py $exe $ws probe/render-setup.png
-          if ($LASTEXITCODE -ne 0) { throw "the MCP probe of the installed executable failed" }
-          # The executable is a windowed app: Start-Process waits for it and gives it the request on standard input.
-          $request = Join-Path $env:RUNNER_TEMP "host-stop.json"
-          [IO.File]::WriteAllText($request, '{"method":"host.stop","params":{}}' + "`n")
-          $stop = Start-Process -FilePath $exe -ArgumentList "--command --workspace `"$ws`"" -RedirectStandardInput $request -RedirectStandardOutput "$logs\setup-host-stop.txt" -NoNewWindow -Wait -PassThru
-          if ($stop.ExitCode -ne 0) { throw "host.stop exited with $($stop.ExitCode)" }
-          # The uninstaller cannot delete an executable that still runs.
-          $deadline = (Get-Date).AddSeconds(60)
-          while (@(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase) }).Count -gt 0) {
-            if ((Get-Date) -gt $deadline) { throw "a process from $dir still runs after host.stop" }
-            Start-Sleep -Milliseconds 500
-          }
+      - name: Setup test 3 host.stop (Windows)
+        if: matrix.platform == 'win-x64'
+        timeout-minutes: 4
+        shell: pwsh
+        run: .github/scripts/setup_test.ps1 -Phase stop -Setup $env:SETUP -Package ($env:PACKAGE -replace '\.zip$', '') -Root $env:RUNNER_TEMP -Logs probe
 
-          Invoke-Setup $setup "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$logs\setup-upgrade.log`""
-          if ((Get-ItemProperty -LiteralPath $key).InstallLocation.TrimEnd('\') -ne $dir) { throw "the second run did not install into $dir" }
-          if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA "Programs\DesignLLMTool")) { throw "the second run installed into the default folder" }
-          if (Test-Path -LiteralPath (Join-Path $dir "unins001.exe")) { throw "the second run made a second uninstaller, so it did not find the installed copy" }
-          Assert-Registered "mcp-registration-upgrade.log"
+      - name: Setup test 4 upgrade (Windows)
+        if: matrix.platform == 'win-x64'
+        timeout-minutes: 6
+        shell: pwsh
+        run: .github/scripts/setup_test.ps1 -Phase upgrade -Setup $env:SETUP -Package ($env:PACKAGE -replace '\.zip$', '') -Root $env:RUNNER_TEMP -Logs probe
 
-          Invoke-Setup (Join-Path $dir "unins000.exe") "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$logs\setup-uninstall.log`""
-          # The uninstaller finishes in a copy of itself that deletes the original after this exit code.
-          $deadline = (Get-Date).AddSeconds(60)
-          while (((Test-Path -LiteralPath $dir) -or (Test-Path -LiteralPath $key)) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-          if (Test-Path -LiteralPath $dir) { Get-ChildItem -LiteralPath $dir -Recurse -Force | ForEach-Object { $_.FullName }; throw "the uninstaller left $dir" }
-          if (Test-Path -LiteralPath $key) { throw "the uninstaller left $key" }
-          if (Test-Path -LiteralPath $shortcut) { throw "the uninstaller left $shortcut" }
-          if (-not (Select-String -LiteralPath "$logs\setup-uninstall.log" -SimpleMatch "install.ps1 exit code: 0" -Quiet)) { throw "the uninstaller did not run install.ps1 -Unregister to the end" }
-          exit 0
+      - name: Setup test 5 uninstall (Windows)
+        if: matrix.platform == 'win-x64'
+        timeout-minutes: 6
+        shell: pwsh
+        run: .github/scripts/setup_test.ps1 -Phase uninstall -Setup $env:SETUP -Package ($env:PACKAGE -replace '\.zip$', '') -Root $env:RUNNER_TEMP -Logs probe
+
+      # After a failed or timed-out phase: stops the processes from the install folder and runs the uninstaller.
+      - name: Setup test cleanup (Windows)
+        if: always() && matrix.platform == 'win-x64' && env.SETUP != ''
+        timeout-minutes: 4
+        shell: pwsh
+        run: .github/scripts/setup_test.ps1 -Phase cleanup -Setup $env:SETUP -Package ($env:PACKAGE -replace '\.zip$', '') -Root $env:RUNNER_TEMP -Logs probe
 
       # The executable, the bundled fonts with their OFL text, and the third-party notices of this platform: the crates of
       # this target's dependency graph with the license texts kept in the Windows release folder of this version and, for

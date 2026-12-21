@@ -14,9 +14,10 @@ Instructions for AI agents using and developing DesignLLMTool.
 Full OS-specific requirements, checksum verification, manual client registration (`Claude Code`, `Codex CLI`, `AGY`, `Gemini CLI`, `Claude Desktop`, `Cursor`, `VS Code`), and update steps live in [`docs/INSTALL.md`](docs/INSTALL.md).
 
 Quick start:
-1. Clone `https://github.com/KIMY0UNGGON/DesignLLMTool.git` and enter the directory.
-2. Run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (Windows) or `./install.sh` (macOS/Linux; supports `--project DIR`, `--client ...`, `--background`, `--build`).
-3. Restart the AI client and call `design_guide()` to verify the MCP connection.
+1. Windows: download `DesignLLMTool-<version>-setup-win-x64.exe` from the [latest release](https://github.com/KIMY0UNGGON/DesignLLMTool/releases/latest) and run it. It installs for the current user without Git or administrator rights and, with the option checked by default, registers the MCP server `designllm` with the `Claude Code`, `Codex CLI`, and `AGY` clients it finds. Then go to step 4. Update, uninstall, and silent install: [Windows setup](docs/INSTALL.md#windows-setup).
+2. On macOS and Linux, or on Windows without the setup: clone `https://github.com/KIMY0UNGGON/DesignLLMTool.git` and enter the directory.
+3. Run `powershell -ExecutionPolicy Bypass -File .\install.ps1` (Windows) or `./install.sh` (macOS/Linux; supports `--project DIR`, `--client ...`, `--background`, `--build`).
+4. Restart the AI client and call `design_guide()` to verify the MCP connection.
 
 ## Working with DesignLLMTool (MCP)
 
@@ -56,7 +57,7 @@ cargo +1.93.1 build --release -p designllm-application
 cargo +1.93.1 test -p designllm-bridge -p designllm-contracts -p designllm-quality -p designllm-canvas -p designllm-runtimes
 ```
 
-- Release binary: `target\release\DesignLLMTool.exe` (Windows; copy to `release\DesignLLMTool-0.1.8-mcp-win-x64\DesignLLMTool.exe`) or `target/release/DesignLLMTool` (macOS/Linux; requires `assets/fonts` alongside it).
+- Release binary: `target\release\DesignLLMTool.exe` (Windows; copy to `release\DesignLLMTool-0.1.9-mcp-win-x64\DesignLLMTool.exe`) or `target/release/DesignLLMTool` (macOS/Linux; requires `assets/fonts` alongside it).
 - Platform-specific code lives behind `cfg(windows)` with Unix counterparts (`pipe_unix.rs` in `designllm-bridge`, `unix.rs` in `designllm-runtimes`).
 - CI workflows: `.github/workflows/build.yml` (cross-platform build/test/release) and `.github/workflows/install-check.yml` (no-Rust install & MCP smoke test).
-- Third-party licenses: `release\DesignLLMTool-0.1.8-mcp-win-x64\THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`, and `assets\fonts\OFL-Pretendard.txt`.
+- Third-party licenses: `release\DesignLLMTool-0.1.9-mcp-win-x64\THIRD_PARTY_LICENSES.txt`, `THIRD_PARTY_NOTICES.txt`, and `assets\fonts\OFL-Pretendard.txt`.

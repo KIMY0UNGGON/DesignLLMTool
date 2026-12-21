@@ -26,7 +26,7 @@ use crate::catalog::{find, tools_for, Post, Scope, ToolSpec};
 use crate::client::{Client, ClientRole};
 use crate::directions::DesignMode;
 use crate::manual;
-use crate::update_notice::UpdateSlot;
+use crate::update_notice::{Install, UpdateSlot};
 
 /// Latest MCP revision this server implements.
 pub const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -394,9 +394,10 @@ impl McpServer {
         if self.update_told.swap(true, Ordering::SeqCst) {
             return;
         }
-        content.push(json!({ "type": "text", "text": info.notice_text() }));
+        let install = Install::running();
+        content.push(json!({ "type": "text", "text": info.notice_text(install) }));
         if let Some(structured) = result.get_mut("structuredContent").and_then(Value::as_object_mut) {
-            structured.insert("update_available".to_string(), info.structured());
+            structured.insert("update_available".to_string(), info.structured(install));
         }
     }
 
@@ -3264,7 +3265,7 @@ mod tests {
 
     #[test]
     fn the_update_notice_text_names_both_versions_the_steps_and_the_page() {
-        let text = update_info().notice_text();
+        let text = update_info().notice_text(crate::update_notice::Install::Clone);
         assert_eq!(
             text,
             "DesignLLMTool 0.2.0 is available (this is 0.1.1). To update: in the DesignLLMTool clone run \"git pull\" then \"./install.sh\" (macOS/Linux) or \"powershell -ExecutionPolicy Bypass -File .\\install.ps1\" (Windows), and restart the AI client. https://github.com/KIMY0UNGGON/DesignLLMTool/releases/tag/v0.2.0"

@@ -14,7 +14,8 @@
   #error Pass the package folder: ISCC /DPackageDir=<folder>
 #endif
 #define RepoRoot AddBackslash(SourcePath) + "..\.."
-; Never change it: a newer setup finds the installed copy by this ID and upgrades it in place, in the same folder.
+; Never change it: a newer setup finds the installed copy by this ID and upgrades it in place, in the same folder. The
+; update notice (crates/bridge/src/update_notice.rs, SETUP_APP_ID) reads the uninstall entry under this ID.
 #define AppGuid "7120ED72-9989-4D1F-BF49-A7C1AED53C61"
 
 [Setup]
@@ -35,6 +36,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputBaseFilename=DesignLLMTool-{#AppVersion}-setup-win-x64
+; Without /O the setup goes to target\setup, which git ignores, and never into the source tree.
+OutputDir={#RepoRoot}\target\setup
 SetupIconFile={#RepoRoot}\crates\desktop\assets\app.ico
 UninstallDisplayIcon={app}\DesignLLMTool.exe
 WizardStyle=modern

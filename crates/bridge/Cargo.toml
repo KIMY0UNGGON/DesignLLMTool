@@ -28,7 +28,8 @@ designllm-xlsx.workspace = true
 designllm-docx.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# Pinned: Win32 named pipes (overlapped I/O, current-user DACL, client identity). MIT OR Apache-2.0, MSRV 1.71.
+# Pinned: Win32 named pipes (overlapped I/O, current-user DACL, client identity) and the registry (the Windows setup's
+# uninstall entry, for the update notice). MIT OR Apache-2.0, MSRV 1.71.
 windows-sys = { version = "=0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -36,6 +37,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
 ] }
 
