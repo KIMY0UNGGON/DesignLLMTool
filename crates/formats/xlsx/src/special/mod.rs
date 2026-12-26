@@ -1,4 +1,4 @@
-//! AGGREGATE and DOLLAR, computed here and written into the calculation copy.
+//! Workbook functions computed here and written into the calculation copy.
 //!
 //! IronCalc has no AGGREGATE, and it formats DOLLAR with `$`. For every cell that uses one of them, the arguments are
 //! evaluated from the model, each call is replaced by its result in the calculation copy, and the model is evaluated
@@ -10,6 +10,7 @@ mod aggregate;
 mod decimal;
 mod dollar;
 mod expr;
+pub(crate) mod filterxml;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -28,7 +29,8 @@ const MAX_TRACKED_READS: usize = 100_000;
 
 /// Whether this module computes `name` (a function name, with or without the `_xlfn.` prefix).
 pub(crate) fn handles(name: &str) -> bool {
-    matches!(crate::xlfn::bare(name).to_ascii_uppercase().as_str(), "AGGREGATE" | "DOLLAR")
+    matches!(crate::xlfn::bare(name).to_ascii_uppercase().as_str(), "AGGREGATE" | "DOLLAR" | "FILTERXML" | "BAHTTEXT" | "DBCS" | "PHONETIC"
+        | "CUBEKPIMEMBER" | "CUBEMEMBER" | "CUBEMEMBERPROPERTY" | "CUBERANKEDMEMBER" | "CUBESET" | "CUBESETCOUNT" | "CUBEVALUE" | "RTD" | "WEBSERVICE")
 }
 
 pub(crate) fn has_calls(formula: &str) -> bool {
@@ -167,6 +169,16 @@ impl Target {
     fn rewrite(&self, values: &[Option<Value>]) -> String {
         if values.iter().any(Option::is_none) {
             return UNKNOWN.to_owned();
+        }
+        // A cell that is only an AGGREGATE call is a subtotal cell for SUBTOTAL, which skips subtotal cells in its
+        // ranges. The rewritten cell keeps that marker as SUBTOTAL(9,value), which evaluates to the same number.
+        if let [call] = self.calls.as_slice() {
+            let whole = self.body[..call.start].trim().is_empty() && self.body[call.end..].trim().is_empty();
+            if whole && matches!(call.name, Name::Aggregate) {
+                if let Some(value @ (Value::Number(_) | Value::Error(_))) = &values[0] {
+                    return format!("SUBTOTAL(9,{})", literal(value));
+                }
+            }
         }
         let mut text = String::new();
         let mut at = 0;

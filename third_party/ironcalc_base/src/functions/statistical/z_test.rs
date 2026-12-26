@@ -24,13 +24,26 @@ impl<'a> Model<'a> {
                 Ok(v) => v,
                 Err(error) => {
                     return CalcResult::new_error(
-                        Error::VALUE,
+                        error,
                         cell,
-                        format!("Error in array argument: {:?}", error),
+                        "Error in array argument".to_string(),
                     );
                 }
             },
             CalcResult::Number(v) => vec![Some(v)],
+            CalcResult::String(value) if !matches!(args[0], Node::ReferenceKind { .. }) => {
+                match self.cast_number(&value) {
+                    Some(v) => vec![Some(v)],
+                    None => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected numeric value".to_string(),
+                        )
+                    }
+                }
+            }
+            CalcResult::String(_) | CalcResult::EmptyCell | CalcResult::EmptyArg => vec![],
             error @ CalcResult::Error { .. } => return error,
             _ => {
                 return CalcResult::new_error(
@@ -63,42 +76,26 @@ impl<'a> Model<'a> {
         let mean = sum / n;
 
         // x argument (hypothesized population mean)
-        let x_value = match self.evaluate_node_in_context(&args[1], cell) {
-            CalcResult::Number(v) => v,
-            error @ CalcResult::Error { .. } => return error,
-            _ => {
-                return CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    "Z.TEST second argument (x) must be numeric".to_string(),
-                );
-            }
+        let x_value = match self.get_number(&args[1], cell) {
+            Ok(v) => v,
+            Err(error) => return error,
         };
 
-        // Optional sigma
-        let mut sigma: Option<f64> = None;
-        if args.len() == 3 {
-            match self.evaluate_node_in_context(&args[2], cell) {
-                CalcResult::Number(v) => {
-                    if v == 0.0 {
-                        return CalcResult::new_error(
-                            Error::NUM,
-                            cell,
-                            "Z.TEST sigma cannot be zero".to_string(),
-                        );
-                    }
-                    sigma = Some(v);
-                }
-                error @ CalcResult::Error { .. } => return error,
-                _ => {
+        let sigma = if args.len() == 3 {
+            match self.get_number(&args[2], cell) {
+                Ok(v) if v > 0.0 => Some(v),
+                Ok(_) => {
                     return CalcResult::new_error(
-                        Error::VALUE,
+                        Error::NUM,
                         cell,
-                        "Z.TEST sigma (third argument) must be numeric".to_string(),
-                    );
+                        "Z.TEST sigma must be positive".to_string(),
+                    )
                 }
+                Err(error) => return error,
             }
-        }
+        } else {
+            None
+        };
 
         // If sigma omitted, use sample standard deviation STDEV(array)
         let sigma_value = if let Some(s) = sigma {

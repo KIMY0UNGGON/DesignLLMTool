@@ -3,10 +3,10 @@
 //! operation for is not drawn (docs/office/word-ribbon-map.md lists them).
 
 use super::docx::{docx_state, group, DocxState};
-use super::widgets::large_button;
+use super::widgets::{large_button, small_button};
 use super::*;
 use crate::app::doc_tree::find_paragraph_in_flow;
-use designllm_contracts::{ArtifactBody, Feature, FlowBlock, FlowDocument, PageSetup, Paragraph, Style, EMU_PER_MM, EMU_PER_PT};
+use designllm_contracts::{ArtifactBody, Feature, FlowBlock, FlowDocument, PageSetup, Paragraph, StoryKind, Style, EMU_PER_MM, EMU_PER_PT};
 use egui::Id;
 use serde_json::json;
 
@@ -14,8 +14,8 @@ use serde_json::json;
 #[cfg(test)]
 pub(super) const DOCX_TAB_COMMANDS: &[&str] = &[
     "add.page_break", "add.table", "add.image", "doc.header_footer", "text.replace", "doc.theme_fonts", "doc.page_setup",
-    "doc.section_break", "doc.paragraph_format", "doc.update_fields", "doc.footnote", "doc.endnote", "doc.bookmark", "doc.cross_reference", "doc.caption", "doc.text_box", "view.zoom_out", "view.zoom_in",
-    "view.zoom_100", "view.zoom_fit", "doc.track_changes", "doc.comment", "doc.comment_delete", "doc.toc", "doc.revisions", "doc.hyperlink",
+    "doc.section_break", "doc.column_break", "doc.paragraph_format", "doc.update_fields", "doc.footnote", "doc.endnote", "doc.bookmark", "doc.cross_reference", "doc.caption", "doc.text_box", "doc.shape", "view.zoom_out", "view.zoom_in",
+    "view.zoom_100", "view.zoom_fit", "doc.track_changes", "doc.comment", "doc.comment_delete", "doc.comment_reply", "doc.comment_done", "doc.toc", "doc.revisions", "doc.revision", "doc.revision_previous", "doc.revision_next", "doc.hyperlink",
 ];
 
 /// Word's margin gallery: name and top, bottom, left, right in mm (the en-US gallery's inch values).
@@ -44,6 +44,31 @@ const SYMBOLS: [&str; 30] = [
     "€", "£", "¥", "©", "®", "™", "±", "≠", "≤", "≥", "÷", "×", "∞", "µ", "α", "β", "π", "Ω", "∑", "☺", "※", "○", "●", "□", "■",
     "☆", "★", "→", "←", "·",
 ];
+
+pub(super) fn symbol_menu(ui: &mut Ui, symbols: &[&str], focus: bool, mut insert: impl FnMut(&str)) {
+    let button = large_button(ui, "more", "기호", false);
+    if focus {
+        super::hangul::open_menu_for_key(&button);
+    }
+    egui::Popup::menu(&button).show(|ui| {
+        egui::Grid::new("document-symbols").spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
+            for (index, &symbol) in symbols.iter().enumerate() {
+                let item = ui.add_sized([26.0, 26.0], egui::Button::new(symbol));
+                crate::ui_record::note(ui, symbol, &item);
+                if index == 0 && focus {
+                    super::hangul::focus_menu_item(&item);
+                }
+                if item.clicked() {
+                    insert(symbol);
+                    ui.close();
+                }
+                if index % 10 == 9 {
+                    ui.end_row();
+                }
+            }
+        });
+    });
+}
 
 /// Word's theme font pairs (Design > Fonts): name, heading font, body font.
 const THEME_FONTS: [(&str, &str, &str); 6] = [
@@ -86,7 +111,7 @@ const WATERMARKS: [(&str, &[(&str, &str, bool)]); 3] = [
 ];
 
 /// A label in the window's language where the Korean word has another English meaning in the shared table (가로, 세로).
-fn word_label(korean: &'static str, english: &'static str) -> &'static str {
+pub(super) fn word_label(korean: &'static str, english: &'static str) -> &'static str {
     if crate::i18n::language() == crate::i18n::Language::English { english } else { korean }
 }
 
@@ -105,10 +130,66 @@ pub(super) enum DocxDialog {
     /// `wrap`: the `doc.text_box` wrap (`inline`, `square`, `top_and_bottom`, `behind`, `in_front`).
     TextBox { text: String, wrap: &'static str },
     Comment { text: String },
+    /// A reply to the comment `comment_id`; `on` is that comment's line, shown above the text.
+    CommentReply { comment_id: String, on: String, text: String },
     Hyperlink { url: String, tooltip: String },
-    HeaderFooter { footer: bool, text: String },
+    HeaderFooter { footer: bool, kind: StoryKind, text: String },
+    NoteText { id: String, start: u32, end: u32, text: String },
     ModifyStyle { name: String, family: String, size: String, bold: bool, italic: bool },
     WordCount,
+    /// The size in mm of the picture `image_id` (HWPX).
+    PictureSize { image_id: String, width: f64, height: f64 },
+    /// 셀 나누기 of the caret's cell (HWP and HWPX).
+    SplitCell { rows: u32, columns: u32 },
+}
+
+/// The dialogs a key opens (`native_keys`), each empty, with the keyboard in its first field.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::app) enum NativeDialog {
+    Hyperlink,
+    Footnote,
+    Endnote,
+    Comment,
+}
+
+impl NativeDialog {
+    /// The command the dialog's 확인 sends.
+    pub(in crate::app) fn command(self) -> &'static str {
+        match self {
+            Self::Hyperlink => "doc.hyperlink",
+            Self::Footnote => "doc.footnote",
+            Self::Endnote => "doc.endnote",
+            Self::Comment => "doc.comment",
+        }
+    }
+}
+
+pub(in crate::app) fn open_native_dialog(ctx: &egui::Context, dialog: NativeDialog) {
+    let text = String::new();
+    open_dialog(ctx, match dialog {
+        NativeDialog::Hyperlink => DocxDialog::Hyperlink { url: text.clone(), tooltip: text },
+        NativeDialog::Footnote => DocxDialog::Footnote { text },
+        NativeDialog::Endnote => DocxDialog::Endnote { text },
+        NativeDialog::Comment => DocxDialog::Comment { text },
+    });
+    ctx.data_mut(|data| data.insert_temp(Id::new((DIALOG, "focus")), true));
+}
+
+/// Opens Hangul's 셀 나누기: two columns, the number of rows as it is.
+pub(in crate::app) fn open_split_dialog(ctx: &egui::Context) {
+    open_dialog(ctx, DocxDialog::SplitCell { rows: 1, columns: 2 });
+}
+
+/// Puts the keyboard in `field`, the first one of a dialog a key opened, once.
+fn focus_first_field(ui: &Ui, field: &egui::Response) {
+    if ui.ctx().data_mut(|data| data.remove_temp::<bool>(Id::new((DIALOG, "focus")))) == Some(true) {
+        field.request_focus();
+    }
+}
+
+/// Whether a dialog of the Word and Hangul tabs is open.
+pub(in crate::app) fn dialog_open(ctx: &egui::Context) -> bool {
+    open_docx_dialog(ctx).is_some()
 }
 
 impl DocxDialog {
@@ -127,6 +208,7 @@ impl DocxDialog {
             Self::Table { .. } => "표 삽입",
             Self::Margins { .. } => "사용자 지정 여백",
             Self::PaperSize { .. } => "기타 용지 크기",
+            Self::NoteText { .. } => word_label("주석 편집", "Edit note"),
             Self::Footnote { .. } => "각주 삽입",
             Self::Endnote { .. } => "미주 삽입",
             Self::Bookmark { .. } => "책갈피",
@@ -134,11 +216,29 @@ impl DocxDialog {
             Self::Caption { .. } => "캡션 삽입",
             Self::TextBox { .. } => "텍스트 상자",
             Self::Comment { .. } => "새 메모",
+            Self::CommentReply { .. } => "메모 회신",
             Self::Hyperlink { .. } => "링크 삽입",
             Self::HeaderFooter { footer: false, .. } => "머리글 편집",
             Self::HeaderFooter { footer: true, .. } => "바닥글 편집",
             Self::ModifyStyle { .. } => "스타일 수정",
             Self::WordCount => "단어 개수",
+            Self::PictureSize { .. } => "그림 크기",
+            Self::SplitCell { .. } => "셀 나누기",
+        }
+    }
+
+    /// The title in an HWP or HWPX document, in Hangul's words.
+    fn hangul_title(&self) -> &'static str {
+        match self {
+            Self::TextBox { .. } => "글상자",
+            Self::Hyperlink { .. } => "하이퍼링크",
+            Self::HeaderFooter { footer: false, kind: StoryKind::Default, .. } => "머리말",
+            Self::HeaderFooter { footer: true, kind: StoryKind::Default, .. } => "꼬리말",
+            Self::HeaderFooter { footer: false, kind: StoryKind::Even, .. } => "짝수 쪽 머리말",
+            Self::HeaderFooter { footer: true, kind: StoryKind::Even, .. } => "짝수 쪽 꼬리말",
+            Self::HeaderFooter { footer: false, kind: StoryKind::First, .. } => "첫 쪽 머리말",
+            Self::HeaderFooter { footer: true, kind: StoryKind::First, .. } => "첫 쪽 꼬리말",
+            _ => self.title(),
         }
     }
 }
@@ -147,7 +247,15 @@ const DIALOG: &str = "docx-ribbon-dialog";
 
 /// Opens `dialog` for the work open now.
 pub(super) fn open_dialog(ctx: &egui::Context, dialog: DocxDialog) {
-    ctx.data_mut(|data| data.insert_temp(Id::new(DIALOG), dialog));
+    let previous = ctx.memory(|m| m.focused());
+    ctx.data_mut(|data| {
+        data.insert_temp(Id::new((DIALOG, "focus")), true);
+        data.insert_temp(Id::new((DIALOG, "previous")), previous);
+        data.insert_temp(Id::new((DIALOG, "ime")), false);
+        data.insert_temp(Id::new((DIALOG, "linked")), false);
+        data.insert_temp(Id::new((DIALOG, "clear")), false);
+        data.insert_temp(Id::new(DIALOG), dialog);
+    });
 }
 
 /// The dialog open now, if any.
@@ -229,7 +337,7 @@ fn caret_section<'a>(flow: &'a FlowDocument, state: &DocxState) -> Option<(usize
     })
 }
 
-fn mm(emu: i64) -> f64 {
+pub(super) fn mm(emu: i64) -> f64 {
     emu as f64 / EMU_PER_MM as f64
 }
 
@@ -243,7 +351,17 @@ fn comments_of(artifact: Option<&designllm_contracts::Artifact>) -> Vec<serde_js
         .unwrap_or_default()
 }
 
-/// One comment's line in the 메모 lists: author · date, the text it is on, and its text.
+/// Whether the comment is marked 완료.
+fn comment_done(comment: &serde_json::Value) -> bool {
+    comment.get("done").and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+/// Whether the comment starts a thread: Word's 회신 and 완료 act on a thread, whose replies name their `parent`.
+fn starts_thread(comment: &serde_json::Value) -> bool {
+    comment.get("parent").is_none_or(serde_json::Value::is_null)
+}
+
+/// One comment's line in the 메모 lists: author · date, the text it is on, and its text. A reply is indented under its comment.
 fn comment_line(comment: &serde_json::Value) -> String {
     let field = |key: &str| comment.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
     let date = field("date").get(..10).unwrap_or_default();
@@ -251,17 +369,21 @@ fn comment_line(comment: &serde_json::Value) -> String {
         let text = text.replace('\n', " ");
         if text.chars().count() > n { format!("{}…", text.chars().take(n).collect::<String>()) } else { text }
     };
-    format!("{} · {date}  “{}”  {}", field("author"), short(field("anchor"), 16), short(field("text"), 40))
+    if !starts_thread(comment) {
+        return format!("      {} · {date}  {}", field("author"), short(field("text"), 40));
+    }
+    let done = if comment_done(comment) { format!(" · {}", word_label("완료", "Done")) } else { String::new() };
+    format!("{} · {date}{done}  “{}”  {}", field("author"), short(field("anchor"), 16), short(field("text"), 40))
 }
 
 /// Whether two lengths in mm are the same to Word's displayed precision.
-fn same(a: f64, b: f64) -> bool {
+pub(super) fn same(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.3
 }
 
 impl DesktopApp {
     /// The window's DOCX state and the caret section's page setup.
-    fn word_state(&self) -> (DocxState, Option<(usize, PageSetup)>) {
+    pub(super) fn word_state(&self) -> (DocxState, Option<(usize, PageSetup)>) {
         let selection = self.context.as_ref().and_then(|c| c.selection.text_range.clone());
         match self.artifact.as_ref().map(|artifact| &artifact.body) {
             Some(ArtifactBody::Flow(flow)) => {
@@ -273,8 +395,8 @@ impl DesktopApp {
         }
     }
 
-    /// Whether `id` runs in this window now (the ribbon's work is current and the command is on for DOCX).
-    fn word_live(&self, id: &str) -> bool {
+    /// Whether `id` runs in this window now (the ribbon's work is current and the command is on for its kind).
+    pub(super) fn word_live(&self, id: &str) -> bool {
         self.ribbon_ready() && self.command_enabled_for_current_kind(id)
     }
 
@@ -332,12 +454,11 @@ impl DesktopApp {
                         self.invoke_ui("add.image", json!({}));
                     }
                 });
-                // Word's Shapes gallery: a rectangle, an oval, a line and an arrow, in front of the text at the caret's
-                // paragraph (record 470).
+                // Word's Shapes gallery: the shapes the engine inserts, in front of the text at the caret's paragraph (record 470).
                 ui.add_enabled_ui(shape_on, |ui| {
                     let button = large_button(ui, "shape-diamond", "도형", false);
                     egui::Popup::menu(&button).show(|ui| {
-                        for (text, shape) in [("사각형", "rectangle"), ("타원", "ellipse"), ("선", "line"), ("화살표", "arrow")] {
+                        for (text, shape) in SHAPES {
                             let pick = ui.button(crate::i18n::tr(text));
                             crate::ui_record::note(ui, text, &pick);
                             if pick.clicked() {
@@ -383,7 +504,7 @@ impl DesktopApp {
                         egui::Popup::menu(&button).show(|ui| {
                             let edit = if footer { "바닥글 편집" } else { "머리글 편집" };
                             if ui.button(crate::i18n::tr(edit)).clicked() {
-                                open_dialog(ui.ctx(), DocxDialog::HeaderFooter { footer, text: String::new() });
+                                self.edit_story(ui.ctx(), footer, StoryKind::Default, false);
                                 ui.close();
                             }
                         });
@@ -392,7 +513,7 @@ impl DesktopApp {
                     egui::Popup::menu(&button).show(|ui| {
                         for (label, part) in [("페이지 위쪽", "header"), ("페이지 아래쪽", "footer")] {
                             if ui.button(crate::i18n::tr(label)).clicked() {
-                                self.invoke_ui("doc.header_footer", json!({ "part": part, "text": "{PAGE}", "fields": true }));
+                                self.edit_story(ui.ctx(), part == "footer", StoryKind::Default, true);
                                 ui.close();
                             }
                         }
@@ -434,20 +555,7 @@ impl DesktopApp {
         });
         group(ui, "기호", collapsed[7], |ui| {
             ui.add_enabled_ui(insert_on, |ui| {
-                let button = large_button(ui, "more", "기호", false);
-                egui::Popup::menu(&button).show(|ui| {
-                    egui::Grid::new("docx-symbols").spacing(egui::vec2(2.0, 2.0)).show(ui, |ui| {
-                        for (index, symbol) in SYMBOLS.iter().enumerate() {
-                            if ui.add_sized(egui::vec2(26.0, 26.0), egui::Button::new(*symbol)).clicked() {
-                                insert(self, (*symbol).to_owned());
-                                ui.close();
-                            }
-                            if index % 10 == 9 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                });
+                symbol_menu(ui, &SYMBOLS, false, |symbol| insert(self, symbol.to_owned()));
             });
         });
     }
@@ -513,6 +621,7 @@ impl DesktopApp {
                             for (hex, name) in PAGE_COLORS {
                                 let swatch = ui.add(egui::Button::new("").fill(hex_color(hex)).min_size(egui::Vec2::splat(18.0)));
                                 crate::ui_record::note(ui, &crate::i18n::tr(name), &swatch);
+                                crate::widgets::accessible_name(&swatch, &crate::i18n::tr(name));
                                 if swatch.on_hover_text(crate::i18n::tr(name)).clicked() {
                                     self.invoke_ui("doc.page_color", json!({ "color": hex }));
                                     ui.close();
@@ -565,6 +674,8 @@ impl DesktopApp {
                                 let ring = egui::Stroke::new(if color == Some(hex) { 2.0 } else { 0.5 }, ui.visuals().text_color());
                                 let swatch = ui.add(egui::Button::new("").fill(hex_color(hex)).stroke(ring).min_size(egui::Vec2::splat(18.0)));
                                 crate::ui_record::note(ui, &crate::i18n::tr(name), &swatch);
+                                crate::widgets::accessible_name(&swatch, &crate::i18n::tr(name));
+                                crate::widgets::toggle_state(&swatch, color == Some(hex));
                                 if swatch.on_hover_text(crate::i18n::tr(name)).clicked() {
                                     color = Some(hex);
                                 }
@@ -602,6 +713,8 @@ impl DesktopApp {
         let setup_on = self.word_live("doc.page_setup") && self.feature_edit_supported(Feature::PageSetup);
         let break_on = self.word_live("add.page_break") && self.feature_write_supported(Feature::Text);
         let section_on = self.word_live("doc.section_break");
+        // The engine puts a column break in the text of the body, and not while changes are tracked.
+        let column_on = break_on && self.word_live("doc.column_break") && self.insertion_range().is_some() && self.word_table_cells().is_none() && !self.docx_tracking();
         let paragraph_on = self.word_live("doc.paragraph_format") && state.caret.is_some() && self.feature_edit_supported(Feature::ParagraphFormat);
         let setup = section.as_ref().map(|(_, setup)| setup.clone()).unwrap_or_default();
         let (width, height) = (mm(setup.size.width), mm(setup.size.height));
@@ -681,6 +794,12 @@ impl DesktopApp {
                         ui.label(egui::RichText::new(crate::i18n::tr("페이지 나누기")).strong());
                         if ui.add_enabled(break_on, egui::Button::new(crate::i18n::tr("페이지"))).clicked() {
                             self.invoke_ui("add.page_break", json!({}));
+                            ui.close();
+                        }
+                        let column = ui.add_enabled(column_on, egui::Button::new(word_label("단", "Column")));
+                        crate::ui_record::note(ui, "단 나누기", &column);
+                        if column.clicked() {
+                            self.invoke_ui("doc.column_break", json!({}));
                             ui.close();
                         }
                         ui.separator();
@@ -847,14 +966,17 @@ impl DesktopApp {
             .unwrap_or(false)
     }
 
-    /// Review: 언어 교정 (단어 개수), 메모 (새 메모, 삭제 and 메모 표시 listing the comments), 추적 (변경 내용 추적, on while
-    /// the document tracks changes) and 변경 내용 (모두 적용, 모두 거절, on while the document has tracked changes).
+    /// Review: 언어 교정 (단어 개수), 메모 (새 메모, 회신, 완료, 삭제 and 메모 표시 listing the comments), 추적 (변경 내용 추적, on while
+    /// the document tracks changes) and 변경 내용 (적용, 적용 안 함, 이전 and 다음, on while any story has listed changes; 모두 적용,
+    /// 모두 거절, on while the document has any).
     pub(super) fn docx_review(&mut self, ui: &mut Ui, _p: &theme::Palette, available: f32) {
         let ready = self.ribbon_ready();
         let (state, _) = self.word_state();
         let comments = comments_of(self.artifact.as_ref());
         let comment_on = self.word_live("doc.comment") && state.caret.is_some();
         let delete_on = self.word_live("doc.comment_delete") && !comments.is_empty();
+        let reply_on = self.word_live("doc.comment_reply") && !comments.is_empty();
+        let done_on = self.word_live("doc.comment_done") && !comments.is_empty();
         let revisions = self
             .artifact
             .as_ref()
@@ -863,9 +985,10 @@ impl DesktopApp {
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0);
         let resolve_on = self.word_live("doc.revisions") && revisions > 0;
+        let review_on = self.word_live("doc.revision") && self.has_review_changes();
         let track_on = self.word_live("doc.track_changes");
         let tracking = self.docx_tracking();
-        let collapsed = collapsed_groups(available, &[90.0, 210.0, 110.0, 170.0], 90.0);
+        let collapsed = collapsed_groups(available, &[90.0, 330.0, 110.0, 380.0], 90.0);
         group(ui, "언어 교정", collapsed[0], |ui| {
             ui.add_enabled_ui(ready, |ui| {
                 if large_button(ui, "view-list", "단어 개수", false).clicked() {
@@ -879,6 +1002,37 @@ impl DesktopApp {
                     if large_button(ui, "tool-memo", "새 메모", false).clicked() {
                         open_dialog(ui.ctx(), DocxDialog::Comment { text: String::new() });
                     }
+                });
+                ui.add_enabled_ui(reply_on, |ui| {
+                    let button = large_button(ui, "tool-memo", word_label("회신", "Reply"), false);
+                    egui::Popup::menu(&button).show(|ui| {
+                        for comment in comments.iter().filter(|comment| starts_thread(comment)) {
+                            let Some(id) = comment.get("id").and_then(serde_json::Value::as_str) else { continue };
+                            let line = comment_line(comment);
+                            let response = ui.button(&line);
+                            crate::ui_record::note(ui, &line, &response);
+                            if response.clicked() {
+                                open_dialog(ui.ctx(), DocxDialog::CommentReply { comment_id: id.to_owned(), on: line, text: String::new() });
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+                ui.add_enabled_ui(done_on, |ui| {
+                    let button = large_button(ui, "check", word_label("완료", "Done"), false);
+                    egui::Popup::menu(&button).show(|ui| {
+                        for comment in comments.iter().filter(|comment| starts_thread(comment)) {
+                            let Some(id) = comment.get("id").and_then(serde_json::Value::as_str) else { continue };
+                            let done = comment_done(comment);
+                            let line = comment_line(comment);
+                            let response = ui.selectable_label(done, &line);
+                            crate::ui_record::note(ui, &line, &response);
+                            if response.clicked() {
+                                self.invoke_ui("doc.comment_done", json!({ "comment_id": id, "done": !done }));
+                                ui.close();
+                            }
+                        }
+                    });
                 });
                 ui.add_enabled_ui(delete_on, |ui| {
                     let button = large_button(ui, "delete", "삭제", false);
@@ -907,14 +1061,30 @@ impl DesktopApp {
         });
         group(ui, "추적", collapsed[2], |ui| {
             ui.add_enabled_ui(track_on, |ui| {
-                if large_button(ui, "tool-pencil", "변경 내용 추적", tracking).clicked() {
+                if super::widgets::button(ui, "tool-pencil", "변경 내용 추적", Some(tracking), true).clicked() {
                     self.invoke_ui("doc.track_changes", json!({ "on": !tracking }));
                 }
             });
         });
         group(ui, "변경 내용", collapsed[3], |ui| {
-            ui.add_enabled_ui(resolve_on, |ui| {
-                ui.horizontal(|ui| {
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(review_on, |ui| {
+                    if large_button(ui, "check", word_label("적용", "Accept"), false).clicked() {
+                        self.invoke_ui("doc.revision", json!({ "accept": true }));
+                    }
+                    if large_button(ui, "close", "적용 안 함", false).clicked() {
+                        self.invoke_ui("doc.revision", json!({ "accept": false }));
+                    }
+                    ui.vertical(|ui| {
+                        if small_button(ui, "chev-left", word_label("이전", "Previous"), false).clicked() {
+                            self.invoke_ui("doc.revision_previous", json!({}));
+                        }
+                        if small_button(ui, "chev-right", "다음", false).clicked() {
+                            self.invoke_ui("doc.revision_next", json!({}));
+                        }
+                    });
+                });
+                ui.add_enabled_ui(resolve_on, |ui| {
                     if large_button(ui, "check", "모두 적용", false).clicked() {
                         self.invoke_ui("doc.revisions", json!({ "accept": true }));
                     }
@@ -933,17 +1103,7 @@ impl DesktopApp {
             ui.horizontal(|ui| {
                 self.ribbon_view_panels(ui, p, ArtifactKind::Docx);
                 // 눈금자 and 탐색 창 (record 472): Word's check boxes; view settings only.
-                ui.vertical(|ui| {
-                    for (id, on) in [("view.ruler", self.view_ref().ruler), ("view.navigation_pane", self.navigation_pane_shown())] {
-                        let label = crate::commands::find(id).expect("view command").label;
-                        let mut checked = on;
-                        let response = ui.checkbox(&mut checked, crate::i18n::tr(label));
-                        crate::ui_record::note(ui, label, &response);
-                        if response.changed() {
-                            self.invoke_ui(id, json!({}));
-                        }
-                    }
-                });
+                self.view_checks(ui, &[("view.ruler", self.view_ref().ruler), ("view.navigation_pane", self.navigation_pane_shown())]);
             });
         });
         group(ui, "확대/축소", collapsed[1], |ui| {
@@ -956,8 +1116,38 @@ impl DesktopApp {
     }
 
     /// The dialog the Word tabs opened, if any. 확인 sends its command; 취소, the close button or another work closes it.
-    pub(super) fn docx_dialogs(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = open_docx_dialog(ctx) else { return };
+    pub(in crate::app) fn docx_dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = open_docx_dialog(ctx) else {
+            self.office_dialog_owner = None;
+            return;
+        };
+        let Some(active) = self.active.as_ref() else { return self.dismiss_office_dialog(ctx) };
+        let selection = self.local_selection.as_ref().or(self.context.as_ref().map(|c| &c.selection));
+        let target = selection.and_then(|s| s.text_range.as_ref()).map_or_else(|| json!([selection, self.selected_nodes]), |r| json!(r));
+        let owner = (active.id.clone(), active.revision, target);
+        if self.office_dialog_owner.as_ref().is_some_and(|opened| *opened != owner) {
+            return self.dismiss_office_dialog(ctx);
+        }
+        self.office_dialog_owner = Some(owner);
+        let section = self.caret_block(&json!({})).map_or(0, |(index, _, _)| index);
+        let mut linked = ctx.data(|d| d.get_temp::<bool>(Id::new((DIALOG, "linked")))).unwrap_or(false);
+        let mut clear = ctx.data(|d| d.get_temp::<bool>(Id::new((DIALOG, "clear")))).unwrap_or(false);
+        let busy = self.office_dialog_ticket.is_some();
+        let mut composing = ctx.data(|d| d.get_temp::<bool>(Id::new((DIALOG, "ime")))).unwrap_or(false);
+        let ime_frame = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))));
+        ctx.input(|i| for e in &i.events {
+            if let egui::Event::Ime(event) = e {
+                composing = matches!(event, egui::ImeEvent::Preedit(s) if !s.is_empty());
+            }
+        });
+        ctx.data_mut(|d| d.insert_temp(Id::new((DIALOG, "ime")), composing));
+        let multiline = matches!(dialog, DocxDialog::TextBox { .. } | DocxDialog::CommentReply { .. })
+            || (!matches!(active.kind, ArtifactKind::Hwp | ArtifactKind::Hwpx)
+                && matches!(dialog, DocxDialog::Comment { .. } | DocxDialog::Footnote { .. } | DocxDialog::Endnote { .. }));
+        let keys = !composing && !ime_frame && !busy && !egui::Popup::is_any_open(ctx);
+        let enter = keys && ctx.input_mut(|i| crate::commands::consume_exact(i, &egui::KeyboardShortcut::new(
+            if multiline { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE }, egui::Key::Enter)));
+        let escape = keys && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let mut open = true;
         let mut submit = false;
         let mut cancel = false;
@@ -966,17 +1156,28 @@ impl DesktopApp {
             _ => None,
         };
         let listed_bookmarks = self.docx_bookmarks();
-        egui::Window::new(crate::i18n::tr(dialog.title()))
+        let hangul = self.active.as_ref().is_some_and(|active| matches!(active.kind, ArtifactKind::Hwp | ArtifactKind::Hwpx));
+        let title = crate::i18n::tr(if hangul { dialog.hangul_title() } else { dialog.title() });
+        egui::Window::new(title.as_ref())
             .id(Id::new((DIALOG, "window")))
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
+                ui.memory_mut(|m| m.set_modal_layer(ui.layer_id()));
+                ctx.accesskit_node_builder(ui.unique_id(), |node| {
+                    node.set_role(egui::accesskit::Role::Dialog);
+                    node.set_label(title.as_ref());
+                    node.set_modal();
+                });
+                if busy { ui.disable(); }
                 let number = |ui: &mut Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>, suffix: &str| {
                     ui.horizontal(|ui| {
                         ui.label(crate::i18n::tr(label));
                         let response = ui.add(egui::DragValue::new(value).range(range).speed(0.5).suffix(suffix));
                         crate::ui_record::note(ui, label, &response);
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr(label));
+                        focus_first_field(ui, &response);
                     });
                 };
                 match &mut dialog {
@@ -997,17 +1198,63 @@ impl DesktopApp {
                         number(ui, "너비", width, 10.0..=558.0, " mm");
                         number(ui, "높이", height, 10.0..=558.0, " mm");
                     }
-                    DocxDialog::Footnote { text } | DocxDialog::Endnote { text } | DocxDialog::Comment { text } | DocxDialog::HeaderFooter { text, .. } => {
+                    DocxDialog::PictureSize { width, height, .. } => {
+                        number(ui, "너비", width, 1.0..=1000.0, " mm");
+                        number(ui, "높이", height, 1.0..=1000.0, " mm");
+                    }
+                    DocxDialog::SplitCell { rows, columns } => {
+                        let (mut r, mut c) = (f64::from(*rows), f64::from(*columns));
+                        number(ui, "줄 개수", &mut r, 1.0..=63.0, "");
+                        number(ui, "칸 개수", &mut c, 1.0..=63.0, "");
+                        (*rows, *columns) = (r as u32, c as u32);
+                    }
+                    DocxDialog::NoteText { text, .. } | DocxDialog::HeaderFooter { text, .. } => {
+                        let response = ui.add(egui::TextEdit::singleline(&mut *text).desired_width(320.0).clip_text(true));
+                        focus_first_field(ui, &response);
+                        crate::ui_record::note(ui, "내용", &response);
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr("내용"));
+                        if text.contains(['\n', '\r']) {
+                            ui.colored_label(ui.visuals().error_fg_color, word_label("한 문단만 입력하세요", "Enter a single paragraph"));
+                        }
+                        let empty = text.trim().is_empty();
+                        let first = matches!(dialog, DocxDialog::HeaderFooter { kind: StoryKind::First, .. });
+                        if empty {
+                            let label = if first { word_label("첫 쪽 감추기", "Hide on first page") } else { word_label("기존 내용 지우기", "Clear existing text") };
+                            ui.checkbox(&mut clear, label);
+                        }
+                        if first {
+                            ui.small(word_label("다른 글을 넣으려면 둘째 쪽에서 시작하는 문단이 필요합니다.", "Different text requires a paragraph starting on page two."));
+                        } else if matches!(dialog, DocxDialog::HeaderFooter { .. }) {
+                            ui.small(crate::i18n::tr("{PAGE}는 쪽 번호, {NUMPAGES}는 쪽 수 필드가 됩니다"));
+                            if section > 0 {
+                                ui.checkbox(&mut linked, word_label("이전 구역과 연결", "Link to previous"));
+                            }
+                            ui.small(format!("{} {} · {}", word_label("구역", "Section"), section + 1,
+                                if linked { word_label("이전 구역과 연결된 모든 구역에 적용", "Applies to all sections sharing the previous definition") }
+                                else { word_label("이 구역과 이후 연결된 구역에 적용", "Applies here and to subsequent linked sections") }));
+                            ui.small(word_label("확인하면 첫 문단을 위 내용으로 바꿉니다", "Confirm to replace the first paragraph with the text above"));
+                        }
+                    }
+                    DocxDialog::Footnote { text } | DocxDialog::Endnote { text } | DocxDialog::Comment { text } => {
+                        // The HWPX engine writes a note, a header and a footer of one paragraph.
+                        let field = if hangul { egui::TextEdit::singleline(text) } else { egui::TextEdit::multiline(text).desired_rows(3) };
+                        let response = ui.add(field.desired_width(320.0));
+                        crate::ui_record::note(ui, "내용", &response);
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr("내용"));
+                        focus_first_field(ui, &response);
+                    }
+                    DocxDialog::CommentReply { on, text, .. } => {
+                        ui.label(on.as_str());
                         let response = ui.add(egui::TextEdit::multiline(text).desired_rows(3).desired_width(320.0));
                         crate::ui_record::note(ui, "내용", &response);
-                        if matches!(dialog, DocxDialog::HeaderFooter { .. }) {
-                            ui.label(egui::RichText::new(crate::i18n::tr("{PAGE}는 쪽 번호, {NUMPAGES}는 쪽 수 필드가 됩니다")).small());
-                        }
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr("내용"));
                     }
                     DocxDialog::TextBox { text, wrap } => {
                         ui.label(crate::i18n::tr("상자에 넣을 글"));
                         let response = ui.add(egui::TextEdit::multiline(text).desired_width(300.0).desired_rows(4));
                         crate::ui_record::note(ui, "상자에 넣을 글", &response);
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr("상자에 넣을 글"));
+                        focus_first_field(ui, &response);
                         ui.label(crate::i18n::tr("텍스트 줄 바꿈"));
                         ui.horizontal(|ui| {
                             for (label, value) in TEXT_BOX_WRAPS {
@@ -1033,6 +1280,8 @@ impl DesktopApp {
                         ui.label(crate::i18n::tr("캡션 뒤에 붙일 글"));
                         let response = ui.add(egui::TextEdit::singleline(title).desired_width(300.0));
                         crate::ui_record::note(ui, "캡션 뒤에 붙일 글", &response);
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr("캡션 뒤에 붙일 글"));
+                        focus_first_field(ui, &response);
                         ui.label(crate::i18n::tr("위치"));
                         ui.horizontal(|ui| {
                             for (text, value) in [("선택한 항목 아래", false), ("선택한 항목 위", true)] {
@@ -1063,6 +1312,8 @@ impl DesktopApp {
                         ui.label(crate::i18n::tr("책갈피 이름"));
                         let response = ui.add(egui::TextEdit::singleline(name).desired_width(300.0));
                         crate::ui_record::note(ui, "책갈피 이름", &response);
+                        crate::widgets::accessible_name(&response, &crate::i18n::tr("책갈피 이름"));
+                        focus_first_field(ui, &response);
                     }
                     DocxDialog::CrossReference { bookmark, hyperlink } => {
                         ui.label(crate::i18n::tr("책갈피 텍스트"));
@@ -1082,11 +1333,17 @@ impl DesktopApp {
                             ui.label(crate::i18n::tr("주소"));
                             let response = ui.add(egui::TextEdit::singleline(url).hint_text("https://").desired_width(300.0));
                             crate::ui_record::note(ui, "주소", &response);
+                            crate::widgets::accessible_name(&response, &crate::i18n::tr("주소"));
+                            focus_first_field(ui, &response);
                             ui.end_row();
-                            ui.label(crate::i18n::tr("화면 설명"));
-                            let response = ui.add(egui::TextEdit::singleline(tooltip).desired_width(300.0));
-                            crate::ui_record::note(ui, "화면 설명", &response);
-                            ui.end_row();
+                            // A Hangul link has no tooltip.
+                            if !hangul {
+                                ui.label(crate::i18n::tr("화면 설명"));
+                                let response = ui.add(egui::TextEdit::singleline(tooltip).desired_width(300.0));
+                                crate::ui_record::note(ui, "화면 설명", &response);
+                                crate::widgets::accessible_name(&response, &crate::i18n::tr("화면 설명"));
+                                ui.end_row();
+                            }
                         });
                     }
                     DocxDialog::ModifyStyle { name, family, size, bold, italic } => {
@@ -1119,8 +1376,14 @@ impl DesktopApp {
                 ui.horizontal(|ui| {
                     if dialog != DocxDialog::WordCount {
                         let valid = match &dialog {
-                            DocxDialog::Footnote { text } | DocxDialog::Endnote { text } | DocxDialog::Comment { text } => !text.trim().is_empty(),
+                            DocxDialog::HeaderFooter { text, .. } | DocxDialog::NoteText { text, .. } =>
+                                !text.contains(['\n', '\r']) && (clear || !text.trim().is_empty()),
+                            DocxDialog::Footnote { text } | DocxDialog::Endnote { text } | DocxDialog::Comment { text } | DocxDialog::CommentReply { text, .. } => {
+                                !text.trim().is_empty()
+                            }
+                            DocxDialog::Bookmark { name } if hangul => !name.trim().is_empty() && !name.contains(['{', '}']),
                             DocxDialog::Bookmark { name } => valid_bookmark_name(name),
+                            DocxDialog::SplitCell { rows, columns } => rows * columns > 1,
                             DocxDialog::Caption { label, .. } => CAPTION_LABELS.contains(&label.as_str()),
                             DocxDialog::TextBox { text, .. } => !text.trim().is_empty(),
                             DocxDialog::CrossReference { bookmark, .. } => listed_bookmarks.iter().any(|(name, _)| name == bookmark),
@@ -1132,7 +1395,8 @@ impl DesktopApp {
                         };
                         let response = ui.add_enabled(valid, egui::Button::new(crate::i18n::tr("확인")));
                         crate::ui_record::note(ui, "확인", &response);
-                        if response.clicked() {
+                        crate::widgets::disabled_reason(&response, &crate::i18n::tr("입력한 내용을 확인하세요"));
+                        if response.clicked() || (valid && enter) {
                             submit = true;
                         }
                     }
@@ -1144,15 +1408,34 @@ impl DesktopApp {
                     }
                 });
             });
-        if submit {
-            if let Some((command, args)) = dialog_command(&dialog) {
-                self.invoke_ui(command, args);
+        if !busy && (!open || cancel || escape || (enter && dialog == DocxDialog::WordCount)) {
+            return self.dismiss_office_dialog(ctx);
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new((DIALOG, "linked")), linked);
+            d.insert_temp(Id::new((DIALOG, "clear")), clear);
+            d.insert_temp(Id::new(DIALOG), dialog.clone());
+        });
+        if submit && !busy {
+            if let Some((command, mut args)) = dialog_command(&dialog) {
+                if command == "doc.header_footer" { args["unlink"] = json!(section > 0 && !linked); }
+                let before: std::collections::HashSet<_> = self.pending.keys().copied().collect();
+                match self.invoke(command, args) {
+                    Ok(()) => {
+                        self.office_dialog_ticket = self.pending.iter().find(|(t, p)| !before.contains(t) && p.apply.is_some()).map(|(t, _)| *t);
+                    }
+                    Err(error) => self.set_error(error),
+                }
             }
-            close_dialog(ctx);
-        } else if !open || cancel {
-            close_dialog(ctx);
-        } else {
-            open_dialog(ctx, dialog);
+        }
+    }
+
+    pub(in crate::app) fn dismiss_office_dialog(&mut self, ctx: &egui::Context) {
+        close_dialog(ctx);
+        self.office_dialog_owner = None;
+        self.office_dialog_ticket = None;
+        if let Some(Some(id)) = ctx.data_mut(|d| d.remove_temp::<Option<Id>>(Id::new((DIALOG, "previous")))) {
+            ctx.memory_mut(|m| m.request_focus(id));
         }
     }
 }
@@ -1165,6 +1448,7 @@ pub(super) fn dialog_command(dialog: &DocxDialog) -> Option<(&'static str, serde
             ("doc.page_setup", json!({ "margin_top": top, "margin_bottom": bottom, "margin_left": left, "margin_right": right }))
         }
         DocxDialog::PaperSize { width, height } => ("doc.page_setup", json!({ "width": width, "height": height })),
+        DocxDialog::PictureSize { image_id, width, height } => ("doc.picture_size", json!({ "image_id": image_id, "width": width, "height": height })),
         DocxDialog::Footnote { text } => ("doc.footnote", json!({ "text": text })),
         DocxDialog::Endnote { text } => ("doc.endnote", json!({ "text": text })),
         DocxDialog::Bookmark { name } => ("doc.bookmark", json!({ "name": name.trim() })),
@@ -1178,11 +1462,19 @@ pub(super) fn dialog_command(dialog: &DocxDialog) -> Option<(&'static str, serde
         }
         DocxDialog::CrossReference { bookmark, hyperlink } => ("doc.cross_reference", json!({ "bookmark": bookmark, "hyperlink": hyperlink })),
         DocxDialog::Comment { text } => ("doc.comment", json!({ "text": text })),
+        DocxDialog::CommentReply { comment_id, text, .. } => ("doc.comment_reply", json!({ "comment_id": comment_id, "text": text })),
         DocxDialog::Hyperlink { url, tooltip } => ("doc.hyperlink", json!({ "url": url.trim(), "tooltip": tooltip.trim() })),
-        DocxDialog::HeaderFooter { footer, text } => {
+        DocxDialog::NoteText { id, start, end, text } => ("text.replace", json!({ "paragraph_id":id, "start":start, "end":end, "text":text })),
+        DocxDialog::HeaderFooter { footer, kind, text } => {
+            let text = if *kind == StoryKind::First && text.trim().is_empty() { "" } else { text };
             let fields = text.contains("{PAGE}") || text.contains("{NUMPAGES}");
-            ("doc.header_footer", json!({ "part": if *footer { "footer" } else { "header" }, "text": text, "fields": fields }))
+            let mut args = json!({ "part": if *footer { "footer" } else { "header" }, "text": text, "fields": fields });
+            if *kind != StoryKind::Default {
+                args["pages"] = json!(kind);
+            }
+            ("doc.header_footer", args)
         }
+        DocxDialog::SplitCell { rows, columns } => ("doc.table.split_cell", json!({ "rows": rows, "columns": columns })),
         DocxDialog::ModifyStyle { name, family, size, bold, italic } => (
             "doc.named_style",
             json!({
@@ -1193,6 +1485,13 @@ pub(super) fn dialog_command(dialog: &DocxDialog) -> Option<(&'static str, serde
         DocxDialog::WordCount => return None,
     })
 }
+
+/// The shapes of Word's 도형 gallery that the engine inserts: Word's names and the `doc.shape` shapes.
+const SHAPES: [(&str, &str); 11] = [
+    ("선", "line"), ("화살표", "arrow"), ("사각형", "rectangle"), ("사각형: 둥근 모서리", "rounded_rectangle"), ("타원", "ellipse"),
+    ("이등변 삼각형", "triangle"), ("다이아몬드", "diamond"), ("화살표: 오른쪽", "right_arrow"), ("화살표: 왼쪽", "left_arrow"),
+    ("별: 꼭짓점 5개", "star5"), ("말풍선: 사각형", "rectangle_callout"),
+];
 
 /// The labels of Word's 캡션 dialog (Korean Word: 그림, 표, 수식).
 const CAPTION_LABELS: [&str; 3] = ["그림", "표", "수식"];
@@ -1257,9 +1556,16 @@ fn table_grid(ui: &mut Ui) -> Option<(u32, u32)> {
         Some((rows, columns)) => format!("{columns}x{rows} {}", crate::i18n::tr("표")),
         None => crate::i18n::tr("표 삽입").into_owned(),
     };
+    crate::widgets::button_info(&response, &caption);
+    crate::widgets::focus_ring(ui, &response, &p);
     ui.painter().text(title.rect.left_center(), egui::Align2::LEFT_CENTER, caption, theme::font(theme::Type::Body), p.ink);
     crate::ui_record::note(ui, "표 그리드", &response);
-    if response.clicked() { hover } else { None }
+    if response.clicked() && !response.clicked_by(egui::PointerButton::Primary) {
+        // Keyboard and UIA activation have no grid coordinates. Offer the same numeric picker as the menu.
+        open_dialog(ui.ctx(), DocxDialog::Table { rows: 2, columns: 5 });
+        ui.close();
+        None
+    } else if response.clicked() { hover } else { None }
 }
 
 /// A points field (Layout > 단락) for the caret's paragraph. Sends the value when the drag ends or the field loses focus with a
@@ -1270,6 +1576,7 @@ fn point_field(ui: &mut Ui, key: (&str, &str), value: f64, spacing: bool, record
     let range = if spacing { 0.0..=1584.0 } else { -1584.0..=1584.0 };
     let response = ui.add(egui::DragValue::new(&mut shown).range(range).speed(0.5).max_decimals(1).suffix(" pt"));
     crate::ui_record::note(ui, record, &response);
+    crate::widgets::accessible_name(&response, &crate::i18n::tr(record));
     ui.ctx().data_mut(|data| data.insert_temp(id, (value, shown)));
     let done = response.drag_stopped() || response.lost_focus();
     (done && (shown - value).abs() > 0.05).then_some(shown)
@@ -1285,13 +1592,31 @@ fn margin_name(name: &'static str) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::app::link_flow_tests::paragraph;
     use crate::app::test_support::{Host, Window};
     use crate::app::Screen;
     use designllm_contracts::{Intent, Operation, SectionBreak, Selection, TextRange};
     use serde_json::Value;
+
+    #[test]
+    fn accesskit_table_picker_opens_dimensions_without_a_pointer() {
+        use egui::accesskit::{Action, ActionRequest};
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        ctx.enable_accesskit();
+        let draw = |ctx: &egui::Context| {
+            egui::CentralPanel::default().show(ctx, |ui| assert_eq!(table_grid(ui), None));
+        };
+        let out = ctx.run(Default::default(), draw);
+        let tree = out.platform_output.accesskit_update.unwrap();
+        let target = tree.nodes.iter().find(|(_, node)| node.label() == Some("표 삽입")).unwrap().0;
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::AccessKitActionRequest(ActionRequest { action: Action::Click, target, data: None }));
+        let _ = ctx.run(input, draw);
+        assert!(matches!(open_docx_dialog(&ctx), Some(DocxDialog::Table { .. })));
+    }
 
     /// The controls the frame draws (their recorded names), with whether each one is enabled.
     fn drawn(window: &mut Window, host: &mut Host) -> Vec<(String, bool)> {
@@ -1307,7 +1632,7 @@ mod tests {
     }
 
     /// The texts the last frame painted between the title row and the board: the ribbon's.
-    fn ribbon_texts(window: &Window, board_top: f32) -> Vec<String> {
+    pub(crate) fn ribbon_texts(window: &Window, board_top: f32) -> Vec<String> {
         fn walk(shape: &egui::epaint::Shape, top: f32, bottom: f32, out: &mut Vec<String>) {
             match shape {
                 egui::epaint::Shape::Text(text) if (top..bottom).contains(&text.pos.y) => out.push(text.galley.text().to_owned()),
@@ -1461,9 +1786,9 @@ mod tests {
                     Some(_) => {}
                 }
             }
-            // 삭제 waits for a comment and 모두 적용 / 모두 거절 for a tracked change; this document has neither.
+            // 회신, 완료 and 삭제 wait for a comment and the buttons of 변경 내용 for a tracked change; this document has neither.
             if tab == "review" {
-                for label in ["삭제", "모두 적용", "모두 거절"] {
+                for label in ["회신", "완료", "삭제", "적용", "적용 안 함", "이전", "다음", "모두 적용", "모두 거절"] {
                     match found.iter().rev().find(|(name, _)| name == label) {
                         None => problems.push(format!("{tab}: {label} is not drawn")),
                         Some((_, true)) => problems.push(format!("{tab}: {label} is on with nothing to act on")),
@@ -1551,7 +1876,7 @@ mod tests {
         });
         assert_eq!(table.map(|t| (t.rows.len(), t.column_widths.len())), Some((3, 4)));
         select(&mut window, &mut host, &first, 2, 2);
-        let (command, args) = dialog_command(&DocxDialog::HeaderFooter { footer: false, text: "머리글 글".into() }).expect("a command");
+        let (command, args) = dialog_command(&DocxDialog::HeaderFooter { footer: false, kind: StoryKind::Default, text: "머리글 글".into() }).expect("a command");
         run(&mut window, &mut host, &id, command, args);
         run(&mut window, &mut host, &id, "doc.header_footer", json!({ "part": "footer", "text": "{PAGE}", "fields": true }));
 
@@ -1609,8 +1934,21 @@ mod tests {
         assert_eq!(listed.len(), 2, "{listed:?}");
         assert_eq!(listed[1]["anchor"], "첫째©", "a caret's comment is on its word");
         let gone = listed[0]["id"].as_str().expect("an id").to_owned();
+        let kept = listed[1]["id"].as_str().expect("an id").to_owned();
+        let (command, args) =
+            dialog_command(&DocxDialog::CommentReply { comment_id: kept.clone(), on: String::new(), text: "회신 글".into() }).expect("a command");
+        run(&mut window, &mut host, &id, command, args);
+        let listed = comments(&mut host);
+        let reply = listed.iter().find(|comment| comment["text"] == "회신 글").expect("the reply is listed");
+        assert_eq!(reply["parent"], json!(kept));
+        assert!(!starts_thread(reply) && comment_line(reply).starts_with(' '), "a reply is listed under its comment");
+        let is_done = |host: &mut Host| comments(host).iter().filter(|comment| comment_done(comment)).map(|c| c["id"].clone()).collect::<Vec<_>>();
+        run(&mut window, &mut host, &id, "doc.comment_done", json!({ "comment_id": kept, "done": true }));
+        assert_eq!(is_done(&mut host), [json!(kept)], "완료 marks the comment and not its reply");
+        run(&mut window, &mut host, &id, "doc.comment_done", json!({ "comment_id": kept, "done": false }));
+        assert!(is_done(&mut host).is_empty());
         run(&mut window, &mut host, &id, "doc.comment_delete", json!({ "comment_id": gone }));
-        assert_eq!(comments(&mut host).len(), 1);
+        assert_eq!(comments(&mut host).len(), 2, "the other comment and its reply stay");
         let count = |host: &mut Host| host.artifact(&id).native.and_then(|native| native.preserved.get(designllm_contracts::DOCX_REVISION_COUNT_KEY).cloned());
         run(&mut window, &mut host, &id, "doc.track_changes", json!({ "on": true }));
         run(&mut window, &mut host, &id, "text.replace", json!({ "paragraph_id": first, "start": 0, "end": 0, "text": "새 " }));
@@ -2332,6 +2670,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 삽입 > 도형: every shape of the gallery is inserted by its own entry, and the saved file has its preset geometry.
+    #[test]
+    fn every_shape_of_the_gallery_is_inserted_and_saved() {
+        let mut host = Host::start();
+        let (id, mut window) = document(&mut host, &["알파 베타"]);
+        let first = paragraph_id(&mut host, &id, "알파 베타");
+        window.step(&mut host, "nav.ribbon_tab", json!({ "tab": "insert" })).expect("the tab opens");
+        for (label, _) in SHAPES {
+            select(&mut window, &mut host, &first, 1, 1);
+            for name in ["도형", label] {
+                window.settled_draw(&mut host, 1.0);
+                let entry = control(&mut window, &mut host, name);
+                assert!(entry.enabled, "{name}");
+                window.click(&mut host, 1.0, entry.rect.center(), false);
+                window.settle(&mut host);
+            }
+        }
+        let (xml, texts) = crate::app::story_enter_tests::save_and_reopen(&mut window, &mut host, &id);
+        for preset in ["line", "rect", "roundRect", "ellipse", "triangle", "diamond", "rightArrow", "leftArrow", "star5", "wedgeRectCallout"] {
+            assert!(xml.contains(&format!(r#"prst="{preset}""#)), "{preset}: {xml}");
+        }
+        assert_eq!(texts, [format!("알{}파 베타", "\u{FFFC}".repeat(SHAPES.len()))], "each stands at the caret");
+    }
+
+    /// 레이아웃 > 나누기 > 단: the text after the caret goes on in the next column. Off in a table cell, where the engine takes none.
+    #[test]
+    fn a_column_break_goes_in_at_the_caret() {
+        let mut host = Host::start();
+        let (id, mut window) = document(&mut host, &["알파 베타"]);
+        let first = paragraph_id(&mut host, &id, "알파 베타");
+        window.step(&mut host, "nav.ribbon_tab", json!({ "tab": "page_layout" })).expect("the tab opens");
+        select(&mut window, &mut host, &first, 3, 3);
+        for name in ["나누기", "단 나누기"] {
+            window.settled_draw(&mut host, 1.0);
+            let entry = control(&mut window, &mut host, name);
+            assert!(entry.enabled, "{name}");
+            window.click(&mut host, 1.0, entry.rect.center(), false);
+            window.settle(&mut host);
+        }
+        let notice = window.app.notices.current(std::time::Instant::now()).map(|notice| notice.text.clone());
+        let (xml, _) = crate::app::story_enter_tests::save_and_reopen(&mut window, &mut host, &id);
+        let at = xml.find(r#"<w:br w:type="column"/>"#).unwrap_or_else(|| panic!("a column break ({notice:?}): {xml}"));
+        assert!(xml.find("알파").expect("알파") < at && at < xml.find("베타").expect("베타"), "{xml}");
+
+        // With a selection over several paragraphs the break goes in at its end, not in the document's first paragraph.
+        let (id, mut window, [_, second, third]) = crate::app::story_range_tests::three(&mut host);
+        crate::app::story_range_tests::select(&mut window, &mut host, (&second, 1), (&third, 2));
+        window.step(&mut host, "doc.column_break", json!({})).expect("a column break");
+        let (xml, _) = crate::app::story_enter_tests::save_and_reopen(&mut window, &mut host, &id);
+        let places = ["가나다라", "마바사", "아자", r#"<w:br w:type="column"/>"#, "차<"].map(|part| xml.find(part).unwrap_or_else(|| panic!("{part}: {xml}")));
+        assert!(places.is_sorted(), "{xml}");
+    }
+
     /// 삽입 > 텍스트 상자 at a caret: the dialog takes the box's text (확인 is off while it is empty) and its 텍스트 줄 바꿈, and
     /// puts Word's text box at the caret, here floating with square wrap (record 438). The saved file has the box with the
     /// typed text and its VML fallback, and opens again with it. While the document tracks changes the box is a tracked
@@ -2812,5 +3203,124 @@ mod tests {
         run(&mut window, &mut host, &id, "doc.track_changes", json!({ "on": true }));
         assert!(!control(&mut window, &mut host, "페이지 테두리").enabled, "tracking changes, no page border");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Headers and notes live outside FlowDocument. Only use a current page, never a cached page of another revision.
+fn story_id(node: &str) -> Option<(String, bool)> {
+    if node.starts_with("hwp-note:") {
+        let (paragraph, _) = node.rsplit_once(".r")?;
+        return Some((paragraph.into(), false));
+    }
+    if let Some((paragraph, run)) = node.rsplit_once("#r") {
+        return Some((paragraph.into(), is_note(paragraph) && run == "0"));
+    }
+    let (part, run) = node.rsplit_once('#')?;
+    run.parse::<u32>().ok()?;
+    Some((format!("{part}#1"), is_note(part) && run == "2"))
+}
+
+fn story_lines(page: &designllm_contracts::RenderPage) -> Vec<(String, String, u32)> {
+    let mut lines: Vec<(String, String, u32)> = Vec::new();
+    let mut previous = std::collections::HashMap::new();
+    for primitive in &page.primitives {
+        let designllm_contracts::Primitive::Text { node_id, text, .. } = primitive else { continue };
+        if !is_note(node_id) && !node_id.contains("header") && !node_id.contains("footer") { continue; }
+        let Some((mut id, mark)) = story_id(node_id) else { continue };
+        if let Some(range) = page.source_map.iter().find(|r| r.node_id == *node_id).and_then(|r| r.logical_range.as_ref()) {
+            id.clone_from(&range.paragraph_id);
+        } else if let Some((part, run)) = node_id.rsplit_once('#').and_then(|(part, run)| Some((part, run.parse::<u32>().ok()?))) {
+            // DOCX numbers paragraphs and runs together. A gap begins another paragraph.
+            let last = previous.entry(part).or_insert(1_u32);
+            if run > last.saturating_add(1) { continue; }
+            *last = run;
+        }
+        if lines.last().is_none_or(|line| line.0 != id) {
+            // HWP gives the automatic number its own atom ID outside the note's text runs.
+            let start = u32::from(id.starts_with("hwp-note:") && id.ends_with(":0"));
+            lines.push((id, String::new(), start));
+        }
+        if let Some((_, shown, start)) = lines.last_mut() {
+            if mark { *start = 1; } else { shown.push_str(text); }
+        }
+    }
+    lines
+}
+
+fn is_note(id: &str) -> bool {
+    id.starts_with("footnote-f") || id.starts_with("endnote-e") || id.starts_with("hwpx-note:") || id.starts_with("hwp-note:")
+        || id.contains(":footNote") || id.contains(":endNote") || id.contains("/footNote") || id.contains("/endNote")
+}
+
+impl DesktopApp {
+    pub(super) fn edit_story(&self, ctx: &egui::Context, footer: bool, kind: StoryKind, page_number: bool) {
+        let part = if footer { "footer" } else { "header" };
+        let section = self.caret_block(&json!({})).ok().map_or(0, |(index, _, _)| index);
+        let target = self.artifact.as_ref().and_then(|a| match &a.body {
+            ArtifactBody::Flow(flow) => flow.sections.get(section),
+            _ => None,
+        });
+        let binary = self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Hwp);
+        let running = self.render.as_ref().filter(|r| self.shows_revision(&r.artifact_id, r.revision))
+            .and_then(|r| r.scene.metadata.get("sections")).and_then(|sections| sections.get(section))
+            .and_then(|s| s[part][if kind == StoryKind::Even { "even" } else { "default" }].as_str())
+            .filter(|_| kind != StoryKind::First);
+        let mut text = self.current_pages().into_iter()
+            .filter(|(index, page)| target.is_some_and(|s| page.page.id.rsplit_once("/page/").is_some_and(|(id, local)| {
+                id == s.id && match kind {
+                    StoryKind::First => local == "0",
+                    StoryKind::Default => running.is_some() || index % 2 == 0,
+                    StoryKind::Even => running.is_some() || index % 2 == 1,
+                }
+            })))
+            .find_map(|(_, page)| {
+                if binary {
+                    let setup = &target?.setup;
+                    let mut content = String::new();
+                    for primitive in &page.page.primitives {
+                        let designllm_contracts::Primitive::Text { node_id, text, bounds, .. } = primitive else { continue };
+                        let Some((path, _)) = node_id.rsplit_once(".r") else { continue };
+                        if running.is_none_or(|id| id == path) && path.starts_with('p') && path.split('.').count() == 4 && path.ends_with(".0")
+                            && if footer { bounds.y >= page.page.size.height - setup.margin_bottom } else { bounds.y < setup.margin_top } {
+                            content.push_str(text);
+                        }
+                    }
+                    return (!content.is_empty()).then_some(content);
+                }
+                story_lines(&page.page).into_iter().find(|(id, _, _)| id.contains(part) && running.is_none_or(|p| p == id)).map(|(_, text, _)| text)
+            }).unwrap_or_default();
+        if page_number && !text.contains("{PAGE}") {
+            if !text.is_empty() && !text.ends_with(char::is_whitespace) { text.push(' '); }
+            text.push_str("{PAGE}");
+        }
+        open_dialog(ctx, DocxDialog::HeaderFooter { footer, kind, text });
+    }
+
+    pub(in crate::app) fn edit_rendered_note(&mut self, ctx: &egui::Context, page_index: u32, node: &str, paragraph: Option<&str>) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        if !self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)) { return false; }
+        let Some(id) = paragraph.filter(|p| is_note(p)).map(str::to_owned).or_else(|| story_id(node).map(|pair| pair.0)) else { return false };
+        if !is_note(&id) { return false; }
+        let pages = self.current_pages();
+        let lines = |index| {
+            let (_, page) = pages.iter().find(|(i, _)| *i == index)?;
+            Some(story_lines(&page.page).into_iter().find(|line| line.0 == id))
+        };
+        let Some((_, text, mut start)) = lines(page_index).flatten() else { return false };
+        // A continued HWP paragraph uses the same run IDs on each page. Count the previous fragments first.
+        if id.starts_with("hwp-note:") {
+            for index in (0..page_index).rev() {
+                let Some(previous) = lines(index) else {
+                    self.request_story_page(index);
+                    self.set_error("페이지를 그리는 중입니다. 잠시 뒤 다시 누르세요".into());
+                    return true;
+                };
+                let Some((_, prefix, _)) = previous else { break };
+                start += prefix.graphemes(true).count() as u32;
+            }
+        }
+        let end = start + text.graphemes(true).count() as u32;
+        open_dialog(ctx, DocxDialog::NoteText { id, start, end, text });
+        true
     }
 }

@@ -1,7 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-  <path d="M6 1h12a5 5 0 0 1 5 5v12a5 5 0 0 1-5 5H6a5 5 0 0 1-5-5V6a5 5 0 0 1 5-5z" fill="#2F5FE3"/>
-  <path d="M6 6h10v10H6z" fill="#FFFFFF" fill-opacity=".14"/>
-  <path d="M5 5h12v12H5zm1 1v10h10V6zM4 4h3v3H4zM15 15h3v3h-3z" fill="#FFFFFF"/>
-  <path d="M17 17h1v1h1v1h1v1h1v1h-3v1h-1z" fill="#FFC43D"/>
-  <path d="M16 18h1v4h-1z" fill="#14203D"/>
+  <defs>
+    <linearGradient id="sapphire" x1=".15" y1="0" x2=".72" y2="1">
+      <stop offset="0" stop-color="#488CFF"/>
+      <stop offset=".24" stop-color="#2F6BFF"/>
+      <stop offset=".57" stop-color="#1D4ED8"/>
+      <stop offset="1" stop-color="#132247"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".3" y1=".12" x2=".75" y2=".8">
+      <stop offset="0" stop-color="#FFDA58"/>
+      <stop offset=".5" stop-color="#FBBF24"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <path d="M8 1H16C21 1 23 3 23 8V16C23 21 21 23 16 23H8C3 23 1 21 1 16V8C1 3 3 1 8 1Z" fill="url(#sapphire)"/>
+  <path d="M10.5 3.5L18 4.75Q20.5 5.15 20.1 7.65L19 15L7 13L8 5.5Q8.3 3.15 10.5 3.5Z" fill="#BAE9FF" fill-opacity=".88"/>
+  <path d="M6.5 6H14.5Q17 6 17 8.5V16.5Q17 19 14.5 19H6.5Q4 19 4 16.5V8.5Q4 6 6.5 6Z" fill="#FFFFFF"/>
+  <path d="M8 8H13Q14 8 14 9V11Q14 12 13 12H8Q7 12 7 11V9Q7 8 8 8Z" fill="#408BFF"/>
+  <path d="M7 11C11 11 10 9 14 9V11Q14 12 13 12H8Q7 12 7 11Z" fill="#1D4ED8"/>
+  <path d="M8 15H11" stroke="#304B78" stroke-width="2" stroke-linecap="round"/>
+  <path d="M11 19L13 13L17 11V19Z" fill="#173C84" fill-opacity=".2"/>
+  <path d="M12 21L14 14L18 12L21 15L19 19Z" fill="url(#gold)"/>
+  <path d="M12.5 20.5L16.5 16.5" stroke="#203A70"/>
+  <path d="M16.5 15.25a1.25 1.25 0 1 1 0 2.5a1.25 1.25 0 1 1 0-2.5Z" fill="#203A70"/>
 </svg>

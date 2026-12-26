@@ -55,7 +55,7 @@ impl Session {
     fn open(root: &Path) -> Self {
         let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let renderer = Arc::new(designllm_render::Renderer::bundled_only(&fonts).expect("the bundled fonts"));
-        let engines: Vec<Arc<dyn designllm_contracts::EngineAdapter>> = vec![Arc::new(designllm_canvas::CanvasEngine)];
+        let engines: Vec<Arc<dyn designllm_contracts::EngineAdapter>> = vec![Arc::new(designllm_canvas::CanvasEngine), Arc::new(designllm_canvas::WebEngine), Arc::new(designllm_slides::SlidesEngine)];
         let workspace = designllm_core::Workspace::open(&root.join("workspace"), engines, renderer).expect("the workspace");
         let server = McpServer::new(Arc::new(WorkspaceBackend(Mutex::new(workspace))), Scope::Workspace).with_strict_export(true);
         let initialize = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"bug10","version":"1"}}});
@@ -127,7 +127,7 @@ impl Session {
         self.call(
             "artifact_export",
             json!({"request_id": self.request_id(),
-                   "options": {"artifact_id": artifact_id, "expected_revision": revision, "format": "html", "required_editability": "none",
+                   "options": {"artifact_id": artifact_id, "expected_revision": revision, "format": target.extension().unwrap().to_str().unwrap(), "required_editability": "none",
                                "allowed_losses": [], "profile": {"dpi": 96, "transparent": false}},
                    "target_path": target.to_string_lossy(), "overwrite": false}),
         )
@@ -251,4 +251,132 @@ fn a_waiver_covers_one_node_and_undo_brings_a_field_back() {
     assert!(undone["revision"].as_u64().is_some_and(|r| r > filled), "{undone}");
     let (found, _) = session.placeholders(&artifact);
     assert!(found.contains("hero.title"), "undo restores the field: {found:?}");
+}
+
+/// A WebCode project over MCP: an empty `expected_hash` adds a file and never overwrites one, placeholder copy blocks a strict
+/// export, and the exported page holds the added module with its `type`.
+#[test]
+fn a_web_project_gains_a_file_and_placeholder_copy_blocks_its_strict_export() {
+    let temp = TempDir::new("web");
+    let session = Session::open(&temp.0);
+    let created = session.ok("artifact_create", json!({"request_id": session.request_id(), "actor": "audit", "kind": "web_code", "title": "Opening hours"}));
+    let (artifact, revision) = (created["id"].as_str().expect("an id").to_owned(), created["revision"].as_u64().expect("a revision"));
+    let hash_of = |path: &str| {
+        let inspected = session.ok("artifact_inspect", json!({"artifact_id": artifact, "node_ids": [path]})).to_string();
+        let (_, rest) = inspected.split_once("\"sha256\":\"").unwrap_or_else(|| panic!("a hash in {inspected}"));
+        rest[..64].to_owned()
+    };
+    let replace = |base: u64, files: &[(&str, &str, &str)]| {
+        let operations: Vec<Value> = files.iter().map(|(path, hash, content)| json!({"op":"replace_web_source","path":path,"expected_hash":hash,"content":content})).collect();
+        session.call(
+            "changes_apply",
+            json!({"request_id": session.request_id(), "actor": "audit", "workspace_id": session.workspace_id, "artifact_id": artifact,
+                   "base_revision": base, "allowed_intents": ["content"], "operations": operations}),
+        )
+    };
+    let page = |body: &str| format!("<!doctype html><html><head><title>Hours</title><script type=\"module\" src=\"js/clock.js\"></script></head><body><p id=\"now\">{body}</p></body></html>");
+
+    let script = "document.getElementById('now').dataset.ready = 'yes';";
+    let added = replace(revision, &[("js/clock.js", "", script), ("index.html", &hash_of("index.html"), &page("Lorem&#32;ipsum dolor sit amet"))]);
+    assert_ne!(added["isError"], true, "{added}");
+    let revision = added["structuredContent"]["revision"].as_u64().expect("a revision");
+    let again = replace(revision, &[("js/clock.js", "", "lost()")]);
+    assert_eq!((&again["isError"], again["structuredContent"]["code"].as_str()), (&json!(true), Some("SOURCE_CHANGED")), "{again}");
+
+    let (found, diagnostics) = session.placeholders(&artifact);
+    assert_eq!(found, ids(&["index.html"]), "{diagnostics:#?}");
+    let target = temp.0.join("hours.html");
+    let blocked = session.export(&artifact, revision, &target);
+    assert_eq!(blocked["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{blocked}");
+    assert!(!target.exists());
+
+    let filled = replace(revision, &[("index.html", &hash_of("index.html"), &page("<template>Lorem ipsum</template><span hidden>Lorem ipsum</span>ACME protocol"))]);
+    let revision = filled["structuredContent"]["revision"].as_u64().unwrap_or_else(|| panic!("{filled}"));
+    let exported = session.export(&artifact, revision, &target);
+    assert_ne!(exported["isError"], true, "{exported}");
+    let html = std::fs::read_to_string(&target).expect("the exported page");
+    assert!(html.contains(&format!("<script type=\"module\">\n{script}</script>")), "{html}");
+    let imported = replace(revision, &[("js/clock.js", &hash_of("js/clock.js"), "import './time.js';"), ("js/time.js", "", script)]);
+    let revision = imported["structuredContent"]["revision"].as_u64().unwrap();
+    let unsafe_target = temp.0.join("missing-module.html");
+    let blocked = session.export(&artifact, revision, &unsafe_target);
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    assert!(blocked.to_string().contains("WEB_INLINE_IMPORT") && !unsafe_target.exists(), "{blocked}");
+    let zip = session.export(&artifact, revision, &temp.0.join("hours.zip"));
+    assert_ne!(zip["isError"], true, "{zip}");
+}
+
+#[test]
+fn filled_worked_deck_validates_and_exports_strict_pptx() {
+    export_worked_deck(false);
+}
+
+#[test]
+fn vertical_alignment_and_underlines_survive_new_slide_roundtrip() {
+    export_worked_deck(true);
+}
+
+fn export_worked_deck(decorate: bool) {
+    let temp = TempDir::new("slides");
+    let session = Session::open(&temp.0);
+    let created = session.ok("artifact_create", json!({"request_id":session.request_id(), "actor":"audit", "kind":"slides", "title":"Retention"}));
+    let id = created["id"].as_str().unwrap();
+    let mut ops = designllm_bridge::manual::slides_example_operations();
+    let mut filled = 0;
+    for page in ops.as_array_mut().unwrap() {
+        for node in page["page"]["nodes"].as_array_mut().unwrap() {
+            let Some(text) = node["text"].as_str() else { continue };
+            let mut copy = text.to_owned();
+            for (field, value) in [("<presenter>","Kim"), ("<team>","Growth"), ("<date>","June 4"), ("<venue>","Seoul"),
+                ("<the user's churn report>","Retention report"), ("<contact>","kim@example.org")] {
+                if copy.contains(field) {
+                    copy = copy.replace(field, value);
+                    filled += 1;
+                }
+            }
+            node["text"] = json!(copy);
+            if decorate {
+                let align = match node["id"].as_str().unwrap() {
+                    "cover.byline" => "top",
+                    "cover.meta" => "middle",
+                    "close.contact" => "bottom",
+                    _ => continue,
+                };
+                node["style"]["vertical_align"] = json!(align);
+                node["style"]["underline"] = json!(true);
+            }
+        }
+    }
+    assert_eq!(filled, 6);
+    ops.as_array_mut().unwrap().push(json!({"op":"remove_page","page_id":"slide-256"}));
+    let applied = session.ok("changes_apply", json!({"request_id":session.request_id(), "actor":"audit", "workspace_id":session.workspace_id,
+        "artifact_id":id, "base_revision":created["revision"], "allowed_intents":["content","design"], "operations":ops}));
+    let revision = applied["revision"].as_u64().unwrap();
+    let validation = session.ok("artifact_validate", json!({"artifact_id":id}));
+    let counts = &validation["quality_summary"]["counts_by_severity"];
+    assert_eq!(counts["error"], 0, "{validation}");
+    assert_eq!(counts["warning"], 0, "{validation}");
+    for page in 0..3 {
+        session.ok("render_get", json!({"artifact_id":id,"expected_revision":revision,"page_index":page}));
+    }
+    let target = temp.0.join("deck.pptx");
+    let result = session.export(id, revision, &target);
+    assert_ne!(result["isError"], true, "{result}");
+    let safety = &result["structuredContent"]["export_safety"];
+    assert_eq!(safety["unresolved_errors"], 0);
+    assert_eq!(safety["unrendered_pages"], json!([]));
+    assert!(std::fs::read(target).unwrap().starts_with(b"PK"));
+}
+
+#[test]
+fn template_listing_marks_the_pageless_web_projects() {
+    let temp = TempDir::new("templates");
+    let session = Session::open(&temp.0);
+    let result = session.ok("templates_list", json!({}));
+    let templates = result["templates"].as_array().unwrap();
+    for (kind, available) in [("web_code",false), ("canvas",true)] {
+        let entries: Vec<_> = templates.iter().filter(|t| t["kind"] == kind).collect();
+        assert!(!entries.is_empty());
+        assert!(entries.iter().all(|t| t["preview_available"] == available));
+    }
 }

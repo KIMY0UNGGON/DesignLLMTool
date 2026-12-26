@@ -15,17 +15,20 @@ impl DesktopApp {
             event_received = pending.diagnostics.is_some();
             diagnostics = pending.diagnostics.clone();
         }
-        if event_received {
-            self.pending_save_notices.remove(request_id);
-        }
-        self.show_saved_notice(diagnostics.as_deref(), true);
+        self.show_saved_notice(request_id, diagnostics.as_deref(), true);
+        if event_received { self.pending_save_notices.remove(request_id); }
     }
 
-    pub(super) fn show_saved_notice(&mut self, diagnostics: Option<&[Diagnostic]>, confirm_success: bool) {
-        if let Some(message) = diagnostics.and_then(engine_warning_message) {
-            self.notices.warning(format!("저장했습니다. {message}"), Instant::now());
+    pub(super) fn show_saved_notice(&mut self, request_id: &str, diagnostics: Option<&[Diagnostic]>, confirm_success: bool) {
+        let Some(saved) = self.pending_save_notices.get(request_id) else { return };
+        for item in self.active.iter_mut().chain(&mut self.artifacts) {
+            if item.id == saved.artifact_id && item.revision == saved.revision { item.dirty = false; }
+        }
+        let message = format!("{} · {}", saved.label, crate::i18n::tr("저장했습니다"));
+        if let Some(warning) = diagnostics.and_then(engine_warning_message) {
+            self.notices.warning(format!("{message}. {warning}"), Instant::now());
         } else if confirm_success {
-            self.notices.info("저장했습니다", Instant::now());
+            self.notices.info(message, Instant::now());
         }
     }
 
@@ -34,8 +37,8 @@ impl DesktopApp {
             (pending.artifact_id.as_str() == artifact_id).then(|| pending.diagnostics.clone()).flatten()
         });
         let Some(diagnostics) = diagnostics else { return false };
+        self.show_saved_notice(request_id, Some(&diagnostics), true);
         self.pending_save_notices.remove(request_id);
-        self.show_saved_notice(Some(&diagnostics), true);
         true
     }
 
@@ -64,8 +67,8 @@ impl DesktopApp {
             outcome = Some(pending.outcome);
         }
         if let Some(outcome) = outcome {
+            self.show_saved_notice(request_id, Some(&diagnostics), outcome == SaveRpcOutcome::Unknown);
             self.pending_save_notices.remove(request_id);
-            self.show_saved_notice(Some(&diagnostics), outcome == SaveRpcOutcome::Unknown);
         }
     }
 
@@ -100,7 +103,7 @@ impl DesktopApp {
 
     /// Uses the project's managed copy, or asks for a file path in a standalone workspace.
     pub(super) fn save_active(&mut self) {
-        if self.defer_workbook_save() { return; }
+        if self.defer_workbook_save() || self.commit_page_notes(Some(&json!({}))) { return; }
         let Some(active) = self.active.as_ref() else {
             self.set_error(String::from("작업물이 열려 있지 않습니다"));
             return;
@@ -169,6 +172,7 @@ impl DesktopApp {
         if !self.feature_write_supported(Feature::NativeRoundtrip) {
             return Err("이 작업물의 원본 형식 저장은 지원되지 않습니다".into());
         }
+        if self.run_context.is_none() && self.commit_page_notes(Some(args)) { return Ok(()); }
         let active = self.active.as_ref().ok_or_else(|| String::from("작업물이 열려 있지 않습니다"))?;
         self.enqueue_save_request(SaveRequest {
             request_id: new_id(),
@@ -183,10 +187,15 @@ impl DesktopApp {
     pub(super) fn enqueue_save_request(&mut self, request: SaveRequest) -> Result<(), String> {
         let request_id = request.request_id.clone();
         let artifact_id = request.artifact_id.clone();
+        let revision = request.expected_revision;
+        let title = self.active.as_ref().filter(|a| a.id == artifact_id).map_or(artifact_id.as_str(), |a| a.title.as_str());
+        let filename = std::path::Path::new(&request.target_path).file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let label = if filename.is_empty() || title == filename { title.to_owned() } else { format!("{title} · {filename}") };
         let params = serde_json::to_value(request).map_err(|_| String::from("저장 요청을 만들지 못했습니다"))?;
         let now = Instant::now();
         self.prune_pending_save_notices(now);
         self.pending_save_notices.insert(request_id.clone(), PendingSaveNotice {
+            label, revision,
             artifact_id: artifact_id.clone(),
             outcome: SaveRpcOutcome::AwaitingReply,
             diagnostics: None,
@@ -733,6 +742,7 @@ fn native_kind(path: &std::path::Path) -> Option<ArtifactKind> {
         format: Option<String>,
     }
     let extension = path.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if matches!(extension.as_str(), "html" | "htm" | "zip") { return Some(ArtifactKind::WebCode); }
     if matches!(extension.as_str(), "designllm" | "pptx" | "docx" | "hwpx" | "hwp" | "xlsx" | "xlsm" | "pdf") {
         return None;
     }

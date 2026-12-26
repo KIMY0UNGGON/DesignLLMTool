@@ -44,6 +44,80 @@ fn merge_is_contained(m: &MergedCell, row1: i32, column1: i32, row2: i32, column
 }
 
 impl<'a> UserModel<'a> {
+    /// Replace invalid references before translation. A range moves as a single token.
+    pub fn autofill_invalid_refs(formula: &str, rows: i64, cols: i64) -> Option<String> {
+        use crate::expressions::{lexer::util::get_tokens, token::TokenType, types::ParsedReference};
+        let outside = |p: &ParsedReference| {
+            (!p.absolute_row && !(1..=1_048_576).contains(&i64::from(p.row).saturating_add(rows)))
+                || (!p.absolute_column && !(1..=16_384).contains(&i64::from(p.column).saturating_add(cols)))
+        };
+        let mut chars = None;
+        for token in get_tokens(formula).into_iter().rev() {
+            let invalid = match token.token {
+                TokenType::Range { left, right, .. } => outside(&left) || outside(&right),
+                TokenType::Reference { row, column, absolute_row, absolute_column, .. } =>
+                    outside(&ParsedReference { row, column, absolute_row, absolute_column }),
+                _ => false,
+            };
+            if invalid {
+                let chars = chars.get_or_insert_with(|| formula.chars().collect::<Vec<_>>());
+                let range = token.start as usize..token.end as usize;
+                chars.get(range.clone())?;
+                chars.splice(range, "#REF!".chars());
+            }
+        }
+        chars.map(|chars| chars.into_iter().collect())
+    }
+
+    fn fill_value(&mut self, sheet: u32, from: (i32, i32), to: (i32, i32)) -> Result<String, String> {
+        use crate::expressions::types::CellReferenceIndex;
+        let value = self.model.extend_to(sheet, from.0, from.1, to.0, to.1)?;
+        if !value.starts_with('=') { return Ok(value); }
+        let formula = self.get_cell_content(sheet, from.0, from.1)?;
+        let Some(valid) = Self::autofill_invalid_refs(&formula, i64::from(to.0 - from.0), i64::from(to.1 - from.1)) else {
+            return Ok(value);
+        };
+        let source = CellReferenceIndex { sheet, row: from.0, column: from.1 };
+        let target = CellReferenceIndex { sheet, row: to.0, column: to.1 };
+        self.model.extend_copied_value(&valid, &source, &target)
+    }
+
+    /// Continue evenly spaced month ends in Excel's 1900 date system, in either direction.
+    pub fn autofill_month_end(values: &[f64], index: i64) -> Option<f64> {
+        use crate::formatter::dates::{date_to_serial_number, excel_serial_to_ymd};
+        let month = |value: f64| {
+            if !(1.0..=2958465.0).contains(&value) { return None; }
+            let (year, month, _) = excel_serial_to_ymd(value as i64)?;
+            let (_, _, next) = excel_serial_to_ymd(value as i64 + 1)?;
+            (next == 1).then_some(i64::from(year) * 12 + i64::from(month) - 1)
+        };
+        let first = *values.first()?;
+        let start = month(first)?;
+        let step = month(*values.get(1)?)? - start;
+        for (i, value) in values.iter().enumerate().skip(1) {
+            if value.fract() != first.fract() || month(*value)? != start + i as i64 * step {
+                return None;
+            }
+        }
+        let next = (start + 1).checked_add(step.checked_mul(index)?)?;
+        let year = i32::try_from(next.div_euclid(12)).ok()?;
+        let serial = date_to_serial_number(1, next.rem_euclid(12) as u32 + 1, year).ok()?;
+        Some(f64::from(serial - 1) + first.fract())
+    }
+
+    fn date_seeds(&self, sheet: u32, positions: [(i32, i32); 2]) -> Option<[f64; 2]> {
+        let mut seeds = [0.0; 2];
+        for (seed, (row, col)) in seeds.iter_mut().zip(positions) {
+            let style = self.model.get_style_for_cell(sheet, row, col).ok()?;
+            if !crate::formatter::lexer::is_likely_date_number_format(&style.num_fmt) {
+                return None;
+            }
+            let crate::cell::CellValue::Number(value) = self.model.get_cell_value_by_index(sheet, row, col).ok()? else { return None };
+            *seed = value + self.model.evaluation.date_offset as f64;
+        }
+        Some(seeds)
+    }
+
     // Validates the fill of `target` from `source` (both closed rectangles
     // `(first_row, first_column, last_row, last_column)` on `sheet`) against
     // the merged cells of the sheet and returns the resulting plan:
@@ -449,11 +523,16 @@ impl<'a> UserModel<'a> {
                     .collect::<Result<Vec<_>, _>>()?
             };
             let case_seed = self.get_cell_content(sheet, row1, column)?;
-            let possible_progression = if values.is_empty() {
+            let possible_progression = if values.is_empty()
+                || (values.len() == 1 && self.model.get_cell_type(sheet, anchor_row, column)? != crate::types::CellType::Text)
+            {
                 None
             } else {
-                detect_progression(&values, locale, &case_seed)
+                detect_progression(&values, locale, &case_seed, sign)
             };
+            let dates = if height == 2 && values.iter().all(|v| !v.starts_with('=')) {
+                self.date_seeds(sheet, [(anchor_row, column), (anchor_row + sign, column)])
+            } else { None };
             let mut progression_idx = 0;
             for row_ref in row_range.iter() {
                 let row = *row_ref;
@@ -485,13 +564,14 @@ impl<'a> UserModel<'a> {
                 let target_value;
 
                 // compute the new value and set it
-                if let Some(ref detected_progression) = possible_progression {
+                if let Some(day) = dates.and_then(|d| Self::autofill_month_end(&d, 2 + progression_idx as i64)) {
+                    target_value = (day - self.model.evaluation.date_offset as f64).to_string();
+                    progression_idx += 1;
+                } else if let Some(ref detected_progression) = possible_progression {
                     target_value = detected_progression.next(progression_idx);
                     progression_idx += 1;
                 } else {
-                    target_value = self
-                        .model
-                        .extend_to(sheet, source_row, column, row, column)?;
+                    target_value = self.fill_value(sheet, (source_row, column), (row, column))?;
                 }
 
                 self.model
@@ -628,11 +708,16 @@ impl<'a> UserModel<'a> {
                     .collect::<Result<Vec<_>, _>>()?
             };
             let case_seed = self.get_cell_content(sheet, row, column1)?;
-            let possible_progression = if values.is_empty() {
+            let possible_progression = if values.is_empty()
+                || (values.len() == 1 && self.model.get_cell_type(sheet, row, anchor_column)? != crate::types::CellType::Text)
+            {
                 None
             } else {
-                detect_progression(&values, locale, &case_seed)
+                detect_progression(&values, locale, &case_seed, sign)
             };
+            let dates = if width == 2 && values.iter().all(|v| !v.starts_with('=')) {
+                self.date_seeds(sheet, [(row, anchor_column), (row, anchor_column + sign)])
+            } else { None };
             let mut progression_idx = 0;
             for column_ref in column_range.iter() {
                 let column = *column_ref;
@@ -665,13 +750,14 @@ impl<'a> UserModel<'a> {
                 let target_value;
 
                 // compute the new value and set it
-                if let Some(ref detected_progression) = possible_progression {
+                if let Some(day) = dates.and_then(|d| Self::autofill_month_end(&d, 2 + progression_idx as i64)) {
+                    target_value = (day - self.model.evaluation.date_offset as f64).to_string();
+                    progression_idx += 1;
+                } else if let Some(ref detected_progression) = possible_progression {
                     target_value = detected_progression.next(progression_idx);
                     progression_idx += 1;
                 } else {
-                    target_value = self
-                        .model
-                        .extend_to(sheet, row, source_column, row, column)?;
+                    target_value = self.fill_value(sheet, (row, source_column), (row, column))?;
                 }
 
                 self.model
@@ -739,5 +825,55 @@ impl<'a> UserModel<'a> {
             new_value: Box::new(new_link),
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod excel_series_tests {
+    use super::*;
+
+    #[test]
+    fn labels_step_in_the_direction_of_the_fill() {
+        let mut model = UserModel::new_empty("Book", "en", "UTC", "en").unwrap();
+        let area = Area { sheet: 0, row: 6, column: 6, height: 1, width: 1 };
+        for (source, up, left) in [("1st", "0th", "3rd"), ("Item001", "Item000", "Item003"), ("Q1", "Q4", "Q1"), ("1위", "0위", "3위")] {
+            model.set_user_input(0, 6, 6, source).unwrap();
+            model.auto_fill_rows(&area, 5).unwrap();
+            model.auto_fill_columns(&area, 2).unwrap();
+            assert_eq!(model.get_cell_content(0, 5, 6).unwrap(), up);
+            assert_eq!(model.get_cell_content(0, 6, 2).unwrap(), left);
+        }
+    }
+
+    #[test]
+    fn one_signed_or_decimal_number_copies_in_both_directions() {
+        let mut model = UserModel::new_empty("Book", "en", "UTC", "en").unwrap();
+        let area = Area { sheet: 0, row: 3, column: 3, height: 1, width: 1 };
+        for value in ["-1", "1.25"] {
+            model.set_user_input(0, 3, 3, value).unwrap();
+            model.auto_fill_rows(&area, 4).unwrap();
+            model.auto_fill_columns(&area, 2).unwrap();
+            assert_eq!(model.get_cell_content(0, 4, 3).unwrap(), value);
+            assert_eq!(model.get_cell_content(0, 3, 2).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn broken_ranges_are_one_error_token() {
+        let mut model = UserModel::new_empty("Book", "en", "UTC", "en").unwrap();
+        let area = Area { sheet: 0, row: 6, column: 6, height: 1, width: 1 };
+        model.set_user_input(0, 6, 6, "=SUM($A$3:A3)+B4").unwrap();
+        model.auto_fill_columns(&area, 5).unwrap();
+        assert_eq!(model.get_cell_content(0, 6, 5).unwrap(), "=SUM(#REF!)+A4");
+        model.auto_fill_rows(&area, 3).unwrap();
+        assert_eq!(model.get_cell_content(0, 3, 6).unwrap(), "=SUM(#REF!)+B1");
+    }
+
+    #[test]
+    fn month_ends_follow_calendar_months() {
+        assert_eq!(UserModel::autofill_month_end(&[45322.0, 45351.0], 2), Some(45382.0));
+        assert_eq!(UserModel::autofill_month_end(&[45351.0, 45322.0], -1), Some(45382.0));
+        assert_eq!(UserModel::autofill_month_end(&[44957.0, 44985.0], 2), Some(45016.0));
+        assert_eq!(UserModel::autofill_month_end(&[45322.0, 45350.0], 2), None);
     }
 }

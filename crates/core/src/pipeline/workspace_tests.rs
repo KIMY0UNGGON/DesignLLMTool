@@ -73,7 +73,10 @@ impl EngineAdapter for TitleTokenEngine {
     fn verify_saved(&self, _artifact: &Artifact, _bytes: &[u8], _context: &EngineContext<'_>) -> DltResult<PreservationVerification> {
         Ok(PreservationVerification::default())
     }
-    fn export(&self, _artifact: &Artifact, _request: &ExportRequest, _context: &EngineContext<'_>) -> DltResult<EncodedOutput> { Err(DltError::unsupported("unused")) }
+    fn export(&self, artifact: &Artifact, request: &ExportRequest, _context: &EngineContext<'_>) -> DltResult<EncodedOutput> {
+        if request.format != "txt" { return Err(DltError::unsupported("expected txt")); }
+        Ok(EncodedOutput { bytes: artifact.title.as_bytes().to_vec(), mime: "text/plain".into(), editability: Editability::None, diagnostics: Vec::new() })
+    }
     fn restore(&self, bytes: &[u8]) -> DltResult<Artifact> {
         if self.restore_fails.load(Ordering::SeqCst) { return Err(invalid("restore is switched off by the test")); }
         serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))
@@ -371,6 +374,51 @@ fn inspect_refuses_conflicting_options_and_answers_each_alone() {
         let view = call(&mut ws, "artifact.inspect", default).unwrap();
         assert_eq!(view, serde_json::to_value(current(&ws, &artifact).public_view()).unwrap());
     }
+}
+
+#[test]
+fn export_receipt_after_reopen_requires_the_whole_original_request() {
+    let (root, mut ws, restore_fails) = open("export-receipt");
+    let id = create(&mut ws, "Report");
+    let path = root.0.join("report.txt");
+    let args = json!({
+        "request_id":new_id(), "target_path":path, "overwrite":false, "expected_target_hash":null,
+        "options":{"artifact_id":id, "expected_revision":0, "format":" TxT ", "required_editability":"none",
+                   "allowed_losses":[], "profile":{"dpi":96, "transparent":false}, "page_indices":null}
+    });
+    let mut dry = args.clone();
+    dry["dry_run"] = json!(true);
+    assert_eq!(call(&mut ws, "artifact.export", dry.clone()).unwrap()["format"], "txt");
+    assert_eq!(call(&mut ws, "artifact.export_receipt", args.clone()).unwrap(), Value::Null);
+    assert!(!path.exists());
+    let first = call(&mut ws, "artifact.export", args.clone()).unwrap();
+    assert_eq!(first["format"], "txt");
+    assert_eq!(first["sha256"], sha256(b"Report"));
+    drop(ws);
+
+    let mut ws = Workspace::open(&root.0, vec![Arc::new(TitleTokenEngine { restore_fails })], Arc::new(NoRenderer)).unwrap();
+    std::fs::write(&path, b"user edit").unwrap();
+    assert_eq!(call(&mut ws, "artifact.export_receipt", args.clone()).unwrap(), first);
+    assert_eq!(call(&mut ws, "artifact.export", args.clone()).unwrap(), first);
+    assert_eq!(call(&mut ws, "artifact.export_receipt", dry).unwrap(), Value::Null);
+    for (pointer, value) in [
+        ("/request_id", json!(new_id())), ("/options/artifact_id", json!(new_id())), ("/options/expected_revision", json!(1)),
+        ("/options/format", json!("txt")), ("/options/required_editability", json!("vector")), ("/options/allowed_losses", json!(["loss"])),
+        ("/options/profile/dpi", json!(144)), ("/options/profile/transparent", json!(true)), ("/options/page_indices", json!([0])),
+        ("/target_path", json!(root.0.join("other.txt"))), ("/overwrite", json!(true)), ("/expected_target_hash", json!(sha256(b"user edit"))),
+    ] {
+        let mut changed = args.clone();
+        *changed.pointer_mut(pointer).unwrap() = value;
+        assert_eq!(call(&mut ws, "artifact.export_receipt", changed.clone()).unwrap(), Value::Null, "{pointer}");
+        if pointer != "/request_id" {
+            assert_eq!(call(&mut ws, "artifact.export", changed).unwrap_err().code, ErrorCode::RequestIdMismatch, "{pointer}");
+        }
+    }
+    let mut changed = args;
+    changed["options"]["node_ids"] = json!(["node"]);
+    assert_eq!(call(&mut ws, "artifact.export_receipt", changed).unwrap(), Value::Null);
+    assert_eq!(std::fs::read(&path).unwrap(), b"user edit");
+    assert_eq!(store::events_after(&ws.conn, 0, 100).unwrap().iter().filter(|e| e.event == "artifact.exported").count(), 1);
 }
 
 /// artifact.validate with `revision` validates that stored revision (the strict export gate judges the exported revision);

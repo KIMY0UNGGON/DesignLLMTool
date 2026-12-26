@@ -83,7 +83,21 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<NumberOrArray, CalcResult> {
+        self.number_or_array(node, cell, true)
+    }
+
+    pub(crate) fn number_or_array(
+        &mut self,
+        node: &Node,
+        cell: CellReferenceIndex,
+        allow_bool: bool,
+    ) -> Result<NumberOrArray, CalcResult> {
         match self.evaluate_node_in_context(node, cell) {
+            CalcResult::Boolean(_) if !allow_bool => Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a number".into(),
+            )),
             CalcResult::Number(f) => Ok(NumberOrArray::Number(f)),
             CalcResult::String(s) => match self.cast_number(&s) {
                 Some(f) => Ok(NumberOrArray::Number(f)),

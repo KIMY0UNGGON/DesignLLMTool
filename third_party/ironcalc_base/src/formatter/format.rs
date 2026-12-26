@@ -1,13 +1,15 @@
-use chrono::Datelike;
+use std::fmt::Write;
 
 use crate::{
     locale::Locale,
-    number_format::{parse_finite_number, to_precision},
+    number_format::parse_finite_number,
 };
 
 use super::{
-    dates::{date_to_serial_number, from_excel_date},
-    parser::{ParsePart, Parser, TextToken},
+    dates::{date_to_serial_number, excel_serial_to_ymd},
+    lexer::Compare,
+    numbers::{general, render_number},
+    parser::{GeneralPart, ParsePart, Parser, TextToken},
 };
 
 pub struct Formatted {
@@ -16,652 +18,198 @@ pub struct Formatted {
     pub error: Option<String>,
 }
 
-/// Returns the vector of chars of the fractional part of a *positive* number:
-/// 3.1415926 ==> ['1', '4', '1', '5', '9', '2', '6']
-fn get_fract_part(value: f64, precision: i32, int_len: usize) -> Vec<char> {
-    let b = format!("{:.1$}", value.fract(), precision as usize)
-        .chars()
-        .collect::<Vec<char>>();
-    let l = b.len() - 1;
-    let mut last_non_zero = b.len() - 1;
-    for i in 0..l {
-        if b[l - i] != '0' {
-            last_non_zero = l - i + 1;
-            break;
-        }
+const GENERAL: ParsePart = ParsePart::General(GeneralPart {});
+
+fn matches_condition(value: f64, (cmp, limit): &(Compare, f64)) -> bool {
+    match cmp {
+        Compare::Equal => value == *limit,
+        Compare::NotEqual => value != *limit,
+        Compare::LessThan => value < *limit,
+        Compare::LessOrEqualThan => value <= *limit,
+        Compare::GreaterThan => value > *limit,
+        Compare::GreaterOrEqualThan => value >= *limit,
     }
-    if last_non_zero < 2 {
-        return vec![];
-    }
-    let max_len = if int_len > 15 {
-        2_usize
-    } else {
-        15_usize - int_len + 1
-    };
-    let last_non_zero = usize::min(last_non_zero, max_len + 1);
-    b[2..last_non_zero].to_vec()
 }
 
-/// Return true if we need to add a separator in position digit_index
-/// It normally happens if if digit_index -1 is 3, 6, 9,... digit_index ≡ 1 mod 3
-fn use_group_separator(use_thousands: bool, digit_index: i32, group_sizes: &str) -> bool {
-    if use_thousands {
-        if group_sizes == "#,##0.###" {
-            if digit_index > 1 && (digit_index - 1) % 3 == 0 {
-                return true;
+// A section reserved for negative numbers supplies its own sign.
+fn negative_only((cmp, limit): &(Compare, f64)) -> bool {
+    match cmp {
+        Compare::LessThan => *limit <= 0.0,
+        Compare::LessOrEqualThan | Compare::Equal => *limit < 0.0,
+        _ => false,
+    }
+}
+
+fn numeric_section(parts: &[ParsePart], value: f64) -> Option<(&ParsePart, f64)> {
+    let numeric = match parts.split_last() {
+        Some((last, rest)) if parts.len() == 4 || last.is_text() => rest,
+        _ => parts,
+    };
+    let Some(first) = numeric.first() else {
+        return Some((&GENERAL, value));
+    };
+    let second = numeric.get(1);
+    if let Some(test) = first.condition() {
+        if matches_condition(value, test) {
+            let unsigned = negative_only(test) && !(parts.len() == 2 && second.is_none());
+            return Some((first, if unsigned { value.abs() } else { value }));
+        }
+        if parts.len() == 2 && second.is_none() {
+            return None;
+        }
+        if second.and_then(ParsePart::condition).is_none() && numeric.len() < 3 {
+            let unsigned = match test {
+                (Compare::GreaterThan | Compare::GreaterOrEqualThan, n) => *n <= 0.0,
+                (Compare::NotEqual, n) => *n < 0.0,
+                _ => negative_only(test) && test.0 != Compare::Equal,
+            };
+            return Some((second.unwrap_or(&GENERAL), if unsigned { value.abs() } else { value }));
+        }
+    } else if value > 0.0 || second.is_none()
+        || (value == 0.0 && numeric.len() == 2 && second.and_then(ParsePart::condition).is_none()) {
+        return Some((first, value));
+    }
+    if let Some(second) = second {
+        if let Some(test) = second.condition() {
+            if matches_condition(value, test) {
+                return Some((second, if negative_only(test) { value.abs() } else { value }));
             }
-        } else if group_sizes == "#,##,##0.###"
-            && (digit_index == 3 || (digit_index > 3 && digit_index % 2 == 0))
-        {
-            return true;
+        } else if value < 0.0 {
+            return Some((second, value.abs()));
         }
     }
-    false
+    numeric.get(2).map(|part| (part, value))
 }
 
 pub fn format_number(value_original: f64, format: &str, locale: &Locale) -> Formatted {
-    format_number_with_date_offset(value_original, format, locale, 0)
+    format_for_display(value_original, format, locale, 0)
 }
 
-/// Format calendar fields using the workbook epoch while preserving the original number and elapsed time.
+/// The standalone model exposes General with nine decimal places, independent of cell width.
 pub fn format_number_with_date_offset(value_original: f64, format: &str, locale: &Locale, date_offset: i64) -> Formatted {
+    if format.eq_ignore_ascii_case("general") && (1.0e-8..1.0e11).contains(&value_original.abs()) {
+        let raw = format!("{value_original:.9}");
+        let text = raw.trim_end_matches('0').trim_end_matches('.').replace('.', &locale.numbers.symbols.decimal);
+        return Formatted { text, color: None, error: None };
+    }
+    format_for_display(value_original, format, locale, date_offset)
+}
+
+/// Apply Excel's display precision and the workbook epoch, leaving elapsed times unshifted.
+pub(crate) fn format_for_display(value_original: f64, format: &str, locale: &Locale, date_offset: i64) -> Formatted {
+    if format.eq_ignore_ascii_case("general") && value_original.is_finite() {
+        return Formatted { text: general(value_original, locale), color: None, error: None };
+    }
     let mut parser = Parser::new(format);
     parser.parse();
-    let parts = parser.parts;
-    // There are four parts:
-    // 1) Positive numbers
-    // 2) Negative numbers
-    // 3) Zero
-    // 4) Text
-    // If you specify only one section of format code, the code in that section is used for all numbers.
-    // If you specify two sections of format code, the first section of code is used
-    // for positive numbers and zeros, and the second section of code is used for negative numbers.
-    // When you skip code sections in your number format,
-    // you must include a semicolon for each of the missing sections of code.
-    // You can use the ampersand (&) text operator to join, or concatenate, two values.
-    let mut value = value_original;
-    let part;
-    match parts.len() {
-        1 => {
-            part = &parts[0];
-        }
-        2 => {
-            if value >= 0.0 {
-                part = &parts[0]
-            } else {
-                value = -value;
-                part = &parts[1];
-            }
-        }
-        3 => {
-            if value > 0.0 {
-                part = &parts[0]
-            } else if value < 0.0 {
-                value = -value;
-                part = &parts[1];
-            } else {
-                value = 0.0;
-                part = &parts[2];
-            }
-        }
-        4 => {
-            if value > 0.0 {
-                part = &parts[0]
-            } else if value < 0.0 {
-                value = -value;
-                part = &parts[1];
-            } else {
-                value = 0.0;
-                part = &parts[2];
-            }
-        }
-        _ => {
-            return Formatted {
-                text: "#VALUE!".to_owned(),
-                color: None,
-                error: Some("Too many parts".to_owned()),
-            };
-        }
+    if parser.parts.is_empty() || parser.parts.len() > 4 || !value_original.is_finite() {
+        return Formatted {
+            text: "#VALUE!".to_owned(),
+            color: None,
+            error: Some("Invalid number or section count".to_owned()),
+        };
     }
+    let Some((part, value)) = numeric_section(&parser.parts, value_original) else {
+        return Formatted {
+            text: "####".to_owned(),
+            color: None,
+            error: Some("No matching format condition".to_owned()),
+        };
+    };
     match part {
         ParsePart::Error(..) => Formatted {
             text: "#VALUE!".to_owned(),
             color: None,
             error: Some("Problem parsing format string".to_owned()),
         },
-        ParsePart::General(..) => {
-            // FIXME: This is "General formatting"
-            // We should have different codepaths for general formatting and errors
-            let value_abs = value.abs();
-            if (1.0e-8..1.0e+11).contains(&value_abs) {
-                let mut text = format!("{value:.9}");
-                text = text.trim_end_matches('0').trim_end_matches('.').to_string();
-                if locale.numbers.symbols.decimal != "." {
-                    text = text.replace('.', &locale.numbers.symbols.decimal.to_string());
-                }
-                Formatted {
-                    text,
-                    color: None,
-                    error: None,
-                }
-            } else {
-                if value_abs == 0.0 {
-                    return Formatted {
-                        text: "0".to_string(),
-                        color: None,
-                        error: None,
-                    };
-                }
-                let exponent = value_abs.log10().floor();
-                value /= 10.0_f64.powf(exponent);
-                let sign = if exponent < 0.0 { '-' } else { '+' };
-                let s = format!("{value:.5}");
-                let mut text = format!(
-                    "{}E{}{:02}",
-                    s.trim_end_matches('0').trim_end_matches('.'),
-                    sign,
-                    exponent.abs()
-                );
-                if locale.numbers.symbols.decimal != "." {
-                    text = text.replace('.', &locale.numbers.symbols.decimal.to_string());
-                }
-                Formatted {
-                    text,
-                    color: None,
-                    error: None,
-                }
-            }
-        }
+        ParsePart::General(_) => Formatted {
+            text: general(value, locale),
+            color: None,
+            error: None,
+        },
         ParsePart::Date(p) => {
-            let tokens = &p.tokens;
-            let mut text = "".to_string();
-            let time_fract = value.fract();
-            let hours = (time_fract * 24.0).floor();
-            let minutes = ((time_fract * 24.0 - hours) * 60.0).floor();
-            let seconds = ((((time_fract * 24.0 - hours) * 60.0) - minutes) * 60.0).round();
-            let date = if date_offset != 0 && value_original < 0.0 { None } else {
-                (value as i64).checked_add(date_offset).and_then(|serial| from_excel_date(serial).ok())
-            };
-            for token in tokens {
-                match token {
-                    TextToken::Literal(c) => {
-                        text = format!("{text}{c}");
-                    }
-                    TextToken::Text(t) => {
-                        text = format!("{text}{t}");
-                    }
-                    TextToken::Ghost(_) => {
-                        // we just leave a whitespace
-                        // This is what the TEXT function does
-                        text = format!("{text} ");
-                    }
-                    TextToken::Spacer(_) => {
-                        // we just leave a whitespace
-                        // This is what the TEXT function does
-                        text = format!("{text} ");
-                    }
-                    TextToken::Raw => {
-                        text = format!("{text}{value}");
-                    }
-                    TextToken::Digit(_) => {}
-                    TextToken::Period => {}
-                    TextToken::Day => match date {
-                        Some(date) => {
-                            let day = date.day() as usize;
-                            text = format!("{text}{day}");
-                        }
-                        None => {
-                            return Formatted {
-                                text: "#VALUE!".to_owned(),
-                                color: None,
-                                error: Some(format!("Invalid date value: '{value}'")),
-                            }
-                        }
-                    },
-                    TextToken::DayPadded => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let day = date.day() as usize;
-                        text = format!("{text}{day:02}");
-                    }
-                    TextToken::DayNameShort => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let mut day = date.weekday().number_from_monday() as usize;
-                        if day == 7 {
-                            day = 0;
-                        }
-                        text = format!("{}{}", text, locale.dates.day_names_short[day]);
-                    }
-                    TextToken::DayName => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let mut day = date.weekday().number_from_monday() as usize;
-                        if day == 7 {
-                            day = 0;
-                        }
-                        text = format!("{}{}", text, locale.dates.day_names[day]);
-                    }
-                    TextToken::Month => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let month = date.month() as usize;
-                        text = format!("{text}{month}");
-                    }
-                    TextToken::MonthPadded => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let month = date.month() as usize;
-                        text = format!("{text}{month:02}");
-                    }
-                    TextToken::MonthNameShort => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let month = date.month() as usize;
-                        text = format!("{}{}", text, locale.dates.months_short[month - 1]);
-                    }
-                    TextToken::MonthName => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let month = date.month() as usize;
-                        text = format!("{}{}", text, locale.dates.months[month - 1]);
-                    }
-                    TextToken::MonthLetter => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        let month = date.month() as usize;
-                        let months_letter = &locale.dates.months_letter[month - 1];
-                        text = format!("{text}{months_letter}");
-                    }
-                    TextToken::YearShort => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        text = format!("{}{}", text, date.format("%y"));
-                    }
-                    TextToken::Year => {
-                        let date = match date {
-                            Some(d) => d,
-                            None => {
-                                return Formatted {
-                                    text: "#VALUE!".to_owned(),
-                                    color: None,
-                                    error: Some(format!("Invalid date value: '{value}'")),
-                                }
-                            }
-                        };
-                        text = format!("{}{}", text, date.year());
-                    }
-                    TextToken::Hour => {
-                        let mut hour = hours as i32;
-                        if p.use_ampm {
-                            if hour == 0 {
-                                hour = 12;
-                            } else if hour > 12 {
-                                hour -= 12;
-                            }
-                        }
-                        text = format!("{text}{hour}");
-                    }
-                    TextToken::HourPadded => {
-                        let mut hour = hours as i32;
-                        if p.use_ampm {
-                            if hour == 0 {
-                                hour = 12;
-                            } else if hour > 12 {
-                                hour -= 12;
-                            }
-                        }
-                        text = format!("{text}{hour:02}");
-                    }
-                    TextToken::Second => {
-                        let second = seconds as i32;
-                        text = format!("{text}{second}");
-                    }
-                    TextToken::SecondPadded => {
-                        let second = seconds as i32;
-                        text = format!("{text}{second:02}");
-                    }
-                    TextToken::AMPM => {
-                        let ampm = if hours < 12.0 { "AM" } else { "PM" };
-                        text = format!("{text}{ampm}");
-                    }
-                    TextToken::Minute => {
-                        let minute = minutes as i32;
-                        text = format!("{text}{minute}");
-                    }
-                    TextToken::MinutePadded => {
-                        let minute = minutes as i32;
-                        text = format!("{text}{minute:02}");
-                    }
-                    TextToken::ElapsedHour => {
-                        let hour = (value * 24.0).floor() as i32;
-                        text = format!("{text}{hour}");
-                    }
-                    TextToken::ElapsedHourPadded => {
-                        let hour = (value * 24.0).floor() as i32;
-                        text = format!("{text}{hour:02}");
-                    }
-                    TextToken::ElapsedMinute => {
-                        let minute = (value * 24.0 * 60.0).floor() as i32;
-                        text = format!("{text}{minute}");
-                    }
-                    TextToken::ElapsedMinutePadded => {
-                        let minute = (value * 24.0 * 60.0).floor() as i32;
-                        text = format!("{text}{minute:02}");
-                    }
-                    TextToken::ElapsedSecond => {
-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
-                        text = format!("{text}{second}");
-                    }
-                    TextToken::ElapsedSecondPadded => {
-                        let second = (value * 24.0 * 60.0 * 60.0).floor() as i32;
-                        text = format!("{text}{second:02}");
-                    }
+            use TextToken::*;
+            // A lone elapsed unit is a numeric duration, even outside the calendar.
+            if let [token] = p.tokens.as_slice() {
+                let factor = match token {
+                    ElapsedHour | ElapsedHourPadded => 24.0,
+                    ElapsedMinute | ElapsedMinutePadded => 1440.0,
+                    ElapsedSecond | ElapsedSecondPadded => 86400.0,
+                    _ => 0.0,
+                };
+                if factor != 0.0 {
+                    let width = if matches!(token, ElapsedHourPadded | ElapsedMinutePadded | ElapsedSecondPadded) { 2 } else { 1 };
+                    return Formatted { text: format!("{:0width$.0}", (value * factor).round()), color: p.color, error: None };
                 }
             }
-            Formatted {
-                text,
+            let invalid = || Formatted {
+                text: "####".to_owned(),
                 color: p.color,
-                error: None,
-            }
-        }
-        ParsePart::Number(p) => {
-            let mut text = "".to_string();
-            if let Some(c) = p.currency {
-                text = format!("{c}");
-            }
-            let tokens = &p.tokens;
-            value = value * 100.0_f64.powi(p.percent) / (1000.0_f64.powi(p.comma));
-            // p.precision is the number of significant digits _after_ the decimal point
-            value = to_precision(
-                value,
-                (p.precision as usize) + format!("{}", value.abs().floor()).len(),
-            );
-            let mut value_abs = value.abs();
-            let mut exponent_part: Vec<char> = vec![];
-            let mut exponent_is_negative = value_abs < 10.0;
-            if p.is_scientific {
-                if value_abs == 0.0 {
-                    exponent_part = vec!['0'];
-                    exponent_is_negative = false;
-                } else {
-                    // TODO: Implement engineering formatting.
-                    let exponent = value_abs.log10().floor();
-                    exponent_part = format!("{}", exponent.abs()).chars().collect();
-                    value /= 10.0_f64.powf(exponent);
-                    value = to_precision(value, 15);
-                    value_abs = value.abs();
-                }
-            }
-            let l_exp = exponent_part.len() as i32;
-            let int_number = if p.precision == 0 {
-                value_abs.round()
-            } else {
-                value_abs.floor()
+                error: Some(format!("Invalid date value: '{value_original}'")),
             };
-            let mut int_part: Vec<char> = format!("{}", int_number).chars().collect();
-            if int_number as i64 == 0 {
-                int_part = vec![];
+            if (value_original < 0.0 && date_offset == 0) || !value.is_finite()
+                || value.abs() >= f64::from(crate::constants::MAXIMUM_DATE_SERIAL_NUMBER) + 1.0 {
+                return invalid();
             }
-            let fract_part = get_fract_part(value_abs, p.precision, int_part.len());
-            // ln is the number of digits of the integer part of the value
-            let ln = int_part.len() as i32;
-            // digit count is the number of digit tokens ('0', '?' and '#') to the left of the decimal point
-            let digit_count = p.digit_count;
-            // digit_index points to the digit index in value that we have already formatted
-            let mut digit_index = 0;
 
-            let symbols = &locale.numbers.symbols;
-            let group_sizes = locale.numbers.decimal_formats.standard.to_owned();
-            let group_separator = symbols.group.to_owned();
-            let decimal_separator = symbols.decimal.to_owned();
-            // There probably are better ways to check if a number at a given precision is negative :/
-            let is_negative = value < -(10.0_f64.powf(-(p.precision as f64)));
-            let mut needs_period = false;
-
-            for token in tokens {
-                match token {
-                    TextToken::Literal(c) => {
-                        text = format!("{text}{c}");
+            let precision = p.fractional_seconds as usize;
+            let scale = 10_i64.pow(p.fractional_seconds);
+            let ticks = (value.abs() * (86400 * scale) as f64).round() as i64;
+            let total = ticks / scale;
+            let serial = total / 86400 + date_offset;
+            let Some((year, month, day)) = excel_serial_to_ymd(serial) else { return invalid() };
+            let weekday = ((serial + 6) % 7) as usize;
+            let month_index = month as usize - 1;
+            let hours = total / 3600 % 24;
+            let hour = if p.use_ampm { (hours + 11) % 12 + 1 } else { hours };
+            let minute = total / 60 % 60;
+            let second = total % 60;
+            let mut text = if value < 0.0 { "-".to_string() } else { String::new() };
+            for token in &p.tokens {
+                let _ = match token {
+                    Literal(c) => write!(text, "{c}"),
+                    Text(t) => write!(text, "{t}"),
+                    Ghost(_) | Spacer(_) => write!(text, " "),
+                    Raw => write!(text, "{value}"),
+                    Digit(_) | General | Fraction => continue,
+                    Period => write!(text, ".{:0precision$}", ticks % scale),
+                    Day => write!(text, "{day}"),
+                    DayPadded => write!(text, "{day:02}"),
+                    DayNameShort | DayName if p.korean => {
+                        let name = ["일", "월", "화", "수", "목", "금", "토"][weekday];
+                        let suffix = if matches!(token, DayName) { "요일" } else { "" };
+                        write!(text, "{name}{suffix}")
                     }
-                    TextToken::Text(t) => {
-                        text = format!("{text}{t}");
+                    DayNameShort => write!(text, "{}", locale.dates.day_names_short[weekday]),
+                    DayName => write!(text, "{}", locale.dates.day_names[weekday]),
+                    Month => write!(text, "{month}"),
+                    MonthPadded => write!(text, "{month:02}"),
+                    MonthNameShort => write!(text, "{}", locale.dates.months_short[month_index]),
+                    MonthName => write!(text, "{}", locale.dates.months[month_index]),
+                    MonthLetter => write!(text, "{}", locale.dates.months_letter[month_index]),
+                    YearShort => write!(text, "{:02}", year % 100),
+                    Year => write!(text, "{year}"),
+                    Hour => write!(text, "{hour}"),
+                    HourPadded => write!(text, "{hour:02}"),
+                    Minute => write!(text, "{minute}"),
+                    MinutePadded => write!(text, "{minute:02}"),
+                    Second => write!(text, "{second}"),
+                    SecondPadded => write!(text, "{second:02}"),
+                    AMPM => {
+                        let names = if p.short_ampm { ["A", "P"] } else if p.korean { ["오전", "오후"] } else { ["AM", "PM"] };
+                        write!(text, "{}", names[usize::from(hours >= 12)])
                     }
-                    TextToken::Ghost(_) => {
-                        // we just leave a whitespace
-                        // This is what the TEXT function does
-                        text = format!("{text} ");
-                    }
-                    TextToken::Spacer(_) => {
-                        // we just leave a whitespace
-                        // This is what the TEXT function does
-                        text = format!("{text} ");
-                    }
-                    TextToken::Raw => {
-                        text = format!("{text}{value}");
-                    }
-                    TextToken::Period => {
-                        // if !fract_part.is_empty() &&  {
-                        //     text = format!("{text}{decimal_separator}");
-                        // }
-                        needs_period = true;
-                    }
-                    TextToken::Digit(digit) => {
-                        if digit.number.is_integer() {
-                            // 1. Integer part
-                            let index = digit.index;
-                            let number_index = ln - digit_count + index;
-                            if index == 0 && is_negative {
-                                text = format!("-{text}");
-                            }
-                            if ln <= digit_count {
-                                // The number of digits is less or equal than the number of digit tokens
-                                // i.e. the value is 123 and the format_code is ##### (ln = 3 and digit_count = 5)
-                                if !(number_index < 0 && digit.kind == '#') {
-                                    let c = if number_index < 0 {
-                                        if digit.kind == '0' {
-                                            '0'
-                                        } else {
-                                            // digit.kind = '?'
-                                            ' '
-                                        }
-                                    } else {
-                                        int_part[number_index as usize]
-                                    };
-                                    let sep = if use_group_separator(
-                                        p.use_thousands,
-                                        ln - digit_index,
-                                        &group_sizes,
-                                    ) {
-                                        &group_separator
-                                    } else {
-                                        ""
-                                    };
-                                    text = format!("{text}{c}{sep}");
-                                }
-                                digit_index += 1;
-                            } else {
-                                // The number is larger than the formatting code 12345 and 0##
-                                // We just hit the first formatting digit (0 in the example above) so we write as many digits as we can (123 in the example)
-                                for i in digit_index..number_index + 1 {
-                                    let sep = if use_group_separator(
-                                        p.use_thousands,
-                                        ln - i,
-                                        &group_sizes,
-                                    ) {
-                                        &group_separator
-                                    } else {
-                                        ""
-                                    };
-                                    text = format!("{}{}{}", text, int_part[i as usize], sep);
-                                }
-                                digit_index = number_index + 1;
-                            }
-                        } else if digit.number.is_decimal() {
-                            // 2. After the decimal point
-                            let index = digit.index as usize;
-                            if index < fract_part.len() {
-                                if needs_period {
-                                    text = format!(
-                                        "{}{}{}",
-                                        text, decimal_separator, fract_part[index]
-                                    );
-                                } else {
-                                    text = format!("{}{}", text, fract_part[index]);
-                                }
-                            } else if digit.kind == '0' {
-                                if needs_period {
-                                    text = format!("{text}{}0", decimal_separator);
-                                } else {
-                                    text = format!("{text}0");
-                                }
-                            } else if digit.kind == '?' {
-                                text = format!("{text} ");
-                            } else if digit.kind == '#' && needs_period {
-                                // FIXME: This is what Excel does, but it transforms "3" into "3."
-                                text = format!("{text}{}", decimal_separator);
-                            }
-                            needs_period = false;
-                        } else if digit.number.is_exponent() {
-                            // 3. Exponent part
-                            let index = digit.index;
-                            if index == 0 {
-                                if exponent_is_negative {
-                                    text = format!("{text}E-");
-                                } else if p.scientific_minus {
-                                    text = format!("{text}E");
-                                } else {
-                                    text = format!("{text}E+");
-                                }
-                            }
-                            let number_index = l_exp - (p.exponent_digit_count - index);
-                            if l_exp <= p.exponent_digit_count {
-                                if !(number_index < 0 && digit.kind == '#') {
-                                    let c = if number_index < 0 {
-                                        if digit.kind == '?' {
-                                            ' '
-                                        } else {
-                                            '0'
-                                        }
-                                    } else {
-                                        exponent_part[number_index as usize]
-                                    };
-
-                                    text = format!("{text}{c}");
-                                }
-                            } else {
-                                for i in 0..number_index + 1 {
-                                    text = format!("{}{}", text, exponent_part[i as usize]);
-                                }
-                                digit_index += number_index + 1;
-                            }
-                        }
-                    }
-                    // Date tokens should not be present
-                    TextToken::Day => {}
-                    TextToken::DayPadded => {}
-                    TextToken::DayNameShort => {}
-                    TextToken::DayName => {}
-                    TextToken::Month => {}
-                    TextToken::MonthPadded => {}
-                    TextToken::MonthNameShort => {}
-                    TextToken::MonthName => {}
-                    TextToken::MonthLetter => {}
-                    TextToken::YearShort => {}
-                    TextToken::Year => {}
-                    TextToken::Hour => {}
-                    TextToken::HourPadded => {}
-                    TextToken::Minute => {}
-                    TextToken::MinutePadded => {}
-                    TextToken::Second => {}
-                    TextToken::SecondPadded => {}
-                    TextToken::AMPM => {}
-                    TextToken::ElapsedHour => {}
-                    TextToken::ElapsedHourPadded => {}
-                    TextToken::ElapsedMinute => {}
-                    TextToken::ElapsedMinutePadded => {}
-                    TextToken::ElapsedSecond => {}
-                    TextToken::ElapsedSecondPadded => {}
-                }
+                    ElapsedHour => write!(text, "{}", total / 3600),
+                    ElapsedHourPadded => write!(text, "{:02}", total / 3600),
+                    ElapsedMinute => write!(text, "{}", total / 60),
+                    ElapsedMinutePadded => write!(text, "{:02}", total / 60),
+                    ElapsedSecond => write!(text, "{total}"),
+                    ElapsedSecondPadded => write!(text, "{total:02}"),
+                };
             }
-            Formatted {
-                text,
-                color: p.color,
-                error: None,
-            }
+            Formatted { text, color: p.color, error: None }
         }
+        ParsePart::Number(p) => render_number(p, value, locale),
     }
 }
 

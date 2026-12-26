@@ -3,87 +3,31 @@ use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
 
-/// Parse Roman (classic or Excel variants) → number
-fn from_roman(s: &str) -> Result<u32, String> {
-    if s.is_empty() {
-        return Err("empty numeral".into());
-    }
-    fn val(c: char) -> Option<u32> {
-        Some(match c {
-            'I' => 1,
-            'V' => 5,
-            'X' => 10,
-            'L' => 50,
-            'C' => 100,
-            'D' => 500,
-            'M' => 1000,
+/// Parse Roman numerals using Excel's right-to-left subtraction rule.
+fn from_roman(s: &str) -> Result<i32, String> {
+    fn value(c: char) -> Option<i32> {
+        Some(match c.to_ascii_uppercase() {
+            'I' => 1, 'V' => 5, 'X' => 10, 'L' => 50,
+            'C' => 100, 'D' => 500, 'M' => 1000,
             _ => return None,
         })
     }
-
-    // Accept the union of subtractive pairs used by the tables above (Excel-compatible).
-    fn allowed_subtractive(a: char, b: char) -> bool {
-        matches!(
-            (a, b),
-            // classic:
-            ('I','V')|('I','X')|('X','L')|('X','C')|('C','D')|('C','M')
-            // Excel forms:
-            |('V','L')|('L','D')|('L','M') // VL, LD, LM
-            |('X','D')|('X','M')          // XD, XM
-            |('V','M')                    // VM
-            |('I','L')|('I','C')|('I','D')|('I','M') // IL, IC, ID, IM
-            |('V','D')|('V','C') // VD, VC
-        )
+    if s.encode_utf16().count() > 255 {
+        return Err("numeral exceeds 255 characters".into());
     }
-
-    let chars: Vec<char> = s.chars().map(|c| c.to_ascii_uppercase()).collect();
-    let mut total = 0u32;
-    let mut i = 0usize;
-
-    // Repetition rules similar to classic Romans:
-    // V, L, D cannot repeat; I, X, C, M max 3 in a row.
-    let mut last_char: Option<char> = None;
-    let mut run_len = 0usize;
-
-    while i < chars.len() {
-        let c = chars[i];
-        let v = val(c).ok_or_else(|| format!("invalid character '{c}'"))?;
-
-        if Some(c) == last_char {
-            run_len += 1;
-            match c {
-                'V' | 'L' | 'D' => return Err(format!("invalid repetition of '{c}'")),
-                _ if run_len >= 3 => return Err(format!("invalid repetition of '{c}'")),
-                _ => {}
-            }
-        } else {
-            last_char = Some(c);
-            run_len = 0;
-        }
-
-        if i + 1 < chars.len() {
-            let c2 = chars[i + 1];
-            let v2 = val(c2).ok_or_else(|| format!("invalid character '{c2}'"))?;
-            if v < v2 {
-                if !allowed_subtractive(c, c2) {
-                    return Err(format!("invalid subtractive pair '{c}{c2}'"));
-                }
-                // Disallow stacked subtractives like IIV, XXL:
-                if run_len > 0 {
-                    return Err(format!("malformed numeral near position {i}"));
-                }
-                total += v2 - v;
-                i += 2;
-                last_char = None;
-                run_len = 0;
-                continue;
-            }
-        }
-
-        total += v;
-        i += 1;
+    let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, s) = match s.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, s),
+    };
+    let values = s.chars().map(value).collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "invalid Roman numeral".to_string())?;
+    let mut total = 0;
+    let mut largest = 0;
+    for value in values.into_iter().rev() {
+        if value < largest { total -= value; } else { total += value; largest = value; }
     }
-    Ok(total)
+    Ok(if negative { -total } else { total })
 }
 
 /// Classic Roman (strict) encoder used as a base for all forms.
@@ -271,6 +215,7 @@ impl<'a> Model<'a> {
         }
         let roman_numeral = match self.evaluate_node_in_context(&args[0], cell) {
             CalcResult::String(s) => s,
+            CalcResult::EmptyCell | CalcResult::EmptyArg => return CalcResult::Number(0.0),
             error @ CalcResult::Error { .. } => return error,
             _ => {
                 return CalcResult::Error {
@@ -282,6 +227,9 @@ impl<'a> Model<'a> {
         };
         if roman_numeral.is_empty() {
             return CalcResult::Number(0.0);
+        }
+        if roman_numeral.trim_matches(|c: char| c.is_ascii_whitespace()) == "-" {
+            return CalcResult::new_error(Error::NUM, cell, "Missing Roman numeral".to_string());
         }
         match from_roman(&roman_numeral) {
             Ok(value) => CalcResult::Number(value as f64),

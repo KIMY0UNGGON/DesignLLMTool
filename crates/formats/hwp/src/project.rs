@@ -8,11 +8,14 @@
 //!   character are emitted before the paragraph text, others after it. A paragraph that starts a
 //!   page (explicit page break) is emitted before all its objects, so they stay on its page; such a
 //!   paragraph keeps its block even without text, to carry the break.
-//! - Headers, footers and note bodies are preserved but not shown (reported).
+//! - Headers, footers, page numbers and note bodies are not in the document: the layout draws them (`crate::stories`). Those it cannot
+//!   draw whole are reported.
 use crate::view::alignment_code;
 use designllm_contracts::*;
+use designllm_flow::character_spacing;
 use designllm_flow::line_spacing::{model_percent, percent_line_pitch};
-use designllm_flow::OBJECT_REPLACEMENT;
+use designllm_flow::page_stories::NoteKind;
+use designllm_flow::{ObjectLine, OBJECT_REPLACEMENT};
 use rhwp::model::control::Control;
 use rhwp::model::document::Document;
 use rhwp::model::paragraph::{ColumnBreakType, Paragraph as RParagraph};
@@ -51,6 +54,11 @@ impl IdMap {
             map.insert(id.clone(), loc);
         }
         Ok(map)
+    }
+    /// Removes `id` and its place. The path index is kept current entry by entry: a document can have thousands of removed ids
+    /// (one for each paragraph that holds only an object), and [`IdMap::rebuild`] reads the whole map (record 489).
+    pub fn remove(&mut self, id: &str) {
+        if let Some(loc) = self.by_id.remove(id) { self.by_path.remove(&(loc.path, kind_key(loc.kind))); }
     }
     /// Rebuild the path index after locations were edited in place.
     pub fn rebuild(&mut self) {
@@ -92,10 +100,27 @@ pub(crate) enum Role { Block, Atom, Hidden }
 
 pub(crate) fn role(c: &Control) -> Role {
     match c {
+        // An object treated as a character stands in its line; the layout draws it there (`crate::drawings`).
+        Control::Shape(shape) if shape.common().treat_as_char => Role::Atom,
         Control::Table(_) | Control::Picture(_) | Control::Shape(_) | Control::Form(_) | Control::Unknown(_) => Role::Block,
         Control::Equation(_) | Control::Footnote(_) | Control::Endnote(_) | Control::AutoNumber(_) | Control::Ruby(_) | Control::CharOverlap(_) => Role::Atom,
         _ => Role::Hidden,
     }
+}
+
+/// The line of the object `control` that is alone in the paragraph `p`, `margins` being its outer margins above and below. Only a
+/// percent line spacing gives a spacing below (the other kinds are not measured).
+pub(crate) fn object_line(doc: &Document, p: &RParagraph, control: usize, margins: (i16, i16)) -> Option<ObjectLine> {
+    // A control takes eight positions and a blank one.
+    let at = u32::try_from(control * 8 + p.control_text_positions().get(control).copied().unwrap_or(0)).ok()?;
+    let shape = p.char_shapes.iter().rev().find(|shape| shape.start_pos <= at).or(p.char_shapes.first())?.char_shape_id;
+    let ps = doc.doc_info.para_shapes.get(usize::from(p.para_shape_id))?;
+    let format = paragraph_format_of(doc, p.para_shape_id, 0);
+    let spacing = match ps.line_spacing_type {
+        LineSpacingType::Percent => ObjectLine::percent_spacing(char_style(doc, shape).font_size, i64::from(ps.line_spacing)),
+        _ => 0,
+    };
+    Some(ObjectLine { spacing, before: format.space_before, after: format.space_after, margin_top: hu(i64::from(margins.0)), margin_bottom: hu(i64::from(margins.1)) })
 }
 
 /// The inline atoms of a native paragraph in control order, as (native character position, control index). The position is
@@ -147,13 +172,28 @@ pub fn para_margin_emu(stored: i32) -> (i64, bool) {
     if stored % 2 == 0 { (hu(i64::from(stored / 2)), true) } else { (hu(i64::from((stored - 1) / 2) * 1000), false) }
 }
 
+pub(crate) fn picture_mime(extension: &str) -> &'static str {
+    match extension.to_ascii_lowercase().as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "bmp" => "image/bmp",
+        "gif" => "image/gif",
+        "wmf" => "image/wmf",
+        "emf" => "image/emf",
+        _ => "application/octet-stream",
+    }
+}
+
 pub fn color_hex(c: u32) -> String { format!("#{:02X}{:02X}{:02X}", c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF) }
 
 /// Paragraph format the projection shows for paragraph shape `id` when its largest run is
 /// `max_size` EMU (percent line spacing scales with it).
 pub fn paragraph_format_of(doc: &Document, id: u16, max_size: i64) -> ParagraphFormat {
-    let Some(ps) = doc.doc_info.para_shapes.get(id as usize) else { return ParagraphFormat::default() };
-    let align = match alignment_code(&ps.alignment) { 1 => "left", 2 => "right", 3 => "center", _ => "justify" }.to_string();
+    doc.doc_info.para_shapes.get(id as usize).map(|ps| shape_format(doc, ps, max_size)).unwrap_or_default()
+}
+
+pub fn shape_format(doc: &Document, ps: &rhwp::model::style::ParaShape, max_size: i64) -> ParagraphFormat {
+    let align = match alignment_code(&ps.alignment) { 1 => "left", 2 => "right", 3 => "center", 4 => "distribute", _ => "justify" }.to_string();
     let (before, _) = para_margin_emu(ps.spacing_before);
     let (after, _) = para_margin_emu(ps.spacing_after);
     let (indent, _) = para_margin_emu(ps.indent);
@@ -166,19 +206,46 @@ pub fn paragraph_format_of(doc: &Document, id: u16, max_size: i64) -> ParagraphF
         LineSpacingType::Minimum => hu(i64::from(ps.line_spacing) / 2).max(max_size),
     };
     let line_spacing_percent = matches!(ps.line_spacing_type, LineSpacingType::Percent).then(|| model_percent(i64::from(ps.line_spacing))).flatten();
-    ParagraphFormat { align, space_before: before.max(0), space_after: after.max(0), line_spacing, indent, line_spacing_percent, ..Default::default() }
+    ParagraphFormat { align, left_indent: para_margin_emu(ps.margin_left).0, right_indent: para_margin_emu(ps.margin_right).0,
+        space_before: before.max(0), space_after: after.max(0), line_spacing, indent, line_spacing_percent, list: crate::lists::model(doc, ps), ..Default::default() }
 }
 
 /// Style the projection gives every HWP table (borders and fills are not modelled).
 pub fn table_style() -> Style { Style { stroke: "#000000".into(), stroke_width: 4_320, fill: "none".into(), ..Style::default() } }
+
+/// The name of paragraph style `id`.
+pub fn paragraph_style_name(doc: &Document, id: u8) -> Option<&str> {
+    doc.doc_info.styles.get(usize::from(id)).filter(|s| s.style_type == 0 && !s.local_name.is_empty()).map(|s| s.local_name.as_str())
+}
+
+/// The paragraph styles of the document in STYLE record order, as `flow.styles` lists them. The id and the display name are the
+/// name Hangul shows (the Korean name, else the English one), which is also the name a paragraph style change takes. The HWP
+/// STYLE record has no quick, hidden or built-in flag, so those are false.
+pub fn paragraph_styles(doc: &Document) -> Vec<designllm_contracts::FlowStyleInfo> {
+    doc.doc_info
+        .styles
+        .iter()
+        .filter(|s| s.style_type == 0)
+        .filter_map(|s| {
+            let name = if s.local_name.is_empty() { s.english_name.as_str() } else { s.local_name.as_str() };
+            (!name.is_empty()).then(|| designllm_contracts::FlowStyleInfo {
+                id: name.to_string(),
+                kind: designllm_contracts::FlowStyleKind::Paragraph,
+                display_name: Some(name.to_string()),
+                quick: false,
+                hidden: false,
+                builtin: false,
+            })
+        })
+        .collect()
+}
 
 pub fn char_style(doc: &Document, id: u32) -> Style {
     let mut style = Style::default();
     if let Some(cs) = doc.doc_info.char_shapes.get(id as usize) {
         let face = doc.doc_info.font_faces.first().and_then(|f| f.get(cs.font_ids[0] as usize)).map(|f| f.name.clone()).unwrap_or_default();
         if !face.trim().is_empty() { style.font_family = face; }
-        let rel = if cs.relative_sizes[0] == 0 { 100 } else { i64::from(cs.relative_sizes[0]) };
-        style.font_size = hu(i64::from(cs.base_size) * rel / 100).max(1);
+        style.font_size = hu(i64::from(cs.base_size)).max(1);
         style.color = color_hex(cs.text_color);
         style.bold = cs.bold;
         style.italic = cs.italic;
@@ -190,27 +257,18 @@ pub fn char_style(doc: &Document, id: u32) -> Style {
     style
 }
 
-/// The language class (0 Hangul, 1 Latin and other, 2 Hanja) of a run's text: the first of Hangul, Hanja and Latin that
-/// the text holds. Character spacing (자간) is kept per class (`CharShape::spacings`).
-pub fn language_class(text: &str) -> usize {
-    if text.chars().any(|c| matches!(c, '가'..='힣' | 'ᄀ'..='ᇿ' | 'ㄱ'..='ㆎ')) {
-        0
-    } else if text.chars().any(|c| matches!(c, '一'..='鿿')) {
-        2
-    } else {
-        1
-    }
-}
-
-/// [`char_style`] of a run with `text`, with its character spacing of the run's language class as a letter spacing
-/// (`Style::letter_spacing`, a percent of the font size).
+/// [`char_style`] of a run with `text`, with its character spacing (자간) of the run's language class as a letter spacing
+/// (`Style::letter_spacing`). The rule is `designllm_flow::character_spacing`, which the HWPX reader shares.
 pub fn char_style_for(doc: &Document, id: u32, text: &str) -> Style {
     let mut style = char_style(doc, id);
     if let Some(cs) = doc.doc_info.char_shapes.get(id as usize) {
-        let spacing = i64::from(cs.spacings[language_class(text)]);
-        if spacing != 0 && style.font_size > 0 {
-            style.letter_spacing = Some(style.font_size * spacing / 100);
-        }
+        style.char_scale_x_milli = character_spacing::uniform_scale(cs.ratios.map(i64::from));
+        style.char_rel_size_percent = character_spacing::uniform_rel_size(cs.relative_sizes.map(i64::from));
+        style.char_offset_percent = character_spacing::uniform_offset(cs.char_offsets.map(i64::from));
+        let spacings = cs.spacings.map(i64::from);
+        style.letter_spacing = character_spacing::letter_spacing(style.font_size, &spacings, text);
+        // Drawn per grapheme by its own class (`render::shape`); the run value above stays as the stored one.
+        style.shaping = character_spacing::drawn_shaping(&spacings).or(style.shaping);
     }
     style
 }
@@ -223,7 +281,7 @@ struct Builder<'a> {
     seen: BTreeSet<(String, String)>,
     assets: Assets<'a>,
     /// Bounds the image bytes that the projection inflates (`bin_data`).
-    budget: crate::bin_data::Budget,
+    budget: crate::bin_data::Budget<'a>,
     asset_count: usize,
     fresh: bool,
     /// The section being projected has no multi-column definition (see [`project`]).
@@ -252,15 +310,22 @@ impl<'a> Builder<'a> {
     }
 
     fn page_setup(&mut self, s: usize) -> PageSetup {
-        let pd = &self.doc.sections[s].section_def.page_def;
+        let def = &self.doc.sections[s].section_def;
+        let pd = &def.page_def;
         let (w, h) = if pd.landscape { (pd.height, pd.width) } else { (pd.width, pd.height) };
-        let setup = PageSetup { section_break: Default::default(), columns: Default::default(), 
+        let mut setup = PageSetup {
+            hide_first_header: def.hide_header,
+            hide_first_footer: def.hide_footer,
             size: Size { width: hu(i64::from(w)), height: hu(i64::from(h)) },
             margin_left: hu(i64::from(pd.margin_left) + i64::from(pd.margin_gutter)),
             margin_right: hu(i64::from(pd.margin_right)),
             margin_top: hu(i64::from(pd.margin_header) + i64::from(pd.margin_top)),
             margin_bottom: hu(i64::from(pd.margin_footer) + i64::from(pd.margin_bottom)),
+            ..Default::default()
         };
+        if let Some(def) = self.doc.sections[s].paragraphs.first().and_then(|p| p.controls.iter().rev().find_map(|c| match c { Control::ColumnDef(d) => Some(d), _ => None })) {
+            setup.columns = crate::columns::setup(def, setup.size.width - setup.margin_left - setup.margin_right);
+        }
         if pd.margin_gutter != 0 { self.diag("hwp_gutter_merged", "The binding gutter is shown as part of the left margin", None, false); }
         setup
     }
@@ -273,14 +338,22 @@ impl<'a> Builder<'a> {
         let page_break_before = (p.column_type == ColumnBreakType::Page || column_break) && !p.page_break_synthesized;
         let Some(ps) = self.doc.doc_info.para_shapes.get(p.para_shape_id as usize) else { return ParagraphFormat { page_break_before, ..ParagraphFormat::default() } };
         let (b_ok, a_ok, i_ok) = (ps.spacing_before % 2 == 0, ps.spacing_after % 2 == 0, ps.indent % 2 == 0);
-        if !(b_ok && a_ok && i_ok) { self.diag("hwp_char_unit_spacing", "Paragraph spacing given in character units is approximated", Some(pid), false); }
-        if ps.margin_right != 0 { self.diag("hwp_paragraph_margin_not_rendered", "Paragraph right margins are preserved but not shown", Some(pid), false); }
+        if !(b_ok && a_ok && i_ok && ps.margin_left % 2 == 0 && ps.margin_right % 2 == 0) { self.diag("hwp_char_unit_spacing", "Paragraph spacing given in character units is approximated", Some(pid), false); }
+        let page_break_before = page_break_before || ps.attr1 & (1 << 19) != 0;
         if matches!(ps.line_spacing_type, LineSpacingType::SpaceOnly) { self.diag("hwp_line_spacing_approximated", "Line spacing 'space only' is approximated", Some(pid), false); }
         if matches!(ps.line_spacing_type, LineSpacingType::Minimum) { self.diag("hwp_line_spacing_approximated", "Line spacing 'minimum' is approximated", Some(pid), false); }
         ParagraphFormat { page_break_before, ..paragraph_format_of(self.doc, p.para_shape_id, max_size) }
     }
 
     /// Blocks of one native paragraph at `path` (top level: [s, p]).
+    /// Reports the object `id`, which is no table or picture, when it is not drawn as Hangul draws it.
+    fn shape_loss(&mut self, control: &Control, id: &Id) {
+        if !matches!(control, Control::Shape(shape) if crate::drawings::drawn_whole(self.doc, shape)) {
+            // The message names the object: diagnostics with the same code and message are reported once.
+            self.diag(page_losses::OBJECT_NOT_RENDERED, format!("{} {id} is preserved and shown only as a placeholder", label(control)), Some(id), true);
+        }
+    }
+
     fn paragraph_blocks(&mut self, p: &RParagraph, path: &[usize]) -> DltResult<Vec<FlowBlock>> {
         let pid = self.id(LocKind::Paragraph, path);
         let chars: Vec<char> = p.text.chars().collect();
@@ -303,13 +376,23 @@ impl<'a> Builder<'a> {
                     }
                 }
                 Role::Hidden => match c {
-                    Control::Header(_) | Control::Footer(_) => self.diag("hwp_header_footer_not_rendered", "Headers and footers are preserved but not shown", None, true),
+                    Control::Header(_) | Control::Footer(_) => {
+                        let paragraphs = match c { Control::Header(header) => &header.paragraphs, Control::Footer(footer) => &footer.paragraphs, _ => continue };
+                        if !crate::stories::drawn_whole(paragraphs, None) {
+                            self.diag("hwp_header_footer_not_rendered", "A header or footer holds an object that is preserved but not shown", None, true);
+                        }
+                    }
                     Control::HiddenComment(_) => self.diag("hwp_hidden_comment_preserved", "Hidden comments are preserved but not shown", None, false),
                     _ => {}
                 },
             }
-            if matches!(c, Control::Footnote(_) | Control::Endnote(_)) {
-                self.diag("hwp_note_not_rendered", "Footnote/endnote text is preserved but not shown", None, true);
+            let whole = match c {
+                Control::Footnote(note) => crate::stories::drawn_whole(&note.paragraphs, Some(NoteKind::Foot)),
+                Control::Endnote(note) => crate::stories::drawn_whole(&note.paragraphs, Some(NoteKind::End)),
+                _ => true,
+            };
+            if !whole {
+                self.diag("hwp_note_not_rendered", "A footnote or endnote holds an object or a page number that is preserved but not shown", None, true);
             }
         }
         // Runs: character-shape segments split at atom positions.
@@ -342,6 +425,7 @@ impl<'a> Builder<'a> {
                 let mut apath = path.to_vec();
                 apath.push(k);
                 let aid = self.id(LocKind::Atom, &apath);
+                if let Some(control @ Control::Shape(_)) = p.controls.get(k) { self.shape_loss(control, &aid); }
                 let st = char_style(self.doc, style_at(i.min(n.saturating_sub(1))));
                 runs.push(TextRun { style: st, protected: true, ..TextRun::new(aid, String::new()) });
                 atom_iter.next();
@@ -370,7 +454,9 @@ impl<'a> Builder<'a> {
         let format = self.paragraph_format(p, max_size, &pid);
         let starts_page = format.page_break_before;
         let has_text_or_atoms = n > 0 || !atoms.is_empty();
-        let object_only = !has_text_or_atoms && !after.is_empty();
+        // The line of a paragraph that only holds floating shapes stays: the layout places the shapes from it.
+        let floating_shapes = p.controls.iter().filter(|c| role(c) == Role::Block).all(|c| matches!(c, Control::Shape(_)));
+        let object_only = !has_text_or_atoms && !after.is_empty() && !floating_shapes;
         if object_only {
             // A lone inline (treat-as-character) picture is placed by the paragraph alignment.
             let blocks: Vec<&Control> = p.controls.iter().filter(|c| role(c) == Role::Block).collect();
@@ -384,11 +470,10 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         if object_only && !starts_page {
             // Object-only paragraph: the anchor paragraph has no visible text. `before` is empty without text.
-            self.ids.by_id.remove(&pid);
-            self.ids.rebuild();
+            self.ids.remove(&pid);
             out.append(&mut before);
         } else {
-            let paragraph = FlowBlock::Paragraph(Paragraph { id: pid, runs, style_ref: None, format });
+            let paragraph = FlowBlock::Paragraph(Paragraph { id: pid, runs, style_ref: paragraph_style_name(self.doc, p.style_id).map(str::to_owned), format });
             if starts_page {
                 // The break is carried by the paragraph, so the objects in front of its text follow it onto its page.
                 out.push(paragraph);
@@ -407,26 +492,10 @@ impl<'a> Builder<'a> {
             Control::Table(t) => {
                 let tid = self.id(LocKind::Table, cpath);
                 let cols = t.col_count.max(1) as usize;
-                let mut widths: Vec<Option<i64>> = vec![None; cols];
-                let mut irregular = false;
-                for cell in &t.cells {
-                    if cell.col_span == 1 && (cell.col as usize) < cols {
-                        let w = hu(i64::from(cell.width));
-                        match widths[cell.col as usize] { None => widths[cell.col as usize] = Some(w), Some(x) if x != w => irregular = true, _ => {} }
-                    }
-                }
-                // Columns only covered by spanning cells share the remaining span width.
-                for cell in &t.cells {
-                    let (c0, span) = (cell.col as usize, cell.col_span.max(1) as usize);
-                    if span > 1 && c0 + span <= cols {
-                        let known: i64 = (c0..c0 + span).filter_map(|k| widths[k]).sum();
-                        let unknown: Vec<usize> = (c0..c0 + span).filter(|k| widths[*k].is_none()).collect();
-                        if !unknown.is_empty() {
-                            let rest = (hu(i64::from(cell.width)) - known).max(unknown.len() as i64);
-                            for (j, k) in unknown.iter().enumerate() { widths[*k] = Some(rest / unknown.len() as i64 + if j == 0 { rest % unknown.len() as i64 } else { 0 }); }
-                        }
-                    }
-                }
+                let spans: Vec<(usize, usize, i64)> = t.cells.iter().map(|cell| (usize::from(cell.col), usize::from(cell.col_span), hu(i64::from(cell.width)))).collect();
+                // A column whose cells are all merged gets its width from them (docs/office/hangul-table-model.md).
+                let widths = crate::table_grid::line_sizes(cols, &spans);
+                let irregular = spans.iter().any(|&(col, lines, width)| lines == 1 && widths.get(col).copied().flatten().is_some_and(|w| w != width));
                 let column_widths: Vec<i64> = widths.iter().map(|w| w.unwrap_or(10 * EMU_PER_MM).max(1)).collect();
                 if irregular { self.diag("hwp_table_irregular_widths", "A table with different cell widths in one column is shown on a regular grid", Some(&tid), false); }
                 let mut cells: Vec<(usize, &rhwp::model::table::Cell)> = t.cells.iter().enumerate().collect();
@@ -443,14 +512,15 @@ impl<'a> Builder<'a> {
                         blocks.extend(self.paragraph_blocks(cp, &ppath)?);
                     }
                     let row = (cell.row as usize).min(rows.len() - 1);
-                    // The contract's cell fields: the background, the vertical alignment and the cell's own margins (each side set).
+                    // The contract's cell fields: the background, the vertical alignment and the margins it uses (each side set): its
+                    // own when it has them (안 여백 지정), else the table's.
                     let fill = cell_fill(self.doc, cell.border_fill_id);
                     let vertical_align = match cell.vertical_align {
                         rhwp::model::table::VerticalAlign::Top => None,
                         rhwp::model::table::VerticalAlign::Center => Some("center".to_string()),
                         rhwp::model::table::VerticalAlign::Bottom => Some("bottom".to_string()),
                     };
-                    let margin = &cell.padding;
+                    let margin = if cell.apply_inner_margin { &cell.padding } else { &t.padding };
                     let padding = CellPadding {
                         top: Some(hu(i64::from(margin.top))), right: Some(hu(i64::from(margin.right))),
                         bottom: Some(hu(i64::from(margin.bottom))), left: Some(hu(i64::from(margin.left))),
@@ -465,8 +535,7 @@ impl<'a> Builder<'a> {
                 let content = crate::bin_data::picture_content(self.doc, pic.image_attr.bin_data_id);
                 let asset = match content {
                     Some(b) => {
-                        let ext = b.extension.to_ascii_lowercase();
-                        let mime = match ext.as_str() { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "bmp" => "image/bmp", "gif" => "image/gif", "wmf" => "image/wmf", "emf" => "image/emf", _ => "application/octet-stream" };
+                        let mime = picture_mime(&b.extension);
                         let (store, memo) = match &self.assets { Assets::Store(store) => (Some(*store), None), Assets::Session(store, memo) => (Some(*store), Some(*memo)), Assets::HashOnly => (None, None) };
                         self.budget.asset(b, mime, store, memo)?
                     }
@@ -493,14 +562,13 @@ impl<'a> Builder<'a> {
             }
             other => {
                 let oid = self.id(LocKind::Opaque, cpath);
-                // The message names the object: diagnostics with the same code and message are reported once.
-                self.diag(page_losses::OBJECT_NOT_RENDERED, format!("{} {oid} is preserved and shown only as a placeholder", label(other)), Some(&oid), true);
+                self.shape_loss(other, &oid);
                 Ok(FlowBlock::Opaque { id: oid, label: label(other).into() })
             }
         }
     }
 
-    /// Page content of section `s` that visual output does not draw: a page number position, the line or the fill of a
+    /// Page content of section `s` that visual output does not draw: the line or the fill of a
     /// page border fill, and master pages. One blocking loss for each, on section `sid`; the message names the section,
     /// because diagnostics with the same code and message are reported once. The export keeps them for every page
     /// selection (`page_losses::WHOLE_DOCUMENT_LOSSES`).
@@ -515,9 +583,7 @@ impl<'a> Builder<'a> {
             line |= fill.borders.iter().any(|b| b.line_type != BorderLineType::None);
             paint |= paints(&fill.fill);
         }
-        let numbered = section.paragraphs.iter().flat_map(|p| p.controls.iter()).any(|c| matches!(c, Control::PageNumberPos(n) if n.position != 0));
         let losses = [
-            (numbered, page_losses::PAGE_NUMBER_NOT_RENDERED, "a page number"),
             (line && !def.hide_border, page_losses::PAGE_BORDER_NOT_RENDERED, "a page border"),
             (paint && !def.hide_fill, page_losses::PAGE_BACKGROUND_NOT_RENDERED, "a page background"),
             (!def.master_pages.is_empty() && !def.hide_master_page, page_losses::MASTER_PAGE_NOT_RENDERED, "master pages"),
@@ -561,6 +627,24 @@ pub fn project(doc: &Document, prev: Option<&IdMap>, fresh: bool, assets: Assets
     }
     b.diag("hwp_language_fonts_approximated", "Each run uses its Hangul font for all scripts", None, false);
     Ok(Projection { document: FlowDocument { sections, styles: BTreeMap::new() }, ids: b.ids, diagnostics: b.diags, asset_count: b.asset_count })
+}
+
+/// The blocks of the text `paragraphs` of a header, a footer or a note, whose control is at `path`, and their ids. The path of a
+/// paragraph is the control's path and its index. What the layout does not draw of it is reported by [`project`].
+pub(crate) fn project_story(doc: &Document, paragraphs: &[RParagraph], path: &[usize], note: Option<&str>, assets: Assets<'_>) -> DltResult<(Vec<FlowBlock>, IdMap)> {
+    // A note follows its atom when earlier controls or paragraphs are inserted.
+    let mut names = IdMap::default();
+    if let Some(atom) = note {
+        for index in 0..paragraphs.len() {
+            names.insert(format!("hwp-note:{atom}:{index}"), NodeLoc { kind: LocKind::Paragraph, path: [path, &[index]].concat() });
+        }
+    }
+    let mut b = Builder { doc, prev: Some(&names), ids: IdMap::default(), diags: Vec::new(), seen: BTreeSet::new(), assets, budget: crate::bin_data::Budget::new(), asset_count: 0, fresh: true, single_column: true };
+    let mut blocks = Vec::new();
+    for (index, paragraph) in paragraphs.iter().enumerate() {
+        blocks.extend(b.paragraph_blocks(paragraph, &[path, &[index]].concat())?);
+    }
+    Ok((blocks, b.ids))
 }
 
 #[cfg(test)]

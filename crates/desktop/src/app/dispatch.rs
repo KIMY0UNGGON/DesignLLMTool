@@ -10,7 +10,7 @@ use designllm_contracts::{
     Operation, PaddingSide, Page, Rect as ModelRect, Selection, Shadow, Size, Style, StyleField, StylePatch, Support, TokenMode,
     TokenRef, TokenSource, TokenValues, EMU_PER_PT,
 };
-use eframe::egui::{Context, Pos2, Rect};
+use eframe::egui::{self, Context, Pos2, Rect};
 use serde_json::{json, Value};
 
 use super::{board::{LeftTab, RightTab}, properties::TokenChangeBaseline, DesktopApp, FigureForm, PendingAction};
@@ -171,6 +171,9 @@ fn style_copy_patch(style: &Style) -> StylePatch {
         gradient: style.gradient.clone(),
         line_height_milli: style.line_height_milli,
         letter_spacing: style.letter_spacing,
+        char_scale_x_milli: None,
+        char_rel_size_percent: None,
+        char_offset_percent: None,
         vertical_align: style.vertical_align,
         font_weight: style.font_weight,
         stroke_dash: style.stroke_dash,
@@ -275,7 +278,11 @@ impl DesktopApp {
     /// Runs a command from the UI. A refusal (bad arguments, the engine's answer) is shown.
     pub(super) fn invoke_ui(&mut self, id: &str, args: Value) {
         if let Err(message) = self.invoke(id, args) {
-            self.set_error(message);
+            if let Some(spec) = commands::find(id).filter(|_| message.starts_with(id)) {
+                self.set_error(format!("{} · {}", crate::i18n::tr(spec.label), crate::i18n::tr("입력한 값과 필수 항목을 확인하세요")));
+            } else {
+                self.set_error(message);
+            }
         }
     }
 
@@ -351,6 +358,9 @@ impl DesktopApp {
     /// Keyboard shortcuts of the registry. A bare letter does nothing while a text field has the
     /// keyboard, so that typing never triggers a tool.
     pub(super) fn handle_shortcuts(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.text_adapter.clipboard_blocked) {
+            self.notices.warning(crate::i18n::tr("글자 조합을 마친 뒤 다시 붙여넣거나 잘라내세요").into_owned(), std::time::Instant::now());
+        }
         // The text a DOCX 복사 or 잘라내기 took goes to the system clipboard (commands run without the frame's context).
         if let Some(text) = self.doc_clipboard_out.take() {
             ctx.copy_text(text);
@@ -360,10 +370,27 @@ impl DesktopApp {
         if self.host_lost() || self.key_dialog_open() {
             return;
         }
+        if self.doc_painter.is_some() && !self.text_adapter.is_ime_active()
+            && ctx.input_mut(|i| commands::consume_exact(i, &egui::KeyboardShortcut::new(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            self.doc_painter = None;
+        }
         // F2 opens the selected table's or text's text before `edit.rename` sees it (68 item 11).
         self.take_f2_for_text_edit(ctx);
         self.handle_nudge_keys(ctx);
         let typing = ctx.wants_keyboard_input();
+        if !typing && self.screen_is_editor() && self.command_enabled_for_current_kind("props.align") {
+            for (command, argument, items) in [
+                ("props.align", "edge", super::selection::ALIGN_KEYS),
+                ("props.distribute", "axis", super::selection::DISTRIBUTE_KEYS),
+            ] {
+                for &(_, _, value, binding) in items {
+                    if commands::parse_shortcut(binding).is_some_and(|key| ctx.input_mut(|i| commands::consume_exact(i, &key))) {
+                        self.invoke_ui(command, json!({(argument): value}));
+                    }
+                }
+            }
+        }
         for spec in COMMANDS {
             if spec.id == "select.clear" && self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
                 continue;
@@ -380,10 +407,17 @@ impl DesktopApp {
             let Some(shortcut) = commands::keyboard_shortcut(spec) else {
                 continue;
             };
+            if spec.id == "props.align" || (typing && matches!(spec.id, "edit.rename" | "props.text_style")) { continue; }
             if typing && commands::is_bare_key(spec) {
                 continue;
             }
-            if typing && matches!(spec.id, "edit.copy" | "edit.paste" | "edit.copy_properties" | "edit.paste_properties") {
+            if spec.id == "ai.request" && !ctx.data(|d| d.get_temp::<egui::Id>("ai-composer".into())).is_some_and(|id| ctx.memory(|m| m.has_focus(id))) {
+                continue;
+            }
+            if typing && spec.id == "edit.select_all" && !ctx.memory(|m| m.has_focus(self.text_editor_id)) {
+                continue;
+            }
+            if typing && matches!(spec.id, "edit.undo" | "edit.redo" | "edit.copy" | "edit.paste" | "edit.copy_properties" | "edit.paste_properties") {
                 continue;
             }
             // Esc confirms the open board memo or title editor (`draw_editing_memo`), so it does not clear the selection.
@@ -409,16 +443,41 @@ impl DesktopApp {
             if !self.shortcut_applies(spec) {
                 continue;
             }
-            if ctx.input_mut(|input| input.consume_shortcut(&shortcut)) {
+            if ctx.input_mut(|input| commands::consume_exact(input, &shortcut)
+                || (spec.id == "view.zoom_in" && commands::consume_exact(input, &egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Plus)))) {
+                // egui drops text focus before shortcuts run. Esc in Find must leave the document selection alone.
+                if spec.id == "select.clear" && self.layer_find_open
+                    && ctx.data(|d| d.get_temp::<egui::Id>("layer-find-field".into())).is_some_and(|id| ctx.memory(|m| m.had_focus_last_frame(id)))
+                {
+                    self.close_layer_find();
+                    continue;
+                }
                 // Ctrl+E opens the export menu: the format, the scope and the place are chosen there.
                 if spec.id == "file.export" {
                     self.open_export_menu();
+                    continue;
+                }
+                if matches!(spec.id, "edit.undo" | "edit.redo") {
+                    self.ui_history(ctx, spec.id == "edit.redo");
+                    continue;
+                }
+                if spec.id == "edit.rename" {
+                    self.rename_selected_layer();
                     continue;
                 }
                 let args = self.default_args(spec.id);
                 self.invoke_ui(spec.id, args);
             }
         }
+    }
+
+    /// Opens the search field over the left panel's tree and puts the focus on it.
+    fn open_find_panel(&mut self) {
+        let view = self.view();
+        view.left_tab = LeftTab::Layers;
+        view.left_open = true;
+        self.layer_find_open = true;
+        self.layer_find_focus = true;
     }
 
     /// Whether a shortcut means something on the current screen.
@@ -433,6 +492,11 @@ impl DesktopApp {
     /// Arguments that a shortcut supplies from the current state.
     fn default_args(&self, id: &str) -> Value {
         match id {
+            "props.text_style" => {
+                let bold = self.selected_nodes.iter().all(|id| self.artifact.as_ref()
+                    .and_then(|a| super::doc_tree::find_node(a, id)).is_some_and(|node| node.style.bold));
+                json!({ "bold": !bold })
+            }
             "ai.request" => json!({ "prompt": self.ai_prompt }),
             "home.create" => json!({ "tile": self.home.tile, "prompt": self.home.prompt }),
             _ => json!({}),
@@ -810,12 +874,14 @@ impl DesktopApp {
         match id {
             // Screens and navigation.
             "nav.home" => {
+                if self.guard_file_leave(super::close_guard::FileLeave::Home(false)) { return Ok(()); }
                 self.close_document_preview();
                 self.cancel_canvas_image_replacement();
                 self.screen = super::Screen::Home;
                 Ok(())
             }
             "nav.new" => {
+                if self.guard_file_leave(super::close_guard::FileLeave::Home(true)) { return Ok(()); }
                 self.close_document_preview();
                 self.cancel_canvas_image_replacement();
                 self.screen = super::Screen::Home;
@@ -901,8 +967,8 @@ impl DesktopApp {
                     return Err("웹 코드에는 삽입 탭이 없습니다".into());
                 }
                 let word = self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Docx);
-                if tab == super::ribbon::Tab::PageLayout && !word && !self.active.as_ref().is_some_and(|a| a.kind.is_workbook()) {
-                    return Err("통합 문서와 Word 문서에만 레이아웃 탭이 있습니다".into());
+                if tab == super::ribbon::Tab::PageLayout && !self.active.as_ref().is_some_and(|a| tab.offered(a.kind)) {
+                    return Err("통합 문서, Word 문서, 한글 문서에만 레이아웃 탭이 있습니다".into());
                 }
                 if matches!(tab, super::ribbon::Tab::Design | super::ribbon::Tab::References) && !word {
                     return Err("Word 문서에만 디자인 탭과 참조 탭이 있습니다".into());
@@ -926,6 +992,7 @@ impl DesktopApp {
                 self.view().left_open = !open;
                 Ok(())
             }
+            "nav.toggle_right" if !self.screen_is_editor() && self.live.enabled => self.live.toggle(),
             "nav.toggle_right" => {
                 let open = self.view_ref().right_open;
                 self.view().right_open = !open;
@@ -981,11 +1048,7 @@ impl DesktopApp {
                 Ok(())
             }
             "layer.find" => {
-                let view = self.view();
-                view.left_tab = LeftTab::Layers;
-                view.left_open = true;
-                self.layer_find_open = true;
-                self.layer_find_focus = true;
+                self.open_find_panel();
                 if let Some(query) = text(args, "text") {
                     self.layer_find_query = query.to_owned();
                 }
@@ -1058,7 +1121,7 @@ impl DesktopApp {
                 Ok(())
             }
             "view.play" => self.play_canvas(),
-            "web.refresh" => Err(format!("{}: 이 빌드에서 아직 지원하지 않습니다", spec.label)),
+            "web.refresh" => self.refresh_web_board(),
             // Selection.
             "select.node" => {
                 let node_id = text(args, "node_id").unwrap_or_default().to_owned();
@@ -1090,6 +1153,12 @@ impl DesktopApp {
             // History.
             "edit.undo" => self.history(false),
             "edit.redo" => self.history(true),
+            // 찾기 in Word, HWP and HWPX is the search of the left panel (Ctrl+F), with its results and next and previous match.
+            // The slides editor searches layers there, so its text search is the popover's.
+            "edit.find" if self.active.as_ref().is_some_and(|a| super::story::story_kind(a.kind)) => {
+                self.open_find_panel();
+                Ok(())
+            }
             // Find and replace: the popover opens on the field the command names.
             "edit.find" => {
                 self.find_replace_focus = Some(super::replace_all::FindField::Find);
@@ -1660,6 +1729,8 @@ impl DesktopApp {
             "file.save_as" => {
                 let artifact = self.active.as_ref().ok_or("작업물이 열려 있지 않습니다")?;
                 if let Some(path) = crate::dialogs::save_document(self.parent_hwnd, artifact.title.clone(), artifact.kind) {
+                    // A late lookup for a previous Save must not redirect Save As back to the old file.
+                    self.pending.retain(|_, p| !matches!(&p.action, PendingAction::NativeSaveTarget { artifact_id, .. } if artifact_id == &artifact.id));
                     if self.home.project_folder.is_some() {
                         return self.save_active_to(&json!({ "target_path": path }));
                     }
@@ -1751,7 +1822,7 @@ impl DesktopApp {
             }
             "home.attach" => {
                 if let Some(path) = text(args, "path") {
-                    self.home.attachments.push(path.to_owned());
+                    if !self.home.attachments.iter().any(|p| p == path) { self.home.attachments.push(path.to_owned()); }
                 }
                 Ok(())
             }
@@ -1844,7 +1915,7 @@ impl DesktopApp {
                 let kind = match text(args, "kind") {
                     Some(kind) => serde_json::from_value(json!(kind)).map_err(|_| format!("unknown template kind {kind}"))?,
                     None => self.home.feeds.templates.iter().find(|info| info.id == template).map(|info| info.kind)
-                        .or_else(|| (template == "webgl_animation").then_some(ArtifactKind::WebCode))
+                        .or_else(|| matches!(template.as_str(), "webgl_animation" | "motion_showcase").then_some(ArtifactKind::WebCode))
                         .unwrap_or(ArtifactKind::Canvas),
                 };
                 let request = designllm_contracts::CreateArtifactRequest {

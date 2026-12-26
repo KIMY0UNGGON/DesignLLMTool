@@ -12,10 +12,9 @@ const HEX_MAX: i64 = 1_099_511_627_776;
 const HEX_MAX_HALF: i64 = 549_755_813_888;
 // Binary numbers are 10 bits and the most significant bit is the sign
 
-fn from_binary_to_decimal(value: f64) -> Result<i64, String> {
-    let value = format!("{value}");
+fn from_binary_to_decimal(value: &str) -> Result<i64, String> {
 
-    let result = match i64::from_str_radix(&value, 2) {
+    let result = match i64::from_str_radix(value, 2) {
         Ok(b) => b,
         Err(_) => {
             return Err("cannot parse into binary".to_string());
@@ -32,16 +31,29 @@ fn from_binary_to_decimal(value: f64) -> Result<i64, String> {
 }
 
 impl<'a> Model<'a> {
+    fn base_digits(&mut self, node: &Node, cell: CellReferenceIndex) -> Result<String, CalcResult> {
+        let result = self.evaluate_node_in_context(node, cell);
+        let result = match result {
+            CalcResult::Range { .. } => self.implicit_intersection_to_value(result, cell),
+            other => other,
+        };
+        if matches!(result, CalcResult::Boolean(_)) {
+            return Err(CalcResult::new_error(Error::VALUE, cell, "Expected digits".to_string()));
+        }
+        let value = self.cast_to_string(result, cell)?;
+        Ok(if value.is_empty() { "0".to_string() } else { value })
+    }
+
     // BIN2DEC(number)
     pub(crate) fn fn_bin2dec(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number_no_bools(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        match from_binary_to_decimal(value) {
+        match from_binary_to_decimal(&value) {
             Ok(n) => CalcResult::Number(n as f64),
             Err(message) => CalcResult::new_error(Error::NUM, cell, message),
         }
@@ -52,11 +64,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number_no_bools(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -69,7 +81,7 @@ impl<'a> Model<'a> {
                 return CalcResult::new_error(Error::NUM, cell, "Not enough places".to_string());
             }
         }
-        let value = match from_binary_to_decimal(value) {
+        let value = match from_binary_to_decimal(&value) {
             Ok(n) => n,
             Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
         };
@@ -96,11 +108,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number_no_bools(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -108,7 +120,7 @@ impl<'a> Model<'a> {
         } else {
             None
         };
-        let value = match from_binary_to_decimal(value) {
+        let value = match from_binary_to_decimal(&value) {
             Ok(n) => n,
             Err(message) => return CalcResult::new_error(Error::NUM, cell, message),
         };
@@ -143,7 +155,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -182,7 +194,7 @@ impl<'a> Model<'a> {
             Ok(f) => f.trunc(),
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -221,7 +233,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -258,11 +270,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_string(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -298,12 +310,13 @@ impl<'a> Model<'a> {
         if !(-512..=511).contains(&value) {
             return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
         }
-        if value < 0 {
+        let negative = value < 0;
+        if negative {
             value += 1024;
         }
         let result = format!("{value:b}");
         if let Some(places) = places {
-            if places <= 0 || (value > 0 && places < result.len() as i32) {
+            if !negative && places < result.len() as i32 {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
             }
             let result = format!("{:0width$b}", value, width = places as usize);
@@ -317,7 +330,7 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_string(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(s) => s,
             Err(s) => return s,
         };
@@ -348,11 +361,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_string(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -382,18 +395,19 @@ impl<'a> Model<'a> {
             return CalcResult::new_error(Error::NUM, cell, "Negative value".to_string());
         }
 
-        if value > HEX_MAX_HALF {
+        if value >= HEX_MAX_HALF {
             value -= HEX_MAX;
         }
         if !(-OCT_MAX_HALF..=OCT_MAX_HALF - 1).contains(&value) {
             return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
         }
-        if value < 0 {
+        let negative = value < 0;
+        if negative {
             value += OCT_MAX;
         }
         let result = format!("{value:o}");
         if let Some(places) = places {
-            if places <= 0 || (value > 0 && places < result.len() as i32) {
+            if !negative && places < result.len() as i32 {
                 return CalcResult::new_error(Error::NUM, cell, "Out of bounds".to_string());
             }
             let result = format!("{:0width$o}", value, width = places as usize);
@@ -406,11 +420,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_string(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,
@@ -461,7 +475,7 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_string(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(s) => s,
             Err(s) => return s,
         };
@@ -489,11 +503,11 @@ impl<'a> Model<'a> {
         if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_string(&args[0], cell) {
+        let value = match self.base_digits(&args[0], cell) {
             Ok(s) => s,
             Err(s) => return s,
         };
-        let places = if args.len() == 2 {
+        let places = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => Some(f.trunc() as i32),
                 Err(s) => return s,

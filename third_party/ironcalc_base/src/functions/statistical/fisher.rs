@@ -1,6 +1,7 @@
 use statrs::distribution::{Continuous, ContinuousCDF, FisherSnedecor};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile::{f_point, large_f_cdf};
 use crate::functions::statistical::t_dist::sample_var;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
@@ -71,16 +72,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df1 = match self.get_number_no_bools(&args[1], cell) {
+        let df1 = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number_no_bools(&args[2], cell) {
+        let df2 = match self.get_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -113,7 +114,17 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if let Some((p, _, density)) = large_f_cdf(x, df1, df2) {
+            if cumulative {
+                p
+            } else {
+                density
+            }
+        } else if cumulative {
+            dist.cdf(x)
+        } else {
+            dist.pdf(x)
+        };
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -132,16 +143,16 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
-        let df1 = match self.get_number_no_bools(&args[1], cell) {
+        let df1 = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number_no_bools(&args[2], cell) {
+        let df2 = match self.get_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -173,7 +184,7 @@ impl<'a> Model<'a> {
         };
 
         // Right-tail probability: P(F > x) = 1 - CDF(x)
-        let result = 1.0 - dist.cdf(x);
+        let result = large_f_cdf(x, df1, df2).map_or_else(|| dist.sf(x), |(_, q, _)| q);
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
             return CalcResult::new_error(
@@ -192,15 +203,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number_no_bools(&args[0], cell) {
+        let p = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let df1 = match self.get_number_no_bools(&args[1], cell) {
+        let df1 = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number_no_bools(&args[2], cell) {
+        let df2 = match self.get_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -221,18 +232,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        let x = dist.inverse_cdf(p);
+        let x = f_point(p, df1, df2, false);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "Invalid result for F.INV".to_string());
         }
@@ -246,15 +246,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number_no_bools(&args[0], cell) {
+        let p = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let df1 = match self.get_number_no_bools(&args[1], cell) {
+        let df1 = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
-        let df2 = match self.get_number_no_bools(&args[2], cell) {
+        let df2 = match self.get_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -274,19 +274,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match FisherSnedecor::new(df1, df2) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for F distribution".to_string(),
-                )
-            }
-        };
-
-        // p is right-tail: p = P(F > x) = 1 - CDF(x)
-        let x = dist.inverse_cdf(1.0 - p);
+        let x = f_point(p, df1, df2, true);
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -319,6 +307,8 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(value) => vec![Some(value)],
+            error @ CalcResult::Error { .. } => return error,
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -344,6 +334,8 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(value) => vec![Some(value)],
+            error @ CalcResult::Error { .. } => return error,
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,

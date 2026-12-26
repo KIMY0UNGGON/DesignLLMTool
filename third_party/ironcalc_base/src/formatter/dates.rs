@@ -1,5 +1,4 @@
 use chrono::Datelike;
-use chrono::Days;
 use chrono::Duration;
 use chrono::Months;
 use chrono::NaiveDate;
@@ -11,8 +10,9 @@ use crate::constants::MINIMUM_DATE_SERIAL_NUMBER;
 pub const DATE_OUT_OF_RANGE_MESSAGE: &str = "Out of range parameters for date";
 
 #[inline]
-fn convert_to_serial_number(date: NaiveDate) -> i32 {
-    date.num_days_from_ce() - EXCEL_DATE_BASE
+pub(crate) fn convert_to_serial_number(date: NaiveDate) -> i32 {
+    let serial = date.num_days_from_ce() - EXCEL_DATE_BASE;
+    serial - i32::from(serial <= 60)
 }
 
 fn is_date_within_range(date: NaiveDate) -> bool {
@@ -20,8 +20,9 @@ fn is_date_within_range(date: NaiveDate) -> bool {
         && convert_to_serial_number(date) <= MAXIMUM_DATE_SERIAL_NUMBER
 }
 
-pub fn from_excel_date(days: i64) -> Result<NaiveDate, String> {
-    if days < MINIMUM_DATE_SERIAL_NUMBER as i64 {
+/// Weekdays advance continuously, including through the fictitious leap day.
+pub(crate) fn weekday_date(days: i64) -> Result<NaiveDate, String> {
+    if days < 0 {
         return Err(format!(
             "Excel date must be greater than {MINIMUM_DATE_SERIAL_NUMBER}"
         ));
@@ -34,6 +35,22 @@ pub fn from_excel_date(days: i64) -> Result<NaiveDate, String> {
     #[allow(clippy::expect_used)]
     let dt = NaiveDate::from_ymd_opt(1900, 1, 1).expect("problem with chrono::NaiveDate");
     Ok(dt + Duration::days(days - 2))
+}
+
+/// Gregorian date for calendar arithmetic. Use excel_serial_to_ymd for the two non-Gregorian dates.
+pub fn from_excel_date(days: i64) -> Result<NaiveDate, String> {
+    weekday_date(days + i64::from((0..60).contains(&days)))
+}
+
+pub(crate) fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
+    match serial {
+        0 => Some((1900, 1, 0)),
+        60 => Some((1900, 2, 29)),
+        _ => {
+            let date = from_excel_date(serial).ok()?;
+            Some((date.year(), date.month(), date.day()))
+        }
+    }
 }
 
 pub fn date_to_serial_number(day: u32, month: u32, year: i32) -> Result<i32, String> {
@@ -54,7 +71,7 @@ pub fn permissive_date_to_serial_number(day: i32, month: i32, year: i32) -> Resu
 
     // Special case for the minimum date
     if year == 1899 && month == 12 && day == 31 {
-        return Ok(MINIMUM_DATE_SERIAL_NUMBER);
+        return Ok(0);
     }
     let Some(mut date) = NaiveDate::from_ymd_opt(year, 1, 1) else {
         return Err(DATE_OUT_OF_RANGE_MESSAGE.to_string());
@@ -73,35 +90,23 @@ pub fn permissive_date_to_serial_number(day: i32, month: i32, year: i32) -> Resu
         return Err(DATE_OUT_OF_RANGE_MESSAGE.to_string());
     }
 
-    date = {
-        let month_diff = month - 1;
-        let abs_month = month_diff.unsigned_abs();
-        if month_diff <= 0 {
-            date = date - Months::new(abs_month);
-        } else {
-            date = date + Months::new(abs_month);
-        }
-        if !is_date_within_range(date) {
-            return Err(DATE_OUT_OF_RANGE_MESSAGE.to_string());
-        }
-        date
-    };
+    let month_diff = month.saturating_sub(1);
+    let months = Months::new(month_diff.unsigned_abs());
+    date = if month_diff < 0 {
+        date.checked_sub_months(months)
+    } else {
+        date.checked_add_months(months)
+    }
+    .filter(|date| is_date_within_range(*date))
+    .ok_or(DATE_OUT_OF_RANGE_MESSAGE)?;
 
-    date = {
-        let day_diff = day - 1;
-        let abs_day = day_diff.unsigned_abs() as u64;
-        if day_diff <= 0 {
-            date = date - Days::new(abs_day);
-        } else {
-            date = date + Days::new(abs_day);
-        }
-        if !is_date_within_range(date) {
-            return Err(DATE_OUT_OF_RANGE_MESSAGE.to_string());
-        }
-        date
-    };
-
-    Ok(convert_to_serial_number(date))
+    // DATE normalizes day overflow on the Excel timeline, including serials 0 and 60.
+    let serial = i64::from(convert_to_serial_number(date)) + i64::from(day) - 1;
+    if (0..=i64::from(MAXIMUM_DATE_SERIAL_NUMBER)).contains(&serial) {
+        Ok(serial as i32)
+    } else {
+        Err(DATE_OUT_OF_RANGE_MESSAGE.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -150,9 +155,9 @@ mod tests {
             permissive_date_to_serial_number(31, 12, 9999),
             Ok(MAXIMUM_DATE_SERIAL_NUMBER),
         );
-        assert_eq!(
-            permissive_date_to_serial_number(31, 12, 1899),
-            Ok(MINIMUM_DATE_SERIAL_NUMBER),
-        );
+        // Excel 16: DATE(1900,1,0) is serial zero, the day before the first calendar day.
+        assert_eq!(permissive_date_to_serial_number(31, 12, 1899), Ok(0));
+        assert_eq!(permissive_date_to_serial_number(0, 1, 1900), Ok(0));
+        assert_eq!(permissive_date_to_serial_number(1, 1, 1900), Ok(MINIMUM_DATE_SERIAL_NUMBER));
     }
 }

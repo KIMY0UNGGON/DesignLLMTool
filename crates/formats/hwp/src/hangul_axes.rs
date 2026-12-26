@@ -70,7 +70,7 @@ impl AssetStore for Mem {
     }
 }
 
-struct Product {
+pub(crate) struct Product {
     /// Inputs by spec: the cases share a few documents, and each input takes several verified saves.
     inputs: Mutex<BTreeMap<String, Vec<u8>>>,
     assets: Mem,
@@ -92,7 +92,7 @@ fn first_table(artifact: &designllm_contracts::Artifact) -> Option<String> {
 }
 
 impl Product {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = designllm_render::bundled_font_directory().unwrap();
         Product { inputs: Mutex::default(), assets: Mem::default(), renderer: Renderer::bundled_only(&dir).unwrap(), engine: HwpEngine::default() }
     }
@@ -101,13 +101,13 @@ impl Product {
         EngineContext { assets: &self.assets, renderer: &self.renderer }
     }
 
-    fn open(&self, bytes: &[u8]) -> DltResult<designllm_contracts::Artifact> {
+    pub(crate) fn open(&self, bytes: &[u8]) -> DltResult<designllm_contracts::Artifact> {
         let asset = self.assets.put(bytes, MIME_HWP)?;
         self.engine.open(&OpenInput { kind: ArtifactKind::Hwp, title: "Hangul axes".into(), asset }, &self.ctx())
     }
 
     /// Applies the operations, saves, and verifies the save; a blocking verification is a refusal too.
-    fn save(&self, artifact: &designllm_contracts::Artifact, ops: &[Operation]) -> Result<(designllm_contracts::Artifact, Vec<u8>), String> {
+    pub(crate) fn save(&self, artifact: &designllm_contracts::Artifact, ops: &[Operation]) -> Result<(designllm_contracts::Artifact, Vec<u8>), String> {
         let changed = self.engine.prepare_change(artifact, ops, &self.ctx()).map_err(|e| e.message)?.artifact;
         let saved = self.engine.encode_native(&changed, &self.ctx()).map_err(|e| e.message)?;
         let report = self.engine.verify_saved(&changed, &saved.bytes, &self.ctx()).map_err(|e| e.message)?;
@@ -176,8 +176,8 @@ fn table_edit(op: &Value) -> OfficeEdit {
     let n = |key: &str| op[key].as_u64().unwrap() as u32;
     match op["kind"].as_str().unwrap() {
         "merge" => OfficeEdit::Merge { row: n("row"), column: n("col"), row_span: n("rows"), column_span: n("cols") },
-        "split" => OfficeEdit::Split { row: n("row"), column: n("col") },
-        "insert_rows" => OfficeEdit::InsertRows { row: n("at"), count: n("count") },
+        "split" => OfficeEdit::Split { row: n("row"), column: n("col"), into: None },
+        "insert_rows" => OfficeEdit::InsertRows { row: n("at"), count: n("count"), above: false },
         "delete_rows" => OfficeEdit::DeleteRows { row: n("at"), count: n("count") },
         "insert_cols" => OfficeEdit::InsertColumns { column: n("at"), count: n("count") },
         "delete_cols" => OfficeEdit::DeleteColumns { column: n("at"), count: n("count") },

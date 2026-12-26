@@ -2309,6 +2309,17 @@ impl Function {
     }
 }
 
+fn regression_result(result: CalcResult, cell: CellReferenceIndex) -> CalcResult {
+    match result {
+        CalcResult::Error { origin, error, .. }
+            if origin != cell && matches!(error, Error::DIV | Error::NA | Error::NUM) =>
+        {
+            CalcResult::new_error(Error::VALUE, cell, "Non-numeric regression data".into())
+        }
+        other => other,
+    }
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn evaluate_function(
         &mut self,
@@ -2316,6 +2327,81 @@ impl<'a> Model<'a> {
         args: &[Node],
         cell: CellReferenceIndex,
     ) -> CalcResult {
+        use Function::*;
+        let prepared;
+        let args = match kind {
+            CovarCompat | CovarianceP | CovarianceS => {
+                prepared = match self.covariance_pairs(args, cell) {
+                    Ok(nodes) => nodes,
+                    Err(e) => return e,
+                };
+                &prepared[..]
+            }
+            Sumif | Sumifs | Averageif | Averageifs | Countif | Countifs | Minifs | Maxifs => {
+                prepared = match self.conditional_args(kind, args, cell) {
+                    Ok(nodes) => nodes,
+                    Err(e) => return e,
+                };
+                &prepared[..]
+            }
+            Count | Average | Averagea | MinA | MaxA | Median | Product | Sumsq | Npv | Skew
+            | SkewP | StDevP | StDevS | Stdev | StDevPCompat | Stdevpa | Stdeva | VarP | VarS
+            | VarCompat | VarPCompat | VarpA | VarA
+                if (*kind == Npv && args.len() >= 2)
+                    || args.iter().any(|arg| {
+                        matches!(
+                            arg,
+                            Node::ArrayKind(_)
+                                | Node::StringKind(_)
+                                | Node::BooleanKind(_)
+                                | Node::ReferenceKind { .. }
+                        )
+                    }) =>
+            {
+                prepared = match self.aggregate_args(kind, args, cell) {
+                    Ok(nodes) => nodes,
+                    Err(e) => return e,
+                };
+                &prepared[..]
+            }
+            Formulatext | Isformula | T if matches!(args, [Node::RangeKind { .. }]) => {
+                let r = match self.get_reference(&args[0], cell) {
+                    Ok(r) => r,
+                    Err(e) => return e,
+                };
+                prepared = vec![Node::ReferenceKind {
+                    sheet_name: None,
+                    sheet_index: r.left.sheet,
+                    absolute_row: true,
+                    absolute_column: true,
+                    row: r.left.row,
+                    column: r.left.column,
+                }];
+                &prepared[..]
+            }
+            Linest | Logest | Trend | Growth if (1..=4).contains(&args.len()) => {
+                prepared = match self.regression_args(kind, args, cell) {
+                    Ok(nodes) => nodes,
+                    Err(e) => return e,
+                };
+                &prepared[..]
+            }
+            Address if (3..=5).contains(&args.len()) => {
+                let mut nodes = args.to_vec();
+                if matches!(nodes[2], Node::EmptyArgKind) {
+                    nodes[2] = Node::NumberKind(1.0);
+                }
+                if matches!(nodes.get(3), Some(Node::EmptyArgKind)) {
+                    nodes[3] = Node::BooleanKind(true);
+                }
+                if matches!(nodes.get(4), Some(Node::EmptyArgKind)) {
+                    nodes.pop();
+                }
+                prepared = nodes;
+                &prepared[..]
+            }
+            _ => args,
+        };
         match kind {
             Function::And => self.fn_and(args, cell),
             Function::False => self.fn_false(args, cell),
@@ -2371,7 +2457,14 @@ impl<'a> Model<'a> {
             Function::Choose => self.fn_choose(args, cell),
             Function::Column => self.fn_column(args, cell),
             Function::Address => self.fn_address(args, cell),
-            Function::Areas => self.fn_areas(args, cell),
+            Function::Areas => match args {
+                [Node::NamedFunctionKind { name, args, .. }]
+                    if matches!(name.as_str(), "," | " ") =>
+                {
+                    self.reference_areas(name, args, cell)
+                }
+                _ => self.fn_areas(args, cell),
+            },
             Function::Columns => self.fn_columns(args, cell),
             Function::Choosecols => self.fn_choosecols(args, cell),
             Function::Chooserows => self.fn_chooserows(args, cell),
@@ -2500,6 +2593,7 @@ impl<'a> Model<'a> {
             Function::Isoweeknum => self.fn_isoweeknum(args, cell),
             Function::Pmt => self.fn_pmt(args, cell),
             Function::Pv => self.fn_pv(args, cell),
+            Function::Rate if args.len() == 6 => self.rate_with_guess(args, cell),
             Function::Rate => self.fn_rate(args, cell),
             Function::Nper => self.fn_nper(args, cell),
             Function::Fv => self.fn_fv(args, cell),
@@ -2781,14 +2875,13 @@ impl<'a> Model<'a> {
             Function::Steyx => self.fn_steyx(args, cell),
             Function::Forecast => self.fn_forecast(args, cell),
             Function::ForecastLinear => self.fn_forecast_linear(args, cell),
-            Function::ForecastEts => self.fn_forecast_ets(args, cell),
-            Function::ForecastEtsConfint => self.fn_forecast_ets_confint(args, cell),
-            Function::ForecastEtsSeasonality => self.fn_forecast_ets_seasonality(args, cell),
-            Function::ForecastEtsStat => self.fn_forecast_ets_stat(args, cell),
+            ForecastEts | ForecastEtsConfint | ForecastEtsSeasonality | ForecastEtsStat => {
+                self.ets(kind, args, cell).unwrap_or_else(|e| e)
+            }
             Function::Frequency => self.fn_frequency(args, cell),
-            Function::Growth => self.fn_growth(args, cell),
-            Function::Linest => self.fn_linest(args, cell),
-            Function::Logest => self.fn_logest(args, cell),
+            Function::Growth => regression_result(self.fn_growth(args, cell), cell),
+            Function::Linest => regression_result(self.fn_linest(args, cell), cell),
+            Function::Logest => regression_result(self.fn_logest(args, cell), cell),
             Function::ModeMult => self.fn_mode_mult(args, cell),
             Function::ModeSingl => self.fn_mode_sngl(args, cell),
             Function::PercentileExc => self.fn_percentile_exc(args, cell),
@@ -2800,18 +2893,50 @@ impl<'a> Model<'a> {
             Function::Prob => self.fn_prob(args, cell),
             Function::QuartileExc => self.fn_quartile_exc(args, cell),
             Function::QuartileInc => self.fn_quartile_inc(args, cell),
-            Function::Trend => self.fn_trend(args, cell),
+            Function::Trend => regression_result(self.fn_trend(args, cell), cell),
             Function::Trimmean => self.fn_trimmean(args, cell),
             Function::Gauss => self.fn_gauss(args, cell),
             Function::Harmean => self.fn_harmean(args, cell),
             Function::Kurt => self.fn_kurt(args, cell),
             Function::Large => self.fn_large(args, cell),
-            Function::MaxA => self.fn_maxa(args, cell),
+            MaxA | MinA => {
+                let result = if *kind == MaxA {
+                    self.fn_maxa(args, cell)
+                } else {
+                    self.fn_mina(args, cell)
+                };
+                match result {
+                    CalcResult::Error {
+                        error: Error::VALUE,
+                        ..
+                    } if args.iter().all(|a| matches!(a, Node::RangeKind { .. }))
+                        && matches!(self.fn_counta(args, cell), CalcResult::Number(0.0)) =>
+                    {
+                        CalcResult::Number(0.0)
+                    }
+                    _ => result,
+                }
+            }
             Function::Median => self.fn_median(args, cell),
-            Function::MinA => self.fn_mina(args, cell),
             Function::RankAvg => self.fn_rank_avg(args, cell),
             Function::RankEq => self.fn_rank_eq(args, cell),
             Function::Skew => self.fn_skew(args, cell),
+            Function::SkewP if !args.is_empty() => {
+                let mut samples = Vec::new();
+                if let Err(e) =
+                    self.for_each_value(args, cell, |n| samples.push(Node::NumberKind(n)))
+                {
+                    return e;
+                }
+                if samples.len() < 3 {
+                    return CalcResult::new_error(
+                        Error::DIV,
+                        cell,
+                        "SKEW.P needs three samples".into(),
+                    );
+                }
+                self.fn_skew_p(&samples, cell)
+            }
             Function::SkewP => self.fn_skew_p(args, cell),
             Function::Small => self.fn_small(args, cell),
         }

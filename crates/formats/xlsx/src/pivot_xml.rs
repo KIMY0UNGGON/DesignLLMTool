@@ -181,7 +181,7 @@ pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_name
         if layout.column_grand { "" } else { r#" colGrandTotals="0""# }
     );
     let header_rows = layout.header_rows;
-    let first_header_row = 1;
+    let first_header_row = usize::from(!multi || !layout.col_fields.is_empty());
     let label_columns = layout.label_columns;
     let row_count = layout.row_items.len();
     let row_fields_block = if layout.row_fields.is_empty() { String::new() } else { format!(r#"<rowFields count="{}">{row_fields}</rowFields>"#, layout.row_fields.len()) };
@@ -372,6 +372,44 @@ pub(crate) fn parse_table(bytes: &[u8], cache_fields: &[(String, Vec<String>)], 
         style: root.descendants().find(|n| n.has_tag_name((NS, "pivotTableStyleInfo"))).and_then(|n| n.attribute("name")).map(str::to_owned),
     };
     Ok(Parsed { name, cache_id, location_ref, header_rows, label_columns, page_rows, preserve_formatting, row_keys, spec, fields: cache_fields.iter().map(|(n, _)| n.clone()).collect(), items: items_of(root, cache_fields) })
+}
+
+/// Match the displayed item path, including repeated prefixes and the synthetic values field.
+pub(super) fn data_offset(root: Node<'_, '_>, parsed: &Parsed, field: &str, filters: &[(String, String)]) -> Option<(usize, usize)> {
+    let child = |name| root.children().find(|n| n.has_tag_name((NS, name)));
+    let data = child("dataFields")?.children().filter(|n| n.has_tag_name((NS, "dataField"))).position(|n| {
+        n.attribute("name").is_some_and(|v| v.eq_ignore_ascii_case(field))
+            || parsed.fields.get(attr_usize(n, "fld", usize::MAX)).is_some_and(|v| v.eq_ignore_ascii_case(field))
+    })?;
+    let spec = &parsed.spec;
+    if filters.iter().any(|(f, _)| !spec.rows.iter().chain(&spec.columns).any(|name| name.eq_ignore_ascii_case(f))) { return None; }
+    let axis = |tag, fields: &[String], column: bool| {
+        let wanted: Vec<_> = fields.iter().map(|field| filters.iter().find(|(f, _)| f.eq_ignore_ascii_case(field)).map(|(_, v)| v)).collect();
+        let depth = wanted.iter().take_while(|v| v.is_some()).count();
+        if wanted[depth..].iter().any(Option::is_some) { return None; }
+        let mut positions = Vec::new();
+        for (offset, item) in child(tag)?.children().filter(|n| n.has_tag_name((NS, "i"))).enumerate() {
+            let repeat = attr_usize(item, "r", 0);
+            if repeat > positions.len() { return None; }
+            positions.truncate(repeat);
+            positions.extend(item.children().filter(|n| n.has_tag_name((NS, "x"))).map(|n| attr_usize(n, "v", 0)));
+            if column && attr_usize(item, "i", 0) != data { continue; }
+            if fields.is_empty() { return Some(offset); }
+            if item.attribute("t") == Some("grand") {
+                if depth == 0 { return Some(offset); }
+                continue;
+            }
+            if depth == 0 || positions.len().min(fields.len()) != depth { continue; }
+            if (0..depth).all(|i| parsed.items.iter().find(|(f, _, _)| f == &fields[i])
+                .and_then(|(_, labels, _)| labels.get(positions[i]))
+                .is_some_and(|label| wanted[i].is_some_and(|v| v.eq_ignore_ascii_case(label)))) {
+                return Some(offset);
+            }
+        }
+        None
+    };
+    Some((parsed.header_rows.checked_add(axis("rowItems", &spec.rows, false)?)?,
+          parsed.label_columns.checked_add(axis("colItems", &spec.columns, true)?)?))
 }
 
 /// Stable row identities use field names and item labels, rather than their changing row coordinates.

@@ -27,10 +27,16 @@ pub(crate) fn quantile(p: f64, cdf: impl Fn(f64) -> f64, pdf: impl Fn(f64) -> f6
     }
     // cdf(low) <= p <= cdf(high), found as statrs finds it.
     let (mut low, mut high) = (1.0_f64, 2.0_f64);
-    while cdf(low) > p {
+    for _ in 0..1075 {
+        if low == 0.0 || cdf(low) <= p {
+            break;
+        }
         low /= 2.0;
     }
-    while cdf(high) < p {
+    for _ in 0..1024 {
+        if !high.is_finite() || cdf(high) >= p {
+            break;
+        }
         high *= 2.0;
     }
     let close = |a: f64, b: f64| (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs());
@@ -141,7 +147,18 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if alpha >= 100000.0 {
+            let (p, _, pdf) = super::quantile::large_gamma(x / beta_scale, alpha);
+            if cumulative {
+                p
+            } else {
+                pdf / beta_scale
+            }
+        } else if cumulative {
+            dist.cdf(x)
+        } else {
+            dist.pdf(x)
+        };
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -202,7 +219,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let x = gamma_quantile(&dist, p);
+        let x = if alpha >= 100000.0 && p > 0.0 && p < 1.0 {
+            super::quantile::large_gamma_point(p, alpha) * beta_scale
+        } else {
+            gamma_quantile(&dist, p)
+        };
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -260,11 +281,23 @@ mod tests {
         let dist = Gamma::new(2.0, 0.5).unwrap();
         let excel = 3.3566939800333215_f64;
         let nudge = |v: f64, k: i64| f64::from_bits((v.to_bits() as i64 + k) as u64);
-        for (a, b) in [(0, 0), (1, 0), (-1, 0), (0, 1), (2, -1), (-2, 1), (3, 2), (-3, -2)] {
+        for (a, b) in [
+            (0, 0),
+            (1, 0),
+            (-1, 0),
+            (0, 1),
+            (2, -1),
+            (-2, 1),
+            (3, 2),
+            (-3, -2),
+        ] {
             // A nudge that changes from point to point, as another libm's rounding would.
             let cdf = |x: f64| nudge(dist.cdf(x), a * ((x.to_bits() % 3) as i64 - 1));
             let x = quantile(0.5, cdf, |x| nudge(dist.pdf(x), b));
-            assert!((x - excel).abs() <= 8.0 * f64::EPSILON * excel, "nudge ({a}, {b}): {x:?}");
+            assert!(
+                (x - excel).abs() <= 8.0 * f64::EPSILON * excel,
+                "nudge ({a}, {b}): {x:?}"
+            );
         }
         assert_eq!(gamma_quantile(&dist, 0.0), 0.0);
         assert_eq!(gamma_quantile(&dist, 1.0), f64::INFINITY);

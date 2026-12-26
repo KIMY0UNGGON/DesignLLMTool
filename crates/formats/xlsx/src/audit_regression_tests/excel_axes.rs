@@ -412,7 +412,9 @@ pub(super) fn reopen_view(bytes: &[u8]) -> Value {
         let doc = sheet::document(&xml).unwrap();
         for c in doc.descendants().filter(|n| n.tag_name().name() == "c") {
             let f = kid(c, "f");
-            let v = kid(c, "v").and_then(|v| v.text()).map(str::to_owned);
+            let v = kid(c, "v").and_then(|v| {
+                v.text().map(str::to_owned).or_else(|| (c.attribute("t") == Some("str")).then(String::new))
+            });
             let (t, value) = match c.attribute("t").unwrap_or("n") {
                 "s" => ("str".to_owned(), v.map(|i| strings[i.parse::<usize>().unwrap()].clone())),
                 "inlineStr" => ("str".to_owned(), kid(c, "is").map(|is| is.descendants().filter(|n| n.tag_name().name() == "t" && n.parent().is_some_and(|p| p.tag_name().name() != "rPh")).filter_map(|n| n.text()).collect())),
@@ -650,6 +652,19 @@ fn reopen_replay() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
 #[test]
 fn excel_reopen_known_differences_only() {
     ratchet(&reopen_replay().0, REOPEN_KNOWN, "excel_reopen_known.txt");
+}
+
+#[test]
+fn reopen_view_distinguishes_empty_string_cache_from_absent_cache() {
+    let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    let xml = format!(r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="str"><f>""</f><v></v></c><c r="B1" t="str"><f>""</f></c><c r="C1"><f>1</f><v>1</v></c></row></sheetData></worksheet>"#);
+    pkg.set_part(&part, xml.into_bytes()).unwrap();
+    let view = reopen_view(&pkg.encode().unwrap());
+    let name = view["sheets"][0]["name"].as_str().unwrap();
+    assert_eq!(view["cells"][format!("{name}!A1")]["v"], json!(""));
+    assert_eq!(view["cells"][format!("{name}!B1")]["v"], Value::Null);
+    assert_eq!(view["cells"][format!("{name}!C1")]["v"], json!("1"));
 }
 
 #[test]

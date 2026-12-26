@@ -68,3 +68,28 @@ fn test_match_array_not_a_vector() {
     model.evaluate();
     assert_eq!(model._get_text("A1"), "#ERROR!");
 }
+
+#[test]
+fn excel16_mixed_types_and_ties() {
+    let mut model = crate::test::util::new_empty_model();
+    for (i, v) in ["1", "'1", "TRUE", "apple", "3"].iter().enumerate() {
+        model._set(&format!("A{}", i + 1), v);
+        model._set(&format!("B{}", i + 1), &(i + 1).to_string());
+    }
+    for (formula, want) in [
+        ("=MATCH(3,A1:A5)", "5"),
+        (r#"=MATCH("APPLE",A1:A5,0.5)"#, "4"),
+        (r#"=MATCH("1",{1;2;3},1)"#, "#N/A"),
+        ("=MATCH(3,{1;3;3;3;5},1)", "4"),
+        ("=MATCH(3,{5;3;3;3;1},-2)", "2"),
+        ("=LOOKUP(3,A1:A5,B1:B5)", "5"),
+        ("=VLOOKUP(3,A1:B5,2)", "5"),
+        (r#"=HLOOKUP("APPLE",{1,"apple",3;1,2,3},2)"#, "2"),
+        ("=XLOOKUP(2,A1:A5,B1:B5,0,1)", "5"),
+        ("=XMATCH(2,A1:A5,1,2)", "5"),
+    ] {
+        model._set("C1", formula);
+        model.evaluate();
+        assert_eq!(model._get_text("C1"), want, "{formula}");
+    }
+}

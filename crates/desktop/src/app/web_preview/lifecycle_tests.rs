@@ -382,3 +382,36 @@ fn the_toolbar_leaves_the_page_below_it_on_every_width() {
     assert_eq!(super::web_toolbar_layout(board(0.0, fit), 200.0, 180.0).page.top(), 40.0 + FLOAT_INSET + VIEW_GROUP_HEIGHT + gap, "one row fits exactly");
     assert_eq!(super::web_toolbar_layout(board(0.0, fit - 1.0), 200.0, 180.0).page.top(), 40.0 + 2.0 * VIEW_GROUP_HEIGHT + 2.0 * gap + FLOAT_INSET, "one point less stacks the rows");
 }
+
+#[test]
+fn web_source_view_stays_available_without_a_runtime_and_refresh_resets_pending_work() {
+    let mut host = Host::start();
+    let id = host.create("web_code", "Source");
+    let mut w = Window::open(&mut host, &id);
+    w.app.web_runtime_unavailable = Some(super::web_runtime::NO_RUNTIME.into());
+    w.app.web_preview_state.source_view = SourceView::Source;
+    w.draw(&mut host, 1.0);
+    assert!(w.app.command_enabled_for_current_kind("web.replace_source"));
+    assert!(!w.app.command_enabled_for_current_kind("view.zoom_in"));
+    let source = w.app.web_document().unwrap().files["index.html"].clone();
+    w.step(&mut host, "web.replace_source", json!({"path":"index.html", "expected_hash":source.sha256, "content":"<p>New</p>"})).unwrap();
+    assert_eq!(w.app.web_document().unwrap().files["index.html"].content, "<p>New</p>");
+    assert!(!w.app.command_enabled_for_current_kind("web.refresh"));
+    w.app.web_runtime_unavailable = None;
+    w.app.web_preview_state.loading = Some("old".into());
+    w.app.invoke("web.refresh", json!({})).unwrap();
+    assert!(w.app.web_preview_state.loading.is_none() && w.app.web_preview_state.due.is_some());
+}
+
+#[test]
+fn missing_loaded_reply_times_out() {
+    let mut h = Harness::new();
+    h.open_document("web_code", 1);
+    h.app.parent_hwnd = Some(1);
+    h.app.web_runtime_unavailable = None;
+    h.app.poll_web_preview_child();
+    h.app.web_preview_state.loading = Some("awaiting".into());
+    h.app.web_preview_state.deadline = Some(Instant::now());
+    h.app.poll_web_preview_child();
+    assert!(h.app.web_preview_state.failure.is_some());
+}

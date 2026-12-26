@@ -33,6 +33,9 @@ use serde_json::{json, Value};
 use crate::HwpxEngine;
 
 const CASES: &str = include_str!("../../../../docs/office/hangul-axes.jsonl");
+/// What Hangul read (`product_read`) in the files that the product has saved otherwise since `CASES` was measured, by case. Measured
+/// with the same script; a full measurement of `CASES` takes them in.
+const REMEASURED: &str = include_str!("hangul_axes_remeasured.jsonl");
 const KNOWN: &str = include_str!("hangul_axes_known.txt");
 const HP: &str = "http://www.hancom.co.kr/hwpml/2011/paragraph";
 const NS: &str = r#"xmlns:ha="http://www.hancom.co.kr/hwpml/2011/app" xmlns:hp="http://www.hancom.co.kr/hwpml/2011/paragraph" xmlns:hs="http://www.hancom.co.kr/hwpml/2011/section" xmlns:hc="http://www.hancom.co.kr/hwpml/2011/core" xmlns:hh="http://www.hancom.co.kr/hwpml/2011/head""#;
@@ -217,7 +220,7 @@ fn section_xml(doc: &Value) -> String {
 }
 
 /// The input file of a spec, and the hash of its header and section parts (what the oracle checks).
-fn build(doc: &Value) -> (Vec<u8>, String) {
+pub(crate) fn build(doc: &Value) -> (Vec<u8>, String) {
     let page = &doc["page"];
     let blank = crate::template::blank_package_as(crate::template::MEASURED_APP_VERSION, int(page, "width"), int(page, "height"), (int(page, "left"), int(page, "right"), int(page, "top"), int(page, "bottom"))).unwrap();
     let (header, section) = (header_xml(doc), section_xml(doc));
@@ -307,7 +310,7 @@ impl Product {
     }
 
     /// Applies `ops` and saves; a blocking verification of the save is a refusal too.
-    fn change(&self, bytes: &[u8], ops: impl FnOnce(&FlowDocument) -> Vec<Operation>) -> Result<Vec<u8>, String> {
+    pub(crate) fn change(&self, bytes: &[u8], ops: impl FnOnce(&FlowDocument) -> Vec<Operation>) -> Result<Vec<u8>, String> {
         let artifact = self.open(bytes).map_err(|e| e.message)?;
         let ops = ops(crate::body(&artifact).unwrap());
         let changed = HwpxEngine.prepare_change(&artifact, &ops, &self.ctx()).map_err(|e| e.message)?.artifact;
@@ -350,7 +353,7 @@ fn flow_paragraphs(flow: &FlowDocument) -> Vec<(String, String)> {
         .collect()
 }
 
-fn flow_tables(flow: &FlowDocument) -> Vec<&designllm_contracts::Table> {
+pub(crate) fn flow_tables(flow: &FlowDocument) -> Vec<&designllm_contracts::Table> {
     flow.sections
         .iter()
         .flat_map(|s| s.blocks.iter())
@@ -403,8 +406,8 @@ fn table_edit(op: &Value) -> OfficeEdit {
     let n = |key: &str| op[key].as_u64().unwrap() as u32;
     match op["kind"].as_str().unwrap() {
         "merge" => OfficeEdit::Merge { row: n("row"), column: n("col"), row_span: n("rows"), column_span: n("cols") },
-        "split" => OfficeEdit::Split { row: n("row"), column: n("col") },
-        "insert_rows" => OfficeEdit::InsertRows { row: n("at"), count: n("count") },
+        "split" => OfficeEdit::Split { row: n("row"), column: n("col"), into: None },
+        "insert_rows" => OfficeEdit::InsertRows { row: n("at"), count: n("count"), above: false },
         "delete_rows" => OfficeEdit::DeleteRows { row: n("at"), count: n("count") },
         "insert_cols" => OfficeEdit::InsertColumns { column: n("at"), count: n("count") },
         "delete_cols" => OfficeEdit::DeleteColumns { column: n("at"), count: n("count") },
@@ -420,6 +423,22 @@ fn swap_edit(flow: &FlowDocument) -> Vec<Operation> {
     let (id, text) = flow_paragraphs(flow).into_iter().rfind(|(_, t)| t.starts_with('P')).expect("a marked paragraph");
     assert_eq!(text.chars().nth(4).map(String::from).as_deref(), Some(SWAP.0), "the marked paragraph starts with {SWAP:?}");
     vec![Operation::ReplaceText { range: TextRange { paragraph_id: id, start: 4, end: 5 }, text: SWAP.1.into() }]
+}
+
+#[test]
+fn gate_files_export_as_verified_hwp() {
+    let product = Product::new();
+    for input in [include_bytes!("../../hwp/tests/fixtures/g01-text.hwpx").as_slice(), include_bytes!("../../hwp/tests/fixtures/g02-table.hwpx")] {
+        let artifact = product.open(input).unwrap();
+        let request = designllm_contracts::ExportRequest {
+            artifact_id: artifact.id.clone(), expected_revision: artifact.revision, format: "hwp".into(),
+            required_editability: designllm_contracts::Editability::NativeData, allowed_losses: vec![],
+            profile: Default::default(), page_indices: None, node_ids: None,
+        };
+        let saved = HwpxEngine.export(&artifact, &request, &product.ctx()).unwrap();
+        let report = HwpxEngine.verify_saved(&artifact, &saved.bytes, &product.ctx()).unwrap();
+        for d in saved.diagnostics.iter().chain(&report.diagnostics) { assert!(!d.blocking, "{}", d.message); }
+    }
 }
 
 /// What the product does with one case: Ok(saved file) or Err(refusal), plus layout observations for layout cases.
@@ -594,8 +613,13 @@ fn spans(table: &Value) -> Vec<Value> {
 fn cases() -> Vec<Value> {
     let mut lines = CASES.lines().filter(|l| !l.trim().is_empty()).map(|line| serde_json::from_str::<Value>(line).unwrap());
     let meta = lines.next().expect("meta line");
-    let cases: Vec<Value> = lines.collect();
+    let mut cases: Vec<Value> = lines.collect();
     assert_eq!(meta["meta"]["cases"].as_u64().unwrap() as usize, cases.len());
+    for line in REMEASURED.lines() {
+        let again: Value = serde_json::from_str(line).unwrap();
+        let case = cases.iter_mut().find(|c| c["id"] == again["id"]).expect("a measured case");
+        case["hangul"]["product_read"] = again["product_read"].clone();
+    }
     cases
 }
 
@@ -621,6 +645,66 @@ pub(crate) fn ratchet(found: &BTreeMap<String, String>, known_text: &str, file: 
         std::fs::write(path, head + &body).unwrap();
     }
     assert!(new.is_empty() && gone.is_empty(), "new:\n{}\n\nno longer differs (remove from {file}):\n{}", new.join("\n"), gone.join("\n"));
+}
+
+#[test]
+fn a_split_keeps_the_direct_latin_face_and_kerning() {
+    use crate::character_spacing_tests::replace_part;
+    let product = Product::new();
+    let mut doc = cases().into_iter().find(|c| c["id"] == "layout/A4/batang+times/1000/pct160/short").unwrap()["doc"].take();
+    doc["blocks"] = json!([{"p": "한글AV가나"}]);
+    let bytes = replace_part(&build(&doc).0, "Contents/header.xml", |xml| {
+        let start = xml.find("<hh:charPr ").unwrap();
+        let end = xml.find("</hh:charProperties>").unwrap();
+        let direct = xml[start..end].replacen("id=\"0\"", "id=\"1\"", 1).replace("useKerning=\"0\"", "useKerning=\"1\"");
+        xml.replace("latin=\"1\"", "latin=\"0\"").replace("charProperties itemCnt=\"1\"", "charProperties itemCnt=\"2\"")
+            .replace("</hh:charProperties>", &format!("{direct}</hh:charProperties>"))
+    });
+    let bytes = replace_part(&bytes, "Contents/section0.xml", |xml| xml.replace("charPrIDRef=\"0\"", "charPrIDRef=\"1\""));
+    let saved = product.change(&bytes, |flow| vec![Operation::SplitParagraph {
+        paragraph_id: flow_paragraphs(flow)[0].0.clone(), offset: 2, new_paragraph_id: "tail".into(),
+    }]).unwrap();
+    let reopened = product.open(&saved).unwrap();
+    let scene = HwpxEngine.layout(&reopened, &product.ctx()).unwrap();
+    assert!(scene.pages[0].primitives.iter().any(|item| matches!(item,
+        designllm_contracts::Primitive::Text { text, style, .. } if text == "AV가나" && style.font_family == "Times New Roman" && style.shaping.unwrap().kerns(style.font_size)
+    )));
+}
+
+/// Line positions saved by Hangul 11, docs/office/hangul-layout-fix-model.md.
+#[test]
+#[ignore = "DLT_HANGUL_SYSTEM_FONTS=1 with 함초롬돋움, 함초롬바탕 and Times New Roman"]
+fn hangul_script_faces_and_line_positions() {
+    use designllm_contracts::{Primitive, EMU_PER_HWPUNIT};
+
+    let product = Product::new();
+    let cases = cases();
+    for (font, index, count) in [("dotum", 20, 118), ("batang+times", 0, 100)] {
+        let id = format!("layout/A4/{font}/1000/pct160/short");
+        let case = cases.iter().find(|c| c["id"] == id).unwrap();
+        let artifact = product.open(&build(&case["doc"]).0).unwrap();
+        let scene = HwpxEngine.layout(&artifact, &product.ctx()).unwrap();
+        let paragraphs = flow_paragraphs(crate::body(&artifact).unwrap());
+        let regions: Vec<_> = scene.pages.iter().flat_map(|page| &page.source_map).filter(|r| r.logical_range.is_some()).collect();
+        assert_eq!(regions.len(), count, "{font}");
+        let paragraph = &paragraphs[index].0;
+        let lines: Vec<_> = regions.iter().filter(|r| r.logical_range.as_ref().unwrap().paragraph_id == *paragraph).collect();
+        if font == "dotum" {
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[1].logical_range.as_ref().unwrap().start, 54);
+            assert_eq!(lines[1].bounds.y - lines[0].bounds.y, 1600 * EMU_PER_HWPUNIT);
+        } else {
+            assert_eq!(lines.len(), 1);
+            let first = scene.pages[0].primitives.iter().find_map(|item| match item {
+                Primitive::Text { text, shaped, .. } if text.starts_with("P00") => Some(shaped),
+                _ => None,
+            }).unwrap();
+            let face = |i: usize| &first.fonts_used.iter().find(|f| f.key == first.glyphs[i].font_key).unwrap().postscript_name;
+            assert_eq!(face(0), "TimesNewRomanPSMT");
+            assert_eq!(face(1), face(0));
+            assert!(face(4).starts_with("HCRBatang"));
+        }
+    }
 }
 
 #[test]

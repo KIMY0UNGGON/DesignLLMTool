@@ -21,7 +21,7 @@ fn fn_convert() {
     model.evaluate();
 
     assert_eq!(model._get_text("A1"), "0.45359237");
-    assert_eq!(model._get_text("A2"), "19.65");
+    assert_eq!(model._get_text("A2"), "20");
     assert_eq!(model._get_text("A3"), "#N/A");
     assert_eq!(model._get_text("A4"), "9.290304");
 
@@ -32,4 +32,23 @@ fn fn_convert() {
     assert_eq!(model._get_text("A9"), "3.728227153");
     assert_eq!(model._get_text("A10"), "0.5");
     assert_eq!(model._get_text("A11"), "2.362204724");
+}
+
+#[test]
+fn excel_temperature_conversions() {
+    let mut model = new_empty_model();
+    for (cell, formula) in [
+        ("A1", r#"=CONVERT(273.15,"K","C")"#),
+        ("A2", r#"=CONVERT(32,"F","C")"#),
+        ("A3", r#"=CONVERT(0,"C","C")"#),
+        ("A4", r#"=CONVERT(0,"C","K")"#),
+        ("A5", r#"=CONVERT(0,"C","F")"#),
+        ("A6", r#"=CONVERT(0,"C","Reau")"#),
+        ("A7", r#"=CONVERT(0,"C","Rank")"#),
+    ] { model._set(cell, formula); }
+    model.evaluate();
+    for (cell, expected) in [("A1", "0"), ("A2", "0"), ("A3", "0"),
+        ("A4", "273.15"), ("A5", "32"), ("A6", "0"), ("A7", "491.67")] {
+        assert_eq!(model._get_text(cell), expected, "{cell}");
+    }
 }

@@ -1,0 +1,60 @@
+{"case": "grid_shade", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["shade"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"fill": "FFC000"}}}
+{"case": "grid_shade_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["shade"], "cells": {"1.2": {"fill": "FFC000"}, "2.2": {"fill": "FFC000"}}}
+{"case": "grid_top", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["top"], "cells": {"1.2": {"bottom": "nil"}, "2.2": {"top": "nil"}}}
+{"case": "grid_top_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["top"], "cells": {"1.2": {"top": "nil"}}}
+{"case": "grid_left", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["left"], "cells": {"1.2": {"bottom": "single"}, "2.1": {"right": "nil"}, "2.2": {"left": "nil"}}}
+{"case": "grid_left_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["left"], "cells": {"1.1": {"right": "nil"}, "1.2": {"left": "nil"}, "2.1": {"right": "nil"}, "2.2": {"left": "nil"}}}
+{"case": "grid_bottom", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["bottom"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"bottom": "nil"}, "3.2": {"top": "nil"}}}
+{"case": "grid_bottom_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["bottom"], "cells": {"2.2": {"bottom": "nil"}, "3.2": {"top": "nil"}}}
+{"case": "grid_right", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["right"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"right": "nil"}, "2.3": {"left": "nil"}}}
+{"case": "grid_right_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["right"], "cells": {"1.2": {"right": "nil"}, "1.3": {"left": "nil"}, "2.2": {"right": "nil"}, "2.3": {"left": "nil"}}}
+{"case": "grid_outside", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["outside"], "cells": {"1.2": {"bottom": "single"}}}
+{"case": "grid_outside_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["outside"], "cells": {}}
+{"case": "grid_none", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["none"], "cells": {"1.2": {"bottom": "nil"}, "2.1": {"right": "nil"}, "2.2": {"top": "nil", "left": "nil", "bottom": "nil", "right": "nil"}, "2.3": {"left": "nil"}, "3.2": {"top": "nil"}}}
+{"case": "grid_none_block", "style": "grid", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["none"], "cells": {"1.1": {"right": "nil"}, "1.2": {"top": "nil", "left": "nil", "bottom": "nil", "right": "nil"}, "1.3": {"left": "nil"}, "2.1": {"right": "nil"}, "2.2": {"top": "nil", "left": "nil", "bottom": "nil", "right": "nil"}, "2.3": {"left": "nil"}, "3.2": {"top": "nil"}}}
+{"case": "grid_unshade", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["shade", "unshade"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"fill": "auto"}}}
+{"case": "grid_top_twice", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["top", "top"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"top": "single"}}}
+{"case": "grid_right_twice", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["right", "right"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"right": "single"}, "2.3": {"left": "single"}}}
+{"case": "plain_shade", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["shade"], "cells": {"2.2": {"fill": "FFC000"}}}
+{"case": "plain_shade_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["shade"], "cells": {"1.2": {"fill": "FFC000"}, "2.2": {"fill": "FFC000"}}}
+{"case": "plain_top", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["top"], "cells": {"1.2": {"bottom": "single"}, "2.2": {"top": "single"}}}
+{"case": "plain_top_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["top"], "cells": {"1.2": {"top": "single"}}}
+{"case": "plain_left", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["left"], "cells": {"2.1": {"right": "single"}, "2.2": {"left": "single"}}}
+{"case": "plain_left_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["left"], "cells": {"1.1": {"right": "single"}, "1.2": {"left": "single"}, "2.1": {"right": "single"}, "2.2": {"left": "single"}}}
+{"case": "plain_bottom", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["bottom"], "cells": {"2.2": {"bottom": "single"}, "3.2": {"top": "single"}}}
+{"case": "plain_bottom_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["bottom"], "cells": {"2.2": {"bottom": "single"}, "3.2": {"top": "single"}}}
+{"case": "plain_right", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["right"], "cells": {"2.2": {"right": "single"}, "2.3": {"left": "single"}}}
+{"case": "plain_right_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["right"], "cells": {"1.2": {"right": "single"}, "1.3": {"left": "single"}, "2.2": {"right": "single"}, "2.3": {"left": "single"}}}
+{"case": "plain_outside", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["outside"], "cells": {"1.2": {"bottom": "single"}, "2.1": {"right": "single"}, "2.2": {"top": "single", "left": "single", "bottom": "single", "right": "single"}, "2.3": {"left": "single"}, "3.2": {"top": "single"}}}
+{"case": "plain_outside_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["outside"], "cells": {"1.1": {"right": "single"}, "1.2": {"top": "single", "left": "single", "right": "single"}, "1.3": {"left": "single"}, "2.1": {"right": "single"}, "2.2": {"left": "single", "bottom": "single", "right": "single"}, "2.3": {"left": "single"}, "3.2": {"top": "single"}}}
+{"case": "plain_none", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["none"], "cells": {}}
+{"case": "plain_none_block", "style": "plain", "merge": null, "select": [[1, 2], [2, 2]], "actions": ["none"], "cells": {}}
+{"case": "plain_unshade", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["shade", "unshade"], "cells": {"2.2": {"fill": "auto"}}}
+{"case": "plain_top_twice", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["top", "top"], "cells": {}}
+{"case": "plain_right_twice", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["right", "right"], "cells": {"2.3": {"left": "nil"}}}
+{"case": "grid_outside_twice", "style": "grid", "merge": null, "select": [[2, 2]], "actions": ["outside", "outside"], "cells": {"1.2": {"bottom": "single"}}}
+{"case": "plain_outside_twice", "style": "plain", "merge": null, "select": [[2, 2]], "actions": ["outside", "outside"], "cells": {"1.2": {"bottom": "single"}, "2.1": {"right": "single"}, "2.2": {"top": "single", "left": "single", "bottom": "single", "right": "single"}, "2.3": {"left": "single"}, "3.2": {"top": "single"}}}
+{"case": "merged_rows_shade_plain", "style": "plain", "merge": "rows", "select": [[1, 1]], "actions": ["shade"], "cells": {"1.1": {"fill": "FFC000"}, "2.1": {"fill": "FFC000"}}}
+{"case": "merged_rows_shade_grid", "style": "grid", "merge": "rows", "select": [[1, 1]], "actions": ["shade"], "cells": {"1.1": {"fill": "FFC000"}, "2.1": {"fill": "FFC000"}}}
+{"case": "merged_rows_BorderBottom_plain", "style": "plain", "merge": "rows", "select": [[1, 1]], "actions": ["bottom"], "cells": {"2.1": {"bottom": "single"}, "3.1": {"top": "single"}}}
+{"case": "merged_rows_BorderBottom_grid", "style": "grid", "merge": "rows", "select": [[1, 1]], "actions": ["bottom"], "cells": {"2.1": {"bottom": "nil"}, "3.1": {"top": "nil"}}}
+{"case": "merged_rows_BorderTop_plain", "style": "plain", "merge": "rows", "select": [[1, 1]], "actions": ["top"], "cells": {"1.1": {"top": "single"}}}
+{"case": "merged_rows_BorderTop_grid", "style": "grid", "merge": "rows", "select": [[1, 1]], "actions": ["top"], "cells": {"1.1": {"top": "nil"}}}
+{"case": "merged_rows_BorderRight_plain", "style": "plain", "merge": "rows", "select": [[1, 1]], "actions": ["right"], "cells": {"1.1": {"right": "single"}, "1.2": {"left": "single"}, "2.1": {"right": "single"}, "2.2": {"left": "single"}}}
+{"case": "merged_rows_BorderRight_grid", "style": "grid", "merge": "rows", "select": [[1, 1]], "actions": ["right"], "cells": {"1.1": {"right": "nil"}, "1.2": {"left": "nil"}, "2.1": {"right": "nil"}, "2.2": {"left": "nil"}}}
+{"case": "merged_rows_BorderNone_plain", "style": "plain", "merge": "rows", "select": [[1, 1]], "actions": ["none"], "cells": {}}
+{"case": "merged_rows_BorderNone_grid", "style": "grid", "merge": "rows", "select": [[1, 1]], "actions": ["none"], "cells": {"1.1": {"top": "nil", "left": "nil", "bottom": "nil", "right": "nil"}, "1.2": {"left": "nil"}, "2.1": {"top": "nil", "left": "nil", "bottom": "nil", "right": "nil"}, "2.2": {"left": "nil"}, "3.1": {"top": "nil"}}}
+{"case": "merged_rows_below_plain", "style": "plain", "merge": "rows", "select": [[3, 1]], "actions": ["top"], "cells": {"2.1": {"bottom": "single"}, "3.1": {"top": "single"}}}
+{"case": "merged_rows_below_grid", "style": "grid", "merge": "rows", "select": [[3, 1]], "actions": ["top"], "cells": {"2.1": {"bottom": "nil"}, "3.1": {"top": "nil"}}}
+{"case": "merged_columns_shade_plain", "style": "plain", "merge": "columns", "select": [[1, 1]], "actions": ["shade"], "cells": {"1.1": {"fill": "FFC000"}}}
+{"case": "merged_columns_shade_grid", "style": "grid", "merge": "columns", "select": [[1, 1]], "actions": ["shade"], "cells": {"1.1": {"fill": "FFC000"}}}
+{"case": "merged_columns_BorderBottom_plain", "style": "plain", "merge": "columns", "select": [[1, 1]], "actions": ["bottom"], "cells": {"1.1": {"bottom": "single"}, "2.1": {"top": "single"}, "2.2": {"top": "single"}}}
+{"case": "merged_columns_BorderBottom_grid", "style": "grid", "merge": "columns", "select": [[1, 1]], "actions": ["bottom"], "cells": {"1.1": {"bottom": "nil"}, "2.1": {"top": "nil"}, "2.2": {"top": "nil"}}}
+{"case": "merged_columns_BorderTop_plain", "style": "plain", "merge": "columns", "select": [[1, 1]], "actions": ["top"], "cells": {"1.1": {"top": "single"}}}
+{"case": "merged_columns_BorderTop_grid", "style": "grid", "merge": "columns", "select": [[1, 1]], "actions": ["top"], "cells": {"1.1": {"top": "nil"}}}
+{"case": "merged_columns_BorderRight_plain", "style": "plain", "merge": "columns", "select": [[1, 1]], "actions": ["right"], "cells": {"1.1": {"right": "single"}, "1.2": {"left": "single"}}}
+{"case": "merged_columns_BorderRight_grid", "style": "grid", "merge": "columns", "select": [[1, 1]], "actions": ["right"], "cells": {"1.1": {"right": "nil"}, "1.2": {"left": "nil"}}}
+{"case": "merged_columns_BorderNone_plain", "style": "plain", "merge": "columns", "select": [[1, 1]], "actions": ["none"], "cells": {}}
+{"case": "merged_columns_BorderNone_grid", "style": "grid", "merge": "columns", "select": [[1, 1]], "actions": ["none"], "cells": {"1.1": {"top": "nil", "left": "nil", "bottom": "nil", "right": "nil"}, "1.2": {"left": "nil"}, "2.1": {"top": "nil"}, "2.2": {"top": "nil"}}}
+{"case": "merged_columns_below_plain", "style": "plain", "merge": "columns", "select": [[2, 1]], "actions": ["top"], "cells": {"2.1": {"top": "single"}}}
+{"case": "merged_columns_below_grid", "style": "grid", "merge": "columns", "select": [[2, 1]], "actions": ["top"], "cells": {"2.1": {"top": "nil"}}}

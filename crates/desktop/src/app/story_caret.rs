@@ -274,7 +274,14 @@ impl DesktopApp {
             return false;
         }
         let grapheme = crate::grapheme::scalar_range_to_grapheme_range(&self.text_draft, caret..caret).map_or(0, |range| range.start);
-        let Some(target) = self.story_target(key, &paragraph_id, page_index, grapheme) else { return false };
+        let target = self.story_target(key, &paragraph_id, page_index, grapheme);
+        if key == StoryKey::Down && !extend && target.as_ref().is_none_or(|target| matches!(self.resolve_story_target(target), StoryResolved::Drop)) {
+            let end = crate::grapheme::scalar_range_to_grapheme_range(&self.text_draft, chars..chars).map_or(0, |r| r.start);
+            self.text_adapter.set_caret_at_grapheme(ctx, self.text_editor_id, &self.text_draft, Some(end));
+            input.events.remove(first_key);
+            return true;
+        }
+        let Some(target) = target else { return false };
         if let StoryTarget::Paragraph { paragraph_id: target, .. } = &target {
             // Ctrl+Home in the first paragraph, Ctrl+End in the last: the editor's own move.
             if *target == paragraph_id {
@@ -446,7 +453,7 @@ impl DesktopApp {
     }
 
     /// Asks for a page a story follow-up needs, at the resolution of the pages drawn.
-    fn request_story_page(&mut self, page_index: u32) {
+    pub(super) fn request_story_page(&mut self, page_index: u32) {
         let dpi = self.page_textures.values().map(|page| page.dpi).max().unwrap_or(self.board_dpi);
         self.request_page(page_index, dpi);
     }

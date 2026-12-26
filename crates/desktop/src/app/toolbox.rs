@@ -413,6 +413,8 @@ impl DesktopApp {
         icons::paint(ui, Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 6.0 + 12.0), Vec2::splat(24.0)), tile.icon, palette.ink_2);
         ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, crate::i18n::tr(&tile.label), theme::display_font(false, 12.0), palette.ink);
         crate::ui_record::note(ui, tile.label, &response);
+        crate::widgets::button_info(&response, &crate::i18n::tr(tile.label));
+        crate::widgets::focus_ring(ui, &response, palette);
         let ctx = ui.ctx().clone();
         if response.clicked() {
             if let Some(at) = self.toolbox_visible_centre() {

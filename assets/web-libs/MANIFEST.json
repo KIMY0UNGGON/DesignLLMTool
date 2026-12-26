@@ -1,0 +1,16 @@
+{
+  "libraries": [
+    {
+      "name": "animejs",
+      "version": "5.1.0",
+      "file": "anime.umd.min.js",
+      "global": "anime",
+      "source_url": "https://cdn.jsdelivr.net/npm/animejs@5.1.0/dist/bundles/anime.umd.min.js",
+      "license": "MIT",
+      "license_file": "anime.LICENSE.txt",
+      "sha256": "9df840054841d06180fd6c745210647316baaef08b63b066497c38c4590defd2",
+      "modified": false,
+      "notice": "Anime.js v5.1.0. Copyright (c) 2025-2026 Julian Garnier. Released under the MIT License; the full text is in anime.LICENSE.txt."
+    }
+  ]
+}

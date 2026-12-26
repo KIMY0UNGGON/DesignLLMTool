@@ -413,6 +413,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                         fx.alpha(&mut c, a, a);
                     }
                     let size = pt(style.font_size);
+                    let scale_x = crate::char_scale_x(style) as f32;
                     let (r, g, b) = (f32::from(color.r) / 255.0, f32::from(color.g) / 255.0, f32::from(color.b) / 255.0);
                     let units: Vec<(usize, String, bool)> = cluster_text(text, shaped);
                     let starts_actual: BTreeMap<usize, String> = units.iter().filter(|(gi, t, needs)| (*needs && !t.is_empty()) || actual.contains(&(pi, qi, *gi))).map(|(gi, t, _)| {
@@ -428,7 +429,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                         let skew = if style.italic && !face.italic { s * OBLIQUE } else { 0.0 };
                         c.save_state();
                         c.set_fill_rgb(r, g, b);
-                        c.transform([s, 0.0, skew, s, pt(origin.x + gm.position.x), h - pt(origin.y + gm.position.y)]);
+                        c.transform([s * scale_x, 0.0, skew * scale_x, s, pt(origin.x + gm.position.x), h - pt(origin.y + gm.position.y)]);
                         let mut ob = PdfOutline { c: &mut c, last: (0.0, 0.0), any: false };
                         face.ttf.outline_glyph(ttf_parser::GlyphId(gm.glyph_id as u16), &mut ob);
                         if ob.any { c.fill_nonzero(); }
@@ -467,7 +468,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                                 bold_mode = want_bold;
                             }
                             let skew = if style.italic && !font.face.italic { OBLIQUE } else { 0.0 };
-                            c.set_text_matrix([1.0, 0.0, skew, 1.0, pt(origin.x + gm.position.x), h - pt(origin.y + gm.position.y)]);
+                            c.set_text_matrix([scale_x, 0.0, skew * scale_x, 1.0, pt(origin.x + gm.position.x), h - pt(origin.y + gm.position.y)]);
                             let new = font.remap.get(gm.glyph_id as u16).unwrap_or(0);
                             c.show(Str(&new.to_be_bytes()));
                             page_fonts[pi].insert(gm.font_key.clone());

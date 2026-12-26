@@ -9,10 +9,7 @@ use crate::{
 };
 
 use crate::functions::{
-    binary_search::{
-        binary_search_descending_or_greater, binary_search_descending_or_smaller,
-        binary_search_or_greater, binary_search_or_smaller,
-    },
+    binary_search::{same_kind, typed_binary_index},
     util::{compare_values, from_wildcard_to_regex, result_matches_regex},
 };
 
@@ -68,6 +65,9 @@ fn linear_search(
             for i in 0..len {
                 let idx = item(i);
                 let v = &array[idx];
+                if !same_kind(v, lookup_value) {
+                    continue;
+                }
                 let c = compare_values(v, lookup_value);
                 if c == 0 {
                     return Some(idx);
@@ -288,18 +288,12 @@ impl<'a> Model<'a> {
                         "Wildcard/regex match cannot be used with binary search".to_string(),
                     );
                 }
-                let idx_opt = if match_mode == MatchMode::ExactMatchLarger {
-                    if search_mode == SearchMode::BinaryAscending {
-                        binary_search_or_greater(&lookup_value, &array)
-                    } else {
-                        binary_search_descending_or_greater(&lookup_value, &array)
-                    }
-                } else if search_mode == SearchMode::BinaryAscending {
-                    binary_search_or_smaller(&lookup_value, &array)
-                } else {
-                    binary_search_descending_or_smaller(&lookup_value, &array)
-                };
-
+                let idx_opt = typed_binary_index(
+                    &lookup_value,
+                    &array,
+                    search_mode == SearchMode::BinaryAscending,
+                    match_mode == MatchMode::ExactMatchLarger,
+                );
                 match idx_opt {
                     None => CalcResult::new_error(Error::NA, cell, "Not found".to_string()),
                     Some(l) => {

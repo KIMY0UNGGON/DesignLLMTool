@@ -501,6 +501,17 @@ fn schema_inspect() -> Value {
 fn schema_artifact_id() -> Value {
     object(json!({ "artifact_id": string() }), &["artifact_id"], false)
 }
+fn schema_validate() -> Value {
+    object(
+        json!({
+            "artifact_id": string(),
+            "include_taste_advisories": { "type": "boolean", "description": "Canvas and Slides: also run the opt-in taste rules (BACKGROUND_CREAM, COLOR_STOCK_DEFAULT, TEXT_EYEBROW, TEXT_SECTION_NUMBER, SHADOW_HARD_OFFSET, LAYOUT_REPEATED_CARDS)." },
+            "compare_revision": { "type": "integer", "minimum": 0, "description": "Adds comparison {added, resolved, changed (with previous_severity), unchanged} against an earlier revision." },
+        }),
+        &["artifact_id"],
+        false,
+    )
+}
 fn schema_save() -> Value {
     schema_of::<SaveRequest>()
 }
@@ -577,12 +588,12 @@ fn annotate_v12(schema: &mut Value) {
                 .replace("; UNSUPPORTED_OPERATION)", ")");
             let scope = scope.trim().trim_end_matches('.').trim_end_matches(';').trim();
             let label = if scope.is_empty() { name.to_owned() } else { format!("{name} ({scope})") };
-            prop_notes.entry(*definition).or_default().push(format!("{label} [{}]", present.join(", ")));
+            prop_notes.entry(*definition).or_default().push(format!("{label} [{}]", present.join(",")));
         }
     }
     for (definition, groups) in prop_notes {
         if let Some(def) = defs.get_mut(definition) {
-            append_note(def, &format!("v1.2 capability-gated ({}; UNSUPPORTED_OPERATION if unsupported).", groups.join("; ")));
+            append_note(def, &format!("Check capability (UNSUPPORTED_OPERATION) {}.", groups.join("; ")));
         }
     }
     let mut variant_groups: HashMap<&'static str, Vec<&'static str>> = HashMap::new();
@@ -605,8 +616,8 @@ fn annotate_v12(schema: &mut Value) {
             append_note(
                 def,
                 &format!(
-                    "v1.2 capability-gated variants [{}]: check capability (UNSUPPORTED_OPERATION).",
-                    variants.join(", ")
+                    "Check v1.2 capability (UNSUPPORTED_OPERATION) [{}].",
+                    variants.join(",")
                 ),
             );
         }
@@ -937,19 +948,28 @@ fn schema_reservation_id() -> Value {
     object(json!({ "reservation_id": string() }), &["reservation_id"], false)
 }
 fn schema_design_guide() -> Value {
-    let topics: Vec<&str> = crate::manual::PAGES.iter().map(|page| page.slug).chain(["shapes-json", crate::manual::PAPER_DIAGRAM_EXAMPLE, crate::manual::SLIDES_EXAMPLE]).collect();
-    object(
+    let topics: Vec<&str> = crate::manual::PAGES.iter().map(|page| page.slug).chain([crate::palette::TOPIC, crate::paper_archetypes::TOPIC, "shapes-json", crate::manual::PAPER_DIAGRAM_EXAMPLE, crate::manual::SLIDES_EXAMPLE]).collect();
+    let stage_topics: Vec<_> = topics.iter().filter(|&&t| !matches!(t, crate::manual::DIRECTIONS_TOPIC | crate::palette::TOPIC | crate::paper_archetypes::TOPIC)).collect();
+    let mut schema = object(
         json!({
             "artifact_id": { "type": "string", "description": "Return the mandatory guide for this artifact (its kind and title choose the task guide and mode)." },
-            "topic": { "type": "string", "enum": topics, "description": "Return one manual page: a task guide (paper-diagram, paper-figure, slides ...), directions (3 maximally distinct offline visual directions), glossary, shapes, shapes-json or another reference page." },
-            "mode": { "type": "string", "enum": ["persuade", "operate", "read", "experience"], "description": "Optional design mode override for topic=directions or step-scoped guidance." },
-            "subject": { "type": "string", "description": "Optional subject/topic phrase to deterministically seed 3 diverse visual directions when topic=directions." },
+            "topic": { "type": "string", "enum": topics, "description": "Return one manual page: a task guide (paper-diagram, paper-figure, slides ...), directions (3 maximally distinct offline visual directions), palette (WCAG-checked 5-color palettes: 3 recommended, or one from seed_color), motion, paper-archetypes (diagram structures for subject), glossary, shapes, shapes-json or another reference page." },
+            "mode": { "type": "string", "enum": ["persuade", "operate", "read", "experience"], "description": "Optional design mode override; with artifact_id it stays for that artifact's later guides." },
+            "subject": { "type": "string", "description": "Optional subject phrase that seeds topic=directions, palette, paper-archetypes and stage=explore." },
             "recent": { "type": "array", "items": { "type": "string" }, "description": "Optional recently used archetype IDs to avoid repeating when topic=directions." },
-            "stage": { "type": "string", "enum": ["explore", "build"], "description": "Optional step-scoped guidance stage: explore (mode framing and 3 visual directions; the chosen one is applied directly) or build (implementation and quality checks)." },
+            "seed_color": { "type": "string", "description": "topic=palette: brand or seed color (#RRGGBB) to build one palette from; omit for 3 recommendations." },
+            "scheme": { "type": "string", "enum": crate::palette::Scheme::ALL.map(crate::palette::Scheme::as_str), "description": "topic=palette: color scheme." },
+            "polarity": { "type": "string", "enum": ["light", "dark"], "description": "topic=palette: ground." },
+            "stage": { "type": "string", "enum": ["explore", "build"], "description": "Requires artifact_id. Request directions, palette or paper-archetypes separately. Optional stage: explore (mode framing and 3 visual directions; the chosen one is applied directly) or build (implementation and quality checks)." },
         }),
         &[],
         false,
-    )
+    );
+    schema["anyOf"] = json!([
+        { "properties": { "stage": false } },
+        { "required": ["artifact_id"], "properties": { "topic": { "enum": stage_topics } } }
+    ]);
+    schema
 }
 fn schema_design_quality_waive() -> Value {
     object(
@@ -1064,7 +1084,7 @@ fn schema_figure_render_link() -> Value {
         json!({
             "figure_id": string(),
             "figure_revision": integer(0),
-            "representation": string(),
+            "representation": { "type": "string", "enum": ["svg", "png", "pdf", "pptx"] },
             "profile": opaque_object(),
         }),
         &["figure_id", "figure_revision", "representation"],
@@ -1169,10 +1189,10 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("artifact_create", "artifact.create", "Create artifact", "Creates a new artifact. Repeating the same request_id returns the stored receipt.", CHANGE, Post::None, schema_create),
         t("artifact_open", "artifact.open", "Open file copy", "Imports a supported file as an artifact. Omit kind to infer Office files or native .designllm files. PDF opens as an editable DOCX copy using Microsoft Word on Windows. Recognized tables remain editable, and conversion may change the layout. The original file is not modified.", CHANGE, Post::None, schema_open),
         t("artifact_inspect", "artifact.inspect", "Inspect artifact", "Returns the public view of an artifact, or the requested node ids.", READ, Post::None, schema_inspect),
-        t("artifact_validate", "artifact.validate", "Validate artifact", "Returns diagnostics for the current revision and capabilities: the persisted Feature map plus optional string-keyed runtime capability_extensions such as lists and design_tokens. Use the live extension report to discover Canvas support. Does not change the artifact.", READ, Post::None, schema_artifact_id),
+        t("artifact_validate", "artifact.validate", "Validate artifact", "Returns diagnostics for the current revision and capabilities: the persisted Feature map plus optional string-keyed runtime capability_extensions such as lists and design_tokens. Use the live extension report to discover Canvas support. Does not change the artifact.", READ, Post::None, schema_validate),
         t("artifact_save_state", "artifact.save_state", "Save state", "Returns the workspace revision, the last native-saved revision, the target hash, and whether the file changed outside the workspace.", READ, Post::None, schema_artifact_id),
         t("artifact_save", "artifact.save", "Save to file", "Writes the artifact in its native format: .designllm for Canvas, Figure and WebCode, .pptx for Slides, and the document extension for documents. Use artifact_export for other formats. In a project opened with --project, omit target_path to save in the project's artifacts folder and update that artifact's managed file on later saves. External changes and collisions are refused. For an explicit target_path, replacing a file requires overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_save),
-        t("artifact_export", "artifact.export", "Export file", "Exports PDF, SVG, PNG, PPTX, or HTML and reports editability and losses. A WebCode artifact exports only html (the entry page with its local files inlined) or zip (every project file in one archive), and refuses page_indices. page_indices selects pages by 0-based index for PDF, PNG, and SVG; PPTX, DOCX, HWPX, and HWP exports write the whole file and refuse page_indices with UNSUPPORTED_OPERATION. PNG and SVG write one file per page, so they export exactly one page: pass page_indices when the artifact has several. An engine refuses a format it does not write with UNSUPPORTED_OPERATION. Replaces a file only with overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_export),
+        t("artifact_export", "artifact.export", "Export file", "Exports with editability and loss reports. WebCode supports html (safe inlining only) or zip (all files), without page_indices. Strict mode requires one whole page rendered at this revision except for WebCode, XLSX and XLSM. Remaining pages are notices. For full review, render every exported page and check export_safety.unrendered_pages is empty. page_indices selects pages by 0-based index for PDF, PNG, and SVG; PPTX, DOCX, HWPX, and HWP exports write the whole file and refuse page_indices with UNSUPPORTED_OPERATION. PNG and SVG write one file per page, so they export exactly one page: pass page_indices when the artifact has several. An engine refuses a format it does not write with UNSUPPORTED_OPERATION. Replaces a file only with overwrite=true and expected_target_hash.", FILE_WRITE, Post::None, schema_export),
         t("changes_validate", "changes.validate", "Validate change set", "Checks a ChangeSet against the current revision, its intents, and the format rules without modifying the artifact. Uses the exact same ChangeSet/operations schema as changes_apply; operation_schema gives the fields of operations changes_apply lists by name only. Support depends on the engine; artifact_validate reports the live capability_extensions and feature-specific support. Unsupported values are refused with UNSUPPORTED_OPERATION.", READ, Post::None, schema_change_set_compact),
         t("changes_apply", "changes.apply", "Apply change set", "Applies a ChangeSet atomically as one undoable transaction, after the same checks changes_validate runs; an ordinary edit needs no prior changes_validate. Repeating the same request_id returns the stored receipt. Support depends on the engine; unsupported values are refused with UNSUPPORTED_OPERATION and the revision does not change. On Canvas, an empty set_interactions list clears the node's interactions, and set_interaction replaces the list with one action. A token definition update on a published design system synchronizes its consumers in one atomic group and returns optional group details. Read artifact_validate's capability report first, and do not retry a refused value unchanged. Operations listed by name only: call operation_schema(ops) for their fields first.", CHANGE, Post::None, schema_change_set),
         t("operation_schema", OPERATION_SCHEMA_METHOD, "Operation schema", "Returns the JSON Schema of the named changes_apply operations: their fields under operations, the types they reference under $defs. changes_apply lists most operations by name only; call this before sending one. Unknown names are refused with INVALID_ARGUMENT.", READ, Post::OperationSchema, schema_operation_schema),
@@ -1197,9 +1217,9 @@ pub fn catalog() -> Vec<ToolSpec> {
         t("targets_release", "targets.release", "Release targets", "Releases a reservation.", CHANGE, Post::None, schema_reservation_id),
         t("targets_list", "targets.list", "List reservations", "Lists the reservations of one artifact: owner, view_id and node_ids, with expires_in_ms for a user's reservation or job_id for a job's. A change that touches a node another owner holds is refused with TARGET_BUSY.", READ, Post::None, schema_artifact_id),
         t("clients_list", "clients.list", "List clients", "Lists the connections to the workspace host: role, client name and version, the job of a job connection, and when the host saw it. A job connection sees only the names.", READ, Post::None, schema_no_params),
-        t("templates_list", "templates.list", "List templates", "Lists the templates of the registered engines: id, kind, title, preset and size. A template id is what artifact_create takes as template.", READ, Post::None, schema_no_params),
-        t("templates_preview", "templates.preview", "Preview template", "Renders page 0 of a template as a PNG without creating an artifact. The PNG is returned as image content. Give preset (one that templates.list names for the template) or size, not both; neither uses the engine's default size. kind is needed only when two engines use the same template id.", READ, Post::TemplatePreview, schema_templates_preview),
-        t("flow_styles", "flow.styles", "List flow styles", "Lists the named styles of a DOCX document, in document order: id, kind, display name, and whether a style is quick, hidden or built in. Read-only. Only DOCX supports it; other engines refuse it with UNSUPPORTED_OPERATION.", READ, Post::None, schema_artifact_id),
+        t("templates_list", "templates.list", "List templates", "Lists id, kind, title, preset, size and preview_available. For WebCode, use artifact_create then web_materialize.", READ, Post::None, schema_no_params),
+        t("templates_preview", "templates.preview", "Preview template", "Renders page 0 as PNG when templates_list reports preview_available. Give either preset or size, or omit both for the default. kind is needed only when two engines use the same template id.", READ, Post::TemplatePreview, schema_templates_preview),
+        t("flow_styles", "flow.styles", "List flow styles", "Lists the named styles of a DOCX document, in document order: id, kind, display name, and whether a style is quick, hidden or built in. Read-only. DOCX lists every style kind; HWP and HWPX list their paragraph styles. Other engines refuse it with UNSUPPORTED_OPERATION.", READ, Post::None, schema_artifact_id),
         t("view_transform_set", "view.transform.set", "Set view transform", "Records the transform of a preview view.", CHANGE, Post::None, schema_view_transform),
         t("context_read", "context.read", "Read context", "Reads the selection, properties, persisted capabilities, optional string-keyed runtime capability_extensions such as lists, and render snapshot of one artifact at one revision.", READ, Post::None, schema_context_read),
         t("figure_render_link", "figure.render_link", "Render figure link", "Renders a Figure revision as an immutable asset. A job-bound connection may render only exact figure_id/figure_revision pairs declared in job.start.figure_refs; source_refs authorizes asset hashes only.", CHANGE, Post::None, schema_figure_render_link),
@@ -1817,6 +1837,17 @@ mod tests {
     }
 
     #[test]
+    fn figure_links_and_export_guidance_match_the_engines() {
+        let schema = schema_figure_render_link();
+        assert_eq!(schema["properties"]["representation"]["enum"], json!(["svg", "png", "pdf", "pptx"]));
+        let tools = tools_for(Scope::Workspace);
+        for (tool, expected) in [("artifact_export", "unrendered_pages"), ("templates_list", "preview_available"), ("templates_preview", "templates_list")] {
+            let item = find(&tools, tool).unwrap().to_mcp();
+            assert!(item["description"].as_str().unwrap().contains(expected));
+        }
+    }
+
+    #[test]
     fn source_import_csv_schema_declares_the_optional_columns() {
         let schema = schema_source_import_csv();
         assert_eq!(schema["required"], json!(["sha256"]), "columns stays optional");
@@ -1979,7 +2010,8 @@ mod tests {
     /// Record 364 adds `StylePatch.east_asia_family` (Word's East Asian font slot): 22,608 measured.
     /// Record 395 adds `copy_text`: 22,705 measured. Record 431 adds `insert_bookmark` and `insert_cross_reference`: 22,765.
     /// Records 433–437 add `insert_text_box`, `set_watermark`, `set_page_color` and `set_page_borders`: 22,852.
-    const APPLY_CAP: usize = 22_950;
+    /// Record 493 adds `resolve_revision` and record 487 `above` and `into` of the table edits: 23,100.
+    const APPLY_CAP: usize = 23_200;
     const OFFICE_CAP: usize = 34_700;
 
     #[test]

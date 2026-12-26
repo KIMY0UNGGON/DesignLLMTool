@@ -367,7 +367,9 @@ fn a_chart_without_a_picture_is_a_bordered_frame_with_its_title() {
     use designllm_contracts::WorkbookDrawingKind;
     let mut ws = tall_sheet();
     ws.drawings.push(drawing((1, 2), (4, 8), WorkbookDrawingKind::Chart { title: "Sales".into(), media: None, part: String::new(), spec: None }));
-    let pages = layout_one(&ws);
+    let scene = layout(&[ws], &Stub, &LayoutOptions::default()).unwrap();
+    assert_eq!(scene.diagnostics[0].code, "WORKBOOK_CHART_PLACEHOLDER");
+    let pages = scene.pages;
     let frames = pages.iter().flat_map(|p| p.primitives.iter()).filter(|p| matches!(p, Primitive::Shape { shape, .. } if shape == "rect") && drawn_node(p).is_some()).count();
     assert_eq!(frames, 1);
     assert!(texts(&pages[0]).contains(&"Sales".to_string()));
@@ -486,7 +488,7 @@ fn a_data_bar_is_a_gradient_as_wide_as_its_share_of_the_cell() {
     for (row, value) in [10.0, 20.0, 30.0, 40.0].into_iter().enumerate() {
         ws.cells.insert(format!("A{}", row + 1), number_cell(&format!("{value}"), value));
     }
-    let point = |kind: &str| WorkbookCfPoint { kind: kind.into(), value: String::new() };
+    let point = |kind: &str| WorkbookCfPoint { kind: kind.into(), value: String::new(), gte: true };
     let kind = WorkbookCfKind::DataBar { min: point("min"), max: point("max"), color: "#638EC6".into(), show_value: true, options: None };
     ws.conditional_formats.push(WorkbookConditionalFormat {
         ranges: vec!["A1:A4".into()],
@@ -909,4 +911,177 @@ fn a_drawing_anchored_past_the_sheet_is_placed_without_walking_to_its_anchor() {
     let pages = layout_one(&ws);
     assert_eq!(pages.len(), 1);
     assert!(pages[0].primitives.iter().all(|p| drawn_node(p).is_none()), "the shape lies past the printed cells");
+}
+
+#[test]
+fn secondary_axes_follow_group_ids_on_screen_and_in_print() {
+    for kind in ["lineChart", "barChart"] {
+        let xml = format!(r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart><c:plotArea>
+          <c:barChart><c:ser><c:idx val="0"/><c:val><c:numLit><c:pt idx="0"><c:v>30</c:v></c:pt></c:numLit></c:val></c:ser><c:axId val="1"/><c:axId val="2"/></c:barChart>
+          <c:{kind}><c:ser><c:idx val="1"/><c:cat><c:strLit><c:pt idx="0"><c:v>Top</c:v></c:pt></c:strLit></c:cat><c:val><c:numLit><c:pt idx="0"><c:v>3</c:v></c:pt><c:pt idx="1"><c:v>6</c:v></c:pt></c:numLit></c:val></c:ser><c:axId val="3"/><c:axId val="4"/></c:{kind}>
+          <c:valAx><c:axId val="4"/><c:scaling><c:min val="0"/><c:max val="6"/></c:scaling><c:axPos val="r"/><c:crossAx val="3"/><c:majorUnit val="1.5"/><c:numFmt formatCode="0.00" sourceLinked="0"/></c:valAx>
+          <c:catAx><c:axId val="1"/><c:axPos val="b"/></c:catAx><c:catAx><c:axId val="3"/><c:axPos val="t"/></c:catAx>
+          <c:valAx><c:axId val="2"/><c:scaling><c:min val="0"/><c:max val="60"/></c:scaling><c:axPos val="l"/><c:crossAx val="1"/><c:majorUnit val="15"/></c:valAx>
+        </c:plotArea></c:chart></c:chartSpace>"#);
+        let mut ws = sheet("Data");
+        ws.drawings.push(drawing((0, 1), (8, 20), designllm_contracts::WorkbookDrawingKind::Chart {
+            title: String::new(), part: "chart".into(), media: None, spec: None,
+        }));
+        let options = LayoutOptions { charts: BTreeMap::from([("chart".into(), xml.into_bytes())]), ..Default::default() };
+        let sheets = [ws];
+        let screen = charts::chart_scene(&sheets, 0, 0, &options.charts, &Stub).unwrap().unwrap();
+        let print = layout(&sheets, &Stub, &options).unwrap();
+        assert!(print.diagnostics.is_empty());
+        for page in [&screen.pages[0], &print.pages[0]] {
+            let left = text_of(page, "30").unwrap().1;
+            let right = text_of(page, "3.00").unwrap().1;
+            assert!(left.x < right.x && left.y == right.y);
+            assert!(text_of(page, "Top").unwrap().1.y < right.y);
+            assert!(page.primitives.iter().any(|p| matches!(p, Primitive::Shape { style, .. } if style.fill == "#4472C4")));
+            assert!(page.primitives.iter().any(|p| matches!(p, Primitive::Shape { style, .. } if style.fill == "#ED7D31")));
+        }
+    }
+}
+
+#[test]
+fn one_page_wide_ignores_only_the_column_break() {
+    let mut ws = sheet("Data");
+    ws.cells.insert("N90".into(), text_cell("end"));
+    let mut setup = WorkbookPageSetup { fit_to_page: true, fit_to_width: 1, fit_to_height: 0,
+        column_breaks: vec![5], row_breaks: vec![31], ..Default::default() };
+    let (rows, cols) = crate::page_breaks(&ws, &setup, &Stub);
+    assert!(cols.is_empty() && rows.contains(&31));
+    setup.fit_to_page = false;
+    assert!(crate::page_breaks(&ws, &setup, &Stub).1.contains(&5));
+}
+
+#[test]
+fn a_screen_only_chart_does_not_extend_print_or_leave_a_title() {
+    let (mut ws, charts) = chart_fixture(&titled_spec(designllm_contracts::WorkbookChartType::Line));
+    let mut item = drawing((0, 80), (6, 105), designllm_contracts::WorkbookDrawingKind::Chart {
+        title: "secret".into(), part: "xl/charts/chart1.xml".into(), media: None, spec: None,
+    });
+    ws.cells.clear();
+    item.size_emu = designllm_drawingml_chart::workbook::SCREEN_ONLY_EXTENT;
+    ws.drawings.push(item);
+    let sheets = [ws];
+    assert!(charts::chart_scene(&sheets, 0, 0, &charts, &Stub).unwrap().is_some());
+    let scene = layout(&sheets, &Stub, &LayoutOptions { charts, ..Default::default() }).unwrap();
+    assert!(scene.pages.is_empty());
+}
+
+#[test]
+fn a_chart_crossing_both_breaks_keeps_one_scale_and_four_clipped_slices() {
+    let mut spec = titled_spec(designllm_contracts::WorkbookChartType::ColumnClustered);
+    spec.title = Some("CHTXON".into());
+    let (mut ws, charts) = chart_fixture(&spec);
+    ws.page_setup = Some(WorkbookPageSetup { row_breaks: vec![14], column_breaks: vec![3], ..Default::default() });
+    ws.drawings.push(drawing((0, 6), (8, 24), designllm_contracts::WorkbookDrawingKind::Chart {
+        title: String::new(), part: "xl/charts/chart1.xml".into(), media: None, spec: None,
+    }));
+    let pages = layout(&[ws], &Stub, &LayoutOptions { charts, ..Default::default() }).unwrap().pages;
+    assert_eq!(pages.len(), 4);
+    let mut widths = BTreeSet::new();
+    for page in &pages {
+        let clip = &page.node_clips[0];
+        let frame = page.primitives.iter().find_map(|p| match p {
+            Primitive::Shape { bounds, node_id, .. } if *node_id == clip.node_id => Some(*bounds),
+            _ => None,
+        }).unwrap();
+        widths.insert(frame.width);
+        assert!(clip.rect.width < frame.width && clip.rect.height < frame.height);
+    }
+    assert_eq!(widths.len(), 1);
+    assert!(text_of(&pages[2], "CHTXON").is_some() && text_of(&pages[3], "CHTXON").is_none());
+    assert!(text_of(&pages[3], "Quarter").is_some());
+}
+
+#[test]
+fn empty_sections_never_reach_a_text_node_even_with_a_stale_display() {
+    let mut ws = sheet("S");
+    for (i, (fmt, num)) in [(";;;", None), ("0;0;0;", None), (";", Some(1.0)), (";", Some(-1.0)),
+        (";0;0", Some(1.0)), ("0;;0;@", Some(-1.0)), ("0;0;;@", Some(0.0)), (";;;", Some(0.0))].into_iter().enumerate() {
+        let mut cell = num.map_or_else(|| text_cell("secret"), |v| number_cell("secret", v));
+        cell.number_format = fmt.into();
+        ws.cells.insert(format!("A{}", i + 1), cell);
+    }
+    for (i, fmt) in [";", "0;0;0", r#""a;b";0;0"#, r#"0\;;0;0"#, ";;;@"].into_iter().enumerate() {
+        ws.cells.insert(format!("B{}", i + 1), WorkbookCell { number_format: fmt.into(), ..text_cell("ok") });
+    }
+    let pages = layout_one(&ws);
+    assert_eq!(texts(&pages[0]), vec!["ok"; 5]);
+    assert_eq!(ws.cells["A1"].input, "secret");
+}
+
+#[test]
+fn spill_runs_continue_both_ways_and_stop_at_a_value() {
+    for (source, align) in [("A1", "left"), ("C1", "center"), ("D1", "right")] {
+        let mut ws = sheet("S");
+        ws.page_setup = Some(WorkbookPageSetup { print_area: Some("A1:D1".into()), column_breaks: vec![3], ..Default::default() });
+        ws.cells.insert(source.into(), WorkbookCell { align: align.into(), ..text_cell("abcdefghijklmnopqrstuvwxyz") });
+        let pages = layout_one(&ws);
+        assert_eq!(pages.len(), 2);
+        assert!(texts(&pages[0])[0].starts_with("abc") && texts(&pages[1])[0].ends_with("xyz"));
+        if align == "right" {
+            ws.cells.insert("C1".into(), text_cell("stop"));
+            let pages = layout_one(&ws);
+            assert!(texts(&pages[0]).is_empty());
+            assert!(texts(&pages[1])[1].ends_with("xyz"));
+        }
+    }
+    let style = Style { font_size: crate::draw::emu(10.0), ..Default::default() };
+    let lines = crate::draw::wrap_lines(&Stub, "WRAPPEDTEXT FILLS", &style, crate::draw::emu(40.0), 3).unwrap();
+    assert_eq!(lines, ["WRAPPEDT", "EXT", "FILLS"]);
+}
+
+#[test]
+fn general_uses_scientific_notation_before_hashes() {
+    let mut ws = sheet("S");
+    let mut value = number_cell("123456789012", 123456789012.0);
+    value.number_format = "General".into();
+    ws.cells.insert("A1".into(), value.clone());
+    value.number_format = "0".into();
+    ws.cells.insert("A2".into(), value);
+    ws.column_widths.push(column(11.5));
+    let shown = texts(&layout_one(&ws)[0]);
+    assert_eq!(shown[0], "1.2346E+11");
+    assert!(shown[1].chars().all(|ch| ch == '#'));
+}
+
+#[test]
+fn conditional_fill_needs_no_cell_record_and_respects_merges() {
+    use designllm_contracts::{WorkbookCfKind, WorkbookCfRule, WorkbookConditionalFormat, WorkbookDxf};
+    let mut ws = sheet("Main");
+    ws.merges.push("A1:B1".into());
+    ws.conditional_formats.push(WorkbookConditionalFormat {
+        ranges: vec!["A1:B1".into(), "C2".into()],
+        rules: vec![WorkbookCfRule {
+            priority: 1, stop_if_true: true, kind: WorkbookCfKind::Expression { formula: "ISBLANK(A1)".into() },
+            format: Some(WorkbookDxf { fill: Some("#FFC7CE".into()), ..Default::default() }),
+        }],
+    });
+    let pages = layout_one(&ws);
+    let filled: Vec<_> = pages[0].primitives.iter().filter_map(|p| match p {
+        Primitive::Shape { node_id, style, .. } if style.fill == "#FFC7CE" => Some(node_id.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(filled, ["s0-fill-1-1", "s0-fill-2-3"]);
+    assert!(ws.cells.is_empty());
+}
+
+#[test]
+fn an_absolute_chart_on_a_blank_sheet_prints_at_full_size() {
+    let (mut ws, charts) = chart_fixture(&titled_spec(designllm_contracts::WorkbookChartType::Line));
+    ws.cells.clear();
+    let mut item = drawing((0, 0), (1, 1), designllm_contracts::WorkbookDrawingKind::Chart {
+        title: String::new(), part: "xl/charts/chart1.xml".into(), media: None, spec: None,
+    });
+    item.to = None;
+    item.size_emu = (crate::draw::emu(360.0), crate::draw::emu(210.0));
+    ws.drawings.push(item);
+    let options = LayoutOptions { charts, ..Default::default() };
+    let scene = layout(&[ws], &Stub, &options).unwrap();
+    assert_eq!(scene.pages.len(), 1);
+    assert!(scene.pages[0].node_clips.is_empty());
+    assert!(text_of(&scene.pages[0], "Quarter").is_some());
 }

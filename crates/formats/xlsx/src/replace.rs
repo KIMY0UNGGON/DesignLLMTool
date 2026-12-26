@@ -1,4 +1,4 @@
-//! 찾기 및 바꾸기 > 모두 바꾸기 (X5-G 홈 > 편집). Search displayed values, formula inputs, or legacy notes.
+//! 찾기 및 바꾸기 > 모두 바꾸기 (X5-G 홈 > 편집). Replace formula-bar content or legacy notes.
 //! Options follow Excel: 대/소문자 구분, 전체 셀 내용 일치,
 //! 찾는 위치 (수식, 값 or 메모).
 use crate::{invalid, sheet};
@@ -24,9 +24,11 @@ fn searchable(pkg: &Package, cell: Node, look_in: FindLookIn) -> DltResult<Optio
         }
         "inlineStr" => sheet::child(cell, "is").map(sheet::string_item_text).unwrap_or_default(),
         "str" | "n" => match sheet::child(cell, "v").and_then(|v| v.text()) {
-            Some(text) => text.to_owned(),
+            Some(text) => sheet::decode_xstring(text),
             None => return Ok(None),
         },
+        // An error constant such as #N/A is found by its own text, as Excel finds it in the formula bar and in the values.
+        "e" => sheet::child(cell, "v").and_then(|v| v.text()).unwrap_or_default().to_owned(),
         "b" => match sheet::child(cell, "v").and_then(|v| v.text()) {
             Some("1") => "TRUE".to_owned(),
             Some("0") => "FALSE".to_owned(),
@@ -79,6 +81,27 @@ fn formatted_number(parser: &mut Model<'_>, input: &str, display: &str) -> DltRe
     parsed_number(parser, &value)
 }
 
+/// The text of a percent-formatted number as the formula bar shows it: 0.5 is `50%`, 0.125 is `12.5%` (Excel 16).
+fn percent_text(value: f64) -> String {
+    let digits = format!("{:.10}", value * 100.0);
+    format!("{}%", digits.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// What Excel searches in the formula bar of a cell that holds no formula: a percent-formatted number shows its percent sign.
+fn formula_bar_text(input: &str, display: &str, numeric: Option<f64>) -> String {
+    match numeric {
+        Some(value) if display.ends_with('%') => percent_text(value),
+        _ => input.to_owned(),
+    }
+}
+
+/// A plain decimal such as `009`, `-1.5` or `42`: the replaced text of a text cell is read as a number when it is one of these.
+fn is_plain_number(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    !whole.is_empty() && whole.bytes().all(|b| b.is_ascii_digit()) && fraction.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Replaces `find` with `replace` in the cells of `part` (inside `bounds` when given). Returns the number of cells changed.
 #[cfg(test)]
 pub(crate) fn replace(pkg: &mut Package, part: &str, bounds: Option<Bounds>, find: &str, replacement: &str, options: &FindOptions) -> DltResult<usize> {
@@ -129,14 +152,33 @@ pub(crate) fn replace_cells(pkg: &mut Package, part: &str, bounds: Option<Bounds
                         continue;
                     }
                 }
-                let has_formula = sheet::child(cell, "f").is_some();
-                if has_formula && options.look_in != FindLookIn::Formulas { continue; }
+                let formula = sheet::child(cell, "f");
+                let has_formula = formula.is_some();
+                if options.look_in == FindLookIn::Values && formula.is_some_and(|f| f.attribute("t").is_some()) { continue; }
                 if !has_formula && searchable(pkg, cell, options.look_in)?.is_none() { continue; }
                 let Some(shown) = worksheet.cells.get(reference) else { continue };
-                let text = if options.look_in == FindLookIn::Values { &shown.display } else { &shown.input };
-                let Some(new) = replace_in(&text, find, replacement, options) else { continue };
-                if new == *text { continue; }
+                // Range.Replace searches the formula bar even after a Find in values.
+                let text = if has_formula { shown.input.clone() } else { formula_bar_text(&shown.input, &shown.display, shown.numeric_value) };
+                let new = match replace_in(&text, find, replacement, options) {
+                    Some(new) => new,
+                    // Keep whole-value numeric edits in the grid's displayed format.
+                    None if options.look_in == FindLookIn::Values && options.entire_cell && !has_formula && shown.numeric_value.is_some()
+                        && replace_in(&shown.display, find, replacement, options).is_some()
+                        && formatted_number(&mut parser, replacement, &shown.display)?.is_some() => replacement.to_string(),
+                    None => continue,
+                };
+                if new == text { continue; }
                 let literal = !has_formula && matches!(cell.attribute("t"), Some("s" | "inlineStr" | "str"));
+                // A text-formatted (@) cell takes the replaced text as a number when it is one: `001` with 1 replaced by 9 is 9 (Excel 16).
+                // The same change in a General text cell is not measured, so that cell keeps the text.
+                let (new, literal) = if literal && shown.number_format == "@" && is_plain_number(&new) {
+                    match parsed_number(&mut parser, &new)? {
+                        Some(value) => (value.to_string(), false),
+                        None => (new, literal),
+                    }
+                } else {
+                    (new, literal)
+                };
                 let numeric = !has_formula && cell.attribute("t").unwrap_or("n") == "n";
                 let new = if numeric && !new.is_empty() && !new.starts_with('=') {
                     // shortcut: unrecognized formatted numbers become text; use format-aware parsing when available.
@@ -206,5 +248,35 @@ mod tests {
         let doc = sheet::document(sheet.as_bytes()).unwrap();
         let texts: Vec<Option<String>> = doc.descendants().filter(|n| n.has_tag_name((NS, "c"))).map(|c| searchable(&pkg, c, FindLookIn::Values).unwrap()).collect();
         assert_eq!(texts, [Some("東京".to_owned()), Some("ab".to_owned()), Some("大阪".to_owned())]);
+    }
+
+    /// Excel 16 (COM): an error constant `#N/A` is found by its text, in the formula bar and in the values.
+    #[test]
+    fn an_error_constant_is_searched_by_its_text() {
+        const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+        let pkg = Package::open(&crate::blank().unwrap()).unwrap();
+        let sheet = format!(r#"<worksheet xmlns="{NS}"><sheetData><row r="14"><c r="A14" t="e"><v>#N/A</v></c></row></sheetData></worksheet>"#);
+        let doc = sheet::document(sheet.as_bytes()).unwrap();
+        let cell = doc.descendants().find(|n| n.has_tag_name((NS, "c"))).unwrap();
+        assert_eq!(searchable(&pkg, cell, FindLookIn::Formulas).unwrap(), Some("#N/A".to_owned()));
+        assert_eq!(searchable(&pkg, cell, FindLookIn::Values).unwrap(), Some("#N/A".to_owned()));
+    }
+
+    /// Excel 16 (COM): a percent-formatted 0.5 is found as `50%` in the formula bar; a thousands-formatted 1234 is found as 1234.
+    #[test]
+    fn a_percent_number_is_searched_as_its_formula_bar_text() {
+        assert_eq!(formula_bar_text("0.5", "50%", Some(0.5)), "50%");
+        assert_eq!(formula_bar_text("0.125", "13%", Some(0.125)), "12.5%");
+        assert_eq!(formula_bar_text("1234", "1,234", Some(1234.0)), "1234");
+    }
+
+    /// A text cell that takes a replaced plain number reads it as a number (`009` is 9), while `1,234` and `1e3` stay text.
+    #[test]
+    fn only_plain_decimals_are_read_as_numbers_after_a_replace() {
+        assert!(is_plain_number("009"));
+        assert!(is_plain_number("-1.5"));
+        assert!(!is_plain_number("1,234"));
+        assert!(!is_plain_number("1e3"));
+        assert!(!is_plain_number("-"));
     }
 }

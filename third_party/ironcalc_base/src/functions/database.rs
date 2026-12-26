@@ -8,6 +8,22 @@ use crate::{
 use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex};
 
 impl<'a> Model<'a> {
+    fn database_criteria(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<crate::calc_result::Range, CalcResult> {
+        let range = self.get_reference(arg, cell)?;
+        if range.left.row == range.right.row && range.left.column == range.right.column {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Criteria need a header and data".into(),
+            ));
+        }
+        Ok(range)
+    }
+
     // =DAVERAGE(database, field, criteria)
     pub(crate) fn fn_daverage(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 3 {
@@ -24,7 +40,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };
@@ -87,7 +103,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };
@@ -137,7 +153,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };
@@ -210,7 +226,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };
@@ -264,7 +280,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };
@@ -311,7 +327,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };
@@ -374,7 +390,7 @@ impl<'a> Model<'a> {
         let field_col = self.resolve_db_field_column(db_left, db_right, &args[1], cell)?;
 
         let criteria = {
-            let r = self.get_reference(&args[2], cell)?;
+            let r = self.database_criteria(&args[2], cell)?;
             (r.left, r.right)
         };
 
@@ -874,7 +890,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let criteria = match self.get_reference(&args[2], cell) {
+        let criteria = match self.database_criteria(&args[2], cell) {
             Ok(r) => (r.left, r.right),
             Err(e) => return e,
         };

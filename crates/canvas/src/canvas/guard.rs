@@ -92,6 +92,8 @@ pub(crate) fn undrawn_style_fields(style: &Style, kind: Option<NodeKind>) -> Vec
     }
     let mut out = Vec::new();
     if style.baseline.is_some() { out.push("baseline"); }
+    if style.char_rel_size_percent.is_some() { out.push("char_rel_size_percent"); }
+    if style.char_offset_percent.is_some() { out.push("char_offset_percent"); }
     if kind != Some(NodeKind::Line) {
         if style.stroke_start.is_some() { out.push("stroke_start"); }
         if style.stroke_end.is_some() { out.push("stroke_end"); }
@@ -128,6 +130,8 @@ pub(crate) fn undrawn_style_fields(style: &Style, kind: Option<NodeKind>) -> Vec
 fn patch_undrawn(patch: &StylePatch, kind: Option<NodeKind>) -> Vec<&'static str> {
     let mut out = Vec::new();
     if patch.baseline.is_some() { out.push("baseline"); }
+    if patch.char_rel_size_percent.is_some() { out.push("char_rel_size_percent"); }
+    if patch.char_offset_percent.is_some() { out.push("char_offset_percent"); }
 
     if matches!(kind, Some(NodeKind::Image | NodeKind::Video | NodeKind::Line | NodeKind::Path | NodeKind::Group)) {
         if patch.font_weight.is_some() { out.push("font_weight"); }

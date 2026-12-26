@@ -15,9 +15,9 @@ impl<'a> Model<'a> {
                 Ok(v) => v,
                 Err(e) => {
                     return Err(CalcResult::Error {
-                        error: Error::VALUE,
+                        error: e,
                         origin: cell,
-                        message: format!("Unsupported array argument: {}", e),
+                        message: "Error in array".to_string(),
                     })
                 }
             },
@@ -33,9 +33,12 @@ impl<'a> Model<'a> {
                     });
                 }
             }
+            CalcResult::Number(value) => vec![Some(value)],
+            CalcResult::String(_) | CalcResult::EmptyCell | CalcResult::EmptyArg => vec![],
+            error @ CalcResult::Error { .. } => return Err(error),
             _ => {
                 return Err(CalcResult::Error {
-                    error: Error::NIMPL,
+                    error: Error::NA,
                     origin: cell,
                     message: "Unsupported argument type".to_string(),
                 })
@@ -66,7 +69,7 @@ impl<'a> Model<'a> {
 
         if values.is_empty() {
             return CalcResult::Error {
-                error: Error::NUM,
+                error: Error::NA,
                 origin: cell,
                 message: "No numeric values for RANK.EQ".to_string(),
             };
@@ -140,7 +143,7 @@ impl<'a> Model<'a> {
 
         if values.is_empty() {
             return CalcResult::Error {
-                error: Error::NUM,
+                error: Error::NA,
                 origin: cell,
                 message: "No numeric values for RANK.AVG".to_string(),
             };

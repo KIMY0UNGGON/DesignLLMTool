@@ -59,20 +59,6 @@ impl DesignMode {
     }
 }
 
-/// Matches an ASCII keyword on whole-word boundaries (preventing `"app"` in `"happy"` or
-/// `"art"` in `"startup"`), while allowing substring matching for non-ASCII / Korean words
-/// where grammatical particles attach directly.
-fn matches_keyword(lower: &str, keyword: &str) -> bool {
-    if !keyword.is_ascii() {
-        return lower.contains(keyword);
-    }
-    lower.match_indices(keyword).any(|(start, _)| {
-        let before = lower[..start].chars().next_back();
-        let after = lower[start + keyword.len()..].chars().next();
-        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
-    })
-}
-
 /// Korean particles that may follow a style tag or a cue inside one eojeol (`커피를`, `읽기용으로`).
 const KO_PARTICLES: &[&str] = &["에서", "으로", "은", "는", "이", "가", "을", "를", "의", "에", "와", "과", "로", "도", "만", "용", "및", "등"];
 /// Nouns that may follow a Korean deck cue inside one eojeol (`발표자료`, `배포용문서`), each optionally with a particle.
@@ -115,7 +101,7 @@ fn ascii_word_at(text: &str, start: usize, end: usize) -> bool {
 
 /// Whether a style tag occurs in the subject. An English tag needs whole words (non-ASCII is a boundary); a Korean tag
 /// must be a whole eojeol, alone or with one particle (`커피`, `커피를`), so `카페인` holds no `카페` and `장인어른` no `장인`.
-fn tag_matches(subject_lower: &str, tag: &str) -> bool {
+pub(crate) fn tag_matches(subject_lower: &str, tag: &str) -> bool {
     subject_lower.match_indices(tag).any(|(start, _)| {
         let end = start + tag.len();
         if tag.is_ascii() {
@@ -125,6 +111,39 @@ fn tag_matches(subject_lower: &str, tag: &str) -> bool {
         }
     })
 }
+
+/// Nouns made of `전시` (exhibition) and a suffix. `전시` alone starts other words too (`전시간`, all the time).
+const KO_EXHIBITION_SUFFIXES: &[&str] = &["회", "장", "관", "실", "품", "작", "물", "용", "전", "기획", "디자인", "포스터", "안내", "소개", "홍보", "콘텐츠"];
+/// Kinds of exhibition written as one word with `전시`. Any other word that ends in it is a place name (`대전시`, Daejeon City).
+const KO_EXHIBITION_COMPOUNDS: &[&str] = &["상설전시", "기획전시", "특별전시", "사진전시", "작품전시", "미술전시", "온라인전시", "졸업전시", "개인전시", "단체전시"];
+
+/// Whether a mode cue occurs in the text. An English cue needs whole words (non-ASCII is a boundary). A Korean cue starts its
+/// eojeol (`앱스토어`, `포스터를`) or ends it, alone or with one particle (`쇼핑앱`, `행사포스터는`), so a cue inside another word does
+/// not count. `전시` is matched more narrowly: see [`KO_EXHIBITION_COMPOUNDS`].
+fn mode_cue(text_lower: &str, cue: &str) -> bool {
+    if cue == "전시" {
+        return KO_EXHIBITION_COMPOUNDS.iter().any(|word| tag_matches(text_lower, word))
+            || text_lower.match_indices(cue).any(|(start, _)| {
+                at_word_start(text_lower, start)
+                    && eojeol_rest(text_lower, start + cue.len(), 12)
+                        .is_some_and(|rest| ko_particle_only(rest) || KO_EXHIBITION_SUFFIXES.iter().any(|suffix| rest.strip_prefix(suffix).is_some_and(ko_particle_only)))
+            });
+    }
+    text_lower.match_indices(cue).any(|(start, _)| {
+        let end = start + cue.len();
+        if cue.is_ascii() {
+            ascii_word_at(text_lower, start, end)
+        } else {
+            at_word_start(text_lower, start) || eojeol_rest(text_lower, end, 8).is_some_and(ko_particle_only)
+        }
+    })
+}
+
+/// Deliverables that persuade whatever they are about: a poster for an app is a poster, not an app screen.
+const PERSUADE_DELIVERABLES: &[&str] = &[
+    "poster", "posters", "landing", "banner", "banners", "flyer", "flyers", "leaflet", "brochure", "billboard", "invitation", "social post",
+    "포스터", "랜딩", "배너", "전단", "전단지", "리플렛", "브로슈어", "현수막", "초대장",
+];
 
 /// How a Korean deck cue may sit inside its eojeol.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -368,34 +387,25 @@ pub fn mode_for_request(kind: ArtifactKind, title: &str, request: &str) -> Desig
 /// Infer the best-fit design mode from artifact kind and title/prompt hint.
 pub fn mode_for(kind: ArtifactKind, hint: &str) -> DesignMode {
     let lower = hint.to_lowercase();
-    let has_any = |words: &[&str]| words.iter().any(|w| matches_keyword(&lower, w));
+    let has_any = |words: &[&str]| words.iter().any(|w| mode_cue(&lower, w));
     match kind {
         ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Figure | ArtifactKind::Xlsx | ArtifactKind::Xlsm => {
             DesignMode::Read
         }
         ArtifactKind::Slides => SlidesCues::of(hint).mode(),
-        ArtifactKind::WebCode => {
-            if has_any(&["dashboard", "admin", "app", "settings", "form", "login", "대시보드", "관리자", "앱", "로그인"]) {
-                DesignMode::Operate
-            } else if has_any(&["portfolio", "gallery", "showcase", "exhibition", "포트폴리오", "전시", "쇼케이스"]) {
-                DesignMode::Experience
-            } else {
-                DesignMode::Persuade
-            }
-        }
-        ArtifactKind::Canvas => {
-            if crate::manual::mentions_paper_figure(hint)
-                || has_any(&["resume", "report", "whitepaper", "이력서", "보고서", "문서"])
+        ArtifactKind::WebCode | ArtifactKind::Canvas => {
+            if kind == ArtifactKind::Canvas && (crate::manual::mentions_paper_figure(hint)
+                || has_any(&["resume", "report", "whitepaper", "이력서", "보고서", "문서"]))
             {
                 DesignMode::Read
             } else if has_any(&[
                 "portfolio", "showcase", "gallery", "exhibition", "lookbook", "museum", "art",
-                "포트폴리오", "쇼케이스", "전시", "갤러리", "화보",
+                "포트폴리오", "쇼케이스", "전시", "갤러리", "화보", "박물관", "미술",
             ]) {
                 DesignMode::Experience
-            } else if has_any(&[
+            } else if !has_any(PERSUADE_DELIVERABLES) && has_any(&[
                 "mobile", "screen", "app", "dashboard", "login", "ui", "settings", "console", "tool", "form",
-                "모바일", "화면", "앱", "대시보드", "로그인", "설정",
+                "admin", "모바일", "화면", "앱", "대시보드", "로그인", "설정", "관리자", "양식", "콘솔", "도구",
             ]) {
                 DesignMode::Operate
             } else {
@@ -490,6 +500,33 @@ pub struct VisualArchetype {
     pub tags: &'static [&'static str],
     pub summary: &'static str,
 }
+
+const SLATE_NOCTURNE: VisualArchetype = VisualArchetype {
+    id: "slate-nocturne",
+    name: "Slate Nocturne",
+    modes: &[DesignMode::Read, DesignMode::Persuade],
+    color_strategy: ColorStrategy::Restrained,
+    polarity: Polarity::Dark,
+    temperature: Temperature::Neutral,
+    type_character: TypeCharacter::HumanistClean,
+    elevation: ElevationGrammar::HairlineFlat,
+    rhythm: LayoutRhythm::ModularGrid,
+    heading_font: "Pretendard",
+    body_font: "Pretendard",
+    type_scale_ratio: 2.0,
+    radius_px: 4,
+    palette: ArchetypePalette {
+        ground: "#161616",
+        surface: "#242424",
+        ink: "#F2F2F0",
+        muted: "#A6A6A6",
+        accent: "#E0A33A",
+        on_accent: "#161616",
+        hairline: "#3A3A3A",
+    },
+    tags: &["lecture", "demo", "night", "seminar", "keynote", "dark", "talk", "야간", "발표", "데모", "세미나", "다크"],
+    summary: "Neutral matte-ink dark stage for dim-room talks and evening reading, with crisp off-white type and warm ochre highlights.",
+};
 
 /// 21 built-in offline visual archetypes. Every palette avoids stock defaults, navy surfaces, and cream slop,
 /// and passes WCAG contrast (`ink/ground`, `muted/ground`, `ink/surface`, `on_accent/accent`, `accent/surface`)
@@ -1015,32 +1052,7 @@ pub const ARCHETYPES: &[VisualArchetype] = &[
         tags: &["lookbook", "portfolio", "botanical", "journal", "showcase", "design", "editorial", "화보", "포트폴리오", "저널", "쇼케이스", "디자인"],
         summary: "Cool mineral-tinted folio pairing classical serif display titles with botanical spruce accents and airy editorial pacing.",
     },
-    VisualArchetype {
-        id: "slate-nocturne",
-        name: "Slate Nocturne",
-        modes: &[DesignMode::Read, DesignMode::Persuade],
-        color_strategy: ColorStrategy::Restrained,
-        polarity: Polarity::Dark,
-        temperature: Temperature::Neutral,
-        type_character: TypeCharacter::HumanistClean,
-        elevation: ElevationGrammar::HairlineFlat,
-        rhythm: LayoutRhythm::ModularGrid,
-        heading_font: "Pretendard",
-        body_font: "Pretendard",
-        type_scale_ratio: 2.0,
-        radius_px: 4,
-        palette: ArchetypePalette {
-            ground: "#161616",
-            surface: "#242424",
-            ink: "#F2F2F0",
-            muted: "#A6A6A6",
-            accent: "#E0A33A",
-            on_accent: "#161616",
-            hairline: "#3A3A3A",
-        },
-        tags: &["lecture", "demo", "night", "seminar", "keynote", "dark", "talk", "야간", "발표", "데모", "세미나", "다크"],
-        summary: "Neutral matte-ink dark stage for dim-room talks and evening reading, with crisp off-white type and warm ochre highlights.",
-    },
+    SLATE_NOCTURNE,
 ];
 
 /// One selected direction with its diversity role: `restrained`, `bold`, and for the third slot `subject_fit` when its
@@ -1092,7 +1104,7 @@ impl SelectedDirection {
 }
 
 /// Deterministic FNV-1a 64-bit hash so identical inputs always select the same 3 directions offline.
-fn fnv1a(text: &str) -> u64 {
+pub(crate) fn fnv1a(text: &str) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for byte in text.as_bytes() {
         hash ^= u64::from(*byte);
@@ -1163,7 +1175,10 @@ pub fn select_directions(mode: DesignMode, subject: &str, recent: &[String]) -> 
     let subject_lower = first_chars(subject.trim(), 1000).to_lowercase();
     let seed = fnv1a(&format!("{}|{}", mode.as_str(), subject_lower));
 
-    let mode_pool: Vec<&VisualArchetype> = ARCHETYPES.iter().filter(|a| a.modes.contains(&mode)).collect();
+    const PITCH_SLATE: VisualArchetype = VisualArchetype { type_scale_ratio: 2.5, ..SLATE_NOCTURNE };
+    let mode_pool: Vec<&VisualArchetype> = ARCHETYPES.iter().filter(|a| a.modes.contains(&mode))
+        .map(|a| if mode == DesignMode::Persuade && a.id == SLATE_NOCTURNE.id { &PITCH_SLATE } else { a })
+        .collect();
     let pool: Vec<&VisualArchetype> = if mode_pool.len() >= 3 {
         mode_pool
     } else {
@@ -1244,16 +1259,8 @@ pub fn select_directions(mode: DesignMode, subject: &str, recent: &[String]) -> 
         (slot2, slot3)
     } else {
         let slot2 = pick_bold(&[slot1.id]);
-        let remaining_for_fit: Vec<&VisualArchetype> = ARCHETYPES
-            .iter()
-            .filter(|a| a.id != slot1.id && a.id != slot2.id)
-            .filter(|a| a.modes.contains(&mode))
-            .collect();
-        let fit_pool = if remaining_for_fit.is_empty() {
-            ARCHETYPES.iter().filter(|a| a.id != slot1.id && a.id != slot2.id).collect()
-        } else {
-            fresh_first(&remaining_for_fit)
-        };
+        let remaining_for_fit: Vec<_> = pool.iter().copied().filter(|a| a.id != slot1.id && a.id != slot2.id).collect();
+        let fit_pool = fresh_first(&remaining_for_fit);
         let slot3 = fit_pool
             .iter()
             .copied()
@@ -1580,7 +1587,50 @@ mod tests {
     }
 
     #[test]
+    fn a_persuasive_deliverable_wins_over_the_app_it_is_about_and_korean_cues_need_word_boundaries() {
+        use ArtifactKind::{Canvas, WebCode};
+        for (kind, title, mode) in [
+            (Canvas, "앱 출시 포스터", DesignMode::Persuade),
+            (Canvas, "SaaS app landing page", DesignMode::Persuade),
+            (WebCode, "SaaS app landing page", DesignMode::Persuade),
+            (WebCode, "앱 랜딩페이지", DesignMode::Persuade),
+            (Canvas, "모바일앱 출시포스터를", DesignMode::Persuade),
+            (Canvas, "대전시 축제 포스터", DesignMode::Persuade),
+            (WebCode, "대전시 관광 안내", DesignMode::Persuade),
+            (Canvas, "상설전시 안내", DesignMode::Experience),
+            (Canvas, "전시회 포스터", DesignMode::Experience),
+            (Canvas, "봄 전시를 위한 화면", DesignMode::Experience),
+            (WebCode, "사진 전시", DesignMode::Experience),
+            (Canvas, "쇼핑앱 결제", DesignMode::Operate),
+            (Canvas, "로그인 화면", DesignMode::Operate),
+            (WebCode, "관리자 대시보드", DesignMode::Operate),
+            (WebCode, "Admin app", DesignMode::Operate),
+        ] {
+            assert_eq!(mode_for(kind, title), mode, "{kind:?} {title}");
+        }
+    }
+
+    #[test]
+    fn persuade_directions_meet_the_scale_floor_including_slate() {
+        for subject in ["night seminar", ""] {
+            for fresh in ARCHETYPES.iter().filter(|a| a.modes.contains(&DesignMode::Persuade)) {
+                let recent: Vec<_> = ARCHETYPES.iter().filter(|a| a.id != fresh.id && a.id != SLATE_NOCTURNE.id).map(|a| a.id.to_owned()).collect();
+                let picks = select_directions(DesignMode::Persuade, subject, &recent);
+                assert!(picks.iter().any(|p| p.archetype.id == SLATE_NOCTURNE.id));
+                for pick in picks {
+                    assert!(pick.archetype.type_scale_ratio >= 2.5, "{}", pick.archetype.id);
+                }
+            }
+        }
+        assert_eq!(SLATE_NOCTURNE.type_scale_ratio, 2.0);
+    }
+
+    #[test]
     fn mode_for_routes_different_tasks_to_distinct_modes() {
+        for (phrase, mode) in [("gallery", DesignMode::Experience), ("갤러리", DesignMode::Experience),
+            ("settings", DesignMode::Operate), ("설정 화면", DesignMode::Operate)] {
+            assert_eq!(mode_for(ArtifactKind::WebCode, phrase), mode);
+        }
         assert_eq!(mode_for(ArtifactKind::Canvas, "Launch poster"), DesignMode::Persuade);
         assert_eq!(mode_for(ArtifactKind::Canvas, "Landing page"), DesignMode::Persuade);
         assert_eq!(mode_for(ArtifactKind::Canvas, "Happy Birthday"), DesignMode::Persuade, "'app' inside 'happy' must not route to Operate");

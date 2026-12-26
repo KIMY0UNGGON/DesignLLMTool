@@ -63,6 +63,9 @@ pub struct RunProps {
     /// as `TextShaping::spacing`. Read for the layout only: the element is kept as written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spacing: Option<i64>,
+    /// Word character width (w:w), as thousandths for the renderer. Preserve the original XML on save.
+    #[serde(skip)]
+    pub scale_x: Option<u32>,
     /// `w:snapToGrid` (`Some(false)` for `w:val="0"`): the run takes the section's character grid (docs/office/word-docgrid-model.md
     /// §3.6). Read by the layout only (`StyleTable::run_snap_to_grid`); not written back.
     #[serde(skip)]
@@ -111,6 +114,7 @@ pub fn text_shaping(kern: Option<i64>, ligatures: Option<u8>, spacing: Option<i6
         word_fonts: true,
         // A document setting (`StyleTable::balanced_spaces`), not a run property.
         balanced_spaces: false,
+        char_spacing_percent: None,
     }
 }
 
@@ -174,7 +178,13 @@ pub fn auto_units(percent: u32) -> i64 {
 
 /// The percentage of the automatic multiple `units` (`w:line` in 240ths of a line), rounded half up.
 pub fn percent_of_auto(units: i64) -> u32 {
-    u32::try_from((units * 100 + 120) / 240).unwrap_or(u32::MAX)
+    u32::try_from((i128::from(units) * 100 + 120) / 240).unwrap_or(u32::MAX)
+}
+
+/// Preserve the source multiple across layout and save until its editable percentage changes.
+pub(crate) fn native_multiple(line: i64, percent: Option<u32>) -> Option<i64> {
+    let units = line.checked_neg()?;
+    (units > 0 && Some(percent_of_auto(units)) == percent).then_some(units)
 }
 
 /// ST_OnOff: an element with no `w:val` is on; `0`, `false` or `off` is off.
@@ -242,6 +252,8 @@ impl RunProps {
                 out.east_asia_lang = w_attr(child, "eastAsia").map(str::to_owned);
             } else if is_w(child, "spacing") {
                 out.spacing = w_attr(child, "val").and_then(units::parse_int).and_then(|twips| units::twips_to_emu(twips).ok());
+            } else if is_w(child, "w") {
+                out.scale_x = w_attr(child, "val").and_then(|v| v.parse::<u32>().ok()).filter(|v| (50..=200).contains(v)).map(|v| v * 10);
             } else if is_w(child, "kern") {
                 out.kern = w_attr(child, "val").and_then(units::parse_int).and_then(|hp| units::half_points_to_emu(hp).ok());
             } else if child.tag_name().namespace() == Some(tree::NS_W14) && child.tag_name().name() == "ligatures" {
@@ -292,6 +304,8 @@ impl RunProps {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ParaProps {
     pub align: Option<String>,
+    #[serde(skip)]
+    pub has_borders: bool,
     pub space_before: Option<i64>,
     pub space_after: Option<i64>,
     /// 0 = single (240 auto); >0 = exact pitch in EMU; <0 = auto line of |value|/240 lines.
@@ -432,6 +446,8 @@ impl ParaProps {
             if is_w(child, "jc") {
                 out.align = w_attr(child, "val").and_then(align_model).map(str::to_string);
                 out.distribute = w_attr(child, "val").map(|val| val == "distribute");
+            } else if is_w(child, "pBdr") {
+                out.has_borders = true;
             } else if is_w(child, "spacing") {
                 out.space_before = w_attr(child, "before")
                     .and_then(units::parse_int)
@@ -868,7 +884,8 @@ pub fn apply_para_props(
             attrs.push(("w:after", None));
         }
         if direct.contains("line_spacing") {
-            let line = internal_line(format);
+            let line = native_multiple(original.line_spacing.unwrap_or_default(), format.line_spacing_percent)
+                .map_or_else(|| internal_line(format), |units| -units);
             if line == 0 {
                 attrs.push(("w:line", Some("240".into())));
                 attrs.push(("w:lineRule", Some("auto".into())));
@@ -1168,6 +1185,18 @@ mod tests {
         assert_eq!(parse("<w:keepNext w:val=\"1\"/>").keep_next, Some(true));
         assert_eq!(parse("<w:keepNext w:val=\"0\"/>").keep_next, Some(false));
         assert_eq!(parse("<w:jc w:val=\"left\"/>").keep_next, None);
+    }
+
+    #[test]
+    fn a_direct_multiple_survives_a_rewrite_until_its_percentage_changes() {
+        let direct = BTreeSet::from(["line_spacing".to_string()]);
+        let original = ParaProps { line_spacing: Some(-260), ..Default::default() };
+        for (percent, expected) in [(108, "260"), (150, "360")] {
+            let mut parts = Vec::new();
+            let format = ParagraphFormat { line_spacing_percent: Some(percent), ..Default::default() };
+            apply_para_props(&mut parts, &direct, &format, &original, &ListWrite::default(), &mut Vec::new()).unwrap();
+            assert_eq!(tree::StartTag::parse(&parts[0].bytes).unwrap().get("w:line"), Some(expected));
+        }
     }
 
     #[test]

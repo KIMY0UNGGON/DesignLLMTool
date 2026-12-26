@@ -2,7 +2,7 @@
 //!
 //! The flow lays a run with an anchored object out as a placeholder box at the anchor. This module takes that box away and
 //! draws the object at the place `wp:positionH` and `wp:positionV` give: relative to the page, the margins, the column, or
-//! the anchor line, with an offset or an alignment. A picture is drawn at its size. A rectangle `wps` shape is drawn with
+//! the anchor line, with an offset or an alignment. A picture is drawn at its size. A closed `wps` shape is drawn with
 //! its fill and line, and a text box with a `wps:txbx` has its paragraphs laid out as a part of their own, inside half its
 //! line (`a:ln w`, drawn or not) and its insets, moved down by its `wps:bodyPr anchor` when it is lower than the box, and clipped
 //! to the box as Word clips it; with `a:spAutoFit` the box takes the height of its text, and text wraps around that height. A
@@ -11,7 +11,7 @@
 //! branch Word reads is drawn ([`chosen_branch`]): the `mc:Choice` whose `Requires` it knows, else the `mc:Fallback`.
 //! Text wraps around a picture or a box with `wrapSquare`, `wrapTight` or `wrapThrough` (its bounding box, on the sides `wrapText`
 //! names) or with `wrapTopAndBottom` (`flow::FloatWrap`), when its anchor is a paragraph of the body. Elsewhere, such as a table
-//! cell, the wrap is not applied and is reported (`docx.floating_wrap_not_applied`). Not drawn: a shape other than a rectangle,
+//! cell, the wrap is not applied and is reported (`docx.floating_wrap_not_applied`). Not drawn: unsupported geometry,
 //! a colour from the theme, and an object whose parts are missing (`docx.floating_object_not_rendered`).
 //!
 //! A `wp:anchor`'s frame is its extent grown by its `wp:effectExtent`: an alignment places that frame, an offset places the
@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use designllm_contracts::{
-    Artifact, AssetRef, Diagnostic, DltResult, EngineContext, FlowBlock, FlowDocument, Id, NodeClip, PageSetup, PathCommand, PathSpec,
+    Artifact, AssetRef, Diagnostic, DltResult, EngineContext, FlowBlock, FlowDocument, Id, NodeClip, NodeTransform, PageSetup, PathCommand, PathSpec,
     Point, Primitive, Rect, RenderPage, RenderProvider, RenderScene, Section, Size, SourceRegion, Style,
 };
 use designllm_flow as flow;
@@ -121,23 +121,8 @@ enum TextAnchor {
 enum Content {
     /// A picture, with how it is drawn (`vml_picture_style`).
     Picture(AssetRef, Option<Style>),
-    /// A rectangle `wps` shape. `line` is the outline the product draws (`a:ln` with `a:solidFill`); `line_width` the width
-    /// the outline takes from the text area, drawn or not (`a:ln w`; word-layout-model.md §4.13 `nofill6`). `autofit` is
-    /// `a:spAutoFit` in its `wps:bodyPr`: the box takes the height of its text. `rotation` is `a:xfrm rot` (60000ths of a degree),
-    /// which the product does not draw. `vml` marks a VML text box ([`vml_object`]), read into the same fields.
-    Box {
-        fill: String,
-        line: Option<(String, i64)>,
-        line_width: i64,
-        insets: [i64; 4],
-        autofit: bool,
-        anchor: TextAnchor,
-        rotation: i64,
-        vml: bool,
-        text: Option<BoxText>,
-    },
-    /// An oval `wps` shape without text (`prst="ellipse"`, record 470): its fill and its outline (colour, width).
-    Ellipse { fill: String, line: Option<(String, i64)> },
+    /// A closed shape, including its optional text story.
+    Box(BoxPaint),
     /// A line `wps` shape (`prst="line"`, record 470) from the top left to the bottom right of its box, or across it as
     /// `flipH`/`flipV` turn it; `arrow` an arrowhead at its end (`a:tailEnd`).
     Line { line: (String, i64), arrow: bool, flip_h: bool, flip_v: bool },
@@ -231,7 +216,7 @@ fn floating_objects(artifact: &Artifact, context: &EngineContext<'_>) -> DltResu
                     .ok_or_else(|| "VML picture kept in the package and not drawn: its size, place or image is not read".to_string()),
             };
             out.push((run.id.clone(), object.map(|mut object| {
-                if let Content::Box { text: Some(text), .. } = &mut object.content {
+                if let Content::Box(BoxPaint { text: Some(text), .. }) = &mut object.content {
                     setup.apply(text, &p.id, &original.styles);
                 }
                 Floating { in_body: body.contains(&p.id), ..object }
@@ -308,19 +293,21 @@ fn inline_shape_graphic<'a, 'input>(run: Node<'a, 'input>) -> Option<(Node<'a, '
     (graphic.attribute("uri") == Some(NS_WPS) && graphic.descendants().any(|n| is_ns(n, NS_WPS, "wsp"))).then_some((graphic, width))
 }
 
-/// Whether the engine draws the `wps` shape in the line of run `run` (`parse::drawn_object`): a rectangle whose fill and line it
+/// Whether the engine draws the `wps` shape in the line of run `run` (`parse::drawn_object`): a closed shape whose fill and line it
 /// reads, as [`shape_content`] reads them.
 pub(crate) fn drawn_inline_shape(run: Node<'_, '_>) -> bool {
     let Some((graphic, _)) = inline_shape_graphic(run) else { return false };
     let Some(sppr) = graphic.descendants().find(|n| is_ns(*n, NS_WPS, "wsp")).and_then(|wsp| elements(wsp).into_iter().find(|n| is_ns(*n, NS_WPS, "spPr"))) else { return false };
-    let rect = elements(sppr).into_iter().any(|n| is_ns(n, NS_A, "prstGeom") && n.attribute("prst") == Some("rect"));
+    let closed = elements(sppr).into_iter().any(|n| {
+        is_ns(n, NS_A, "prstGeom") && n.attribute("prst").is_some_and(|name| name == "rect" || preset_geometry(name, n, sppr).is_some())
+    });
     let fill = elements(sppr).into_iter().find(|n| is_ns(*n, NS_A, "solidFill")).is_none_or(|solid| solid_color(solid).is_some());
     let line = elements(sppr)
         .into_iter()
         .find(|n| is_ns(*n, NS_A, "ln"))
         .and_then(|ln| elements(ln).into_iter().find(|n| is_ns(*n, NS_A, "solidFill")))
         .is_none_or(|solid| solid_color(solid).is_some());
-    rect && fill && line
+    closed && fill && line
 }
 
 /// A `wps` shape in a text line: its run, its width (EMU), and what is drawn (`None`: a shape this module does not draw, which
@@ -353,8 +340,7 @@ fn inline_shapes(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<
             // A run, or the run of a tracked insertion of a text box (Word's tracked Insert Text Box, 425).
             let Some(child) = crate::model::run_child(tree.root(), &kids, &records, &run.id).and_then(crate::parse::object_run) else { continue };
             if let Some((graphic, width)) = inline_shape_graphic(child) {
-                // A shape in the line is drawn when it is a rectangle (record 470 draws floating ovals and lines only).
-                let content = shape_content(graphic, &run.id, &tree, &rels, &original.styles, &read, original.legacy_tables).filter(|c| matches!(c, Content::Box { .. }));
+                let content = shape_content(graphic, &run.id, &tree, &rels, &original.styles, &read, original.legacy_tables).filter(|c| matches!(c, Content::Box(_)));
                 found.push((p.id.clone(), InlineShape { run: run.id.clone(), width, content }));
             }
         }
@@ -366,7 +352,7 @@ fn inline_shapes(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<
     Ok(found
         .into_iter()
         .map(|(paragraph, mut shape)| {
-            if let Some(Content::Box { text: Some(text), .. }) = &mut shape.content {
+            if let Some(Content::Box(BoxPaint { text: Some(text), .. })) = &mut shape.content {
                 setup.apply(text, &paragraph, &original.styles);
             }
             shape
@@ -385,7 +371,7 @@ pub(crate) fn inline_shape_heights(artifact: &Artifact, context: &EngineContext<
     }
     let document = engine::document_of(artifact)?;
     for shape in shapes {
-        if let Some(Content::Box { autofit: true, text: Some(text), insets, line_width, .. }) = shape.content {
+        if let Some(Content::Box(BoxPaint { autofit: true, text: Some(text), insets, line_width, .. })) = shape.content {
             let half = line_width / 2;
             if let Some(end) = lay_out_box_text(text, shape.width, insets, half, &shape.run, document, context)?.end {
                 out.insert(shape.run, autofit_height(end, insets, half));
@@ -407,11 +393,12 @@ fn draw_inline_shapes(scene: &mut RenderScene, artifact: &Artifact, context: &En
         let reserved = |p: &Primitive| matches!(p, Primitive::Image { node_id, asset, .. } if node_id == &shape.run && asset.mime == SHAPE_MIME);
         let Some((page_index, index)) = scene.pages.iter().enumerate().find_map(|(k, page)| page.primitives.iter().position(reserved).map(|index| (k, index))) else { continue };
         let Primitive::Image { bounds, .. } = scene.pages[page_index].primitives.remove(index) else { continue };
-        let Some(Content::Box { fill, line, line_width, insets, autofit, anchor, rotation, vml, text }) = shape.content else { continue };
-        let painted = paint_box(BoxPaint { fill, line, line_width, insets, autofit, anchor, rotation, vml, text }, bounds, shape.width, &shape.run, document, context)?;
+        let Some(Content::Box(paint)) = shape.content else { continue };
+        let painted = paint_box(paint, bounds, shape.width, &shape.run, document, context)?;
         scene.diagnostics.extend(painted.diagnostics);
         let page = &mut scene.pages[page_index];
         page.node_clips.extend(painted.clips);
+        page.node_transforms.extend(painted.transforms);
         page.source_map.extend(painted.regions);
         for (offset, primitive) in painted.primitives.into_iter().enumerate() {
             page.primitives.insert(index + offset, primitive);
@@ -422,6 +409,7 @@ fn draw_inline_shapes(scene: &mut RenderScene, artifact: &Artifact, context: &En
 
 /// The fields of a [`Content::Box`] that [`paint_box`] draws.
 struct BoxPaint {
+    preset: Option<Preset>,
     fill: String,
     line: Option<(String, i64)>,
     line_width: i64,
@@ -435,6 +423,7 @@ struct BoxPaint {
 
 /// A box drawn by [`paint_box`]: its primitives, the clips of its text, and what is reported.
 struct PaintedBox {
+    transforms: Vec<NodeTransform>,
     primitives: Vec<Primitive>,
     clips: Vec<NodeClip>,
     diagnostics: Vec<Diagnostic>,
@@ -443,18 +432,18 @@ struct PaintedBox {
     regions: Vec<SourceRegion>,
 }
 
-/// Draws a rectangle `wps` shape or text box in `bounds` (`width` wide, its text laid out at that width), the run `run_id`'s.
+/// Draws a closed `wps` shape or text box in `bounds` (`width` wide, its text laid out at that width), the run `run_id`'s.
 fn paint_box(paint: BoxPaint, bounds: Rect, width: i64, run_id: &Id, document: &FlowDocument, context: &EngineContext<'_>) -> DltResult<PaintedBox> {
-    let BoxPaint { fill, line, line_width, insets, autofit, anchor, rotation, vml, text } = paint;
+    let BoxPaint { preset, fill, line, line_width, insets, autofit, anchor, rotation, vml, text } = paint;
     let mut diagnostics = Vec::new();
     let mut clips: Vec<NodeClip> = Vec::new();
-    let mut drawn: Vec<Primitive> = Vec::new();
+    let mut transforms = Vec::new();
     let mut regions: Vec<SourceRegion> = Vec::new();
     let (stroke, stroke_width) = line.unwrap_or(("none".to_string(), 0));
     // Word's text area starts half the outline inside the box's edge, then the insets (word-table-stories.md §3.6), with
     // the outline's width whether it is drawn or not (word-layout-model.md §4.13).
     let half = line_width / 2;
-    if rotation != 0 {
+    if preset.is_none() && rotation != 0 {
         // Word turns the box and its text about the box's centre (word-layout-model.md §4.13 `rot90`), and a VML box's
         // outline but not its text (`vml8/rot90`); the renderer has no turned text yet, so the box is drawn unturned
         // (owner decision 3 of §8 step 5f).
@@ -466,9 +455,14 @@ fn paint_box(paint: BoxPaint, bounds: Rect, width: i64, run_id: &Id, document: &
         };
         diagnostics.push(diag::info(diag::FLOATING_OBJECT_NOT_RENDERED, message, Some(run_id)));
     }
-    let mut bounds = bounds;
+    let outer = bounds;
+    let mut bounds = preset.as_ref().map_or(outer, |p| p.text_rect(outer));
+    let width = if preset.is_some() { bounds.width } else { width };
     let mut content: Vec<Primitive> = Vec::new();
-    if let Some(text) = text {
+    let no_room = preset.is_some() && (width <= insets[0] + insets[2] + 2 * half || bounds.height <= insets[1] + insets[3] + 2 * half);
+    if text.is_some() && no_room {
+        diagnostics.push(diag::info(flow::DOC_CONTENT_CLIPPED, format!("The insets leave no text area inside shape {run_id}"), Some(run_id)));
+    } else if let Some(text) = text {
         let BoxPage { page, diagnostics: text_diagnostics, end } = lay_out_box_text(text, width, insets, half, run_id, document, context)?;
         diagnostics.extend(text_diagnostics);
         if let Some(page) = page {
@@ -511,9 +505,20 @@ fn paint_box(paint: BoxPaint, bounds: Rect, width: i64, run_id: &Id, document: &
         clip_to_box(&content, box_clip(bounds, half, insets), &mut clips);
     }
     let style = Style { fill, stroke, stroke_width, ..Style::default() };
-    drawn.push(Primitive::Shape { node_id: run_id.clone(), bounds, shape: "rect".into(), style });
+    let mut drawn = if let Some(preset) = preset {
+        let Preset { geometry, adjust, flip_h, flip_v } = preset;
+        if rotation != 0 || flip_h || flip_v {
+            let turn = NodeTransform { node_id: run_id.clone(), bounds: outer, rotation_millidegrees: (rotation / 60) as i32, flip_h, flip_v };
+            let ids: std::collections::BTreeSet<_> = content.iter().map(|p| node_and_box(p).0).collect();
+            transforms.extend(ids.into_iter().map(|id| NodeTransform { node_id: id.to_string(), ..turn.clone() }));
+            transforms.push(turn);
+        }
+        paint_preset(&geometry, &adjust, &style, outer, run_id)
+    } else {
+        vec![Primitive::Shape { node_id: run_id.clone(), bounds, shape: "rect".into(), style }]
+    };
     drawn.extend(content);
-    Ok(PaintedBox { primitives: drawn, clips, diagnostics, regions })
+    Ok(PaintedBox { primitives: drawn, clips, transforms, diagnostics, regions })
 }
 
 /// The protected runs that are floating anchors. They take no inline width ([`flow::LayoutOptions::zero_advance`]).
@@ -538,7 +543,7 @@ pub(crate) fn wrap_floats(artifact: &Artifact, context: &EngineContext<'_>) -> D
         };
         let mut wrap = object.wrap;
         let [left, top, right, bottom] = object.effect;
-        if let Content::Box { autofit: true, text: Some(text), insets, line_width, .. } = object.content {
+        if let Content::Box(BoxPaint { autofit: true, text: Some(text), insets, line_width, .. }) = object.content {
             if matches!(wrap.vertical.align.as_deref(), None | Some("top")) {
                 let half = line_width / 2;
                 let document = engine::document_of(artifact)?;
@@ -773,7 +778,7 @@ fn solid_color(fill: Node<'_, '_>) -> Option<String> {
     }
 }
 
-/// A `wps` rectangle: its fill, its line, and the paragraphs of its text box when it has one.
+/// A `wps` shape: its fill, its line, and the paragraphs of its text box when it has one.
 fn shape_content(
     graphic: Node<'_, '_>,
     run_id: &Id,
@@ -787,16 +792,11 @@ fn shape_content(
     let sppr = elements(wsp).into_iter().find(|n| is_ns(*n, NS_WPS, "spPr"))?;
     let geometry = elements(sppr).into_iter().find(|n| is_ns(*n, NS_A, "prstGeom"))?;
     let preset = geometry.attribute("prst");
-    let has_text = wsp.descendants().any(|n| is_ns(n, NS_WPS, "txbx"));
-    match preset {
-        Some("rect") => {}
-        Some("ellipse") if !has_text => {
-            let line = style_line(sppr, wsp, styles)?.0;
-            return Some(Content::Ellipse { fill: shape_fill(sppr, wsp, styles)?, line });
-        }
-        Some("line") if !has_text => return line_content(sppr, wsp, styles),
-        _ => return None,
-    }
+    let preset = match preset? {
+        "rect" => None,
+        "line" if !wsp.descendants().any(|n| is_ns(n, NS_WPS, "txbx")) => return line_content(sppr, wsp, styles),
+        name => Some(preset_geometry(name, geometry, sppr)?),
+    };
     let fill = shape_fill(sppr, wsp, styles)?;
     // Word's text area starts half the outline's width inside the box whether the outline is drawn or not (word-layout-model.md
     // §4.13: `nofill6`, an `a:ln w` of 6 pt with `a:noFill`, places the text as the drawn 6 pt line does; `noln`, no `a:ln`, as
@@ -804,6 +804,10 @@ fn shape_content(
     let (line, line_width) = match elements(sppr).into_iter().find(|n| is_ns(*n, NS_A, "ln")) {
         // Without its own line the shape takes its style's (`wps:style/a:lnRef`, record 470), else none.
         None => style_line(sppr, wsp, styles)?,
+        Some(ln) if preset.is_some() => {
+            let (line, width) = style_line(sppr, wsp, styles)?;
+            (line, ln.attribute("w").and_then(units::parse_int).unwrap_or(width).max(0))
+        }
         Some(ln) => {
             let given = ln.attribute("w").and_then(units::parse_int);
             let width = given.unwrap_or(DEFAULT_LINE_WIDTH);
@@ -822,7 +826,7 @@ fn shape_content(
     let body = wsp.descendants().find(|n| is_ns(*n, NS_WPS, "bodyPr"));
     let inset = |name: &str, default: i64| body.and_then(|b| b.attribute(name)).and_then(units::parse_int).unwrap_or(default);
     let insets = [inset("lIns", DEFAULT_INSET_X), inset("tIns", DEFAULT_INSET_Y), inset("rIns", DEFAULT_INSET_X), inset("bIns", DEFAULT_INSET_Y)];
-    let autofit = body.is_some_and(|b| elements(b).into_iter().any(|n| is_ns(n, NS_A, "spAutoFit")));
+    let autofit = preset.is_none() && body.is_some_and(|b| elements(b).into_iter().any(|n| is_ns(n, NS_A, "spAutoFit")));
     let anchor = match body.and_then(|b| b.attribute("anchor")) {
         Some("ctr") => TextAnchor::Center,
         Some("b") => TextAnchor::Bottom,
@@ -832,7 +836,7 @@ fn shape_content(
         None => None,
         Some(content) => Some(box_text(content, run_id, tree, rels, styles, read, legacy_tables)?),
     };
-    Some(Content::Box { fill, line, line_width, insets, autofit, anchor, rotation, vml: false, text })
+    Some(Content::Box(BoxPaint { preset, fill, line, line_width, insets, autofit, anchor, rotation, vml: false, text }))
 }
 
 /// The `wps:style` reference `name` (`a:fillRef`, `a:lnRef`) of a shape: its index and its colour through the theme.
@@ -886,6 +890,81 @@ fn style_line(sppr: Node<'_, '_>, wsp: Node<'_, '_>, styles: &StyleTable) -> Opt
         None => colour?,
     };
     Some((Some((colour, width)), width))
+}
+
+struct Preset {
+    geometry: String,
+    adjust: Vec<(String, i64)>,
+    flip_h: bool,
+    flip_v: bool,
+}
+
+impl Preset {
+    /// DrawingML presetShapeDefinitions.xml rect, before bodyPr insets (word-shapes-insert.md).
+    fn text_rect(&self, bounds: Rect) -> Rect {
+        let (w, h) = (bounds.width, bounds.height);
+        let adj = |key: &str, default| self.adjust.iter().find(|(k, _)| k == key).map_or(default, |(_, v)| *v);
+        let scale = |side, value| designllm_render::mul_div_round(side, value, 100_000);
+        let (l, t, r, b) = match self.geometry.as_str() {
+            "roundRect" => {
+                let d = scale(scale(w.min(h), adj("adj", 16667).clamp(0, 50000)), 29289);
+                (d, d, d, d)
+            }
+            "ellipse" => (scale(w, 14645), scale(h, 14645), scale(w, 14645), scale(h, 14645)),
+            "diamond" => (w / 4, h / 4, w / 4, h / 4),
+            "triangle" => {
+                let x = scale(w / 2, adj("adj", 50000).clamp(0, 100000));
+                (x, h / 2, w / 2 - x, 0)
+            }
+            "rightArrow" | "leftArrow" => {
+                let shaft = adj("adj1", 50000).clamp(0, 100000);
+                let y = scale(h / 2, 100000 - shaft);
+                let x = scale(scale(w.min(h), adj("adj2", 50000)).clamp(0, w), shaft);
+                if self.geometry == "leftArrow" { (x, y, 0, y) } else { (0, y, x, y) }
+            }
+            "star5" => {
+                let a = adj("adj", 19098).clamp(0, 50000);
+                let cy = scale(h / 2, 110557);
+                let dx = scale(scale(scale(w, 105146), a), 95106); // cos 18°
+                let dy = scale(2 * cy, a);
+                (w / 2 - dx, cy - scale(dy, 80902), w / 2 - dx, h - cy - dy)
+            }
+            _ => return bounds,
+        };
+        Rect { x: bounds.x + if self.flip_h { r } else { l }, y: bounds.y + t, width: w - l - r, height: h - t - b }
+    }
+}
+
+/// A shape of the preset table: its adjust values and flips. `None` for a name the table does
+/// not have, and for an open outline (a connector or bracket), whose ends are not measured.
+fn preset_geometry(preset: &str, geometry: Node<'_, '_>, sppr: Node<'_, '_>) -> Option<Preset> {
+    let adjust = crate::diagram::adjust_values(geometry);
+    let at = Rect { x: 0, y: 0, width: 914_400, height: 914_400 };
+    let closed = |p: &Primitive| matches!(p, Primitive::Path { path, style, .. } if style.fill == "none" || path.commands.contains(&PathCommand::Close));
+    if !matches!(preset, "roundRect" | "ellipse") {
+        let paths = designllm_render::preset_shape("", at, preset, &adjust, &Style { fill: "#000000".into(), ..Style::default() })?;
+        let filled = paths.iter().any(|p| matches!(p, Primitive::Path { style, .. } if style.fill != "none"));
+        if !filled || !paths.iter().all(closed) {
+            return None;
+        }
+    }
+    let xfrm = elements(sppr).into_iter().find(|n| is_ns(*n, NS_A, "xfrm"));
+    let flip = |name: &str| xfrm.and_then(|x| x.attribute(name)).is_some_and(|v| v == "1" || v == "true");
+    Some(Preset { geometry: preset.to_string(), adjust, flip_h: flip("flipH"), flip_v: flip("flipV") })
+}
+
+/// The primitives of a preset shape in `bounds`.
+fn paint_preset(geometry: &str, adjust: &[(String, i64)], style: &Style, bounds: Rect, run_id: &Id) -> Vec<Primitive> {
+    if geometry == "ellipse" {
+        return vec![Primitive::Shape { node_id: run_id.clone(), bounds, shape: "ellipse".into(), style: style.clone() }];
+    }
+    if geometry == "roundRect" {
+        // The renderer draws a rounded rectangle itself: its corners are `adj` (16667 of 100000 without one) of the shorter side.
+        let adj = adjust.iter().find(|(name, _)| name == "adj").map_or(16_667, |(_, value)| (*value).clamp(0, 50_000));
+        let radius = bounds.width.min(bounds.height).saturating_mul(adj) / 100_000;
+        return vec![Primitive::Shape { node_id: run_id.clone(), bounds, shape: "round_rect".into(), style: Style { corner_radius: Some(radius), ..style.clone() } }];
+    }
+    designllm_render::preset_shape(run_id, bounds, geometry, adjust, style).unwrap_or_default()
 }
 
 /// A line shape (`prst="line"`): its outline (its own or its style's), its arrowhead and its flips. `None` for a line the
@@ -1422,7 +1501,7 @@ fn vml_object(
     let text = box_text(content, run_id, tree, rels, styles, read, legacy_tables).ok_or_else(|| bad("its text"))?;
     let axis = |offset: i64| flow::FloatAxis { from: "page".into(), offset, align: None };
     let wrap = flow::FloatWrap { run: run_id.clone(), width, height, horizontal: axis(x), vertical: axis(y), dist: [0; 4], mode: flow::WrapMode::NoWrap, outline: Vec::new() };
-    let content = Content::Box { fill, line, line_width, insets, autofit, anchor, rotation, vml: true, text: Some(text) };
+    let content = Content::Box(BoxPaint { preset: None, fill, line, line_width, insets, autofit, anchor, rotation, vml: true, text: Some(text) });
     Ok(Floating { wrap, behind, wraps: false, in_body: false, content, effect: [0; 4] })
 }
 
@@ -1500,12 +1579,13 @@ pub(crate) fn box_paragraphs(
 /// Lays the paragraphs of a text box `width` wide out inside half its outline (`half`) and its insets. Its text runs down
 /// without a page break.
 fn lay_out_box_text(text: BoxText, width: i64, insets: [i64; 4], half: i64, run_id: &Id, document: &FlowDocument, context: &EngineContext<'_>) -> DltResult<BoxPage> {
-    let frame = PageSetup { section_break: Default::default(), columns: Default::default(),
+    let frame = PageSetup {
         size: Size { width, height: UNBROKEN_HEIGHT },
         margin_left: insets[0] + half,
         margin_top: insets[1] + half,
         margin_right: insets[2] + half,
         margin_bottom: 0,
+        ..Default::default()
     };
     // The space after the last paragraph ends the text (8th measurement: `tbx8/fit/shrink_after12`, 12 pt in an autofit box).
     let last_space_after = match text.blocks.last() {
@@ -1631,12 +1711,13 @@ pub(crate) fn draw(scene: &mut RenderScene, artifact: &Artifact, context: &Engin
         scene.diagnostics.retain(|d| !(d.code == "inline_object_placeholder" && d.node_id.as_ref() == Some(&run_id)));
         let page = &scene.pages[page_index];
         let size: Size = page.size.clone();
-        let setup = section_of(&page.id, document).map(|k| document.sections[k].setup.clone()).unwrap_or_else(|| PageSetup { section_break: Default::default(), columns: Default::default(), 
+        let setup = section_of(&page.id, document).map(|k| document.sections[k].setup.clone()).unwrap_or_else(|| PageSetup {
             size: size.clone(),
             margin_left: 0,
             margin_top: 0,
             margin_right: 0,
             margin_bottom: 0,
+            ..Default::default()
         });
         // The wrap is reported when the layout does not apply it; read before the content is moved out below.
         let unapplied = object.wraps && !object.applied();
@@ -1653,10 +1734,6 @@ pub(crate) fn draw(scene: &mut RenderScene, artifact: &Artifact, context: &Engin
             Content::Chart(parsed) => drawn.extend(chart::paint(&parsed, bounds, &run_id, context.renderer)?),
             Content::Diagram(parsed) => drawn.extend(crate::diagram::paint(&parsed, bounds, &run_id, context.renderer, &mut scene.diagnostics)?),
             Content::Unsupported => {}
-            Content::Ellipse { fill, line } => {
-                let (stroke, stroke_width) = line.unwrap_or(("none".to_string(), 0));
-                drawn.push(Primitive::Shape { node_id: run_id.clone(), bounds, shape: "ellipse".into(), style: Style { fill, stroke, stroke_width, ..Style::default() } });
-            }
             Content::Line { line: (stroke, stroke_width), arrow, flip_h, flip_v } => {
                 let (left, right) = (bounds.x, bounds.x + bounds.width);
                 let (top, bottom) = (bounds.y, bounds.y + bounds.height);
@@ -1664,9 +1741,10 @@ pub(crate) fn draw(scene: &mut RenderScene, artifact: &Artifact, context: &Engin
                 let to = Point { x: if flip_h { left } else { right }, y: if flip_v { top } else { bottom } };
                 drawn.push(Primitive::Line { node_id: run_id.clone(), from, to, style: Style { stroke, stroke_width, ..Style::default() }, arrow });
             }
-            Content::Box { fill, line, line_width, insets, autofit, anchor, rotation, vml, text } => {
-                let painted = paint_box(BoxPaint { fill, line, line_width, insets, autofit, anchor, rotation, vml, text }, bounds, bounds.width, &run_id, document, context)?;
+            Content::Box(paint) => {
+                let painted = paint_box(paint, bounds, bounds.width, &run_id, document, context)?;
                 scene.diagnostics.extend(painted.diagnostics);
+                scene.pages[page_index].node_transforms.extend(painted.transforms);
                 clips.extend(painted.clips);
                 regions.extend(painted.regions);
                 drawn.extend(painted.primitives);
@@ -1791,7 +1869,7 @@ mod tests {
         let xml = document_with(&anchor_xml("0", shape));
         let object = floating(&xml, &BTreeMap::new(), &|_| None).expect("a text box is drawn");
         match object.content {
-            Content::Box { fill, line, line_width, insets, autofit, anchor, rotation, vml, text } => {
+            Content::Box(BoxPaint { fill, line, line_width, insets, autofit, anchor, rotation, vml, text, .. }) => {
                 assert!(!vml, "a wps box");
                 assert_eq!(fill, "none", "no fill is drawn as none");
                 assert_eq!(line, Some(("#000000".to_string(), 12_700)), "a 1 pt black line");
@@ -1812,7 +1890,7 @@ mod tests {
         let shape = r#"<wps:wsp><wps:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></wps:spPr><wps:txbx><w:txbxContent><w:p><w:r><w:t>Boxed text</w:t></w:r></w:p></w:txbxContent></wps:txbx><wps:bodyPr><a:spAutoFit/></wps:bodyPr></wps:wsp>"#;
         let xml = document_with(&anchor_xml("0", shape));
         let object = floating(&xml, &BTreeMap::new(), &|_| None).expect("a text box is drawn");
-        assert!(matches!(object.content, Content::Box { autofit: true, .. }), "a:spAutoFit in wps:bodyPr");
+        assert!(matches!(object.content, Content::Box(BoxPaint { autofit: true, .. })), "a:spAutoFit in wps:bodyPr");
     }
 
     /// The outline's room, the anchor and the turn of a box (word-layout-model.md §4.13): an `a:ln w` without a drawn fill takes
@@ -1823,7 +1901,7 @@ mod tests {
             let shape = format!(r#"<wps:wsp><wps:spPr>{sppr}<a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></wps:spPr><wps:bodyPr{body}/></wps:wsp>"#);
             let xml = document_with(&anchor_xml("0", &shape));
             match floating(&xml, &BTreeMap::new(), &|_| None).expect("a text box is drawn").content {
-                Content::Box { line, line_width, anchor, rotation, .. } => (line, line_width, anchor, rotation),
+                Content::Box(BoxPaint { line, line_width, anchor, rotation, .. }) => (line, line_width, anchor, rotation),
                 _ => panic!("the object is a shape"),
             }
         };
@@ -1957,7 +2035,7 @@ mod tests {
         assert_eq!(object.wrap.mode, flow::WrapMode::NoWrap);
         assert!(!object.behind && !object.wraps);
         let fields = |object: Floating| match object.content {
-            Content::Box { fill, line, line_width, insets, autofit, anchor, rotation, vml, text } => {
+            Content::Box(BoxPaint { fill, line, line_width, insets, autofit, anchor, rotation, vml, text, .. }) => {
                 assert!(vml && text.is_some(), "a VML box with its text");
                 (fill, line, line_width, insets, autofit, anchor, rotation)
             }

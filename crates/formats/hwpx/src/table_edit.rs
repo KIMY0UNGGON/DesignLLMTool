@@ -1,4 +1,6 @@
-//! Cell edits of an HWPX table: the text of a cell, and merging and splitting cells.
+//! Cell edits of an HWPX table: the text of a cell, merging and splitting cells, and inserting and deleting rows and
+//! columns. Which cells the table has after a merge, an insertion or a deletion is Hangul's rule, shared with HWP
+//! (`designllm_hwp::table_grid`, docs/office/hangul-table-model.md).
 //!
 //! A merge keeps the top-left cell, appends the paragraphs of the cells it covers to it, and drops those cells. As in HWP,
 //! a covered cell that holds only one empty paragraph is dropped without moving anything. A covered cell with a table, a
@@ -12,6 +14,7 @@ use designllm_contracts::{
     TableCell, TextRange,
 };
 use designllm_flow::{apply_flow_operations, tree::find_table_mut, LogicalParagraph};
+use designllm_hwp::table_grid::{Axis, Grid, Source, Span};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::diag;
@@ -65,6 +68,7 @@ pub(crate) fn apply(
     changed: &mut Vec<Id>,
     removed: &mut HashSet<String>,
 ) -> DltResult<()> {
+    edit.refuse_docx_options()?;
     match edit {
         OfficeEdit::SetCellNote { .. } | OfficeEdit::DeleteCellNote { .. } | OfficeEdit::ThreadedComment { .. } => Err(diag::unsupported("cell notes and comments are not supported in HWPX tables")),
         OfficeEdit::TableText { row, column, text } => {
@@ -78,7 +82,9 @@ pub(crate) fn apply(
         OfficeEdit::Merge { row, column, row_span, column_span } => {
             merge(doc, object_id, (*row as usize, *column as usize, *row_span as usize, *column_span as usize), changed, removed)
         }
-        OfficeEdit::Split { row, column } => split(doc, object_id, (*row as usize, *column as usize), changed),
+        // `crate::native` writes the cut of an unmerged cell; the flow model alone cannot.
+        OfficeEdit::Split { into: Some(_), .. } => Err(diag::unsupported("split with into is a package operation")),
+        OfficeEdit::Split { row, column, into: None } => split(doc, object_id, (*row as usize, *column as usize), changed),
         OfficeEdit::InsertRows { .. } | OfficeEdit::DeleteRows { .. } | OfficeEdit::InsertColumns { .. } | OfficeEdit::DeleteColumns { .. } => {
             structure(doc, object_id, edit, changed, removed)
         }
@@ -177,10 +183,9 @@ fn check_movable(cell: &TableCell) -> DltResult<()> {
 /// Replacements that set the text of the cell at `(row, column)`: each paragraph of the cell takes its line, and only the
 /// part that differs changes. The line count must equal the paragraph count, because the cell keeps its paragraphs.
 fn text_operations(table: &Table, row: u32, column: u32, text: &str) -> DltResult<Vec<Operation>> {
-    let placed = place(&spans(table), table.column_widths.len())?;
-    let (r, i) = origin_cell(&placed, row as usize, column as usize)
-        .ok_or_else(|| DltError::invalid(format!("no cell starts at row {row}, column {column}")))?;
-    let cell = &table.rows[r][i];
+    let cell = grid_of(table)?.original_at(row as usize, column as usize)
+        .and_then(|i| table.rows.iter().flatten().nth(i))
+        .ok_or_else(|| DltError::invalid(format!("no cell at row {row}, column {column}")))?;
     let paragraphs: Vec<&Paragraph> = cell.blocks.iter().filter_map(|block| match block {
         FlowBlock::Paragraph(p) => Some(p),
         _ => None,
@@ -212,65 +217,6 @@ fn text_operations(table: &Table, row: u32, column: u32, text: &str) -> DltResul
     Ok(ops)
 }
 
-/// A cell during a row or column edit: its grid position and spans after the edit (`row`, `col`, `cs`, `rs`), where it
-/// sits in the table now (`src`), and whether the edit keeps it.
-#[derive(Clone, Copy)]
-struct Entry {
-    row: usize,
-    col: usize,
-    cs: usize,
-    rs: usize,
-    src: (usize, usize),
-    keep: bool,
-}
-
-/// A position of a row after a structure edit: a kept cell, or a new cell with the given paragraph.
-enum Slot {
-    Kept(usize),
-    New(Paragraph),
-}
-
-/// Moves the cells for an edit of `count` rows (`rows`) or columns at `at`. Inserted lines grow the cells that cross
-/// them. Deleted lines shrink the cells that cross them; a cell that starts inside the deleted lines and continues past
-/// them moves to `at`, and a cell that lies entirely inside them is removed.
-fn shift(entries: &mut [Entry], rows: bool, at: usize, count: usize, insert: bool) {
-    for e in entries.iter_mut() {
-        let (pos, span) = if rows { (e.row, e.rs) } else { (e.col, e.cs) };
-        let (pos, span) = if insert {
-            if pos >= at {
-                (pos + count, span)
-            } else if pos + span > at {
-                (pos, span + count)
-            } else {
-                (pos, span)
-            }
-        } else {
-            let end = pos + span;
-            if pos >= at && end <= at + count {
-                e.keep = false;
-                (pos, span)
-            } else {
-                let overlap = end.min(at + count).saturating_sub(pos.max(at));
-                let moved = if pos < at {
-                    pos
-                } else if pos < at + count {
-                    at
-                } else {
-                    pos - count
-                };
-                (moved, span - overlap)
-            }
-        };
-        if rows {
-            e.row = pos;
-            e.rs = span;
-        } else {
-            e.col = pos;
-            e.cs = span;
-        }
-    }
-}
-
 /// A new empty paragraph with the paragraph format and style of the first paragraph of `cell`.
 fn copy_format(cell: &TableCell) -> Paragraph {
     let (style_ref, format) = match cell.blocks.iter().find_map(|block| match block {
@@ -295,138 +241,79 @@ fn collect_ids(block: &FlowBlock, ids: &mut HashSet<String>) {
     }
 }
 
-/// Inserts or deletes rows or columns. A cell keeps its id and its content. A new cell copies the paragraph format of
-/// the reference cell beside it (the cell above it for a row, the cell to its left for a column; the first row or column
-/// when the edit is at the start). An inserted column takes the width of its reference column. The rules match the HWP
-/// side (crates/formats/hwp/src/table_structure.rs).
-fn structure(doc: &mut FlowDocument, object_id: &str, edit: &OfficeEdit, changed: &mut Vec<Id>, removed: &mut HashSet<String>) -> DltResult<()> {
-    let (rows_axis, at, count, insert) = match *edit {
-        OfficeEdit::InsertRows { row, count } => (true, row as usize, count as usize, true),
-        OfficeEdit::DeleteRows { row, count } => (true, row as usize, count as usize, false),
-        OfficeEdit::InsertColumns { column, count } => (false, column as usize, count as usize, true),
-        OfficeEdit::DeleteColumns { column, count } => (false, column as usize, count as usize, false),
-        _ => return Err(diag::unsupported("not a row or column edit")),
-    };
-    let table = find_table_mut(doc, object_id).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("table {object_id} not found")))?;
-    let (rows, columns) = (table.rows.len(), table.column_widths.len());
-    let placed = place(&spans(table), columns)?;
-    let extent = if rows_axis { rows } else { columns };
-    if count == 0 {
-        return Err(DltError::invalid("the edit needs at least one row or column"));
-    }
-    if insert && at > extent {
-        return Err(DltError::invalid("the insertion point is past the end of the table"));
-    }
-    if !insert && at + count > extent {
-        return Err(DltError::invalid("the lines to delete are past the end of the table"));
-    }
-    if !insert && count >= extent {
-        return Err(DltError::invalid(if rows_axis { "the table must keep at least one row" } else { "the table must keep at least one column" }));
-    }
-    let (new_rows, new_cols) = match (rows_axis, insert) {
-        (true, true) => (rows + count, columns),
-        (true, false) => (rows - count, columns),
-        (false, true) => (rows, columns + count),
-        (false, false) => (rows, columns - count),
-    };
-    if new_rows * new_cols > 1_000_000 {
-        return Err(DltError::invalid("the table would be too large"));
-    }
-
-    let mut entries: Vec<Entry> = placed
+/// The grid of `table` for the rules shared with HWP. The cells are numbered in row order.
+fn grid_of(table: &Table) -> DltResult<Grid> {
+    let placed = place(&spans(table), table.column_widths.len())?;
+    let cells: Vec<(Span, Span)> = placed
         .iter()
         .enumerate()
-        .flat_map(|(r, cells)| cells.iter().enumerate().map(move |(i, &(c, cs, rs))| Entry { row: r, col: c, cs, rs, src: (r, i), keep: true }))
+        .flat_map(|(r, cells)| cells.iter().map(move |&(c, cs, rs)| (r, c, cs, rs)))
+        .map(|(r, c, cs, rs)| (Span { at: r, lines: rs, size: 0 }, Span { at: c, lines: cs, size: table.column_widths[c..c + cs].iter().sum() }))
         .collect();
-    shift(&mut entries, rows_axis, at, count, insert);
+    let mut grid = Grid::new(table.rows.len(), table.column_widths.len(), &cells).map_err(diag::unsupported)?;
+    // The model holds the widths, which the cells give only when a cell starts on every column.
+    grid.column_widths.clone_from(&table.column_widths);
+    Ok(grid)
+}
 
-    // The kept cell that covers each position of the new grid.
-    let mut owner: Vec<Vec<Option<usize>>> = vec![vec![None; new_cols]; new_rows];
-    for (k, e) in entries.iter().enumerate().filter(|(_, e)| e.keep) {
-        for rr in e.row..e.row + e.rs {
-            for cc in e.col..e.col + e.cs {
-                if rr >= new_rows || cc >= new_cols || owner[rr][cc].is_some() {
-                    return Err(diag::unsupported("table cells overlap after the edit"));
-                }
-                owner[rr][cc] = Some(k);
-            }
-        }
-    }
-    // The line each new cell copies from: the one before the insertion, or the first one after it at the start.
-    let reference = if at > 0 { at - 1 } else { count };
-    let mut layout: Vec<Vec<Slot>> = Vec::with_capacity(new_rows);
-    for r in 0..new_rows {
-        let mut slots = Vec::new();
-        for c in 0..new_cols {
-            match owner[r][c] {
-                Some(k) if entries[k].row == r && entries[k].col == c => slots.push(Slot::Kept(k)),
-                Some(_) => {}
-                None => {
-                    let (ref_r, ref_c) = if rows_axis { (reference, c) } else { (r, reference) };
-                    let source = owner[ref_r][ref_c].ok_or_else(|| diag::unsupported("a new table cell has no reference cell"))?;
-                    let (sr, si) = entries[source].src;
-                    slots.push(Slot::New(copy_format(&table.rows[sr][si])));
-                }
-            }
-        }
-        layout.push(slots);
-    }
-    let spans_new: Vec<Vec<(u32, u32)>> = layout
+/// Lays the cells of `table` out as `grid` says. A kept cell keeps its id and its content. A new cell copies the paragraph
+/// format, the background and the vertical alignment of the cell it is made from; its margins are the table's.
+fn lay_out(table: &mut Table, grid: Grid, removed: &mut HashSet<String>) -> DltResult<()> {
+    let mut old: Vec<Option<TableCell>> = std::mem::take(&mut table.rows).into_iter().flatten().map(Some).collect();
+    let copies: Vec<Option<TableCell>> = grid
+        .cells
         .iter()
-        .map(|slots| {
-            slots
-                .iter()
-                .map(|slot| match slot {
-                    Slot::Kept(k) => (entries[*k].cs as u32, entries[*k].rs as u32),
-                    Slot::New(_) => (1, 1),
-                })
-                .collect()
+        .map(|cell| match cell.source {
+            Source::Kept(_) => None,
+            Source::Copied(i) => old[i].as_ref().map(|source| TableCell { id: new_id(), blocks: vec![FlowBlock::Paragraph(copy_format(source))], padding: Default::default(), ..source.clone() }),
         })
         .collect();
-    place(&spans_new, new_cols)?;
+    let mut rows: Vec<Vec<TableCell>> = grid.row_heights.iter().map(|_| Vec::new()).collect();
+    for (cell, copy) in grid.cells.iter().zip(copies) {
+        let content = match cell.source {
+            Source::Kept(i) => old[i].take(),
+            Source::Copied(_) => copy,
+        };
+        let content = content.ok_or_else(|| diag::unsupported("a table cell is used twice"))?;
+        rows[cell.row.at].push(TableCell { column_span: cell.column.lines as u32, row_span: cell.row.lines as u32, ..content });
+    }
+    for block in old.iter().flatten().flat_map(|cell| &cell.blocks) {
+        collect_ids(block, removed);
+    }
+    table.rows = rows;
+    table.column_widths = grid.column_widths;
+    Ok(())
+}
 
-    let mut widths = table.column_widths.clone();
-    if !rows_axis {
-        if insert {
-            let width = widths[if at > 0 { at - 1 } else { 0 }];
-            widths.splice(at..at, std::iter::repeat(width).take(count)).for_each(drop);
-        } else {
-            widths.drain(at..at + count);
+/// Inserts or deletes rows or columns (`designllm_hwp::table_grid`).
+fn structure(doc: &mut FlowDocument, object_id: &str, edit: &OfficeEdit, changed: &mut Vec<Id>, removed: &mut HashSet<String>) -> DltResult<()> {
+    let table = find_table_mut(doc, object_id).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("table {object_id} not found")))?;
+    let mut grid = grid_of(table)?;
+    let (axis, at, count, insert) = match *edit {
+        OfficeEdit::InsertRows { row, count, .. } => (Axis::Rows, row as usize, count as usize, true),
+        OfficeEdit::DeleteRows { row, count } => (Axis::Rows, row as usize, count as usize, false),
+        OfficeEdit::InsertColumns { column, count } => (Axis::Columns, column as usize, count as usize, true),
+        OfficeEdit::DeleteColumns { column, count } => (Axis::Columns, column as usize, count as usize, false),
+        _ => return Err(diag::unsupported("not a row or column edit")),
+    };
+    if insert {
+        let (lines, across) = match axis {
+            Axis::Rows => (grid.row_heights.len(), grid.column_widths.len()),
+            Axis::Columns => (grid.column_widths.len(), grid.row_heights.len()),
+        };
+        if lines.saturating_add(count).saturating_mul(across) > 1_000_000 {
+            return Err(DltError::invalid("the table would be too large"));
         }
+        grid.insert(axis, at, count).map_err(DltError::invalid)?;
+    } else {
+        grid.delete(axis, at, count).map_err(DltError::invalid)?;
     }
-    for e in entries.iter().filter(|e| !e.keep) {
-        let (r, i) = e.src;
-        for block in &table.rows[r][i].blocks {
-            collect_ids(block, removed);
-        }
-    }
-
-    let mut old: Vec<Vec<Option<TableCell>>> = std::mem::take(&mut table.rows).into_iter().map(|row| row.into_iter().map(Some).collect()).collect();
-    let mut rows_new: Vec<Vec<TableCell>> = Vec::with_capacity(new_rows);
-    for slots in layout {
-        let mut cells = Vec::with_capacity(slots.len());
-        for slot in slots {
-            match slot {
-                Slot::Kept(k) => {
-                    let e = entries[k];
-                    let (r, i) = e.src;
-                    let mut cell = old[r][i].take().ok_or_else(|| diag::unsupported("a table cell is used twice"))?;
-                    cell.column_span = e.cs as u32;
-                    cell.row_span = e.rs as u32;
-                    cells.push(cell);
-                }
-                Slot::New(paragraph) => cells.push(TableCell { fill: None, vertical_align: Some("center".to_string()), padding: Default::default(),  id: new_id(), blocks: vec![FlowBlock::Paragraph(paragraph)], column_span: 1, row_span: 1 }),
-            }
-        }
-        rows_new.push(cells);
-    }
-    table.rows = rows_new;
-    table.column_widths = widths;
+    lay_out(table, grid, removed)?;
     changed.push(object_id.to_string());
     Ok(())
 }
 
-/// Merges the rectangle `(row, column, row span, column span)`, whose top-left cell is the cell that starts there.
+/// Merges the area `(row, column, row span, column span)` (`designllm_hwp::table_grid`).
 fn merge(
     doc: &mut FlowDocument,
     object_id: &str,
@@ -434,62 +321,22 @@ fn merge(
     changed: &mut Vec<Id>,
     removed: &mut HashSet<String>,
 ) -> DltResult<()> {
-    let table = table_of(doc, object_id)?;
-    let columns = table.column_widths.len();
-    let placed = place(&spans(table), columns)?;
-    if h == 0 || w == 0 || (h == 1 && w == 1) {
-        return Err(DltError::invalid("select a merged cell or a rectangle of at least two cells"));
-    }
-    if row + h > placed.len() || column + w > columns {
-        return Err(DltError::invalid("the merge area is outside the table"));
-    }
-    let (ar, ai) = origin_cell(&placed, row, column).ok_or_else(|| DltError::invalid("select the top-left cell of the merge area"))?;
-    let (_, acs, ars) = placed[ar][ai];
-    if acs > w || ars > h {
-        return Err(DltError::invalid("the merge area must contain the spans of the cell at its top left"));
-    }
-    let mut covered = Vec::new();
-    let mut moved: Vec<FlowBlock> = Vec::new();
-    for (r, cells) in placed.iter().enumerate() {
-        for (i, &(c, cs, rs)) in cells.iter().enumerate() {
-            let meets = r < row + h && r + rs > row && c < column + w && c + cs > column;
-            if (r, i) == (ar, ai) || !meets {
-                continue;
-            }
-            let inside = r >= row && r + rs <= row + h && c >= column && c + cs <= column + w;
-            if !inside {
-                return Err(diag::unsupported("the merge area cuts through a merged cell"));
-            }
-            let cell = &table.rows[r][i];
-            check_movable(cell)?;
-            if !is_empty_cell(cell) {
-                moved.extend(cell.blocks.iter().cloned());
-            }
-            covered.push((r, i));
-        }
-    }
     let table = find_table_mut(doc, object_id).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("table {object_id} not found")))?;
-    let rows = std::mem::take(&mut table.rows);
-    let mut merged = Vec::with_capacity(rows.len());
-    for (r, row_cells) in rows.into_iter().enumerate() {
-        let mut kept = Vec::new();
-        for (i, mut cell) in row_cells.into_iter().enumerate() {
-            if covered.contains(&(r, i)) {
-                if is_empty_cell(&cell) {
-                    removed.extend(cell.blocks.iter().map(|block| block_id(block).to_string()));
-                }
-                continue;
-            }
-            if (r, i) == (ar, ai) {
-                cell.column_span = w as u32;
-                cell.row_span = h as u32;
-                cell.blocks.extend(moved.iter().cloned());
-            }
-            kept.push(cell);
-        }
-        merged.push(kept);
+    let mut grid = grid_of(table)?;
+    let merged = grid.merge((row, column), (h, w)).map_err(DltError::invalid)?;
+    let mut cells: Vec<&mut TableCell> = table.rows.iter_mut().flatten().collect();
+    for &i in &merged.covered {
+        check_movable(cells[i])?;
     }
-    table.rows = merged;
+    // The paragraphs move with their ids; a cell with one empty paragraph goes without moving it.
+    let mut moved: Vec<FlowBlock> = Vec::new();
+    for &i in &merged.covered {
+        if !is_empty_cell(cells[i]) {
+            moved.append(&mut cells[i].blocks);
+        }
+    }
+    cells[merged.anchor].blocks.extend(moved);
+    lay_out(table, grid, removed)?;
     changed.push(object_id.to_string());
     Ok(())
 }
@@ -674,7 +521,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!((rows[0].len(), rows[0][0].0), (1, 2));
         assert_eq!(rows[1].len(), 2);
-        let split = save(&merged, &[edit(&merged_id, OfficeEdit::Split { row: 0, column: 0 })]).expect("split");
+        let split = save(&merged, &[edit(&merged_id, OfficeEdit::Split { row: 0, column: 0, into: None })]).expect("split");
         let (_, rows) = first_table(&split);
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.len() == 2 && row.iter().all(|c| c.0 == 1 && c.1 == 1)));
@@ -688,7 +535,7 @@ mod tests {
         let (merged_id, rows) = first_table(&merged);
         assert_eq!((rows[0].len(), rows[0][0].1), (2, 2));
         assert_eq!(rows[1].len(), 1);
-        let split = save(&merged, &[edit(&merged_id, OfficeEdit::Split { row: 0, column: 0 })]).expect("split");
+        let split = save(&merged, &[edit(&merged_id, OfficeEdit::Split { row: 0, column: 0, into: None })]).expect("split");
         let (_, rows) = first_table(&split);
         assert_eq!(rows[0].len(), 2);
         assert_eq!(rows[1].len(), 2);
@@ -771,17 +618,17 @@ mod tests {
 
     #[test]
     fn row_inserted_above_the_first_row_copies_the_first_row() {
-        let saved = apply_saved(&labelled(3, 3), OfficeEdit::InsertRows { row: 0, count: 1 }).expect("insert");
+        let saved = apply_saved(&labelled(3, 3), OfficeEdit::InsertRows { row: 0, count: 1, above: false }).expect("insert");
         assert_eq!(rows_of(&saved), vec![";;", "r0c0;r0c1;r0c2", "r1c0;r1c1;r1c2", "r2c0;r2c1;r2c2"]);
     }
 
     #[test]
     fn rows_inserted_between_rows_and_at_the_end_copy_the_row_above() {
         let source = labelled(3, 3);
-        let middle = apply_saved(&source, OfficeEdit::InsertRows { row: 2, count: 1 }).expect("insert");
+        let middle = apply_saved(&source, OfficeEdit::InsertRows { row: 2, count: 1, above: false }).expect("insert");
         assert_eq!(rows_of(&middle), vec!["r0c0;r0c1;r0c2", "r1c0;r1c1;r1c2", ";;", "r2c0;r2c1;r2c2"]);
         assert_eq!(widths_of(&middle), widths_of(&source), "a row insert keeps the saved widths");
-        let end = apply_saved(&source, OfficeEdit::InsertRows { row: 3, count: 2 }).expect("append");
+        let end = apply_saved(&source, OfficeEdit::InsertRows { row: 3, count: 2, above: false }).expect("append");
         assert_eq!(rows_of(&end), vec!["r0c0;r0c1;r0c2", "r1c0;r1c1;r1c2", "r2c0;r2c1;r2c2", ";;", ";;"]);
     }
 
@@ -837,7 +684,7 @@ mod tests {
         let widths = &model_table(&flow).column_widths;
         assert_eq!(widths.len(), 2);
         assert_eq!(widths.iter().sum::<i64>(), before.iter().sum::<i64>() - before[0]);
-        let flow = model_after(&source, OfficeEdit::InsertRows { row: 1, count: 2 }).expect("insert rows");
+        let flow = model_after(&source, OfficeEdit::InsertRows { row: 1, count: 2, above: false }).expect("insert rows");
         assert_eq!(model_table(&flow).column_widths, before);
         let flow = model_after(&source, OfficeEdit::DeleteRows { row: 0, count: 2 }).expect("delete rows");
         assert_eq!(model_table(&flow).column_widths, before);
@@ -850,7 +697,7 @@ mod tests {
         let (_, loaded) = doc::load_bytes(&source, &NoAssets).expect("load");
         let rows: Vec<Vec<Id>> = model_table(&loaded.flow).rows.iter().map(|row| row.iter().map(|c| c.id.clone()).collect()).collect();
         let mut flow = loaded.flow.clone();
-        apply(&mut flow, &id, &OfficeEdit::InsertRows { row: 1, count: 1 }, &mut Vec::new(), &mut HashSet::new()).expect("insert");
+        apply(&mut flow, &id, &OfficeEdit::InsertRows { row: 1, count: 1, above: false }, &mut Vec::new(), &mut HashSet::new()).expect("insert");
         let after: Vec<Id> = model_table(&flow).rows.iter().flatten().map(|c| c.id.clone()).collect();
         assert_eq!(after.len(), 12);
         assert!(rows.iter().flatten().all(|id| after.contains(id)));
@@ -865,7 +712,7 @@ mod tests {
     fn span_grows_when_a_row_is_inserted_inside_it_and_shrinks_when_that_row_is_deleted() {
         let merged = apply_saved(&table_package(3, 3), OfficeEdit::Merge { row: 0, column: 0, row_span: 2, column_span: 1 }).expect("merge");
         assert_eq!(spans_of(&merged)[0][0], (1, 2));
-        let grown = apply_saved(&merged, OfficeEdit::InsertRows { row: 1, count: 1 }).expect("insert");
+        let grown = apply_saved(&merged, OfficeEdit::InsertRows { row: 1, count: 1, above: false }).expect("insert");
         let spans = spans_of(&grown);
         assert_eq!(spans.len(), 4);
         assert_eq!(spans[0][0], (1, 3));
@@ -904,8 +751,8 @@ mod tests {
         let refused = [
             OfficeEdit::DeleteRows { row: 0, count: 3 },
             OfficeEdit::DeleteRows { row: 2, count: 2 },
-            OfficeEdit::InsertRows { row: 4, count: 1 },
-            OfficeEdit::InsertRows { row: 0, count: 0 },
+            OfficeEdit::InsertRows { row: 4, count: 1, above: false },
+            OfficeEdit::InsertRows { row: 0, count: 0, above: false },
             OfficeEdit::DeleteColumns { column: 0, count: 3 },
             OfficeEdit::InsertColumns { column: 4, count: 1 },
         ];

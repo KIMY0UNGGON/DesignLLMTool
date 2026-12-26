@@ -3,7 +3,7 @@
 use crate::{
     expressions::{
         lexer::{Lexer, LexerMode},
-        token::{Error, TokenType},
+        token::{Error, OpProduct, TokenType},
     },
     language::get_language,
     locale::get_default_locale,
@@ -81,6 +81,20 @@ fn test_vrai_faux() {
 fn test_french_errors_ref() {
     let mut lx = new_language_lexer("#REF!", "fr");
     assert_eq!(lx.next_token(), TokenType::Error(Error::REF));
+    assert_eq!(lx.next_token(), TokenType::EOF);
+}
+
+// A deleted sheet reference: `Sheet!#REF!` is the error, quoted sheet names included (bug 98)
+
+#[test]
+fn test_sheet_qualified_ref_error() {
+    let mut lx = new_language_lexer("Main!#REF!", "en");
+    assert_eq!(lx.next_token(), TokenType::Error(Error::REF));
+    assert_eq!(lx.next_token(), TokenType::EOF);
+    let mut lx = new_language_lexer("'O''Brien'!#REF!*2", "en");
+    assert_eq!(lx.next_token(), TokenType::Error(Error::REF));
+    assert_eq!(lx.next_token(), TokenType::Product(OpProduct::Times));
+    assert_eq!(lx.next_token(), TokenType::Number(2.0));
     assert_eq!(lx.next_token(), TokenType::EOF);
 }
 

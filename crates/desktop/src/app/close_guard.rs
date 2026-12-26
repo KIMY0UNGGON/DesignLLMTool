@@ -156,6 +156,10 @@ impl DesktopApp {
             return;
         }
         self.permit_close_once = false;
+        if self.guard_file_leave(FileLeave::Close) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            return;
+        }
         if self.video_insert.as_ref().is_some_and(|pending| {
             !pending.cancel_requested
                 && !matches!(pending.stage, VideoInsertStage::Applying | VideoInsertStage::OutcomeUncertain)
@@ -507,6 +511,8 @@ impl DesktopApp {
             || self.export_confirmation.is_some()
             || self.figure_form.is_some()
             || self.page_section_editor.is_some()
+            || self.office_dialog_owner.is_some()
+            || self.file_leave.is_some()
     }
 
     pub(super) fn draw_held_edit_close_dialog(&mut self, ctx: &Context) {
@@ -603,3 +609,82 @@ impl DesktopApp {
 #[cfg(test)]
 #[path = "dialog_tests.rs"]
 mod dialog_tests;
+
+pub(super) enum FileLeave {
+    Home(bool),
+    Switch(ArtifactSummary),
+    Close,
+}
+
+impl DesktopApp {
+    pub(super) fn file_write_pending(&self) -> bool {
+        self.save_after_notes.is_some() || self.page_note_drafts.values().any(|note| note.ticket.is_some()) || self.pending.values().any(|p| matches!(p.action,
+            PendingAction::Save { .. } | PendingAction::NativeSaveTarget { .. } | PendingAction::LeaveSaveState))
+    }
+
+    fn needs_file_save(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| super::chrome::is_file_backed(a.kind)
+            && (a.dirty || self.page_note_drafts.keys().any(|(id, _)| id == &a.id)))
+    }
+
+    pub(super) fn guard_file_leave(&mut self, leave: FileLeave) -> bool {
+        let dirty = self.needs_file_save();
+        if dirty || (matches!(leave, FileLeave::Close) && self.file_write_pending()) {
+            self.file_leave = Some(leave);
+            if dirty && !self.file_write_pending() && self.home.project_folder.is_none() && self.save_path.is_empty() {
+                if let Some(item) = self.active.as_ref().filter(|a| !self.saved_files.contains_key(&a.id)) {
+                    self.call("artifact.save_state", json!({"artifact_id":item.id}), PendingAction::LeaveSaveState);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn draw_file_leave(&mut self, ctx: &Context) {
+        use crate::widgets::{DialogButton, DialogChoice, DialogPlace};
+        if self.file_leave.is_none() { return; }
+        let waiting = self.file_write_pending();
+        let saved = !self.needs_file_save();
+        if waiting || !saved {
+            let palette = crate::theme::palette(ctx);
+            let shown = crate::widgets::dialog_with_choices(ctx, &palette, Id::new("file-leave"), "저장", DialogPlace::Modal, |ui| {
+                if let Some(active) = &self.active { ui.strong(&active.title); }
+                ui.label(crate::i18n::tr(if waiting { "파일을 저장하고 있습니다" } else { "변경 내용을 파일에도 저장할까요?" }));
+                ((), vec![
+                    DialogChoice::new("저장", DialogButton::Primary).enabled(!waiting).human_only(),
+                    DialogChoice::new("작업 공간에만 유지", DialogButton::Plain).enabled(!waiting).human_only(),
+                    DialogChoice::new("취소", DialogButton::Plain),
+                ])
+            });
+            if shown.dismissed || shown.inner.1[2] { self.file_leave = None; return; }
+            if waiting { return; }
+            if shown.inner.1[0] { self.save_active(); return; }
+            if !shown.inner.1[1] { return; }
+            self.sync_drafts();
+            if !self.drafts.flush() {
+                self.set_error("초안을 저장하지 못했습니다".into());
+                return;
+            }
+        }
+        self.complete_file_leave(ctx);
+    }
+
+    pub(super) fn complete_file_leave(&mut self, ctx: &Context) {
+        match self.file_leave.take() {
+            Some(FileLeave::Home(focus)) => {
+                self.close_document_preview();
+                self.cancel_canvas_image_replacement();
+                self.screen = Screen::Home;
+                self.home.focus_request = focus;
+            }
+            Some(FileLeave::Switch(next)) => self.show_artifact(next),
+            Some(FileLeave::Close) if self.has_close_work() || !self.drafts.flush() => self.close_confirmation_open = true,
+            Some(FileLeave::Close) => {
+                self.permit_close_once = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            None => {}
+        }
+    }
+}

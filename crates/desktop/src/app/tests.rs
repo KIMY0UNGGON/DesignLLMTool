@@ -947,7 +947,8 @@ fn canvas_page_notes_are_editable_and_commit_on_blur() {
     let initial = draw_properties_offscreen(&mut harness, screen(1.0, 1000.0, 1000.0));
     assert!(drawn_text(&initial).iter().any(|text| text == "노트"), "Canvas page properties show notes");
 
-    harness.ctx.memory_mut(|memory| memory.request_focus(Id::new(("slide-notes", 0))));
+    let page = harness.app.current_page_id().unwrap().1;
+    harness.ctx.memory_mut(|memory| memory.request_focus(Id::new(("slide-notes", ("a1", page)))));
     let mut typing = screen(1.0, 1000.0, 1000.0);
     typing.events.extend([
         Event::Key { key: Key::A, physical_key: Some(Key::A), pressed: true, repeat: false, modifiers: Modifiers::COMMAND },
@@ -1068,7 +1069,7 @@ fn saving_and_exporting_confirm_once_and_the_confirmation_goes_away() {
     }] }));
     harness.sent();
     harness.answer(&request, "artifact.save", Ok(json!({})));
-    assert_eq!(harness.message(), Some((Severity::Info, "저장했습니다".to_owned())));
+    assert!(matches!(harness.message(), Some((Severity::Info, text)) if text.contains("new.pptx") && text.contains("저장했습니다")));
 
     let later = Instant::now() + std::time::Duration::from_secs(5);
     assert!(harness.app.notices.current(later).is_none(), "a result message does not stay on screen");
@@ -1112,7 +1113,7 @@ fn save_warnings_from_artifact_saved_are_shown_before_or_after_the_reply() {
         harness.answer(&request, "artifact.save", Ok(json!({})));
         harness.sent();
         if !event_first {
-            assert_eq!(harness.message(), Some((Severity::Info, "저장했습니다".into())));
+            assert!(matches!(harness.message(), Some((Severity::Info, text)) if text.contains("new.pptx") && text.contains("저장했습니다")));
             harness.app.handle_events(event);
             harness.sent();
         }
@@ -1137,7 +1138,7 @@ fn save_event_diagnostics_stay_correlated_after_switching_documents() {
 
     harness.app.active = Some(serde_json::from_value(summary("a2", "canvas", 1)).expect("another summary"));
     harness.answer(&request, "artifact.save", Ok(json!({})));
-    assert_eq!(harness.message(), Some((Severity::Info, "저장했습니다".into())));
+    assert!(matches!(harness.message(), Some((Severity::Info, text)) if text.contains("new.pptx") && text.contains("저장했습니다")));
     harness.sent();
 
     harness.app.handle_events(json!({ "events": [{
@@ -1207,7 +1208,7 @@ fn ambiguous_save_failures_keep_event_diagnostics_until_confirmation_or_timeout(
     harness.sent();
     harness.answer(&event_first, "artifact.save", Err(DltError::new(ErrorCode::HostNotRunning, "private transport message")));
     assert!(harness.app.pending_save_notices.is_empty(), "a prior saved event confirms the ambiguous result");
-    assert_eq!(harness.message(), Some((Severity::Info, "저장했습니다".into())));
+    assert!(matches!(harness.message(), Some((Severity::Info, text)) if text.contains("new.pptx") && text.contains("저장했습니다")));
 
     harness.app.save_active();
     let rejected = harness.sent();

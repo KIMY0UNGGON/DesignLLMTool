@@ -12,8 +12,9 @@
 //! fails to compile until it is listed here.
 use designllm_contracts::{
     DltError, DltResult, ErrorCode, FlowBlock, FlowDocument, Interaction, LayoutSpec, Node, NodeKind, Operation, Page,
-    Style, StyleField, StylePatch,
+    Style, StylePatch,
 };
+use designllm_flow::guard::{is_run_decoration, is_stored_run_field, ParagraphSupport};
 
 use crate::diag;
 
@@ -30,6 +31,19 @@ fn refuse(subject: &str, names: &[String]) -> DltError {
 fn refuse_operation(name: &str, carried: &[&str]) -> DltError {
     let shown = if carried.is_empty() { name.to_string() } else { format!("{name} ({})", carried.join(", ")) };
     refuse("operation", &[shown])
+}
+
+/// What HWPX stores beyond the default flow model: paragraph margins, numbers and bullets, and underline, strikethrough and baseline
+/// of text.
+pub const SUPPORT: ParagraphSupport = ParagraphSupport { indents: true, list: true, run_decorations: true, hangul_text: true, inserted_spacing: true };
+
+/// The patch of a text run or a named style: underline, strikethrough and baseline are stored in the character shape,
+/// set or cleared; every other v1.2 field is refused by `check_patch`.
+fn check_text_patch(patch: &StylePatch) -> DltResult<()> {
+    let mut rest = patch.clone();
+    (rest.underline, rest.strikethrough, rest.baseline) = (None, None, None);
+    rest.clear.retain(|field| !is_run_decoration(*field));
+    check_patch(&rest, "style fields")
 }
 
 /// A style patch. A non-empty `clear` is refused whatever it clears (docs/P0_CONTRACT_V1_2.md section 4a),
@@ -49,7 +63,7 @@ fn check_patch(patch: &StylePatch, subject: &str) -> DltResult<()> {
 
 /// A style that carries a v1.2 field with a value.
 fn check_style(style: &Style, subject: &str) -> DltResult<()> {
-    let names: Vec<String> = style.non_default_v12_fields().into_iter().map(|field| field.name().to_string()).collect();
+    let names = designllm_flow::guard::style_v12(style, "");
     if names.is_empty() {
         Ok(())
     } else {
@@ -57,13 +71,22 @@ fn check_style(style: &Style, subject: &str) -> DltResult<()> {
     }
 }
 
-/// A text run's style. HWPX reads underline and strikethrough from the character shape, draws them and keeps them on
-/// save, so only the other v1.2 fields are refused here. A patch that sets them is still refused by `check_patch`.
+/// The style of a text run or a named style. HWPX reads underline, strikethrough, baseline and letter spacing (자간) from the
+/// character shape, draws them and keeps them on save, so only the other v1.2 fields are refused here.
 fn check_run_style(style: &Style) -> DltResult<()> {
+    if style.char_scale_x_milli.is_some_and(|v| !(500..=2000).contains(&v) || v % 10 != 0) {
+        return Err(refuse("style fields", &["char_scale_x_milli".into()]));
+    }
+    if style.char_rel_size_percent.is_some_and(|v| !(10..=250).contains(&v)) {
+        return Err(refuse("style fields", &["char_rel_size_percent".into()]));
+    }
+    if style.char_offset_percent.is_some_and(|v| !(-100..=100).contains(&v)) {
+        return Err(refuse("style fields", &["char_offset_percent".into()]));
+    }
     let names: Vec<String> = style
         .non_default_v12_fields()
         .into_iter()
-        .filter(|field| !matches!(field, StyleField::Underline | StyleField::Strikethrough))
+        .filter(|field| !is_stored_run_field(*field))
         .map(|field| field.name().to_string())
         .collect();
     if names.is_empty() {
@@ -197,8 +220,11 @@ fn check_block(block: &FlowBlock) -> DltResult<()> {
 pub fn check_operations(operations: &[Operation]) -> DltResult<()> {
     for op in operations {
         match op {
-            Operation::SetStyle { patch, .. } | Operation::SetTextStyleRange { patch, .. } | Operation::SetNamedStyle { patch, .. } => {
-                check_patch(patch, "style fields")?
+            // The alignment of table cells (`native`).
+            Operation::SetStyle { patch, .. } if patch.vertical_align.is_some() && patch.set_fields().len() == 1 && patch.clear.is_empty() => {}
+            Operation::SetTextStyleRange { patch, .. } => check_text_patch(&designllm_flow::guard::without_range_metrics(patch))?,
+            Operation::SetStyle { patch, .. } | Operation::SetNamedStyle { patch, .. } => {
+                check_text_patch(patch)?
             }
             Operation::SetVariantStyle { patch, .. } => check_patch(patch, "variant style fields")?,
             Operation::AddNode { node, .. } | Operation::AddDiagramNode { node, .. } => check_node(node)?,
@@ -257,7 +283,7 @@ pub fn check_operations(operations: &[Operation]) -> DltResult<()> {
             | Operation::EditOfficeObject { .. } | Operation::SetTableDimensions { .. }
             | Operation::RemovePage { .. }
             | Operation::DuplicatePage { .. }
-            | Operation::UpdateFields | Operation::SetStoryText { .. } | Operation::InsertSectionBreak { .. } | Operation::InsertFootnote { .. } | Operation::InsertEndnote { .. } | Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. } | Operation::SetParagraphStyle { .. } | Operation::SetTrackChanges { .. } | Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::CopyText { .. } | Operation::JoinList { .. } | Operation::ApplyListTemplate { .. } | Operation::ListIndent { .. } | Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. }
+            | Operation::UpdateFields | Operation::SetStoryText { .. } | Operation::InsertSectionBreak { .. } | Operation::InsertFootnote { .. } | Operation::InsertEndnote { .. } | Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. } | Operation::SetParagraphStyle { .. } | Operation::SetTrackChanges { .. } | Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::ReplyComment { .. } | Operation::SetCommentDone { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::ResolveRevision { .. } | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::CopyText { .. } | Operation::JoinList { .. } | Operation::ApplyListTemplate { .. } | Operation::ListIndent { .. } | Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. }
             | Operation::ReorderPages { .. }
             | Operation::SetPageNotes { .. }
             | Operation::ConnectDiagram { .. }
@@ -296,7 +322,7 @@ pub fn check_operations(operations: &[Operation]) -> DltResult<()> {
 /// Run before a save, a render, or an export, so no such value is written or drawn without notice.
 pub fn check_body(document: &FlowDocument) -> DltResult<()> {
     for style in document.styles.values() {
-        check_style(style, "style fields")?;
+        check_run_style(style)?;
     }
     for section in &document.sections {
         for block in &section.blocks {
@@ -309,14 +335,27 @@ pub fn check_body(document: &FlowDocument) -> DltResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use designllm_contracts::{StyleField, TextBaseline};
 
     #[test]
-    fn underline_and_strikethrough_of_a_run_are_kept_but_setting_them_and_other_v12_fields_is_refused() {
-        let decorated = Style { underline: Some(true), strikethrough: Some(true), ..Style::default() };
+    fn underline_strikethrough_and_baseline_are_stored_and_other_v12_fields_are_refused() {
+        let decorated = Style { underline: Some(true), strikethrough: Some(true), baseline: Some(TextBaseline::Superscript), ..Style::default() };
         assert!(check_run_style(&decorated).is_ok());
         let faded = Style { underline: Some(true), opacity_milli: Some(500), ..Style::default() };
         assert!(check_run_style(&faded).is_err());
-        let patch = StylePatch { underline: Some(true), ..Default::default() };
-        assert!(check_patch(&patch, "style fields").is_err());
+        // Only text ranges may set the metrics.
+        let spaced = Style { letter_spacing: Some(-500), ..Style::default() };
+        assert!(check_run_style(&spaced).is_ok());
+        let scaled = Style { char_scale_x_milli: Some(500), ..Style::default() };
+        assert!(check_run_style(&scaled).is_ok());
+        assert!(check_run_style(&Style { char_scale_x_milli: Some(2001), ..Style::default() }).is_err());
+        assert_eq!(designllm_flow::guard::style_v12(&scaled, "style."), ["style.char_scale_x_milli"]);
+        let patch = StylePatch { letter_spacing: Some(-500), ..StylePatch::default() };
+        assert!(check_text_patch(&patch).is_err());
+        let patch = StylePatch { underline: Some(true), clear: [StyleField::Baseline].into(), ..Default::default() };
+        assert!(check_text_patch(&patch).is_ok());
+        assert!(check_patch(&patch, "variant style fields").is_err());
+        assert!(check_text_patch(&StylePatch { opacity_milli: Some(500), ..Default::default() }).is_err());
+        assert!(check_text_patch(&StylePatch { clear: [StyleField::Opacity].into(), ..Default::default() }).is_err());
     }
 }

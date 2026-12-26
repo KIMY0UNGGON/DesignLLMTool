@@ -144,13 +144,19 @@ fn column_names(pkg: &Package, part: &str, bounds: Bounds, header: bool) -> DltR
     Ok(names)
 }
 
-/// Writes the header text of the cells that have none (the table column names are the header cells' text).
+/// Writes the header text of the cells that have none, and stores a typed number header as text (the table column names are the header cells' text).
 fn write_headers(pkg: &mut Package, part: &str, bounds: Bounds, names: &[String]) -> DltResult<()> {
     for (i, name) in names.iter().enumerate() {
         let column = bounds.0 .1 + i as i32;
-        let current = cell_text(pkg, pkg.part(part)?, bounds.0 .0, column)?;
+        let sheet_bytes = pkg.part(part)?.to_vec();
+        let current = cell_text(pkg, &sheet_bytes, bounds.0 .0, column)?;
+        let cell = address(bounds.0 .0, column);
         if current.trim().is_empty() {
-            let bytes = sheet::set_cell(pkg, part, &address(bounds.0 .0, column), bounds.0 .0, column, name)?;
+            let bytes = sheet::set_cell(pkg, part, &cell, bounds.0 .0, column, name)?;
+            pkg.set_part(part, bytes)?;
+        } else if typed_number_cell(&sheet_bytes, bounds.0 .0, column)? {
+            // The column name is text, so a header typed as a number becomes text as well (record 179).
+            let bytes = sheet::set_cell_with_mode(pkg, part, &cell, bounds.0 .0, column, name, true)?;
             pkg.set_part(part, bytes)?;
         }
     }
@@ -653,6 +659,9 @@ pub(crate) fn write_cell_text(pkg: &mut Package, part: &str, address: &str, row:
 
 pub(crate) fn write_cell_text_with_mode(pkg: &mut Package, part: &str, address: &str, row: i32, column: i32, text: &str, literal: bool) -> DltResult<()> {
     let header = header_cell(pkg, part, row, column)?;
+    // A header is text, and its column name is the text: a header typed as `2024` stays a string, and a leading apostrophe is
+    // not part of the name (records 101, 179).
+    let (text, literal) = if header.is_some() { (text.strip_prefix('\'').unwrap_or(text), true) } else { (text, literal) };
     if header.is_some() && text.trim().is_empty() {
         return Err(invalid("a table header cell must not be empty"));
     }
@@ -664,6 +673,22 @@ pub(crate) fn write_cell_text_with_mode(pkg: &mut Package, part: &str, address: 
         }
     }
     Ok(())
+}
+
+/// Whether the cell (`row`, `column`) of the sheet bytes holds a typed number: no text type and no formula.
+fn typed_number_cell(sheet_bytes: &[u8], row: i32, column: i32) -> DltResult<bool> {
+    let d = doc(sheet_bytes)?;
+    let Some(data) = sheet::child(d.root_element(), "sheetData") else { return Ok(false) };
+    let wanted = address(row, column);
+    for r in data.children().filter(Node::is_element) {
+        for c in r.children().filter(Node::is_element) {
+            if c.attribute("r") == Some(wanted.as_str()) {
+                let numeric = matches!(c.attribute("t"), None | Some("n"));
+                return Ok(numeric && element_child(c, "f").is_none() && element_child(c, "v").is_some());
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The table column whose header cell is (`row`, `column`): (table name, column name). None for other cells.
@@ -786,15 +811,14 @@ fn show_rows(pkg: &mut Package, part: &str, first: i32, last: i32) -> DltResult<
 }
 
 /// Registers every table of the workbook with the calculation engine, so that structured references evaluate.
-pub(crate) fn register(bytes: &[u8], workbook: &mut ironcalc::base::types::Workbook) -> DltResult<()> {
+pub(crate) fn register(pkg: &Package, workbook: &mut ironcalc::base::types::Workbook) -> DltResult<()> {
     use ironcalc::base::types::{Table, TableColumn, TableStyleInfo};
-    let pkg = Package::open(bytes)?;
-    for (index, part) in sheet::parts(&pkg)?.iter().enumerate() {
-        if sheet::part_kind(&pkg, part)? != "worksheet" {
+    for (index, part) in sheet::parts(pkg)?.iter().enumerate() {
+        if sheet::part_kind(pkg, part)? != "worksheet" {
             continue;
         }
         let Some(sheet_name) = workbook.worksheets.get(index).map(|s| s.name.clone()) else { continue };
-        for table in sheet_tables(&pkg, part)? {
+        for table in sheet_tables(pkg, part)? {
             let d = doc(pkg.part(&table)?)?;
             let root = d.root_element();
             let name = root.attribute("displayName").or_else(|| root.attribute("name")).unwrap_or("").to_string();
@@ -837,7 +861,7 @@ pub(crate) fn register(bytes: &[u8], workbook: &mut ironcalc::base::types::Workb
                     totals_row_dxf_id: None,
                     columns,
                     style_info,
-                    has_filters: element_child(root, "autoFilter").is_some(),
+                    has_filters: element_child(root, "autoFilter").is_some_and(|f| crate::filter::has_criteria(&f)),
                 },
             );
         }
@@ -873,6 +897,53 @@ mod tests {
         assert!(text.contains(r#"name="R&amp;D" displayName="R&amp;D""#), "{text}");
         assert!(text.contains(r#"name="P&amp;L""#), "{text}");
         assert!(!text.contains("&amp;amp;"), "{text}");
+    }
+
+    /// The `t` type of a cell ("n" when absent), read from the sheet part.
+    fn cell_type(pkg: &Package, part: &str, address: &str) -> String {
+        let bytes = pkg.part(part).expect("part").to_vec();
+        let d = doc(&bytes).expect("xml");
+        let cell = d.descendants().find(|n| n.has_tag_name((NS, "c")) && n.attribute("r") == Some(address)).expect("cell");
+        cell.attribute("t").unwrap_or("n").to_string()
+    }
+
+    /// A header typed as a number is stored as text, as its column name is: Excel repairs a table whose header cell is a number (records 101, 179).
+    #[test]
+    fn a_header_typed_as_a_number_is_stored_as_text() {
+        let (mut pkg, part) = filter_fixture();
+        write_cell_text(&mut pkg, &part, "B1", 1, 2, "2024").expect("header");
+        assert_eq!(cell_type(&pkg, &part, "B1"), "inlineStr");
+        let bytes = pkg.part(&part).expect("part").to_vec();
+        assert_eq!(cell_text(&pkg, &bytes, 1, 2).expect("text"), "2024");
+        let table = find_table(&pkg, &part, "Table1").expect("table");
+        assert!(text_of(&pkg, &table).contains(r#"name="2024""#));
+    }
+
+    /// Creating a table over a numeric header cell stores the header as text too.
+    #[test]
+    fn a_table_over_a_numeric_header_keeps_the_header_as_text() {
+        let blank = crate::blank().expect("blank");
+        let mut pkg = Package::open(&blank).expect("open");
+        let part = sheet::parts(&pkg).expect("parts")[0].clone();
+        for (address, row, column, input) in [("A1", 1, 1, "2024"), ("B1", 1, 2, "Price"), ("A2", 2, 1, "10"), ("B2", 2, 2, "3")] {
+            let bytes = sheet::set_cell(&pkg, &part, address, row, column, input).expect("cell");
+            pkg.set_part(&part, bytes).expect("set cell");
+        }
+        create(&mut pkg, &part, ((1, 1), (2, 2)), true, Some("Table1"), None).expect("create");
+        assert_eq!(cell_type(&pkg, &part, "A1"), "inlineStr");
+        let table = find_table(&pkg, &part, "Table1").expect("table");
+        assert!(text_of(&pkg, &table).contains(r#"name="2024""#));
+    }
+
+    /// A leading apostrophe marks text in Excel: the header shows `Net` and the column is named `Net`.
+    #[test]
+    fn an_apostrophe_header_is_the_column_name_without_it() {
+        let (mut pkg, part) = filter_fixture();
+        write_cell_text(&mut pkg, &part, "B1", 1, 2, "'Net").expect("header");
+        let bytes = pkg.part(&part).expect("part").to_vec();
+        assert_eq!(cell_text(&pkg, &bytes, 1, 2).expect("text"), "Net");
+        let table = find_table(&pkg, &part, "Table1").expect("table");
+        assert!(text_of(&pkg, &table).contains(r#"name="Net""#));
     }
 
     fn filter_fixture() -> (Package, String) {
@@ -952,6 +1023,15 @@ mod tests {
         assert!(text.contains(r#"<tableColumn id="2" name="Price"><calculatedColumnFormula>Table1[[#This Row],[Sales]]*2</calculatedColumnFormula></tableColumn>"#), "{text}");
         let sheet = text_of(&pkg, &part);
         assert_eq!(sheet.matches("Table1[[#This Row],[Sales]]*2</f>").count(), 3, "B2 to B4 take the formula, the header does not: {sheet}");
+    }
+
+    #[test]
+    fn inserted_rows_inherit_the_calculated_column_in_one_batch() {
+        let (mut pkg, part) = filter_fixture();
+        set_calculated_column(&mut pkg, &part, "Table1", 1, "=Table1[[#This Row],[Sales]]*2").unwrap();
+        let changed = crate::structural::apply(&mut pkg, 0, crate::refshift::Axis::Row, 2, 2, true).unwrap();
+        assert!(changed.contains("1!B3") && changed.contains("1!B4"));
+        assert_eq!(text_of(&pkg, &part).matches("Table1[[#This Row],[Sales]]*2</f>").count(), 5);
     }
 
     #[test]

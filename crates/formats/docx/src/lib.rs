@@ -28,6 +28,8 @@ mod text_box;
 mod text_box_edit;
 mod watermark;
 mod shape;
+mod cell_lines;
+mod column_break;
 mod endnote_position;
 mod page_border;
 mod page_color;
@@ -43,10 +45,15 @@ mod list_templates;
 mod numbering;
 mod pitch;
 mod review;
+mod comment_thread;
+#[cfg(test)]
+mod comment_thread_tests;
+mod review_change;
 mod settings;
 mod story;
 mod strict;
 mod table_rows;
+mod table_structure;
 mod text_frame;
 mod toc;
 pub mod model;
@@ -72,6 +79,8 @@ mod word_axes2;
 mod table_row_axes;
 #[cfg(test)]
 mod text_box_edit_tests;
+#[cfg(test)]
+mod table_structure_tests;
 #[cfg(test)]
 mod watermark_tests;
 #[cfg(test)]
@@ -107,11 +116,19 @@ mod cut_paste_tests;
 #[cfg(test)]
 mod tracked_atom_delete_tests;
 #[cfg(test)]
+mod tracked_note_delete_tests;
+#[cfg(test)]
+mod column_break_tests;
+#[cfg(test)]
+mod shape_preset_tests;
+#[cfg(test)]
 mod tracked_insert_tests;
 #[cfg(test)]
 mod copy_text_tests;
 #[cfg(test)]
 mod bookmark_typing_tests;
+#[cfg(test)]
+mod review_change_tests;
 
 pub use engine::{DocxEngine, ENGINE_ID};
 pub use template::DOCX_MIME;

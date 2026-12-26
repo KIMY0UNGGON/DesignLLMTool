@@ -50,6 +50,13 @@
 .PARAMETER Background
     Register the server with --background: tools run without opening the desktop window.
 
+.PARAMETER InstallSkills
+    Also copy the agent skills of this clone (.agents\skills\designllm-*) to %USERPROFILE%\.agents\skills, and to
+    %USERPROFILE%\.claude\skills with -Client claude or when %USERPROFILE%\.claude exists. Files of the same name there are
+    replaced; a skill folder that is a link is kept as it is. With -DryRun or -Client print the copies are only listed. When
+    there is no .agents\skills folder next to this script (an installed copy), it warns and copies nothing. -Unregister
+    ignores it.
+
 .PARAMETER DryRun
     Print the commands without running them (nothing is started or changed).
 
@@ -57,6 +64,8 @@
     powershell -ExecutionPolicy Bypass -File .\install.ps1
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Client claude -Project "D:\papers\my-paper"
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\install.ps1 -InstallSkills
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1 -Exe "$env:LOCALAPPDATA\Programs\DesignLLMTool\DesignLLMTool.exe"
 #>
@@ -67,7 +76,8 @@ param(
     [switch]$Background,
     [switch]$DryRun,
     [string]$Exe = "",
-    [switch]$Unregister
+    [switch]$Unregister,
+    [switch]$InstallSkills
 )
 
 $ErrorActionPreference = "Stop"
@@ -888,6 +898,58 @@ if ($Client -ne "print") {
     }
 }
 
+# -InstallSkills: copies the designllm-* skill folders of this clone to the user's skill folders. Returns whether every
+# copy succeeded. Only plain folders with a plain name are copied, and a linked skill folder is not written to.
+function Install-Skills {
+    $source = Join-Path $root ".agents\skills"
+    $skills = @()
+    if (Test-Path -LiteralPath $source -PathType Container) {
+        $skills = @(Get-ChildItem -LiteralPath $source -Directory -Filter "designllm-*")
+    }
+    if ($skills.Count -eq 0) {
+        Write-Warning "-InstallSkills: there are no designllm-* skills in $source, so none were installed. Run install.ps1 from a clone of the repository to install them."
+        return $true
+    }
+    # Not the ReparsePoint attribute: files in a OneDrive folder have it too.
+    $isLink = { param($item) @("SymbolicLink", "Junction") -contains $item.LinkType }
+    $targets = @(Join-Path $env:USERPROFILE ".agents\skills")
+    $claudeHome = Join-Path $env:USERPROFILE ".claude"
+    if ($Client -eq "claude" -or (Test-Path -LiteralPath $claudeHome -PathType Container)) { $targets += Join-Path $claudeHome "skills" }
+    $ok = $true
+    foreach ($skill in $skills) {
+        $unsafe = $skill.Name -cnotmatch '^designllm-[a-z0-9]+(-[a-z0-9]+)*$' -or (& $isLink $skill)
+        if (-not $unsafe) { $unsafe = @(Get-ChildItem -LiteralPath $skill.FullName -Recurse -Force | Where-Object { & $isLink $_ }).Count -gt 0 }
+        if ($unsafe -or -not (Test-Path -LiteralPath (Join-Path $skill.FullName "SKILL.md") -PathType Leaf)) {
+            Write-Warning "Skill $($skill.FullName) was not installed: it needs a plain designllm-<name> folder with a SKILL.md and no links."
+            $ok = $false
+            continue
+        }
+        foreach ($target in $targets) {
+            $destination = Join-Path $target $skill.Name
+            $existing = Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+            if ($existing -and (& $isLink $existing)) {
+                Write-Warning "$destination is a link; kept as it is."
+                continue
+            }
+            if ($preview) {
+                Write-Host "> copy $($skill.FullName) to $destination"
+                continue
+            }
+            try {
+                [void](New-Item -ItemType Directory -Force -Path $destination)
+                Get-ChildItem -LiteralPath $skill.FullName -Force | Copy-Item -Destination $destination -Recurse -Force
+                Write-Host "Installed skill $destination"
+            } catch {
+                Write-Warning "Skill $destination was not installed: $($_.Exception.Message)"
+                $ok = $false
+            }
+        }
+    }
+    return $ok
+}
+$skillsOk = $true
+if ($InstallSkills) { $skillsOk = Install-Skills }
+
 $entry = [ordered]@{ command = $exePath; args = $serverArgs }
 Write-Host ""
 $geminiHome = if ($env:GEMINI_CLI_HOME) { $env:GEMINI_CLI_HOME } else { $env:USERPROFILE }
@@ -929,5 +991,6 @@ if ($failed.Count -gt 0) {
     Write-Warning ("Not registered: {0}." -f ($failed -join ", "))
     exit 1
 }
+if (-not $skillsOk) { exit 1 }
 # The exit code of the last client command would otherwise be this script's when it is called with & (the Windows setup).
 exit 0

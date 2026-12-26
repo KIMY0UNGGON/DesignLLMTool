@@ -15,16 +15,16 @@
 //! - Duplicate values compare text case-insensitively, and text that reads as a number equals that number. Blank cells
 //!   never match.
 //! - Thresholds: `percentile` is PERCENTILE.INC; `percent` is min + (max - min) * p / 100. Colours interpolate linearly
-//!   in RGB and round half up. On a white-black-white scale, Excel is one unit lower in 7 of 9 channels above the
-//!   midpoint; that is not replicated.
+//!   in RGB. Excel truncates the signed change to each channel before adding it to the first colour.
 //! - Data bar `min` and `max` are the lowest and highest numeric values. When they are equal, the bar is half the cell.
-//! - An icon is reached when the value is greater than or equal to its threshold.
+//! - An icon is reached when the value is greater than or equal to its threshold. A threshold with `gte` false (Excel's
+//!   "greater than", `cfvo/@gte="0"`) needs a value strictly above it; the lowest threshold is always reached.
 //! - `cellIs`: a blank cell counts as 0 against a number and as "" against text. Text sorts after numbers. Text equality
 //!   is case-insensitive. `between` takes its bounds in either order. Error values never match.
 //! - `containsText` and `notContainsText` use SEARCH semantics (`*`, `?` and `~` are wildcards). `notContainsText` also
 //!   matches blank and error cells. `beginsWith` and `endsWith` compare case-insensitively, without wildcards.
 //! - `expression` matches when its formula gives TRUE or a non-zero number. Text, blank and error results do not match.
-//! - Rules this module cannot evaluate (timePeriod, unknown operators or functions, range or cross-sheet references,
+//! - Rules this module cannot evaluate (unknown operators or functions, cross-sheet references,
 //!   invalid colours) match no cell. `evaluate_detailed` counts them.
 
 use crate::a1::{column_index, MAX_COLUMN, MAX_ROW};
@@ -35,6 +35,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
+pub(crate) mod dates;
 mod formula;
 mod rules;
 mod scale;
@@ -48,6 +49,7 @@ use scale::*;
 pub enum CfValue {
     Blank,
     Number(f64),
+    Boolean(bool),
     Text(String),
     Error(String),
 }
@@ -91,6 +93,7 @@ pub struct CfOverride {
     /// Background from a colour scale (`#RRGGBB`).
     pub scale_fill: Option<String>,
     pub data_bar: Option<DataBarMark>,
+    pub bar_reversed: bool,
     pub icon: Option<IconMark>,
 }
 
@@ -110,6 +113,10 @@ pub fn evaluate(formats: &[WorkbookConditionalFormat], grid: &dyn CfGrid, rows: 
 
 /// Like [`evaluate`], and also counts the rules that could not be evaluated.
 pub fn evaluate_detailed(formats: &[WorkbookConditionalFormat], grid: &dyn CfGrid, rows: u32, cols: u32) -> CfEvaluation {
+    evaluate_at(formats, grid, rows, cols, None)
+}
+
+pub(crate) fn evaluate_at(formats: &[WorkbookConditionalFormat], grid: &dyn CfGrid, rows: u32, cols: u32, today: Option<i32>) -> CfEvaluation {
     let mut result = CfEvaluation::default();
     let mut prepared: Vec<Prepared> = Vec::new();
     let mut seq = 0usize;
@@ -130,7 +137,7 @@ pub fn evaluate_detailed(formats: &[WorkbookConditionalFormat], grid: &dyn CfGri
             seq += 1;
             // A block without a usable range matches nothing.
             let Some(anchor) = anchor else { continue };
-            match plan_for(&rule.kind) {
+            match plan_for(&rule.kind, today) {
                 Ok(plan) => {
                     // The rules of a block share its cells; a rule past the budget runs on the cells that fit, in row order.
                     let count = cells.len().min(budget);
@@ -152,8 +159,17 @@ pub fn evaluate_detailed(formats: &[WorkbookConditionalFormat], grid: &dyn CfGri
     }
     prepared.sort_by_key(|rule| (rule.priority, rule.seq));
     let mut stopped: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for rule in &prepared {
-        for (cell, effect) in run_plan(rule, grid) {
+    let reads = std::cell::Cell::new(MAX_CF_CELLS * 10);
+    for rule in &mut prepared {
+        let ctx = Ctx { grid, anchor: rule.anchor, target: rule.anchor, reads: &reads };
+        match &mut rule.plan {
+            Plan::Expression { expr } => fold_aggregates(expr, &ctx),
+            Plan::CellIs { operands, .. } => {
+                for expr in operands { fold_aggregates(expr, &ctx); }
+            }
+            _ => {}
+        }
+        for (cell, effect) in run_plan(rule, grid, &reads) {
             if stopped.contains(&cell) {
                 continue;
             }
@@ -224,9 +240,10 @@ fn apply(entry: &mut CfOverride, effect: Effect, format: Option<&WorkbookDxf>) {
                 entry.scale_fill = Some(hex);
             }
         }
-        Effect::Bar(bar) => {
+        Effect::Bar(bar, reversed) => {
             if entry.data_bar.is_none() {
                 entry.data_bar = Some(bar);
+                entry.bar_reversed = reversed;
             }
         }
         Effect::Icon(icon) => {
@@ -309,7 +326,7 @@ mod tests {
     }
 
     fn point(kind: &str, value: &str) -> WorkbookCfPoint {
-        WorkbookCfPoint { kind: kind.to_string(), value: value.to_string() }
+        WorkbookCfPoint { kind: kind.to_string(), value: value.to_string(), gte: true }
     }
 
     /// Matched cells of one rule over `A1:A`-style ranges, as `(row, col)`.
@@ -324,6 +341,97 @@ mod tests {
 
     fn assert_close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() < 1e-9, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn relative_formulas_use_the_target_and_bounded_ranges() {
+        let grid = sheet(vec![n(1, 1, 2.0), n(2, 1, 4.0), t(3, 1, "apple"), e(4, 1, "#N/A"), t(5, 1, "  ")]);
+        let hit = |formula: &str| matched(WorkbookCfKind::Expression { formula: formula.into() }, &["B1:B5"], &grid);
+        assert_eq!(hit("AND(MOD(ROW(),2)=0,COLUMN()=2)"), vec![(2, 2), (4, 2)]);
+        assert_eq!(hit("AND(ISNUMBER(A1),A1>AVERAGE($A$1:$A$3))"), vec![(2, 2)]);
+        assert_eq!(hit("SUM(A1:A2)=6"), vec![(1, 2)]);
+        assert_eq!(hit("AND(MAX($A$1:$A$2)=4,MIN($A$1:$A$2)=2,COUNT($A$1:$A$5)=2)").len(), 5);
+        assert_eq!(hit(r#"AND(COUNTIF($A$1:$A$5,"a*")=1,COUNTIF($A$1:$A$5,">2")=1)"#).len(), 5);
+        assert_eq!(hit("ISERROR(AVERAGE($A$1:$A$4))").len(), 5);
+        assert_eq!(hit("LEN(TRIM(A1))=0"), vec![(5, 2)]);
+        assert_eq!(hit("IFERROR(LEN(TRIM(A1))>0,TRUE)").len(), 4);
+        assert!(hit("SUM(A1:XFD1048576)>0").is_empty());
+        let grid = sheet(vec![n(1, 1, 1.0), n(3000, 1, 10.0)]);
+        let expr = WorkbookCfKind::Expression { formula: "A1>AVERAGE($A$1:$A$3000)".into() };
+        let rules = [block(&["A1:A3000"], vec![rule(1, expr, fill("#FF0000"))])];
+        assert_eq!(evaluate(&rules, &grid, 3000, 1).into_keys().collect::<Vec<_>>(), col_a(&[3000]));
+    }
+
+    #[test]
+    fn all_ten_periods_use_the_print_date_and_sunday_weeks() {
+        // Excel 16 DisplayFormat on 2026-12-26. A7 and A8 are EDATE offsets.
+        let today = dates::serial("2026-12-26").unwrap();
+        assert_eq!(today, 46382);
+        let grid = sheet([0, -1, 1, -6, -7, 7, -30, 31].into_iter().enumerate()
+            .map(|(i, offset)| n(i as u32 + 1, 1, f64::from(today + offset) + 0.5)).collect());
+        for (period, rows) in [
+            ("today", vec![1]), ("yesterday", vec![2]), ("tomorrow", vec![3]),
+            ("last7Days", vec![1, 2, 4]), ("thisWeek", vec![1, 2, 4]), ("lastWeek", vec![5]),
+            ("nextWeek", vec![3, 6]), ("thisMonth", vec![1, 2, 3, 4, 5]),
+            ("lastMonth", vec![7]), ("nextMonth", vec![6, 8]),
+        ] {
+            let kind = WorkbookCfKind::TimePeriod { period: period.into() };
+            let rules = [block(&["A1:A8"], vec![rule(1, kind, fill("#FFAABB"))])];
+            let out = evaluate_at(&rules, &grid, 8, 1, Some(today));
+            assert_eq!(out.cells.into_keys().collect::<Vec<_>>(), col_a(&rows), "{period}");
+        }
+        let sunday = dates::serial("2026-12-13").unwrap();
+        assert_eq!(dates::period("thisWeek", Some(sunday)), Some(sunday..sunday + 7));
+        assert_eq!(dates::period("lastMonth", dates::serial("2024-03-01")).unwrap().len(), 29);
+    }
+
+    #[test]
+    fn error_values_booleans_and_wildcards_have_distinct_identities() {
+        let grid = sheet(vec![t(1, 1, "abc"), t(2, 1, "a*c"), e(3, 1, "#N/A"),
+            ((4, 1), CfValue::Boolean(true)), t(5, 1, "TRUE"), n(6, 1, 1.0)]);
+        assert_eq!(matched(WorkbookCfKind::Duplicate { unique: false }, &["A1:A7"], &grid), col_a(&[2]));
+        assert_eq!(matched(WorkbookCfKind::Duplicate { unique: true }, &["A1:A7"], &grid), col_a(&[1, 3, 4, 5, 6]));
+        assert_eq!(matched(WorkbookCfKind::Expression { formula: "ISTEXT(A1)".into() }, &["A1:A7"], &grid), col_a(&[1, 2, 5]));
+        let grid = sheet(vec![n(1, 1, 0.0), n(2, 1, 1.0), e(3, 1, "#N/A")]);
+        for above in [false, true] {
+            let kind = WorkbookCfKind::AboveAverage { above, equal_average: false, std_dev: 1 };
+            assert!(matched(kind, &["A1:A3"], &grid).is_empty());
+        }
+    }
+
+    #[test]
+    fn excel_truncates_changes_on_the_two_segments_of_a_colour_scale() {
+        let (red, yellow, green) = ([248, 105, 107], [255, 235, 132], [99, 190, 123]);
+        assert_eq!(interpolate(10.0, &[-8.0, 20.0], &[red, green]), [153, 159, 117]);
+        assert_eq!(interpolate(10.0, &[-8.0, 5.0, 20.0], &[red, yellow, green]), [204, 221, 130]);
+        assert_eq!(interpolate(10.0, &[5.0, 20.0], &[yellow, green]), [203, 220, 129]);
+    }
+
+    #[test]
+    fn bar_length_direction_and_axis_are_independent() {
+        use designllm_drawingml_chart::workbook::BarLayout;
+        let grid = sheet(vec![n(1, 1, -8.0), n(2, 1, 0.0), n(3, 1, 20.0)]);
+        let bars = |layout: BarLayout, axis, mut min: WorkbookCfPoint| {
+            layout.attach(&mut min);
+            let options = Some(WorkbookDataBarOptions { axis, ..Default::default() });
+            let kind = WorkbookCfKind::DataBar { min, max: point("max", ""), color: "#638EC6".into(), show_value: true, options };
+            evaluate(&[block(&["A1:A3"], vec![rule(1, kind, None)])], &grid, 3, 1)
+                .into_values().map(|o| o.data_bar.unwrap()).collect::<Vec<_>>()
+        };
+        let old = bars(BarLayout { min: 10, max: 90, rtl: false }, WorkbookDataBarAxis::NoAxis, point("min", ""));
+        assert_close(old[0].fraction, 0.1);
+        assert_close(old[2].fraction, 0.9);
+        let limited = bars(BarLayout { min: 20, max: 80, rtl: false }, WorkbookDataBarAxis::Automatic, point("min", ""));
+        assert_close(limited[1].axis.as_ref().unwrap().0, 0.2 + 0.6 * 8.0 / 28.0);
+        assert_close(limited[0].start, 0.1);
+        assert_close(limited[2].start + limited[2].fraction, 0.9);
+        let rtl = bars(BarLayout { rtl: true, ..Default::default() }, WorkbookDataBarAxis::Automatic, point("min", ""));
+        assert_close(rtl[0].start, 20.0 / 28.0);
+        assert_close(rtl[2].start, 0.0);
+        assert_close(rtl[2].fraction, 20.0 / 28.0);
+        let fixed = bars(BarLayout::default(), WorkbookDataBarAxis::Automatic, point("num", "0"));
+        assert!(fixed.iter().all(|b| b.axis.is_none()));
+        assert_eq!(fixed[0].fraction, 0.0);
     }
 
     #[test]
@@ -420,7 +528,7 @@ mod tests {
     #[test]
     fn unsupported_functions_and_ranges_match_nothing() {
         let grid = sheet(vec![n(1, 1, 5.0)]);
-        for formula in ["SUM(A1:A3)>0", "A1:A3>0", "Sheet2!A1>0", "VLOOKUP(A1,A1:A3,1,0)>0", "A1%>0"] {
+        for formula in ["SUM(A1:)>0", "A1:A3>0", "Sheet2!A1>0", "VLOOKUP(A1,A1:A3,1,0)>0", "A1%>0"] {
             let formats = vec![block(&["B1:B3"], vec![rule(1, WorkbookCfKind::Expression { formula: formula.into() }, fill("#FF0000"))])];
             let detail = evaluate_detailed(&formats, &grid, 10, 10);
             assert!(detail.cells.is_empty(), "{formula}");
@@ -452,7 +560,7 @@ mod tests {
     #[test]
     fn expression_evaluator_arithmetic_functions_and_coercion() {
         let grid = sheet(vec![e(9, 9, "#N/A")]);
-        let ctx = Ctx { grid: &grid, anchor: (1, 1), target: (1, 1) };
+        let ctx = Ctx { reads: &std::cell::Cell::new(MAX_CF_CELLS), grid: &grid, anchor: (1, 1), target: (1, 1) };
         let value = |text: &str| eval(&parse_formula(text).expect(text), &ctx);
         assert_eq!(value("2+3*4"), Val::Num(14.0));
         assert_eq!(value("-2^2"), Val::Num(4.0));
@@ -477,7 +585,7 @@ mod tests {
         assert_eq!(value("ISERROR(I9)"), Val::Bool(true));
         assert_eq!(value("5+\"3\""), Val::Num(8.0));
         assert_eq!(value("\"x\"+1"), Val::Err("#VALUE!".into()));
-        assert!(parse_formula("SUM(1,2)").is_err());
+        assert_eq!(value("SUM(1,2)"), Val::Num(3.0));
         assert!(parse_formula("ABS(1,2)").is_err());
     }
 
@@ -565,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn colour_scale_interpolates_linearly_and_rounds_half_up() {
+    fn colour_scale_truncates_the_channel_delta() {
         let values: Vec<_> = (0..=10).map(|v| n(v + 1, 1, f64::from(v))).collect();
         let grid = sheet(values);
         let two_colour = |p2: WorkbookCfPoint, c2: &str| WorkbookCfKind::ColorScale {
@@ -734,6 +842,19 @@ mod tests {
     }
 
     #[test]
+    fn icon_greater_than_threshold_needs_a_value_above_it() {
+        // Excel 16 (docs/office/excel-cf.jsonl, icon/icon_flags_gt/col): 3Flags with thresholds 0 %, then 5 and 10 set to
+        // "greater than" (cfvo gte="0"). A value equal to a threshold does not reach it: 5 is icon 0, 10 is icon 1.
+        let values = [5.0, 10.0, 10.0, -3.0, 7.5, 0.0, 20.0, 2.5, -8.0];
+        let grid = sheet(values.iter().enumerate().map(|(i, &v)| n(i as u32 + 1, 1, v)).collect());
+        let greater = |value: &str| WorkbookCfPoint { gte: false, ..point("num", value) };
+        let kind = WorkbookCfKind::IconSet { set: "3Flags".into(), points: vec![point("percent", "0"), greater("5"), greater("10")], reverse: false, show_value: true };
+        let out = evaluate(&[block(&["A1:A9"], vec![rule(1, kind, None)])], &grid, 10, 5);
+        let indices: Vec<u32> = (1..=9).map(|r| out[&(r, 1)].icon.as_ref().unwrap().index).collect();
+        assert_eq!(indices, vec![0, 1, 1, 0, 1, 0, 2, 0, 0]);
+    }
+
+    #[test]
     fn a_block_with_no_range_matches_nothing() {
         let grid = sheet(vec![n(1, 1, 1.0)]);
         let formats = vec![block(&["not a range"], vec![rule(1, cell_kind("equal", &["1"]), fill("#FF0000"))])];
@@ -754,7 +875,7 @@ mod tests {
         assert!(parse_formula(&nested(100_000)).is_err());
         // A long flat sum is one chain, not a deep tree: it parses and evaluates.
         let grid = sheet(vec![]);
-        let ctx = Ctx { grid: &grid, anchor: (1, 1), target: (1, 1) };
+        let ctx = Ctx { reads: &std::cell::Cell::new(MAX_CF_CELLS), grid: &grid, anchor: (1, 1), target: (1, 1) };
         let sum = format!("{}1", "1+".repeat(4_000));
         assert_eq!(eval(&parse_formula(&sum).expect("a flat sum"), &ctx), Val::Num(4_001.0));
         assert!(parse_formula(&format!("{}1", "1+".repeat(MAX_FORMULA_CHARS))).is_err(), "longer than Excel allows");

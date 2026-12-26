@@ -31,7 +31,7 @@ fn arguments() {
     assert_eq!(model._get_text("A7"), *"#ERROR!");
 
     assert_eq!(model._get_text("A8"), *"1");
-    assert_eq!(model._get_text("A9"), *"#N/IMPL!");
+    assert_eq!(model._get_text("A9"), *"#N/A");
 }
 
 #[test]

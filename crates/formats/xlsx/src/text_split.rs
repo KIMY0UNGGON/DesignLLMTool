@@ -68,16 +68,23 @@ pub(super) fn apply(
     }
     let widest = jobs.iter().map(|(_, values)| values.len()).max().unwrap_or(0);
     let year = text_values::current_year();
+    let date_offset = sheet::date_system_offset(pkg)?;
+    let short_date = ironcalc::base::number_format::get_num_fmt(14, &[]);
     let mut changed = BTreeSet::new();
     for (row, values) in jobs {
         for (offset, (format, piece)) in values.into_iter().enumerate() {
             let column = left + offset as i32;
             let letter = number_to_column(column).ok_or_else(|| invalid("invalid column"))?;
-            let stored = match format {
+            let mut stored = match format {
                 TextColumnFormat::Text => Stored::Text(piece),
                 _ => text_values::stored(&piece, order_of(format), year),
             };
+            if let Stored::Date { serial, .. } = &mut stored {
+                *serial -= date_offset;
+            }
             let (input, number_format) = written(&stored);
+            // Excel stores the locale-dependent short date as built-in 14.
+            let number_format = number_format.map(|code| if code == text_values::DATE { short_date.as_str() } else { code });
             let number_format = if format == TextColumnFormat::Text { Some("@") } else { number_format.or(Some("General")) };
             let updated = sheet::set_cell(pkg, part, &format!("{letter}{row}"), row, column, &input)?;
             pkg.set_part(part, updated)?;

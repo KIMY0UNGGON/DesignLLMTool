@@ -9,6 +9,7 @@ use crate::color::hex_of_argb;
 use crate::sheet::document;
 use crate::sqref;
 use designllm_package::xml;
+use designllm_drawingml_chart::workbook::BarLayout;
 use roxmltree::{Document, Node};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -37,14 +38,16 @@ pub(crate) fn view(sheet: &[u8], styles: &[u8]) -> DltResult<Vec<WorkbookConditi
         let ranges: Vec<String> = block.attribute("sqref").unwrap_or("").split_whitespace().map(str::to_owned).collect();
         let rules: Vec<WorkbookCfRule> = block.children().filter(|n| n.has_tag_name((MAIN, "cfRule"))).filter_map(|n| {
             let mut rule = read_rule(n, &dxfs)?;
-            if let WorkbookCfKind::DataBar { options, .. } = &mut rule.kind {
-                if let Some(guid) = data_bar_guid_of(n) {
-                    *options = x14_entries(doc.root_element()).into_iter().find_map(|entry| {
+            if let WorkbookCfKind::DataBar { min, options, .. } = &mut rule.kind {
+                let main = kid(n, MAIN, "dataBar")?;
+                let extended = data_bar_guid_of(n).and_then(|guid| {
+                    x14_entries(doc.root_element()).into_iter().find_map(|entry| {
                         entry.children().find(|r| r.has_tag_name((X14, "cfRule")) && r.attribute("id") == Some(guid.as_str()))
-                            .and_then(|r| r.children().find(|bar| bar.has_tag_name((X14, "dataBar"))))
-                            .map(cond_x14::read_options)
-                    });
-                }
+                            .and_then(|r| kid(r, X14, "dataBar"))
+                    })
+                });
+                *options = extended.map(cond_x14::read_options);
+                cond_x14::bar_layout(main, extended).attach(min);
             }
             Some(rule)
         }).collect();
@@ -181,17 +184,23 @@ pub(crate) fn apply(sheet: &[u8], styles: &[u8], edit: &OfficeEdit) -> DltResult
             }
         }
         OfficeEdit::SetDataBarOptions { priority, options } => {
-            work = set_data_bar_options(&sync_x14(&work)?, *priority, options)?;
+            work = set_data_bar_options(&sync_x14(&work)?, *priority, options, None)?;
         }
         _ => return Err(invalid("not a conditional-format edit")),
     }
     let mut work = sync_x14(&work)?;
     let supplied = match edit {
-        OfficeEdit::AddConditionalFormat { rule: WorkbookCfRule { kind: WorkbookCfKind::DataBar { options: Some(options), .. }, .. }, .. } => Some((max_priority(&work)?, options)),
-        OfficeEdit::EditConditionalFormat { priority, rule: WorkbookCfRule { kind: WorkbookCfKind::DataBar { options: Some(options), .. }, .. }, .. } => Some((*priority, options)),
+        OfficeEdit::AddConditionalFormat { rule, .. } => Some((max_priority(&work)?, rule)),
+        OfficeEdit::EditConditionalFormat { priority, rule, .. } => Some((*priority, rule)),
         _ => None,
     };
-    if let Some((priority, options)) = supplied { work = set_data_bar_options(&work, priority, options)?; }
+    if let Some((priority, WorkbookCfRule { kind: WorkbookCfKind::DataBar { min, options, .. }, .. })) = supplied {
+        let layout = BarLayout::take(&mut min.clone());
+        let custom = (layout != BarLayout::default()).then_some(layout);
+        if options.is_some() || custom.is_some() {
+            work = set_data_bar_options(&work, priority, options.as_ref().unwrap_or(&WorkbookDataBarOptions::default()), custom)?;
+        }
+    }
     Ok((work, styles))
 }
 
@@ -371,7 +380,11 @@ fn formulas_of(node: Node) -> Vec<String> {
 fn points_of(node: Node) -> Vec<WorkbookCfPoint> {
     node.children()
         .filter(|n| n.has_tag_name((MAIN, "cfvo")))
-        .map(|n| WorkbookCfPoint { kind: n.attribute("type").unwrap_or("").to_owned(), value: n.attribute("val").unwrap_or("").to_owned() })
+        .map(|n| WorkbookCfPoint {
+            kind: n.attribute("type").unwrap_or("").to_owned(),
+            value: n.attribute("val").unwrap_or("").to_owned(),
+            gte: !matches!(n.attribute("gte"), Some("0" | "false")),
+        })
         .collect()
 }
 
@@ -391,6 +404,23 @@ fn read_rule(node: Node, dxfs: &[WorkbookDxf]) -> Option<WorkbookCfRule> {
             operator: node.attribute("operator")?.to_owned(),
             text: node.attribute("text").unwrap_or("").to_owned(),
         },
+        "containsBlanks" | "notContainsBlanks" | "containsErrors" | "notContainsErrors" => {
+            let formula = formulas_of(node).into_iter().next().filter(|f| !f.trim().is_empty()).unwrap_or_else(|| {
+                let anchor = node.parent().and_then(|p| p.attribute("sqref")).unwrap_or("A1")
+                    .split_whitespace().next().unwrap_or("A1").split(':').next().unwrap_or("A1").replace('$', "");
+                match node.attribute("type") {
+                    Some("containsBlanks") => format!("LEN(TRIM({anchor}))=0"),
+                    Some("notContainsBlanks") => format!("LEN(TRIM({anchor}))>0"),
+                    Some("containsErrors") => format!("ISERROR({anchor})"),
+                    _ => format!("NOT(ISERROR({anchor}))"),
+                }
+            });
+            // DisplayFormat treats an error as nonblank even though TRIM(error) itself fails.
+            let formula = if node.attribute("type") == Some("notContainsBlanks") {
+                format!("IFERROR({},TRUE)", formula.trim_start_matches('='))
+            } else { formula };
+            WorkbookCfKind::Expression { formula }
+        }
         "expression" => WorkbookCfKind::Expression { formula: formulas_of(node).into_iter().next()? },
         "top10" => WorkbookCfKind::TopBottom {
             bottom: is_on(node.attribute("bottom")),
@@ -514,10 +544,15 @@ fn rule_xml(rule: &WorkbookCfRule, priority: u32, anchor: &str, dxf: Option<usiz
         }
         WorkbookCfKind::DataBar { min, max, color, show_value, .. } => {
             let guid = guid.ok_or_else(|| invalid("a data bar needs its x14 GUID"))?;
+            let mut min = min.clone();
+            let layout = BarLayout::take(&mut min);
+            let lengths = if (layout.min, layout.max) == (0, 100) { String::new() } else {
+                format!(r#" minLength="{}" maxLength="{}""#, layout.min, layout.max)
+            };
             format!(
-                r#"<cfRule type="dataBar" priority="{p}"><dataBar{}>{}<color rgb="{}"/></dataBar><extLst><ext uri="{DATA_BAR_RULE_EXT}" xmlns:x14="{X14}"><x14:id>{guid}</x14:id></ext></extLst></cfRule>"#,
+                r#"<cfRule type="dataBar" priority="{p}"><dataBar{lengths}{}>{}<color rgb="{}"/></dataBar><extLst><ext uri="{DATA_BAR_RULE_EXT}" xmlns:x14="{X14}"><x14:id>{guid}</x14:id></ext></extLst></cfRule>"#,
                 if *show_value { "" } else { r#" showValue="0""# },
-                cfvo_elements(&[min.clone(), max.clone()])?,
+                cfvo_elements(&[min, max.clone()])?,
                 argb_of_hex(color)?
             )
         }
@@ -543,7 +578,8 @@ fn cfvo_elements(points: &[WorkbookCfPoint]) -> DltResult<String> {
         .map(|p| {
             let needs_value = !matches!(p.kind.as_str(), "min" | "max");
             let value = if needs_value { format!(r#" val="{}""#, xml::escape_attr(&p.value)?) } else { String::new() };
-            Ok(format!(r#"<cfvo type="{}"{value}/>"#, xml::escape_attr(&p.kind)?))
+            let gte = if p.gte || !needs_value { "" } else { r#" gte="0""# };
+            Ok(format!(r#"<cfvo type="{}"{value}{gte}/>"#, xml::escape_attr(&p.kind)?))
         })
         .collect()
 }
@@ -646,7 +682,7 @@ fn data_bar_points(rule: Node) -> DltResult<(WorkbookCfPoint, WorkbookCfPoint)> 
 }
 
 /// Replaces the x14 entry of the data bar with the sheet priority `priority` by an entry with `options`.
-fn set_data_bar_options(sheet: &[u8], priority: u32, options: &WorkbookDataBarOptions) -> DltResult<Vec<u8>> {
+fn set_data_bar_options(sheet: &[u8], priority: u32, options: &WorkbookDataBarOptions, layout: Option<BarLayout>) -> DltResult<Vec<u8>> {
     let found = find_rule(sheet, priority)?;
     let guid = match (&found.guid, found.x14) {
         (Some(guid), false) => guid.clone(),
@@ -654,12 +690,16 @@ fn set_data_bar_options(sheet: &[u8], priority: u32, options: &WorkbookDataBarOp
     };
     let doc = document(sheet)?;
     let bar = rule_nodes(&doc).into_iter().find(|n| n.range() == found.rule).ok_or_else(|| invalid("no conditional-format rule has that priority"))?;
-    let (min, max) = data_bar_points(bar)?;
+    let (mut min, max) = data_bar_points(bar)?;
     let entry = x14_entries(doc.root_element())
         .into_iter()
         .find(|e| e.children().any(|c| c.has_tag_name((X14, "cfRule")) && c.attribute("id") == Some(guid.as_str())))
         .ok_or_else(|| invalid("the data bar has no x14 entry"))?;
     let key = sqref::to_list(&sqref::parse_list(&found.block_sqref)?);
+    let old = entry.descendants().find(|n| n.has_tag_name((X14, "dataBar")));
+    if let Some(main) = kid(bar, MAIN, "dataBar") {
+        layout.unwrap_or_else(|| cond_x14::bar_layout(main, old)).attach(&mut min);
+    }
     let replacement = cond_x14::data_bar_entry(&guid, &key, &min, &max, options)?;
     xml::apply_checked(sheet, vec![xml::replace_element(&entry.range(), &replacement)])
 }
@@ -861,6 +901,35 @@ mod tests {
     const STYLES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/></font></fonts><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs><tableStyles count="0"/></styleSheet>"#;
 
+    #[test]
+    fn blank_and_error_rules_without_cached_formulas_use_the_first_anchor() {
+        for (kind, expected) in [
+            ("containsBlanks", "LEN(TRIM(C3))=0"), ("notContainsBlanks", "IFERROR(LEN(TRIM(C3))>0,TRUE)"),
+            ("containsErrors", "ISERROR(C3)"), ("notContainsErrors", "NOT(ISERROR(C3))"),
+        ] {
+            let xml = format!(r#"<worksheet xmlns="{MAIN}"><conditionalFormatting sqref="C3:C7 E1"><cfRule type="{kind}" priority="1"/></conditionalFormatting></worksheet>"#);
+            let blocks = view(xml.as_bytes(), STYLES.as_bytes()).unwrap();
+            assert_eq!(blocks[0].rules[0].kind, WorkbookCfKind::Expression { formula: expected.into() });
+        }
+    }
+
+    #[test]
+    fn copying_an_imported_bar_keeps_its_lengths_direction_and_threshold() {
+        let mut min = WorkbookCfPoint { kind: "num".into(), value: "-8".into(), gte: true };
+        let layout = BarLayout { min: 20, max: 80, rtl: true };
+        layout.attach(&mut min);
+        let kind = WorkbookCfKind::DataBar { min, max: WorkbookCfPoint { kind: "max".into(), value: String::new(), gte: true },
+            color: "#638EC6".into(), show_value: true, options: Some(Default::default()) };
+        let rule = WorkbookCfRule { priority: 1, kind, format: None, stop_if_true: false };
+        let (sheet, styles) = apply(SHEET.as_bytes(), STYLES.as_bytes(), &OfficeEdit::AddConditionalFormat { range: "A2:A7".into(), rule }).unwrap();
+        let xml = std::str::from_utf8(&sheet).unwrap();
+        assert!(xml.contains(r#"minLength="20" maxLength="80" direction="rightToLeft""#));
+        let mut blocks = view(&sheet, &styles).unwrap();
+        let WorkbookCfKind::DataBar { min, .. } = &mut blocks[0].rules[0].kind else { panic!() };
+        assert_eq!(BarLayout::take(min), layout);
+        assert_eq!(min.value, "-8");
+    }
+
     fn cell_rule(priority: u32, operator: &str, value: &str) -> WorkbookCfRule {
         WorkbookCfRule {
             priority,
@@ -962,7 +1031,7 @@ mod tests {
         let rule = WorkbookCfRule {
             priority: 0,
             stop_if_true: false,
-            kind: WorkbookCfKind::DataBar { min: WorkbookCfPoint { kind: "min".into(), value: String::new() }, max: WorkbookCfPoint { kind: "max".into(), value: String::new() }, color: "#638EC6".into(), show_value: true, options: None },
+            kind: WorkbookCfKind::DataBar { min: WorkbookCfPoint { kind: "min".into(), value: String::new(), gte: true }, max: WorkbookCfPoint { kind: "max".into(), value: String::new(), gte: true }, color: "#638EC6".into(), show_value: true, options: None },
             format: None,
         };
         let (sheet, _) = add(SHEET.as_bytes(), STYLES.as_bytes(), "A2:A21", rule.clone());
@@ -1002,7 +1071,7 @@ mod tests {
             priority: 0,
             stop_if_true: false,
             kind: WorkbookCfKind::ColorScale {
-                points: vec![WorkbookCfPoint { kind: "min".into(), value: String::new() }, WorkbookCfPoint { kind: "percentile".into(), value: "50".into() }, WorkbookCfPoint { kind: "max".into(), value: String::new() }],
+                points: vec![WorkbookCfPoint { kind: "min".into(), value: String::new(), gte: true }, WorkbookCfPoint { kind: "percentile".into(), value: "50".into(), gte: true }, WorkbookCfPoint { kind: "max".into(), value: String::new(), gte: true }],
                 colors: vec!["#F8696B".into(), "#FFEB84".into(), "#63BE7B".into()],
             },
             format: None,
@@ -1014,7 +1083,7 @@ mod tests {
             stop_if_true: false,
             kind: WorkbookCfKind::IconSet {
                 set: "3TrafficLights1".into(),
-                points: vec![WorkbookCfPoint { kind: "percent".into(), value: "0".into() }, WorkbookCfPoint { kind: "percent".into(), value: "33".into() }, WorkbookCfPoint { kind: "percent".into(), value: "67".into() }],
+                points: vec![WorkbookCfPoint { kind: "percent".into(), value: "0".into(), gte: true }, WorkbookCfPoint { kind: "percent".into(), value: "33".into(), gte: true }, WorkbookCfPoint { kind: "percent".into(), value: "67".into(), gte: true }],
                 reverse: false,
                 show_value: true,
             },
@@ -1022,5 +1091,29 @@ mod tests {
         };
         let (sheet, _) = add(SHEET.as_bytes(), STYLES.as_bytes(), "A2:A21", icons);
         assert!(text(&sheet).contains(r#"<iconSet><cfvo type="percent" val="0"/><cfvo type="percent" val="33"/><cfvo type="percent" val="67"/></iconSet>"#));
+    }
+
+    #[test]
+    fn icon_threshold_greater_than_round_trips_as_gte_zero() {
+        // Excel 16 writes a "greater than" threshold of an icon set as cfvo gte="0" (icon/icon_flags_gt).
+        let greater = |value: &str| WorkbookCfPoint { kind: "num".into(), value: value.into(), gte: false };
+        let icons = WorkbookCfRule {
+            priority: 0,
+            stop_if_true: false,
+            kind: WorkbookCfKind::IconSet {
+                set: "3Flags".into(),
+                points: vec![WorkbookCfPoint { kind: "percent".into(), value: "0".into(), gte: true }, greater("5"), greater("10")],
+                reverse: false,
+                show_value: true,
+            },
+            format: None,
+        };
+        let (sheet, styles) = add(SHEET.as_bytes(), STYLES.as_bytes(), "A1:A16", icons);
+        assert!(text(&sheet).contains(r#"<iconSet iconSet="3Flags"><cfvo type="percent" val="0"/><cfvo type="num" val="5" gte="0"/><cfvo type="num" val="10" gte="0"/></iconSet>"#), "{}", text(&sheet));
+        let blocks = view(sheet.as_slice(), &styles).unwrap();
+        match &blocks[0].rules[0].kind {
+            WorkbookCfKind::IconSet { points, .. } => assert_eq!(points.iter().map(|p| p.gte).collect::<Vec<_>>(), vec![true, false, false]),
+            other => panic!("{other:?}"),
+        }
     }
 }

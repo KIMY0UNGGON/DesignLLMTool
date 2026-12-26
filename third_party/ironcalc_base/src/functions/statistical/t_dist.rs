@@ -1,6 +1,7 @@
 use statrs::distribution::{Continuous, ContinuousCDF, StudentsT};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile::{quantile_on_line, student_cdf, student_point};
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -83,7 +84,19 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if df >= 1e5 {
+            if cumulative {
+                student_cdf(x, df)
+            } else {
+                let u = x * x;
+                (-0.25 / df - 0.5 * (df + 1.0) * (u / df).ln_1p()).exp()
+                    / std::f64::consts::TAU.sqrt()
+            }
+        } else if cumulative {
+            dist.cdf(x)
+        } else {
+            dist.pdf(x)
+        };
 
         if !result.is_finite() {
             return CalcResult::Error {
@@ -139,7 +152,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let upper_tail = 1.0 - dist.cdf(x);
+        let upper_tail = if df >= 1e5 {
+            student_cdf(-x, df)
+        } else {
+            dist.sf(x)
+        };
         let mut result = 2.0 * upper_tail;
 
         result = result.clamp(0.0, 1.0);
@@ -190,7 +207,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = 1.0 - dist.cdf(x);
+        let result = if df >= 1e5 {
+            student_cdf(-x, df)
+        } else {
+            dist.sf(x)
+        };
 
         if !result.is_finite() || result < 0.0 {
             return CalcResult::Error {
@@ -238,7 +259,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let x = dist.inverse_cdf(p);
+        let x = if df >= 1e5 {
+            student_point(p, df)
+        } else {
+            quantile_on_line(p, |x| dist.cdf(x))
+        };
 
         if !x.is_finite() {
             return CalcResult::Error {
@@ -267,7 +292,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if p <= 0.0 || p > 1.0 || df < 1.0 {
+        if p <= 0.0 || p >= 2.0 || df < 1.0 {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -286,9 +311,12 @@ impl<'a> Model<'a> {
             }
         };
 
-        // Two-sided: F(x) = 1 - p/2
-        let target_cdf = 1.0 - p / 2.0;
-        let x = dist.inverse_cdf(target_cdf);
+        // Two-sided: F(-x) = p/2
+        let x = if df >= 1e5 {
+            student_point(p / 2.0, df)
+        } else {
+            quantile_on_line(p / 2.0, |x| dist.cdf(x))
+        };
 
         if !x.is_finite() {
             return CalcResult::Error {
@@ -298,7 +326,7 @@ impl<'a> Model<'a> {
             };
         }
 
-        CalcResult::Number(x.abs())
+        CalcResult::Number(-x)
     }
 
     // T.TEST(array1, array2, tails, type)
@@ -322,6 +350,8 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(value) => vec![Some(value)],
+            error @ CalcResult::Error { .. } => return error,
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -346,6 +376,8 @@ impl<'a> Model<'a> {
                     );
                 }
             },
+            CalcResult::Number(value) => vec![Some(value)],
+            error @ CalcResult::Error { .. } => return error,
             _ => {
                 return CalcResult::new_error(
                     Error::VALUE,
@@ -390,6 +422,14 @@ impl<'a> Model<'a> {
             }
             Err(e) => return e,
         };
+
+        if matches!(test_type, TTestType::Paired) && values1_opts.len() != values2_opts.len() {
+            return CalcResult::new_error(
+                Error::NA,
+                cell,
+                "Paired samples must have the same size".to_string(),
+            );
+        }
 
         let (values1, values2): (Vec<f64>, Vec<f64>) = if matches!(test_type, TTestType::Paired) {
             values1_opts

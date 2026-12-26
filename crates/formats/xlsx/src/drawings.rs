@@ -165,7 +165,25 @@ fn anchor_view(ctx: &Context<'_>, anchor: Node<'_, '_>, absolute: bool) -> Optio
     };
     let name = descendant(object, "cNvPr").and_then(|n| n.attribute("name")).unwrap_or("").to_string();
     let cached = fallback_of(anchor).and_then(|f| descendant(f, "pic")).and_then(|pic| picture_media(ctx, pic));
-    Some(WorkbookDrawing { name, from, to, size_emu, flip_h, flip_v, kind: kind_of(ctx, object, cached) })
+    let mut drawing = WorkbookDrawing { name, from, to, size_emu, flip_h, flip_v, kind: kind_of(ctx, object, cached) };
+    if !prints_with_sheet(anchor) {
+        // Keep the screen geometry and object index, including one-cell anchors with a fixed extent.
+        drawing.to.get_or_insert(WorkbookAnchor {
+            col_off: from.col_off.saturating_add(size_emu.0),
+            row_off: from.row_off.saturating_add(size_emu.1),
+            ..from
+        });
+        drawing.size_emu = designllm_drawingml_chart::workbook::SCREEN_ONLY_EXTENT;
+    }
+    Some(drawing)
+}
+
+fn prints_with_sheet(anchor: Node<'_, '_>) -> bool {
+    !anchor.descendants().filter(Node::is_element).any(|n| {
+        (n.tag_name().name() == "cNvPr" && flag(n.attribute("hidden")))
+            || n.attributes().any(|a| matches!(a.name(), "printObject" | "fPrintsWithSheet")
+                && matches!(a.value(), "0" | "false" | "off"))
+    })
 }
 
 fn flag(value: Option<&str>) -> bool {
@@ -345,4 +363,23 @@ pub(crate) fn slots(package: &Package, sheet_part: &str) -> DltResult<Vec<Slot>>
         out.push(Slot { drawing_part: drawing_part.clone(), anchor: anchor.range(), chart_rel });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::*;
+
+    #[test]
+    fn print_flags_default_on_and_an_explicit_false_on_anchor_or_object_wins() {
+        for (xml, expected) in [
+            ("<anchor><clientData/></anchor>", true),
+            ("<anchor><clientData fPrintsWithSheet='1'/></anchor>", true),
+            ("<anchor><clientData fPrintsWithSheet='0'/></anchor>", false),
+            ("<anchor printObject='false'><graphicFrame/></anchor>", false),
+            ("<anchor><graphicFrame printObject='0'/></anchor>", false),
+            ("<anchor><pic><cNvPr hidden='1'/></pic></anchor>", false),
+        ] {
+            assert_eq!(prints_with_sheet(Document::parse(xml).unwrap().root_element()), expected);
+        }
+    }
 }

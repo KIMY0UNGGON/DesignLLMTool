@@ -1,7 +1,20 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
-  <path d="M5 1h6a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4H5a4 4 0 0 1-4-4V5a4 4 0 0 1 4-4z" fill="#2F5FE3"/>
-  <path d="M5 5h5v5H5z" fill="#FFFFFF" fill-opacity=".14"/>
-  <path d="M4 4h7v7H4zm1 1v5h5V5z" fill="#FFFFFF"/>
-  <path d="M10 10h1v1h1v1h1v1h1v1h-2v1h-2z" fill="#FFC43D"/>
-  <path d="M9 11h1v4H9z" fill="#14203D"/>
+  <defs>
+    <linearGradient id="sapphire" x1=".2" y1="0" x2=".7" y2="1">
+      <stop offset="0" stop-color="#4183FF"/>
+      <stop offset=".52" stop-color="#1D4ED8"/>
+      <stop offset="1" stop-color="#132247"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".6" y2="1">
+      <stop offset="0" stop-color="#FBBF24"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <path d="M5 1H11Q15 1 15 5V11Q15 15 11 15H5Q1 15 1 11V5Q1 1 5 1Z" fill="url(#sapphire)"/>
+  <path d="M6 3H11.5Q13 3 13 4.5V10H6Z" fill="#9CDCFF"/>
+  <path d="M4.5 4H9.5Q11 4 11 5.5V12H4.5Q3 12 3 10.5V5.5Q3 4 4.5 4Z" fill="#FFFFFF"/>
+  <path d="M5 6H9V8H5Z" fill="#1D4ED8"/>
+  <path d="M5 9H8V10H5Z" fill="#405881"/>
+  <path d="M8 13L9 9L12 8L14 10L12 12Z" fill="url(#gold)"/>
+  <path d="M10.5 9.75a.75 .75 0 1 1 0 1.5a.75 .75 0 1 1 0-1.5Z" fill="#203A70"/>
 </svg>

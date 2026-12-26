@@ -41,6 +41,46 @@ fn fixture(file: &str) -> PathBuf {
 }
 
 #[test]
+fn slide_ribbon_inserts_a_native_table_opens_it_and_saves_vector_text() {
+    use designllm_contracts::Primitive;
+    let mut host = Host::start();
+    let id = host.create("slides", "표");
+    let mut w = Window::open_with_previews(&mut host, &id);
+    w.app.screen = crate::app::Screen::Editor;
+    w.step(&mut host, "nav.ribbon_tab", json!({"tab":"insert"})).unwrap();
+    let click = |w: &mut Window, host: &mut Host, label: &str| {
+        crate::ui_record::begin();
+        w.settled_draw(host, 1.0);
+        let control = crate::ui_record::finish().into_iter().rfind(|c| c.label == label && c.enabled).expect(label);
+        w.click(host, 1.0, control.rect.center(), false);
+        w.settled_draw(host, 1.0);
+    };
+    click(&mut w, &mut host, "표");
+    let items = objects(&mut host, &id);
+    let [table] = &items[..] else { panic!("{items:?} {:?}", w.message()) };
+    let OfficeObjectBody::Table { rows: 2, columns: 2, cells, .. } = &table.body else { panic!() };
+    let drawn = |w: &Window, text: &str| {
+        let page = &w.app.page_textures[&0].page;
+        assert!(!page.primitives.iter().any(|p| matches!(p, Primitive::Image { .. })));
+        // A Korean heading and its Latin digit can be separate font runs.
+        let runs: String = page.primitives.iter().filter_map(|p| match p {
+            Primitive::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert!(!text.is_empty() && runs.contains(text), "expected {text:?} in {runs:?}");
+    };
+    drawn(&w, &cells[0].text);
+    let editor = w.app.office_editor.as_mut().expect("the new native table opens for editing");
+    assert_eq!(editor.objects[editor.object].id, table.id);
+    editor.draft = "서울".into();
+    click(&mut w, &mut host, "적용");
+    drawn(&w, "서울");
+    let reopened = save_and_open(&mut host, &id);
+    assert!(matches!(&objects(&mut host, &reopened)[0].body,
+        OfficeObjectBody::Table { rows: 2, columns: 2, cells, .. } if cells[0].text == "서울"));
+}
+
+#[test]
 fn native_office_powerpoint_data_stays_editable_after_save() {
     let mut host = Host::start();
     let id = open(&mut host, &fixture("native-data.pptx"));
@@ -69,7 +109,7 @@ fn native_office_powerpoint_data_stays_editable_after_save() {
     assert!(
         matches!(&items[0].body,OfficeObjectBody::Table{cells,..} if cells.last().is_some_and(|c|c.column_span==2 && c.text=="연구 팀\n이번 분기"))
     );
-    edit(&mut host, &after, tbl, OfficeEdit::Split { row: 1, column: 0 });
+    edit(&mut host, &after, tbl, OfficeEdit::Split { row: 1, column: 0, into: None });
     edit(
         &mut host,
         &after,
@@ -149,16 +189,17 @@ fn native_office_hwp_merge_moves_paragraphs_and_preserves_other_cells() {
     .unwrap();
     let imported = save_and_open(&mut host, &id);
     let table = objects(&mut host, &imported)[0].id.clone();
+    // Hangul drops a column in which no cell starts (docs/office/hangul-table-model.md): the merged cell takes one column.
     edit(&mut host, &imported, &table, OfficeEdit::Merge { row: 0, column: 0, row_span: 2, column_span: 2 });
     let merged = save_and_open(&mut host, &imported);
     let t = objects(&mut host, &merged).remove(0);
     assert!(
-        matches!(&t.body,OfficeObjectBody::Table{cells,..} if cells.len()==3 && cells[0].text=="값00\n값01\n값10\n값11" && cells[0].row_span==2 && cells[0].column_span==2)
+        matches!(&t.body,OfficeObjectBody::Table{cells,..} if cells.len()==3 && cells[0].text=="값00\n값01\n값10\n값11" && cells[0].row_span==2 && cells[0].column_span==1)
     );
-    edit(&mut host, &merged, &t.id, OfficeEdit::Split { row: 0, column: 0 });
+    edit(&mut host, &merged, &t.id, OfficeEdit::Split { row: 0, column: 0, into: None });
     let split = save_and_open(&mut host, &merged);
     assert!(
-        matches!(&objects(&mut host,&split)[0].body,OfficeObjectBody::Table{cells,..} if cells.len()==6&&cells.last().unwrap().text=="값12"&&cells[1].text.is_empty())
+        matches!(&objects(&mut host,&split)[0].body,OfficeObjectBody::Table{cells,..} if cells.len()==4&&cells.last().unwrap().text=="값12"&&cells[2].text.is_empty())
     );
 }
 

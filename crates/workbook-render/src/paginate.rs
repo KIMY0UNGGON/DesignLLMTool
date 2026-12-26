@@ -22,6 +22,8 @@ pub struct Paper {
 pub struct Tile {
     pub rows: Vec<u32>,
     pub cols: Vec<u32>,
+    pub repeat_rows: usize,
+    pub repeat_cols: usize,
 }
 
 /// The page plan of one sheet.
@@ -126,7 +128,11 @@ fn strips_for(grid: &Grid<'_>, setup: &WorkbookPageSetup, scale: f64, pw: f64, p
     let p = grid.print;
     let col_titles = setup.print_title_columns.as_deref().map(title_columns).unwrap_or_default();
     let row_titles = setup.print_title_rows.as_deref().map(title_rows).unwrap_or_default();
-    let col_breaks: BTreeSet<u32> = setup.column_breaks.iter().copied().collect();
+    let col_breaks = if setup.fit_to_page && setup.fit_to_width == 1 {
+        BTreeSet::new()
+    } else {
+        setup.column_breaks.iter().copied().collect()
+    };
     let row_breaks: BTreeSet<u32> = setup.row_breaks.iter().copied().collect();
     let avail_w = pw - heading_w(grid) * scale;
     // Leave the top and bottom edges of the printed grid inside the printable area.
@@ -169,7 +175,11 @@ pub fn plan(grid: &Grid<'_>, setup: &WorkbookPageSetup, max_pages: usize) -> Pla
         .iter()
         .flat_map(|c| rows.strips.iter().map(move |r| (c, r)))
         .take(max_pages)
-        .map(|(c, r)| Tile { rows: rows.indices(r), cols: cols.indices(c) })
+        .map(|(c, r)| Tile {
+            rows: rows.indices(r), cols: cols.indices(c),
+            repeat_rows: if r.titled { rows.titles.len() } else { 0 },
+            repeat_cols: if c.titled { cols.titles.len() } else { 0 },
+        })
         .collect();
     Plan { tiles, scale, paper, truncated: pages > max_pages }
 }

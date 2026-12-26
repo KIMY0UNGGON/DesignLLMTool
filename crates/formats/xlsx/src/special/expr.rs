@@ -168,6 +168,10 @@ pub(super) fn constant(text: &str) -> Option<Vec<Value>> {
 fn literal(text: &str, pos: usize) -> Option<(Value, usize)> {
     let bytes = text.as_bytes();
     match bytes.get(pos)? {
+        b'#' => {
+            let error = ERRORS.iter().find(|e| text[pos..].starts_with(**e))?;
+            Some((Value::Error((*error).into()), pos + error.len()))
+        }
         b'"' => {
             let (value, next) = quoted(text, pos, b'"')?;
             Some((Value::Text(value), next))

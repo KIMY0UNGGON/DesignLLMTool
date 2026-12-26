@@ -14,6 +14,7 @@
 pub mod assets;
 pub mod catalog;
 pub mod client;
+pub mod design_history;
 pub mod directions;
 pub mod frame;
 pub mod home;
@@ -21,6 +22,8 @@ pub mod live_view;
 pub mod manual;
 pub mod mcp;
 pub mod operation_exposure;
+pub mod palette;
+pub mod paper_archetypes;
 #[cfg(windows)]
 #[path = "pipe_windows.rs"]
 pub mod pipe;

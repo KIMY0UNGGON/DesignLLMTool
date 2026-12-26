@@ -37,24 +37,24 @@ impl DesktopApp {
         let mut open = true;
         let mut close = false;
         let mut action = None;
-        egui::Window::new(format!("메모 · {}", dialog.cell)).id(id).open(&mut open).collapsible(false).show(ctx, |ui| {
-            ui.label("작성자");
+        egui::Window::new(format!("{} · {}", crate::i18n::tr("메모"), dialog.cell)).id(id).open(&mut open).collapsible(false).show(ctx, |ui| {
+            ui.label(crate::i18n::tr("작성자"));
             let author = ui.add_enabled(!dialog.existing, egui::TextEdit::singleline(&mut dialog.author));
             crate::ui_record::note(ui, "메모 작성자", &author);
-            ui.label("메모");
+            ui.label(crate::i18n::tr("메모"));
             let text = ui.add(egui::TextEdit::multiline(&mut dialog.text).desired_rows(6).desired_width(320.0));
             crate::ui_record::note(ui, "메모 내용", &text);
-            if let Some(error) = &dialog.error { ui.label(error); }
+            if let Some(error) = &dialog.error { ui.label(crate::i18n::tr(error)); }
             ui.horizontal(|ui| {
-                let save = ui.button("저장");
+                let save = ui.button(crate::i18n::tr("저장"));
                 crate::ui_record::note(ui, "메모 저장", &save);
                 if save.clicked() { action = Some(false); }
                 if dialog.existing {
-                    let delete = ui.button("삭제");
+                    let delete = ui.button(crate::i18n::tr("삭제"));
                     crate::ui_record::note(ui, "메모 삭제", &delete);
                     if delete.clicked() { action = Some(true); }
                 }
-                let cancel = ui.button("닫기");
+                let cancel = ui.button(crate::i18n::tr("닫기"));
                 crate::ui_record::note(ui, "메모 닫기", &cancel);
                 if cancel.clicked() { close = true; }
             });

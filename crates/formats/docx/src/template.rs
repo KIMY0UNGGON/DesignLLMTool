@@ -42,7 +42,7 @@ pub fn blank_package(size: Option<Size>, title: &str) -> DltResult<Vec<u8>> {
         None => Size::a4(),
     };
     let margin = 20 * EMU_PER_MM;
-    let setup = PageSetup { section_break: Default::default(), columns: Default::default(),  size: page, margin_left: margin, margin_top: margin, margin_right: margin, margin_bottom: margin };
+    let setup = PageSetup { size: page, margin_left: margin, margin_top: margin, margin_right: margin, margin_bottom: margin, ..Default::default() };
     let (w, h) = (units::to_twips(page.width)?.0, units::to_twips(page.height)?.0);
     let landscape = if page.width > page.height { " w:orient=\"landscape\"" } else { "" };
     let margins = [

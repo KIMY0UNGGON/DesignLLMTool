@@ -129,12 +129,12 @@ const FIGURE_EVIDENCE_FILTERS: &[(&str, &str)] = &[("근거 자료", "*.pdf;*.cs
 
 /// The formats the editor opens (SPEC §6): documents, slides, figures' data and images.
 const OPEN_FILTERS: &[(&str, &str)] = &[
-    ("지원하는 파일", "*.designllm;*.docx;*.hwpx;*.hwp;*.pptx;*.xlsx;*.xlsm;*.pdf;*.csv;*.tsv;*.png;*.jpg;*.jpeg"),
+    ("지원하는 파일", "*.designllm;*.docx;*.hwpx;*.hwp;*.pptx;*.xlsx;*.xlsm;*.pdf;*.html;*.htm;*.zip"),
     ("DesignLLMTool 작업물", "*.designllm"),
     ("문서", "*.docx;*.hwpx;*.hwp;*.pdf"),
     ("슬라이드", "*.pptx"),
     ("스프레드시트", "*.xlsx;*.xlsm"),
-    ("데이터", "*.csv;*.tsv"),
+    ("WebCode (HTML / ZIP)", "*.html;*.htm;*.zip"),
 ];
 
 pub fn open_image(owner: Option<isize>) -> Option<PathBuf> {
@@ -154,6 +154,10 @@ pub fn open_image_replacement(owner: Option<isize>) -> Option<PathBuf> {
 }
 
 /// Shows the open dialog for one of the supported files. `owner` is the editor window handle.
+pub fn open_attachment(owner: Option<isize>) -> Option<PathBuf> {
+    show_open(owner, &[("첨부", "*.pdf;*.csv;*.tsv;*.png;*.jpg;*.jpeg;*.docx;*.hwpx;*.hwp;*.pptx;*.xlsx;*.xlsm;*.txt;*.md")])
+}
+
 pub fn open_document(owner: Option<isize>) -> Option<PathBuf> {
     show_open(owner, OPEN_FILTERS)
 }
@@ -479,7 +483,7 @@ mod tests {
     #[test]
     fn the_open_filter_names_every_format_the_editor_reads() {
         let all = OPEN_FILTERS[0].1;
-        for extension in ["docx", "hwpx", "hwp", "pptx", "xlsx", "pdf", "csv", "tsv", "png"] {
+        for extension in ["docx", "hwpx", "hwp", "pptx", "xlsx", "pdf", "html", "zip"] {
             assert!(all.contains(extension), "{extension} is missing from the open filter");
         }
     }

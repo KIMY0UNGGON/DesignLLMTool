@@ -305,7 +305,10 @@ fn name_needs_quoting(name: &str) -> bool {
 /// Quotes a string sheet name if it needs to
 /// NOTE: Invalid characters in a sheet name \, /, *, \[, \], :, ?
 pub fn quote_name(name: &str) -> String {
-    if name_needs_quoting(name) {
+    if name_needs_quoting(name)
+        || name.eq_ignore_ascii_case("TRUE")
+        || name.eq_ignore_ascii_case("FALSE")
+    {
         return format!("'{}'", name.replace('\'', "''"));
     };
     name.to_string()

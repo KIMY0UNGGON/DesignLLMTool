@@ -15,6 +15,8 @@ use designllm_package::opc::{self, ContentTypes, Relationship, CONTENT_TYPES_PAR
 use designllm_package::xml::{self as bx, Splice};
 use designllm_package::Package;
 
+use roxmltree::Node;
+
 use crate::model::{Rec, Records};
 use crate::styles::StyleTable;
 use crate::tree::{elements, is_w, w_attr, Tree, NS_R, NS_W};
@@ -351,6 +353,61 @@ pub(crate) fn drop_dereferenced(package: &mut Package, doc_part: &str, before: &
             .filter(|n| is_w(*n, kind.element()) && w_attr(*n, "id").is_some_and(|id| gone.contains(id)))
             .map(|n| Splice { range: tree.span(n), replacement: Vec::new() })
             .collect();
+        package.set_part(&name, bx::apply_checked(&bytes, splices)?)?;
+    }
+    Ok(())
+}
+
+/// Marks as deleted the notes whose reference the written body part of `package` holds only inside a `w:del`, when the body part
+/// `before` had it outside one or not at all. Word 16 (measured 2026-12-25, `word-oracle/tracked_note_and_replace_cases.py`)
+/// keeps such a note and puts its mark and all its text in `w:del`, and `w:del` on each of its paragraph marks, with the author
+/// and date of the reference's deletion. A note with more in it than runs (a link, an equation, a tracked change) is refused.
+pub(crate) fn mark_deleted(package: &mut Package, doc_part: &str, before: &[u8]) -> DltResult<()> {
+    let after = package.part(doc_part)?.to_vec();
+    let holds = |needle: &[u8]| after.windows(needle.len()).any(|bytes| bytes == needle);
+    if after == before || !holds(b"noteReference") || !holds(b"delText") && !holds(b":del ") {
+        return Ok(());
+    }
+    let (old, new) = (Tree::parse(before)?, Tree::parse(&after)?);
+    let deletion = |n: Node<'_, '_>| n.ancestors().find(|a| is_w(*a, "del")).map(|del| (w_attr(del, "author").unwrap_or_default().to_string(), w_attr(del, "date").unwrap_or_default().to_string()));
+    let mut next = 0;
+    for kind in NoteKind::ALL {
+        let reference = format!("{}Reference", kind.element());
+        let references = |tree: &Tree<'_>| {
+            let mut out: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+            for node in tree.root().descendants().filter(|n| is_w(*n, &reference)) {
+                if let Some(id) = w_attr(node, "id") {
+                    let deleted = deletion(node);
+                    out.entry(id.to_string()).and_modify(|held| if deleted.is_none() { *held = None }).or_insert(deleted);
+                }
+            }
+            out
+        };
+        let was = references(&old);
+        let deleted: BTreeMap<String, (String, String)> =
+            references(&new).into_iter().filter_map(|(id, mark)| Some((id, mark?))).filter(|(id, _)| !matches!(was.get(id), Some(Some(_)))).collect();
+        if deleted.is_empty() {
+            continue;
+        }
+        let (name, _) = part_name(package, doc_part, kind)?;
+        let bytes = package.part(&name)?.to_vec();
+        if next == 0 {
+            next = i64::from([doc_part.to_string(), part_name(package, doc_part, NoteKind::Footnote)?.0, part_name(package, doc_part, NoteKind::Endnote)?.0].iter().filter_map(|name| package.part(name).ok()).map(highest_id).max().unwrap_or(0)) + 1;
+        }
+        let tree = Tree::parse(&bytes)?;
+        let mut splices = Vec::new();
+        for note in elements(tree.root()).into_iter().filter(|n| is_w(*n, kind.element())) {
+            let Some((author, date)) = w_attr(note, "id").and_then(|id| deleted.get(id)) else { continue };
+            let mut marks = crate::table_structure::Marks::new(author, date, next)?;
+            for paragraph in elements(note) {
+                if !is_w(paragraph, "p") {
+                    return Err(DltError::unsupported(format!("a {} with a table or other markup around its paragraphs cannot be deleted with Track Changes on", kind.element())));
+                }
+                let markup = crate::table_structure::deleted_paragraph(&tree, paragraph, kind.element(), &mut marks)?;
+                splices.push(Splice { range: tree.span(paragraph), replacement: markup.into_bytes() });
+            }
+            next = marks.next();
+        }
         package.set_part(&name, bx::apply_checked(&bytes, splices)?)?;
     }
     Ok(())

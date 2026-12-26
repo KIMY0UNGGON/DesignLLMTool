@@ -7,7 +7,7 @@ use crate::{
     utils::ParsedReference,
 };
 
-use super::binary_search::binary_search_on_array;
+use super::binary_search::approximate_index;
 use super::util::{compare_values, from_wildcard_to_regex, result_matches_regex, values_are_equal};
 
 mod address_areas;
@@ -109,10 +109,7 @@ fn lookup_index(
     is_sorted: bool,
 ) -> Option<usize> {
     if is_sorted {
-        match binary_search_on_array(lookup_value, search_vector) {
-            -2 => None,
-            l => Some(l as usize),
-        }
+        approximate_index(lookup_value, search_vector, false)
     } else {
         let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
             if let CalcResult::String(s) = lookup_value {
@@ -308,12 +305,21 @@ impl<'a> Model<'a> {
         let row_num = row_num.floor() as usize;
         let col_num = col_num.floor() as usize;
 
-        match self.evaluate_node_in_context(&args[0], cell) {
+        match self.evaluate_node_with_reference(&args[0], cell) {
             CalcResult::Range { left, right } => {
                 let num_rows = (right.row - left.row + 1) as usize;
+                let num_cols = (right.column - left.column + 1) as usize;
+                // The reference form requires a column argument for a 2-D reference.
+                // Array constants use the array form and may select a whole row.
+                if two_arg && num_rows > 1 && num_cols > 1 {
+                    return CalcResult::new_error(
+                        Error::REF,
+                        cell,
+                        "Column index required for a two-dimensional reference".to_string(),
+                    );
+                }
                 let (row_eff, col_eff) =
                     index_effective_indices(num_rows, row_num, col_num, two_arg);
-                let num_cols = (right.column - left.column + 1) as usize;
                 if row_eff > num_rows || col_eff > num_cols {
                     return CalcResult::Error {
                         error: Error::REF,
@@ -366,6 +372,13 @@ impl<'a> Model<'a> {
                     index_effective_indices(arr.len(), row_num, col_num, two_arg);
                 index_from_array(&arr, row_eff, col_eff, cell)
             }
+            CalcResult::Number(value) => {
+                if row_num > 1 || col_num > 1 {
+                    CalcResult::new_error(Error::REF, cell, "Index outside scalar".to_string())
+                } else {
+                    CalcResult::Number(value)
+                }
+            }
             error @ CalcResult::Error { .. } => error,
             _ => CalcResult::Error {
                 error: Error::VALUE,
@@ -393,22 +406,43 @@ impl<'a> Model<'a> {
         if target.is_error() {
             return target;
         }
-        if matches!(target, CalcResult::EmptyCell) {
-            return CalcResult::Error {
-                error: Error::NA,
-                origin: cell,
-                message: "Cannot match empty cell".to_string(),
-            };
-        }
+        // An empty reference as lookup_value is the number 0 (Excel finds a 0 in the range for it).
+        let target = if matches!(target, CalcResult::EmptyCell) {
+            CalcResult::Number(0.0)
+        } else {
+            target
+        };
         let match_type = if args.len() == 3 {
-            match self.get_number(&args[2], cell) {
-                Ok(v) => v as i32,
-                Err(s) => return s,
+            match self.lookup_number(&args[2], cell) {
+                Ok(v) if v < 0.0 => -1,
+                Ok(0.0) => 0,
+                Ok(_) => 1,
+                Err(e) => return e,
             }
         } else {
             1
         };
-        let match_range = self.evaluate_node_in_context(&args[1], cell);
+        let mut match_range = self.evaluate_node_in_context(&args[1], cell);
+        // Exact MATCH never matches EmptyCell (an empty lookup value became zero above).
+        // Approximate searches, in contrast, depend on the length of the sorted vector.
+        if match_type == 0 {
+            if let CalcResult::Range { left, right } = &mut match_range {
+                if left.sheet == right.sheet
+                    && (left.column == right.column || left.row == right.row)
+                {
+                    if let Ok((row, column)) = self.clip_to_used_area(
+                        left.sheet,
+                        left.row,
+                        left.column,
+                        right.row,
+                        right.column,
+                    ) {
+                        right.row = row;
+                        right.column = column;
+                    }
+                }
+            }
+        }
 
         // MATCH operates on a vector (a single row or single column). We
         // materialize the second argument, be it a range reference or an array
@@ -419,30 +453,6 @@ impl<'a> Model<'a> {
         };
 
         match match_type {
-            -1 => {
-                // We apply binary search leftmost for value in the vector
-                let mut l = 0;
-                let mut r = values.len();
-                while l < r {
-                    let m = (l + r) / 2;
-                    if compare_values(&values[m], &target) >= 0 {
-                        l = m + 1;
-                    } else {
-                        r = m;
-                    }
-                }
-                // r is the number of elements less than target in the vector
-                // If target is less than the minimum return #N/A
-                if l == 0 {
-                    return CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Not found".to_string(),
-                    };
-                }
-                // Now l points to the leftmost element
-                CalcResult::Number(l as f64)
-            }
             0 => {
                 // We apply linear search
                 let result_matches: Box<dyn Fn(&CalcResult) -> bool> =
@@ -466,26 +476,27 @@ impl<'a> Model<'a> {
                     message: "Not found".to_string(),
                 }
             }
-            _ => {
-                // l is the number of elements less than target in the vector
-                let l = binary_search_on_array(&target, &values);
-                if l == -2 {
-                    return CalcResult::Error {
-                        error: Error::NA,
-                        origin: cell,
-                        message: "Not found".to_string(),
-                    };
-                }
-
-                CalcResult::Number(l as f64 + 1.0)
-            }
+            _ => match approximate_index(&target, &values, match_type < 0) {
+                Some(index) => CalcResult::Number((index + 1) as f64),
+                None => CalcResult::new_error(Error::NA, cell, "Not found".into()),
+            },
         }
     }
 
-    /// HLOOKUP(lookup_value, table_array, row_index, [is_sorted])
-    /// We look for `lookup_value` in the first row of table array
-    /// We return the value in row `row_index` of the same column in `table_array`
-    /// `is_sorted` is true by default and assumes that values in first row are ordered
+    fn lookup_number(&mut self, node: &Node, cell: CellReferenceIndex) -> Result<f64, CalcResult> {
+        let result = self.evaluate_node_in_context(node, cell);
+        if let CalcResult::String(ref s) = result {
+            if matches!(node, Node::ReferenceKind { .. }) && self.cast_number(s).is_none() {
+                return Err(CalcResult::new_error(
+                    Error::REF,
+                    cell,
+                    "Invalid index reference".into(),
+                ));
+            }
+        }
+        self.cast_to_number(result, cell)
+    }
+
     pub(crate) fn fn_hlookup(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() > 4 || args.len() < 3 {
             return CalcResult::new_args_number_error(cell);
@@ -494,7 +505,7 @@ impl<'a> Model<'a> {
         if lookup_value.is_error() {
             return lookup_value;
         }
-        let row_index = match self.get_number(&args[2], cell) {
+        let row_index = match self.lookup_number(&args[2], cell) {
             Ok(v) => v.floor() as i32,
             Err(s) => return s,
         };
@@ -511,7 +522,7 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right } => LookupTable::Range { left, right },
             CalcResult::Array(array) => LookupTable::Array(array),
             error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(_) => {
+            CalcResult::String(s) if self.cast_number(&s).is_none() => {
                 return CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
@@ -527,9 +538,9 @@ impl<'a> Model<'a> {
             }
         };
         // `row_index` is 1-based and must point inside the table
-        if row_index < 1 || row_index > table.rows() {
+        if row_index < 1 {
             return CalcResult::Error {
-                error: Error::REF,
+                error: Error::VALUE,
                 origin: cell,
                 message: "Invalid reference".to_string(),
             };
@@ -537,6 +548,9 @@ impl<'a> Model<'a> {
         // We look for `lookup_value` in the first row of the table
         let search_vector = table.first_row(self, cell);
         match lookup_index(&lookup_value, &search_vector, is_sorted) {
+            Some(_) if row_index > table.rows() => {
+                CalcResult::new_error(Error::REF, cell, "Index outside table".into())
+            }
             Some(column) => table.get(self, row_index - 1, column as i32, cell),
             None => CalcResult::Error {
                 error: Error::NA,
@@ -558,7 +572,7 @@ impl<'a> Model<'a> {
         if lookup_value.is_error() {
             return lookup_value;
         }
-        let column_index = match self.get_number(&args[2], cell) {
+        let column_index = match self.lookup_number(&args[2], cell) {
             Ok(v) => v.floor() as i32,
             Err(s) => return s,
         };
@@ -575,7 +589,7 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right } => LookupTable::Range { left, right },
             CalcResult::Array(array) => LookupTable::Array(array),
             error @ CalcResult::Error { .. } => return error,
-            CalcResult::String(_) => {
+            CalcResult::String(s) if self.cast_number(&s).is_none() => {
                 return CalcResult::Error {
                     error: Error::VALUE,
                     origin: cell,
@@ -591,9 +605,9 @@ impl<'a> Model<'a> {
             }
         };
         // `column_index` is 1-based and must point inside the table
-        if column_index < 1 || column_index > table.columns() {
+        if column_index < 1 {
             return CalcResult::Error {
-                error: Error::REF,
+                error: Error::VALUE,
                 origin: cell,
                 message: "Invalid reference".to_string(),
             };
@@ -601,6 +615,9 @@ impl<'a> Model<'a> {
         // We look for `lookup_value` in the first column of the table
         let search_vector = table.first_column(self, cell);
         match lookup_index(&lookup_value, &search_vector, is_sorted) {
+            Some(_) if column_index > table.columns() => {
+                CalcResult::new_error(Error::REF, cell, "Index outside table".into())
+            }
             Some(row) => table.get(self, row as i32, column_index - 1, cell),
             None => CalcResult::Error {
                 error: Error::NA,
@@ -651,6 +668,24 @@ impl<'a> Model<'a> {
                 Some(l) => l,
                 None => return not_found,
             };
+            if matches!(args[2], Node::StringKind(_) | Node::EmptyArgKind) {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a result vector".into(),
+                );
+            }
+            if matches!(args[2], Node::ReferenceKind { .. }) {
+                let mut pos = match self.get_reference(&args[2], cell) {
+                    Ok(r) => r.left,
+                    Err(e) => return e,
+                };
+                pos.column += l as i32;
+                if pos.column > LAST_COLUMN {
+                    return CalcResult::new_error(Error::REF, cell, "Outside worksheet".into());
+                }
+                return self.evaluate_cell(pos);
+            }
             let result = self.evaluate_node_in_context(&args[2], cell);
             let result_vector = match self.as_vector(result, cell) {
                 Ok(values) => values,
@@ -666,6 +701,14 @@ impl<'a> Model<'a> {
             CalcResult::Range { left, right } => LookupTable::Range { left, right },
             CalcResult::Array(array) => LookupTable::Array(array),
             error @ CalcResult::Error { .. } => return error,
+            CalcResult::String(_) if matches!(args[1], Node::StringKind(_)) => {
+                return CalcResult::new_error(Error::VALUE, cell, "Expected an array".into())
+            }
+            CalcResult::Number(_)
+                if approximate_index(&target, std::slice::from_ref(&value), false).is_some() =>
+            {
+                return value
+            }
             _ => {
                 return CalcResult::Error {
                     error: Error::NA,
@@ -780,6 +823,13 @@ impl<'a> Model<'a> {
         node: &Node,
         cell: CellReferenceIndex,
     ) -> Result<(usize, usize), CalcResult> {
+        if matches!(node, Node::StringKind(_)) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "Expected a reference or array".to_string(),
+            ));
+        }
         let value = self.evaluate_node_with_reference(node, cell);
         if value.is_error() {
             return Err(value);
@@ -992,73 +1042,44 @@ impl<'a> Model<'a> {
             }
             Err(s) => return s,
         };
-        let row_start = reference.left.row + rows;
-        let column_start = reference.left.column + cols;
-        let width;
-        let height;
-        if l == 4 {
-            height = match self.get_number(&args[3], cell) {
-                Ok(c) => {
-                    if c < 1.0 {
-                        c.ceil() as i32 - 1
-                    } else {
-                        c.floor() as i32 - 1
-                    }
-                }
-                Err(s) => return s,
-            };
-            width = reference.right.column - reference.left.column;
-        } else if l == 5 {
-            height = match self.get_number(&args[3], cell) {
-                Ok(c) => {
-                    if c < 1.0 {
-                        c.ceil() as i32 - 1
-                    } else {
-                        c.floor() as i32 - 1
-                    }
-                }
-                Err(s) => return s,
-            };
-            width = match self.get_number(&args[4], cell) {
-                Ok(c) => {
-                    if c < 1.0 {
-                        c.ceil() as i32 - 1
-                    } else {
-                        c.floor() as i32 - 1
-                    }
-                }
-                Err(s) => return s,
-            };
+        let row_anchor = reference.left.row.saturating_add(rows);
+        let column_anchor = reference.left.column.saturating_add(cols);
+        let default_height = reference.right.row - reference.left.row + 1;
+        let default_width = reference.right.column - reference.left.column + 1;
+        let height = if l >= 4 && !matches!(args[3], Node::EmptyArgKind) {
+            match self.get_number(&args[3], cell) {
+                Ok(v) => v.trunc() as i32,
+                Err(e) => return e,
+            }
         } else {
-            width = reference.right.column - reference.left.column;
-            height = reference.right.row - reference.left.row;
+            default_height
+        };
+        let width = if l >= 5 && !matches!(args[4], Node::EmptyArgKind) {
+            match self.get_number(&args[4], cell) {
+                Ok(v) => v.trunc() as i32,
+                Err(e) => return e,
+            }
+        } else {
+            default_width
+        };
+        if !(1..=LAST_ROW).contains(&row_anchor) || !(1..=LAST_COLUMN).contains(&column_anchor) {
+            return CalcResult::new_error(Error::REF, cell, "Invalid reference".to_string());
         }
-        // This is what Excel does
-        if width == -1 || height == -1 {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
+        if height == 0 || width == 0 {
+            return CalcResult::new_error(Error::REF, cell, "Invalid reference".to_string());
         }
-        // NB: Excel documentation says that negative values of width and height are not valid
-        // but in practice they are valid. We follow the documentation and not Excel
-        if width < -1 || height < -1 {
-            return CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: "width and height cannot be negative".to_string(),
-            };
-        }
-
-        let column_end = column_start + width;
-        let row_end = row_start + height;
+        let (row_start, row_end) = if height > 0 {
+            (row_anchor, row_anchor.saturating_add(height - 1))
+        } else {
+            (row_anchor.saturating_add(height + 1), row_anchor)
+        };
+        let (column_start, column_end) = if width > 0 {
+            (column_anchor, column_anchor.saturating_add(width - 1))
+        } else {
+            (column_anchor.saturating_add(width + 1), column_anchor)
+        };
         if row_start < 1 || row_end > LAST_ROW || column_start < 1 || column_end > LAST_COLUMN {
-            return CalcResult::Error {
-                error: Error::REF,
-                origin: cell,
-                message: "Invalid reference".to_string(),
-            };
+            return CalcResult::new_error(Error::REF, cell, "Invalid reference".to_string());
         }
         let left = CellReferenceIndex {
             sheet: reference.left.sheet,

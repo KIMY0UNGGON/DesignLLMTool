@@ -231,3 +231,75 @@ fn a_warning_or_information_alert_keeps_a_grid_entry_until_it_is_confirmed() {
     // The SetText path keeps its behaviour: a warning is reported as a diagnostic and the entry is written.
     assert_eq!(change(&book, &assets, vec![set_text("1!C2", "-4")]).unwrap().diagnostics.len(), 1);
 }
+
+/// Relative references of a rule are read from each cell's own offset: B2 compares with H2 (3), not H1 (10).
+#[test]
+fn a_relative_rule_reads_each_cell_at_its_own_offset() {
+    let assets = Assets::default();
+    let book = open_blank(&assets);
+    let whole = WorkbookValidationKind::Whole { operator: "lessThanOrEqual".into(), formulas: vec!["H1".into()] };
+    let custom = WorkbookValidationKind::Custom { formula: "=D1<5".into() };
+    let book = change(
+        &book,
+        &assets,
+        vec![set_text("1!H1", "10"), set_text("1!H2", "3"), set_dv("B1:B2", validation(whole, WorkbookAlertStyle::Stop, "")), set_dv("D1:D2", validation(custom, WorkbookAlertStyle::Stop, ""))],
+    )
+    .unwrap()
+    .artifact;
+    assert!(refusal(change(&book, &assets, vec![set_text("1!B2", "8")])).contains("data validation"));
+    assert!(change(&book, &assets, vec![set_text("1!B2", "2")]).unwrap().diagnostics.is_empty());
+    assert!(change(&book, &assets, vec![set_text("1!B1", "8")]).unwrap().diagnostics.is_empty());
+    assert!(refusal(change(&book, &assets, vec![set_text("1!D2", "9")])).contains("data validation"));
+    assert!(change(&book, &assets, vec![set_text("1!D2", "2")]).unwrap().diagnostics.is_empty());
+}
+
+/// An absolute reference and a COUNTIF over the rule's own range read the entry being typed, not the cell's old value.
+#[test]
+fn a_rule_checks_the_typed_value_in_the_cell_it_protects() {
+    let assets = Assets::default();
+    let book = open_blank(&assets);
+    let absolute = WorkbookValidationKind::Custom { formula: "=$C$1<5".into() };
+    let countif = WorkbookValidationKind::Custom { formula: "=COUNTIF($E$1:$E$3,E1)=1".into() };
+    let book = change(
+        &book,
+        &assets,
+        vec![
+            set_text("1!C1", "1"),
+            set_text("1!E1", "1"),
+            set_text("1!E2", "2"),
+            set_dv("C1:C3", validation(absolute, WorkbookAlertStyle::Stop, "")),
+            set_dv("E1:E3", validation(countif, WorkbookAlertStyle::Stop, "")),
+        ],
+    )
+    .unwrap()
+    .artifact;
+    assert!(refusal(change(&book, &assets, vec![set_text("1!C1", "9")])).contains("data validation"));
+    assert!(change(&book, &assets, vec![set_text("1!C1", "4")]).unwrap().diagnostics.is_empty());
+    assert!(refusal(change(&book, &assets, vec![set_text("1!E3", "1")])).contains("data validation"));
+    assert!(change(&book, &assets, vec![set_text("1!E3", "3")]).unwrap().diagnostics.is_empty());
+}
+
+/// A date that the calendar does not have (2024-02-30) is refused by a date range that contains its neighbours.
+#[test]
+fn a_date_that_the_calendar_does_not_have_is_refused() {
+    let assets = Assets::default();
+    let book = open_blank(&assets);
+    let rule = validation(
+        WorkbookValidationKind::Date { operator: "between".into(), formulas: vec!["DATE(2024,2,29)".into(), "DATE(2024,3,1)".into()] },
+        WorkbookAlertStyle::Stop,
+        "",
+    );
+    let book = change(&book, &assets, vec![set_dv("J1:J3", rule)]).unwrap().artifact;
+    assert!(refusal(change(&book, &assets, vec![set_text("1!J1", "2024-02-30")])).contains("data validation"));
+    assert!(change(&book, &assets, vec![set_text("1!J1", "2024-02-29")]).unwrap().diagnostics.is_empty());
+}
+
+#[test]
+fn text_length_counts_utf16_code_units() {
+    let assets = Assets::default();
+    let book = open_blank(&assets);
+    let rule = validation(WorkbookValidationKind::TextLength { operator: "lessThanOrEqual".into(), formulas: vec!["3".into()] }, WorkbookAlertStyle::Stop, "length");
+    let book = change(&book, &assets, vec![set_dv("A1", rule)]).unwrap().artifact;
+    assert!(change(&book, &assets, vec![set_text("1!A1", "A😃")]).is_ok());
+    assert!(change(&book, &assets, vec![set_text("1!A1", "A😃B")]).is_err());
+}

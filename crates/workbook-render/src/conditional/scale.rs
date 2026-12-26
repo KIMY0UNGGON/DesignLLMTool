@@ -35,7 +35,7 @@ pub(super) fn cut_value(cut: &Cut, sorted: &[f64], anchor: (u32, u32), grid: &dy
             Some(lo + (hi - lo) * p / 100.0)
         }
         Cut::Percentile(p) => percentile_inc(sorted, p / 100.0),
-        Cut::Formula(expr) => match eval(expr, &Ctx { grid, anchor, target: anchor }) {
+        Cut::Formula(expr) => match eval(expr, &Ctx { grid, anchor, target: anchor, reads: &std::cell::Cell::new(MAX_CF_CELLS) }) {
             Val::Num(n) if n.is_finite() => Some(n),
             _ => None,
         },
@@ -65,7 +65,9 @@ pub(super) fn interpolate(x: f64, stops: &[f64], colors: &[[u8; 3]]) -> [u8; 3] 
             if span <= 0.0 {
                 return colors[i + 1];
             }
-            return lerp_rgb(colors[i], colors[i + 1], (x - stops[i]) / span);
+            // Excel uses a single 0..2 coordinate for three stops. The second segment loses a bit at 1 + 1/3.
+            let position = i as f64 + (x - stops[i]) / span;
+            return lerp_rgb(colors[i], colors[i + 1], position - i as f64);
         }
     }
     colors[last]
@@ -74,8 +76,8 @@ pub(super) fn interpolate(x: f64, stops: &[f64], colors: &[[u8; 3]]) -> [u8; 3] 
 pub(super) fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f64) -> [u8; 3] {
     let mut out = [0u8; 3];
     for k in 0..3 {
-        let value = f64::from(a[k]) + (f64::from(b[k]) - f64::from(a[k])) * t;
-        out[k] = value.round().clamp(0.0, 255.0) as u8;
+        let delta = (f64::from(b[k]) - f64::from(a[k])) * t;
+        out[k] = (f64::from(a[k]) + delta.trunc()) as u8;
     }
     out
 }

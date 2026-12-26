@@ -1,6 +1,32 @@
 //! history.undo, history.redo and history.undo_change, of one artifact or of a design-system history group.
 use super::*;
 
+/// The note code of a history result whose restored revision was not validated. `history.undo` and `history.redo` bring back a
+/// stored snapshot without running the engine checks, so their empty `diagnostics` say nothing about the revision.
+const DIAGNOSTICS_UNCHECKED: &str = "DIAGNOSTICS_UNCHECKED";
+
+/// The receipt notes of a change that restores a stored snapshot without the engine checks.
+fn unchecked_notes() -> Vec<Value> {
+    vec![json!({
+        "code": DIAGNOSTICS_UNCHECKED,
+        "message": "The restored revision was not validated, so an empty diagnostics list does not mean it has no errors. Call artifact_validate to check it.",
+    })]
+}
+
+/// `result` with the notes its receipt keeps, so that the first answer equals the replayed one.
+fn with_notes(result: &ChangeResult, notes: Option<Vec<Value>>) -> DltResult<Value> {
+    let mut value = to_value(result)?;
+    if let Some(notes) = notes {
+        value["notes"] = json!(notes);
+    }
+    Ok(value)
+}
+
+/// The notes of the candidate of `artifact_id`: the member of a history group whose result is answered.
+fn source_notes(candidates: &[Candidate], artifact_id: &str) -> Option<Vec<Value>> {
+    candidates.iter().find(|candidate| candidate.artifact_id == artifact_id).and_then(|candidate| candidate.receipt_notes.clone())
+}
+
 impl Workspace {
     // ------------------------------------------------------------------ undo / redo
     fn group_undo_rows(&self, group_id: &str) -> DltResult<Vec<GroupUndoRow>> {
@@ -125,7 +151,7 @@ impl Workspace {
                 audit_job: job.cloned(), allowed: req.allowed_intents.clone(), base_revision: row.current_revision,
                 before: row.current_snapshot.clone(), after: target.to_owned(), after_bytes: None, title: restored.title.clone(),
                 changed_ids, intents, diagnostics: Vec::new(), kind, staged: Vec::new(), candidate: None, design_system_revision_guard: None,
-                undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: None,
+                undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: Some(unchecked_notes()),
             });
         }
         Ok(candidates)
@@ -188,12 +214,13 @@ impl Workspace {
         }
         let (group_id, candidates) = self.history_candidates(&req, &key, job.as_ref(), redo)?;
         let mut candidates = candidates.map_err(|error| self.reject(&key, Some(&req.artifact_id), error))?;
+        let notes = source_notes(&candidates, &req.artifact_id);
         if let Some(group_id) = group_id {
-            return to_value(&self.commit_group(&key, &req.artifact_id, &group_id, GroupHistory::Existing, candidates)?);
+            return with_notes(&self.commit_group(&key, &req.artifact_id, &group_id, GroupHistory::Existing, candidates)?, notes);
         }
         let cand = candidates.pop().ok_or_else(|| integrity("history has no change to commit"))?;
         let staging = self.staging();
-        to_value(&self.commit_design_system_change(cand, &staging)?)
+        with_notes(&self.commit_design_system_change(cand, &staging)?, notes)
     }
 
     /// The request of `history.undo` or `history.redo`, its receipt key and the job it runs as.
@@ -298,7 +325,7 @@ impl Workspace {
             Ok(Candidate {
                 key: key.clone(), artifact_id: req.artifact_id.clone(), actor: req.actor.clone(), job: job.cloned(), audit_job: None,
                 allowed: req.allowed_intents.clone(), base_revision: rev, before: row.current_snapshot.clone(), after: target, after_bytes: None,
-                title: restored.title.clone(), changed_ids, intents, diagnostics: vec![], kind, staged: vec![], candidate: None, design_system_revision_guard: None, undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: None,
+                title: restored.title.clone(), changed_ids, intents, diagnostics: vec![], kind, staged: vec![], candidate: None, design_system_revision_guard: None, undone_change: None, created_ids: BTreeSet::new(), persisted_features, receipt_notes: Some(unchecked_notes()),
             })
         })().map_err(|e| e.at(rev))
     }
@@ -312,13 +339,14 @@ impl Workspace {
         if let Some(found) = store::find_receipt(&self.conn, &key)? { return found; }
         let (group_id, candidates) = self.undo_change_candidates(&req, &change_id, &key, job.as_ref())?;
         let mut candidates = candidates.map_err(|error| self.reject(&key, Some(&req.artifact_id), error))?;
+        let notes = source_notes(&candidates, &req.artifact_id);
         if group_id.is_some() {
             let revert_group_id = new_id();
-            return to_value(&self.commit_group(&key, &req.artifact_id, &revert_group_id, GroupHistory::Create, candidates)?);
+            return with_notes(&self.commit_group(&key, &req.artifact_id, &revert_group_id, GroupHistory::Create, candidates)?, notes);
         }
         let cand = candidates.pop().ok_or_else(|| integrity("undo_change has no change to commit"))?;
         let staging = self.staging();
-        to_value(&self.commit_design_system_change(cand, &staging)?)
+        with_notes(&self.commit_design_system_change(cand, &staging)?, notes)
     }
 
     /// The request of `history.undo_change`, the normalized change id, its receipt key and the job it runs as.
@@ -401,7 +429,9 @@ impl Workspace {
                 let restored = self.load(&*engine, &before, rev)?;
                 self.check_changed(&req.artifact_id, &ids, &req.actor, job.map(|j| j.job_id.as_str()), &restored)?;
                 let persisted_features = persisted_features(&*engine, &restored)?;
-                return Ok(base(CommitKind::Undo { seq }, before, None, restored.title, vec![], vec![], None, persisted_features));
+                let mut undo = base(CommitKind::Undo { seq }, before, None, restored.title, vec![], vec![], None, persisted_features);
+                undo.receipt_notes = Some(unchecked_notes());
+                return Ok(undo);
             }
             let (b, a, c) = (self.load(&*engine, &before, rev)?, self.load(&*engine, &after, rev)?, self.load(&*engine, &row.current_snapshot, rev)?);
             let json_of = |artifact: &Artifact| serde_json::to_value(artifact).map_err(|e| err(ErrorCode::Internal, e.to_string()));
@@ -429,5 +459,133 @@ impl Workspace {
             let title = candidate.title.clone();
             Ok(base(CommitKind::Revert, passed.hash, Some(passed.bytes), title, passed.diagnostics, staging.take_staged(), Some(candidate), passed.persisted_features))
         })().map_err(|e| e.at(rev))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENGINE_ID: &str = "history-test-canvas";
+
+    /// A Canvas engine whose `set_text` sets the title and whose `put_token` adds a token, so that two changes touch different
+    /// data. A document titled `Placeholder` validates with one finding.
+    struct TitleEngine;
+
+    impl EngineAdapter for TitleEngine {
+        fn id(&self) -> &'static str { ENGINE_ID }
+        fn kinds(&self) -> Vec<ArtifactKind> { vec![ArtifactKind::Canvas] }
+        fn create(&self, request: &CreateRequest, _context: &EngineContext<'_>) -> DltResult<Artifact> {
+            let page = Page { id: "page".into(), size: Size::slide(), nodes: Vec::new(), notes: String::new(), name: None, role: None };
+            let body = ArtifactBody::Canvas(CanvasDocument { pages: vec![page], ..Default::default() });
+            Ok(Artifact::new(ArtifactKind::Canvas, request.title.clone(), ENGINE_ID, body))
+        }
+        fn open(&self, _input: &OpenInput, _context: &EngineContext<'_>) -> DltResult<Artifact> { Err(DltError::unsupported("unused")) }
+        fn capabilities(&self, _artifact: &Artifact) -> CapabilityReport { BTreeMap::new() }
+        fn supported_persisted_features(&self) -> BTreeSet<String> { BTreeSet::new() }
+        fn persisted_features(&self, _artifact: &Artifact) -> DltResult<BTreeSet<String>> { Ok(BTreeSet::new()) }
+        fn inspect(&self, _artifact: &Artifact, _node_ids: &[Id]) -> DltResult<Value> { Ok(Value::Null) }
+        fn prepare_change(&self, artifact: &Artifact, operations: &[Operation], _context: &EngineContext<'_>) -> DltResult<PreparedChange> {
+            let mut next = artifact.clone();
+            let mut changed_ids = Vec::new();
+            for operation in operations {
+                match (operation, &mut next.body) {
+                    (Operation::SetText { node_id, text }, _) => {
+                        next.title = text.clone();
+                        changed_ids.push(node_id.clone());
+                    }
+                    (Operation::PutToken { token_id, name, values }, ArtifactBody::Canvas(document)) => {
+                        document.tokens.insert(token_id.clone(), TokenDef { name: name.clone(), values: values.clone() });
+                        changed_ids.push(token_id.clone());
+                    }
+                    _ => return Err(DltError::unsupported("the test engine sets titles and tokens")),
+                }
+            }
+            Ok(PreparedChange { artifact: next, changed_ids, diagnostics: Vec::new() })
+        }
+        fn validate(&self, artifact: &Artifact, _context: &EngineContext<'_>) -> Vec<Diagnostic> {
+            if artifact.title != "Placeholder" { return Vec::new(); }
+            vec![Diagnostic { code: "TEXT_PLACEHOLDER".into(), message: "placeholder title".into(), node_id: Some("page".into()), blocking: false, params: BTreeMap::new() }]
+        }
+        fn content_digest(&self, artifact: &Artifact) -> DltResult<ContentDigest> {
+            Ok(ContentDigest { content: serde_json::to_string(&(&artifact.title, matches!(artifact.body, ArtifactBody::Canvas(_)))).map_err(|e| invalid(e.to_string()))?, data: String::new() })
+        }
+        fn layout(&self, _artifact: &Artifact, _context: &EngineContext<'_>) -> DltResult<RenderScene> { Err(DltError::unsupported("unused")) }
+        fn encode_native(&self, _artifact: &Artifact, _context: &EngineContext<'_>) -> DltResult<EncodedOutput> { Err(DltError::unsupported("unused")) }
+        fn verify_saved(&self, _artifact: &Artifact, _bytes: &[u8], _context: &EngineContext<'_>) -> DltResult<PreservationVerification> { Ok(PreservationVerification::default()) }
+        fn export(&self, _artifact: &Artifact, _request: &ExportRequest, _context: &EngineContext<'_>) -> DltResult<EncodedOutput> { Err(DltError::unsupported("unused")) }
+        fn restore(&self, bytes: &[u8]) -> DltResult<Artifact> { serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string())) }
+    }
+
+    struct NoRenderer;
+    impl RenderProvider for NoRenderer {
+        fn shape_text(&self, _text: &str, _style: &Style) -> DltResult<ShapedText> { Err(invalid("unused")) }
+        fn encode(&self, _scene: &RenderScene, _format: &str, _profile: &RenderProfile, _assets: &dyn AssetStore) -> DltResult<EncodedOutput> { Err(invalid("unused")) }
+        fn font_catalog_fingerprint(&self) -> String { "none".into() }
+        fn available_fonts(&self) -> Vec<String> { Vec::new() }
+        fn hit_test(&self, _page: &RenderPage, _point: Point) -> DltResult<Option<HitTestResult>> { Ok(None) }
+        fn caret_rect(&self, _page: &RenderPage, _position: &TextPosition) -> DltResult<Rect> { Ok(Rect { x: 0, y: 0, width: 1, height: 1 }) }
+        fn selection_rects(&self, _page: &RenderPage, _range: &TextRange) -> DltResult<Vec<Rect>> { Ok(Vec::new()) }
+    }
+
+    /// A workspace folder removed when the test ends (declared before the workspace, which must close first).
+    struct TempRoot(std::path::PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    fn call(ws: &mut Workspace, method: &str, params: Value) -> Value {
+        let response = ws.dispatch(RpcRequest { protocol_version: PROTOCOL_VERSION, id: "test".into(), method: method.into(), params });
+        assert!(response.error.is_none(), "{method}: {:?}", response.error);
+        response.result.unwrap_or(Value::Null)
+    }
+
+    fn is_unchecked(result: &Value) -> bool {
+        result["notes"].as_array().is_some_and(|notes| notes.iter().any(|note| note["code"] == DIAGNOSTICS_UNCHECKED))
+    }
+
+    #[test]
+    fn undo_and_redo_say_that_the_restored_revision_was_not_validated() {
+        let root = TempRoot(std::env::temp_dir().join(format!("dlt-history-unchecked-{}", new_id())));
+        let mut ws = Workspace::open(&root.0, vec![Arc::new(TitleEngine)], Arc::new(NoRenderer)).unwrap();
+        let wid = ws.id().to_owned();
+        let created = call(&mut ws, "artifact.create", json!({ "request_id": new_id(), "actor": "user", "kind": "canvas", "title": "Placeholder", "size": null, "template": null }));
+        let artifact_id = created["id"].as_str().unwrap().to_owned();
+        let change = |base: u64, intent: &str, operation: Value| json!({
+            "request_id": new_id(), "actor": "user", "workspace_id": wid, "artifact_id": artifact_id,
+            "base_revision": base, "allowed_intents": [intent], "operations": [operation],
+        });
+        let history = |revision: u64| json!({
+            "request_id": new_id(), "actor": "user", "workspace_id": wid, "artifact_id": artifact_id,
+            "expected_revision": revision, "allowed_intents": ["content", "design"], "job_ref": null,
+        });
+
+        let titled = call(&mut ws, "changes.apply", change(0, "content", json!({ "op": "set_text", "node_id": "page", "text": "Launch" })));
+        assert!(!is_unchecked(&titled), "an applied change is validated");
+
+        // The undo restores the placeholder title, a finding its empty diagnostics do not show.
+        let request = history(1);
+        let undone = call(&mut ws, "history.undo", request.clone());
+        assert_eq!(undone["diagnostics"], json!([]));
+        assert!(is_unchecked(&undone), "{undone}");
+        assert_eq!(call(&mut ws, "history.undo", request), undone, "the replayed receipt says so too");
+        let checked = call(&mut ws, "artifact.validate", json!({ "artifact_id": artifact_id }));
+        assert_eq!(checked["diagnostics"][0]["code"], "TEXT_PLACEHOLDER");
+
+        assert!(is_unchecked(&call(&mut ws, "history.redo", history(2))));
+
+        // history.undo_change of the latest change is an undo. Of an earlier change it is a new edit, which is validated.
+        let token = |id: &str| json!({ "op": "put_token", "token_id": id, "name": id, "values": { "kind": "color", "light": "#112233", "dark": "#445566" } });
+        let latest = call(&mut ws, "changes.apply", change(3, "design", token("one")));
+        let mut undo_latest = history(4);
+        undo_latest["change_id"] = latest["request_id"].clone();
+        assert!(is_unchecked(&call(&mut ws, "history.undo_change", undo_latest)));
+        let earlier = call(&mut ws, "changes.apply", change(5, "design", token("two")));
+        call(&mut ws, "changes.apply", change(6, "content", json!({ "op": "set_text", "node_id": "page", "text": "Placeholder" })));
+        let mut undo_earlier = history(7);
+        undo_earlier["change_id"] = earlier["request_id"].clone();
+        let reverted = call(&mut ws, "history.undo_change", undo_earlier);
+        assert!(!is_unchecked(&reverted), "{reverted}");
+        assert_eq!(reverted["diagnostics"][0]["code"], "TEXT_PLACEHOLDER");
     }
 }

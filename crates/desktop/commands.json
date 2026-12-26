@@ -131,6 +131,7 @@
               "data",
               "review",
               "view",
+              "word_table",
               "table_design",
               "pivot_analyze",
               "pivot_design"
@@ -4599,7 +4600,7 @@
       "intents": [],
       "label": "편집 기호 표시",
       "permission": "Read",
-      "scope": "Docx",
+      "scope": "Flow",
       "shortcut": "Ctrl+Shift+8",
       "ui_permission": "read",
       "wired": true
@@ -4615,7 +4616,7 @@
       "intents": [],
       "label": "눈금자",
       "permission": "Read",
-      "scope": "Docx",
+      "scope": "Flow",
       "shortcut": "",
       "ui_permission": "read",
       "wired": true
@@ -4901,7 +4902,7 @@
       "label": "바꾸기",
       "permission": "Read",
       "scope": "OfficeText",
-      "shortcut": "",
+      "shortcut": "Ctrl+H",
       "ui_permission": "read",
       "wired": true
     },
@@ -5749,7 +5750,7 @@
       ],
       "label": "표",
       "permission": "Content",
-      "scope": "Canvas",
+      "scope": "CanvasSlides",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10393,6 +10394,12 @@
             "minimum": 1,
             "type": "number"
           },
+          "hide_first_footer": {
+            "type": "boolean"
+          },
+          "hide_first_header": {
+            "type": "boolean"
+          },
           "margin_bottom": {
             "minimum": 0,
             "type": "number"
@@ -10507,6 +10514,431 @@
     },
     {
       "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.insert_rows_above",
+      "intents": [
+        "content"
+      ],
+      "label": "위에 삽입",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.insert_rows_below",
+      "intents": [
+        "content"
+      ],
+      "label": "아래에 삽입",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.insert_columns_left",
+      "intents": [
+        "content"
+      ],
+      "label": "왼쪽에 삽입",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.insert_columns_right",
+      "intents": [
+        "content"
+      ],
+      "label": "오른쪽에 삽입",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.delete_rows",
+      "intents": [
+        "content"
+      ],
+      "label": "행 삭제",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.delete_columns",
+      "intents": [
+        "content"
+      ],
+      "label": "열 삭제",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:remove_node"
+      ],
+      "id": "doc.table.delete_table",
+      "intents": [
+        "content"
+      ],
+      "label": "표 삭제",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.merge_cells",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 병합",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "height": {
+            "description": "커서가 있는 행의 높이(pt). 높이가 고정인 행은 고정으로 남고, 나머지는 최소 높이가 됩니다.",
+            "exclusiveMinimum": 0,
+            "maximum": 1584,
+            "type": "number"
+          }
+        },
+        "required": [
+          "height"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.row_height",
+      "intents": [
+        "design"
+      ],
+      "label": "행 높이",
+      "permission": "Design",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "align": {
+            "enum": [
+              "top",
+              "middle",
+              "bottom"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "align"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:set_style",
+        "selection.set"
+      ],
+      "id": "doc.table.align_cells",
+      "intents": [
+        "design"
+      ],
+      "label": "셀 세로 맞춤",
+      "permission": "Design",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "columns": {
+            "maximum": 63,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "rows": {
+            "maximum": 63,
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.split_cell",
+      "intents": [
+        "content"
+      ],
+      "label": "셀 분할",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "borders": {
+            "description": "고른 칸들의 테두리. top, bottom, left, right: 고른 영역의 그 가장자리(있으면 지웁니다). outside: 네 가장자리. all: 칸마다 네 변. none: 지우기.",
+            "enum": [
+              "top",
+              "bottom",
+              "left",
+              "right",
+              "outside",
+              "all",
+              "none"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "borders"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:set_borders_shading",
+        "selection.set"
+      ],
+      "id": "doc.table.cell_borders",
+      "intents": [
+        "design"
+      ],
+      "label": "셀 테두리",
+      "permission": "Design",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "color": {
+            "description": "#RRGGBB 또는 none(색 없음). 고른 칸에 칠합니다.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "color"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:set_borders_shading",
+        "selection.set"
+      ],
+      "id": "doc.table.cell_shading",
+      "intents": [
+        "design"
+      ],
+      "label": "셀 음영",
+      "permission": "Design",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:edit_office_object",
+        "selection.set"
+      ],
+      "id": "doc.table.unmerge_cell",
+      "intents": [
+        "content"
+      ],
+      "label": "병합 해제",
+      "permission": "Content",
+      "scope": "Hangul",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paragraph_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:split_paragraph",
+        "changes.apply:set_paragraph_format",
+        "selection.set"
+      ],
+      "id": "doc.page_break",
+      "intents": [
+        "design",
+        "content"
+      ],
+      "label": "쪽 나누기",
+      "permission": "Content",
+      "scope": "Hangul",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "height": {
+            "description": "mm",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "number"
+          },
+          "image_id": {
+            "description": "그림의 id. 없으면 고른 그림.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "width": {
+            "description": "mm",
+            "maximum": 1000,
+            "minimum": 1,
+            "type": "number"
+          }
+        },
+        "required": [
+          "width",
+          "height"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:set_geometry",
+        "selection.set"
+      ],
+      "id": "doc.picture_size",
+      "intents": [
+        "design"
+      ],
+      "label": "그림 크기",
+      "permission": "Design",
+      "scope": "Hangul",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
         "properties": {
           "column_widths": {
             "items": {
@@ -10570,6 +11002,34 @@
       "label": "구역 나누기",
       "permission": "Content",
       "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paragraph_id": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:replace_text"
+      ],
+      "id": "doc.column_break",
+      "intents": [
+        "content"
+      ],
+      "label": "단 나누기",
+      "permission": "Content",
+      "scope": "Docx",
       "shortcut": "",
       "ui_permission": "change",
       "wired": true
@@ -10976,12 +11436,19 @@
             "type": "string"
           },
           "shape": {
-            "description": "사각형, 타원, 선, 화살표",
+            "description": "HWPX 문서는 rectangle, ellipse, line, arrow만 넣습니다.",
             "enum": [
               "rectangle",
               "ellipse",
               "line",
-              "arrow"
+              "arrow",
+              "rounded_rectangle",
+              "triangle",
+              "diamond",
+              "right_arrow",
+              "left_arrow",
+              "rectangle_callout",
+              "star5"
             ],
             "type": "string"
           },
@@ -11082,6 +11549,16 @@
             "description": "true: {PAGE}와 {NUMPAGES}를 쪽 번호와 쪽 수 필드로 씁니다.",
             "type": "boolean"
           },
+          "pages": {
+            "description": "default는 모든 쪽(짝수 쪽을 따로 지정하면 홀수 쪽), even은 짝수 쪽, first는 구역 첫 쪽입니다. 한글에서 첫 쪽에 다른 글을 넣으려면 둘째 쪽에 시작하는 문단이 필요합니다.",
+            "enum": [
+              "default",
+              "odd",
+              "even",
+              "first"
+            ],
+            "type": "string"
+          },
           "paragraph_id": {
             "type": "string"
           },
@@ -11094,6 +11571,9 @@
           },
           "text": {
             "type": "string"
+          },
+          "unlink": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -11253,6 +11733,77 @@
     {
       "args": {
         "properties": {
+          "comment_id": {
+            "description": "native.preserved[\"docx.comments\"]의 id. 회신의 id를 주면 그 스레드의 첫 메모에 답니다.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "text": {
+            "description": "회신 내용.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "comment_id",
+          "text"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:reply_comment",
+        "selection.set"
+      ],
+      "id": "doc.comment_reply",
+      "intents": [
+        "content"
+      ],
+      "label": "메모 회신",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "comment_id": {
+            "description": "native.preserved[\"docx.comments\"]의 id.",
+            "minLength": 1,
+            "type": "string"
+          },
+          "done": {
+            "description": "true: 완료로 표시, false: 다시 열기.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "comment_id",
+          "done"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:set_comment_done",
+        "selection.set"
+      ],
+      "id": "doc.comment_done",
+      "intents": [
+        "content"
+      ],
+      "label": "메모 완료",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
           "paragraph_id": {
             "description": "이 문단이 든 블록 앞에 넣습니다. 없으면 커서의 블록, 그것도 없으면 문서 처음.",
             "type": "string"
@@ -11303,6 +11854,76 @@
       "scope": "Flow",
       "shortcut": "",
       "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {
+          "accept": {
+            "description": "true: 적용, false: 적용 안 함.",
+            "type": "boolean"
+          },
+          "revision_id": {
+            "description": "native.preserved[\"docx.revisions\"]의 id. 없으면 고른 글자의 변경이나 커서 바로 뒤 글자의 변경을 처리하고 다음 변경을 고릅니다.",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "accept"
+        ],
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "changes.apply:resolve_revision",
+        "selection.set"
+      ],
+      "id": "doc.revision",
+      "intents": [
+        "content"
+      ],
+      "label": "변경 내용 하나 적용/적용 안 함",
+      "permission": "Content",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "change",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "selection.set"
+      ],
+      "id": "doc.revision_previous",
+      "intents": [],
+      "label": "이전 변경 내용",
+      "permission": "Read",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "read",
+      "wired": true
+    },
+    {
+      "args": {
+        "properties": {},
+        "type": "object"
+      },
+      "awaits_reply": false,
+      "core_calls": [
+        "selection.set"
+      ],
+      "id": "doc.revision_next",
+      "intents": [],
+      "label": "다음 변경 내용",
+      "permission": "Read",
+      "scope": "Flow",
+      "shortcut": "",
+      "ui_permission": "read",
       "wired": true
     },
     {
@@ -11838,6 +12459,24 @@
           "bold": {
             "type": "boolean"
           },
+          "char_offset": {
+            "description": "한글 문서 글자 위치(%)",
+            "maximum": 100,
+            "minimum": -100,
+            "type": "integer"
+          },
+          "char_ratio": {
+            "description": "한글 문서 장평(%)",
+            "maximum": 200,
+            "minimum": 50,
+            "type": "integer"
+          },
+          "char_rel_size": {
+            "description": "한글 문서 상대 크기(%)",
+            "maximum": 250,
+            "minimum": 10,
+            "type": "integer"
+          },
           "clear_formatting": {
             "type": "boolean"
           },
@@ -11866,6 +12505,12 @@
           },
           "italic": {
             "type": "boolean"
+          },
+          "letter_spacing_percent": {
+            "description": "한글 문서 자간(%)",
+            "maximum": 50,
+            "minimum": -50,
+            "type": "integer"
           },
           "paragraph_id": {
             "type": "string"
@@ -12523,7 +13168,7 @@
         "type": "object"
       },
       "awaits_reply": false,
-      "core_calls": null,
+      "core_calls": [],
       "id": "web.refresh",
       "intents": [],
       "label": "새로 고침",
@@ -12531,7 +13176,7 @@
       "scope": "Web",
       "shortcut": "",
       "ui_permission": "read",
-      "wired": false
+      "wired": true
     },
     {
       "args": {
@@ -12927,18 +13572,7 @@
             "type": "string"
           },
           "template": {
-            "enum": [
-              "mobile_app",
-              "login",
-              "landing_page",
-              "dashboard",
-              "social_post",
-              "poster_a3",
-              "resume",
-              "invitation",
-              "banner",
-              "webgl_animation"
-            ],
+            "minLength": 1,
             "type": "string"
           },
           "title": {

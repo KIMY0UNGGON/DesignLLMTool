@@ -10,6 +10,7 @@ use crate::header::{child_el, child_els, is_el};
 use crate::xmlx::{Xml, NS_OPF};
 
 pub const MIMETYPE: &str = "application/hwp+zip";
+const MIMETYPE_PART: &str = "mimetype";
 pub const CONTAINER: &str = "META-INF/container.xml";
 pub const CONTAINER_RDF: &str = "META-INF/container.rdf";
 const META_MANIFEST: &str = "META-INF/manifest.xml";
@@ -53,7 +54,8 @@ pub fn section_index(name: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Checks the first local file header on the raw bytes: `mimetype`, stored, exact payload.
+/// Checks the first local file header on the raw bytes: `mimetype`, stored, exact payload. New packages are written
+/// this way; [`open`] accepts more, as Hangul does.
 /// The shared package does not expose compression methods, so this reads the header directly.
 pub fn check_mimetype(bytes: &[u8]) -> DltResult<()> {
     let bad = |m: &str| diag::invalid(diag::MIMETYPE_INVALID, format!("mimetype: {m}"));
@@ -89,10 +91,14 @@ pub fn check_mimetype(bytes: &[u8]) -> DltResult<()> {
 
 /// Opens a package as HWPX: container checks, protection checks, and required parts.
 pub fn open(bytes: &[u8]) -> DltResult<Package> {
-    check_mimetype(bytes)?;
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return Err(diag::invalid(diag::MIMETYPE_INVALID, "the file is not a ZIP archive"));
+    }
     let pkg = Package::open(bytes)?;
-    if pkg.names().first().map(String::as_str) != Some("mimetype") {
-        return Err(diag::invalid(diag::MIMETYPE_INVALID, "mimetype must be the first archive entry"));
+    // Hangul 11 opens a package whose `mimetype` entry is compressed, has a data descriptor or is not the first one.
+    // Without the entry, or with another payload, it does not take the file for HWPX.
+    if !pkg.has_part(MIMETYPE_PART) || pkg.part(MIMETYPE_PART)? != MIMETYPE.as_bytes() {
+        return Err(diag::invalid(diag::MIMETYPE_INVALID, format!("the package has no mimetype entry that reads {MIMETYPE}")));
     }
     for name in pkg.names() {
         if PROTECTION_PARTS.contains(&name.as_str()) {
@@ -209,16 +215,6 @@ pub fn parse_manifest(xml: &Xml<'_>) -> Result<Manifest, String> {
     Ok(manifest)
 }
 
-/// Manifest items that name a part of the package. Items naming missing parts are an error.
-pub fn check_manifest_targets(pkg: &Package, manifest: &Manifest) -> Result<(), String> {
-    for item in &manifest.items {
-        if !pkg.has_part(&item.href) {
-            return Err(format!("manifest item {} names missing part {}", item.id, item.href));
-        }
-    }
-    Ok(())
-}
-
 /// Preservation fingerprints of every part, with immutability decided by [`role_of`].
 pub fn fingerprints(pkg: &Package, manifest: &Manifest) -> PreservationManifest {
     let mut pm = pkg.preservation_manifest();
@@ -263,5 +259,90 @@ mod tests {
     fn renamed_plain_zip_fails_the_mimetype_check() {
         assert!(check_mimetype(b"PK\x03\x04garbage-not-hwpx-at-all-and-long-enough-to-pass-length").is_err());
         assert!(check_mimetype(&[]).is_err());
+    }
+
+    /// A blank package written again entry by entry. `edit` changes a part, `None` drops it; `mimetype` is compressed or moved last on demand.
+    fn rewritten(deflate: bool, last: bool, edit: impl Fn(&str, String) -> Option<String>) -> Vec<u8> {
+        use crate::template::{blank_package, A4_HEIGHT_HU, A4_WIDTH_HU, DEFAULT_MARGINS_HU};
+        use std::io::Write;
+        use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+        let blank = blank_package(A4_WIDTH_HU, A4_HEIGHT_HU, DEFAULT_MARGINS_HU).expect("blank");
+        let pkg = Package::open(&blank).expect("package");
+        let mut names = pkg.names();
+        if last {
+            names.rotate_left(1);
+        }
+        let mut writer = ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for name in names {
+            let source = String::from_utf8(pkg.part(&name).expect("part").to_vec()).expect("utf-8");
+            let Some(text) = edit(&name, source) else { continue };
+            let method = if name == MIMETYPE_PART && !deflate { CompressionMethod::Stored } else { CompressionMethod::Deflated };
+            writer.start_file(name.as_str(), SimpleFileOptions::default().compression_method(method)).expect("entry");
+            writer.write_all(text.as_bytes()).expect("write");
+        }
+        writer.finish().expect("finish").into_inner()
+    }
+
+    struct NoAssets;
+
+    impl designllm_contracts::AssetStore for NoAssets {
+        fn put(&self, _bytes: &[u8], _mime: &str) -> DltResult<designllm_contracts::AssetRef> {
+            Err(diag::malformed("the open tests store no asset"))
+        }
+        fn read(&self, _asset: &designllm_contracts::AssetRef) -> DltResult<Vec<u8>> {
+            Err(diag::malformed("the open tests store no asset"))
+        }
+        fn lookup(&self, _hash: &str) -> DltResult<designllm_contracts::AssetRef> {
+            Err(diag::malformed("the open tests store no asset"))
+        }
+    }
+
+    fn loads(bytes: &[u8]) -> Result<(), String> {
+        crate::doc::load_bytes(bytes, &NoAssets).map(|_| ()).map_err(|e| e.message)
+    }
+
+    /// Measured with Hangul 11.0.0.9083: it opens the first two and takes the last two for plain text.
+    #[test]
+    fn the_mimetype_entry_may_be_compressed_or_last_but_not_missing_or_different() {
+        loads(&rewritten(true, false, |_, text| Some(text))).expect("compressed");
+        loads(&rewritten(false, true, |_, text| Some(text))).expect("last");
+        assert!(loads(&rewritten(false, false, |name, text| (name != MIMETYPE_PART).then_some(text))).is_err());
+        let other = |name: &str, text: String| Some(if name == MIMETYPE_PART { "application/x-other".to_string() } else { text });
+        assert!(loads(&rewritten(false, false, other)).is_err());
+    }
+
+    /// References that Hangul opens: a character style with an arbitrary paragraph shape, a paragraph with a missing
+    /// style, and manifest items whose file is outside the package or missing.
+    #[test]
+    fn references_that_name_nothing_do_not_refuse_the_file() {
+        let style = r#"<hh:style id="90" type="CHAR" name="쪽 번호" engName="Page Number" paraPrIDRef="6750318" charPrIDRef="0" nextStyleIDRef="0" langID="1042" lockForm="0"/></hh:styles>"#;
+        loads(&rewritten(false, false, |name, text| {
+            Some(if name == HEADER {
+                assert!(text.contains("</hh:styles>"));
+                text.replace("</hh:styles>", style)
+            } else {
+                text
+            })
+        }))
+        .expect("character style");
+        loads(&rewritten(false, false, |name, text| {
+            Some(if section_index(name).is_some() {
+                assert!(text.contains("styleIDRef=\"0\""));
+                text.replace("styleIDRef=\"0\"", "styleIDRef=\"999\"")
+            } else {
+                text
+            })
+        }))
+        .expect("missing style");
+        let items = r#"<opf:item id="image8" href="C:/none/a.avi" media-type="image/avi" isEmbeded="0"/><opf:item id="image9" href="BinData/image9.png" media-type="image/png" isEmbeded="1"/></opf:manifest>"#;
+        loads(&rewritten(false, false, |name, text| {
+            Some(if name == CONTENT_HPF {
+                assert!(text.contains("</opf:manifest>"));
+                text.replace("</opf:manifest>", items)
+            } else {
+                text
+            })
+        }))
+        .expect("missing files");
     }
 }

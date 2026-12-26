@@ -348,3 +348,35 @@ fn test_logest_basic() {
     assert!((m - 3.0).abs() < 0.01, "m should be ≈3, got {m}");
     assert!((b - 2.0).abs() < 0.01, "b should be ≈2, got {b}");
 }
+
+#[test]
+fn excel_statistical_coercion_and_error_propagation() {
+    let mut model = new_empty_model();
+    model._set("A1", "12");
+    model._set("A2", "'12");
+    model._set("B1", "=STANDARDIZE(TRUE,0,1.5)");
+    model._set("B2", "=PERCENTILE(\"12\",0.25)");
+    model._set("B3", "=PERCENTILE(A2,0.25)");
+    model._set("B4", "=PERCENTILE({1;#N/A;3},0.25)");
+    model._set("B5", "=MODE(#DIV/0!)");
+    model._set("B6", "=ZTEST({3;1;4;1.5;9},1.5,-1)");
+    model._set("B7", "=TTEST({1;2;3},{1;2;3;4;5},2,1)");
+    model._set("B8", "=LARGE({1,2,3},0.2)");
+    model._set("B9", "=LARGE({1,2,3},1.1)");
+    model._set("B10", "=UNICHAR(65534)");
+    model._set("B11", "=UNICHAR(64976)");
+    model._set("B12", "=PROB(#DIV/0!,A3,0)");
+    model.evaluate();
+    assert!((model._get_text("B1").parse::<f64>().unwrap() - 2.0 / 3.0).abs() < 1e-8);
+    assert_eq!(model._get_text("B2"), "12");
+    assert_eq!(model._get_text("B3"), "#NUM!");
+    assert_eq!(model._get_text("B4"), "#N/A");
+    assert_eq!(model._get_text("B5"), "#DIV/0!");
+    assert_eq!(model._get_text("B6"), "#NUM!");
+    assert_eq!(model._get_text("B7"), "#N/A");
+    assert_eq!(model._get_text("B8"), "#NUM!");
+    assert_eq!(model._get_text("B9"), "2");
+    assert_eq!(model._get_text("B10"), "#N/A");
+    assert_eq!(model._get_text("B11"), "#N/A");
+    assert_eq!(model._get_text("B12"), "#DIV/0!");
+}

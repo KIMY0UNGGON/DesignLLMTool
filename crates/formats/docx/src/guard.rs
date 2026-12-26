@@ -113,7 +113,8 @@ impl Refusals {
 
 fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
     match operation {
-        Operation::SetStyle { node_ids, patch } => check_patch(patch, "", index, single(node_ids), out),
+        // A vertical alignment is one of table cells (`table_structure::align_cells`).
+        Operation::SetStyle { node_ids, patch } => check_patch(&StylePatch { vertical_align: None, ..patch.clone() }, "", index, single(node_ids), out),
         Operation::SetTextStyleRange { range, patch } => check_run_patch(patch, index, Some(&range.paragraph_id), out),
         Operation::SetNamedStyle { patch, .. } => check_patch(patch, "", index, None, out),
         Operation::SetVariantStyle { node_id, patch, .. } => check_patch(patch, "", index, Some(node_id), out),
@@ -181,9 +182,9 @@ fn check_operation(operation: &Operation, index: usize, out: &mut Refusals) {
         | Operation::SetParagraphStyle { .. }
         | Operation::SetTrackChanges { .. }
         | Operation::InsertComment { .. }
-        | Operation::RemoveComment { .. }
+        | Operation::RemoveComment { .. } | Operation::ReplyComment { .. } | Operation::SetCommentDone { .. }
         | Operation::InsertTableOfContents { .. }
-        | Operation::ResolveAllRevisions { .. }
+        | Operation::ResolveAllRevisions { .. } | Operation::ResolveRevision { .. }
         | Operation::SetBordersShading { .. }
         | Operation::InsertHyperlink { .. }
         | Operation::CopyText { .. }

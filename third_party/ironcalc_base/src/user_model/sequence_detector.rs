@@ -46,16 +46,74 @@ impl NumericProgression {
 }
 
 pub(crate) struct SuffixedProgression {
-    numeric_progression: NumericProgression,
     prefix: String,
+    suffix: String,
+    width: usize,
+    first: i128,
+    step: i128,
+    count: i128,
+    quarter: bool,
 }
+
+fn ordinal(n: i128) -> &'static str {
+    match (n % 100, n % 10) {
+        (11..=13, _) => "th",
+        (_, 1) => "st",
+        (_, 2) => "nd",
+        (_, 3) => "rd",
+        _ => "th",
+    }
+}
+
 impl SuffixedProgression {
-    fn next(&self, i: usize) -> String {
-        format!(
-            "{}{}",
-            self.prefix,
-            Progression::format_number(&self.numeric_progression, i)
-        )
+    fn parse(word: &str) -> Option<(&str, &str, &str, i128)> {
+        if word.starts_with(['=', '\'']) { return None; }
+        let prefix = word.trim_end_matches(|ch: char| ch.is_ascii_digit());
+        let (prefix, digits, suffix) = if prefix.len() < word.len() {
+            (prefix, &word[prefix.len()..], "")
+        } else {
+            let suffix = word.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            ("", &word[..word.len() - suffix.len()], suffix)
+        };
+        if digits.len() > 18 || (prefix.is_empty() && suffix.is_empty()) { return None; }
+        let n = digits.parse().ok()?;
+        let suffix = if suffix == ordinal(n) { "ordinal" }
+            else if matches!(suffix, "" | "위" | "분기" | "사분기") { suffix }
+            else { return None };
+        Some((prefix, digits, suffix, n))
+    }
+
+    fn detect(words: &[&str], direction: i32) -> Option<Self> {
+        let (prefix, digits, suffix, first) = Self::parse(words.first()?)?;
+        let mut quarter = (prefix.eq_ignore_ascii_case("q") || suffix == "사분기") && (1..=4).contains(&first);
+        let mut step = i128::from(direction);
+        for (i, word) in words.iter().enumerate().skip(1) {
+            let (p, _, s, n) = Self::parse(word)?;
+            if prefix != p || suffix != s { return None; }
+            quarter &= (1..=4).contains(&n);
+            if i == 1 { step = n - first; }
+            let difference = first + i as i128 * step - n;
+            if difference != 0 && !(quarter && difference % 4 == 0) { return None; }
+        }
+        Some(Self {
+            prefix: prefix.to_owned(), suffix: suffix.to_owned(), first, step, quarter,
+            width: if digits.starts_with('0') { digits.len() } else { 0 },
+            count: words.len() as i128,
+        })
+    }
+
+    fn at(&self, index: i128) -> String {
+        let n = self.first + self.step * index;
+        let n = if self.quarter { (n - 1).rem_euclid(4) + 1 } else { n.abs() };
+        let suffix = if self.suffix == "ordinal" { ordinal(n) } else { &self.suffix };
+        format!("{}{:0width$}{suffix}", self.prefix, n, width = self.width)
+    }
+}
+
+impl crate::UserModel<'_> {
+    /// Excel label at a signed position relative to the first seed, shared with native XLSX edits.
+    pub fn autofill_label(words: &[&str], index: i64) -> Option<String> {
+        Some(SuffixedProgression::detect(words, 1)?.at(i128::from(index)))
     }
 }
 
@@ -104,7 +162,7 @@ impl Progression {
     pub(crate) fn next(&self, i: usize) -> String {
         match self {
             Progression::Numeric(num_prog) => Self::format_number(num_prog, i),
-            Progression::SuffixedNumber(suffnum_prog) => suffnum_prog.next(i),
+            Progression::SuffixedNumber(series) => series.at(series.count + i as i128),
             Progression::Date(date_prog) => date_prog.next(i),
         }
     }
@@ -244,68 +302,14 @@ impl SequenceDetector for NumericProgressionDetector<'_> {
     }
 }
 
-struct SuffixedNumberDetector<'a> {
-    locale: &'a Locale,
+struct SuffixedNumberDetector {
+    direction: i32,
 }
 
-impl SuffixedNumberDetector<'_> {
-    fn suffix_index(value: &str) -> usize {
-        let digits = value
-            .chars()
-            .rev()
-            .take_while(|c| c.is_ascii_digit())
-            .count();
-        if digits == value.len() {
-            0
-        } else {
-            digits
-        }
-    }
-}
-
-impl SequenceDetector for SuffixedNumberDetector<'_> {
+impl SequenceDetector for SuffixedNumberDetector {
     fn detect(&self, values: &[String]) -> Option<Progression> {
-        if values.len() < 2 {
-            return None;
-        }
-        let value0 = &values[0];
-
-        let suffix_indexes: Vec<_> = values.iter().map(|v| Self::suffix_index(v)).collect();
-
-        let all_have_suffixes = suffix_indexes.iter().all(|i| *i != 0);
-        if !all_have_suffixes {
-            return None;
-        }
-
-        let (prefixes, suffixes): (Vec<_>, Vec<_>) = values
-            .iter()
-            .zip(suffix_indexes.iter())
-            .map(|(value, &suffix_len)| {
-                let suffix_start = value.len() - suffix_len;
-                (
-                    value[..suffix_start].to_string(), // prefix
-                    value[suffix_start..].to_string(), // suffix
-                )
-            })
-            .unzip();
-
-        let prefix0 = &value0[..value0.len() - suffix_indexes[0]];
-
-        let all_have_same_prefix = prefixes.iter().all(|prefix| prefix.eq(prefix0));
-        if !all_have_same_prefix {
-            return None;
-        }
-
-        let Progression::Numeric(numeric_progression_from_suffixes) =
-            NumericProgressionDetector::new(self.locale).detect(&suffixes)?
-        else {
-            return None;
-        };
-
-        Some(Progression::SuffixedNumber(SuffixedProgression {
-            numeric_progression: numeric_progression_from_suffixes,
-            prefix: prefix0.to_string(),
-        }))
+        let words: Vec<_> = values.iter().map(String::as_str).collect();
+        SuffixedProgression::detect(&words, self.direction).map(Progression::SuffixedNumber)
     }
 }
 
@@ -383,11 +387,12 @@ pub(crate) fn detect_progression(
     values: &[String],
     locale: &Locale,
     case_seed: &str,
+    direction: i32,
 ) -> Option<Progression> {
     if let Some(progression) = NumericProgressionDetector::new(locale).detect(values) {
         return Some(progression);
     }
-    if let Some(progression) = (SuffixedNumberDetector { locale }).detect(values) {
+    if let Some(progression) = (SuffixedNumberDetector { direction }).detect(values) {
         return Some(progression);
     }
 
@@ -558,8 +563,7 @@ mod tests {
 
     #[test]
     fn test_suffixed_progression_detector() {
-        let locale = get_locale("en").unwrap();
-        let detector = SuffixedNumberDetector { locale };
+        let detector = SuffixedNumberDetector { direction: 1 };
 
         let values = vec!["A1".to_string(), "A2".to_string()];
         let progression = detector.detect(&values).unwrap();
@@ -597,8 +601,7 @@ mod tests {
 
     #[test]
     fn test_suffixed_progression_float_like_suffix() {
-        let locale = get_locale("en").unwrap();
-        let detector = SuffixedNumberDetector { locale };
+        let detector = SuffixedNumberDetector { direction: 1 };
 
         let values = vec!["V1.0".to_string(), "V1.5".to_string()];
         let progression = detector.detect(&values).unwrap();
@@ -784,22 +787,22 @@ mod tests {
         let case_seed = "Mar";
 
         let values = vec!["1".to_string(), "3".to_string()];
-        let p = detect_progression(&values, locale, case_seed).unwrap();
+        let p = detect_progression(&values, locale, case_seed, 1).unwrap();
         assert_eq!(p.next(0), "5");
 
         let values = vec!["X10".to_string(), "X20".to_string()];
-        let p = detect_progression(&values, locale, case_seed).unwrap();
+        let p = detect_progression(&values, locale, case_seed, 1).unwrap();
         assert_eq!(p.next(0), "X30");
 
         let values = vec!["Mar".to_string(), "Apr".to_string()];
-        let p = detect_progression(&values, locale, case_seed).unwrap();
+        let p = detect_progression(&values, locale, case_seed, 1).unwrap();
         assert_eq!(p.next(0), "May");
 
         let values = vec!["1".to_string(), "A".to_string(), "foo".to_string()];
-        assert!(detect_progression(&values, locale, case_seed).is_none());
+        assert!(detect_progression(&values, locale, case_seed, 1).is_none());
 
         let values = vec!["1".to_string(), "2".to_string()];
-        let p = detect_progression(&values, locale, case_seed).unwrap();
+        let p = detect_progression(&values, locale, case_seed, 1).unwrap();
         assert!(matches!(p, Progression::Numeric(_)));
         assert_eq!(p.next(0), "3");
     }

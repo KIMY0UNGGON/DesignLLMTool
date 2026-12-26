@@ -353,7 +353,7 @@ impl DesktopApp {
                     for merged in &worksheet.merges {
                         if let Some(((a, b), (c, d))) = merge_range(merged) {
                             if a <= r2 && c >= r1 && b <= c2 && d >= c1 {
-                                ops.push(edit(OfficeEdit::Split { row: a - 1, column: b - 1 }));
+                                ops.push(edit(OfficeEdit::Split { row: a - 1, column: b - 1, into: None }));
                             }
                         }
                     }
@@ -387,7 +387,7 @@ impl DesktopApp {
         if !self.x5g_cells_ready() { return Err("셀 편집을 먼저 완료해 주세요".into()); }
         let sheet = (grid.sheet + 1).to_string();
         let edit = match id {
-            "workbook.insert_rows" => OfficeEdit::InsertRows { row: r1 - 1, count: r2 - r1 + 1 },
+            "workbook.insert_rows" => OfficeEdit::InsertRows { row: r1 - 1, count: r2 - r1 + 1, above: false },
             "workbook.delete_rows" => OfficeEdit::DeleteRows { row: r1 - 1, count: r2 - r1 + 1 },
             "workbook.insert_columns" => OfficeEdit::InsertColumns { column: c1 - 1, count: c2 - c1 + 1 },
             "workbook.insert_cells_right" => OfficeEdit::InsertCells { range: range_address((r1, c1), (r2, c2)), shift: InsertShift::Right },
@@ -672,8 +672,8 @@ impl DesktopApp {
                 let thumb_width = (width * grid.scroll_page / (grid.scroll_page + grid.scroll_max)).clamp(16.0_f32.min(width), width);
                 let travel = width - thumb_width;
                 let left = track.left() + travel * grid.scroll_x / grid.scroll_max;
-                let thumb = Rect::from_min_size(Pos2::new(left, track.center().y - 2.0), egui::vec2(thumb_width, 4.0));
-                ui.painter().rect_filled(thumb, 2.0, ui.visuals().widgets.inactive.bg_fill);
+                let thumb = Rect::from_min_size(Pos2::new(left, track.center().y - 4.0), egui::vec2(thumb_width, 8.0));
+                ui.painter().rect_filled(thumb, 4.0, if response.dragged() { p.ink } else if response.hovered() { p.ink_2 } else { p.ink_3 });
                 if response.dragged() && travel > 0.0 {
                     grid.scroll_x = (grid.scroll_x + response.drag_delta().x / travel * grid.scroll_max).clamp(0.0, grid.scroll_max);
                     grid.scroll_override = true;

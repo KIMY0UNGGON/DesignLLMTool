@@ -59,6 +59,7 @@ fn unsupported_names(style: &Style, kind: &str) -> Vec<String> {
         }
         _ => {}
     }
+    if kind != "text" && style.char_scale_x_milli.unwrap_or(1000) != 1000 { names.push("style.char_scale_x_milli".into()); }
     if let Some(g) = &style.gradient { if !gradient_ok(g) && !names.iter().any(|n| n.ends_with("gradient")) { names.push("style.gradient (exactly two opaque stops)".into()); } }
     if style.shadows.len() > 1 { names.push("style.shadows (more than one)".into()); }
     names
@@ -76,7 +77,7 @@ pub(crate) fn refuse_scene(scene: &RenderScene) -> DltResult<()> {
                 | Primitive::Shape { style, .. } => Some(style),
                 Primitive::Image { style, .. } => style.as_ref(),
             };
-            if let Some(style) = style { validate_font_weight(style)?; }
+            if let Some(style) = style { validate_font(style)?; }
             let (node, names) = match primitive {
                 Primitive::Path { node_id, style, .. } => (node_id, unsupported_names(style, "path")),
                 Primitive::Text { node_id, style, .. } => (node_id, unsupported_names(style, "text")),
@@ -91,7 +92,10 @@ pub(crate) fn refuse_scene(scene: &RenderScene) -> DltResult<()> {
     refusal("The renderer", found)
 }
 
-pub(crate) fn validate_font_weight(style: &Style) -> DltResult<()> {
+pub(crate) fn validate_font(style: &Style) -> DltResult<()> {
+    if style.char_scale_x_milli.is_some_and(|scale| !(500..=2000).contains(&scale)) {
+        return Err(DltError::invalid("style.char_scale_x_milli must be between 500 and 2000"));
+    }
     if style.font_weight.is_some_and(|weight| !(100..=900).contains(&weight)) {
         return Err(DltError::invalid("style.font_weight must be between 100 and 900"));
     }

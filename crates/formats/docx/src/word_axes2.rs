@@ -556,7 +556,7 @@ impl Run<'_> {
         let word_y: Vec<f64> = word["y"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
         let product_y: Vec<f64> = positions.iter().map(|(_, _, y)| *y).collect();
         let product_pages: Vec<i64> = positions.iter().map(|(_, page, _)| *page).collect();
-        if let Some((m, v)) = first_y_difference(&markers, &product_pages, &word_y, &product_y, self.data.grid) {
+        if let Some((m, v)) = first_y_difference(&markers, &product_pages, &word_y, &product_y, self.data.grid, &BTreeMap::new()) {
             self.found.insert(format!("{key} y {m}"), v);
         }
         if let Some(path) = std::env::var_os("DLT_WORD_AXES2_Y_OUT") {

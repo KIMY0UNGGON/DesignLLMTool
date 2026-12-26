@@ -34,7 +34,7 @@ impl DesktopApp {
         let mut open = true;
         let mut close = false;
         let mut action = None;
-        egui::Window::new(format!("댓글 · {}", dialog.cell)).id(id).open(&mut open).collapsible(false).show(ctx, |ui| {
+        egui::Window::new(format!("{} · {}", crate::i18n::tr("댓글"), dialog.cell)).id(id).open(&mut open).collapsible(false).show(ctx, |ui| {
             if let Some(thread) = &dialog.thread {
                 for message in &thread.messages {
                     ui.horizontal_wrapped(|ui| {
@@ -45,36 +45,36 @@ impl DesktopApp {
                         ui.label(&message.text);
                     });
                 }
-                let resolve = ui.button(if thread.resolved { "다시 열기" } else { "해결" });
+                let resolve = ui.button(crate::i18n::tr(if thread.resolved { "다시 열기" } else { "해결" }));
                 crate::ui_record::note(ui, "댓글 해결 상태", &resolve);
                 if resolve.clicked() { action = Some(WorkbookThreadChange::Resolve { resolved: !thread.resolved }); }
             }
             if dialog.selected.is_none() {
-                ui.label("작성자");
+                ui.label(crate::i18n::tr("작성자"));
                 let author = ui.text_edit_singleline(&mut dialog.author);
                 crate::ui_record::note(ui, "댓글 작성자", &author);
             }
             let text = ui.add(egui::TextEdit::multiline(&mut dialog.text).desired_rows(4).desired_width(320.0));
             crate::ui_record::note(ui, "댓글 내용", &text);
-            if let Some(error) = &dialog.error { ui.label(error); }
+            if let Some(error) = &dialog.error { ui.label(crate::i18n::tr(error)); }
             ui.horizontal(|ui| {
                 if let Some(selected) = dialog.selected.clone() {
-                    let edit = ui.button("수정");
+                    let edit = ui.button(crate::i18n::tr("수정"));
                     crate::ui_record::note(ui, "댓글 수정", &edit);
                     if edit.clicked() { action = Some(WorkbookThreadChange::Edit { id: selected.clone(), text: dialog.text.clone() }); }
-                    let delete = ui.button("삭제");
+                    let delete = ui.button(crate::i18n::tr("삭제"));
                     crate::ui_record::note(ui, "댓글 삭제", &delete);
                     if delete.clicked() { action = Some(WorkbookThreadChange::Delete { id: selected }); }
-                    if ui.button("답글 작성").clicked() { dialog.selected = None; dialog.text.clear(); }
+                    if ui.button(crate::i18n::tr("답글 작성")).clicked() { dialog.selected = None; dialog.text.clear(); }
                 } else {
-                    let submit = ui.button(if dialog.thread.is_some() { "답글" } else { "작성" });
+                    let submit = ui.button(crate::i18n::tr(if dialog.thread.is_some() { "답글" } else { "작성" }));
                     crate::ui_record::note(ui, "댓글 작성", &submit);
                     if submit.clicked() {
                         action = Some(if dialog.thread.is_some() { WorkbookThreadChange::Reply { author: dialog.author.clone(), text: dialog.text.clone() } }
                             else { WorkbookThreadChange::Create { author: dialog.author.clone(), text: dialog.text.clone() } });
                     }
                 }
-                if ui.button("닫기").clicked() { close = true; }
+                if ui.button(crate::i18n::tr("닫기")).clicked() { close = true; }
             });
         });
         if close { open = false; }

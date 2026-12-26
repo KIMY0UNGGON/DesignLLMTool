@@ -32,36 +32,36 @@ impl AssetStore for Mem {
     }
 }
 
-struct Product {
+pub(crate) struct Product {
     assets: Mem,
     renderer: Renderer,
-    engine: HwpEngine,
+    pub(crate) engine: HwpEngine,
 }
 
 /// One paragraph of an input file: text, alignment, page break before it, bold graphemes.
 struct Spec(&'static str, &'static str, bool, Option<(u32, u32)>);
 
 impl Product {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let dir = designllm_render::bundled_font_directory().unwrap();
         Product { assets: Mem::default(), renderer: Renderer::bundled_only(&dir).unwrap(), engine: HwpEngine::default() }
     }
 
-    fn ctx(&self) -> EngineContext<'_> {
+    pub(crate) fn ctx(&self) -> EngineContext<'_> {
         EngineContext { assets: &self.assets, renderer: &self.renderer }
     }
 
-    fn open(&self, bytes: &[u8]) -> Artifact {
+    pub(crate) fn open(&self, bytes: &[u8]) -> Artifact {
         let asset = self.assets.put(bytes, MIME_HWP).unwrap();
         self.engine.open(&OpenInput { kind: ArtifactKind::Hwp, title: "paragraph keys".into(), asset }, &self.ctx()).unwrap()
     }
 
-    fn apply(&self, artifact: &Artifact, ops: Vec<Operation>) -> DltResult<Artifact> {
+    pub(crate) fn apply(&self, artifact: &Artifact, ops: Vec<Operation>) -> DltResult<Artifact> {
         Ok(self.engine.prepare_change(artifact, &ops, &self.ctx())?.artifact)
     }
 
     /// The saved file of `artifact`, verified as a save is.
-    fn save(&self, artifact: &Artifact) -> Vec<u8> {
+    pub(crate) fn save(&self, artifact: &Artifact) -> Vec<u8> {
         let saved = self.engine.encode_native(artifact, &self.ctx()).unwrap();
         let report = self.engine.verify_saved(artifact, &saved.bytes, &self.ctx()).unwrap();
         let blocking: Vec<&str> = saved.diagnostics.iter().chain(&report.diagnostics).filter(|d| d.blocking).map(|d| d.message.as_str()).collect();
@@ -125,7 +125,7 @@ impl Product {
     }
 }
 
-fn flow(artifact: &Artifact) -> &FlowDocument {
+pub(crate) fn flow(artifact: &Artifact) -> &FlowDocument {
     let ArtifactBody::Flow(flow) = &artifact.body else { panic!("flow body") };
     flow
 }
@@ -262,6 +262,338 @@ fn cell_file(product: &Product, first: &str) -> Artifact {
     }
     artifact = product.apply(&artifact, ops).unwrap();
     product.open(&product.save(&artifact))
+}
+
+#[test]
+fn empty_page_break_head_yields_to_the_following_paragraph() {
+    let product = Product::new();
+    let file = product.file(&[Spec("", "left", true, None), Spec("가나", "center", false, Some((0, 2)))]);
+    let [head, next] = <[String; 2]>::try_from(ids(&file)).unwrap();
+    let joined = product.apply(&file, vec![Operation::MergeParagraphs { paragraph_id: head, next_id: next.clone() }]).unwrap();
+    assert_eq!(ids(&joined), [next]);
+    let bytes = save_case(&product, &joined, "empty_break");
+    assert_eq!(read(body(&product.open(&bytes))[0]), r("가나", "center", false, "BB"));
+    let core = edit::open_core(&bytes).unwrap();
+    let p = &core.document().sections[0].paragraphs[0];
+    assert_eq!(p.raw_break_type & 4, 0);
+    assert!(p.controls.iter().any(|c| matches!(c, rhwp::model::control::Control::SectionDef(_))));
+}
+
+fn inline_file(product: &Product, cell: bool, text: &str, ranges: &[(u32, u32, u32)]) -> Artifact {
+    let file = if cell { cell_file(product, "") } else { product.file(&[Spec("", "distribute", false, None)]) };
+    let mut core = edit::open_core(&product.save(&file)).unwrap();
+    if !cell { core.apply_para_format_native(0, 0, r#"{"pageBreakBefore":true,"marginLeft":2400,"marginRight":1200}"#).unwrap(); }
+    let s = &mut core.document_mut().sections[0];
+    s.raw_stream = None;
+    let p = if cell {
+        let rhwp::model::control::Control::Table(t) = &mut s.paragraphs[1].controls[0] else { panic!() };
+        &mut t.cells[0].paragraphs[0]
+    } else { &mut s.paragraphs[0] };
+    p.insert_text_at(0, text);
+    if text.contains('\t') { p.tab_extended = vec![[2092, 0, 256, 0, 0, 0, 9]]; }
+    let base = 8 * p.controls.len() as u32;
+    p.range_tags = ranges.iter().map(|&(start, end, tag)| rhwp::model::paragraph::RangeTag { start: start + base, end: end + base, tag }).collect();
+    let bytes = rhwp::serializer::serialize_hwp_with_report(core.document()).unwrap().into_bytes();
+    product.open(&crate::compressed::add_trailers(bytes).unwrap())
+}
+
+fn key_ids(file: &Artifact, cell: bool) -> Vec<String> { if cell { cell_ids(file) } else { ids(file) } }
+
+fn remove_anchored(product: &Product, file: &Artifact, name: &str) {
+    let object = flow(file).sections[0].blocks.iter().find(|b| matches!(b, FlowBlock::Table(_) | FlowBlock::Image(_))).unwrap();
+    let node_id = designllm_flow::tree::block_id(object).to_owned();
+    let expected: Vec<_> = body(file).into_iter().map(read).collect();
+    let removed = product.apply(file, vec![Operation::RemoveNode { node_id }]).unwrap();
+    assert_eq!(ids(&removed), ids(file));
+    let bytes = save_case(product, &removed, name);
+    let reopened = product.open(&bytes);
+    assert_eq!(body(&reopened).into_iter().map(read).collect::<Vec<_>>(), expected);
+    assert_eq!(flow(&reopened).sections[0].blocks.len(), expected.len());
+    let core = edit::open_core(&bytes).unwrap();
+    assert!(core.document().sections[0].paragraphs.iter().all(|p| p.control_mask & 0x800 == 0));
+}
+
+#[test]
+fn anchored_object_removal_keeps_text_and_page_controls() {
+    use designllm_contracts::{Node, NodeKind, Rect, EMU_PER_HWPUNIT};
+    let product = Product::new();
+    let file = product.file(&[Spec("앞", "center", false, None), Spec("끝", "right", false, None)]);
+    let asset = product.ctx().assets.put(include_bytes!("../../../../fixtures/assets/pixel.png"), "image/png").unwrap();
+    let image = Node {
+        id: new_id(), kind: NodeKind::Image, bounds: Rect { x: 0, y: 0, width: 8504 * EMU_PER_HWPUNIT, height: 5669 * EMU_PER_HWPUNIT },
+        text: String::new(), style: Style::default(), asset: Some(asset), children: vec![], layout: None, interactions: vec![],
+        variants: Default::default(), ext: Default::default(),
+    };
+    let picture = product.apply(&file, vec![Operation::InsertFlowBlock {
+        section_id: flow(&file).sections[0].id.clone(), index: 1, block: FlowBlock::Image(image),
+    }]).unwrap();
+    for (file, name) in [(picture, "removed_picture"), (cell_file(&product, "칸"), "removed_table")] {
+        let mut core = edit::open_core(&product.save(&file)).unwrap();
+        core.merge_paragraph_native(0, 1).unwrap();
+        let bytes = rhwp::serializer::serialize_hwp_with_report(core.document()).unwrap().into_bytes();
+        let shared = product.open(&crate::compressed::add_trailers(bytes).unwrap());
+        remove_anchored(&product, &shared, name);
+        let node_id = designllm_flow::tree::block_id(&flow(&shared).sections[0].blocks[1]).to_owned();
+        let paragraphs = ids(&shared);
+        let joined = product.apply(&shared, vec![
+            Operation::RemoveNode { node_id },
+            Operation::MergeParagraphs { paragraph_id: paragraphs[0].clone(), next_id: paragraphs[1].clone() },
+        ]).unwrap();
+        let reopened = product.open(&save_case(&product, &joined, &format!("{name}_joined")));
+        assert_eq!(body(&reopened).len(), 1);
+        assert_eq!(read(body(&reopened)[0]).0, if name == "removed_picture" { "앞끝" } else { "앞" });
+    }
+}
+
+#[test]
+#[ignore = "DLT_HWP_KEYS_SOURCE contains Hangul 11 picture and table hosts"]
+fn hangul_object_files() {
+    let dir = std::path::PathBuf::from(std::env::var("DLT_HWP_KEYS_SOURCE").unwrap());
+    let product = Product::new();
+    for name in ["mixed_picture", "anchor_table"] {
+        let file = product.open(&std::fs::read(dir.join(format!("{name}.hwp"))).unwrap());
+        remove_anchored(&product, &file, &format!("real_removed_{name}"));
+    }
+}
+
+#[test]
+fn body_and_cell_move_tabs_and_breaks_and_clear_the_tail_shape_break() {
+    let product = Product::new();
+    for cell in [false, true] {
+        let name = if cell { "cell" } else { "body" };
+        let file = inline_file(&product, cell, "A\tB\nC", &[]);
+        let paragraph_id = key_ids(&file, cell)[0].clone();
+        let split = product.apply(&file, vec![Operation::SplitParagraph { paragraph_id, offset: 1, new_paragraph_id: new_id() }]).unwrap();
+        let bytes = save_case(&product, &split, &format!("{name}_split"));
+        let split = product.open(&bytes);
+        let (head, tail) = {
+            let ids = key_ids(&split, cell);
+            (ids[0].clone(), ids[1].clone())
+        };
+        for (id, text, pb) in [(&head, "A", !cell), (&tail, "\tB\nC", false)] {
+            let p = designllm_flow::find_paragraph(flow(&split), id).unwrap();
+            assert_eq!((read(p).0.as_str(), p.format.page_break_before), (text, pb));
+        }
+        let joined = product.apply(&split, vec![Operation::MergeParagraphs { paragraph_id: head, next_id: tail }]).unwrap();
+        let joined_bytes = save_case(&product, &joined, &format!("{name}_joined"));
+        for (data, expected) in [(&bytes, vec![0, 0x600]), (&joined_bytes, vec![0x600])] {
+            let core = edit::open_core(data).unwrap();
+            let paras = &core.document().sections[0].paragraphs;
+            let paras = if cell {
+                let rhwp::model::control::Control::Table(t) = &paras[1].controls[0] else { panic!() };
+                &t.cells[0].paragraphs
+            } else { paras };
+            let masks: Vec<_> = paras.iter().take(expected.len()).map(|p| p.control_mask).collect();
+            let mut expected = expected;
+            if !cell { expected[0] |= 4; }
+            assert_eq!(masks, expected);
+            assert_eq!(paras.iter().flat_map(|p| &p.tab_extended).copied().collect::<Vec<_>>(), [[2092, 0, 256, 0, 0, 0, 9]]);
+        }
+        let reopened = product.open(&joined_bytes);
+        let p = designllm_flow::find_paragraph(flow(&reopened), &key_ids(&reopened, cell)[0]).unwrap();
+        assert_eq!(read(p).0, "A\tB\nC");
+        assert_eq!(p.format.page_break_before, !cell);
+    }
+}
+
+#[test]
+fn highlight_ranges_are_cut_and_rejoined_without_moving_opaque_tags() {
+    let product = Product::new();
+    let yellow = 0x0200ffff;
+    for cell in [false, true] {
+        let name = if cell { "cell" } else { "body" };
+        let file = inline_file(&product, cell, "ABCD", &[(1, 3, yellow)]);
+        let paragraph_id = key_ids(&file, cell)[0].clone();
+        let op = Operation::SplitParagraph { paragraph_id, offset: 2, new_paragraph_id: new_id() };
+        let split = product.apply(&file, vec![op]).unwrap();
+        let bytes = save_case(&product, &split, &format!("{name}_highlight_split"));
+        let positions = |bytes: &[u8]| {
+            let core = edit::open_core(bytes).unwrap();
+            let paras = &core.document().sections[0].paragraphs;
+            let paras = if cell {
+                let rhwp::model::control::Control::Table(t) = &paras[1].controls[0] else { panic!() };
+                &t.cells[0].paragraphs
+            } else { paras };
+            paras.iter().flat_map(|p| p.range_tags.iter().map(|r| (r.start, r.end, r.tag))).collect::<Vec<_>>()
+        };
+        let base = if cell { 0 } else { 16 };
+        assert_eq!(positions(&bytes), [(base + 1, base + 2, yellow), (0, 1, yellow)]);
+        let split = product.open(&bytes);
+        let ids = key_ids(&split, cell);
+        let join = Operation::MergeParagraphs { paragraph_id: ids[0].clone(), next_id: ids[1].clone() };
+        let joined = product.apply(&split, vec![join]).unwrap();
+        assert_eq!(positions(&save_case(&product, &joined, &format!("{name}_highlight_join"))), [(base + 1, base + 3, yellow)]);
+    }
+    let file = inline_file(&product, false, "ABCD", &[(1, 3, 0x01000003)]);
+    let op = Operation::SplitParagraph { paragraph_id: ids(&file)[0].clone(), offset: 2, new_paragraph_id: new_id() };
+    assert!(product.apply(&file, vec![op]).is_err());
+}
+
+#[test]
+fn title_mark_moves_but_a_field_is_refused() {
+    let product = Product::new();
+    let mut core = edit::open_core(&product.file_bytes(&[Spec("ABCD", "left", false, None)])).unwrap();
+    let s = &mut core.document_mut().sections[0];
+    s.raw_stream = None;
+    let p = &mut s.paragraphs[0];
+    p.title_marks.push(rhwp::model::paragraph::TitleMark { char_idx: 2, ignore: true });
+    for off in &mut p.char_offsets[2..] { *off += 8; }
+    p.char_count += 8;
+    let bytes = rhwp::serializer::serialize_hwp_with_report(core.document()).unwrap().into_bytes();
+    let file = product.open(&crate::compressed::add_trailers(bytes).unwrap());
+    let paragraph_id = ids(&file)[0].clone();
+    let next_id = new_id();
+    let op = Operation::SplitParagraph { paragraph_id: paragraph_id.clone(), offset: 1, new_paragraph_id: next_id.clone() };
+    let split = product.apply(&file, vec![op.clone()]).unwrap();
+    let bytes = save_case(&product, &split, "title_split");
+    let core = edit::open_core(&bytes).unwrap();
+    assert_eq!(core.document().sections[0].paragraphs[1].title_marks[0].char_idx, 1);
+    let joined = product.apply(&split, vec![Operation::MergeParagraphs { paragraph_id: paragraph_id.clone(), next_id }]).unwrap();
+    let bytes = save_case(&product, &joined, "title_join");
+    assert_eq!(edit::open_core(&bytes).unwrap().document().sections[0].paragraphs[0].title_marks[0].char_idx, 2);
+    let field = Operation::InsertHyperlink {
+        range: TextRange { paragraph_id, start: 0, end: 1 }, url: "https://example.org".into(), tooltip: None,
+    };
+    let linked = product.apply(&file, vec![field]).unwrap();
+    assert!(product.apply(&linked, vec![op]).is_err());
+}
+
+#[test]
+#[ignore = "DLT_HWP_KEYS_SOURCE contains the four Hangul 11 inputs in hwp-parity-model.md"]
+fn hangul_inline_files() {
+    let dir = std::path::PathBuf::from(std::env::var("DLT_HWP_KEYS_SOURCE").unwrap());
+    let product = Product::new();
+    let file = product.open(&std::fs::read(dir.join("section1.hwp")).unwrap());
+    let mut current = file;
+    for count in 2..=3 {
+        let section_id = flow(&current).sections.last().unwrap().id.clone();
+        let split = product.apply(&current, vec![Operation::InsertSectionBreak { section_id, index: 1 }]).unwrap();
+        current = product.open(&save_case(&product, &split, &format!("real_sections{count}")));
+        assert_eq!(flow(&current).sections.len(), count);
+        assert_eq!(product.engine.layout(&current, &product.ctx()).unwrap().pages.len(), count);
+    }
+    for (name, cell, offset) in [("body_join", false, 1), ("cell_join", true, 1), ("range", false, 2)] {
+        let file = product.open(&std::fs::read(dir.join(format!("{name}.hwp"))).unwrap());
+        let paragraph_id = key_ids(&file, cell)[0].clone();
+        let next_id = new_id();
+        let op = Operation::SplitParagraph { paragraph_id, offset, new_paragraph_id: next_id };
+        let split = product.apply(&file, vec![op]).unwrap();
+        let split = product.open(&save_case(&product, &split, &format!("real_{name}_split")));
+        let ps = key_ids(&split, cell);
+        let op = Operation::MergeParagraphs { paragraph_id: ps[0].clone(), next_id: ps[1].clone() };
+        let joined = product.apply(&split, vec![op]).unwrap();
+        let joined = product.open(&save_case(&product, &joined, &format!("real_{name}_merge")));
+        assert_eq!(key_ids(&joined, cell).len(), key_ids(&file, cell).len());
+    }
+}
+
+#[test]
+fn section_before_table_keeps_the_cell_addressable() {
+    let product = Product::new();
+    let file = cell_file(&product, "가나");
+    let section_id = flow(&file).sections[0].id.clone();
+    let paragraph_id = cell_ids(&file)[0].clone();
+    let changed = product.apply(&file, vec![
+        Operation::InsertSectionBreak { section_id, index: 1 },
+        Operation::ReplaceText { range: TextRange { paragraph_id, start: 2, end: 2 }, text: "!".into() },
+    ]).unwrap();
+    let saved = product.open(&save_case(&product, &changed, "sections_table"));
+    let FlowBlock::Table(t) = &flow(&saved).sections[1].blocks[0] else { panic!() };
+    let FlowBlock::Paragraph(p) = &t.rows[0][0].blocks[0] else { panic!() };
+    assert_eq!(read(p).0, "가나!");
+}
+
+#[test]
+fn section_breaks_move_paragraphs_and_keep_section_ids() {
+    let product = Product::new();
+    let file = product.file(&[Spec("A", "left", false, None), Spec("B", "center", false, None), Spec("C", "right", false, None)]);
+    let original = ids(&file);
+    let section_id = flow(&file).sections[0].id.clone();
+    let split = |index| Operation::InsertSectionBreak { section_id: section_id.clone(), index };
+    for invalid in [0, 3, 4] { assert!(product.apply(&file, vec![split(invalid)]).is_err()); }
+    let two = product.apply(&file, vec![split(2)]).unwrap();
+    let last = flow(&two).sections[1].id.clone();
+    let three = product.apply(&two, vec![split(1)]).unwrap();
+    assert_eq!(flow(&three).sections[2].id, last);
+    for (artifact, counts, name) in [(&two, vec![2, 1], "sections2"), (&three, vec![1, 1, 1], "sections3")] {
+        let ps = flow(artifact).sections.iter().flat_map(|s| &s.blocks).map(designllm_flow::tree::block_id);
+        assert!(ps.eq(original.iter().map(String::as_str)));
+        let bytes = save_case(&product, artifact, name);
+        let h = crate::inspect::open(&bytes).unwrap();
+        assert_eq!(h.declared_section_count(), Some(counts.len() as u16));
+        assert_eq!(h.section_paths().len(), counts.len());
+        assert!(h.doc_info_consistency().is_empty());
+        let mut changed = h.clone();
+        changed.records.get_mut("/BodyText/Section1").unwrap()[0].payload[11] = 0;
+        assert!(crate::guard::check_record_edit(&h, &changed).is_err());
+        let mut extra = h.clone();
+        extra.streams.insert("/unexpected".into(), h.streams["/DocInfo"].clone());
+        assert!(crate::guard::check_record_edit(&h, &extra).is_err());
+        let core = edit::open_core(&bytes).unwrap();
+        for (sec, &n) in core.document().sections.iter().zip(&counts) {
+            assert_eq!(sec.paragraphs.len(), n);
+            let head = &sec.paragraphs[0];
+            assert_eq!(head.control_mask, 4);
+            assert_eq!(head.raw_break_type, 3);
+            assert_eq!(head.controls.iter().filter_map(crate::view::control_id).collect::<Vec<_>>(), ["secd", "cold"]);
+        }
+        let opened = product.open(&bytes);
+        assert_eq!(product.save(&opened), bytes);
+        assert_eq!(product.engine.layout(&opened, &product.ctx()).unwrap().pages.len(), counts.len());
+        let texts: Vec<_> = flow(&opened).sections.iter().flat_map(|s| &s.blocks).filter_map(|b| match b {
+            FlowBlock::Paragraph(p) => Some(read(p)), _ => None,
+        }).collect();
+        assert_eq!(texts, [r("A", "left", false, "-"), r("B", "center", false, "-"), r("C", "right", false, "-")]);
+    }
+    let op = Operation::ReplaceText { range: TextRange { paragraph_id: original[2].clone(), start: 1, end: 1 }, text: "!".into() };
+    let edited = product.apply(&three, vec![op]).unwrap();
+    let after = product.open(&save_case(&product, &edited, "sections_edited"));
+    let FlowBlock::Paragraph(p) = &flow(&after).sections[2].blocks[0] else { panic!() };
+    assert_eq!(read(p).0, "C!");
+}
+
+fn save_case(product: &Product, artifact: &Artifact, name: &str) -> Vec<u8> {
+    let bytes = product.save(artifact);
+    if let Ok(dir) = std::env::var("DLT_HWP_AUTHOR_OUT") {
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.hwp")), &bytes).unwrap();
+    }
+    bytes
+}
+
+#[test]
+fn distribute_and_margins_survive_authoring_and_format_changes() {
+    let product = Product::new();
+    let file = product.file(&[Spec("가나다라", "left", false, None)]);
+    let section_id = flow(&file).sections[0].id.clone();
+    let format = ParagraphFormat { align: "distribute".into(), left_indent: crate::project::hu(1200), right_indent: crate::project::hu(600), ..ParagraphFormat::default() };
+    let paragraph = |text: &str| FlowBlock::Paragraph(Paragraph {
+        id: new_id(), runs: vec![TextRun::new(new_id(), text.to_owned())], style_ref: None, format: format.clone(),
+    });
+    let cell = designllm_contracts::TableCell { id: new_id(), blocks: vec![paragraph("칸")], column_span: 1, row_span: 1, fill: None, vertical_align: None, padding: Default::default() };
+    let grid = designllm_contracts::Table { id: new_id(), column_widths: vec![20000 * designllm_contracts::EMU_PER_HWPUNIT], rows: vec![vec![cell]], style: Style::default() };
+    let set = |format| Operation::SetParagraphFormat { paragraph_id: body(&file)[0].id.clone(), format };
+    for invalid in [ParagraphFormat { align: "distribute_space".into(), ..format.clone() }, ParagraphFormat { right_indent: i64::MIN, ..format.clone() }] {
+        assert!(product.apply(&file, vec![set(invalid)]).is_err());
+    }
+    let edited = product.apply(&file, vec![
+        Operation::InsertFlowBlock { section_id: section_id.clone(), index: 1, block: FlowBlock::Table(grid) },
+        Operation::InsertFlowBlock { section_id, index: 1, block: paragraph("마바") },
+        set(format.clone()),
+    ]).unwrap();
+    let bytes = save_case(&product, &edited, "distribute");
+    let reopened = product.open(&bytes);
+    let FlowBlock::Paragraph(cp) = &cell_of(&reopened).blocks[0] else { panic!() };
+    for p in [body(&reopened)[0], body(&reopened)[1], cp] {
+        assert_eq!(p.format.align, "distribute");
+        assert_eq!((p.format.left_indent, p.format.right_indent), (format.left_indent, format.right_indent));
+    }
+    let core = edit::open_core(&bytes).unwrap();
+    let shape = &core.document().doc_info.para_shapes[core.document().sections[0].paragraphs[0].para_shape_id as usize];
+    assert_eq!((crate::view::alignment_code(&shape.alignment), shape.margin_left, shape.margin_right), (4, 2400, 1200));
+    let restored = product.apply(&edited, vec![set(ParagraphFormat { align: "justify".into(), ..Default::default() })]).unwrap();
+    let reopened = product.open(&save_case(&product, &restored, "justify"));
+    let p = &body(&reopened)[0].format;
+    assert_eq!((p.align.as_str(), p.left_indent, p.right_indent), ("justify", 0, 0));
 }
 
 fn cell_of(artifact: &Artifact) -> &designllm_contracts::TableCell {

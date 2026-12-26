@@ -22,16 +22,19 @@ impl<'a> Model<'a> {
                 CalcResult::Array(arr) => match self.values_from_array(arr) {
                     Ok(v) => values.extend(v.into_iter().flatten()),
                     Err(e) => {
-                        return Err(CalcResult::new_error(
-                            Error::VALUE,
-                            cell,
-                            format!("{:?}", e),
-                        ))
+                        return Err(CalcResult::new_error(e, cell, "Error in array".to_string()))
                     }
                 },
                 CalcResult::Number(n) => values.push(n),
-                CalcResult::EmptyCell | CalcResult::EmptyArg => {}
-                _ => {}
+                CalcResult::EmptyArg => {}
+                error @ CalcResult::Error { .. } => return Err(error),
+                _ => {
+                    return Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "MODE expects numeric arguments".to_string(),
+                    ))
+                }
             }
         }
         Ok(values)

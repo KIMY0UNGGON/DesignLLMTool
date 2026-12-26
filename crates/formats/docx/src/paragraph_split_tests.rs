@@ -100,6 +100,11 @@ impl Doc {
         &self.artifact
     }
 
+    /// The pages as they are laid out now.
+    pub(crate) fn scene(&self) -> designllm_contracts::RenderScene {
+        self.product.layout(&self.artifact, &self.assets).unwrap()
+    }
+
     /// The saved document part, and the texts of the file read back.
     pub(crate) fn saved(&self) -> (String, Vec<String>) {
         let bytes = self.product.save(&self.artifact, &self.assets).unwrap();

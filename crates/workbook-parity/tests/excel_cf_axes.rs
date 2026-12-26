@@ -102,6 +102,7 @@ fn build(case: &Value, kind: ArtifactKind) -> Vec<u8> {
 
 struct Product {
     renderer: Renderer,
+    measured_date: String,
 }
 
 fn mime(kind: ArtifactKind) -> &'static str {
@@ -110,7 +111,11 @@ fn mime(kind: ArtifactKind) -> &'static str {
 
 impl Product {
     fn new() -> Self {
-        Product { renderer: Renderer::new(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")).unwrap() }
+        let meta: Value = serde_json::from_str(CASES.lines().next().unwrap()).unwrap();
+        Product {
+            renderer: Renderer::new(&PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts")).unwrap(),
+            measured_date: st(&meta["meta"]["measured"]).to_owned(),
+        }
     }
 
     fn open(&self, bytes: &[u8], kind: ArtifactKind, assets: &Assets) -> Result<Artifact, String> {
@@ -129,7 +134,8 @@ impl Product {
 
     fn scene(&self, artifact: &Artifact) -> Result<RenderScene, String> {
         let ArtifactBody::Workbook(sheets) = &artifact.body else { return Err("not a workbook".into()) };
-        designllm_workbook_render::layout(sheets, &self.renderer, &LayoutOptions { file_name: "case.xlsx".into(), ..Default::default() }).map_err(|e| e.message)
+        // Time-period rules must use the date on which Excel measured the fixture.
+        designllm_workbook_render::layout(sheets, &self.renderer, &LayoutOptions { file_name: "case.xlsx".into(), print_date: self.measured_date.clone(), ..Default::default() }).map_err(|e| e.message)
     }
 }
 
@@ -481,10 +487,20 @@ fn replay() -> BTreeMap<String, String> {
             continue;
         }
         run += 1;
+        // The oracle's period cells contain volatile TODAY() formulas. Freeze those cell formulas
+        // at the measurement date, while leaving the conditional-format rules themselves intact.
+        let mut input = case.clone();
+        if st(&case["family"]) == "period" {
+            let date = format!("DATE({})", product.measured_date.replace('-', ","));
+            let sheet = st(&case["parts"]["sheets"]["Main"])
+                .replace("<f>TODAY()", &format!("<f>{date}"))
+                .replace("<f>EDATE(TODAY()", &format!("<f>EDATE({date}"));
+            input["parts"]["sheets"]["Main"] = Value::String(sheet);
+        }
         let mut seen = BTreeMap::new();
         for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
             let assets = Assets::default();
-            let artifact = match product.open(&build(case, kind), kind, &assets) {
+            let artifact = match product.open(&build(&input, kind), kind, &assets) {
                 Ok(a) => a,
                 Err(m) => {
                     found.insert(format!("open {id} {kind:?}"), m);

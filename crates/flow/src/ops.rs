@@ -12,19 +12,35 @@ use std::collections::BTreeSet;
 /// SetTableDimensions, InsertFlowBlock, RemoveNode (blocks and runs), SetGeometry (image size).
 /// Other operations are rejected with UNSUPPORTED_OPERATION.
 pub fn apply_flow_operations(document: &mut FlowDocument, operations: &[Operation]) -> DltResult<Vec<Id>> {
-    crate::guard::refuse_v12_operations("Flow documents", operations)?;
+    apply_flow_operations_with(document, operations, crate::guard::ParagraphSupport::default())
+}
+
+/// [`apply_flow_operations`] for an engine that honours the fields it declares in `support`. A run decoration that is
+/// off is stored as `None`, as the Hangul readers give it.
+pub fn apply_flow_operations_with(document: &mut FlowDocument, operations: &[Operation], support: crate::guard::ParagraphSupport) -> DltResult<Vec<Id>> {
+    crate::guard::refuse_v12_operations_with("Flow documents", operations, support)?;
     let mut work = document.clone();
     let mut changed = Changed::default();
     for (index, op) in operations.iter().enumerate() {
-        apply_one(&mut work, op, &mut changed).map_err(|mut e| {
+        apply_one(&mut work, op, support.hangul_text, &mut changed).map_err(|mut e| {
             e.message = format!("operation {index}: {}", e.message);
             e
         })?;
     }
     // A proportional pitch follows the font sizes that the operations left (task 25).
     for_each_paragraph_mut(&mut work, crate::line_spacing::refresh_pitch);
+    if support.run_decorations {
+        for_each_paragraph_mut(&mut work, |p| p.runs.iter_mut().for_each(|run| settle_decorations(&mut run.style)));
+        work.styles.values_mut().for_each(settle_decorations);
+    }
     *document = work;
     Ok(changed.ids)
+}
+
+/// An underline or strikethrough that is off reads as `None`.
+fn settle_decorations(style: &mut Style) {
+    style.underline = style.underline.filter(|on| *on);
+    style.strikethrough = style.strikethrough.filter(|on| *on);
 }
 
 #[derive(Default)]
@@ -39,9 +55,9 @@ fn not_found(kind: &str, id: &str) -> DltError {
     e
 }
 
-fn apply_one(doc: &mut FlowDocument, op: &Operation, changed: &mut Changed) -> DltResult<()> {
+fn apply_one(doc: &mut FlowDocument, op: &Operation, hangul_text: bool, changed: &mut Changed) -> DltResult<()> {
     match op {
-        Operation::ReplaceText { range, text } => replace_text(doc, range, text, changed),
+        Operation::ReplaceText { range, text } => replace_text(doc, range, text, hangul_text, changed),
         Operation::SetText { node_id, text } => set_text(doc, node_id, text, changed),
         Operation::SetStyle { node_ids, patch } => {
             if node_ids.is_empty() { return Err(DltError::invalid("set_style needs at least one node id")); }
@@ -143,12 +159,21 @@ mod canvas_only_operation_tests {
         assert!(error.message.contains("update_fields"));
         assert_eq!(serde_json::to_value(&document).unwrap(), before);
     }
+
+    #[test]
+    fn paragraph_align_accepts_both_hangul_distribution_modes() {
+        for align in ["left", "center", "right", "justify", "distribute", "distribute_space"] {
+            validate_paragraph_format(&ParagraphFormat { align: align.into(), ..ParagraphFormat::default() }).unwrap_or_else(|e| panic!("{align}: {}", e.message));
+        }
+        let error = validate_paragraph_format(&ParagraphFormat { align: "both".into(), ..ParagraphFormat::default() }).expect_err("not a contract value");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+    }
 }
 
 /// Validate a paragraph format value.
 pub fn validate_paragraph_format(format: &ParagraphFormat) -> DltResult<()> {
-    if !matches!(format.align.as_str(), "left" | "center" | "right" | "justify") {
-        return Err(DltError::invalid(format!("Paragraph align must be left, center, right or justify, got {}", format.align)));
+    if !matches!(format.align.as_str(), "left" | "center" | "right" | "justify" | "distribute" | "distribute_space") {
+        return Err(DltError::invalid(format!("Paragraph align must be left, center, right, justify, distribute or distribute_space, got {}", format.align)));
     }
     if format.space_before < 0 || format.space_after < 0 || format.line_spacing < 0 {
         return Err(DltError::invalid("Paragraph spacing values must not be negative"));
@@ -182,14 +207,55 @@ pub fn valid_color(value: &str) -> bool {
     matches!(hex.len(), 3 | 6 | 8) && hex.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-fn replace_text(doc: &mut FlowDocument, range: &TextRange, text: &str, changed: &mut Changed) -> DltResult<()> {
+/// How Hangul's find and replace shapes new text (measured, docs/office/hangul-shape-model.md): the k-th new character has the
+/// shape of the k-th replaced one, and characters past the replaced text have the shape of its last one. The parts of
+/// `range`, from the last to the first, with the text that replaces each; every part lies in one run.
+pub fn replacement_pieces(paragraph: &Paragraph, range: &TextRange, text: &str) -> DltResult<Vec<(TextRange, String)>> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let lp = LogicalParagraph::new(paragraph);
+    lp.text_spans(range.start, range.end)?;
+    let whole = |text: &str| vec![(range.clone(), text.to_string())];
+    if text.is_empty() || range.start == range.end { return Ok(whole(text)); }
+    let run_of = |at: u32| lp.graphemes[at as usize].pieces.first().map(|p| p.run);
+    let mut parts: Vec<(u32, u32)> = Vec::new();
+    for at in range.start..range.end {
+        match parts.last_mut() {
+            Some(last) if run_of(last.0) == run_of(at) => last.1 = at + 1,
+            _ => parts.push((at, at + 1)),
+        }
+    }
+    let mut new = text.graphemes(true);
+    let mut out: Vec<(TextRange, String)> = Vec::new();
+    for (k, (start, end)) in parts.iter().enumerate() {
+        let piece: String = if k + 1 == parts.len() { new.by_ref().collect() } else { new.by_ref().take((end - start) as usize).collect() };
+        let part = TextRange { paragraph_id: range.paragraph_id.clone(), start: *start, end: *end };
+        match out.last_mut() {
+            // The parts past a shorter text go in one deletion.
+            Some((last, text)) if piece.is_empty() && text.is_empty() => last.end = part.end,
+            _ => out.push((part, piece)),
+        }
+    }
+    out.reverse();
+    Ok(out)
+}
+
+fn replace_text(doc: &mut FlowDocument, range: &TextRange, text: &str, hangul: bool, changed: &mut Changed) -> DltResult<()> {
     validate_edit_text(text)?;
+    if hangul {
+        let p = crate::find_paragraph(doc, &range.paragraph_id).ok_or_else(|| not_found("Paragraph", &range.paragraph_id))?;
+        let pieces = replacement_pieces(p, range, text)?;
+        if pieces.len() > 1 {
+            return pieces.iter().try_for_each(|(part, piece)| replace_text(doc, part, piece, false, changed));
+        }
+    }
     let p = find_paragraph_mut(doc, &range.paragraph_id).ok_or_else(|| not_found("Paragraph", &range.paragraph_id))?;
     let lp = LogicalParagraph::new(p);
     let spans = lp.text_spans(range.start, range.end)?;
     if spans.is_empty() && text.is_empty() { return Ok(()); }
     let nonempty_before: BTreeSet<Id> = p.runs.iter().filter(|r| !r.text.is_empty()).map(|r| r.id.clone()).collect();
-    let target = match spans.first() {
+    // Hangul keeps the last shape of a paragraph whose whole text goes.
+    let emptied = hangul && text.is_empty() && range.start == 0 && range.end as usize == lp.graphemes.len();
+    let target = match if emptied { spans.last() } else { spans.first() } {
         Some(first) => (first.run, first.bytes.start),
         None => match lp.insertion_point(range.start) {
             Some(point) => point,
@@ -318,14 +384,29 @@ fn split_at(p: &mut Paragraph, index: u32) -> DltResult<Option<Id>> {
 fn set_text_style_range(doc: &mut FlowDocument, range: &TextRange, patch: &StylePatch, changed: &mut Changed) -> DltResult<()> {
     validate_style_patch(patch)?;
     let p = find_paragraph_mut(doc, &range.paragraph_id).ok_or_else(|| not_found("Paragraph", &range.paragraph_id))?;
-    LogicalParagraph::new(p).check_range(range.start, range.end)?;
+    let original = LogicalParagraph::new(p);
+    if patch.changes_character_metrics() {
+        original.text_spans(range.start, range.end)?;
+    } else {
+        original.check_range(range.start, range.end)?;
+    }
     if range.start == range.end { return Err(DltError::invalid("set_text_style_range needs a non-empty range")); }
     for id in [split_at(p, range.end)?, split_at(p, range.start)?].into_iter().flatten() { changed.add(&id); }
     let lp = LogicalParagraph::new(p);
     let runs: BTreeSet<usize> = lp.all_spans(range.start, range.end)?.into_iter().map(|s| s.run).collect();
     for index in runs {
-        patch.apply(&mut p.runs[index].style);
-        changed.add(&p.runs[index].id.clone());
+        let run = &mut p.runs[index];
+        patch.apply(&mut run.style);
+        let metrics = crate::character_spacing::range_metrics(patch, run.style.font_size)?;
+        if let Some(percent) = metrics.spacing {
+            let values = [percent; 7];
+            run.style.letter_spacing = crate::character_spacing::letter_spacing(run.style.font_size, &values, &run.text);
+            run.style.shaping = crate::character_spacing::drawn_shaping(&values);
+        }
+        if let Some(percent) = metrics.ratio {
+            run.style.char_scale_x_milli = crate::character_spacing::uniform_scale([percent; 7]);
+        }
+        changed.add(&run.id);
     }
     changed.add(&range.paragraph_id);
     Ok(())
@@ -361,6 +442,12 @@ fn patch_inherited(style: &mut Style, old: &Style, new: &Style, patch: &StylePat
     }
     field!(font_family); field!(font_size); field!(color); field!(fill); field!(stroke);
     field!(stroke_width); field!(bold); field!(italic); field!(align);
+    macro_rules! decoration {
+        ($f:ident, $name:ident) => {
+            if (patch.$f.is_some() || patch.clear.contains(&StyleField::$name)) && (clear || style.$f == old.$f) { style.$f = new.$f; }
+        };
+    }
+    decoration!(underline, Underline); decoration!(strikethrough, Strikethrough); decoration!(baseline, Baseline);
     *style != before
 }
 

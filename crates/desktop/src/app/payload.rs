@@ -83,7 +83,13 @@ impl DesktopApp {
             }
             (PendingAction::ImageAsset { page_id, center }, RpcPayload::Json(value)) => self.insert_image(&page_id, value, center),
             (PendingAction::FigureImageAsset { origin, source_ref }, RpcPayload::Json(value)) => self.add_figure_image_panel(&origin, source_ref, &value),
-            (PendingAction::LintWarnings { artifact_id }, RpcPayload::Json(value)) => self.take_lint(&artifact_id, &value),
+            (PendingAction::LintWarnings { artifact_id }, RpcPayload::Json(value)) => {
+                if self.lint_request.is_some_and(|(latest, revision)| latest == ticket && self.shows_revision(&artifact_id, revision)
+                    && value["revision"].as_u64().is_none_or(|v| v == revision)) {
+                    self.lint_request = None;
+                    self.take_lint(&artifact_id, &value);
+                }
+            }
             (PendingAction::Context, RpcPayload::Json(value)) => { self.context_read(value); self.ensure_agent_revision_reads(); }
             (PendingAction::Inspect, RpcPayload::Json(value)) => { self.artifact_inspected(&value); self.ensure_agent_revision_reads(); }
             (PendingAction::LivePage, RpcPayload::Json(value)) => self.live_page_read(value),
@@ -151,6 +157,7 @@ impl DesktopApp {
                     self.hit_answered();
                 }
             }
+            // The core answers `selection.set` with the context it now holds, as `context.read` does (core `selection_set`).
             // The core answers `selection.set` with the context it now holds, as `context.read` does (core `selection_set`).
             (PendingAction::Selection, RpcPayload::Json(value)) => self.context_read(value),
             (PendingAction::InlineTextChange { session_id }, RpcPayload::Json(value)) => {
@@ -242,6 +249,27 @@ impl DesktopApp {
                 }
                 self.committed(&value);
             }
+            (PendingAction::ApplySlideTable { expected_page, expected_selection_generation }, RpcPayload::Json(value)) => {
+                self.committed(&value);
+                // PowerPoint assigns the table its own object ID. It isn't a selectable Canvas node.
+                if self.view_ref().page_index == expected_page && self.selection_generation == expected_selection_generation {
+                    if let Some(id) = value.pointer("/changed_ids/0").and_then(Value::as_str) {
+                        self.open_office_object(Some(id.to_owned()));
+                    }
+                }
+            }
+            (PendingAction::ApplyWithCaret { paragraph_id }, RpcPayload::Json(value)) => {
+                let revision = value.get("revision").and_then(Value::as_u64);
+                self.committed(&value);
+                // The commit's revision is the one the caret's selection is made on: the context does not carry it yet.
+                if let (Some(revision), Some(context)) = (revision, self.context.as_mut()) {
+                    context.revision = revision;
+                }
+                self.set_selection(designllm_contracts::Selection {
+                    node_ids: Vec::new(),
+                    text_range: Some(designllm_contracts::TextRange { paragraph_id, start: 0, end: 0 }),
+                });
+            }
             (PendingAction::ApplyWithSelectionIfUnchanged { node_ids, expected_selection, expected_page, expected_selection_generation }, RpcPayload::Json(value)) => {
                 self.committed_selecting_if_unchanged(ticket, node_ids, expected_selection, expected_page, expected_selection_generation, &value)
             }
@@ -290,13 +318,27 @@ impl DesktopApp {
                     self.refresh_office_editor(&artifact_id,revision,&value["diagnostics"]);
                 }
             }
+            (PendingAction::LeaveSaveState, RpcPayload::Json(value)) => {
+                if let Ok(state) = serde_json::from_value::<designllm_contracts::SaveState>(value) {
+                    if self.shows_revision(&state.artifact_id, state.workspace_revision) && state.target_path.is_none() && !self.file_write_pending()
+                        && !self.page_note_drafts.keys().any(|(id, _)| id == &state.artifact_id) {
+                        self.complete_file_leave(ctx);
+                    }
+                }
+            }
             (PendingAction::NativeSaveTarget { artifact_id, revision }, RpcPayload::Json(value)) => {
-                if !self.shows_revision(&artifact_id, revision) { return; }
+                if !self.shows_revision(&artifact_id, revision) {
+                    self.set_error("문서가 바뀌어 파일 저장을 취소했습니다. 다시 저장하세요".into());
+                    return;
+                }
                 let Ok(state) = serde_json::from_value::<designllm_contracts::SaveState>(value) else {
                     self.set_error("저장 위치를 확인하지 못했습니다".into());
                     return;
                 };
-                if state.artifact_id != artifact_id || state.workspace_revision != revision { return; }
+                if state.artifact_id != artifact_id || state.workspace_revision != revision {
+                    self.set_error("문서가 바뀌어 파일 저장을 취소했습니다. 다시 저장하세요".into());
+                    return;
+                }
                 if state.externally_modified {
                     self.set_error("파일이 앱 밖에서 변경됐습니다. 다른 이름으로 저장하세요".into());
                     return;
@@ -312,7 +354,7 @@ impl DesktopApp {
                     self.saved_files.insert(artifact_id.clone(), (path.to_owned(), hash.to_owned()));
                 }
                 self.save_succeeded(&request_id, &artifact_id);
-                self.refresh_active();
+                if self.active.as_ref().is_some_and(|a| a.id == artifact_id) { self.refresh_active(); }
             }
             (PendingAction::ExportDryRun, RpcPayload::Json(value)) => self.export_dry_run_read(ticket, value),
             (PendingAction::PlayDryRun { request }, RpcPayload::Json(value)) => self.play_dry_run_read(request, value),
@@ -551,6 +593,10 @@ impl DesktopApp {
                         modified_at_ms: self.active.as_ref().and_then(|summary| summary.modified_at_ms),
                         active_jobs: self.active.as_ref().map(|summary| summary.active_jobs.clone()).unwrap_or_default(),
                     });
+                    if let ArtifactBody::WebCode(doc) = &artifact.body {
+                        self.web_sources.retain(|(id, path), draft| id != &artifact.id || doc.files.get(path).is_none_or(|f| f.content != draft.text));
+                    }
+                    self.detach_stale_notes(&artifact.id, artifact.revision);
                     self.artifact = Some(artifact);
                     self.resync_edit_state();
                     if !self.protect_document_sync() { self.restore_agent_selection(); } else { self.defer_agent_edit_sync(); }
@@ -715,6 +761,9 @@ impl DesktopApp {
             // Empty space answered after the edit opened leaves the edit's selection alone too.
             Ok(None) if self.inline_text_edit.is_some() => {}
             Ok(Some(hit)) => {
+                if edit_text && !additive && self.edit_rendered_note(ctx, page_index, &hit.node_id, hit.position.as_ref().map(|p| p.paragraph_id.as_str())) {
+                    return;
+                }
                 if self.active.as_ref().is_some_and(|a|a.kind==ArtifactKind::Slides) && self.artifact.as_ref().is_some_and(|a|super::doc_tree::find_node(a,&hit.node_id).is_none()) {
                     if edit_text && !additive {self.open_office_object(Some(hit.node_id));}
                     return;

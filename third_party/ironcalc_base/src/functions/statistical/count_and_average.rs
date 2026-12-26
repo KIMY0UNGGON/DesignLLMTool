@@ -478,6 +478,18 @@ impl<'a> Model<'a> {
                 CalcResult::Number(value) => {
                     accumulate(&mut values, &mut sum, &mut count, value);
                 }
+                CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                    match self.cast_number(&value) {
+                        Some(value) => accumulate(&mut values, &mut sum, &mut count, value),
+                        None => {
+                            return CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Expected numeric value".to_string(),
+                            )
+                        }
+                    }
+                }
                 CalcResult::Range { left, right } => {
                     if left.sheet != right.sheet {
                         return CalcResult::new_error(
@@ -548,7 +560,7 @@ impl<'a> Model<'a> {
 
         if count == 0 {
             return CalcResult::new_error(
-                Error::DIV,
+                Error::NUM,
                 cell,
                 "AVEDEV with no numeric data".to_string(),
             );
@@ -611,7 +623,7 @@ impl<'a> Model<'a> {
 
         if values.is_empty() {
             return CalcResult::Error {
-                error: Error::DIV,
+                error: Error::NA,
                 origin: cell,
                 message: "Division by Zero".to_string(),
             };
@@ -848,9 +860,9 @@ impl<'a> Model<'a> {
                 Ok(v) => v,
                 Err(e) => {
                     return CalcResult::Error {
-                        error: Error::VALUE,
+                        error: e,
                         origin: cell,
-                        message: format!("Unsupported array argument: {}", e),
+                        message: "Error in array".to_string(),
                     }
                 }
             },
@@ -907,8 +919,9 @@ impl<'a> Model<'a> {
                 }
             }
         };
-        let k = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.trunc(),
+        let k = match self.get_number(&args[1], cell) {
+            Ok(f) if f >= 1.0 => f.ceil(),
+            Ok(f) => f,
             Err(s) => return s,
         };
         if k < 1.0 {
@@ -948,9 +961,9 @@ impl<'a> Model<'a> {
                 Ok(v) => v,
                 Err(e) => {
                     return CalcResult::Error {
-                        error: Error::VALUE,
+                        error: e,
                         origin: cell,
-                        message: format!("Unsupported array argument: {}", e),
+                        message: "Error in array".to_string(),
                     }
                 }
             },
@@ -1008,7 +1021,7 @@ impl<'a> Model<'a> {
             }
         };
 
-        let k = match self.get_number_no_bools(&args[1], cell) {
+        let k = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(s) => return s,
         };

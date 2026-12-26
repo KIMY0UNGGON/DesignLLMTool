@@ -17,25 +17,25 @@ impl<'a> Model<'a> {
         }
 
         // sample_s (number of successes in the sample)
-        let sample_s = match self.get_number_no_bools(&args[0], cell) {
+        let sample_s = match self.get_number(&args[0], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
         // number_sample (sample size)
-        let number_sample = match self.get_number_no_bools(&args[1], cell) {
+        let number_sample = match self.get_number(&args[1], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
         // population_s (number of successes in the population)
-        let population_s = match self.get_number_no_bools(&args[2], cell) {
+        let population_s = match self.get_number(&args[2], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
 
         // number_pop (population size)
-        let number_pop = match self.get_number_no_bools(&args[3], cell) {
+        let number_pop = match self.get_number(&args[3], cell) {
             Ok(f) => f.trunc(),
             Err(e) => return e,
         };
@@ -45,38 +45,22 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        if sample_s < 0.0 || sample_s > f64::min(number_sample, population_s) {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Invalid parameters for HYPGEOM.DIST".to_string(),
-            };
+        if sample_s < 0.0
+            || number_sample < 0.0
+            || population_s < 0.0
+            || number_pop <= 0.0
+            || number_sample > number_pop
+            || population_s > number_pop
+        {
+            return CalcResult::new_error(Error::NUM, cell, "Invalid population or sample".into());
         }
-
-        if sample_s < f64::max(0.0, number_sample + population_s - number_pop) {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Invalid parameters for HYPGEOM.DIST".to_string(),
-            };
+        // Outside the support, the mass is zero and the CDF saturates.
+        if sample_s < number_sample + population_s - number_pop {
+            return CalcResult::Number(0.0);
         }
-
-        if number_sample <= 0.0 || number_sample > number_pop {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Invalid parameters for HYPGEOM.DIST".to_string(),
-            };
+        if sample_s > number_sample.min(population_s) {
+            return CalcResult::Number(if cumulative { 1.0 } else { 0.0 });
         }
-
-        if population_s <= 0.0 || population_s > number_pop {
-            return CalcResult::Error {
-                error: Error::NUM,
-                origin: cell,
-                message: "Invalid parameters for HYPGEOM.DIST".to_string(),
-            };
-        }
-
         let n_pop = number_pop as u64;
         let k_pop = population_s as u64;
         let n_sample = number_sample as u64;

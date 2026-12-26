@@ -113,7 +113,7 @@ impl<'a> Model<'a> {
         };
 
         // number_s2 (upper, optional)
-        let number_s2 = if args.len() == 4 {
+        let number_s2 = if args.len() == 4 && !matches!(args[3], Node::EmptyArgKind) {
             match self.get_number(&args[3], cell) {
                 Ok(f) => f.trunc(),
                 Err(e) => return e,
@@ -204,7 +204,7 @@ impl<'a> Model<'a> {
 
         if trials < 0.0
             || trials > u64::MAX as f64
-            || p.is_nan()
+            || p <= 0.0
             || !(0.0..1.0).contains(&p)
             || alpha.is_nan()
             || alpha <= 0.0

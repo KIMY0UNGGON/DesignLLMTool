@@ -290,8 +290,7 @@ fn enter_before_a_tab_or_a_line_break_moves_it_to_the_new_paragraph() {
 
 /// Enter in a table cell (record 412; before, adding a paragraph to a cell was refused): `가나|다라` in the first cell gives
 /// `가나` and `다라` in that cell; the other cell is as it was.
-#[test]
-fn enter_in_a_table_cell_adds_a_paragraph_to_the_cell() {
+fn two_cells() -> Vec<u8> {
     use designllm_contracts::{ParagraphFormat, Style, Table, TableCell, TextRun};
     let blank = blank_package(A4_WIDTH_HU, A4_HEIGHT_HU, DEFAULT_MARGINS_HU).expect("blank");
     let cell = |text: &str| TableCell {
@@ -309,7 +308,39 @@ fn enter_in_a_table_cell_adds_a_paragraph_to_the_cell() {
         row_span: 1,
     };
     let table = Table { id: designllm_contracts::new_id(), column_widths: vec![1_500_000; 2], rows: vec![vec![cell("가나다라"), cell("끝")]], style: Style::default() };
-    let source = save(&blank, |doc| vec![Operation::InsertFlowBlock { section_id: doc.sections[0].id.clone(), index: 1, block: FlowBlock::Table(table) }]).expect("a table");
+    save(&blank, |doc| vec![Operation::InsertFlowBlock { section_id: doc.sections[0].id.clone(), index: 1, block: FlowBlock::Table(table) }]).expect("a table")
+}
+
+#[test]
+fn cell_start_enter_then_backspace_replaces_only_the_first_paragraph() {
+    let source = two_cells();
+    let first = |doc: &FlowDocument| {
+        let FlowBlock::Table(t) = &doc.sections[0].blocks[1] else { panic!("table") };
+        let FlowBlock::Paragraph(p) = &t.rows[0][0].blocks[0] else { panic!("paragraph") };
+        p.id.clone()
+    };
+    let saved = save(&source, |doc| {
+        let paragraph_id = first(doc);
+        let next_id = designllm_contracts::new_id();
+        vec![
+            Operation::SplitParagraph { paragraph_id: paragraph_id.clone(), offset: 0, new_paragraph_id: next_id.clone() },
+            Operation::MergeParagraphs { paragraph_id, next_id },
+        ]
+    }).expect("Enter then Backspace");
+    if let Ok(dir) = std::env::var("DLT_JOIN_DUMP") {
+        std::fs::write(std::path::Path::new(&dir).join("cell_start.hwpx"), &saved).unwrap();
+    }
+    let (_, loaded) = doc::load_bytes(&saved, &NoAssets).unwrap();
+    let FlowBlock::Table(t) = &loaded.flow.sections[0].blocks[1] else { panic!("table") };
+    for (cell, text) in t.rows[0].iter().zip(["가나다라", "끝"]) {
+        let [FlowBlock::Paragraph(p)] = cell.blocks.as_slice() else { panic!("one paragraph") };
+        assert_eq!(texts(std::slice::from_ref(p)), [text]);
+    }
+}
+
+#[test]
+fn enter_in_a_table_cell_adds_a_paragraph_to_the_cell() {
+    let source = two_cells();
     let cells = |bytes: &[u8]| -> Vec<Vec<String>> {
         let (_, loaded) = doc::load_bytes(bytes, &NoAssets).expect("reads");
         let table = loaded.flow.sections[0].blocks.iter().find_map(|b| match b { FlowBlock::Table(t) => Some(t.clone()), _ => None }).expect("the table");

@@ -2,9 +2,9 @@ use chrono::{Datelike, Months, NaiveDate};
 
 use crate::{
     calc_result::CalcResult,
-    constants::EXCEL_DATE_BASE,
+    constants::MAXIMUM_DATE_SERIAL_NUMBER,
     expressions::{parser::Node, token::Error, types::CellReferenceIndex},
-    formatter::dates::from_excel_date,
+    formatter::dates::{convert_to_serial_number, excel_serial_to_ymd, from_excel_date},
     model::Model,
 };
 
@@ -13,7 +13,7 @@ use crate::{
 // ============================================================
 
 fn naivedate_to_serial(d: NaiveDate) -> i64 {
-    (d.num_days_from_ce() - EXCEL_DATE_BASE) as i64
+    i64::from(convert_to_serial_number(d))
 }
 
 fn last_day_of_feb(year: i32) -> u32 {
@@ -125,10 +125,15 @@ fn change_month(date: NaiveDate, num_months: i32, return_last: bool) -> Result<N
 // date (<= settlement) and the next coupon date (> settlement). Port of
 // `findPcdNcd`/`findCouponDates` from ExcelFinancialFunctions, including the
 // end-of-month rule anchored on the maturity date.
-fn find_pcd_ncd(settlement: i64, maturity: i64, frequency: u32) -> Result<(i64, i64), String> {
+fn find_pcd_ncd(
+    settlement: i64,
+    maturity: i64,
+    frequency: u32,
+    preserve_end: bool,
+) -> Result<(i64, i64), String> {
     let months_per = (12 / frequency) as i32;
     let mat = from_excel_date(maturity)?;
-    let return_last = is_last_day_of_month(mat);
+    let return_last = preserve_end && is_last_day_of_month(mat);
 
     let mut front = mat;
     let mut trailing = mat;
@@ -141,18 +146,22 @@ fn find_pcd_ncd(settlement: i64, maturity: i64, frequency: u32) -> Result<(i64, 
 
 // Latest coupon date that is <= settlement, anchored by maturity & frequency.
 fn prev_coupon_date(settlement: i64, maturity: i64, frequency: u32) -> Result<i64, String> {
-    Ok(find_pcd_ncd(settlement, maturity, frequency)?.0)
+    Ok(find_pcd_ncd(settlement, maturity, frequency, true)?.0)
 }
 
 // Earliest coupon date strictly after settlement.
 fn next_coupon_date(settlement: i64, maturity: i64, frequency: u32) -> Result<i64, String> {
-    Ok(find_pcd_ncd(settlement, maturity, frequency)?.1)
+    Ok(find_pcd_ncd(settlement, maturity, frequency, true)?.1)
 }
 
 // Number of coupon payments strictly after settlement up to and including maturity.
 fn coupon_count(settlement: i64, maturity: i64, frequency: u32) -> Result<u32, String> {
     let months_per = 12 / frequency as i32;
-    let next = from_excel_date(next_coupon_date(settlement, maturity, frequency)?)?;
+    let (prev, next) = find_pcd_ncd(settlement, maturity, frequency, true)?;
+    if prev <= 0 {
+        return Err("Coupon precedes the date system".into());
+    }
+    let next = from_excel_date(next)?;
     let mat = from_excel_date(maturity)?;
 
     let next_months = next.year() * 12 + next.month() as i32;
@@ -190,9 +199,21 @@ fn coupon_days_a(
     frequency: u32,
     basis: u32,
 ) -> Result<f64, String> {
-    let prev = from_excel_date(prev_coupon_date(settlement, maturity, frequency)?)?;
-    let set = from_excel_date(settlement)?;
-    Ok(basis_days(prev, set, basis))
+    let prev = prev_coupon_date(settlement, maturity, frequency)?;
+    if (1..=3).contains(&basis) {
+        return Ok((settlement - prev.max(0)) as f64);
+    }
+    if prev <= 0 {
+        let (year, month, day) = excel_serial_to_ymd(settlement).ok_or("Invalid settlement")?;
+        return Ok(((year - 1900) * 360
+            + (month as i32 - 1) * 30
+            + if basis == 4 { day.min(30) } else { day } as i32) as f64);
+    }
+    let start = from_excel_date(prev)?;
+    if settlement == 60 {
+        return Ok(basis_days(start, from_excel_date(61)?, basis) - 2.0);
+    }
+    Ok(basis_days(start, from_excel_date(settlement)?, basis))
 }
 
 // ============================================================
@@ -279,6 +300,36 @@ fn compute_yield_from_price(
     frequency: u32,
     basis: u32,
 ) -> Result<f64, String> {
+    // For the final coupon Excel computes YIELD directly. In particular its
+    // remaining days need not equal coupon period days minus accrued days at
+    // February month-end under 30/360.
+    if coupon_count(settlement, maturity, frequency)? == 1 {
+        let previous = prev_coupon_date(settlement, maturity, frequency)?;
+        let (period, accrued, remaining) = if (1..=3).contains(&basis) {
+            (
+                (maturity - previous) as f64,
+                (settlement - previous) as f64,
+                (maturity - settlement) as f64,
+            )
+        } else {
+            let start = from_excel_date(settlement)?;
+            let end = from_excel_date(maturity)?;
+            (
+                360.0 / frequency as f64,
+                coupon_days_a(settlement, maturity, frequency, basis)?,
+                basis_days(start, end, basis),
+            )
+        };
+        let coupon = 100.0 * rate / frequency as f64;
+        if remaining > 0.0 {
+            return Ok(
+                ((redemption + coupon) / (target + coupon * accrued / period) - 1.0)
+                    * frequency as f64
+                    * period
+                    / remaining,
+            );
+        }
+    }
     let obj = |y: f64| -> Option<f64> {
         compute_price(settlement, maturity, rate, y, redemption, frequency, basis)
             .ok()
@@ -621,64 +672,82 @@ fn compute_oddlprice(
 }
 
 // ============================================================
-// Generic yield solver (wraps any price function)
+// Odd-first yield solver
 // ============================================================
 
-fn solve_yield<F>(target_price: f64, rate: f64, price_fn: F) -> Result<f64, String>
-where
-    F: Fn(f64) -> Option<f64>,
-{
-    let obj = |y: f64| price_fn(y).map(|p| p - target_price);
-
-    let h = 1e-5;
-    let eps = 1e-8;
-
-    let mut y = rate;
+#[allow(clippy::too_many_arguments)]
+fn solve_odd_yield(
+    settlement: i64,
+    maturity: i64,
+    issue: i64,
+    first_coupon: i64,
+    rate: f64,
+    target_price: f64,
+    redemption: f64,
+    frequency: u32,
+    basis: u32,
+) -> Result<f64, String> {
+    let s = from_excel_date(settlement)?;
+    let m = from_excel_date(maturity)?;
+    let first = from_excel_date(first_coupon)?;
+    let f = frequency as f64;
+    let full_years = m.year() - s.year() - i32::from((m.month(), m.day()) < (s.month(), s.day()));
+    let anniversary = NaiveDate::from_ymd_opt(s.year() + full_years, s.month(), 1)
+        .and_then(|d| d.checked_add_days(chrono::Days::new(u64::from(s.day() - 1))))
+        .ok_or("invalid anniversary")?;
+    let year_days = match basis {
+        0 | 2 | 4 => 360.0,
+        1 if last_day_of_feb(m.year()) == 29 => 366.0,
+        _ => 365.0,
+    };
+    let years = full_years as f64 + basis_days(anniversary, m, basis) / year_days;
+    // Excel starts from a par-100 yield estimate, even when redemption differs.
+    let delta = target_price - 100.0;
+    let mut y =
+        (years * rate * 100.0 - delta) / (years * 100.0 + delta * years / 2.0 + delta / 4.0);
+    let e = coupon_days_e(settlement, first_coupon, frequency, basis)?;
+    let offset = basis_days(s, first, basis) / e;
+    let n = coupon_count(settlement, maturity, frequency)?;
+    let coupon = 100.0 * rate / f;
     for _ in 0..100 {
-        let fv = match obj(y) {
-            Some(v) if v.is_finite() => v,
-            _ => break,
-        };
-        let fp = match (obj(y + h), obj(y - h)) {
-            (Some(a), Some(b)) => (a - b) / (2.0 * h),
-            _ => break,
-        };
-        if !fp.is_finite() || fp.abs() < 1e-15 {
-            break;
+        let base = 1.0 + y / f;
+        if !base.is_finite() || base <= 0.0 {
+            return Err("yield solver: invalid step".to_string());
         }
-        let yn = y - fv / fp;
-        if yn <= -1.0 {
-            break;
+        let price = compute_oddfprice(
+            settlement,
+            maturity,
+            issue,
+            first_coupon,
+            rate,
+            y,
+            redemption,
+            frequency,
+            basis,
+        )?;
+        // Excel uses a regular-coupon slope for this iteration, including for
+        // odd first periods; it is not the exact derivative of ODDFPRICE.
+        let mut slope = 0.0;
+        for k in 0..n {
+            let term = offset + k as f64;
+            slope -= term * coupon / (f * base.powf(term + 1.0));
         }
-        if (yn - y).abs() < eps {
-            return Ok(yn);
+        let term = offset + n as f64 - 1.0;
+        slope -= term * redemption / (f * base.powf(term + 1.0));
+        let step = (price - target_price) / slope;
+        if !step.is_finite() {
+            return Err("yield solver: invalid step".to_string());
         }
-        y = yn;
+        if step.abs() <= 1e-10 {
+            return Ok(y);
+        }
+        y -= step;
     }
-
-    // Bisection fallback
-    let (x1, x2) = (-0.9999_f64, 100.0_f64);
-    let f1 = obj(x1).ok_or("bisection failed")?;
-    let f2 = obj(x2).ok_or("bisection failed")?;
-    if f1 * f2 > 0.0 {
-        return Err("yield solver: failed to converge".to_string());
+    if y.is_finite() {
+        Ok(y)
+    } else {
+        Err("yield solver: failed to converge".to_string())
     }
-    let (mut lo, mut hi) = if f1 < 0.0 { (x1, x2) } else { (x2, x1) };
-
-    for _ in 0..200 {
-        let mid = (lo + hi) / 2.0;
-        let fm = obj(mid).ok_or("bisection failed")?;
-        if fm.abs() < eps || (hi - lo).abs() < 1e-12 {
-            return Ok(mid);
-        }
-        let f_lo = obj(lo).ok_or("bisection failed")?;
-        if f_lo * fm < 0.0 {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-    }
-    Err("yield solver: failed to converge".to_string())
 }
 
 // ============================================================
@@ -697,11 +766,11 @@ fn parse_coupon_args(
     }
     let settlement = {
         let f = model.get_number_no_bools(&args[0], cell)?;
-        f.floor() as i64
+        (f.floor() as i64).saturating_add(model.financial_date_offset())
     };
     let maturity = {
         let f = model.get_number_no_bools(&args[1], cell)?;
-        f.floor() as i64
+        (f.floor() as i64).saturating_add(model.financial_date_offset())
     };
     let frequency = {
         let f = model.get_number_no_bools(&args[2], cell)?;
@@ -710,6 +779,13 @@ fn parse_coupon_args(
     let basis = if arg_count == 4 {
         {
             let f = model.get_number_no_bools(&args[3], cell)?;
+            if f < 0.0 {
+                return Err(CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Invalid basis".into(),
+                ));
+            }
             f.floor() as u32
         }
     } else {
@@ -717,6 +793,15 @@ fn parse_coupon_args(
     };
     validate_frequency(frequency, cell)?;
     validate_basis(basis, cell)?;
+    if settlement < model.financial_date_offset()
+        || maturity > i64::from(MAXIMUM_DATE_SERIAL_NUMBER)
+    {
+        return Err(CalcResult::new_error(
+            Error::NUM,
+            cell,
+            "Coupon date out of range".into(),
+        ));
+    }
     if settlement >= maturity {
         return Err(CalcResult::new_error(
             Error::NUM,
@@ -732,18 +817,30 @@ fn parse_coupon_args(
 // ============================================================
 
 impl<'a> Model<'a> {
+    fn bond_date(&mut self, arg: &Node, cell: CellReferenceIndex) -> Result<i64, CalcResult> {
+        let value = self.get_number_no_bools(arg, cell)?;
+        if value < 0.0 || (value == 0.0 && self.financial_date_offset() == 0) {
+            return Err(CalcResult::new_error(
+                Error::NUM,
+                cell,
+                "Invalid bond date".into(),
+            ));
+        }
+        Ok((value.floor() as i64).saturating_add(self.financial_date_offset()))
+    }
+
     // DURATION(settlement, maturity, coupon, yld, frequency, [basis])
     pub(crate) fn fn_duration(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let arg_count = args.len();
         if !(5..=6).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[2], cell) {
@@ -755,12 +852,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 6 {
             match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -839,7 +950,14 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[4], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         match self.fn_duration(args, cell) {
@@ -854,12 +972,12 @@ impl<'a> Model<'a> {
         if !(6..=7).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[2], cell) {
@@ -875,12 +993,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[5], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 7 {
             match self.get_number_no_bools(&args[6], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -922,12 +1054,12 @@ impl<'a> Model<'a> {
         if !(6..=7).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[2], cell) {
@@ -943,12 +1075,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[5], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 7 {
             match self.get_number_no_bools(&args[6], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -989,20 +1135,20 @@ impl<'a> Model<'a> {
         if !(8..=9).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let issue = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
+        let issue = match self.bond_date(&args[2], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let first_coupon = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f.floor() as i64,
+        let first_coupon = match self.bond_date(&args[3], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[4], cell) {
@@ -1018,12 +1164,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[7], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 9 {
             match self.get_number_no_bools(&args[8], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -1036,7 +1196,12 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if issue >= first_coupon || first_coupon > maturity || settlement >= maturity {
+        if issue >= settlement
+            || settlement >= first_coupon
+            || first_coupon >= maturity
+            || !prev_coupon_date(first_coupon, maturity, frequency).is_ok_and(|n| n == first_coupon)
+            || prev_coupon_date(issue, first_coupon, frequency).is_ok_and(|n| n < 0)
+        {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || yld < 0.0 || redemption <= 0.0 {
@@ -1069,20 +1234,20 @@ impl<'a> Model<'a> {
         if !(8..=9).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let issue = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
+        let issue = match self.bond_date(&args[2], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let first_coupon = match self.get_number_no_bools(&args[3], cell) {
-            Ok(f) => f.floor() as i64,
+        let first_coupon = match self.bond_date(&args[3], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[4], cell) {
@@ -1098,12 +1263,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[7], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 9 {
             match self.get_number_no_bools(&args[8], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -1116,7 +1295,12 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if issue >= first_coupon || first_coupon > maturity || settlement >= maturity {
+        if issue >= settlement
+            || settlement >= first_coupon
+            || first_coupon >= maturity
+            || !prev_coupon_date(first_coupon, maturity, frequency).is_ok_and(|n| n == first_coupon)
+            || prev_coupon_date(issue, first_coupon, frequency).is_ok_and(|n| n < 0)
+        {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || pr <= 0.0 || redemption <= 0.0 {
@@ -1127,22 +1311,17 @@ impl<'a> Model<'a> {
             );
         }
 
-        let price_fn = |yld: f64| {
-            compute_oddfprice(
-                settlement,
-                maturity,
-                issue,
-                first_coupon,
-                rate,
-                yld,
-                redemption,
-                frequency,
-                basis,
-            )
-            .ok()
-        };
-
-        match solve_yield(pr, rate, price_fn) {
+        match solve_odd_yield(
+            settlement,
+            maturity,
+            issue,
+            first_coupon,
+            rate,
+            pr,
+            redemption,
+            frequency,
+            basis,
+        ) {
             Ok(y) => CalcResult::Number(y),
             Err(e) => map_date_err(e, cell),
         }
@@ -1154,16 +1333,16 @@ impl<'a> Model<'a> {
         if !(7..=8).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let last_interest = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
+        let last_interest = match self.bond_date(&args[2], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[3], cell) {
@@ -1179,12 +1358,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[6], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 8 {
             match self.get_number_no_bools(&args[7], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -1197,7 +1390,10 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if last_interest >= maturity || settlement >= maturity {
+        if last_interest >= settlement
+            || settlement >= maturity
+            || prev_coupon_date(last_interest, maturity, frequency).is_ok_and(|n| n <= 0)
+        {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || yld < 0.0 || redemption <= 0.0 {
@@ -1229,16 +1425,16 @@ impl<'a> Model<'a> {
         if !(7..=8).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.floor() as i64,
+        let settlement = match self.bond_date(&args[0], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f.floor() as i64,
+        let maturity = match self.bond_date(&args[1], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
-        let last_interest = match self.get_number_no_bools(&args[2], cell) {
-            Ok(f) => f.floor() as i64,
+        let last_interest = match self.bond_date(&args[2], cell) {
+            Ok(date) => date,
             Err(e) => return e,
         };
         let rate = match self.get_number_no_bools(&args[3], cell) {
@@ -1254,12 +1450,26 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let frequency = match self.get_number_no_bools(&args[6], cell) {
-            Ok(f) => f.floor() as u32,
+            Ok(f) if f >= 0.0 => f.floor() as u32,
+            Ok(_) => {
+                return CalcResult::new_error(
+                    Error::NUM,
+                    cell,
+                    "Negative basis or frequency".into(),
+                )
+            }
             Err(e) => return e,
         };
         let basis = if arg_count == 8 {
             match self.get_number_no_bools(&args[7], cell) {
-                Ok(f) => f.floor() as u32,
+                Ok(f) if f >= 0.0 => f.floor() as u32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        "Negative basis or frequency".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -1272,7 +1482,10 @@ impl<'a> Model<'a> {
         if let Err(e) = validate_basis(basis, cell) {
             return e;
         }
-        if last_interest >= maturity || settlement >= maturity {
+        if last_interest >= settlement
+            || settlement >= maturity
+            || prev_coupon_date(last_interest, maturity, frequency).is_ok_and(|n| n <= 0)
+        {
             return CalcResult::new_error(Error::NUM, cell, "invalid date ordering".to_string());
         }
         if rate < 0.0 || pr <= 0.0 || redemption <= 0.0 {
@@ -1319,6 +1532,15 @@ impl<'a> Model<'a> {
             Ok(v) => v,
             Err(e) => return e,
         };
+        if basis == 1 {
+            // Anchor the period on the clipped next coupon, which may itself be a month end.
+            return match find_pcd_ncd(settlement, maturity, frequency, false)
+                .and_then(|(_, next)| find_pcd_ncd(settlement, next, frequency, true))
+            {
+                Ok((prev, next)) => CalcResult::Number((next - prev) as f64),
+                Err(e) => map_date_err(e, cell),
+            };
+        }
         match coupon_days_e(settlement, maturity, frequency, basis) {
             Ok(v) => CalcResult::Number(v),
             Err(e) => map_date_err(e, cell),
@@ -1353,6 +1575,24 @@ impl<'a> Model<'a> {
                 Ok(v) => v,
                 Err(e) => return map_date_err(e, cell),
             };
+            if prev <= 0 || settlement == 60 {
+                let total = if prev <= 0 {
+                    let day = if next_date.month() == 2 && is_last_day_of_month(next_date) {
+                        30
+                    } else {
+                        next_date.day().min(30)
+                    };
+                    ((next_date.year() - 1900) * 360
+                        + (next_date.month() as i32 - 1) * 30
+                        + day as i32) as f64
+                } else {
+                    days_30_360_us_both(set_date, next_date)
+                };
+                return match coupon_days_a(settlement, maturity, frequency, basis) {
+                    Ok(used) => CalcResult::Number(total - used),
+                    Err(e) => map_date_err(e, cell),
+                };
+            }
             let prev_date = match from_excel_date(prev) {
                 Ok(d) => d,
                 Err(e) => return map_date_err(e, cell),
@@ -1360,6 +1600,9 @@ impl<'a> Model<'a> {
             let total = days_30_360_us_both(prev_date, next_date);
             let to_settlement = days_30_360_us(prev_date, set_date);
             return CalcResult::Number(total - to_settlement);
+        }
+        if (1..=3).contains(&basis) {
+            return CalcResult::Number((next - settlement) as f64);
         }
         CalcResult::Number(basis_days(set_date, next_date, basis))
     }
@@ -1372,7 +1615,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         match next_coupon_date(settlement, maturity, frequency) {
-            Ok(serial) => CalcResult::Number(serial as f64),
+            Ok(serial) => CalcResult::Number((serial.max(0) - self.financial_date_offset()) as f64),
             Err(e) => map_date_err(e, cell),
         }
     }
@@ -1398,8 +1641,82 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         match prev_coupon_date(settlement, maturity, frequency) {
-            Ok(serial) => CalcResult::Number(serial as f64),
+            Ok(serial) => CalcResult::Number((serial.max(0) - self.financial_date_offset()) as f64),
             Err(e) => map_date_err(e, cell),
+        }
+    }
+}
+
+#[cfg(test)]
+mod odd_first_yield_solver_tests {
+    use super::solve_odd_yield;
+
+    #[test]
+    fn measured_matrix_probe() {
+        use crate::{cell::CellValue, test::util::new_empty_model};
+        let data: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/office/excel-financial-iteration-probe.json"
+        )))
+        .unwrap();
+        let cases = data["cases"].as_array().unwrap();
+        let mut model = new_empty_model();
+        let selected: Vec<_> = cases
+            .iter()
+            .filter(|v| v["formula"].as_str().unwrap().starts_with("=ODDFYIELD("))
+            .collect();
+        for (index, case) in selected.iter().enumerate() {
+            model._set(
+                &format!("A{}", index + 1),
+                case["formula"].as_str().unwrap(),
+            );
+        }
+        model.evaluate();
+        let mut failures = std::collections::BTreeSet::new();
+        for (index, case) in selected.iter().enumerate() {
+            let want = &case["value2"];
+            let got = model
+                .get_cell_value_by_index(0, (index + 1) as i32, 1)
+                .unwrap();
+            let equal = if let Some(code) = want.as_i64() {
+                let expected = data["error_codes"][code.to_string()]
+                    .as_str()
+                    .expect("measured Excel error code");
+                model._get_text(&format!("A{}", index + 1)) == expected
+            } else if let CellValue::Number(value) = got {
+                (value - want.as_f64().unwrap()).abs()
+                    <= 1e-10 * value.abs().max(want.as_f64().unwrap().abs()).max(1.0)
+            } else {
+                false
+            };
+            if !equal {
+                failures.insert(case["formula"].as_str().unwrap().to_owned());
+            }
+        }
+        let known: std::collections::BTreeSet<String> = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/office/excel-financial-iteration-known.txt"
+        ))
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(failures, known, "measured ODDFYIELD differences changed");
+    }
+
+    #[test]
+    fn high_price_bonds_need_a_solver_that_handles_both_yield_signs() {
+        // Excel 16.0.10417, measured with financial_iteration_probe.py.
+        for (rate, price, expected) in [
+            (0.0, 500.0, -0.4488053051475789),
+            (1.0, 300.0, 0.16493072000713843),
+        ] {
+            let actual =
+                solve_odd_yield(45474, 46630, 45444, 45535, rate, price, 100.0, 2, 0).unwrap();
+            assert!(
+                (actual - expected).abs() <= 1e-10,
+                "rate={rate}, price={price}, actual={actual}, Excel={expected}"
+            );
         }
     }
 }

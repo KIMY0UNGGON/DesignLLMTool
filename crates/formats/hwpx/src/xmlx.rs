@@ -377,7 +377,7 @@ pub fn render_part(xml: &Xml<'_>, ov: &Overrides) -> Result<Vec<u8>, String> {
         let mut buffer = Vec::new();
         let mut r = Renderer { xml, ov, dirty: &dirty, out: &mut buffer };
         r.render(root)?;
-        splices.push(designllm_package::xml::Splice { range: xml.span(root).0..xml.span(root).1, replacement: buffer });
+        splices.push(designllm_package::xml::Splice { range: xml.span(root).0..xml.span(root).1, replacement: with_document_prefixes(root, buffer) });
     } else {
         for child in root.children() {
             let Some(key) = xml.key(child) else { continue };
@@ -388,11 +388,30 @@ pub fn render_part(xml: &Xml<'_>, ov: &Overrides) -> Result<Vec<u8>, String> {
             let mut r = Renderer { xml, ov, dirty: &dirty, out: &mut buffer };
             r.render(child)?;
             let (start, end) = xml.span(child);
-            splices.push(designllm_package::xml::Splice { range: start..end, replacement: buffer });
+            splices.push(designllm_package::xml::Splice { range: start..end, replacement: with_document_prefixes(root, buffer) });
         }
     }
     designllm_package::xml::apply_checked(source, splices)
         .map_err(|e| format!("rendered part is not well-formed: {}", e.message))
+}
+
+/// New elements are written with the prefixes Hangul uses. A document made by another program can bind other prefixes
+/// to the same namespaces (`ns2:p`), so the tags of new elements take the prefix that the root element declares.
+/// A prefix that the document already binds is never renamed.
+pub(crate) fn with_document_prefixes(root: Node<'_, '_>, rendered: Vec<u8>) -> Vec<u8> {
+    let mut text = match String::from_utf8(rendered) {
+        Ok(text) => text,
+        Err(e) => return e.into_bytes(),
+    };
+    for (written, namespace) in [("hp", NS_HP), ("hc", NS_HC), ("hh", NS_HH), ("hs", NS_HS), ("opf", NS_OPF)] {
+        if root.lookup_namespace_uri(Some(written)).is_some() {
+            continue;
+        }
+        let Some(own) = root.namespaces().find(|n| n.uri() == namespace) else { continue };
+        let own = own.name().map(|name| format!("{name}:")).unwrap_or_default();
+        text = text.replace(&format!("<{written}:"), &format!("<{own}")).replace(&format!("</{written}:"), &format!("</{own}"));
+    }
+    text.into_bytes()
 }
 
 /// Renders one element (by anchor) with overrides, without any surrounding document bytes.
@@ -717,5 +736,24 @@ mod tests {
         let out = String::from_utf8(render_part(&xml, &ov).expect("render")).expect("utf8");
         assert!(out.contains("</hp:p><hp:p id=\"9\"/><hp:p id=\"0\">"), "{out}");
         assert!(out.ends_with("<!--A--></hs:sec>"), "{out}");
+    }
+
+    /// Another program can bind its own prefixes to the Hangul namespaces. Inserted elements follow them.
+    #[test]
+    fn new_elements_take_the_prefixes_of_the_document() {
+        let new = r#"<hp:p id="1"><hp:run charPrIDRef="0"><hp:t>&lt;hp:t&gt;</hp:t></hp:run></hp:p>"#;
+        for (declared, open, close) in [("xmlns:ns2", "<ns2:", "</ns2:"), ("xmlns", "<", "</")] {
+            let root = if declared == "xmlns" { "sec" } else { "ns2:sec" };
+            let src = format!("<{root} {declared}=\"{NS_HP}\">{open}p id=\"0\"/></{root}>");
+            let xml = Xml::parse(&src).expect("source");
+            let first = xml.doc.root_element().first_element_child().expect("paragraph");
+            let mut ov = Overrides::default();
+            ov.after.entry(xml.key(first).expect("key").to_string()).or_default().push(new.as_bytes().to_vec());
+            let out = String::from_utf8(render_part(&xml, &ov).expect("render")).expect("utf-8");
+            let expected = new.replace("</hp:", close).replace("<hp:", open);
+            assert_eq!(out, src.replacen("/>", &format!("/>{expected}"), 1));
+            let doc = Document::parse(&out).expect("parse");
+            assert_eq!(doc.root_element().children().filter(|n| n.has_tag_name((NS_HP, "p"))).count(), 2);
+        }
     }
 }

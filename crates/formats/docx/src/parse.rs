@@ -1111,20 +1111,23 @@ fn is_tracked_marker(node: Node<'_, '_>) -> bool {
         || (is_w(node, "r") && node.descendants().any(|n| is_w(n, "commentReference")))
 }
 
-fn is_plain_run(run: Node<'_, '_>) -> bool {
-    for (index, child) in elements(run).into_iter().enumerate() {
+pub(crate) fn is_plain_run(run: Node<'_, '_>) -> bool {
+    // Hangul 11 writes leading tabs before rPr. Keep them as tabs when the text is laid out.
+    let mut allow_props = true;
+    for child in elements(run) {
         if is_w(child, "rPr") {
-            if index != 0 {
+            if !allow_props {
                 return false;
             }
         } else if is_w(child, "t") {
             if child.children().any(|c| c.is_element()) {
                 return false;
             }
-        } else if is_w(child, "tab") || is_w(child, "cr") || is_w(child, "lastRenderedPageBreak") {
+        } else if is_w(child, "tab") {
+            continue;
+        } else if is_w(child, "cr") || is_w(child, "lastRenderedPageBreak") {
             // `w:lastRenderedPageBreak` only records where Word last broke the page (Word writes it into most saved
             // multi-page documents); it has no text and no layout effect, so the run stays plain text.
-            continue;
         } else if is_w(child, "br") {
             match w_attr(child, "type") {
                 None | Some("textWrapping") | Some("page") => {}
@@ -1133,6 +1136,7 @@ fn is_plain_run(run: Node<'_, '_>) -> bool {
         } else {
             return false;
         }
+        allow_props = false;
     }
     true
 }
@@ -1297,7 +1301,7 @@ pub(crate) fn is_field_run(run: Node<'_, '_>) -> bool {
     rpr_first && (one_char || code)
 }
 
-fn plain_run_text(run: Node<'_, '_>) -> String {
+pub(crate) fn plain_run_text(run: Node<'_, '_>) -> String {
     let mut out = String::new();
     for child in elements(run) {
         if is_w(child, "t") {
@@ -2012,12 +2016,7 @@ impl<'a> Parser<'a> {
         if self.part_mode {
             // Its `w:autoSpaceDE` and `w:autoSpaceDN` (the body's are `engine::east_asian_spacing`'s, word-story-props-model.md §2.3).
             let (letters, digits) = self.styles.para_east_asian_spacing(pstyle.as_deref(), &direct_pp);
-            for run in &mut runs {
-                if let Some(shaping) = run.style.shaping.as_mut() {
-                    shaping.east_asian_letter_spacing &= letters;
-                    shaping.east_asian_digit_spacing &= digits;
-                }
-            }
+            crate::engine::set_auto_spacing(&mut runs, letters, digits);
             self.part_breaks.paragraphs.insert(para_id.clone(), self.styles.para_word_breaks(pstyle.as_deref(), &direct_pp));
             if self.styles.para_distribute(pstyle.as_deref(), &direct_pp) {
                 self.part_breaks.distributed.insert(para_id.clone());
@@ -2319,7 +2318,8 @@ fn table_shape<'n, 'i>(tbl: Node<'n, 'i>) -> Result<TableShape<'n, 'i>, String> 
     let mut grid = Vec::new();
     match elements(tbl).into_iter().find(|n| is_w(*n, "tblGrid")) {
         Some(grid_node) => {
-            for col in elements(grid_node) {
+            // The former grid of a tracked change (Word writes it beside changes of cells) is no column.
+            for col in elements(grid_node).into_iter().filter(|n| !is_w(*n, "tblGridChange")) {
                 if !is_w(col, "gridCol") {
                     return Err("unexpected child of w:tblGrid".into());
                 }
@@ -2433,7 +2433,7 @@ fn table_shape<'n, 'i>(tbl: Node<'n, 'i>) -> Result<TableShape<'n, 'i>, String> 
 
 /// Cell margins per side in EMU, from `w:tblCellMar` (the table) or `w:tcMar` (a cell). A side the element does not give is None.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct CellMargins { top: Option<i64>, pub(crate) left: Option<i64>, bottom: Option<i64>, right: Option<i64> }
+pub(crate) struct CellMargins { pub(crate) top: Option<i64>, pub(crate) left: Option<i64>, bottom: Option<i64>, right: Option<i64> }
 
 impl CellMargins {
     /// Reads the sides of a margin element; `start` and `end` are the names of the left and right sides in strict OOXML.

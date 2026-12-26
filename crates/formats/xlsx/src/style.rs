@@ -257,13 +257,15 @@ fn edge_style(styles: &[u8], border_id: usize, side: &str) -> DltResult<String> 
 /// Excel stores a literal ₩ in a number format as `"₩"`; an unquoted ₩ reads back as `!₩`.
 fn quote_won(code: &str) -> String {
     let mut out = String::with_capacity(code.len() + 2);
-    let (mut quoted, mut escaped) = (false, false);
+    let (mut quoted, mut escaped, mut bracketed) = (false, false, false);
     for ch in code.chars() {
         if escaped { escaped = false; out.push(ch); continue; }
         match ch {
             '"' => { quoted = !quoted; out.push(ch); }
             '\\' if !quoted => { escaped = true; out.push(ch); }
-            '₩' if !quoted => out.push_str("\"₩\""),
+            '[' if !quoted => { bracketed = true; out.push(ch); }
+            ']' if !quoted => { bracketed = false; out.push(ch); }
+            '₩' if !quoted && !bracketed => out.push_str("\"₩\""),
             _ => out.push(ch),
         }
     }
@@ -675,4 +677,24 @@ pub(super) fn without_borders(pkg: &mut Package, xf_index: usize) -> DltResult<u
     let index = append_record(&mut updated, &modified, "cellXfs", xf_index)?;
     pkg.set_part("xl/styles.xml", updated)?;
     Ok(index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{number_format_id, quote_won};
+
+    #[test]
+    fn won_currency_directives_are_preserved_when_saving_formats() {
+        for (input, expected) in [
+            ("[$₩-412]#,##0", "[$₩-412]#,##0"),
+            ("[Red][$₩-412]#,##0;₩0", "[Red][$₩-412]#,##0;\"₩\"0"),
+            ("\"₩\"0;\\₩0;₩0", "\"₩\"0;\\₩0;\"₩\"0"),
+            ("\"[\"₩0", "\"[\"\"₩\"0"),
+        ] {
+            assert_eq!(quote_won(input), expected);
+            let mut styles = br#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"/>"#.to_vec();
+            let id = number_format_id(&mut styles, input).unwrap();
+            assert_eq!(super::number_format_code(&styles, id).unwrap(), expected);
+        }
+    }
 }

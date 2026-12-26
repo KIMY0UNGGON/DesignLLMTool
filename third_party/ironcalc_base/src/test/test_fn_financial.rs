@@ -45,7 +45,8 @@ fn fn_arguments() {
 
     assert_eq!(model._get_text("E1"), *"#ERROR!");
     assert_eq!(model._get_text("E2"), *"#ERROR!");
-    assert_eq!(model._get_text("E3"), *"#ERROR!");
+    // Six arguments are valid for RATE; these cash flows do not converge.
+    assert_eq!(model._get_text("E3"), *"#NUM!");
 }
 
 #[test]
@@ -488,4 +489,29 @@ fn fn_npv_whole_column_sees_a_spill_beyond_the_used_area() {
     model.evaluate();
     assert_eq!(model._get_text("A1"), "10.652588311");
     assert_eq!(model.evaluation.restarts_in_last_evaluation, 0);
+}
+
+#[test]
+fn yield_final_coupon_excel_day_counts() {
+    let mut model = new_empty_model();
+    let cases = [
+        ("DATE(2024,2,29)", "DATE(2024,8,31)", 0, 0.09132934941932559),
+        ("DATE(2024,2,29)", "DATE(2024,8,31)", 1, 0.0918367346938774),
+        ("DATE(2024,3,1)", "DATE(2024,8,31)", 0, 0.09154031458126664),
+        ("DATE(2024,3,1)", "DATE(2024,8,31)", 1, 0.09204701310951205),
+        ("DATE(2024,3,1)", "DATE(2024,8,31)", 4, 0.09175372136060171),
+        ("DATE(2023,2,28)", "DATE(2023,8,31)", 4, 0.0908275398071315),
+    ];
+    for (i, (settlement, maturity, basis, expected)) in cases.iter().enumerate() {
+        model._set(
+            &format!("A{}", i + 1),
+            &format!(
+                "=ABS(YIELD({settlement},{maturity},0.05,98,100,2,{basis})-({expected}))<1E-10"
+            ),
+        );
+    }
+    model.evaluate();
+    for (i, case) in cases.iter().enumerate() {
+        assert_eq!(model._get_text(&format!("A{}", i + 1)), "TRUE", "{case:?}");
+    }
 }

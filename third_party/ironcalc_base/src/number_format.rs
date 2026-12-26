@@ -186,7 +186,7 @@ pub fn format_number_with_date_offset(value: f64, format_code: &str, locale: &st
             }
         }
     };
-    formatter::format::format_number_with_date_offset(value, format_code, locale, date_offset)
+    formatter::format::format_for_display(value, format_code, locale, date_offset)
 }
 
 #[cfg(test)]

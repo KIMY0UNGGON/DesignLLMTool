@@ -302,15 +302,26 @@ pub(crate) fn page_items(scene: &designllm_contracts::RenderScene) -> Vec<Vec<Va
 
 /// The lines of one page in reading order: text primitives on one baseline (within 1 pt) joined left to right.
 fn page_lines(primitives: &[Primitive]) -> Vec<String> {
-    let mut items: Vec<(i64, i64, String)> = primitives
-        .iter()
-        .filter_map(|p| match p {
-            Primitive::Text { origin, text, bounds, .. } => Some((origin.y, bounds.x, text.clone())),
-            _ => None,
-        })
-        .collect();
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let mut items = Vec::new();
+    for p in primitives {
+        let Primitive::Text { origin, text, bounds, shaped, .. } = p else { continue };
+        if !text.contains('\t') {
+            items.push((origin.y, bounds.x, text.as_str()));
+            continue;
+        }
+        // A tab's leader is a separate primitive between the text on either side (349).
+        let mut stop = 0;
+        for part in text.split('\t') {
+            if !part.is_empty() {
+                items.push((origin.y, origin.x + shaped.caret_x[stop], part));
+            }
+            stop += part.graphemes(true).count() + 1;
+        }
+    }
     items.sort_by_key(|(y, x, _)| (*y, *x));
-    let mut lines: Vec<(i64, Vec<(i64, String)>)> = Vec::new();
+    let mut lines: Vec<(i64, Vec<(i64, &str)>)> = Vec::new();
     for (y, x, text) in items {
         match lines.last_mut() {
             Some((ly, parts)) if (y - *ly).abs() <= EMU_PER_PT => parts.push((x, text)),
@@ -1900,6 +1911,12 @@ fn created_table_of_contents_lists_the_headings() {
     assert_eq!(before[0].0, "내용");
     assert_eq!(before[1..5].iter().map(|(t, _)| t.split('\t').next().unwrap().to_string()).collect::<Vec<_>>(), ["1장 개요", "1.1 배경", "1.1.1 세부", "2장 결론"]);
     assert!(before[1..5].iter().all(|(t, _)| t.ends_with("\t1")), "{before:?}");
+    let lines = page_lines(&product.layout(&b.artifact, &b.assets).unwrap().pages[0].primitives);
+    for (entry, _) in &before[1..5] {
+        let (title, number) = entry.split_once('\t').unwrap();
+        let line = lines.iter().find(|line| line.starts_with(title)).unwrap();
+        assert!(line.starts_with(&format!("{title} ...")) && line.ends_with(&format!("... {number}")), "{line}");
+    }
     assert_eq!(before[1..5].iter().map(|(_, s)| s.clone().unwrap_or_default()).collect::<Vec<_>>(), ["TOC1", "TOC2", "TOC3", "TOC1"]);
     assert_eq!(before[6].0, "1장 개요");
     assert!(b.doc().sections[0].blocks.iter().any(|block| matches!(block, FlowBlock::Paragraph(p) if p.id == "h1")), "the headings keep their ids");

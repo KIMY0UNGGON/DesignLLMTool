@@ -3,7 +3,7 @@
 
 use super::*;
 use egui::Color32;
-use super::widgets::{colour_split_button, font_family_combo, font_size_combo, large_button, small_button, split_button, RibbonGroup, SplitAction};
+use super::widgets::{colour_split_button, font_family_combo, font_size_combo, large_button, split_button, RibbonGroup, SplitAction};
 
 /// Every command id the Home tab draws. A control whose command is not enabled is greyed out, not left out.
 pub(super) const SLIDES_HOME_COMMANDS: &[&str] = &[
@@ -97,7 +97,7 @@ impl DesktopApp {
             _ => return,
         };
         ui.add_enabled_ui(enabled && !layouts.is_empty(), |ui| {
-            ui.menu_button(crate::i18n::tr("레이아웃"), |ui| {
+            let menu = ui.menu_button(crate::i18n::tr("레이아웃"), |ui| {
                 for layout in &layouts {
                     let selected = current.as_deref() == Some(layout.part.as_str());
                     if ui.selectable_label(selected, layout.name.as_str()).clicked() {
@@ -106,6 +106,7 @@ impl DesktopApp {
                     }
                 }
             });
+            crate::widgets::disabled_reason(&menu.response, &crate::i18n::tr("현재 사용할 수 없습니다"));
         });
     }
 
@@ -142,6 +143,7 @@ impl DesktopApp {
         let text_on = on("props.text_style");
         let paragraph_on = on("props.text_align");
         let arranging = style.is_some();
+        let siblings = self.selected_siblings().map_or(0, |(nodes, _, _)| nodes.len());
         // The width each group was drawn at last frame, so the collapse follows the text of the current language (English labels
         // are wider than Korean ones). A collapsed group keeps the width it had when it was last drawn open.
         let widths_id = egui::Id::new("slides-ribbon-widths");
@@ -190,7 +192,7 @@ impl DesktopApp {
                         // No underline or strikethrough button: the model keeps them on the runs only, so a button could not show
                         // or clear them. Bold and italic are on the shape's style, which the button reads.
                         for (key, icon, label, selected) in [("bold", "bold", "굵게", bold), ("italic", "italic", "기울임", italic)] {
-                            if small_button(ui, icon, label, selected).clicked() {
+                            if super::widgets::button(ui, icon, label, Some(selected), false).clicked() {
                                 self.text_change(text_target, "props.text_style", json!({ (key): !selected }));
                             }
                         }
@@ -210,7 +212,7 @@ impl DesktopApp {
                         ("right", "text-align-right", "오른쪽 맞춤"),
                         ("justify", "text-align-justify", "양쪽 맞춤"),
                     ] {
-                        if small_button(ui, icon, label, align == value).clicked() {
+                        if super::widgets::button(ui, icon, label, Some(align == value), false).clicked() {
                             self.text_change(text_target, "props.text_align", json!({ "align": value }));
                         }
                     }
@@ -246,12 +248,12 @@ impl DesktopApp {
                                 ("bottom", "아래쪽 맞춤"),
                             ];
                             for (edge, label) in edges {
-                                self.menu_item(ui, label, "props.align", json!({ "edge": edge }), on("props.align") && arranging);
+                                self.menu_item(ui, label, "props.align", json!({ "edge": edge }), on("props.align") && siblings >= 2);
                             }
                         });
                         ui.menu_button(crate::i18n::tr("분배"), |ui| {
-                            self.menu_item(ui, "가로 균등 분배", "props.distribute", json!({ "axis": "h" }), on("props.distribute") && arranging);
-                            self.menu_item(ui, "세로 균등 분배", "props.distribute", json!({ "axis": "v" }), on("props.distribute") && arranging);
+                            self.menu_item(ui, "가로 균등 분배", "props.distribute", json!({ "axis": "h" }), on("props.distribute") && siblings >= 3);
+                            self.menu_item(ui, "세로 균등 분배", "props.distribute", json!({ "axis": "v" }), on("props.distribute") && siblings >= 3);
                         });
                         ui.menu_button(crate::i18n::tr("회전"), |ui| {
                             self.menu_item(ui, "오른쪽으로 90도 회전", "props.rotate_right", json!({}), on("props.rotate_right") && arranging);

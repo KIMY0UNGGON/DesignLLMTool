@@ -30,13 +30,15 @@ pub(super) fn compute(sheets: &dyn Sheets, sheet: u32, args: &[String]) -> Optio
             return None;
         }
         let mut items = Vec::new();
+        let mut invalid = None;
         for text in &args[2..] {
             match sources(sheets, sheet, text, option, true)? {
                 Ok(values) => items.extend(values),
+                Err(Value::Error(e)) if e == "#VALUE!" => invalid = Some(error("#VALUE!")),
                 Err(error) => return Some(error),
             }
         }
-        Some(aggregate(function, &items, None))
+        invalid.or_else(|| Some(aggregate(function, &items, None)))
     } else {
         // Excel returns #VALUE! when the array form has no `k`.
         if args.len() == 3 {

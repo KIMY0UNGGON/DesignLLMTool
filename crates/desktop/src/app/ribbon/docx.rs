@@ -65,7 +65,7 @@ fn highlight_button(ui: &mut Ui, last: Color32) -> Option<Option<Color32>> {
     let mut result = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let main = glyph_button(ui, "ab", "텍스트 강조 색", false);
+        let main = glyph_button(ui, "ab", "텍스트 강조 색", None);
         ui.painter().line_segment([egui::pos2(main.rect.left() + 3.0, main.rect.bottom() - 2.0), egui::pos2(main.rect.right() - 3.0, main.rect.bottom() - 2.0)], egui::Stroke::new(3.0, last));
         if main.clicked() {
             result = Some(Some(last));
@@ -78,6 +78,7 @@ fn highlight_button(ui: &mut Ui, last: Color32) -> Option<Option<Color32>> {
                     for (colour, name) in row {
                         let swatch = ui.add(egui::Button::new("").fill(*colour).min_size(egui::Vec2::splat(18.0)));
                         crate::ui_record::note(ui, &crate::i18n::tr(name), &swatch);
+                        crate::widgets::accessible_name(&swatch, &crate::i18n::tr(name));
                         if swatch.on_hover_text(crate::i18n::tr(name)).clicked() {
                             result = Some(Some(*colour));
                             ui.close();
@@ -109,25 +110,26 @@ pub(super) fn step_font_size(size: f32, grow: bool) -> f32 {
 }
 
 /// The space 단락 앞에 공백 추가 and 단락 뒤에 공백 추가 put in, in points (unmeasured against Word; see the ribbon map).
-const PARAGRAPH_SPACE_PT: f64 = 12.0;
+pub(super) const PARAGRAPH_SPACE_PT: f64 = 12.0;
 
 /// A ribbon button whose icon is a text glyph (x², x₂), drawn as `widgets::icon_button` draws an icon.
-pub(super) fn glyph_button(ui: &mut Ui, glyph: &str, label: &str, selected: bool) -> egui::Response {
+pub(super) fn glyph_button(ui: &mut Ui, glyph: &str, label: &str, selected: Option<bool>) -> egui::Response {
     let p = theme::ribbon_palette(ui.ctx());
     let label = crate::i18n::tr(label);
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(24.0), egui::Sense::click());
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, theme::RADIUS_SMALL, if selected { p.accent_soft } else { p.surface_2 });
+    if selected == Some(true) || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, theme::RADIUS_SMALL, if selected == Some(true) { p.accent_soft } else { p.surface_2 });
     }
     let ink = if ui.is_enabled() { p.ink } else { p.ink_3 };
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, glyph, theme::font(theme::Type::Body), ink);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label.as_ref()));
+    crate::widgets::control_info(&response, &label, egui::accesskit::Role::Button, selected);
+    crate::widgets::focus_ring(ui, &response, &p);
     crate::ui_record::note(ui, label.as_ref(), &response);
     response.on_hover_text(label)
 }
 
 /// The colours offered in the text colour menu: the palette of the PowerPoint tab (slides.rs), then black and white.
-const PALETTE: [Color32; 10] = [
+pub(super) const PALETTE: [Color32; 10] = [
     Color32::from_rgb(0x00, 0x72, 0xB2),
     Color32::from_rgb(0xE6, 0x9F, 0x00),
     Color32::from_rgb(0x56, 0xB4, 0xE9),
@@ -141,7 +143,7 @@ const PALETTE: [Color32; 10] = [
 ];
 
 /// The line spacing menu: Word's multiples, sent as `line_spacing_percent` (percent of the natural line height).
-const LINE_SPACING: [(u32, &str); 6] = [(100, "1.0"), (115, "1.15"), (150, "1.5"), (200, "2.0"), (250, "2.5"), (300, "3.0")];
+pub(super) const LINE_SPACING: [(u32, &str); 6] = [(100, "1.0"), (115, "1.15"), (150, "1.5"), (200, "2.0"), (250, "2.5"), (300, "3.0")];
 
 /// The bullet menu: one glyph each, as the engine takes a bullet marker.
 const BULLET_STYLES: [&str; 3] = ["•", "◦", "▪"];
@@ -159,15 +161,15 @@ fn list_arg(kind: TextListKind) -> &'static str {
 }
 
 /// `#RRGGBB`, the form the text style takes.
-fn hex(color: Color32) -> String {
+pub(super) fn hex(color: Color32) -> String {
     format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
 }
 
 /// The text state the controls show. Each toggle is on only when every run of the target has it.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct TextState {
-    bold: bool,
-    italic: bool,
+    pub(super) bold: bool,
+    pub(super) italic: bool,
     underline: bool,
     strike: bool,
     superscript: bool,
@@ -262,6 +264,8 @@ pub(super) struct DocxState {
     pub(super) space_after: f64,
     pub(super) left_pt: f64,
     pub(super) right_pt: f64,
+    /// The first line's indent of the caret's paragraph, in points (negative for a hanging one).
+    pub(super) first_pt: f64,
     pub(super) align: String,
     /// The percent multiple of the caret's paragraph; `None` for an exact pitch or no paragraph.
     pub(super) line: Option<u32>,
@@ -308,6 +312,7 @@ pub(super) fn docx_state(flow: &FlowDocument, selection: Option<&TextRange>) -> 
         space_after: points(paragraph.format.space_after),
         left_pt: points(paragraph.format.left_indent),
         right_pt: points(paragraph.format.right_indent),
+        first_pt: points(paragraph.format.indent),
         align: paragraph.format.align.clone(),
         // A percent is set whenever the paragraph has proportional spacing; with no percent and no pitch it is single spacing.
         line: paragraph.format.line_spacing_percent.or_else(|| (paragraph.format.line_spacing == 0).then_some(100)),
@@ -321,10 +326,15 @@ pub(super) fn docx_state(flow: &FlowDocument, selection: Option<&TextRange>) -> 
 }
 
 /// The text command's arguments for `target`, with one more argument.
-fn target_args(target: &TextRange, key: &str, value: Value) -> Value {
+pub(super) fn target_args(target: &TextRange, key: &str, value: Value) -> Value {
     let mut args = json!({ "paragraph_id": target.paragraph_id, "start": target.start, "end": target.end });
     args[key] = value;
     args
+}
+
+/// The characters a character command acts on at `range`: the selected ones, else the word at the caret.
+pub(in crate::app) fn docx_characters(flow: &FlowDocument, range: &TextRange) -> Option<TextRange> {
+    docx_state(flow, Some(range)).target
 }
 
 /// A group in the shared ribbon layout: the fixed body and label row of `RibbonGroup`, which draws its own separator. A
@@ -339,6 +349,36 @@ pub(super) fn group(ui: &mut Ui, label: &str, collapsed: bool, contents: impl Fn
 }
 
 impl DesktopApp {
+    pub(super) fn paragraph_frame_buttons(&mut self, ui: &mut Ui, shading_on: bool, borders_on: bool, frame_target: &serde_json::Value) {
+        // Word's 음영: the main button applies the last colour, the menu picks one or 색 없음.
+        ui.add_enabled_ui(shading_on, |ui| {
+            let last_id = Id::new("docx-shading-colour");
+            let last = ui.ctx().data(|data| data.get_temp::<Option<Color32>>(last_id)).unwrap_or(None);
+            if let Some(chosen) = colour_split_button_with(ui, "fill-solid", "음영", false, last, PALETTE, true) {
+                ui.ctx().data_mut(|data| data.insert_temp(last_id, chosen));
+                let mut args = frame_target.clone();
+                args["color"] = json!(chosen.map_or_else(|| "none".to_owned(), hex));
+                self.invoke_ui("doc.shading", args);
+            }
+        });
+        // Word's 테두리 menu: each side toggles on the paragraph; on selected characters any side is Word's box.
+        ui.add_enabled_ui(borders_on, |ui| {
+            let button = widgets::icon_button(ui, "border-solid", "테두리", None);
+            egui::Popup::from_toggle_button_response(&button)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    for (sides, label) in BORDERS {
+                        if ui.button(crate::i18n::tr(label)).clicked() {
+                            let mut args = frame_target.clone();
+                            args["sides"] = json!(sides);
+                            self.invoke_ui("doc.borders", args);
+                            ui.close();
+                        }
+                    }
+                });
+        });
+    }
+
     /// The Word Home tab: 실행 취소 · 글꼴 · 단락 · 편집 (찾기, 바꾸기). The text controls act on the selected characters, or the word at the caret, and the
     /// paragraph controls on the caret's paragraph (the first one when nothing is selected).
     pub(super) fn docx_home(&mut self, ui: &mut Ui, p: &theme::Palette, available: f32, ready: bool) {
@@ -425,7 +465,7 @@ impl DesktopApp {
                             self.invoke_ui("doc.copy", json!({}));
                         }
                     });
-                    let painter = ui.add_enabled_ui(painter_on, |ui| widgets::small_button(ui, "paste-style", "서식 복사", painter_armed)).inner;
+                    let painter = ui.add_enabled_ui(painter_on, |ui| super::widgets::button(ui, "paste-style", "서식 복사", Some(painter_armed), false)).inner;
                     if painter.double_clicked() {
                         self.invoke_ui("doc.format_painter", json!({ "sticky": true }));
                     } else if painter.clicked() {
@@ -438,7 +478,7 @@ impl DesktopApp {
             ui.add_enabled_ui(text_on, |ui| {
                 ui.vertical(|ui| {
                     // The combos keep what is typed until it is applied, and start again when the shown font changes.
-                    let input = Id::new(("docx-font-input", family.as_str(), size.as_str()));
+                    let input = Id::new(("docx-font-input", self.active.as_ref().map(|a| (&a.id, a.revision)), self.selection_generation, family.as_str(), size.as_str()));
                     let (mut name, mut points) =
                         ui.ctx().data(|data| data.get_temp::<(String, String)>(input)).unwrap_or((family.clone(), size.clone()));
                     ui.horizontal(|ui| {
@@ -449,14 +489,14 @@ impl DesktopApp {
                             self.invoke_targeted("text.style_range", target_args(target, "font_size", json!(chosen)));
                         }
                         for (icon, label, grow) in [("add", "글꼴 크기 크게", true), ("minus", "글꼴 크기 작게", false)] {
-                            if widgets::icon_button(ui, icon, label, false).clicked() {
+                            if widgets::icon_button(ui, icon, label, None).clicked() {
                                 if let Some(target) = state.target.as_ref() {
                                     self.invoke_targeted("text.style_range", target_args(target, "font_size", json!(step_font_size(shown_size, grow))));
                                 }
                             }
                         }
                         ui.add_enabled_ui(case_on, |ui| {
-                            let button = glyph_button(ui, "Aa", "대/소문자 바꾸기", false);
+                            let button = glyph_button(ui, "Aa", "대/소문자 바꾸기", None);
                             egui::Popup::menu(&button).show(|ui| {
                                 for (case, label) in CHANGE_CASE {
                                     if ui.button(crate::i18n::tr(label)).clicked() {
@@ -468,13 +508,17 @@ impl DesktopApp {
                                 }
                             });
                         });
-                        if glyph_button(ui, "A×", "모든 서식 지우기", false).clicked() {
+                        if glyph_button(ui, "A×", "모든 서식 지우기", None).clicked() {
                             if let Some(target) = state.target.as_ref() {
                                 self.invoke_targeted("text.style_range", target_args(target, "clear_formatting", json!(true)));
                             }
                         }
                     });
-                    ui.ctx().data_mut(|data| data.insert_temp(input, (name, points)));
+                    if ui.ctx().wants_keyboard_input() {
+                        ui.ctx().data_mut(|data| data.insert_temp(input, (name, points)));
+                    } else {
+                        ui.ctx().data_mut(|data| data.remove::<(String, String)>(input));
+                    }
                     ui.horizontal(|ui| {
                         for (key, icon, label, selected) in [
                             ("bold", "bold", "굵게", bold),
@@ -482,7 +526,7 @@ impl DesktopApp {
                             ("underline", "underline", "밑줄", underline),
                             ("strikethrough", "strike", "취소선", strike),
                         ] {
-                            if widgets::icon_button(ui, icon, label, selected).clicked() {
+                            if widgets::icon_button(ui, icon, label, Some(selected)).clicked() {
                                 if let Some(target) = state.target.as_ref() {
                                     self.invoke_targeted("text.style_range", target_args(target, key, json!(!selected)));
                                 }
@@ -492,7 +536,7 @@ impl DesktopApp {
                         for (glyph, label, value, selected) in
                             [("x₂", "아래 첨자", "subscript", subscript), ("x²", "위 첨자", "superscript", superscript)]
                         {
-                            if glyph_button(ui, glyph, label, selected).clicked() {
+                            if glyph_button(ui, glyph, label, Some(selected)).clicked() {
                                 if let Some(target) = state.target.as_ref() {
                                     let value = if selected { "none" } else { value };
                                     self.invoke_targeted("text.style_range", target_args(target, "baseline", json!(value)));
@@ -533,7 +577,7 @@ impl DesktopApp {
                             TextListKind::Numbered => ("list-number", "번호 매기기"),
                         };
                         let on = state.list == Some(kind);
-                        if widgets::icon_button(ui, icon, label, on).clicked() {
+                        if widgets::icon_button(ui, icon, label, Some(on)).clicked() {
                             if let Some(caret) = caret.as_ref() {
                                 let list = if on { "none" } else { list_arg(kind) };
                                 self.invoke_targeted("doc.paragraph_format", json!({ "paragraph_id": caret, "list": list }));
@@ -561,7 +605,7 @@ impl DesktopApp {
                             });
                     }
                     // 다단계 목록: Word's gallery entries 1 to 4 and 목록 수준 변경 (record 367).
-                    let menu = ui.add_enabled_ui(!story, |ui| widgets::icon_button(ui, "list-number", "다단계 목록", false)).inner;
+                    let menu = ui.add_enabled_ui(!story, |ui| widgets::icon_button(ui, "list-number", "다단계 목록", None)).inner;
                     egui::Popup::from_toggle_button_response(&menu)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
@@ -588,7 +632,7 @@ impl DesktopApp {
                         });
                     // The indent buttons: a list item after its list's first moves a level, anything else one tab stop (record 368).
                     for (icon, label, step) in [("indent-decrease", "내어쓰기", -1), ("indent-increase", "들여쓰기", 1)] {
-                        if widgets::icon_button(ui, icon, label, false).clicked() {
+                        if widgets::icon_button(ui, icon, label, None).clicked() {
                             if let Some(caret) = caret.as_ref() {
                                 self.invoke_targeted("doc.list_indent", json!({ "paragraph_id": caret, "step": step }));
                             }
@@ -596,7 +640,7 @@ impl DesktopApp {
                     }
                     // 편집 기호 표시 (Ctrl+*, record 382): a view setting, drawn over the pages and never saved.
                     let shown = self.view_ref().formatting_marks;
-                    if widgets::icon_button(ui, "paragraph-marks", "편집 기호 표시", shown).clicked() {
+                    if widgets::icon_button(ui, "paragraph-marks", "편집 기호 표시", Some(shown)).clicked() {
                         self.invoke_ui("view.formatting_marks", json!({}));
                     }
                 });
@@ -609,14 +653,14 @@ impl DesktopApp {
                         // 균등 분할 (w:jc="distribute", record 471): every line, the last one too, spreads to both margins.
                         ("distribute", "text-align-distribute", "균등 분할"),
                     ] {
-                        if widgets::icon_button(ui, icon, label, state.align == value).clicked() {
+                        if widgets::icon_button(ui, icon, label, Some(state.align == value)).clicked() {
                             if let Some(caret) = caret.as_ref() {
                                 self.invoke_targeted("doc.paragraph_format", json!({ "paragraph_id": caret, "align": value }));
                             }
                         }
                     }
                     // Word's 줄 및 단락 간격 menu: the line multiples, then the space before and after the paragraph.
-                    let spacing = widgets::icon_button(ui, "line-spacing", "줄 및 단락 간격", false);
+                    let spacing = widgets::icon_button(ui, "line-spacing", "줄 및 단락 간격", None);
                     egui::Popup::from_toggle_button_response(&spacing)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
@@ -642,33 +686,7 @@ impl DesktopApp {
                                 ui.close();
                             }
                         });
-                    // Word's 음영: the main button applies the last colour, the menu picks one or 색 없음.
-                    ui.add_enabled_ui(shading_on, |ui| {
-                        let last_id = Id::new("docx-shading-colour");
-                        let last = ui.ctx().data(|data| data.get_temp::<Option<Color32>>(last_id)).unwrap_or(None);
-                        if let Some(chosen) = colour_split_button_with(ui, "fill-solid", "음영", false, last, PALETTE, true) {
-                            ui.ctx().data_mut(|data| data.insert_temp(last_id, chosen));
-                            let mut args = frame_target.clone();
-                            args["color"] = json!(chosen.map_or_else(|| "none".to_owned(), hex));
-                            self.invoke_ui("doc.shading", args);
-                        }
-                    });
-                    // Word's 테두리 menu: each side toggles on the paragraph; on selected characters any side is Word's box.
-                    ui.add_enabled_ui(borders_on, |ui| {
-                        let button = widgets::icon_button(ui, "border-solid", "테두리", false);
-                        egui::Popup::from_toggle_button_response(&button)
-                            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| {
-                                for (sides, label) in BORDERS {
-                                    if ui.button(crate::i18n::tr(label)).clicked() {
-                                        let mut args = frame_target.clone();
-                                        args["sides"] = json!(sides);
-                                        self.invoke_ui("doc.borders", args);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                    });
+                    self.paragraph_frame_buttons(ui, shading_on, borders_on, &frame_target);
                 });
             }));
         });
@@ -728,7 +746,7 @@ impl DesktopApp {
 
     /// Runs a Home command that names its paragraph or characters; with paragraphs selected (모두 선택) the names go, so the
     /// command acts on every selected paragraph (`kind_commands::story_targets`).
-    fn invoke_targeted(&mut self, id: &str, mut args: Value) {
+    pub(super) fn invoke_targeted(&mut self, id: &str, mut args: Value) {
         if self.story_selected() {
             if let Some(args) = args.as_object_mut() {
                 for key in ["paragraph_id", "start", "end"] {

@@ -413,7 +413,7 @@ fn math_syntax(value: &Value, path: &str) -> DltResult<()> {
 fn style(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "Style", &[
         "font_family", "east_asia_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
-        "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
+        "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "char_scale_x_milli", "char_rel_size_percent", "char_offset_percent", "vertical_align",
         "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline", "position",
         "shaping",
     ])?;
@@ -423,13 +423,13 @@ fn style(value: &Value, path: &str) -> DltResult<()> {
 }
 
 fn text_shaping(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "TextShaping", &["kern_from", "standard_ligatures", "contextual_alternates", "historical_ligatures", "discretional_ligatures", "spacing", "east_asian_letter_spacing", "east_asian_digit_spacing", "word_fonts", "balanced_spaces"])
+    keys(value, path, "TextShaping", &["kern_from", "standard_ligatures", "contextual_alternates", "historical_ligatures", "discretional_ligatures", "spacing", "char_spacing_percent", "east_asian_letter_spacing", "east_asian_digit_spacing", "word_fonts", "balanced_spaces"])
 }
 
 fn style_patch(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "StylePatch", &[
         "font_family", "east_asia_family", "font_size", "color", "fill", "stroke", "stroke_width", "bold", "italic", "align",
-        "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "vertical_align",
+        "corner_radius", "opacity_milli", "shadows", "gradient", "line_height_milli", "letter_spacing", "char_scale_x_milli", "char_rel_size_percent", "char_offset_percent", "vertical_align",
         "font_weight", "stroke_dash", "stroke_cap", "stroke_join", "underline", "strikethrough", "stroke_start", "stroke_end", "baseline", "clear",
     ])?;
     field(value, "shadows", path, |v, p| array(v, p, shadow))?;
@@ -517,7 +517,7 @@ fn section(value: &Value, path: &str) -> DltResult<()> {
     field(value, "blocks", path, |v, p| array(v, p, flow_block))
 }
 fn page_setup(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "PageSetup", &["size", "margin_left", "margin_top", "margin_right", "margin_bottom", "section_break", "columns"])?;
+    keys(value, path, "PageSetup", &["size", "margin_left", "margin_top", "margin_right", "margin_bottom", "section_break", "columns", "hide_first_header", "hide_first_footer"])?;
     field(value, "size", path, size)?;
     field(value, "columns", path, columns)
 }
@@ -669,7 +669,7 @@ fn cf_kind(value: &Value, path: &str) -> DltResult<()> {
     }
 }
 fn cf_point(value: &Value, path: &str) -> DltResult<()> {
-    keys(value, path, "WorkbookCfPoint", &["kind", "value"])
+    keys(value, path, "WorkbookCfPoint", &["kind", "value", "gte"])
 }
 fn dxf(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "WorkbookDxf", &["fill", "font_color", "bold", "italic", "strikethrough"])
@@ -1063,6 +1063,9 @@ mod tests {
                 for (name, property_schema) in properties {
                     let values = if name == "url" {
                         vec![json!("https://example.com")]
+                    } else if matches!(name.as_str(), "char_scale_x_milli" | "char_rel_size_percent" | "char_offset_percent") && properties.contains_key("clear") {
+                        // Snapshot patches belong to node variants and overrides. Only a text-range operation can set Hangul metrics.
+                        vec![Value::Null]
                     } else {
                         schema_samples(property_schema, root, visiting)
                     };
@@ -1482,7 +1485,7 @@ mod tests {
             "stroke_width": 1, "bold": false, "italic": false, "align": "left", "corner_radius": null,
             "opacity_milli": null, "shadows": [{ "x": 0, "y": 0, "blur": 0, "spread": 0, "color": "#000000" }],
             "gradient": { "angle_millideg": 0, "stops": [{ "pos_milli": 0, "color": "#000000" }] },
-            "line_height_milli": null, "letter_spacing": null, "vertical_align": null, "font_weight": null,
+            "line_height_milli": null, "letter_spacing": null, "char_scale_x_milli": null, "char_rel_size_percent": null, "char_offset_percent": null, "vertical_align": null, "font_weight": null,
             "stroke_dash": null, "stroke_cap": null, "stroke_join": null, "underline": null, "strikethrough": null,
             "stroke_start": null, "stroke_end": null
         })
@@ -1492,7 +1495,7 @@ mod tests {
         json!({
             "font_family": null, "east_asia_family": null, "font_size": null, "color": null, "fill": null, "stroke": null, "stroke_width": null,
             "bold": null, "italic": null, "align": null, "corner_radius": null, "opacity_milli": null,
-            "shadows": null, "gradient": null, "line_height_milli": null, "letter_spacing": null,
+            "shadows": null, "gradient": null, "line_height_milli": null, "letter_spacing": null, "char_scale_x_milli": null, "char_rel_size_percent": null, "char_offset_percent": null,
             "vertical_align": null, "font_weight": null, "stroke_dash": null, "stroke_cap": null,
             "stroke_join": null, "underline": null, "strikethrough": null, "stroke_start": null, "stroke_end": null,
             "clear": []

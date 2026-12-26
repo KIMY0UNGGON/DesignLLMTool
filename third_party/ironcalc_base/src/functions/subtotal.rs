@@ -33,7 +33,9 @@ pub enum CellTableStatus {
 }
 
 impl<'a> Model<'a> {
-    fn get_table_for_cell(&self, sheet_index: u32, row: i32, column: i32) -> bool {
+    /// A filter hides whole rows, so a row belongs to a filtered table when it lies in the table's rows, whatever
+    /// the column of the cell being summed (SUBTOTAL(9,C2:C6) next to an A1:B6 filter skips the rows the filter hid).
+    fn row_in_filtered_table(&self, sheet_index: u32, row: i32) -> bool {
         let worksheet = match self.workbook.worksheet(sheet_index) {
             Ok(ws) => ws,
             Err(_) => return false,
@@ -43,9 +45,8 @@ impl<'a> Model<'a> {
                 continue;
             }
             // (column, row, column, row)
-            if let Ok((column1, row1, column2, row2)) = parse_range(&table.reference) {
-                if ((column >= column1) && (column <= column2)) && ((row >= row1) && (row <= row2))
-                {
+            if let Ok((_column1, row1, _column2, row2)) = parse_range(&table.reference) {
+                if (row >= row1) && (row <= row2) {
                     return table.has_filters;
                 }
             }
@@ -57,7 +58,6 @@ impl<'a> Model<'a> {
         &self,
         sheet_index: u32,
         row: i32,
-        column: i32,
     ) -> Result<CellTableStatus, String> {
         let worksheet = self.workbook.worksheet(sheet_index)?;
         let mut hidden = false;
@@ -71,7 +71,7 @@ impl<'a> Model<'a> {
             return Ok(CellTableStatus::Normal);
         }
         // The row is hidden we need to know if the table has filters
-        if self.get_table_for_cell(sheet_index, row, column) {
+        if self.row_in_filtered_table(sheet_index, row) {
             Ok(CellTableStatus::Filtered)
         } else {
             Ok(CellTableStatus::Hidden)
@@ -142,7 +142,7 @@ impl<'a> Model<'a> {
 
                             for row in row1..=row2 {
                                 let cell_status = self
-                                    .cell_hidden_status(left.sheet, row, column1)
+                                    .cell_hidden_status(left.sheet, row)
                                     .map_err(|message| {
                                         CalcResult::new_error(Error::ERROR, cell, message)
                                     })?;
@@ -218,8 +218,8 @@ impl<'a> Model<'a> {
             107 => self.subtotal_stdevs(&args[1..], cell, SubTotalMode::SkipHidden),
             108 => self.subtotal_stdevp(&args[1..], cell, SubTotalMode::SkipHidden),
             109 => self.subtotal_sum(&args[1..], cell, SubTotalMode::SkipHidden),
-            110 => self.subtotal_vars(&args[1..], cell, SubTotalMode::Full),
-            111 => self.subtotal_varp(&args[1..], cell, SubTotalMode::Full),
+            110 => self.subtotal_vars(&args[1..], cell, SubTotalMode::SkipHidden),
+            111 => self.subtotal_varp(&args[1..], cell, SubTotalMode::SkipHidden),
             _ => CalcResult::new_error(
                 Error::VALUE,
                 cell,
@@ -390,7 +390,7 @@ impl<'a> Model<'a> {
 
                             for row in row1..=row2 {
                                 let cell_status = match self
-                                    .cell_hidden_status(left.sheet, row, column1)
+                                    .cell_hidden_status(left.sheet, row)
                                 {
                                     Ok(s) => s,
                                     Err(message) => {
@@ -473,7 +473,7 @@ impl<'a> Model<'a> {
 
                             for row in row1..=row2 {
                                 let cell_status = match self
-                                    .cell_hidden_status(left.sheet, row, column1)
+                                    .cell_hidden_status(left.sheet, row)
                                 {
                                     Ok(s) => s,
                                     Err(message) => {

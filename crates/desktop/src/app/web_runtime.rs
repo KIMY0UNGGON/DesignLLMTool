@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use super::DesktopApp;
 
 /// The commands that open a WebView2 preview window.
-pub(super) const WEB_RUNTIME_COMMANDS: &[&str] = &["view.play"];
+pub(super) const WEB_RUNTIME_COMMANDS: &[&str] = &["view.play", "web.refresh"];
 
 /// macOS and Linux have no WebView2: the preview is a Windows feature there.
 pub(super) const NO_RUNTIME: &str = if cfg!(windows) {

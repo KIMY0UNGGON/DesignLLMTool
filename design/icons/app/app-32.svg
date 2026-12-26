@@ -1,7 +1,30 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
-  <path d="M9 2h14a7 7 0 0 1 7 7v14a7 7 0 0 1-7 7H9a7 7 0 0 1-7-7V9a7 7 0 0 1 7-7z" fill="#2F5FE3"/>
-  <path d="M9 9h12v12H9z" fill="#FFFFFF" fill-opacity=".14"/>
-  <path d="M8 8h14v14H8zm1 1v12h12V9zM6 6h4v4H6zM20 6h4v4h-4zM6 20h4v4H6zM20 20h4v4h-4z" fill="#FFFFFF"/>
-  <path d="M21 21h1v1h1v1h1v1h1v1h1v2h-2v1h-1v1h-2z" fill="#14203D"/>
-  <path d="M22 23h1v1h1v1h1v1h-1v1h-1v1h-1z" fill="#FFC43D"/>
+  <defs>
+    <linearGradient id="sapphire" x1=".2" y1="0" x2=".75" y2="1">
+      <stop offset="0" stop-color="#478BFF"/>
+      <stop offset=".25" stop-color="#2F6BFF"/>
+      <stop offset=".56" stop-color="#1D4ED8"/>
+      <stop offset="1" stop-color="#132247"/>
+    </linearGradient>
+    <linearGradient id="gold" x1=".2" y1=".1" x2=".8" y2=".8">
+      <stop offset="0" stop-color="#FFE17A"/>
+      <stop offset=".48" stop-color="#FBBF24"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+  </defs>
+  <path d="M10 1H22C28.5 1 31 3.5 31 10V22C31 28.5 28.5 31 22 31H10C3.5 31 1 28.5 1 22V10C1 3.5 3.5 1 10 1Z" fill="url(#sapphire)"/>
+  <path d="M1.5 10C1.5 4 4 1.5 10 1.5H22C28 1.5 30.5 4 30.5 10" fill="none" stroke="#FFFFFF" stroke-opacity=".29"/>
+  <path d="M14 5L24.5 6.75Q27.5 7.25 27 10.25L25 21L9 18L10.5 7.5Q11 4.5 14 5Z" fill="#BCE8FF" fill-opacity=".84"/>
+  <path d="M9 9H20Q23 9 23 12V23Q23 26 20 26H9Q6 26 6 23V12Q6 9 9 9Z" fill="#102D69" fill-opacity=".35"/>
+  <path d="M9 8H19Q22 8 22 11V22Q22 25 19 25H9Q6 25 6 22V11Q6 8 9 8Z" fill="#FFFFFF"/>
+  <path d="M10 11H18Q19 11 19 12V15Q19 16 18 16H10Q9 16 9 15V12Q9 11 10 11Z" fill="#499DFF"/>
+  <path d="M9 15C15 15 13 12 19 12V15Q19 16 18 16H10Q9 16 9 15Z" fill="#1D4ED8"/>
+  <path d="M10 18H15Q16 18 16 19T15 20H10Q9 20 9 19T10 18Z" fill="#304B78"/>
+  <path d="M9.5 22.5H13.5" stroke="#8298BF" stroke-linecap="round"/>
+  <path d="M14 26L16.5 18L23 15L27 19L24 26Z" fill="#143778" fill-opacity=".25"/>
+  <path d="M22 17L24 15L27.5 18.5L25.5 20.5Z" fill="#214087"/>
+  <path d="M15.5 27L18 18.5L22.5 16.5L26 20L24 24.5Z" fill="url(#gold)"/>
+  <path d="M16 26.5L21 21.5" stroke="#203A70"/>
+  <path d="M21 20a1.5 1.5 0 1 1 0 3a1.5 1.5 0 1 1 0-3Z" fill="#203A70"/>
+  <path d="M23.5 15.5L24.5 14.5Q25.25 13.75 26 14.5L28 16.5Q28.75 17.25 28 18L27 19Z" fill="url(#gold)"/>
 </svg>

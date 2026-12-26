@@ -46,12 +46,22 @@ pub fn lint_label(code: &str) -> Option<&'static str> {
         "PADDING_CRAMPED" => "상자 안쪽 여백 부족",
         "EDGE_FLUSH" => "페이지 가장자리에 너무 붙음",
         "WHITESPACE_CROWDED" => "페이지 여백 부족",
+        "PAGE_EMPTY" => "빈 페이지",
         "UNUSED_WAIVER" => "사용되지 않은 면제 규칙",
         "FIGURE_CONTRAST_LOW" => "피규어 색상 대비 부족",
         "SKIPPED_HEADING" => "제목 수준을 건너뜀",
         "DOC_EXCESS_EMPTY_PARAGRAPHS" => "빈 단락이 연속으로 많음",
         "DOC_TABLE_CELL_CROWDED" => "표 셀이 너무 좁고 과밀함",
         "DOC_CONTENT_CLIPPED" => "행·글상자에 가려진 글",
+        // The source checks of a WebCode project, shown on the file they name.
+        "WEB_COLORED_LEFT_BORDER" => "왼쪽 가장자리 색 띠",
+        "WEB_NESTED_MODAL" => "대화 상자 안의 대화 상자",
+        "WEB_BADGE_SPAM" => "정상 상태 배지가 많음",
+        "WEB_IMG_NO_DIMENSIONS" => "크기 없는 이미지",
+        "WEB_ROW_VIEW_LINK" => "행마다 반복되는 보기 링크",
+        "MOTION_NO_REDUCED" => "동작 줄이기 설정 미지원",
+        "MOTION_LAYOUT_PROP" => "레이아웃 속성 애니메이션",
+        "MOTION_SLOW_UI" => "느린 조작 애니메이션",
         _ => return None,
     })
 }
@@ -72,8 +82,10 @@ mod tests {
             "TEXT_SIZE_SPREAD", "SLIDE_PLAIN_CLOSING", "BACKGROUND_CREAM", "TEXT_EXTRA_LABEL", "TITLE_LINE_BREAKS", "COLOR_STOCK_DEFAULT", "ACCENT_BAR",
             "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
             "SLIDE_TOPIC_TITLES", "GRAY_ON_COLOR", "TYPE_HIERARCHY_FLAT", "TEXT_TINY", "NODE_OVERLAP_TEXT", "PADDING_CRAMPED",
-            "EDGE_FLUSH", "WHITESPACE_CROWDED", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
+            "EDGE_FLUSH", "WHITESPACE_CROWDED", "PAGE_EMPTY", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
             "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED", "DOC_CONTENT_CLIPPED",
+            "WEB_COLORED_LEFT_BORDER", "WEB_NESTED_MODAL", "WEB_BADGE_SPAM", "WEB_IMG_NO_DIMENSIONS", "WEB_ROW_VIEW_LINK",
+            "MOTION_NO_REDUCED", "MOTION_LAYOUT_PROP", "MOTION_SLOW_UI",
         ] {
             assert_eq!(lint_label(code), rules[code]["label"].as_str(), "{code}");
         }
@@ -81,5 +93,21 @@ mod tests {
         assert_eq!(lint_label("text_overflow"), lint_label("CLIPPED"));
         assert_eq!(lint_label("TOUCH_TARGET_SMALL"), lint_label("TOUCH_TARGET"));
         assert_eq!(lint_label("SOMETHING_ELSE"), None);
+    }
+
+    /// Every rule code `designllm-quality` declares has a label. One without a label is worded by the generic "일부 요소를 완전히
+    /// 표현하지 못했습니다" notice after each edit, as `PAGE_EMPTY` was on a page left empty.
+    #[test]
+    fn every_declared_quality_code_has_a_label() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../quality/src/lib.rs");
+        let source = std::fs::read_to_string(&path).expect("the quality crate's source");
+        let codes: Vec<&str> = source
+            .lines()
+            .filter_map(|line| line.strip_prefix("pub const ")?.split_once(": &str = \""))
+            .filter_map(|(name, value)| (value.strip_suffix("\";") == Some(name)).then_some(name))
+            .collect();
+        assert!(codes.contains(&"PAGE_EMPTY") && codes.len() > 30, "the codes are read: {codes:?}");
+        let unlabelled: Vec<&str> = codes.into_iter().filter(|code| lint_label(code).is_none()).collect();
+        assert!(unlabelled.is_empty(), "no label: {unlabelled:?}");
     }
 }

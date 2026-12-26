@@ -376,11 +376,11 @@ pub(crate) struct EdgeFrames {
 }
 
 /// A line broken for the spans of a column (relative to the column's left), with the cluster where the next line starts.
-struct Broken {
-    unit: Unit,
-    end: usize,
-    last: bool,
-    spans: Vec<(i64, i64)>,
+pub(super) struct Broken {
+    pub(super) unit: Unit,
+    pub(super) end: usize,
+    pub(super) last: bool,
+    pub(super) spans: Vec<(i64, i64)>,
 }
 
 impl<'r> Layouter<'r> {
@@ -553,7 +553,7 @@ impl<'r> Layouter<'r> {
         loop {
             // The carried notes of the area are reserved before the room is checked, as `place` does.
             let area = self.column_rect(self.current_content(content), cur.column);
-            self.ensure_carried(area.y + area.height);
+            self.ensure_carried(area.y + area.height, cur.column);
             broken.unit.break_before = forced;
             let column = (area.x, area.x + area.width);
             let natural = self.natural_top(cur, &broken.unit);
@@ -640,7 +640,7 @@ impl<'r> Layouter<'r> {
     /// narrow for its first word stays empty and the word goes on to the next span (word-layout-model.md §4.16 `long`,
     /// `s8_g48`). When no span takes the word, the widest takes what fits, as a lone span does. The units of the spans are
     /// one unit, as tall as the tallest.
-    fn break_for(&mut self, p: &Paragraph, shaped: &Shaped, start: usize, line_no: usize, spans: &[(i64, i64)]) -> Broken {
+    pub(super) fn break_for(&mut self, p: &Paragraph, shaped: &Shaped, start: usize, line_no: usize, spans: &[(i64, i64)]) -> Broken {
         if spans.len() == 1 || start >= shaped.clusters.len() {
             let mut row = self.break_span(p, shaped, start, line_no, spans[0]);
             row.spans = spans.to_vec();
@@ -711,7 +711,7 @@ impl<'r> Layouter<'r> {
         // paragraphs line by line here, and the room of their top and bottom borders stays (word-layout-model.md §4.28,
         // `oxmlsdk__Strict01` page 4: a boxed paragraph at the top of the page 1.5 pt lower).
         if let Some(frame) = self.frames.paragraphs.get(&p.id) {
-            let (left, right) = (self.line_left_of(&p.format, 1, &p.id), width - self.right_indent_of(&p.format));
+            let (left, right) = (self.line_left_of(&p.format, 1, &p.id), width - self.right_indent_of(&p.format, &p.id));
             let first = line_no == 0;
             let above = if first { frame.room_above() } else { 0 };
             translate_all(&mut unit.items, &mut unit.regions, &mut unit.text_links, &mut unit.clips, 0, above);
@@ -728,16 +728,16 @@ impl<'r> Layouter<'r> {
     }
 
     /// The span of the whole column `column` of the current area, relative to its left.
-    fn full_span(&self, content: Rect, column: usize) -> (i64, i64) {
+    pub(super) fn full_span(&self, content: Rect, column: usize) -> (i64, i64) {
         (0, self.column_rect(self.current_content(content), column).width)
     }
 
     /// The top of a unit as `place` takes it from the cursor, before the unit is moved below an object.
-    fn natural_top(&self, cur: &Cursor, unit: &Unit) -> i64 {
+    pub(super) fn natural_top(&self, cur: &Cursor, unit: &Unit) -> i64 {
         let gap = if cur.has_content {
             if self.word() { cur.pending_gap.max(unit.gap_before) } else { cur.pending_gap + unit.gap_before }
         } else if cur.after_break {
-            0
+            self.space_at_top(unit)
         } else {
             unit.gap_before
         };
@@ -746,30 +746,31 @@ impl<'r> Layouter<'r> {
 
     /// Whether a unit fits in `area` at `top`, as `place` decides it: not under a forced break while the cursor has content, and above
     /// the notes of its references.
-    fn fits_at(&self, unit: &Unit, cur: &Cursor, area: Rect, top: i64) -> bool {
+    pub(super) fn fits_at(&self, unit: &Unit, cur: &Cursor, area: Rect, top: i64) -> bool {
         let refs = self.note_refs(&unit.items, &unit.regions);
-        !(unit.break_before && cur.has_content) && self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack <= area.y + area.height - self.page_notes - need)
+        !(unit.break_before && cur.has_content) && self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack <= area.y + area.height - self.notes_in(cur.column) - need)
     }
 
     /// Moves the cursor where `place` moves a unit that does not fit: to the next column, or else to the next page, with the notes
     /// carried to that area reserved. A later column of a continuous section that the unit does not fit below moves on to the next page.
-    fn wrap_move(&mut self, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, unit: &Unit) {
-        if cur.column + 1 < self.column_count() {
-            cur.column += 1;
+    pub(super) fn wrap_move(&mut self, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, unit: &Unit) {
+        if let Some(column) = self.next_column(cur) {
+            cur.column = column;
+            self.column_started();
         } else {
             self.new_page(section_id, size);
             cur.column = 0;
         }
         let mut area = self.column_rect(self.current_content(content), cur.column);
-        self.ensure_carried(area.y + area.height);
+        self.ensure_carried(area.y + area.height, cur.column);
         let mut top = self.column_top(cur.column, area);
         let refs = self.note_refs(&unit.items, &unit.regions);
-        let fits_here = self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack <= area.y + area.height - self.page_notes - need);
+        let fits_here = self.note_need(&refs).is_some_and(|need| top + self.space_at_top(unit) + unit.height - unit.fit_slack <= area.y + area.height - self.notes_in(cur.column) - need);
         if top > area.y && !fits_here {
             self.new_page(section_id, size);
             cur.column = 0;
             area = self.column_rect(self.current_content(content), cur.column);
-            self.ensure_carried(area.y + area.height);
+            self.ensure_carried(area.y + area.height, cur.column);
             top = area.y;
         }
         *cur = Cursor { y: top, pending_gap: 0, has_content: false, after_break: true, column: cur.column, alone_page: None };
@@ -823,7 +824,7 @@ impl<'r> Layouter<'r> {
         } else {
             let mut widest = 0;
             for p in members {
-                let right = self.right_indent_of(&p.format);
+                let right = self.right_indent_of(&p.format, &p.id);
                 let shifted = matches!(p.format.align.as_str(), "center" | "right");
                 let left = self.line_left_of(&p.format, 1, &p.id);
                 for unit in self.paragraph_units(p, area.width)? {

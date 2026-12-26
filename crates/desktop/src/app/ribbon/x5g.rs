@@ -12,7 +12,7 @@ impl DesktopApp {
     /// 서식 복사 in the clipboard group. A double click keeps the painter armed until the button is pressed again.
     pub(super) fn x5g_painter_button(&mut self, ui: &mut Ui, ready: bool) {
         let armed = self.x5g_grid().is_ok_and(|grid| grid.x5g.painter.is_some());
-        let response = ui.add_enabled_ui(ready, |ui| widgets::small_button(ui, "paste-style", "서식 복사", armed)).inner;
+        let response = ui.add_enabled_ui(ready, |ui| super::widgets::button(ui, "paste-style", "서식 복사", Some(armed), false)).inner;
         if response.double_clicked() {
             self.invoke_ui("workbook.format_painter", json!({"sticky": true}));
         } else if response.clicked() {
@@ -23,7 +23,7 @@ impl DesktopApp {
     /// 셀 스타일 and 표로 서식 지정 in the 스타일 group. Each is an icon button with its menu.
     pub(super) fn x5g_style_buttons(&mut self, ui: &mut Ui, enabled: bool) {
         ui.add_enabled_ui(enabled, |ui| {
-            let styles_button = widgets::icon_button(ui, "text-style", "셀 스타일", false);
+            let styles_button = widgets::icon_button(ui, "text-style", "셀 스타일", None);
             egui::Popup::menu(&styles_button).show(|ui| {
                 for (label, styles) in self.cell_style_gallery() {
                     ui.label(egui::RichText::new(crate::i18n::tr(label).as_ref()).weak());
@@ -50,7 +50,7 @@ impl DesktopApp {
                     self.invoke_ui("workbook.cell_style_dialog", json!({}));
                 }
             });
-            let table_button = widgets::icon_button(ui, "grid-span", "표로 서식 지정", false);
+            let table_button = widgets::icon_button(ui, "grid-span", "표로 서식 지정", None);
             egui::Popup::menu(&table_button).show(|ui| {
                 egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
                     for style in table_tools::table_style_names() {

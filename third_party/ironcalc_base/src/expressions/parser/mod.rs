@@ -1373,6 +1373,53 @@ impl<'a> Parser<'a> {
         if next_token == TokenType::RightParenthesis {
             return Ok(args);
         }
+        // Reference unions and intersections are only meaningful to AREAS
+        // here. Keep their separators so a round trip retains the references.
+        if fn_name.eq_ignore_ascii_case("AREAS") {
+            let grouped = next_token == TokenType::LeftParenthesis;
+            if grouped {
+                self.lexer.advance_token();
+            }
+            let mut members = vec![self.parse_expr()];
+            let mut separator = "";
+            loop {
+                let op = match self.lexer.peek_token() {
+                    tok if grouped && &tok == arg_separator_token => ",",
+                    TokenType::Reference { .. } | TokenType::Range { .. } => " ",
+                    _ => break,
+                };
+                if !separator.is_empty() && op != separator {
+                    break;
+                }
+                separator = op;
+                if op == "," {
+                    self.lexer.advance_token();
+                }
+                let item = self.parse_expr();
+                if matches!(item, Node::ParseErrorKind { .. }) {
+                    return Err(item);
+                }
+                members.push(item);
+            }
+            if grouped {
+                if let Err(err) = self.lexer.expect(TokenType::RightParenthesis) {
+                    return Err(Node::ParseErrorKind {
+                        formula: self.lexer.get_formula(),
+                        position: err.position,
+                        message: err.message,
+                        expecting: vec![ExpectedTokens::Other],
+                    });
+                }
+            }
+            if separator.is_empty() {
+                return Ok(members);
+            }
+            return Ok(vec![Node::NamedFunctionKind {
+                name: separator.into(),
+                args: members,
+                id: None,
+            }]);
+        }
         // The cursor is currently in the first argument of `fn_name`.
         self.set_argument_hint(fn_name, 1);
         if &self.lexer.peek_token() == arg_separator_token {

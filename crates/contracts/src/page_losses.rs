@@ -1,11 +1,11 @@
 //! Codes of content that a flow engine (DOCX, HWPX, HWP) keeps in the native file but does not draw in visual export
 //! (task 11d). docs/CONTRACTS.md lists them. An export reports each as a blocking loss unless the request allows its code.
 
-/// Headers or footers (HWPX `hp:header`/`hp:footer`). DOCX and HWP report theirs with their own older codes.
+/// Headers or footers that hold an object the layout does not draw (HWPX `hp:header`/`hp:footer`). DOCX and HWP report theirs with their own older codes.
 pub const HEADER_FOOTER_NOT_RENDERED: &str = "header_footer_not_rendered";
-/// An automatic page number placed on the page (HWPX `hp:pageNum`, HWP page number position).
+/// An automatic page number placed on the page that the layout does not draw (HWPX `hp:pageNum`). HWP draws all of its own.
 pub const PAGE_NUMBER_NOT_RENDERED: &str = "page_number_not_rendered";
-/// Footnotes or endnotes (HWPX `hp:footNote`/`hp:endNote`). HWP reports its notes with `hwp_note_not_rendered`.
+/// Footnotes or endnotes that are not drawn, or not whole (HWPX `hp:footNote`/`hp:endNote`). HWP reports its notes with `hwp_note_not_rendered`.
 pub const NOTE_NOT_RENDERED: &str = "note_not_rendered";
 /// A visible page border (HWPX and HWP page border fill with a line, DOCX `w:pgBorders`).
 pub const PAGE_BORDER_NOT_RENDERED: &str = "page_border_not_rendered";

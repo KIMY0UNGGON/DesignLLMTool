@@ -7,6 +7,7 @@ mod excel_functions;
 mod excel_pivot;
 mod excel_sheets;
 mod excel_cases;
+mod stale_ref_cache;
 
 #[derive(Default)]
 struct Assets(std::sync::Mutex<BTreeMap<String, Vec<u8>>>);
@@ -54,6 +55,45 @@ fn saved_value(pkg: &Package, part: &str, addr: &str) -> Option<String> {
     let doc = sheet::document(pkg.part(part).unwrap()).unwrap();
     doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(addr))?
         .children().find(|n| n.tag_name().name() == "v").and_then(|n| n.text()).map(str::to_owned)
+}
+
+#[test]
+fn whole_column_match_and_frequency_keep_blank_rows_and_scalar_branches() {
+    let mut model = Model::new_empty("Workbook", "en", "UTC", "en").unwrap();
+    model.set_user_input(0, 1, 1, "7".into()).unwrap();
+    model.set_user_input(0, 5, 1, "0".into()).unwrap();
+    model.set_user_input(0, 1, 2, "=MATCH(0,A:A,0)".into()).unwrap();
+    model.set_user_input(0, 2, 2, "=MATCH(42,A:A,0)".into()).unwrap();
+    model.set_user_array_formula(0, 1, 3, 1, 2, r#"=FREQUENCY(IFERROR(IF(A:A=7,MATCH(7,A:A,0)),""),{1})"#).unwrap();
+    model.set_user_array_formula(0, 1, 4, 1, 2, r#"=FREQUENCY(IF(A:A="",2,1),{1})"#).unwrap();
+    model.evaluate();
+    let value = |r, c| model.get_formatted_cell_value(0, r, c).unwrap();
+    assert_eq!(value(1, 2), "5");
+    assert_eq!(value(2, 2), "#N/A");
+    assert_eq!(value(1, 3), "1");
+    assert_eq!(value(2, 3), "0");
+    assert_eq!(value(1, 4), "2");
+    assert_eq!(value(2, 4), "1048574");
+}
+
+#[test]
+fn repeated_literals_keep_cell_types_styles_and_merge_protection() {
+    let mut package = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&package).unwrap().remove(0);
+    let body = r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1"><c r="A1"><v>1</v></c><c r="B1" t="b"><v>1</v></c><c r="C1"><v>1</v></c></row>
+        <row r="2"><c r="A2"><v>1</v></c><c r="B2"><f>A1+1</f><v>2</v></c></row>
+        </sheetData><mergeCells count="1"><mergeCell ref="C1:D1"/></mergeCells></worksheet>"#;
+    package.set_part(&part, body.as_bytes().to_vec()).unwrap();
+    style::format(&mut package, &part, ((2, 1), (2, 1)), Some("0.00"), None).unwrap();
+    let model = read_model(&package.encode().unwrap()).unwrap();
+    let sheet = &view(&model, &package).unwrap()[0];
+    assert_eq!(sheet.cells["A1"], sheet.cells["C1"]);
+    assert_eq!(sheet.cells["B1"].value_kind.as_deref(), Some("boolean"));
+    assert_eq!(sheet.cells["A2"].display, "1.00");
+    assert_eq!(sheet.cells["B2"].input, "=A1+1");
+    assert_eq!(sheet.merges, ["C1:D1"]);
+    assert!(sheet::set_cell(&package, &part, "D1", 1, 4, "blocked").is_err());
 }
 
 #[test]

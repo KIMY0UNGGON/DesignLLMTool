@@ -105,6 +105,7 @@ impl DesktopApp {
                             let (rect, response) = ui.allocate_exact_size(vec2(THUMB.0, THUMB.1), Sense::click());
                             paint_thumbnail(ui.painter(), rect, &look);
                             let on = name.as_str() == current;
+                            crate::widgets::control_info(&response, name, egui::accesskit::Role::RadioButton, Some(on));
                             if on || response.hovered() {
                                 let width = if on { 2.0 } else { 1.0 };
                                 ui.painter().rect_stroke(rect, CornerRadius::ZERO, Stroke::new(width, ui.visuals().selection.stroke.color), StrokeKind::Outside);

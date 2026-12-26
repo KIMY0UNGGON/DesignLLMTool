@@ -103,3 +103,61 @@ fn date_system_1900_date_functions_are_unchanged() {
         assert_eq!(model.get_cell_value_by_index(0, row as i32 + 1, 1).unwrap(), expected);
     }
 }
+
+#[test]
+fn coupon_periods_match_excel_across_month_ends() {
+    let rows = include_str!("../../../../docs/office/excel-coupon-boundaries.jsonl");
+    for system in [1900, 1904] {
+        let pkg = fixture(ArtifactKind::Xlsx, system == 1904);
+        let (mut model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+        let mut expected = Vec::new();
+        for line in rows.lines().skip(1) {
+            let [epoch, start, month, day, annual, half, quarter, interest]: [i32; 8] = serde_json::from_str(line).unwrap();
+            if epoch != system { continue; }
+            let end = format!("DATE(2027,{month},{day})");
+            let row = expected.len() as i32 + 1;
+            for (col, frequency) in [1, 2, 4].into_iter().enumerate() {
+                model.set_user_input(0, row, col as i32 + 1, format!("=COUPDAYS({start},{end},{frequency},1)")).unwrap();
+            }
+            model.set_user_input(0, row, 4, format!("=YEARFRAC({start},{end},0)*360")).unwrap();
+            expected.push([annual, half, quarter, interest]);
+        }
+        assert_eq!(expected.len(), 42);
+        model.evaluate();
+        for (row, values) in expected.iter().enumerate() {
+            for (col, expected) in values.iter().enumerate() {
+                let value = model.get_cell_value_by_index(0, row as i32 + 1, col as i32 + 1).unwrap();
+                assert!(matches!(value, ironcalc::base::cell::CellValue::Number(n) if (n - f64::from(*expected)).abs() < 1e-8),
+                    "{system} row {row} column {col}: {value:?} expected {expected}");
+            }
+        }
+    }
+}
+
+#[test]
+fn month_end_interest_matches_excel_in_both_date_systems() {
+    use ironcalc::base::cell::CellValue;
+    let cases = include_str!("../../../../docs/office/excel-limits.jsonl");
+    for date1904 in [false, true] {
+        let pkg = fixture(ArtifactKind::Xlsx, date1904);
+        let (mut model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+        for (row, date) in ["=DATE(2024,2,29)", "=DATE(2027,8,31)", "=DATE(2024,8,31)"].iter().enumerate() {
+            model.set_user_input(0, row as i32 + 1, 1, date.to_string()).unwrap();
+        }
+        let mut expected = Vec::new();
+        for line in cases.lines() {
+            let case: serde_json::Value = serde_json::from_str(line).unwrap();
+            if case["dates"] != "month_end" || case["epoch"] != if date1904 { "1904" } else { "1900" } { continue; }
+            let row = case["cell"].as_str().unwrap()[1..].parse::<i32>().unwrap();
+            if !matches!(row, 8..=12 | 14 | 17 | 28 | 29) { continue; }
+            model.set_user_input(0, row, 2, case["formula"].as_str().unwrap().to_owned()).unwrap();
+            expected.push((row, case["excel"].as_str().unwrap().parse::<f64>().unwrap()));
+        }
+        assert_eq!(expected.len(), 9);
+        model.evaluate();
+        for (row, expected) in expected {
+            let value = model.get_cell_value_by_index(0, row, 2).unwrap();
+            assert!(matches!(value, CellValue::Number(n) if (n - expected).abs() < 1e-9), "1904={date1904} B{row}: {value:?}");
+        }
+    }
+}

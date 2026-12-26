@@ -56,7 +56,7 @@ pub(crate) fn power(x: f64, y: f64) -> Result<f64, Error> {
         x.powf(y)
     };
     if result.is_infinite() {
-        return Err(Error::DIV);
+        return Err(if x == 0.0 { Error::DIV } else { Error::NUM });
     }
     if result.is_nan() {
         // A negative number to a power that is not an integer nor an odd root
@@ -124,6 +124,10 @@ impl<'a> Model<'a> {
         cell: CellReferenceIndex,
         op: &dyn Fn(f64, f64) -> Result<f64, Error>,
     ) -> CalcResult {
+        let op = |x, y| {
+            let n = op(x, y)?;
+            n.is_finite().then_some(n).ok_or(Error::NUM)
+        };
         let (l, r) = match (l, r) {
             (Ok(l), Ok(r)) => (l, r),
             (Err(error), Ok(NumberOrArray::Array(array))) => {

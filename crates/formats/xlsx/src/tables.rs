@@ -15,8 +15,23 @@ pub(crate) fn tables_by_sheet(package: &Package) -> DltResult<Vec<Vec<WorkbookTa
     crate::sheet::parts(package)?.iter().map(|part| sheet_tables(package, part)).collect()
 }
 
+/// Excel suffixes a typed duplicate header before updating structured references.
+pub(super) fn unique_header(pkg: &Package, part: &str, table: &str, old: &str, input: &str) -> DltResult<String> {
+    let path = crate::table_create::find_table(pkg, part, table)?;
+    let info = crate::table_refs::read_table(pkg, &path, "")?;
+    let taken: std::collections::BTreeSet<_> = info.columns.iter().filter(|name| *name != old).map(|name| name.to_lowercase()).collect();
+    let text = input.strip_prefix('\'').unwrap_or(input);
+    if !taken.contains(&text.to_lowercase()) { return Ok(input.into()); }
+    for i in 2..=taken.len() + 2 {
+        let name = format!("{text}{i}");
+        if !taken.contains(&name.to_lowercase()) { return Ok(format!("'{name}")); }
+    }
+    unreachable!()
+}
+
 fn sheet_tables(package: &Package, part: &str) -> DltResult<Vec<WorkbookTable>> {
     let text = std::str::from_utf8(package.part(part)?).map_err(invalid)?;
+    if !text.contains("tablePart") { return Ok(Vec::new()); }
     let doc = Document::parse(text).map_err(invalid)?;
     let ids: Vec<&str> = doc
         .descendants()

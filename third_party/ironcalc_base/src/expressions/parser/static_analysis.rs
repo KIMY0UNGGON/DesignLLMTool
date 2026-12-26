@@ -187,7 +187,9 @@ pub fn add_implicit_intersection(node: &mut Node, add: bool) {
             let arg_count = args.len();
             let signature = get_function_args_signature(kind, arg_count);
             for index in 0..arg_count {
-                if matches!(signature[index], Signature::Scalar)
+                // In a pre-spill cell TRANSPOSE intersects its input reference.
+                if (matches!(signature[index], Signature::Scalar)
+                    || (add && *kind == Function::Transpose))
                     && matches!(
                         run_static_analysis_on_node(&args[index]),
                         StaticResult::Range(_, _) | StaticResult::Unknown
@@ -642,12 +644,12 @@ fn args_signature_sumif_spill(arg_count: usize) -> Vec<Signature> {
     }
 }
 
-// 1 or none scalars
+// SHEET/SHEETS inspect the reference, including error-valued cells.
 fn args_signature_sheet(arg_count: usize) -> Vec<Signature> {
     if arg_count == 0 {
         vec![]
     } else if arg_count == 1 {
-        vec![Signature::Scalar]
+        vec![Signature::Vector]
     } else {
         vec![Signature::Error; arg_count]
     }
@@ -1104,7 +1106,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Iserr => args_signature_scalars(arg_count, 1, 0),
         Function::Iserror => args_signature_scalars(arg_count, 1, 0),
         Function::Iseven => args_signature_scalars(arg_count, 1, 0),
-        Function::Isformula => args_signature_scalars(arg_count, 1, 0),
+        Function::Isformula => args_signature_one_vector(arg_count),
         Function::Islogical => args_signature_scalars(arg_count, 1, 0),
         Function::Isna => args_signature_scalars(arg_count, 1, 0),
         Function::Isnontext => args_signature_scalars(arg_count, 1, 0),
@@ -1178,7 +1180,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Regexextract => args_signature_scalars(arg_count, 2, 1),
         Function::Regexreplace => args_signature_scalars(arg_count, 3, 0),
         Function::Regextest => args_signature_scalars(arg_count, 2, 0),
-        Function::T => args_signature_scalars(arg_count, 1, 0),
+        Function::T => args_signature_one_vector(arg_count),
         Function::Text => args_signature_scalars(arg_count, 2, 0),
         Function::Textafter => args_signature_textafter(arg_count),
         Function::Textbefore => args_signature_textafter(arg_count),
@@ -1334,7 +1336,7 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
         Function::Subtotal => args_signature_npv(arg_count),
         Function::Rand => args_signature_no_args(arg_count),
         Function::Randbetween => args_signature_scalars(arg_count, 2, 0),
-        Function::Formulatext => args_signature_scalars(arg_count, 1, 0),
+        Function::Formulatext => args_signature_one_vector(arg_count),
         Function::Unicode => args_signature_scalars(arg_count, 1, 0),
         Function::Unichar => args_signature_scalars(arg_count, 1, 0),
         Function::Char => args_signature_scalars(arg_count, 1, 0),
@@ -1421,7 +1423,8 @@ fn get_function_args_signature(kind: &Function, arg_count: usize) -> Vec<Signatu
             }
         }
         Function::N => args_signature_scalars(arg_count, 1, 0),
-        Function::Sheets => args_signature_scalars(arg_count, 0, 1),
+        Function::Sheets => args_signature_sheet(arg_count),
+        Function::Cell if arg_count == 2 => vec![Signature::Scalar, Signature::Vector],
         Function::Cell => args_signature_scalars(arg_count, 1, 1),
         Function::Info => args_signature_scalars(arg_count, 1, 1),
         Function::Daverage => vec![Signature::Vector, Signature::Scalar, Signature::Vector],

@@ -30,6 +30,8 @@ pub struct Loaded {
     pub flow: FlowDocument,
     pub regions: Vec<Region>,
     pub fingerprints: PreservationManifest,
+    /// The ids of the document that differ from the file's (`crate::native::rename`).
+    pub aliases: std::collections::HashMap<String, String>,
 }
 
 fn utf8<'a>(bytes: &'a [u8], part: &str) -> DltResult<&'a str> {
@@ -82,11 +84,12 @@ pub fn load_package(pkg: &Package, assets: &dyn AssetStore) -> DltResult<Loaded>
         let xml = Xml::parse(hpf).map_err(|e| parse_error(CONTENT_HPF, e))?;
         package::parse_manifest(&xml).map_err(|e| parse_error(CONTENT_HPF, e))?
     };
-    package::check_manifest_targets(pkg, &manifest).map_err(diag::malformed)?;
 
     let mut bins: Bins = Bins::new();
     for item in &manifest.items {
-        if item.href.starts_with("BinData/") || item.embedded {
+        // An item can name a file outside the package (a linked picture or video) or a part that is missing. Hangul
+        // opens both, so the item is only kept as written.
+        if (item.href.starts_with("BinData/") || item.embedded) && pkg.has_part(&item.href) {
             let bytes = pkg.part(&item.href)?;
             let asset = assets.put(bytes, &item.media_type)?;
             bins.insert(
@@ -131,7 +134,7 @@ pub fn load_package(pkg: &Package, assets: &dyn AssetStore) -> DltResult<Loaded>
         .iter()
         .map(|r| OpaqueRegion { part: r.part.clone(), anchor: r.anchor.clone(), sha256: r.sha256.clone() })
         .collect();
-    Ok(Loaded { manifest, header, bins, sections, flow, regions, fingerprints })
+    Ok(Loaded { manifest, header, bins, sections, flow, regions, fingerprints, aliases: Default::default() })
 }
 
 /// Opens bytes as HWPX and loads them.

@@ -1,3 +1,4 @@
+use super::byte_functions::Units;
 // DOLLAR, FIXED, NUMBERVALUE, PROPER, REPLACE, ARRAYTOTEXT
 
 use crate::{
@@ -11,8 +12,8 @@ use crate::{
     model::Model,
 };
 
-use super::common::broadcast_text;
-use crate::number_format::parse_finite_number;
+use super::common::{broadcast_text, position_text};
+use crate::number_format::to_precision;
 
 fn format_thousands(n: u64) -> String {
     let s = n.to_string();
@@ -31,7 +32,7 @@ fn format_thousands(n: u64) -> String {
 fn format_abs(abs_value: f64, decimals: i32, use_thousands: bool) -> String {
     if decimals >= 0 {
         let factor = 10f64.powi(decimals);
-        let rounded = (abs_value * factor).round() / factor;
+        let rounded = to_precision(abs_value * factor, 15).round() / factor;
         let int_part = rounded.floor() as u64;
         let int_str = if use_thousands {
             format_thousands(int_part)
@@ -75,7 +76,14 @@ impl<'a> Model<'a> {
         };
         let decimals = if args.len() == 2 {
             match self.get_number(&args[1], cell) {
-                Ok(f) => f.floor() as i32,
+                Ok(f) if (-308.0..=127.0).contains(&f) => f as i32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Decimal places out of bounds".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -99,9 +107,16 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let decimals = if args.len() >= 2 {
+        let decimals = if args.len() >= 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number(&args[1], cell) {
-                Ok(f) => f.floor() as i32,
+                Ok(f) if (-308.0..=127.0).contains(&f) => f as i32,
+                Ok(_) => {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Decimal places out of bounds".into(),
+                    )
+                }
                 Err(e) => return e,
             }
         } else {
@@ -117,7 +132,7 @@ impl<'a> Model<'a> {
         };
         let use_thousands = !no_commas;
         let formatted = format_abs(value.abs(), decimals, use_thousands);
-        let result = if value < 0.0 {
+        let result = if value < 0.0 && formatted.contains(|c: char| matches!(c, '1'..='9')) {
             format!("-{}", formatted)
         } else {
             formatted
@@ -135,65 +150,52 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(e) => return e,
         };
-        let decimal_sep = if args.len() >= 2 {
-            match self.get_string(&args[1], cell) {
-                Ok(s) => s,
+        let mut separators = ['.', ','];
+        for (index, arg) in args.iter().skip(1).enumerate() {
+            match self.get_string(arg, cell) {
+                Ok(s) => match s.chars().next() {
+                    Some(ch) => separators[index] = ch,
+                    None => {
+                        return CalcResult::new_error(Error::VALUE, cell, "Empty separator".into())
+                    }
+                },
                 Err(e) => return e,
             }
-        } else {
-            ".".to_string()
-        };
-        let group_sep = if args.len() == 3 {
-            match self.get_string(&args[2], cell) {
-                Ok(s) => s,
-                Err(e) => return e,
-            }
-        } else {
-            ",".to_string()
-        };
-
-        if decimal_sep.is_empty() || decimal_sep == group_sep {
-            return CalcResult::new_error(Error::VALUE, cell, "Invalid separators".to_string());
         }
-
-        let trimmed = text.trim();
-
-        // Handle percentage suffix
-        let (trimmed, pct_count) = {
-            let mut t = trimmed;
-            let mut count = 0u32;
-            while t.ends_with('%') {
-                t = &t[..t.len() - 1];
-                count += 1;
-            }
-            (t.trim_end(), count)
-        };
-
-        if trimmed.is_empty() {
-            return CalcResult::new_error(Error::VALUE, cell, "Empty string".to_string());
+        if args.len() == 2 && separators[0] == ',' {
+            separators[1] = '.';
         }
-
-        // Remove group separators, replace decimal separator with '.'
-        let cleaned = trimmed.replace(&group_sep, "");
-        let cleaned = cleaned.replace(&decimal_sep, ".");
-
-        // Reject if more than one '.' after replacement
-        if cleaned.matches('.').count() > 1 {
-            return CalcResult::new_error(
-                Error::VALUE,
-                cell,
-                "Multiple decimal separators".to_string(),
-            );
+        let [decimal, group] = separators;
+        if decimal == group && args.len() == 3 {
+            return CalcResult::new_error(Error::VALUE, cell, "Identical separators".into());
         }
-
-        match parse_finite_number(&cleaned) {
-            Some(mut v) => {
-                for _ in 0..pct_count {
-                    v /= 100.0;
+        if text.is_empty() {
+            return CalcResult::Number(0.0);
+        }
+        let mut cleaned = String::new();
+        let mut fraction = false;
+        for ch in text.chars().filter(|c| *c != ' ') {
+            if ch == decimal {
+                if fraction {
+                    return CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Repeated decimal separator".into(),
+                    );
                 }
-                CalcResult::Number(v)
+                fraction = true;
+                cleaned.push('.');
+            } else if ch == group {
+                if fraction {
+                    return CalcResult::new_error(Error::VALUE, cell, "Group after decimal".into());
+                }
+            } else {
+                cleaned.push(ch);
             }
-            None => CalcResult::new_error(Error::VALUE, cell, "Cannot parse number".to_string()),
+        }
+        match self.excel_value(&cleaned) {
+            Some(v) => CalcResult::Number(v),
+            None => CalcResult::new_error(Error::VALUE, cell, "Cannot parse number".into()),
         }
     }
 
@@ -206,6 +208,14 @@ impl<'a> Model<'a> {
     /// Replaces num_chars characters starting at start_num (1-indexed) with new_text.
     /// If any of the arguments is an array it works element by element.
     pub(crate) fn fn_replace(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.replace_text(args, cell, Units::Utf16)
+    }
+    pub(super) fn replace_text(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        units: Units,
+    ) -> CalcResult {
         if args.len() != 4 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -234,6 +244,7 @@ impl<'a> Model<'a> {
                     self.text_number(start_num.elem(i, j)),
                     self.text_number(num_chars.elem(i, j)),
                     new_text.elem(i, j),
+                    units,
                 )
             },
         )
@@ -246,8 +257,9 @@ fn replace_element(
     start_num: Result<f64, Error>,
     num_chars: Result<f64, Error>,
     new_text: &ArrayNode,
+    units: Units,
 ) -> Result<ArrayNode, Error> {
-    let old_text = array_node_to_string(old_text)?;
+    let old_text = position_text(old_text)?;
     let start_num = start_num?.floor();
     if start_num < 1.0 {
         return Err(Error::VALUE);
@@ -258,25 +270,28 @@ fn replace_element(
     }
     let new_text = array_node_to_string(new_text)?;
 
-    let chars: Vec<char> = old_text.chars().collect();
-    let len = chars.len();
-    // start_num is 1-indexed; clamp to valid range
-    let start = (start_num as usize - 1).min(len);
-    let end = start.saturating_add(num_chars as usize).min(len);
-    let result: String = chars[..start]
-        .iter()
-        .copied()
-        .chain(new_text.chars())
-        .chain(chars[end..].iter().copied())
-        .collect();
+    if num_chars > i32::MAX as f64 {
+        return Err(Error::VALUE);
+    }
+    let start = start_num as usize - 1;
+    let mut result = units.slice(&old_text, 0, start);
+    result.push_str(&new_text);
+    result.push_str(&units.slice(
+        &old_text,
+        start.saturating_add(num_chars as usize),
+        usize::MAX,
+    ));
     Ok(ArrayNode::String(result))
 }
 
 fn proper_case(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     let mut capitalize_next = true;
-    for c in s.chars() {
-        if c.is_alphabetic() {
+    for c in super::byte_functions::control_units(s).chars() {
+        if super::byte_functions::xml_control(c) {
+            result.push(c);
+            capitalize_next = true;
+        } else if c.is_alphabetic() {
             if capitalize_next {
                 result.extend(c.to_uppercase());
                 capitalize_next = false;

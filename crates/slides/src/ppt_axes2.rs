@@ -431,6 +431,10 @@ fn runs_case(run: &mut Run, truth: &Truth, case: &Value) {
         Ok(b) => b,
         Err(message) => return run.differ("save", "saved", message),
     };
+    if matches!(case["axes"]["edit"].as_str(), Some("insert/end" | "replace/end" | "insert/mid4")) {
+        let report = SlidesEngine.verify_saved(&edited, &saved, &env.ctx()).unwrap();
+        assert!(!report.diagnostics.iter().any(|d| d.blocking), "{}: {:?}", run.id, report.diagnostics);
+    }
     let theirs = ppt_output(truth, case);
     let (want, got) = (xml_paras(&theirs, 0, "T1"), xml_paras(&saved, 0, "T1"));
     let (wa, ga) = (want.as_array().unwrap(), got.as_array().unwrap());
@@ -604,6 +608,43 @@ fn inherit_case(run: &mut Run, truth: &Truth, case: &Value) {
     run.output = Some(saved);
 }
 
+fn geometry_node(artifact: &Artifact, id: u32) -> Option<Node> {
+    node_by_id(artifact, 0, id).cloned().or_else(|| {
+        let state = crate::state_of(artifact).unwrap();
+        let page = &state.pages[0].id;
+        let key = format!("{page}:group:{id}");
+        crate::page_map(&state.mappings, page).unwrap().display.into_iter().find(|item| item.node.id == key).map(|item| item.node)
+    })
+}
+
+#[test]
+fn a_group_move_then_a_copy_preserves_both_frames() {
+    let env = Env::new();
+    let truth = truth();
+    let case = truth.cases.iter().find(|c| c["id"] == "geometry/move/G").unwrap();
+    let input = input_of(&truth, case);
+    let opened = env.open(&input).unwrap();
+    let page_id = pages(&opened)[0].id.clone();
+    let id = shape_id(&slide_xml(&input, 0), "G");
+    let group = geometry_node(&opened, id).unwrap();
+    let step = &case["edit"][0];
+    let bounds = Rect { x: group.bounds.x + emu(&step["dx"]), y: group.bounds.y + emu(&step["dy"]), ..group.bounds };
+    let edited = env.change(&opened, vec![
+        Operation::SetGeometry { node_id: group.id, bounds },
+        Operation::DuplicatePage { page_id, index: 1 },
+    ]).unwrap();
+    for page in pages(&edited) {
+        let key = format!("{}:group:{id}", page.id);
+        assert_eq!(SlidesEngine.inspect(&edited, &[key]).unwrap()[0]["bounds"], json!(bounds));
+    }
+    let saved = env.save(&edited).unwrap();
+    let report = SlidesEngine.verify_saved(&edited, &saved, &env.ctx()).unwrap();
+    assert!(!report.diagnostics.iter().any(|d| d.blocking), "{:?}", report.diagnostics);
+    if let Some(dir) = std::env::var_os("DLT_PPT_DUMP") {
+        std::fs::write(std::path::Path::new(&dir).join("group-copy.pptx"), saved).unwrap();
+    }
+}
+
 fn geometry_case(run: &mut Run, truth: &Truth, case: &Value) {
     let env = run.env;
     let input = input_of(truth, case);
@@ -614,7 +655,12 @@ fn geometry_case(run: &mut Run, truth: &Truth, case: &Value) {
     let op = step["op"].as_str().unwrap();
     let target = step.get("shape").and_then(Value::as_str).map(str::to_owned);
     let in_group = matches!(target.as_deref(), Some("G") | Some("GA") | Some("GB"));
-    let node = target.as_deref().and_then(|t| node_by_id(&artifact, 0, shape_id(&xml, t))).cloned();
+    let node = target.as_deref().and_then(|t| geometry_node(&artifact, shape_id(&xml, t)));
+    let doc = Document::parse(&xml).unwrap();
+    let parent = all_shapes(&doc).into_iter().find(|(name, _, _)| Some(name) == target.as_ref())
+        .and_then(|(_, _, n)| n.parent_element()).filter(|p| p.has_tag_name((NS_P, "grpSp")))
+        .and_then(name_of).map(|(name, _)| name);
+    let digest = in_group.then(|| SlidesEngine.content_digest(&artifact).unwrap());
     let operation = match (op, &node) {
         ("adjust", _) => return run.unsupported("no operation sets a preset adjustment (a:avLst) of a slide shape"),
         (_, None) if target.is_some() => {
@@ -657,6 +703,13 @@ fn geometry_case(run: &mut Run, truth: &Truth, case: &Value) {
     };
     let theirs = ppt_output(truth, case);
     let (before, want, got) = (geos(&input), geos(&theirs), geos(&saved));
+    if let Some(digest) = digest {
+        let report = SlidesEngine.verify_saved(&artifact, &saved, &env.ctx()).unwrap();
+        assert!(!report.diagnostics.iter().any(|d| d.blocking), "{}: {:?}", run.id, report.diagnostics);
+        if op != "delete" {
+            assert_eq!(digest.content, SlidesEngine.content_digest(&artifact).unwrap().content, "{}", run.id);
+        }
+    }
     // The target (and a new shape: the one the input lacks) against PowerPoint's saved geometry.
     let new_name = |m: &BTreeMap<String, Geo>| m.keys().find(|k| !before.contains_key(*k)).cloned();
     let pairs: Vec<(String, Option<Geo>, Option<Geo>)> = if op == "add" {
@@ -681,8 +734,9 @@ fn geometry_case(run: &mut Run, truth: &Truth, case: &Value) {
     }
     // The product's model of the target against PowerPoint's COM reading.
     if let (Some(t), true) = (&target, op != "delete") {
-        let reading = case["ppt"]["shapes"].as_array().unwrap().iter().find(|s| s["name"] == t.as_str()).cloned();
-        if let (Some(r), Some(n)) = (reading, node_by_id(&artifact, 0, shape_id(&xml, t))) {
+        let reading = case["ppt"]["shapes"].as_array().unwrap().iter()
+            .flat_map(|s| std::iter::once(s).chain(s["children"].as_array().into_iter().flatten())).find(|s| s["name"] == t.as_str());
+        if let (Some(r), Some(n)) = (reading, geometry_node(&artifact, shape_id(&xml, t))) {
             let b = r["box"].as_array().unwrap();
             let want_box = [emu(&b[0]), emu(&b[1]), emu(&b[2]), emu(&b[3])];
             let got_box = [n.bounds.x, n.bounds.y, n.bounds.width, n.bounds.height];
@@ -706,6 +760,12 @@ fn geometry_case(run: &mut Run, truth: &Truth, case: &Value) {
         }
         let after = got.get(name);
         run.compared += 1;
+        // The parent is part of a member edit. Check its complete frame against PowerPoint,
+        // including the disappearance of a two-member group after deletion.
+        if parent.as_ref() == Some(name) {
+            run.check("parent group", want.get(name), after);
+            continue;
+        }
         if after != Some(g) {
             let id = run.id.clone();
             run.note(format!("untouched {id} {name}"), format!("input {g:?}, saved {after:?}"));
@@ -919,10 +979,12 @@ fn repeat(run: &mut Run, case: &Value) {
     }
 }
 
-fn reopen_records() -> BTreeMap<String, Value> {
-    let mut lines = REOPEN.lines().filter(|l| !l.trim().is_empty());
-    lines.next();
-    lines.map(|l| serde_json::from_str::<Value>(l).unwrap()).map(|v| (v["id"].as_str().unwrap().to_owned(), v)).collect()
+fn reopen_records() -> BTreeMap<(String, String), Value> {
+    // Keep the original observations and the remeasured files addressable by their actual hashes.
+    REOPEN.lines().skip(1).chain(include_str!("ppt_axes2_reopen.jsonl").lines())
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|v| ((v["id"].as_str().unwrap().to_owned(), v["sha256"].as_str().unwrap().to_owned()), v)).collect()
 }
 
 fn word_centres(page: &Value) -> BTreeMap<String, Vec<(f64, f64)>> {
@@ -1126,7 +1188,8 @@ fn replay() -> Replay {
             other => panic!("unknown family {other}"),
         }
         repeat(&mut run, case);
-        reopen_compare(&mut run, case, records.get(&id), &mut out.stale);
+        let record = run.output.as_ref().and_then(|bytes| records.get(&(id.clone(), sha256(bytes))));
+        reopen_compare(&mut run, case, record, &mut out.stale);
         if let (Some(dir), Some(bytes)) = (&dump, &run.output) {
             std::fs::create_dir_all(dir).unwrap();
             let file = format!("{n:03}.pptx");

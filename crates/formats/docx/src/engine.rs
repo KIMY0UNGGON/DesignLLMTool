@@ -10,7 +10,7 @@ use designllm_contracts::{
     json_hash, sha256, Artifact, ArtifactBody, ArtifactKind, AssetRef, AssetStore, CapabilityReport, ContentDigest,
     CreateRequest, Diagnostic, DltError, DltResult, EncodedOutput, EngineAdapter, EngineContext, Editability, ErrorCode,
     ExportRequest, Feature, FeatureSupport, FlowBlock, FlowDocument, FlowStyleInfo, Id, NativeSource, OpenInput, Operation, OpaqueRegion,
-    PreparedChange, PreservationManifest, PreservationVerification, RenderScene, Support,
+    Paragraph, PreparedChange, PreservationManifest, PreservationVerification, RenderScene, Support,
 };
 use designllm_contracts::design_policy::{DirectFormattingPolicy, FEATURE_ARTIFACT_DESIGN_SYSTEM};
 use designllm_contracts::{DesignSystemRef, TokenDef};
@@ -642,14 +642,14 @@ fn paragraph_left_indents(artifact: &Artifact, _context: &EngineContext<'_>) -> 
     Ok(out)
 }
 
-/// The mark's run style of each paragraph of `document` without runs (`flow::LayoutOptions::mark_styles`), as the parser reads it
+/// Applies layout-only run metrics to the document copy and collects the mark styles of paragraphs without runs
 /// (`parse::mark_style`): the paragraph's own `w:pPr/w:rPr` from the original file through its record, over its paragraph style, the
 /// table style of its cell and the document defaults, with the named-style edits applied. A paragraph without a record (one an edit
 /// added) has no mark properties of its own. Without the original file the map is empty and such paragraphs keep the default style.
 /// The map also holds the mark of each paragraph whose last line can be a line of its mark (`parse::mark_line_possible`), and the
 /// second value the hidden runs and marks (`flow::LayoutOptions::hidden`, `parse::run_hidden`, `parse::mark_hidden`) read the same
 /// way: a run's own `w:rPr` through its record, over its character style, paragraph style, cell table style and document defaults.
-fn paragraph_mark_styles(artifact: &Artifact, context: &EngineContext<'_>, document: &FlowDocument) -> DltResult<(BTreeMap<Id, designllm_contracts::Style>, flow::HiddenText)> {
+fn paragraph_mark_styles(artifact: &Artifact, context: &EngineContext<'_>, document: &mut FlowDocument) -> DltResult<(BTreeMap<Id, designllm_contracts::Style>, flow::HiddenText)> {
     let mut out = (BTreeMap::new(), flow::HiddenText::default());
     let Some(native) = artifact.native.as_ref() else { return Ok(out) };
     let records = model::records_from_mappings(&native.mappings)?;
@@ -662,8 +662,8 @@ fn paragraph_mark_styles(artifact: &Artifact, context: &EngineContext<'_>, docum
     styles.apply_overrides(&overrides);
     let package = guard::open_input_package(&original.bytes)?;
     let tree = tree::Tree::parse(package.part(&original.doc_part)?)?;
-    for section in &document.sections {
-        collect_mark_styles(&section.blocks, &records, &tree, &styles, None, &mut out);
+    for section in &mut document.sections {
+        collect_mark_styles(&mut section.blocks, &records, &tree, &styles, None, &mut out);
     }
     Ok(out)
 }
@@ -761,7 +761,7 @@ fn remove_deleted_rows(artifact: &Artifact, context: &EngineContext<'_>, documen
 
 /// [`paragraph_mark_styles`] for `blocks`, which lie in a table cell of the table style `table` (None outside a table), as
 /// `ops::refresh_blocks` resolves a cell's runs.
-fn collect_mark_styles(blocks: &[FlowBlock], records: &model::Records, tree: &tree::Tree<'_>, styles: &StyleTable, table: Option<&crate::styles::CellStyle<'_>>, out: &mut (BTreeMap<Id, designllm_contracts::Style>, flow::HiddenText)) {
+fn collect_mark_styles(blocks: &mut [FlowBlock], records: &model::Records, tree: &tree::Tree<'_>, styles: &StyleTable, table: Option<&crate::styles::CellStyle<'_>>, out: &mut (BTreeMap<Id, designllm_contracts::Style>, flow::HiddenText)) {
     for block in blocks {
         match block {
             FlowBlock::Paragraph(p) => {
@@ -769,10 +769,14 @@ fn collect_mark_styles(blocks: &[FlowBlock], records: &model::Records, tree: &tr
                 let kids = node.map(tree::elements).unwrap_or_default();
                 let ppr = kids.iter().copied().find(|child| tree::is_w(*child, "pPr"));
                 let pstyle = p.style_ref.as_deref();
-                for run in &p.runs {
+                for run in &mut p.runs {
                     let custom_mark = matches!(records.get(&run.id), Some(model::Rec::Run { atom: true, .. }))
                         && model::run_child(tree.root(), &kids, records, &run.id).is_some_and(parse::custom_mark_reference);
-                    if custom_mark || deleted_run(tree.root(), records, &kids, &run.id) || parse::run_hidden(styles, pstyle, run_properties(tree.root(), records, &kids, &run.id), table) {
+                    let rpr = run_properties(tree.root(), records, &kids, &run.id);
+                    let direct = RunProps::parse(rpr, &styles.theme);
+                    let rstyle = rpr.and_then(|r| r.children().find(|n| tree::is_w(*n, "rStyle"))).and_then(|n| tree::w_attr(n, "val"));
+                    styles.apply_run_metrics(run, pstyle, rstyle, &direct, table);
+                    if custom_mark || deleted_run(tree.root(), records, &kids, &run.id) || styles.run_hidden_in(pstyle, rstyle, &direct, table) {
                         out.1.runs.insert(run.id.clone());
                     }
                 }
@@ -794,10 +798,10 @@ fn collect_mark_styles(blocks: &[FlowBlock], records: &model::Records, tree: &tr
                 };
                 let spans: Vec<Vec<(usize, usize)>> = t.rows.iter().map(|row| row.iter().map(|cell| (cell.column_span as usize, cell.row_span as usize)).collect()).collect();
                 let places = crate::styles::table_places(&spans, t.column_widths.len());
-                for (r, row) in t.rows.iter().enumerate() {
-                    for (c, cell) in row.iter().enumerate() {
+                for (r, row) in t.rows.iter_mut().enumerate() {
+                    for (c, cell) in row.iter_mut().enumerate() {
                         let cell_style = styles.table_style_at(&look, places[r][c]);
-                        collect_mark_styles(&cell.blocks, records, tree, styles, Some(&cell_style), out);
+                        collect_mark_styles(&mut cell.blocks, records, tree, styles, Some(&cell_style), out);
                     }
                 }
             }
@@ -842,12 +846,6 @@ fn distributed_paragraphs(artifact: &Artifact, context: &EngineContext<'_>, docu
     paragraph_set(artifact, context, document, false, |styles, pstyle, direct| styles.para_distribute(pstyle, direct))
 }
 
-/// How each paragraph breaks its lines (`flow::LayoutOptions::word_breaks`, docs/office/word-kinsoku-model.md): its document's East
-/// Asian language, `w:wordWrap` and `w:kinsoku`, read as widow control is.
-fn word_breaks_paragraphs(artifact: &Artifact, context: &EngineContext<'_>, document: &FlowDocument) -> DltResult<BTreeMap<Id, flow::WordBreaks>> {
-    paragraph_map(artifact, context, document, |styles, pstyle, direct| Some(styles.para_word_breaks(pstyle, direct)))
-}
-
 /// How the paragraphs of a story (a note, a header or footer, a text box) break and spread their lines, read by the parser from
 /// each paragraph's and run's own properties over their styles (`parse::PartBlocks::breaks`): each paragraph's `w:wordWrap` and
 /// `w:kinsoku` (`flow::LayoutOptions::word_breaks`), the East Asian language of its runs that is not Korean
@@ -872,23 +870,29 @@ fn widow_control_paragraphs(artifact: &Artifact, context: &EngineContext<'_>, do
     paragraph_set(artifact, context, document, true, |styles, pstyle, direct| styles.para_widow_control(pstyle, direct))
 }
 
+pub(crate) fn set_auto_spacing(runs: &mut [designllm_contracts::TextRun], letters: bool, digits: bool) {
+    for run in runs {
+        if let Some(shaping) = run.style.shaping.as_mut() {
+            shaping.east_asian_letter_spacing &= letters;
+            shaping.east_asian_digit_spacing &= digits;
+            // Flow clears shaping.spacing for its run-boundary probe. Keep the left run's
+            // advance in the layout style so the spacing contribution to the gap survives (334).
+            if shaping.spacing != 0 {
+                run.style.letter_spacing.get_or_insert(shaping.spacing);
+            }
+        }
+    }
+}
+
 /// Turns off the East Asian-Latin space (`TextShaping::east_asian_letter_spacing`, `east_asian_digit_spacing`, on in every DOCX run)
 /// in the runs of the paragraphs whose `w:autoSpaceDE` or `w:autoSpaceDN`, read as widow control is, is off (Word 16,
 /// docs/office/word-autospace-model.md §4.3).
 fn east_asian_spacing(artifact: &Artifact, context: &EngineContext<'_>, document: &mut FlowDocument) -> DltResult<()> {
     let no_letters = paragraph_set(artifact, context, document, false, |styles, pstyle, direct| !styles.para_east_asian_spacing(pstyle, direct).0)?;
     let no_digits = paragraph_set(artifact, context, document, false, |styles, pstyle, direct| !styles.para_east_asian_spacing(pstyle, direct).1)?;
-    if no_letters.is_empty() && no_digits.is_empty() {
-        return Ok(());
-    }
     flow::tree::for_each_paragraph_mut(document, |p| {
         let (letters, digits) = (!no_letters.contains(&p.id), !no_digits.contains(&p.id));
-        for run in &mut p.runs {
-            if let Some(shaping) = run.style.shaping.as_mut() {
-                shaping.east_asian_letter_spacing &= letters;
-                shaping.east_asian_digit_spacing &= digits;
-            }
-        }
+        set_auto_spacing(&mut p.runs, letters, digits);
     });
     Ok(())
 }
@@ -1229,11 +1233,11 @@ fn paragraph_set(artifact: &Artifact, context: &EngineContext<'_>, document: &Fl
         }
         return Ok(out);
     }
-    Ok(paragraph_map(artifact, context, document, |styles, pstyle, direct| flag(styles, pstyle, direct).then_some(()))?.into_keys().collect())
+    Ok(paragraph_map(artifact, context, document, |styles, p, direct| flag(styles, p.style_ref.as_deref(), direct).then_some(()))?.into_keys().collect())
 }
 
 /// The paragraphs of `document` that `value` gives something, read as [`paragraph_set`] reads them; none without an original.
-fn paragraph_map<T>(artifact: &Artifact, context: &EngineContext<'_>, document: &FlowDocument, value: impl Fn(&StyleTable, Option<&str>, &ParaProps) -> Option<T>) -> DltResult<BTreeMap<Id, T>> {
+fn paragraph_map<T>(artifact: &Artifact, context: &EngineContext<'_>, document: &FlowDocument, mut value: impl FnMut(&StyleTable, &Paragraph, &ParaProps) -> Option<T>) -> DltResult<BTreeMap<Id, T>> {
     let mut out = BTreeMap::new();
     let Some(native) = artifact.native.as_ref() else { return Ok(out) };
     let records = model::records_from_mappings(&native.mappings)?;
@@ -1248,7 +1252,7 @@ fn paragraph_map<T>(artifact: &Artifact, context: &EngineContext<'_>, document: 
             }
             None => ParaProps::default(),
         };
-        if let Some(value) = value(&original.styles, p.style_ref.as_deref(), &direct) {
+        if let Some(value) = value(&original.styles, p, &direct) {
             out.insert(p.id.clone(), value);
         }
     });
@@ -1606,6 +1610,7 @@ impl DocxEngine {
             let records = model::records_from_mappings(&native.mappings)?;
             write::settle_split_regions(&mut native.preservation, &doc_part, &document, &records, &encoded.bytes)?;
             review.store(&mut native.preserved);
+            crate::review_change::store(&encoded.bytes, &document, &mut native.preserved)?;
             crate::field_keys::store(&document, &records, &mut native.preserved);
             crate::text_box_edit::store(&original, &document, &records, &mut native.preserved);
         }
@@ -1640,6 +1645,19 @@ impl DocxEngine {
                 let next = self.rebuild(artifact, &rewritten, "comment", context)?;
                 Ok((next, vec![range.paragraph_id.clone()], Vec::new()))
             }
+            Operation::ReplyComment { comment_id, text, author, initials } => {
+                let reply = crate::review::NewComment::new(text, author.as_deref(), initials.as_deref())?;
+                let bytes = self.encode_with_released(artifact, context)?.0.bytes;
+                let rewritten = crate::comment_thread::reply(&bytes, comment_id, &reply)?;
+                let next = self.rebuild(artifact, &rewritten, "comment reply", context)?;
+                Ok((next, Vec::new(), Vec::new()))
+            }
+            Operation::SetCommentDone { comment_id, done } => {
+                let bytes = self.encode_with_released(artifact, context)?.0.bytes;
+                let rewritten = crate::comment_thread::set_done(&bytes, comment_id, *done)?;
+                let next = self.rebuild(artifact, &rewritten, "comment state", context)?;
+                Ok((next, Vec::new(), Vec::new()))
+            }
             Operation::RemoveComment { comment_id } => {
                 let bytes = self.encode_with_released(artifact, context)?.0.bytes;
                 let rewritten = crate::review::remove_comment(&bytes, comment_id)?;
@@ -1654,6 +1672,30 @@ impl DocxEngine {
                 flow::tree::for_each_paragraph(document_of(&next)?, |p| changed.push(p.id.clone()));
                 Ok((next, changed, Vec::new()))
             }
+            Operation::ResolveRevision { accept, revision_id, ranges } => {
+                let target = match (revision_id, ranges.as_slice()) {
+                    (Some(id), []) => crate::review_change::Target::Change(id),
+                    (None, ranges @ [_, ..]) => crate::review_change::Target::Selection(ranges),
+                    _ => return Err(DltError::invalid("resolve_revision takes either revision_id or ranges")),
+                };
+                let bytes = self.encode_with_released(artifact, context)?.0.bytes;
+                let (rewritten, left) = crate::review_change::resolve(&bytes, document_of(artifact)?, &target, *accept)?;
+                let next = self.rebuild(artifact, &rewritten, if *accept { "acceptance of a change" } else { "rejection of a change" }, context)?;
+                let canon = |p: &designllm_contracts::Paragraph| model::canon_block(&FlowBlock::Paragraph(p.clone()), true);
+                let mut before: BTreeMap<&Id, Value> = BTreeMap::new();
+                flow::tree::for_each_paragraph(document_of(artifact)?, |p| {
+                    before.insert(&p.id, canon(p));
+                });
+                let mut changed = Vec::new();
+                flow::tree::for_each_paragraph(document_of(&next)?, |p| {
+                    if before.get(&p.id) != Some(&canon(p)) {
+                        changed.push(p.id.clone());
+                    }
+                });
+                let notes = left.into_iter().map(|message| crate::diag::info(crate::diag::UNSUPPORTED_FIELD, message, None)).collect();
+                Ok((next, changed, notes))
+            }
+            Operation::ReplaceText { range, .. } => crate::column_break::apply(self, artifact, &original, range, context),
             Operation::InsertTableOfContents { section_id, index } => crate::toc::insert(self, artifact, &original, section_id, *index, context),
             Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } => crate::format_marks::apply(self, artifact, &original, operation, context),
             Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } => crate::bookmark::apply(self, artifact, &original, operation, context),
@@ -1664,6 +1706,8 @@ impl DocxEngine {
             Operation::SetEndnotePosition { .. } => crate::endnote_position::apply(self, artifact, &original, operation, context),
             Operation::SetPageBorders { .. } => crate::page_border::apply(self, artifact, &original, operation, context),
             Operation::SetPageColor { .. } => crate::page_color::apply(self, artifact, &original, operation, context),
+            Operation::EditOfficeObject { object_id, edit } => crate::table_structure::apply(self, artifact, &original, object_id, crate::table_structure::TableEdit::Office(edit), context),
+            Operation::SetStyle { node_ids, patch } => crate::table_structure::align_cells(self, artifact, &original, node_ids, patch, context),
             _ => Err(DltError::new(ErrorCode::IntegrityError, "not an operation that rewrites the package")),
         }
     }
@@ -1692,6 +1736,7 @@ impl DocxEngine {
             TRACK_REVISIONS,
             designllm_contracts::DOCX_COMMENTS_KEY,
             designllm_contracts::DOCX_REVISION_COUNT_KEY,
+            designllm_contracts::DOCX_REVISIONS_KEY,
             designllm_contracts::DOCX_BOOKMARKS_KEY,
             designllm_contracts::DOCX_TEXT_BOXES_KEY,
             designllm_contracts::DOCX_ENDNOTES_SECTION_END_KEY,
@@ -1924,6 +1969,7 @@ impl EngineAdapter for DocxEngine {
         // that cannot be read leaves them out; opening does not depend on them.
         if let Ok(review) = crate::review::summary(&original.bytes) {
             review.store(&mut preserved);
+            let _ = crate::review_change::store(&original.bytes, &parsed.document, &mut preserved);
         }
         crate::field_keys::store(&parsed.document, &parsed.records, &mut preserved);
         crate::text_box_edit::store(&original, &parsed.document, &parsed.records, &mut preserved);
@@ -2002,7 +2048,7 @@ impl EngineAdapter for DocxEngine {
         );
         report.insert(
             Feature::Tables,
-            feature(Support::Supported, Support::Approximate, Support::Approximate, Support::Supported, Support::Supported, "grid widths and cell text; spans and vertical merges are kept; rows and columns cannot be added"),
+            feature(Support::Supported, Support::Approximate, Support::Approximate, Support::Supported, Support::Supported, "grid widths and cell text; spans and vertical merges are kept; rows and columns can be inserted and deleted, and a cell that is not merged can be split"),
         );
         report.insert(
             Feature::Images,
@@ -2014,7 +2060,7 @@ impl EngineAdapter for DocxEngine {
         );
         report.insert(
             Feature::Notes,
-            feature(Support::Approximate, Support::Approximate, Support::Unsupported, Support::PreserveOnly, Support::PreserveOnly, "footnotes are drawn at the bottom of their page and endnotes at the end of the document, under a separator line; comments and tracked changes are kept as XML and not drawn; no note is edited"),
+            feature(Support::Approximate, Support::Approximate, Support::Approximate, Support::Supported, Support::Approximate, "footnotes and endnotes can be inserted and their plain paragraph text replaced by note paragraph ID with tracking off"),
         );
         for f in [
             Feature::Diagram,
@@ -2227,6 +2273,11 @@ impl EngineAdapter for DocxEngine {
             let (next, changed, diagnostics) = self.package_change(artifact, operation, context)?;
             return self.finish_change(next, changed, diagnostics, context);
         }
+        if let [Operation::ReplaceText { range, text }] = operations {
+            if let Some(next) = crate::notes::replace_text(self, artifact, range, text, context)? {
+                return self.finish_change(next, vec![range.paragraph_id.clone()], Vec::new(), context);
+            }
+        }
         // The text of a text box (record 434): the box is rewritten in the package, which becomes the native base.
         if crate::text_box_edit::targets_box(operations) {
             let (next, changed, diagnostics) = crate::text_box_edit::apply(self, artifact, operations, context)?;
@@ -2357,7 +2408,7 @@ impl EngineAdapter for DocxEngine {
         let picture_blocks = picture_paragraphs(artifact, context, &mut document)?;
         // An empty paragraph is a line of its mark's font (Word 16, docs/office/word-layout-model.md §4.7).
         // Hidden runs and paragraph marks take no room (§4.12): the pitch of a multiple leaves the hidden runs out.
-        let (mut mark_styles, mut hidden) = paragraph_mark_styles(artifact, context, &document)?;
+        let (mut mark_styles, mut hidden) = paragraph_mark_styles(artifact, context, &mut document)?;
         // A font that is not installed is drawn in its font table alternate name (docs/office/word-font-model.md §4.7).
         crate::styles::alt_names_for_layout(artifact, context, &mut document, &mut mark_styles)?;
         // An equation is a line of the math font holding Word's box of the equation, and a display equation is centred
@@ -2446,8 +2497,18 @@ impl EngineAdapter for DocxEngine {
         let body_frames = body_frames(artifact, context, &document)?;
         let frames = crate::frames::load(artifact, context, &document)?;
         let line_grid = line_grid_paragraphs(artifact, context, &document)?;
+        let mut line_units = BTreeMap::new();
+        let mut word_breaks = paragraph_map(artifact, context, &document, |styles, p, direct| {
+            let style = p.style_ref.as_deref();
+            if p.format.line_spacing_percent.is_some() {
+                let (line, _) = styles.para_line_spacing(style, direct, None);
+                if let Some(units) = crate::props::native_multiple(line, p.format.line_spacing_percent) {
+                    line_units.insert(p.id.clone(), units);
+                }
+            }
+            Some(styles.para_word_breaks(style, direct))
+        })?;
         let char_cells = char_cells_paragraphs(artifact, context, &document)?;
-        let mut word_breaks = word_breaks_paragraphs(artifact, context, &document)?;
         let mut east_asian_langs = east_asian_lang_runs(artifact, context, &document)?;
         let mut tab_sets = paragraph_tab_sets(artifact, context, &document)?;
         if let Some(notes) = notes.as_ref() {
@@ -2478,6 +2539,7 @@ impl EngineAdapter for DocxEngine {
             distributed: Some(&distributed),
             keep_next: Some(&keep_next),
             line_grid: Some(&line_grid),
+            line_units: Some(&line_units),
             char_cells: Some(&char_cells),
             word_breaks: Some(&word_breaks),
             east_asian_langs: Some(&east_asian_langs),
@@ -2494,6 +2556,7 @@ impl EngineAdapter for DocxEngine {
             ..Default::default()
         };
         let (mut scene, slices) = flow::layout_flow_with_notes(&document, &links, options, context)?;
+        crate::cell_lines::draw(&mut scene, artifact, context)?;
         if let Some(notes) = notes.as_ref() {
             let areas = crate::notes::footnote_areas(&scene, &slices, notes, (note_separator, note_continuation), &document, &first_page_bottoms, context)?;
             crate::notes::draw(&mut scene, areas, notes, context)?;
@@ -2898,7 +2961,7 @@ mod boundary_lines_tests {
         let xml = format!(r#"<w:tbl {NS}>{rows}</w:tbl>"#);
         let doc = roxmltree::Document::parse(&xml).unwrap();
         let rows: Vec<_> = tree::elements(doc.root_element()).into_iter().filter(|n| tree::is_w(*n, "tr")).collect();
-        boundary_lines(&rows, &EDGES)
+        boundary_lines(&rows, &EDGES, 0, &crate::styles::StyleTable::default(), &mut Default::default())
     }
 
     fn cell(pr: &str) -> String {
@@ -2908,7 +2971,7 @@ mod boundary_lines_tests {
     const SPAN2: &str = r#"<w:gridSpan w:val="2"/>"#;
 
     #[test]
-    fn a_spanned_cell_border_reaches_every_column_it_covers_and_a_merged_cell_keeps_the_inside_edge() {
+    fn a_spanned_cell_border_reaches_every_column_even_inside_a_vertical_merge() {
         // Three grid columns. Row 1's last cell bottom is sz12; row 2's first cell spans two columns, starts a vertical merge and
         // has a sz24 bottom; row 3 continues the merge with a sz24 top and its last cell's bottom is nil.
         let bottom = |sz: &str| format!(r#"<w:tcBorders><w:bottom w:val="single" w:sz="{sz}" w:color="auto"/></w:tcBorders>"#);
@@ -2922,9 +2985,9 @@ mod boundary_lines_tests {
             ),
         ]
         .concat();
-        // Boundary 1: column 3 takes row 1's sz12. Boundary 2: the merge continues in columns 1-2, which keep insideH; column 3
+        // Boundary 1: column 3 takes row 1's sz12. Boundary 2: the merge continues in columns 1-2, which take sz24; column 3
         // is sz4. Boundary 3: column 3 is nil, columns 1-2 the table bottom.
-        assert_eq!(lines(&rows), vec![6_350, 19_050, 6_350, 6_350]);
+        assert_eq!(lines(&rows), vec![6_350, 19_050, 38_100, 6_350]);
     }
 
     #[test]
@@ -2987,5 +3050,22 @@ mod word_template_tests {
                 assert!((y - w).abs() <= 0.5, "baseline {y:.2} off Word's {w:.2}");
             }
         }
+    }
+
+    /// An edit of such a file reads its written package back with the same defaults the file was opened with (record 256).
+    #[test]
+    fn a_package_without_styles_is_edited_and_saved() {
+        let mut without = designllm_package::Package::open(&package(SECT_A4)).unwrap();
+        without.remove_part("word/theme/theme1.xml").unwrap();
+        for (part, element) in [("word/_rels/document.xml.rels", "<Relationship "), ("[Content_Types].xml", "<Override ")] {
+            let text = String::from_utf8(without.part(part).unwrap().to_vec()).unwrap();
+            let kept: Vec<&str> = text.split_inclusive('>').filter(|tag| !(tag.contains(element) && (tag.contains("styles.xml") || tag.contains("theme1.xml")))).collect();
+            without.set_part(part, kept.concat().into_bytes()).unwrap();
+        }
+        let mut doc = crate::paragraph_split_tests::Doc::from_bytes(&without.encode().unwrap());
+        let id = doc.paragraphs()[0].id.clone();
+        let range = designllm_contracts::TextRange { paragraph_id: id, start: 0, end: 5 };
+        doc.apply(vec![designllm_contracts::Operation::ReplaceText { range, text: "Bye".into() }]).expect("the edit is written");
+        assert_eq!(doc.saved().1, ["Bye 가나다", "Hello 가나다"]);
     }
 }

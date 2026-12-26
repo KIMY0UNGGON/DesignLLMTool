@@ -79,6 +79,7 @@ impl DesktopApp {
                             ui.painter().rect_stroke(rect, CornerRadius::ZERO, Stroke::new(width, ui.visuals().selection.stroke.color), StrokeKind::Outside);
                         }
                         let label = crate::i18n::tr(&table_tools::table_style_label(&name)).into_owned();
+                        crate::widgets::control_info(&response, &label, egui::accesskit::Role::RadioButton, Some(current));
                         if response.on_hover_text(label).clicked() {
                             self.invoke_ui("workbook.table_style", json!({ "style": name }));
                         }

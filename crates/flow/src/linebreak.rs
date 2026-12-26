@@ -47,6 +47,20 @@ pub fn break_between(prev: &str, next: &str) -> bool {
     ca == BreakClass::Ideographic || cb == BreakClass::Ideographic
 }
 
+/// Break opportunity of a Hangul paragraph (docs/office/hangul-page-stories-model.md). By letters (글자) a Hangul syllable or letter
+/// breaks from the characters beside it as an ideograph does. With `keep_words` (어절) only a space breaks: a word longer than its line
+/// is cut anywhere.
+pub fn hangul_break_between(prev: &str, next: &str, keep_words: bool) -> bool {
+    if keep_words {
+        let object = |s: &str| s.starts_with('\u{FFFC}');
+        let spaced = prev.chars().next().is_some_and(|c| classify(c) == BreakClass::Space);
+        return (spaced || object(prev) || object(next)) && break_between(prev, next);
+    }
+    let syllable = |s: &str| s.chars().next().is_some_and(|c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}'));
+    let as_ideograph = |s| if syllable(s) { "\u{4E00}" } else { s };
+    break_between(as_ideograph(prev), as_ideograph(next))
+}
+
 /// The East Asian language of a character in a Word document (its run's `w:lang w:eastAsia`), which picks the kinsoku lists and
 /// whether Han and kana break between characters (docs/office/word-kinsoku-model.md §4). Korean when the document sets none, as
 /// Word with a Korean user interface reads it (§4.5).
@@ -212,6 +226,19 @@ mod tests {
         assert!(!break_between("-", "5"));
         assert!(break_between("a", "\u{FFFC}"));
         assert!(!break_between("a", "b"));
+    }
+
+    /// Hancom Hangul 2020, `wrap/letters` and `wrap/words` of docs/office/hangul-page-stories-model.jsonl.
+    #[test]
+    fn hangul_breaks_by_letters_or_words() {
+        for (prev, next) in [("한", "글"), ("가", "a"), ("3", "마"), ("字", "너"), ("-", "차")] {
+            assert!(hangul_break_between(prev, next, false), "{prev} {next}");
+            assert!(!hangul_break_between(prev, next, true), "{prev} {next}");
+        }
+        for (prev, next) in [("(", "바"), ("바", ")"), ("사", ","), ("“", "하"), ("a", "b"), ("가", " ")] {
+            assert!(!hangul_break_between(prev, next, false), "{prev} {next}");
+        }
+        assert!(hangul_break_between(" ", "가", true) && hangul_break_between("가", "\u{FFFC}", true));
     }
 
     /// Word 16 (linebreak_punct_cases.py `hy_*`, record 354): a line breaks after `-`, U+2010, U+2013 and U+2014 whatever stands

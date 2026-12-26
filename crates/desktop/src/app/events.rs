@@ -283,6 +283,7 @@ impl DesktopApp {
         }
         self.covered_table_text_selection = None;
         self.select_all_pending = false;
+        self.leave_outside_review();
         self.selection_generation = self.selection_generation.saturating_add(1);
         if self.pending_image_replacement.as_ref().is_some_and(|pending| pending.stage == ImageReplacementStage::Importing) {
             self.pending_image_replacement = None;

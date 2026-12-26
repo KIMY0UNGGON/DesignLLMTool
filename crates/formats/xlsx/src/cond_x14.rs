@@ -3,6 +3,7 @@
 //! (target/agile/x5/c/x14_truth.json and x14_truth2.json): the attributes and children come in Excel's order, and an x14 data
 //! bar has no `showValue` (the main part carries it).
 use crate::color::hex_of_argb;
+use designllm_drawingml_chart::workbook::BarLayout;
 use super::cond_format::{argb_of_hex, X14, XM};
 use super::*;
 use designllm_package::xml;
@@ -21,7 +22,8 @@ pub(super) fn x14_cfvo(point: &WorkbookCfPoint) -> DltResult<String> {
     if matches!(point.kind.as_str(), "min" | "max") {
         return Ok(format!(r#"<x14:cfvo type="{kind}"/>"#));
     }
-    Ok(format!(r#"<x14:cfvo type="{kind}"><xm:f>{}</xm:f></x14:cfvo>"#, xml::escape_text(&point.value)?))
+    let gte = if point.gte { "" } else { r#" gte="0""# };
+    Ok(format!(r#"<x14:cfvo type="{kind}"{gte}><xm:f>{}</xm:f></x14:cfvo>"#, xml::escape_text(&point.value)?))
 }
 
 /// The `x14:conditionalFormatting` entry of an x14-only icon set. `priority` is its sheet priority.
@@ -66,7 +68,11 @@ fn data_bar_xml(min: &WorkbookCfPoint, max: &WorkbookCfPoint, options: &Workbook
         WorkbookDataBarAxis::Midpoint => r#" axisPosition="middle""#,
         WorkbookDataBarAxis::NoAxis => r#" axisPosition="none""#,
     };
-    let mut children = format!("{}{}", x14_cfvo(min)?, x14_cfvo(max)?);
+    let mut min = min.clone();
+    let layout = BarLayout::take(&mut min);
+    let (low, high) = (layout.min, layout.max);
+    let direction = if layout.rtl { r#" direction="rightToLeft""# } else { "" };
+    let mut children = format!("{}{}", x14_cfvo(&min)?, x14_cfvo(max)?);
     if let Some(colour) = &options.border_color {
         children.push_str(&format!(r#"<x14:borderColor rgb="{}"/>"#, argb_of_hex(colour)?));
     }
@@ -81,19 +87,33 @@ fn data_bar_xml(min: &WorkbookCfPoint, max: &WorkbookCfPoint, options: &Workbook
         let colour = options.axis_color.clone().unwrap_or_else(|| "#000000".to_owned());
         children.push_str(&format!(r#"<x14:axisColor rgb="{}"/>"#, argb_of_hex(&colour)?));
     }
-    Ok(format!(r#"<x14:dataBar minLength="0" maxLength="100"{border}{gradient}{same_fill}{other_border}{axis}>{children}</x14:dataBar>"#))
+    Ok(format!(r#"<x14:dataBar minLength="{low}" maxLength="{high}"{direction}{border}{gradient}{same_fill}{other_border}{axis}>{children}</x14:dataBar>"#))
+}
+
+pub(super) fn bar_layout(main: Node, extended: Option<Node>) -> BarLayout {
+    let attr = |name: &str| extended.and_then(|bar| bar.attribute(name)).or_else(|| main.attribute(name));
+    let length = |name, default| attr(name).and_then(|s| s.parse::<u8>().ok()).filter(|v| *v <= 100).unwrap_or(default);
+    let min = length("minLength", if extended.is_none() { 10 } else { 0 });
+    let max = length("maxLength", if extended.is_none() { 90 } else { 100 });
+    let rtl = match attr("direction") {
+        Some("rightToLeft") => true,
+        Some("leftToRight") => false,
+        _ => main.document().descendants().find(|n| n.has_tag_name((cond_format::MAIN, "sheetView")))
+            .is_some_and(|view| matches!(view.attribute("rightToLeft"), Some("1" | "true"))),
+    };
+    BarLayout { min: min.min(max), max, rtl }
 }
 
 /// The options of an `x14:dataBar` element, read the way Excel writes them. A missing `axisPosition` is `auto`.
 pub(super) fn read_options(bar: Node) -> WorkbookDataBarOptions {
     let child = |name: &str| bar.children().find(|n| n.has_tag_name((X14, name))).and_then(|n| n.attribute("rgb")).and_then(hex_of_argb);
     let axis = match bar.attribute("axisPosition") {
-        Some("middle") => WorkbookDataBarAxis::Midpoint,
+        Some("middle" | "midpoint") => WorkbookDataBarAxis::Midpoint,
         Some("none") => WorkbookDataBarAxis::NoAxis,
         _ => WorkbookDataBarAxis::Automatic,
     };
     WorkbookDataBarOptions {
-        gradient: bar.attribute("gradient") != Some("0"),
+        gradient: !matches!(bar.attribute("gradient"), Some("0" | "false")),
         border_color: (bar.attribute("border") == Some("1")).then(|| child("borderColor").unwrap_or_else(|| "#000000".to_owned())),
         axis,
         axis_color: (!matches!(axis, WorkbookDataBarAxis::NoAxis)).then(|| child("axisColor").unwrap_or_else(|| "#000000".to_owned())),
@@ -112,6 +132,7 @@ pub(super) fn read_icon_rule(rule: Node) -> Option<WorkbookCfRule> {
         .map(|n| WorkbookCfPoint {
             kind: n.attribute("type").unwrap_or("").to_owned(),
             value: n.children().find(|c| c.has_tag_name((XM, "f"))).and_then(|c| c.text()).unwrap_or("").to_owned(),
+            gte: !matches!(n.attribute("gte"), Some("0" | "false")),
         })
         .collect();
     let kind = WorkbookCfKind::IconSet {
@@ -129,7 +150,31 @@ mod tests {
     use crate::cond_format::{apply, view, MAIN};
 
     fn point(kind: &str, value: &str) -> WorkbookCfPoint {
-        WorkbookCfPoint { kind: kind.into(), value: value.into() }
+        WorkbookCfPoint { kind: kind.into(), value: value.into(), gte: true }
+    }
+
+    #[test]
+    fn bar_geometry_uses_the_main_defaults_and_the_sheet_direction() {
+        for (main, extra, expected) in [
+            ("", "", BarLayout { min: 10, max: 90, rtl: false }),
+            ("minLength='12' maxLength='85'", "", BarLayout { min: 12, max: 85, rtl: false }),
+            ("", "direction='rightToLeft'", BarLayout { min: 0, max: 100, rtl: true }),
+            ("", "direction='context' minLength='20' maxLength='80'", BarLayout { min: 20, max: 80, rtl: true }),
+            ("", "direction='leftToRight'", BarLayout::default()),
+        ] {
+            let xml = format!("<worksheet><sheetView xmlns='{MAIN}' rightToLeft='{}'/><main {main}/><extension {extra}/></worksheet>", u8::from(!extra.is_empty()));
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let main = doc.descendants().find(|n| n.has_tag_name("main")).unwrap();
+            let ext = doc.descendants().find(|n| n.has_tag_name("extension") && !extra.is_empty());
+            let layout = bar_layout(main, ext);
+            assert_eq!(layout, expected);
+            let mut min = point("num", "-8");
+            layout.attach(&mut min);
+            let bar = data_bar_xml(&min, &point("max", ""), &Default::default()).unwrap();
+            assert!(bar.contains("<xm:f>-8</xm:f>"));
+            assert_eq!(bar.contains("rightToLeft"), expected.rtl);
+            assert!(bar.contains(&format!("minLength=\"{}\"", expected.min)));
+        }
     }
 
     fn sheet(extra_ext: &str) -> Vec<u8> {
@@ -221,6 +266,21 @@ mod tests {
             read.kind,
             WorkbookCfKind::IconSet { set: "3Stars".into(), points: vec![point("percent", "0"), point("percent", "33"), point("percent", "67")], reverse: false, show_value: false }
         );
+    }
+
+    /// A threshold set to Excel's "greater than" is written as `cfvo gte="0"` and read back with the same comparison.
+    #[test]
+    fn x14_icon_threshold_greater_than_round_trips() {
+        let points = vec![point("percent", "0"), WorkbookCfPoint { gte: false, ..point("num", "5") }, point("num", "10")];
+        let entry = icon_entry("{75DE7965-BA38-486B-B7A4-903A6AE5B212}", 1, "A1:A5", "3Stars", &points, false, true).unwrap();
+        assert!(entry.contains(r#"<x14:cfvo type="num" gte="0"><xm:f>5</xm:f></x14:cfvo><x14:cfvo type="num"><xm:f>10</xm:f></x14:cfvo>"#), "{entry}");
+        let saved = format!(r#"<x14:conditionalFormattings xmlns:x14="{X14}">{entry}</x14:conditionalFormattings>"#);
+        let doc = roxmltree::Document::parse(&saved).unwrap();
+        let rule = doc.descendants().find(|n| n.has_tag_name((X14, "cfRule"))).unwrap();
+        match read_icon_rule(rule).unwrap().kind {
+            WorkbookCfKind::IconSet { points, .. } => assert_eq!(points.iter().map(|p| p.gte).collect::<Vec<_>>(), vec![true, false, true]),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

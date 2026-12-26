@@ -174,10 +174,13 @@ impl Cell {
         }
     }
 
+    /// The text a cell shows under the number format `format`. Numbers use `format_number`; text and logical values
+    /// use the text section of `format` (record 76). Errors are shown as they are.
     pub fn formatted_value<F>(
         &self,
         shared_strings: &[String],
         language: &Language,
+        format: &str,
         format_number: F,
     ) -> String
     where
@@ -185,17 +188,81 @@ impl Cell {
     {
         match self.value(shared_strings, language) {
             CellValue::None => "".to_string(),
-            CellValue::String(value) => value,
+            CellValue::String(value) => {
+                if self.get_type() == CellType::ErrorValue {
+                    value
+                } else {
+                    text_section_text(&value, format)
+                }
+            }
             CellValue::Boolean(value) => {
-                if value {
+                let label = if value {
                     language.booleans.r#true.to_string()
                 } else {
                     language.booleans.r#false.to_string()
-                }
+                };
+                text_section_text(&label, format)
             }
             CellValue::Number(value) => format_number(value),
         }
     }
+}
+
+/// Splits a number format into its sections at `;`, outside quotes and escapes.
+fn format_sections(format: &str) -> Vec<&str> {
+    let mut sections = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, ch) in format.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            quoted = ch != '"';
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '"' => quoted = true,
+                ';' => {
+                    sections.push(&format[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    sections.push(&format[start..]);
+    sections
+}
+
+/// The text a text or logical value shows under `format`. The fourth section applies to text (`@` stands for the
+/// value). A format with one section applies to text only when it has `@`. Two or three sections leave text as it is.
+fn text_section_text(text: &str, format: &str) -> String {
+    let sections = format_sections(format);
+    let section = match sections.len() {
+        1 if sections[0].contains('@') => sections[0],
+        4.. => sections[3],
+        _ => return text.to_string(),
+    };
+    let mut out = String::new();
+    let mut chars = section.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => out.extend(chars.by_ref().take_while(|c| *c != '"')),
+            '\\' => out.extend(chars.next()),
+            '@' => out.push_str(text),
+            '_' => {
+                chars.next();
+                out.push(' ');
+            }
+            '*' => {
+                chars.next();
+            }
+            '[' => {
+                chars.by_ref().find(|c| *c == ']');
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn formula_value_to_cell_value(v: &FormulaValue, language: &Language) -> CellValue {

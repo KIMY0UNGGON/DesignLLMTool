@@ -23,6 +23,61 @@ fn test_general() {
     assert_eq!(format_number(7.0, "General", locale).text, "7");
 }
 
+// Excel 16.0 build 10417, Range.Text at width 65 (docs/office/excel-display-model.md).
+#[test]
+fn excel_display_precision_and_sections() {
+    for (value, code, expected) in [
+        (45293.520833333336, "General", "45293.52083"),
+        (123456789012.0, "General\" units\"", "1.23457E+11 units"),
+        (0.00000015, "@@", "0.00000015"),
+        (-1234.5678, "0.0;@", "-1234.6"),
+        (-0.5, "000000", "-000001"),
+        (-0.004, "0", "0"),
+        (0.125, "0%", "13%"),
+        (1.005, "0.00", "1.01"),
+        (60.0, "?.??", "60.  "),
+        (0.0, "0;;", ""),
+        (-0.5, "[<=-1]\"low\";[>=1]\"high\";\"mid\"", "-mid"),
+        (60.0, "[>100]\"big\";[<0]\"neg\";0.0", "60.0"),
+        (42.0, "[>100]0.0;@", "####"),
+        (0.75, "##0.0E+0", "750.0E-3"),
+        (999.95, "##0.0E+0", "1.0E+3"),
+        (-1.0, "0.00E-00", "-1.00E00"),
+        (1e99, "0.0E-00", "1.0E99"),
+        (1e-300, "0.0E-00", "1.0E-300"),
+        (-1.0, "[$₩-412]#,##0", "-₩1"),
+        (1234.0, "0[$€-407]", "1234€"),
+    ] {
+        assert_eq!(format_number(value, code, get_default_locale()).text, expected, "{value} under {code}");
+    }
+    assert!(format_number(5.0, "[>1e308]0.0;0", get_default_locale()).error.is_some());
+}
+
+#[test]
+fn excel_fraction_alignment_and_limits() {
+    for (value, code, expected) in [
+        (1234.5678, "# ??/??", "1234 46/81"),
+        (1234.5678, "?/?", "8642/7"),
+        (0.09, "# ?/?", "0    "),
+        (0.11, "# ?/?", " 1/9"),
+        (0.5, "# ??/??", "  1/2 "),
+        (0.125, "??/00", " 1/08"),
+        (-0.004, "# ?/?", "-0    "),
+        (-0.004, "?/?", "0/1"),
+        (1.9375, "# ?/8", "2    "),
+        (1.25, "# ??/16", "1  4/16"),
+        (4095.875, "?/8", "32767/8"),
+        (4096.0, "?/8", "####"),
+        (2147483646.0, "?/?", "2147483646/1"),
+        (2147483647.0, "?/?", "####"),
+    ] {
+        assert_eq!(format_number(value, code, get_default_locale()).text, expected, "{value} under {code}");
+    }
+    for invalid in ["# ?/? 0", "?/? 0", "0.0/8"] {
+        assert!(format_number(1.0, invalid, get_default_locale()).error.is_some());
+    }
+}
+
 #[test]
 fn simple_test_comma() {
     let locale = get_default_locale();
@@ -92,10 +147,11 @@ fn test_failed_to_parse_color() {
 #[test]
 fn test_conditional() {
     let locale = get_default_locale();
-    assert_eq!(format_number(42.00, "[=]0.00", locale).text, "42.00");
-    assert_eq!(format_number(42.00, "[<]0.00", locale).text, "42.00");
+    // Excel 16 uses General when a single condition does not match.
+    assert_eq!(format_number(42.00, "[=]0.00", locale).text, "42");
+    assert_eq!(format_number(42.00, "[<]0.00", locale).text, "42");
     assert_eq!(format_number(42.00, "[>]0.00", locale).text, "42.00");
-    assert_eq!(format_number(42.00, "[<=]0.00", locale).text, "42.00");
+    assert_eq!(format_number(42.00, "[<=]0.00", locale).text, "42");
     assert_eq!(format_number(42.00, "[>=]0.00", locale).text, "42.00");
 }
 
@@ -129,10 +185,10 @@ fn test_failed_to_parse_string() {
 #[test]
 fn test_exponential_conditional() {
     let locale = get_default_locale();
-    assert_eq!(format_number(42.00, "[=0.0e0]0.00", locale).text, "42.00");
-    assert_eq!(format_number(42.00, "[=0.0e00]0.00", locale).text, "42.00");
-    assert_eq!(format_number(42.00, "[=0.0e+0]0.00", locale).text, "42.00");
-    assert_eq!(format_number(42.00, "[=0.0e-0]0.00", locale).text, "42.00");
+    for code in ["[=0.0e0]0.00", "[=0.0e00]0.00", "[=0.0e+0]0.00", "[=0.0e-0]0.00"] {
+        assert_eq!(format_number(42.0, code, locale).text, "42");
+        assert_eq!(format_number(0.0, code, locale).text, "0.00");
+    }
 }
 
 #[test]

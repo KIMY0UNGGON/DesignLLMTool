@@ -24,6 +24,7 @@ mod permut;
 mod phi;
 mod poisson;
 mod prob;
+mod quantile;
 mod quartile;
 mod rank_eq_avg;
 mod standard_dev;

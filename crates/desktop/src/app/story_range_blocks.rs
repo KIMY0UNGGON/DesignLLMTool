@@ -11,9 +11,19 @@
 //!   and the selected text of that paragraph is replaced; the paragraph before the table stays;
 //! - into a row that is not the last one (before_into_first_row): typing does nothing and Delete removes rows: refused here.
 
-use designllm_contracts::{FlowBlock, FlowDocument, Operation, Table, TextRange};
+use std::collections::HashMap;
+
+use designllm_contracts::{Artifact, FlowBlock, FlowDocument, Operation, Table, TextRange, HWPX_FLOATS_KEY};
 
 use super::story_range::{run_change, RangeEdit, StoryPoint};
+
+/// The floating tables and pictures of an HWPX document by id: the paragraph each stands in, and the graphemes of its text before it.
+pub(super) type Floats = HashMap<String, (String, u32)>;
+
+pub(super) fn floats_of(artifact: &Artifact) -> Floats {
+    let floats = artifact.native.as_ref().and_then(|native| native.preserved.get(HWPX_FLOATS_KEY));
+    floats.and_then(|floats| serde_json::from_value(floats.clone()).ok()).unwrap_or_default()
+}
 
 /// A block of a run.
 #[derive(Clone, Debug)]

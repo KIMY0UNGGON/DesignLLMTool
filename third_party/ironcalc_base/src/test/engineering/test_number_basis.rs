@@ -303,10 +303,9 @@ fn fn_hex2whatever_misc() {
     model._set("A3", r#"=HEX2OCT(TRUE, 4)"#);
 
     model.evaluate();
-    // Note Excel here return #VALUE! instead
-    assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
-    assert_eq!(model._get_text("A3"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"#VALUE!");
+    assert_eq!(model._get_text("A2"), *"#VALUE!");
+    assert_eq!(model._get_text("A3"), *"#VALUE!");
 }
 
 #[test]
@@ -317,10 +316,9 @@ fn fn_oct2whatever_misc() {
     model._set("A3", r#"=OCT2HEX(TRUE, 4)"#);
 
     model.evaluate();
-    // Note Excel here return #VALUE! instead
-    assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
-    assert_eq!(model._get_text("A3"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"#VALUE!");
+    assert_eq!(model._get_text("A2"), *"#VALUE!");
+    assert_eq!(model._get_text("A3"), *"#VALUE!");
 }
 
 #[test]
@@ -342,4 +340,21 @@ fn fn_oct2dec_misc() {
     assert_eq!(model._get_text("A4"), *"#NUM!");
     assert_eq!(model._get_text("A5"), *"#NUM!");
     assert_eq!(model._get_text("A6"), *"-536870912");
+}
+
+#[test]
+fn base_conversion_coercion_and_omitted_places() {
+    let mut model = new_empty_model();
+    model._set("A1", r#"=BIN2DEC("")"#);
+    model._set("A2", r#"=BIN2DEC("abc")"#);
+    model._set("A3", r#"=HEX2DEC("")"#);
+    model._set("A4", "=OCT2DEC(TRUE)");
+    model._set("A5", r#"=HEX2OCT("FFFFFFFFFF",2)"#);
+    model._set("A6", r#"=BIN2HEX("1010",)"#);
+    model._set("A7", "=DEC2BIN(10,)");
+    model.evaluate();
+    for (cell, expected) in [("A1", "0"), ("A2", "#NUM!"), ("A3", "0"),
+        ("A4", "#VALUE!"), ("A5", "7777777777"), ("A6", "A"), ("A7", "1010")] {
+        assert_eq!(model._get_text(cell), expected, "{cell}");
+    }
 }

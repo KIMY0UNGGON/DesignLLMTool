@@ -2,9 +2,10 @@
 //! A formula that moves with its row has its relative references shifted by the row offset, as Excel does.
 use super::*;
 use designllm_package::xml::{self, Splice};
+use crate::xf::Extras;
 use ironcalc::base::cell::CellValue;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 
@@ -100,6 +101,13 @@ fn guard(pkg: &Package, part: &str, range: ((i32, i32), (i32, i32))) -> DltResul
     Ok(Layout { band, merged })
 }
 
+/// One key value of a row. An error value (`=1/0`, `#N/A`) is not the text that spells it: Excel orders errors after the logical values
+/// and keeps their own order, so the error is kept apart from the text value.
+enum KeyValue {
+    Value(CellValue),
+    Error,
+}
+
 /// Text collation: letters compare without case; with `match_case`, a lower-case letter sorts before the same upper-case one.
 fn collation(text: &str, match_case: bool) -> Vec<(char, u8)> {
     text.chars()
@@ -110,36 +118,45 @@ fn collation(text: &str, match_case: bool) -> Vec<(char, u8)> {
         .collect()
 }
 
-/// Excel's order for values of one key: numbers, then text, then logical values; blanks are not compared (see `compare`).
-fn plain(a: &CellValue, b: &CellValue, match_case: bool) -> Ordering {
-    let rank = |v: &CellValue| match v {
-        CellValue::Number(_) => 0,
-        CellValue::String(_) => 1,
-        CellValue::Boolean(_) => 2,
-        CellValue::None => 3,
+/// Excel's text order: hyphens and apostrophes do not count, so `-1` sorts as `1` and `0.5` comes before it. Texts that are equal
+/// without them are ordered by the whole text.
+fn text_order(a: &str, b: &str, match_case: bool) -> Ordering {
+    let ignored = |c: &char| !matches!(c, '-' | '\'');
+    let letters = |text: &str| collation(&text.chars().filter(ignored).collect::<String>(), match_case);
+    letters(a).cmp(&letters(b)).then_with(|| collation(a, match_case).cmp(&collation(b, match_case)))
+}
+
+/// Excel's order for values of one key: numbers, then text, then logical values, then errors; blanks are not compared (see `compare`).
+fn plain(a: &KeyValue, b: &KeyValue, match_case: bool) -> Ordering {
+    let rank = |v: &KeyValue| match v {
+        KeyValue::Value(CellValue::Number(_)) => 0,
+        KeyValue::Value(CellValue::String(_)) => 1,
+        KeyValue::Value(CellValue::Boolean(_)) => 2,
+        KeyValue::Error => 3,
+        KeyValue::Value(CellValue::None) => 4,
     };
     rank(a).cmp(&rank(b)).then_with(|| match (a, b) {
-        (CellValue::Number(a), CellValue::Number(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (CellValue::String(a), CellValue::String(b)) => collation(a, match_case).cmp(&collation(b, match_case)),
-        (CellValue::Boolean(a), CellValue::Boolean(b)) => a.cmp(b),
+        (KeyValue::Value(CellValue::Number(a)), KeyValue::Value(CellValue::Number(b))) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        (KeyValue::Value(CellValue::String(a)), KeyValue::Value(CellValue::String(b))) => text_order(a, b, match_case),
+        (KeyValue::Value(CellValue::Boolean(a)), KeyValue::Value(CellValue::Boolean(b))) => a.cmp(b),
         _ => Ordering::Equal,
     })
 }
 
 /// Position of a text value in a custom order list (case-insensitive); anything else sorts after the list.
-fn custom_rank(value: &CellValue, list: &[String]) -> usize {
+fn custom_rank(value: &KeyValue, list: &[String]) -> usize {
     match value {
-        CellValue::String(text) => list.iter().position(|item| item.to_lowercase() == text.to_lowercase()).unwrap_or(list.len()),
+        KeyValue::Value(CellValue::String(text)) => list.iter().position(|item| item.to_lowercase() == text.to_lowercase()).unwrap_or(list.len()),
         _ => list.len(),
     }
 }
 
 /// Orders two values for one key. Blanks come last in both directions, as in Excel; descending reverses the rest.
-fn compare(a: &CellValue, b: &CellValue, key: &SortKey, match_case: bool) -> Ordering {
+fn compare(a: &KeyValue, b: &KeyValue, key: &SortKey, match_case: bool) -> Ordering {
     match (a, b) {
-        (CellValue::None, CellValue::None) => return Ordering::Equal,
-        (CellValue::None, _) => return Ordering::Greater,
-        (_, CellValue::None) => return Ordering::Less,
+        (KeyValue::Value(CellValue::None), KeyValue::Value(CellValue::None)) => return Ordering::Equal,
+        (KeyValue::Value(CellValue::None), _) => return Ordering::Greater,
+        (_, KeyValue::Value(CellValue::None)) => return Ordering::Less,
         _ => {}
     }
     let order = match &key.custom {
@@ -262,9 +279,9 @@ pub(super) fn apply_keys(pkg: &mut Package, part: &str, sheet_index: usize, rang
                         ColourSort::Fill(chosen) => (table.colour(row, column, true), chosen),
                         ColourSort::Font(chosen) => (table.colour(row, column, false), chosen),
                     };
-                    values.push(CellValue::Number(colour_rank(cell, chosen.as_ref())));
+                    values.push(KeyValue::Value(CellValue::Number(colour_rank(cell, chosen.as_ref()))));
                 }
-                _ => values.push(model.get_cell_value_by_index(sheet_index as u32, row, column).map_err(invalid)?),
+                _ => values.push(key_value(&model, sheet_index as u32, row, column)?),
             }
         }
         rows.push((row, values));
@@ -274,6 +291,14 @@ pub(super) fn apply_keys(pkg: &mut Package, part: &str, sheet_index: usize, rang
     });
     let order: Vec<i32> = rows.into_iter().map(|(row, _)| row).collect();
     permute(pkg, part, range, layout.band, &order)
+}
+
+/// The sort value of one cell: an error cell (its value is the error's text) is `KeyValue::Error`, anything else its value.
+fn key_value(model: &Model, sheet: u32, row: i32, column: i32) -> DltResult<KeyValue> {
+    if model.get_cell_type(sheet, row, column).map_err(invalid)? == ironcalc::base::types::CellType::ErrorValue {
+        return Ok(KeyValue::Error);
+    }
+    Ok(KeyValue::Value(model.get_cell_value_by_index(sheet, row, column).map_err(invalid)?))
 }
 
 /// The rank of a cell for a colour key: the chosen colour ranks first and every other cell after it, so ascending puts the chosen
@@ -348,23 +373,73 @@ fn colour_of(node: roxmltree::Node<'_, '_>) -> Option<String> {
     node.attribute("indexed").map(|index| format!("indexed:{index}"))
 }
 
-/// Equality used by duplicate removal: text ignores case, numbers compare by value, blanks equal blanks.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum DuplicateKey {
+/// One cell of a duplicate-removal row, compared the way Excel 16 does (record 78): a number is equal to another only when its
+/// value and its shown text are both equal; a text is equal to a number whose shown text it is; text ignores case; blanks equal
+/// blanks only.
+enum DuplicateCell {
     Blank,
-    Number(u64),
+    Number { value: f64, shown: String },
+    /// The text, lowercased.
     Text(String),
     Boolean(bool),
+    Error(String),
 }
 
-fn duplicate_key(value: &CellValue) -> DuplicateKey {
-    match value {
-        CellValue::None => DuplicateKey::Blank,
-        // 0.0 and -0.0 are the same value.
-        CellValue::Number(n) => DuplicateKey::Number(if *n == 0.0 { 0 } else { n.to_bits() }),
-        CellValue::String(text) => DuplicateKey::Text(text.to_lowercase()),
-        CellValue::Boolean(flag) => DuplicateKey::Boolean(*flag),
+impl DuplicateCell {
+    /// Cells that can be equal share a bucket: the lowercase shown text, or a tag of their own (blank, error).
+    fn bucket(&self) -> String {
+        match self {
+            DuplicateCell::Blank => "\u{1}blank".into(),
+            DuplicateCell::Number { shown, .. } => shown.to_lowercase(),
+            DuplicateCell::Text(text) => text.clone(),
+            DuplicateCell::Boolean(flag) => if *flag { "true".into() } else { "false".into() },
+            DuplicateCell::Error(text) => format!("\u{1}{text}"),
+        }
     }
+
+    fn same(&self, other: &DuplicateCell) -> bool {
+        match (self, other) {
+            (DuplicateCell::Blank, DuplicateCell::Blank) => true,
+            // 0.0 and -0.0 are the same value.
+            (DuplicateCell::Number { value: a, shown: s }, DuplicateCell::Number { value: b, shown: t }) => a == b && s == t,
+            (DuplicateCell::Number { shown, .. }, DuplicateCell::Text(text)) | (DuplicateCell::Text(text), DuplicateCell::Number { shown, .. }) => {
+                shown.to_lowercase() == *text
+            }
+            (DuplicateCell::Text(a), DuplicateCell::Text(b)) => a == b,
+            (DuplicateCell::Boolean(a), DuplicateCell::Boolean(b)) => a == b,
+            (DuplicateCell::Boolean(flag), DuplicateCell::Text(text)) | (DuplicateCell::Text(text), DuplicateCell::Boolean(flag)) => {
+                text.as_str() == if *flag { "true" } else { "false" }
+            }
+            (DuplicateCell::Error(a), DuplicateCell::Error(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// The cell's value in the form the product shows it: a number's shown text uses the same format code as the workbook view
+/// (a built-in id takes the user's locale code, record 78), so a text that matches what the user sees is equal to it.
+fn duplicate_cell(model: &ironcalc::base::Model<'_>, sheet: usize, row: i32, column: i32, formats: &HashMap<(u32, u32), Extras>, date_offset: i64) -> DltResult<DuplicateCell> {
+    let sheet = sheet as u32;
+    let value = model.get_cell_value_by_index(sheet, row, column).map_err(invalid)?;
+    if model.get_cell_type(sheet, row, column).map_err(invalid)? == ironcalc::base::types::CellType::ErrorValue {
+        if let CellValue::String(text) = value {
+            return Ok(DuplicateCell::Error(text));
+        }
+    }
+    Ok(match value {
+        CellValue::None => DuplicateCell::Blank,
+        CellValue::Number(value) => {
+            let builtin = crate::builtin_formats::builtin_code(formats.get(&(row as u32, column as u32)).map_or(0, |x| x.num_fmt_id));
+            let code = match builtin {
+                Some(code) => code.to_owned(),
+                None => model.get_style_for_cell(sheet, row, column).map_err(invalid)?.num_fmt,
+            };
+            let shown = super::workbook_display(model, sheet, row, column, &code, builtin.is_some(), date_offset)?;
+            DuplicateCell::Number { value, shown }
+        }
+        CellValue::String(text) => DuplicateCell::Text(text.to_lowercase()),
+        CellValue::Boolean(flag) => DuplicateCell::Boolean(flag),
+    })
 }
 
 /// Data > Remove Duplicates: the first row of each group of equal rows (compared on `columns`) stays; later copies are removed
@@ -379,14 +454,24 @@ pub(super) fn remove_duplicates(pkg: &mut Package, part: &str, sheet_index: usiz
     let layout = guard(pkg, part, range)?;
     if layout.merged { return Err(DltError::unsupported("removing duplicates from a range with merged cells is not supported")); }
     let model = read_model(&pkg.encode()?)?;
-    let mut seen = HashSet::new();
+    let xfs = crate::xf::cell_xfs(pkg)?;
+    let formats = crate::xf::sheet_extras(pkg, part, &xfs)?;
+    let date_offset = crate::sheet::date_system_offset(pkg)? as i64;
+    // Equality is not transitive (a text 1.2 equals the numbers 1.234 and 1.23 that show as 1.2, which differ from each other), so
+    // a row is compared with every kept row of its bucket, and the first row of a group stays.
+    let mut buckets: HashMap<Vec<String>, Vec<usize>> = HashMap::new();
+    let mut kept_cells: Vec<Vec<DuplicateCell>> = Vec::new();
     let mut kept = Vec::new();
     for row in top..=bottom {
-        let mut key = Vec::with_capacity(columns.len());
-        for column in columns {
-            key.push(duplicate_key(&model.get_cell_value_by_index(sheet_index as u32, row, *column).map_err(invalid)?));
+        let cells = columns.iter().map(|column| duplicate_cell(&model, sheet_index, row, *column, &formats, date_offset)).collect::<DltResult<Vec<_>>>()?;
+        let bucket: Vec<String> = cells.iter().map(DuplicateCell::bucket).collect();
+        let candidates = buckets.entry(bucket).or_default();
+        if candidates.iter().any(|&k| kept_cells[k].iter().zip(&cells).all(|(a, b)| a.same(b))) {
+            continue;
         }
-        if seen.insert(key) { kept.push(row); }
+        candidates.push(kept_cells.len());
+        kept_cells.push(cells);
+        kept.push(row);
     }
     let removed = (bottom - top + 1) as usize - kept.len();
     if removed > 0 { permute(pkg, part, range, 1, &kept)?; }

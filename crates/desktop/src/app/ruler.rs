@@ -5,7 +5,7 @@
 //! columns are grey, the text white; the caret's body paragraph shows Word's indent markers: first line ▽ at the top, hanging
 //! △ and left □ at the bottom, right △. A view setting only: the rulers take a strip of the board and nothing is saved.
 
-use designllm_contracts::{ArtifactBody, ArtifactKind, Columns, FlowBlock, FlowDocument, PageSetup, ParagraphFormat, RenderPage, EMU_PER_PT};
+use designllm_contracts::{ArtifactBody, Columns, FlowBlock, FlowDocument, PageSetup, ParagraphFormat, RenderPage, EMU_PER_PT};
 use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke};
 
 use crate::{app::DesktopApp, theme};
@@ -118,9 +118,9 @@ fn section_of(page: &RenderPage) -> Option<&str> {
 }
 
 impl DesktopApp {
-    /// The rulers are drawn: 보기 > 눈금자 is on and the document is a Word document.
+    /// The rulers are drawn: 보기 > 눈금자 is on and the document is a Word or Hangul document.
     pub(super) fn ruler_shown(&self) -> bool {
-        self.view_ref().ruler && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Docx)
+        self.view_ref().ruler && self.active.as_ref().is_some_and(|active| super::story::story_kind(active.kind))
     }
 
     /// 탐색 창 is shown: the left sidebar is open on its 목차 tab (a Word document's headings).

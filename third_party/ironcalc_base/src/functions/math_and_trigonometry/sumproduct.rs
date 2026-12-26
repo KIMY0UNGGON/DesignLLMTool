@@ -34,6 +34,17 @@ impl<'a> Model<'a> {
             let rows = arr.len();
             let cols = if rows == 0 { 0 } else { arr[0].len() };
 
+            if rows == 1
+                && cols == 1
+                && matches!(arr[0][0], ArrayNode::String(_) | ArrayNode::Boolean(_))
+                && !matches!(arg, Node::ArrayKind(_))
+            {
+                return CalcResult::new_error(
+                    Error::VALUE,
+                    cell,
+                    "Expected a numeric scalar".into(),
+                );
+            }
             if let Some(r) = ref_rows {
                 if rows != r || cols != ref_cols.unwrap_or(0) {
                     return CalcResult::new_error(

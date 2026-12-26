@@ -143,6 +143,7 @@ impl DesktopApp {
         if self.view_ref().ribbon_open && self.ribbon_available() {
             self.draw_ribbon(ctx, &palette);
         }
+        self.docx_dialogs(ctx);
         let mut left_rect = None;
         if view.left_open && geometry.left_docked {
             let shown = egui::SidePanel::left("sidebar")
@@ -203,6 +204,7 @@ impl DesktopApp {
         if !self.active.as_ref().is_some_and(|item| item.kind.is_workbook()) {
             self.draw_floating_groups(ctx, &palette, center);
         }
+        self.draw_chord_hint(ctx, &palette, center);
         self.draw_office_editor(ctx);
         FrameLayout { top: geometry.top, left: left_rect, right: right_rect, center }
     }
@@ -247,20 +249,31 @@ impl DesktopApp {
                 ui.set_width(280.0);
                 let current = self.active.as_ref().map(|item| item.id.clone());
                 let items: Vec<(String, String, ArtifactKind)> = self.artifacts.iter().map(|item| (item.id.clone(), item.title.clone(), item.kind)).collect();
-                for (id, title, kind) in items {
-                    let checked = current.as_deref() == Some(id.as_str());
-                    if widgets::menu_item_verbatim(ui, palette, Some(kind_icon(kind)), &title, checked).clicked() {
-                        self.invoke_ui("nav.open_project", json!({ "artifact_id": id }));
-                        ui.close();
+                let search = egui::Id::new("recent-filter");
+                let mut query = ui.data(|d| d.get_temp::<String>(search)).unwrap_or_default();
+                ui.add(egui::TextEdit::singleline(&mut query).hint_text(crate::i18n::tr("검색")));
+                ui.data_mut(|d| d.insert_temp(search, query.clone()));
+                egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                    for (id, title, kind) in items {
+                        let checked = current.as_deref() == Some(id.as_str());
+                        let ext = origin_extension(kind);
+                        let stem = title.strip_suffix(ext).unwrap_or(&title);
+                        let name = format!("{stem}{ext}");
+                        if !name.to_lowercase().contains(&query.to_lowercase()) { continue; }
+                        let short = widgets::truncate_to_width(ui, stem, 162.0, palette.ink);
+                        if widgets::menu_item_value(ui, palette, Some(kind_icon(kind)), &short, ext, checked).on_hover_text(name).clicked() {
+                            self.invoke_ui("nav.open_project", json!({ "artifact_id": id }));
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
         let ready = self.context.is_some();
         if self.icon(ui, palette, "undo", "edit.undo").clicked() && ready {
-            self.invoke_ui("edit.undo", json!({}));
+            self.ui_history(ui.ctx(), false);
         }
         if self.icon(ui, palette, "redo", "edit.redo").clicked() && ready {
-            self.invoke_ui("edit.redo", json!({}));
+            self.ui_history(ui.ctx(), true);
         }
         if let Some(status) = self.agent_status(std::time::Instant::now()) {
             ui.label(egui::RichText::new(crate::i18n::tr(&status)).color(palette.ink_3));
@@ -358,6 +371,8 @@ impl DesktopApp {
         }
         let chevron = Rect::from_min_size(Pos2::new(rect.right() - 6.0 - 16.0, rect.center().y - 8.0), Vec2::splat(16.0));
         icons::paint(ui, chevron, "chev-down", palette.ink_2);
+        widgets::button_info(&response, &format!("{title}{extension}"));
+        widgets::focus_ring(ui, &response, palette);
         response
     }
 
@@ -666,24 +681,27 @@ impl DesktopApp {
                 let reason = self.web_runtime_unavailable.clone();
                 let mut play = ui.add_enabled_ui(reason.is_none(), |ui| widgets::icon_button(ui, palette, "play", &tooltip_for("view.play"), false)).inner;
                 if let Some(reason) = reason {
-                    play = play.on_disabled_hover_text(crate::i18n::tr(&reason));
+                    let reason = crate::i18n::tr(&reason);
+                    widgets::disabled_reason(&play, &reason);
+                    play = play.on_disabled_hover_text(reason);
                 }
                 if play.clicked() {
                     self.invoke_ui("view.play", json!({}));
                 }
             }
-            if widgets::icon_button(ui, palette, "panel-left", &tooltip_for("nav.toggle_left"), view.left_open).clicked() {
+            if widgets::icon_toggle(ui, palette, "panel-left", &tooltip_for("nav.toggle_left"), view.left_open).clicked() {
                 self.invoke_ui("nav.toggle_left", json!({}));
             }
             let ribbon = self.ribbon_available();
             let ribbon_open = ribbon && view.ribbon_open;
-            if ui.add_enabled_ui(ribbon, |ui| widgets::icon_button(ui, palette, if ribbon_open { "chev-up" } else { "chev-down" },
+            if ui.add_enabled_ui(ribbon, |ui| widgets::icon_toggle(ui, palette, if ribbon_open { "chev-up" } else { "chev-down" },
                 &tooltip_for("nav.toggle_ribbon"), ribbon_open)).inner.clicked() {
                 self.invoke_ui("nav.toggle_ribbon", json!({}));
             }
-            if widgets::icon_button(ui, palette, "panel-right", &tooltip_for("nav.toggle_right"), view.right_open).clicked() {
+            if widgets::icon_toggle(ui, palette, "panel-right", &tooltip_for("nav.toggle_right"), view.right_open).clicked() {
                 self.invoke_ui("nav.toggle_right", json!({}));
             }
+            if self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::WebCode) { return; }
             let open = egui::Popup::is_id_open(ui.ctx(), egui::Id::new("zoom-menu"));
             let zoom = widgets::zoom_button(ui, palette, &zoom_label, open);
             egui::Popup::from_toggle_button_response(&zoom)
@@ -780,13 +798,17 @@ impl DesktopApp {
         } else {
             notice.as_ref().map_or(super::messages::AGENT_FOLLOW_NOTICE, |notice| notice.text.as_str())
         };
-        let warning = notice.as_ref().is_some_and(|notice| notice.severity == Severity::Warning);
+        let fill = match notice.as_ref().map(|n| n.severity) {
+            Some(Severity::Error) => palette.danger_soft,
+            Some(Severity::Warning) => palette.warn_soft,
+            _ => palette.surface_2,
+        };
         Area::new(egui::Id::new("error-callout"))
             .order(Order::Foreground)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(Pos2::new(screen.center().x, bottom))
             .show(ctx, |ui| {
-                let clicked = widgets::callout(ui, &palette, text, buttons, warning);
+                let clicked = widgets::tinted_callout(ui, &palette, text, buttons, fill);
                 if requires_acknowledgement && clicked == Some(0) {
                     self.acknowledge_workspace_notice();
                 } else if agent_notice && clicked == Some(0) {

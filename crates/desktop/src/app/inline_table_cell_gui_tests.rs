@@ -463,7 +463,7 @@ fn table_cell_enter_and_f2_open_the_selected_cell_or_the_table_s_last_cell_and_f
     app.idle(&mut window, &mut host, 2);
     app.keys(&mut window, &mut host, vec![key(Key::F2)]);
     assert!(window.app.inline_text_edit.is_none(), "F2 on a shape opens no text");
-    assert!(window.message().is_some_and(|message| message.starts_with("edit.rename")), "F2 on a shape is the rename: {:?}", window.message());
+    assert!(window.app.layer_rename.is_some(), "F2 opens the layer name field");
 }
 
 #[test]
@@ -1175,7 +1175,7 @@ fn table_cell_f2_on_a_table_with_no_cell_to_open_stays_the_rename() {
     app.idle(&mut window, &mut host, 2);
     app.keys(&mut window, &mut host, vec![key(Key::F2)]);
     assert!(window.app.inline_text_edit.is_none(), "no cell opens");
-    assert!(window.message().is_some_and(|message| message.starts_with("edit.rename")), "F2 went on to the rename: {:?}", window.message());
+    assert!(window.app.layer_rename.is_some(), "F2 opens the layer name field");
 }
 
 /// Review 2, 5 and decision (b): the band reaches 4 points outside the table too; a click on it while a cell is edited
@@ -2007,4 +2007,25 @@ fn page_row_menu_removes_the_page_it_opened_for_and_one_undo_restores_the_page_a
     app.click(&mut window, &mut host, item);
     app.idle(&mut window, &mut host, 3);
     assert_eq!(page_ids(&mut host, &canvas), vec![pages[0].clone()], "the page the menu opened for is removed (now first); notice: {:?}", window.message());
+}
+
+#[test]
+fn canvas_keyboard_undo_and_toolbar_redo_settle_the_open_cell() {
+    let mut host = Host::start();
+    let (id, mut window, table) = new_table(&mut host);
+    let cell = table.rows[0].cell_ids[0].clone();
+    let mut app = Driver::at_once();
+    window.app.set_selected_ids(vec![cell.clone()]);
+    window.app.set_selection(designllm_contracts::Selection { node_ids: vec![cell.clone()], text_range: None });
+    app.idle(&mut window, &mut host, 3);
+    app.keys(&mut window, &mut host, vec![key(Key::F2)]);
+    assert_eq!(editing(&window).as_ref(), Some(&cell));
+    app.keys(&mut window, &mut host, vec![Event::Text("x".into())]);
+    let modifiers = Modifiers { ctrl:true, command:true, ..Modifiers::NONE };
+    app.keys(&mut window, &mut host, vec![Event::Key { key:Key::Z, physical_key:None, pressed:true, repeat:false, modifiers }]);
+    app.idle(&mut window, &mut host, 12);
+    assert_eq!(cell_text(&mut host, &id, &cell), "", "{:?}", window.message());
+    window.app.ui_history(&window.ctx, true);
+    app.idle(&mut window, &mut host, 8);
+    assert_eq!(cell_text(&mut host, &id, &cell), "x");
 }

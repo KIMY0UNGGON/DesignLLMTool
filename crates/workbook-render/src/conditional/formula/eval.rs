@@ -15,6 +15,7 @@ pub(in crate::conditional) enum Val {
 pub(in crate::conditional) fn cell_val(value: CfValue) -> Val {
     match value {
         CfValue::Blank => Val::Blank,
+        CfValue::Boolean(b) => Val::Bool(b),
         CfValue::Number(n) if n.is_finite() => Val::Num(n),
         CfValue::Number(_) => Val::Err("#NUM!".to_string()),
         CfValue::Text(text) => Val::Text(text),
@@ -127,6 +128,7 @@ pub(in crate::conditional) fn type_rank(value: &Val) -> u8 {
 
 /// What a formula is evaluated against: the cell it is evaluated for, and the anchor its references are written for.
 pub(in crate::conditional) struct Ctx<'a> {
+    pub(in crate::conditional) reads: &'a std::cell::Cell<usize>,
     pub(in crate::conditional) grid: &'a dyn CfGrid,
     pub(in crate::conditional) anchor: (u32, u32),
     pub(in crate::conditional) target: (u32, u32),
@@ -135,16 +137,14 @@ pub(in crate::conditional) struct Ctx<'a> {
 pub(in crate::conditional) fn eval(expr: &Expr, ctx: &Ctx) -> Val {
     match expr {
         Expr::Num(n) => Val::Num(*n),
+        Expr::Error(e) => Val::Err(e.clone()),
         Expr::Str(text) => Val::Text(text.clone()),
         Expr::Bool(b) => Val::Bool(*b),
-        Expr::Ref { row, col, abs_row, abs_col } => {
-            let r = if *abs_row { *row } else { i64::from(ctx.target.0) + (*row - i64::from(ctx.anchor.0)) };
-            let c = if *abs_col { *col } else { i64::from(ctx.target.1) + (*col - i64::from(ctx.anchor.1)) };
-            if r < 1 || r > i64::from(MAX_ROW) || c < 1 || c > i64::from(MAX_COLUMN) {
-                return Val::Err("#REF!".to_string());
-            }
-            cell_val(ctx.grid.value(r as u32, c as u32))
-        }
+        Expr::Ref { .. } => match address(expr, ctx) {
+            Some((r, c)) => cell_val(ctx.grid.value(r, c)),
+            None => Val::Err("#REF!".into()),
+        },
+        Expr::Range(..) => Val::Err("#VALUE!".into()),
         Expr::Neg(inner) => match to_num(&eval(inner, ctx)) {
             Ok(n) => Val::Num(-n),
             Err(text) => Val::Err(text),
@@ -220,6 +220,25 @@ pub(in crate::conditional) fn call(func: Func, args: &[Expr], ctx: &Ctx) -> Val 
         }
     };
     match func {
+        Func::Trim => match to_text(&arg(0)) {
+            Ok(s) => Val::Text(s.split(' ').filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ")),
+            Err(e) => Val::Err(e),
+        },
+        Func::IsLogical => Val::Bool(matches!(arg(0), Val::Bool(_))),
+        Func::Row | Func::Column => {
+            let pos = match args.first() {
+                None => Some(ctx.target),
+                Some(Expr::Range(first, _)) => address(first, ctx),
+                Some(reference) => address(reference, ctx),
+            };
+            match pos {
+                Some((r, c)) => Val::Num(f64::from(if func == Func::Row { r } else { c })),
+                None => Val::Err("#REF!".into()),
+            }
+        }
+        Func::Sum | Func::Count | Func::CountA | Func::CountIf | Func::Min | Func::Max | Func::Average => {
+            aggregate(func, args, ctx).unwrap_or_else(Val::Err)
+        }
         Func::And | Func::Or => {
             let is_and = func == Func::And;
             let mut any = false;
@@ -254,6 +273,10 @@ pub(in crate::conditional) fn call(func: Func, args: &[Expr], ctx: &Ctx) -> Val 
         Func::IsBlank => Val::Bool(matches!(arg(0), Val::Blank)),
         Func::IsNumber => Val::Bool(matches!(arg(0), Val::Num(_))),
         Func::IsText => Val::Bool(matches!(arg(0), Val::Text(_))),
+        Func::IfError => match arg(0) {
+            Val::Err(_) => arg(1),
+            value => value,
+        },
         Func::IsError => Val::Bool(matches!(arg(0), Val::Err(_))),
         Func::Len => match to_text(&arg(0)) {
             Ok(text) => Val::Num(text.encode_utf16().count() as f64),
@@ -287,5 +310,118 @@ pub(in crate::conditional) fn call(func: Func, args: &[Expr], ctx: &Ctx) -> Val 
                 Val::Err("#NUM!".to_string())
             }
         }
+    }
+}
+
+fn address(expr: &Expr, ctx: &Ctx) -> Option<(u32, u32)> {
+    let Expr::Ref { row, col, abs_row, abs_col } = *expr else { return None };
+    let r = if abs_row { row } else { row + i64::from(ctx.target.0) - i64::from(ctx.anchor.0) };
+    let c = if abs_col { col } else { col + i64::from(ctx.target.1) - i64::from(ctx.anchor.1) };
+    ((1..=i64::from(MAX_ROW)).contains(&r) && (1..=i64::from(MAX_COLUMN)).contains(&c)).then_some((r as u32, c as u32))
+}
+
+pub(in crate::conditional) fn spend(reads: &std::cell::Cell<usize>, cost: usize) -> bool {
+    let Some(left) = reads.get().checked_sub(cost) else { return false };
+    reads.set(left);
+    true
+}
+
+fn criterion(value: &Val, test: &Val) -> bool {
+    let Val::Text(s) = test else { return dup_key(value).is_some() && dup_key(value) == dup_key(test); };
+    let (op, rest) = ["<>", "<=", ">=", "=", "<", ">"].iter()
+        .find_map(|op| s.strip_prefix(op).map(|rest| (*op, rest))).unwrap_or(("=", s));
+    let equal = match value {
+        Val::Blank => rest.is_empty(),
+        Val::Text(text) => wildcard_match(rest, text, true),
+        Val::Err(error) => rest.eq_ignore_ascii_case(error),
+        Val::Num(n) => rest.parse::<f64>() == Ok(*n),
+        Val::Bool(b) => rest.eq_ignore_ascii_case(if *b { "true" } else { "false" }),
+    };
+    if matches!(op, "=" | "<>") { return equal == (op == "="); }
+    let limit = rest.parse::<f64>().map(Val::Num).unwrap_or_else(|_| Val::Text(rest.into()));
+    if type_rank(value) != type_rank(&limit) || matches!(value, Val::Blank) { return false; }
+    match op {
+        "<" => compare(value, &limit).is_lt(),
+        "<=" => compare(value, &limit).is_le(),
+        ">" => compare(value, &limit).is_gt(),
+        _ => compare(value, &limit).is_ge(),
+    }
+}
+
+fn aggregate(func: Func, args: &[Expr], ctx: &Ctx) -> Result<Val, String> {
+    let mut count = 0_u64;
+    let mut result = 0.0_f64;
+    let test = (func == Func::CountIf).then(|| eval(&args[1], ctx));
+    let mut accept = |value: Val, referenced: bool| -> Result<(), String> {
+        if let Some(test) = &test {
+            count += u64::from(criterion(&value, test));
+        } else if func == Func::CountA {
+            count += u64::from(!matches!(value, Val::Blank));
+        } else {
+            let n = match value {
+                Val::Num(n) => n,
+                Val::Err(e) if func != Func::Count => return Err(e),
+                _ if referenced => return Ok(()),
+                _ if func == Func::Count && to_num(&value).is_err() => return Ok(()),
+                _ => to_num(&value)?,
+            };
+            result = match func {
+                Func::Min if count > 0 => result.min(n),
+                Func::Max if count > 0 => result.max(n),
+                Func::Min | Func::Max => n,
+                _ => result + n,
+            };
+            count += 1;
+        }
+        Ok(())
+    };
+    for arg in &args[..args.len() - usize::from(test.is_some())] {
+        if let Expr::Range(first, last) = arg {
+            let (r, c) = address(first, ctx).ok_or("#REF!")?;
+            let (rr, cc) = address(last, ctx).ok_or("#REF!")?;
+            let cost = (r.abs_diff(rr) as usize + 1).saturating_mul(c.abs_diff(cc) as usize + 1);
+            if !spend(ctx.reads, cost) { return Err("#NUM!".into()); }
+            for row in r.min(rr)..=r.max(rr) {
+                for col in c.min(cc)..=c.max(cc) {
+                    accept(cell_val(ctx.grid.value(row, col)), true)?;
+                }
+            }
+        } else {
+            accept(eval(arg, ctx), matches!(arg, Expr::Ref { .. }))?;
+        }
+    }
+    Ok(Val::Num(match func {
+        Func::Count | Func::CountA | Func::CountIf => count as f64,
+        Func::Average if count == 0 => return Err("#DIV/0!".into()),
+        Func::Average => result / count as f64,
+        _ => result,
+    }))
+}
+
+/// Absolute aggregate operands have the same result at every target, including any error.
+pub(in crate::conditional) fn fold_aggregates(expr: &mut Expr, ctx: &Ctx) {
+    match expr {
+        Expr::Call(func, args) => {
+            for arg in args.iter_mut() { fold_aggregates(arg, ctx); }
+            let fixed = |r: &Expr| matches!(r, Expr::Ref { abs_row: true, abs_col: true, .. });
+            if matches!(func, Func::Sum | Func::Count | Func::CountA | Func::CountIf | Func::Min | Func::Max | Func::Average)
+                && args.iter().all(|arg| match arg {
+                    Expr::Range(a, b) => fixed(a) && fixed(b),
+                    Expr::Str(_) | Expr::Num(_) | Expr::Bool(_) => true,
+                    _ => fixed(arg),
+                }) {
+                match aggregate(*func, args, ctx) {
+                    Ok(Val::Num(n)) => *expr = Expr::Num(n),
+                    Err(e) => *expr = Expr::Error(e),
+                    _ => {}
+                }
+            }
+        }
+        Expr::Chain(first, rest) => {
+            fold_aggregates(first, ctx);
+            for (_, arg) in rest { fold_aggregates(arg, ctx); }
+        }
+        Expr::Neg(arg) | Expr::Pos(arg) => fold_aggregates(arg, ctx),
+        _ => {}
     }
 }

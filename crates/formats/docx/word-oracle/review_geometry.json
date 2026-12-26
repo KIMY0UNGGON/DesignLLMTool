@@ -1,0 +1,8 @@
+{
+  "G15_item1_reject": {"geometry": {"tblW": {"w": "6000", "type": "dxa"}, "grid": ["3000", "3000"], "rows": [{"cells": [{"tcW": {"w": "2000", "type": "dxa"}}, {"tcW": {"w": "2000", "type": "dxa"}}]}]}, "text": "c1\r\u0007c3\r\u0007\r\u0007after\r"},
+  "G16_item1_accept": {"geometry": {"tblW": {"w": "6000", "type": "dxa"}, "grid": ["3000", "3000"], "rows": [{"cells": [{"tcW": {"w": "2000", "type": "dxa"}}, {"tcW": {"w": "2000", "type": "dxa"}}]}]}, "text": "c1\r\u0007c3\r\u0007\r\u0007after\r"},
+  "G17_item0_reject": {"geometry": {"page": ["12240", "15840", "landscape"]}, "text": "text\r"},
+  "G19_item0_reject": {"geometry": {"tblW": {"w": "4000", "type": "dxa"}, "grid": ["2000", "2000"], "rows": [{"cells": [{"tcW": {"w": "2000", "type": "dxa"}}, {"tcW": {"w": "0", "type": "auto"}}]}]}, "text": "c1\r\u0007c2\r\u0007\r\u0007after\r"},
+  "H10_item0_reject": {"geometry": {"tblW": {"w": "4000", "type": "dxa"}, "grid": ["360", "360", "3280"], "rows": [{"gridAfter": {"val": "1"}, "wAfter": {"w": "3280", "type": "dxa"}, "cells": [{"tcW": {"w": "0", "type": "auto"}}, {"tcW": {"w": "0", "type": "auto"}}]}, {"gridAfter": {"val": "1"}, "wAfter": {"w": "3280", "type": "dxa"}, "cells": [{"tcW": {"w": "0", "type": "auto"}}, {"tcW": {"w": "0", "type": "auto"}}]}, {"cells": [{"tcW": {"w": "2000", "type": "dxa"}, "gridSpan": {"val": "2"}}, {"tcW": {"w": "2000", "type": "dxa"}}]}]}, "text": "a1\r\u0007a2\r\u0007\r\u0007b1\r\u0007b2\r\u0007\r\u0007c1\r\u0007c2\r\u0007\r\u0007after\r"},
+  "T19_item0_reject": {"geometry": {"tblW": {"w": "5000", "type": "dxa"}, "grid": ["2558", "2442"], "rows": [{"cells": [{"tcW": {"w": "4000", "type": "dxa"}}, {"tcW": {"w": "4000", "type": "dxa"}}]}]}, "text": "cell\r\u0007\r\u0007\r\u0007\r"}
+}

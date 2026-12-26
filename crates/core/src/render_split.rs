@@ -20,6 +20,7 @@ use crate::views::{SceneEntry, SnapshotKey};
 use crate::{files, object_params, parse, respond, store, to_value, Dispatch, Workspace, RESPONSE_BUDGET};
 use designllm_contracts::*;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(crate) const PIXELS: &str = "render.pixels";
@@ -125,7 +126,29 @@ fn page_scene(scene: &RenderScene, page_index: u32, region: Option<Rect>) -> Dlt
     metadata.insert("total_pages".into(), json!(total));
     metadata.insert("page_index".into(), json!(page_index));
     if let Some(r) = region { metadata.insert("region".into(), json!(r)); }
-    Ok(RenderScene { pages: vec![page], font_fingerprint: scene.font_fingerprint.clone(), diagnostics: scene.diagnostics.clone(), metadata, links })
+    let diagnostics = diagnostics_for_page(scene, &page);
+    Ok(RenderScene { pages: vec![page], font_fingerprint: scene.font_fingerprint.clone(), diagnostics, metadata, links })
+}
+
+/// Every id a page of the scene draws or maps: its own id, and the nodes of its primitives and of its source map.
+fn page_ids(page: &RenderPage) -> HashSet<&str> {
+    let drawn = page.primitives.iter().map(|primitive| match primitive {
+        Primitive::Text { node_id, .. } | Primitive::Shape { node_id, .. } | Primitive::Line { node_id, .. } | Primitive::Image { node_id, .. } | Primitive::Path { node_id, .. } => node_id.as_str(),
+    });
+    std::iter::once(page.id.as_str()).chain(drawn).chain(page.source_map.iter().map(|region| region.node_id.as_str())).collect()
+}
+
+/// The diagnostics of `scene` that belong in the one-page scene of `page`: those of a node on it and those of no page (the
+/// document's own, or of a node no page draws). A node that only other pages draw is theirs. A node that several pages draw
+/// (a paragraph split over a page break) is reported on each of them.
+fn diagnostics_for_page(scene: &RenderScene, page: &RenderPage) -> Vec<Diagnostic> {
+    if scene.pages.len() < 2 || scene.diagnostics.iter().all(|diagnostic| diagnostic.node_id.is_none()) {
+        return scene.diagnostics.clone();
+    }
+    let here = page_ids(page);
+    let elsewhere: HashSet<&str> = scene.pages.iter().filter(|other| other.page_index != page.page_index).flat_map(page_ids).collect();
+    let belongs = |id: &str| here.contains(id) || !elsewhere.contains(id);
+    scene.diagnostics.iter().filter(|diagnostic| diagnostic.node_id.as_deref().is_none_or(belongs)).cloned().collect()
 }
 
 /// The renderer's raw pixels of `one`, checked against their stated size.
@@ -254,4 +277,57 @@ impl Workspace {
 /// `render.pixels` through [`Workspace::dispatch_bound`]: raw pixels go only through a host's binary frames.
 pub(crate) fn pixels_in_process() -> DltError {
     crate::errors::unsupported(format!("{PIXELS} is answered by the host to the gui connection only; call {GET}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(index: u32, node_ids: &[&str]) -> RenderPage {
+        let bounds = Rect { x: 0, y: 0, width: 100, height: 100 };
+        RenderPage {
+            id: format!("page-{index}"),
+            page_index: index,
+            size: Size { width: 1_000, height: 1_000 },
+            primitives: node_ids.iter().map(|id| Primitive::Shape { node_id: (*id).into(), bounds, shape: "rectangle".into(), style: Style::default() }).collect(),
+            source_map: vec![],
+            node_transforms: vec![],
+            node_clips: vec![],
+        }
+    }
+
+    fn finding(code: &str, node_id: Option<&str>) -> Diagnostic {
+        Diagnostic { code: code.into(), message: format!("{code} message"), node_id: node_id.map(Into::into), blocking: false, params: Default::default() }
+    }
+
+    fn codes(scene: &RenderScene) -> Vec<&str> {
+        scene.diagnostics.iter().map(|diagnostic| diagnostic.code.as_str()).collect()
+    }
+
+    #[test]
+    fn a_one_page_scene_keeps_only_its_own_and_the_documents_diagnostics() {
+        let mut second = page(1, &["b", "shared"]);
+        second.source_map.push(SourceRegion { node_id: "mapped".into(), bounds: Rect { x: 0, y: 0, width: 1, height: 1 }, logical_range: None, grapheme_rects: vec![] });
+        let scene = RenderScene {
+            pages: vec![page(0, &["a", "shared"]), second],
+            font_fingerprint: String::new(),
+            diagnostics: vec![
+                finding("ON_FIRST", Some("a")),
+                finding("ON_SECOND", Some("b")),
+                finding("ON_BOTH", Some("shared")),
+                finding("MAPPED_ON_SECOND", Some("mapped")),
+                finding("ON_SECOND_PAGE", Some("page-1")),
+                finding("ON_NO_PAGE", Some("hidden")),
+                finding("DOCUMENT", None),
+            ],
+            metadata: Default::default(),
+            links: vec![],
+        };
+        assert_eq!(codes(&page_scene(&scene, 0, None).unwrap()), ["ON_FIRST", "ON_BOTH", "ON_NO_PAGE", "DOCUMENT"]);
+        assert_eq!(codes(&page_scene(&scene, 1, None).unwrap()), ["ON_SECOND", "ON_BOTH", "MAPPED_ON_SECOND", "ON_SECOND_PAGE", "ON_NO_PAGE", "DOCUMENT"]);
+
+        // A one-page document keeps every diagnostic.
+        let single = RenderScene { pages: vec![page(0, &["a"])], ..scene.clone() };
+        assert_eq!(page_scene(&single, 0, None).unwrap().diagnostics.len(), scene.diagnostics.len());
+    }
 }

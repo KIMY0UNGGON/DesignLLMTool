@@ -18,14 +18,17 @@ use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, BTreeSet};
 
 use designllm_quality::{self as design_quality, QualityWaiver};
-use designllm_contracts::{ArtifactKind, Diagnostic, DltError, DltResult, ErrorCode, JobRef, RenderScene, MAX_FRAME_BYTES};
+use designllm_contracts::{ArtifactKind, Diagnostic, DltError, DltResult, ErrorCode, JobRef, Node, Page, Rect, RenderScene, MAX_FRAME_BYTES};
 use serde_json::{json, Value};
 
 use crate::assets::{base64_encode, fetch_asset};
 use crate::catalog::{find, tools_for, Post, Scope, ToolSpec};
 use crate::client::{Client, ClientRole};
+use crate::design_history::{self, DesignHistory, HistoryEntry, Look};
 use crate::directions::DesignMode;
 use crate::manual;
+use crate::palette;
+use crate::paper_archetypes;
 use crate::update_notice::{Install, UpdateSlot};
 
 /// Latest MCP revision this server implements.
@@ -50,6 +53,8 @@ const INLINE_TEXT_LIMIT: u64 = 1024 * 1024;
 const TEXT_BLOCK_LIMIT: usize = 256 * 1024;
 /// Tool calls running at the same time.
 const MAX_CONCURRENT_CALLS: usize = 8;
+/// Distinct revisions retained per artifact in render order.
+const RENDERED_REVISIONS_PER_ARTIFACT: usize = 8;
 /// `ui.screenshot`: the wait when the caller gives no timeout, the longest allowed wait, the extra time the bridge
 /// allows beyond the caller's timeout, and the interval between reads of the run.
 const SCREENSHOT_DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -189,6 +194,8 @@ struct GuideState {
     /// Parts whose response is actively being written out (waited on per part without holding `guides` across I/O, `BUG-11`).
     writing: BTreeSet<GuidePart>,
     artifacts: BTreeMap<String, (ArtifactKind, String)>,
+    /// Artifacts with content of their own: opened from a file, or changed since they were created.
+    existing: BTreeSet<String>,
 }
 
 /// Where the shared rules of an artifact's guide are for this connection.
@@ -234,6 +241,9 @@ fn learn_summary(guides: &mut GuideState, item: &Value) {
     if let (Some(id), Some(kind)) = (id, kind) {
         let title = item.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
         guides.artifacts.insert(id.to_string(), (kind, title));
+        if item.get("revision").and_then(Value::as_u64).is_some_and(|revision| revision > 0) {
+            guides.existing.insert(id.to_string());
+        }
     }
 }
 
@@ -262,6 +272,137 @@ const GUI_INTERNAL_TOOLS: &[&str] = &[
     "render_selection_rects",
 ];
 
+/// The note code of a history result whose restored revision the core did not validate (`history.rs` in `designllm-core`).
+const DIAGNOSTICS_UNCHECKED: &str = "DIAGNOSTICS_UNCHECKED";
+
+/// What this connection knows of a revision's diagnostics. An undo or redo restores a stored revision without validating it, so
+/// its empty list is no finding of zero defects.
+#[derive(Debug, Clone)]
+enum DiagnosticState {
+    Unchecked,
+    /// The diagnostics as the core gave them, before any waiver.
+    Checked(Vec<Diagnostic>),
+}
+
+#[derive(Debug, Clone)]
+struct RevisionCheck {
+    state: DiagnosticState,
+    /// An `artifact.validate` answer, the only kind the strict export gate reuses.
+    full: bool,
+    /// The opt-in taste rules ran too.
+    taste: bool,
+}
+
+impl RevisionCheck {
+    fn unchecked() -> Self {
+        Self { state: DiagnosticState::Unchecked, full: false, taste: false }
+    }
+
+    fn raw(&self) -> Option<&[Diagnostic]> {
+        match &self.state {
+            DiagnosticState::Unchecked => None,
+            DiagnosticState::Checked(diagnostics) => Some(diagnostics),
+        }
+    }
+
+    /// How much this check tells: a revision never changes, so a weaker later answer does not replace a stronger one.
+    fn rank(&self) -> u8 {
+        match self.state {
+            DiagnosticState::Unchecked => 0,
+            DiagnosticState::Checked(_) => 1 + u8::from(self.full) + u8::from(self.taste),
+        }
+    }
+}
+
+/// The checks of one artifact's latest revisions. The key `None` is an answer that named no revision.
+#[derive(Debug, Default)]
+struct ArtifactChecks {
+    latest: Option<u64>,
+    by_revision: BTreeMap<Option<u64>, RevisionCheck>,
+}
+
+impl ArtifactChecks {
+    /// Revisions kept for `compare_revision`.
+    const KEPT: usize = 32;
+
+    fn insert(&mut self, revision: Option<u64>, check: RevisionCheck) {
+        let known_better = revision.is_some() && self.by_revision.get(&revision).is_some_and(|known| known.rank() > check.rank());
+        if !known_better {
+            self.by_revision.insert(revision, check);
+        }
+        if revision.is_none() || revision > self.latest {
+            self.latest = revision;
+        }
+        while self.by_revision.len() > Self::KEPT {
+            self.by_revision.pop_first();
+        }
+    }
+
+    /// The check of `revision`, or of the latest one when none is named.
+    fn get(&self, revision: Option<u64>) -> Option<&RevisionCheck> {
+        self.by_revision.get(&revision.or(self.latest))
+    }
+}
+
+/// The pages of one revision that `render_get` delivered as whole images on this connection.
+#[derive(Debug, Clone, Default)]
+struct RenderCoverage {
+    revision: u64,
+    pages: BTreeSet<u32>,
+    /// Pages of which only a region was drawn, or whose image could not be delivered.
+    partial: BTreeSet<u32>,
+    total_pages: Option<u32>,
+}
+
+/// What an export's quality check found.
+#[derive(Debug)]
+enum ExportCheck {
+    /// The unresolved error-severity defects.
+    Checked(Vec<String>),
+    /// This connection has no diagnostics of the revision.
+    Unchecked,
+    /// The strict gate's check failed.
+    Failed(String),
+}
+
+/// The `export_safety` report.
+struct ExportSafety {
+    checked: bool,
+    error_codes: Vec<String>,
+    rendered: bool,
+    render_required: bool,
+    rendered_pages: Vec<u32>,
+    unrendered_pages: Vec<u32>,
+    /// Reasons the strict gate refuses the export.
+    blockers: Vec<String>,
+    notices: Vec<String>,
+}
+
+impl ExportSafety {
+    fn to_json(&self) -> Value {
+        json!({
+            "checked": self.checked,
+            "rendered": self.rendered,
+            "render_required": self.render_required,
+            "rendered_pages": self.rendered_pages,
+            "unrendered_pages": self.unrendered_pages,
+            // Unknown, not zero, when nothing was checked.
+            "unresolved_errors": self.checked.then_some(self.error_codes.len()),
+            "error_codes": self.error_codes,
+            "warnings": self.warnings(),
+        })
+    }
+
+    fn warnings(&self) -> Vec<&str> {
+        self.blockers.iter().chain(&self.notices).map(String::as_str).collect()
+    }
+}
+
+/// Whether `code` is a design-quality rule: one the manual documents, or `PAGE_EMPTY`.
+fn is_quality_code(code: &str) -> bool {
+    manual::DESIGN_QUALITY_CODES.contains(&code) || code == design_quality::PAGE_EMPTY
+}
+
 /// Protocol state for one stdio session.
 pub struct McpServer {
     backend: Arc<dyn ToolBackend>,
@@ -281,6 +422,12 @@ pub struct McpServer {
     guides_cv: Condvar,
     /// Recently suggested direction archetype IDs on this connection so successive designs diversify.
     recent_directions: Mutex<Vec<String>>,
+    /// The `mode` an agent passed to `design_guide` for an artifact: its later guides keep it instead of the mode its title suggests.
+    explicit_modes: Mutex<BTreeMap<String, DesignMode>>,
+    /// Looks the guide offered lately, for an artifact or for none, so that a change applying one is recognised.
+    offered_looks: Mutex<Vec<(Option<String>, Look)>>,
+    /// Serializes this connection's writes of the workspace's design history.
+    history_io: Mutex<()>,
     /// Explicit per-artifact design-quality waivers `(rule_code, target_id, reason)`.
     waivers: Mutex<BTreeMap<String, Vec<QualityWaiver>>>,
     /// Modification time and length of `quality_waivers.json` when `waivers` was last read from it (`None`: no file),
@@ -288,11 +435,11 @@ pub struct McpServer {
     waivers_seen: Mutex<Option<(Option<std::time::SystemTime>, u64)>>,
     /// Serializes disk persistence of `quality_waivers.json` (`BUG-11`).
     waiver_io: Mutex<()>,
-    /// Latest rendered revision and page indices visually inspected via `render_get` on this connection (per artifact, `MCP-03`).
-    rendered_revisions: Mutex<BTreeMap<String, (u64, BTreeSet<u32>)>>,
-    /// Most recent `(revision, raw_diagnostics, post_waiver_diagnostics, full_check)` observed per artifact (`BUG-11`).
-    /// `full_check`: an `artifact.validate` answer, the only kind the strict export gate reuses.
-    last_diagnostics: Mutex<BTreeMap<String, (Option<u64>, Vec<Diagnostic>, Vec<Diagnostic>, bool)>>,
+    /// Pages delivered on this connection, oldest previewed revision first for each artifact.
+    rendered_revisions: Mutex<BTreeMap<String, Vec<RenderCoverage>>>,
+    /// The diagnostics of each artifact's latest revisions, without waivers: those are applied when they are read, so a waiver
+    /// added or removed later counts at once (`BUG-11`).
+    checks: Mutex<BTreeMap<String, ArtifactChecks>>,
     /// When true (`DESIGNLLM_STRICT_EXPORT=1` or `.with_strict_export(true)`), `artifact_export` refuses
     /// when unresolved `error`-severity quality diagnostics exist or `render_get` was not called on that revision.
     strict_export: bool,
@@ -332,11 +479,14 @@ impl McpServer {
             guides: Mutex::new(GuideState::default()),
             guides_cv: Condvar::new(),
             recent_directions: Mutex::new(Vec::new()),
+            explicit_modes: Mutex::new(BTreeMap::new()),
+            offered_looks: Mutex::new(Vec::new()),
+            history_io: Mutex::new(()),
             waivers: Mutex::new(BTreeMap::new()),
             waivers_seen: Mutex::new(None),
             waiver_io: Mutex::new(()),
             rendered_revisions: Mutex::new(BTreeMap::new()),
-            last_diagnostics: Mutex::new(BTreeMap::new()),
+            checks: Mutex::new(BTreeMap::new()),
             strict_export: std::env::var("DESIGNLLM_STRICT_EXPORT").ok().as_deref() == Some("1"),
             full_change_schema: std::env::var("DESIGNLLM_FULL_CHANGE_SCHEMA").ok().as_deref() == Some("1"),
             compact_tools: match (
@@ -412,6 +562,52 @@ impl McpServer {
         Ok(lock(&self.guides).artifacts.get(artifact_id).cloned())
     }
 
+    /// The design mode of an artifact: the one an agent stated for it, else the one its kind and title suggest.
+    fn design_mode(&self, artifact_id: &str, kind: ArtifactKind, title: &str) -> DesignMode {
+        lock(&self.explicit_modes).get(artifact_id).copied().unwrap_or_else(|| crate::directions::mode_for(kind, title))
+    }
+
+    fn design_history(&self) -> DesignHistory {
+        DesignHistory::of(self.live_workspace.as_deref())
+    }
+
+    /// The last designs of the workspace to differ from, and why that check does not apply to this request, if it does not.
+    fn recent_designs(&self, artifact_id: Option<&str>, seed_given: bool) -> (Vec<HistoryEntry>, Option<&'static str>) {
+        let skipped = if seed_given {
+            Some("a seed color was given, and a brand color decides the look")
+        } else if artifact_id.is_some_and(|id| lock(&self.guides).existing.contains(id)) {
+            Some("the artifact already has content, and an edit keeps its look")
+        } else {
+            None
+        };
+        let latest = if skipped.is_none() { self.design_history().latest_besides(artifact_id) } else { Vec::new() };
+        (latest, skipped)
+    }
+
+    fn offer_looks(&self, artifact_id: Option<&str>, looks: &[(String, Look)]) {
+        const KEPT: usize = 24;
+        let mut offered = lock(&self.offered_looks);
+        offered.extend(looks.iter().map(|(_, look)| (artifact_id.map(str::to_owned), look.clone())));
+        let oldest = offered.len().saturating_sub(KEPT);
+        offered.drain(..oldest);
+    }
+
+    /// After a successful `changes.apply`: stores the direction or palette its operations apply, if any, in the design history.
+    fn record_applied_look(&self, artifact_id: &str, arguments: &Value) {
+        let Some(operations) = arguments.get("operations") else { return };
+        if self.live_workspace.is_none() {
+            return;
+        }
+        let known = lock(&self.guides).artifacts.get(artifact_id).cloned();
+        let mode = known.map_or(DesignMode::Persuade, |(kind, title)| self.design_mode(artifact_id, kind, &title));
+        let offered: Vec<Look> =
+            lock(&self.offered_looks).iter().filter(|(id, _)| id.as_deref().is_none_or(|id| id == artifact_id)).map(|(_, look)| look.clone()).collect();
+        if let Some(entry) = design_history::applied_look(artifact_id, operations, &offered, mode) {
+            let _io = lock(&self.history_io);
+            self.design_history().record(entry);
+        }
+    }
+
     /// Records the id, kind and title of every artifact summary in a `workspace.list` answer,
     /// updating changed titles and pruning deleted artifacts from session maps (`MCP-03`).
     fn learn_artifacts(&self, listing: &Value) {
@@ -431,7 +627,8 @@ impl McpServer {
         }
         if !live_ids.is_empty() || items.is_empty() {
             lock(&self.rendered_revisions).retain(|id, _| live_ids.contains(id));
-            lock(&self.last_diagnostics).retain(|id, _| live_ids.contains(id));
+            lock(&self.checks).retain(|id, _| live_ids.contains(id));
+            lock(&self.explicit_modes).retain(|id, _| live_ids.contains(id));
         }
     }
 
@@ -558,7 +755,7 @@ impl McpServer {
         let Some(artifact_id) = Self::guided_target(call) else { return Ok(Gate::Pass(None)) };
         let Some((kind, title)) = self.artifact_info(&artifact_id).map_err(lookup_failed)? else { return Ok(Gate::Pass(None)) };
         let label = artifact_label(&title, Some(&artifact_id));
-        let Claim { shared, carried } = self.claim(kind, &title, &label, crate::directions::mode_for(kind, &title), false);
+        let Claim { shared, carried } = self.claim(kind, &title, &label, self.design_mode(&artifact_id, kind, &title), false);
         let text = match (shared, carried) {
             (Shared::Delivered, carried) => return Ok(Gate::Pass(carried)),
             (Shared::Pending, carried) => {
@@ -606,6 +803,9 @@ impl McpServer {
                     if let Some(summary) = value.get("artifact") {
                         learn_summary(&mut guides, summary);
                     }
+                    if method == "artifact.open" {
+                        guides.existing.extend(value.get("id").or_else(|| value.get("artifact_id")).and_then(Value::as_str).map(str::to_owned));
+                    }
                 }
                 let artifact_id = call.arguments.get("artifact_id").and_then(Value::as_str).map(str::to_string).or_else(|| {
                     value.get("id").or_else(|| value.get("artifact_id")).and_then(Value::as_str).map(str::to_string)
@@ -618,7 +818,8 @@ impl McpServer {
                     }
                 };
                 let label = artifact_label(&title, artifact_id.as_deref());
-                let Claim { shared, carried } = self.claim(kind, &title, &label, crate::directions::mode_for(kind, &title), false);
+                let mode = artifact_id.as_deref().map_or_else(|| crate::directions::mode_for(kind, &title), |id| self.design_mode(id, kind, &title));
+                let Claim { shared, carried } = self.claim(kind, &title, &label, mode, false);
                 let (parts, guide) = carried?;
                 delivered.extend(parts);
                 let lead = match shared {
@@ -649,7 +850,7 @@ impl McpServer {
             .and_then(Value::as_array)?
             .iter()
             .filter(|d| d.get("blocking") != Some(&Value::Bool(true)))
-            .filter(|d| d.get("code").and_then(Value::as_str).is_some_and(|code| manual::DESIGN_QUALITY_CODES.contains(&code)))
+            .filter(|d| d.get("code").and_then(Value::as_str).is_some_and(is_quality_code))
             .filter_map(|d| {
                 let code = d.get("code").and_then(Value::as_str).unwrap_or_default();
                 let node = d.get("node_id").and_then(Value::as_str).unwrap_or("-");
@@ -744,27 +945,7 @@ impl McpServer {
         if !matches!(self.artifact_info(artifact_id), Ok(Some((ArtifactKind::Slides | ArtifactKind::Canvas, _)))) {
             return BTreeMap::new();
         }
-        let mut params = json!({ "artifact_id": artifact_id });
-        if let Some(revision) = receipt.get("revision").filter(|revision| revision.is_u64()) {
-            params["revision"] = revision.clone();
-        }
-        let Ok(view) = self.backend.call("artifact.inspect", params) else { return BTreeMap::new() };
-        let Some(pages) = view.pointer("/body/document/pages").and_then(Value::as_array) else { return BTreeMap::new() };
-        fn walk(nodes: &[Value], page: usize, out: &mut BTreeMap<String, usize>) {
-            for node in nodes {
-                if let Some(id) = node.get("id").and_then(Value::as_str) {
-                    out.insert(id.to_owned(), page);
-                }
-                walk(node.get("children").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), page, out);
-            }
-        }
-        let mut page_of = BTreeMap::new();
-        for (index, page) in pages.iter().enumerate() {
-            if let Some(id) = page.get("id").and_then(Value::as_str) {
-                page_of.insert(id.to_owned(), index);
-            }
-            walk(page.get("nodes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), index, &mut page_of);
-        }
+        let Some(mut page_of) = self.pages_of_nodes(artifact_id, receipt.get("revision").and_then(Value::as_u64)) else { return BTreeMap::new() };
         let mut touched = BTreeSet::new();
         for id in &changed {
             match page_of.get(*id) {
@@ -774,6 +955,39 @@ impl McpServer {
         }
         page_of.retain(|_, page| !touched.contains(page));
         page_of
+    }
+
+    /// The document's pages at `revision` (a Canvas or a deck), as the core's public view gives them.
+    fn inspect_pages(&self, artifact_id: &str, revision: Option<u64>) -> DltResult<Vec<Value>> {
+        let mut params = json!({ "artifact_id": artifact_id });
+        if let Some(revision) = revision {
+            params["revision"] = json!(revision);
+        }
+        let mut view = self.backend.call("artifact.inspect", params)?;
+        match view.pointer_mut("/body/document/pages").map(Value::take) {
+            Some(Value::Array(pages)) => Ok(pages),
+            _ => Err(DltError::invalid("the artifact view holds no pages")),
+        }
+    }
+
+    /// The page index of every page id and node id of a Canvas or a deck. None when the revision cannot be read.
+    fn pages_of_nodes(&self, artifact_id: &str, revision: Option<u64>) -> Option<BTreeMap<String, usize>> {
+        fn walk(nodes: &[Value], page: usize, out: &mut BTreeMap<String, usize>) {
+            for node in nodes {
+                if let Some(id) = node.get("id").and_then(Value::as_str) {
+                    out.insert(id.to_owned(), page);
+                }
+                walk(node.get("children").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), page, out);
+            }
+        }
+        let mut page_of = BTreeMap::new();
+        for (index, page) in self.inspect_pages(artifact_id, revision).ok()?.iter().enumerate() {
+            if let Some(id) = page.get("id").and_then(Value::as_str) {
+                page_of.insert(id.to_owned(), index);
+            }
+            walk(page.get("nodes").and_then(Value::as_array).map_or(&[][..], Vec::as_slice), index, &mut page_of);
+        }
+        Some(page_of)
     }
 
     /// Parses one line and routes it.
@@ -935,7 +1149,7 @@ impl McpServer {
                     "title": "DesignLLMTool",
                     "version": env!("CARGO_PKG_VERSION"),
                 },
-                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect pages with render_get before export (XLSX and XLSM previews require printable content. Check workbook cells and WebCode source with artifact_inspect).",
+                "instructions": "Edit DesignLLMTool artifacts via ChangeSets (request_id, base_revision, allowed_intents; reuse request_id on timeout). Check artifact_validate for engine capabilities (UNSUPPORTED_OPERATION if unsupported). Artifact-bound guides are mandatory unless the user asks otherwise: artifact_create/open/inspect auto-deliver a compact brief and unlock edits; call design_guide(artifact_id, stage=\"explore\"|\"build\") for step-scoped rules or design_guide(topic=\"directions\"|\"palette\"|\"motion\"|\"web-code\"|\"paper-archetypes\"|\"paper-diagram\"|\"paper-figure\"|\"slides-layouts\"|\"shapes\"|\"glossary\") for reference (topic-only calls unlock nothing). Match 4 modes: Persuade (landing/poster/social), Operate (mobile/app UI), Read (docs/paper-figure/paper-diagram), Experience (showcase). Draw paper architecture/pipeline diagrams on Canvas (paper-diagram) and data plots on Figure (paper-figure). Let layout explain structure, keep native content editable, fix error/warning diagnostics from changes_apply/artifact_validate (or record intentional exceptions with design_quality_waive), and visually inspect pages with render_get before export (XLSX and XLSM previews require printable content. Check workbook cells and WebCode source with artifact_inspect).",
             }),
         ))
     }
@@ -1129,6 +1343,40 @@ impl McpServer {
             }
         };
 
+        let seed_color = text_argument(&call.arguments, "seed_color")?;
+        if parsed_stage.is_some() {
+            if text_argument(&call.arguments, "artifact_id")?.is_none() {
+                return Err(DltError::invalid("stage requires artifact_id"));
+            }
+            if matches!(topic, Some(manual::DIRECTIONS_TOPIC | palette::TOPIC | paper_archetypes::TOPIC)) {
+                return Err(DltError::invalid("Request directions, palette or paper-archetypes separately from stage"));
+            }
+        }
+
+        // Five-colour palettes (`topic == "palette"`): recommended, or generated from a seed colour.
+        if topic == Some(palette::TOPIC) {
+            let request = palette::Request {
+                seed_color,
+                scheme: text_argument(&call.arguments, "scheme")?,
+                polarity: text_argument(&call.arguments, "polarity")?,
+            };
+            return self.run_palette(call, request, parsed_mode, subject_arg, delivered);
+        }
+
+        // Structures of paper diagrams (`topic == "paper-archetypes"`), chosen by the subject or the artifact's title.
+        if topic == Some(paper_archetypes::TOPIC) {
+            let artifact = self.guide_artifact(call)?;
+            let subject = subject_arg.or(artifact.as_ref().map(|(_, _, title)| title.as_str())).unwrap_or("");
+            let mut structured = paper_archetypes::payload(subject);
+            let mut summary = json!({ "topic": paper_archetypes::TOPIC, "result": structured["result"] });
+            let mut text = paper_archetypes::markdown(subject);
+            if let Some((id, kind, title)) = &artifact {
+                let mode = parsed_mode.unwrap_or_else(|| self.design_mode(id, *kind, title));
+                self.attach_guide(id, *kind, title, mode, &mut text, [&mut structured, &mut summary], delivered);
+            }
+            return Ok(tool_success_with_summary(structured, summary, vec![json!({ "type": "text", "text": text })]));
+        }
+
         // Dedicated offline 3-direction exploration payload (`topic == "directions"`).
         if topic == Some(manual::DIRECTIONS_TOPIC) {
             let artifact_id = text_argument(&call.arguments, "artifact_id")?;
@@ -1140,16 +1388,21 @@ impl McpServer {
                 None => None,
             };
             let mode = parsed_mode.unwrap_or_else(|| {
-                artifact_info
-                    .as_ref()
-                    .map_or(crate::directions::DesignMode::Persuade, |(kind, title)| crate::directions::mode_for(*kind, title))
+                artifact_id
+                    .zip(artifact_info.as_ref())
+                    .map_or(DesignMode::Persuade, |(id, (kind, title))| self.design_mode(id, *kind, title))
             });
             let subject = subject_arg
                 .or_else(|| artifact_info.as_ref().map(|(_, title)| title.as_str()))
                 .unwrap_or("");
-            let recent = merged_recent(&explicit_recent);
+            let (latest, skipped) = self.recent_designs(artifact_id, seed_color.is_some());
+            let recent = merged_recent(&with_history(&explicit_recent, &latest));
             let picked = crate::directions::select_directions(mode, subject, &recent);
-            let payload = crate::directions::directions_json_from(mode, subject, &picked);
+            let looks = design_history::looks_of(&picked, mode);
+            let diversity = design_history::diversity(&looks, &latest, skipped);
+            self.offer_looks(artifact_id, &looks);
+            let mut payload = crate::directions::directions_json_from(mode, subject, &picked);
+            payload["diversity"] = diversity.report;
             let dir_text = crate::directions::directions_markdown_from(mode, subject, &picked);
             let picked_ids: Vec<String> = picked.iter().map(|d| d.archetype.id.to_owned()).collect();
             record_recent_ids(&picked_ids);
@@ -1164,6 +1417,7 @@ impl McpServer {
                 text.push_str("\n\n");
                 // A deck gets its own next step instead of "three previews, then build the rest" (bug 14 review).
                 text.push_str(&manual::slides_directions(kind, mode, dir_text));
+                text.push_str(&diversity.markdown);
                 let mut structured = payload;
                 structured["artifact_id"] = json!(id);
                 structured["guide"] = json!(key);
@@ -1182,10 +1436,17 @@ impl McpServer {
                 "topic": manual::DIRECTIONS_TOPIC,
                 "mode": mode.as_str(),
             });
-            return Ok(tool_success_with_summary(structured, summary, vec![json!({ "type": "text", "text": dir_text })]));
+            return Ok(tool_success_with_summary(structured, summary, vec![json!({ "type": "text", "text": dir_text + &diversity.markdown })]));
         }
 
         let topic_text = match topic {
+            Some("gui") if self.job_bound => Some(
+                "This job connection can read the selection with context_read and inspect the artifact with artifact_inspect. GUI commands require a workspace connection.".into()
+            ),
+            Some("gui") if !self.compact_tools => {
+                let base = manual::guide_topic("gui").expect("GUI manual page");
+                Some(format!("{base}\n{}", manual::GUI_FULL_STEPS.join("\n")))
+            }
             Some(topic) => Some(manual::guide_topic(topic).ok_or_else(|| DltError::invalid(format!("design_guide has no topic {topic}")))?),
             None => None,
         };
@@ -1194,17 +1455,32 @@ impl McpServer {
                 .artifact_info(artifact_id)?
                 .ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("artifact {artifact_id} is not in this workspace")))?;
             // An explicit `mode` sets the guide text's mode too, so the text and `structuredContent.mode` agree.
-            let mode = parsed_mode.unwrap_or_else(|| crate::directions::mode_for(kind, &title));
+            let mode = parsed_mode.unwrap_or_else(|| self.design_mode(artifact_id, kind, &title));
             let key = manual::guide_key(kind, &title);
             let mut text = if let Some(stage) = parsed_stage {
                 // A stage guide states the mode's guidance and unlocks the key like the compact guide.
                 let parts = [GuidePart::Shared(key), GuidePart::Mode(key, mode)];
                 lock(&self.guides).pending.extend(parts);
                 delivered.extend(parts);
-                let recent = merged_recent(&explicit_recent);
-                let (guide, picked_ids) = manual::guide_for_stage_with_picks(kind, &title, parsed_mode, stage, &recent);
-                record_recent_ids(&picked_ids);
-                guide.text
+                let (latest, skipped) = self.recent_designs(Some(artifact_id), seed_color.is_some());
+                let recent = merged_recent(&with_history(&explicit_recent, &latest));
+                // The title chooses the task guide; the subject, when given, chooses the directions.
+                let (guide, picked_ids) = manual::guide_for_stage_with_picks(kind, &title, Some(mode), stage, &recent);
+                if picked_ids.is_empty() {
+                    guide.text
+                } else {
+                    let subject = subject_arg.unwrap_or(&title);
+                    let picked = crate::directions::select_directions(mode, subject, &recent);
+                    let looks = design_history::looks_of(&picked, mode);
+                    self.offer_looks(Some(artifact_id), &looks);
+                    record_recent_ids(&picked.iter().map(|d| d.archetype.id.to_owned()).collect::<Vec<_>>());
+                    let section = |subject: &str, picked: &[crate::directions::SelectedDirection]| {
+                        manual::slides_directions(kind, mode, crate::directions::directions_markdown_from(mode, subject, picked))
+                    };
+                    let by_title = section(&title, &crate::directions::select_directions(mode, &title, &recent));
+                    let text = guide.text.replacen(&by_title, &section(subject, &picked), 1);
+                    text + &design_history::diversity(&looks, &latest, skipped).markdown
+                }
             } else {
                 // Default `design_guide(artifact_id)` returns the compact guide + stage/topic pointers (`MCP-02`).
                 let Claim { carried: Some((parts, text)), .. } = self.claim(kind, &title, "", mode, true) else {
@@ -1213,7 +1489,9 @@ impl McpServer {
                 delivered.extend(parts);
                 text
             };
-            if let Some(extra) = topic_text {
+            let includes_topic = parsed_stage == Some(manual::GuideStage::Build) && kind != ArtifactKind::Slides
+                && manual::task_page_for(kind, &title).is_some_and(|page| Some(page.slug) == topic);
+            if let Some(extra) = topic_text.filter(|_| !includes_topic) {
                 text.push_str("\n\n");
                 text.push_str(&extra);
             }
@@ -1228,6 +1506,59 @@ impl McpServer {
         }
         let text = manual::compact_index();
         Ok(tool_success(json!({ "topic": "index" }), vec![json!({ "type": "text", "text": text })]))
+    }
+
+    /// `design_guide(topic="palette")`: the palettes, preceded by the artifact's guide when `artifact_id` is given. Without it
+    /// nothing is read from the host.
+    fn run_palette(
+        &self,
+        call: &PendingCall,
+        request: palette::Request<'_>,
+        mode: Option<DesignMode>,
+        subject: Option<&str>,
+        delivered: &mut Vec<GuidePart>,
+    ) -> DltResult<Value> {
+        let artifact = self.guide_artifact(call)?;
+        let artifact_id = artifact.as_ref().map(|(id, _, _)| id.as_str());
+        let stated = mode.or_else(|| artifact.as_ref().map(|(id, kind, title)| self.design_mode(id, *kind, title)));
+        let mode = stated.unwrap_or(DesignMode::Persuade);
+        let subject = subject.or(artifact.as_ref().map(|(_, _, title)| title.as_str())).unwrap_or("");
+        let generated = request.seed_color.is_some();
+        let (latest, skipped) = self.recent_designs(artifact_id, generated);
+        let avoid: Vec<String> = latest.iter().map(|entry| entry.accent_hue_bucket.clone()).collect();
+        let palettes = request.palettes(mode, subject, &avoid)?;
+        let looks: Vec<(String, Look)> = palettes.iter().map(|p| (p.name.clone(), Look::of_palette(p, mode))).collect();
+        self.offer_looks(artifact_id, &looks);
+        let diversity = design_history::diversity(&looks, &latest, skipped);
+        let mut structured = palette::payload(mode, subject, &palettes, generated);
+        structured["diversity"] = diversity.report;
+        let mut summary = json!({ "topic": palette::TOPIC, "mode": mode.as_str() });
+        let mut text = palette::markdown(mode, subject, &palettes, generated) + &diversity.markdown;
+        if let Some((id, kind, title)) = &artifact {
+            self.attach_guide(id, *kind, title, mode, &mut text, [&mut structured, &mut summary], delivered);
+        }
+        Ok(tool_success_with_summary(structured, summary, vec![json!({ "type": "text", "text": text })]))
+    }
+
+    /// The artifact a `design_guide` call names (id, kind, title), or None when it names none.
+    fn guide_artifact(&self, call: &PendingCall) -> DltResult<Option<(String, ArtifactKind, String)>> {
+        let Some(id) = text_argument(&call.arguments, "artifact_id")? else { return Ok(None) };
+        let (kind, title) = self.artifact_info(id)?.ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("artifact {id} is not in this workspace")))?;
+        Ok(Some((id.to_owned(), kind, title)))
+    }
+
+    /// Puts the artifact's guide before a reference answer and names both in its payloads, so the answer unlocks changes.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_guide(&self, id: &str, kind: ArtifactKind, title: &str, mode: DesignMode, text: &mut String, payloads: [&mut Value; 2], delivered: &mut Vec<GuidePart>) {
+        let Claim { carried: Some((parts, guide)), .. } = self.claim(kind, title, "", mode, true) else {
+            unreachable!("an explicit claim always carries the guide")
+        };
+        delivered.extend(parts);
+        *text = format!("{guide}\n\n{text}");
+        for target in payloads {
+            target["artifact_id"] = json!(id);
+            target["guide"] = json!(manual::guide_key(kind, title));
+        }
     }
 
     /// `ui.screenshot`: queues the run, waits for the GUI to finish it, then returns the stored PNG as image content.
@@ -1365,7 +1696,7 @@ impl McpServer {
                     if code == design_quality::UNUSED_WAIVER {
                         return Err(DltError::invalid("UNUSED_WAIVER cannot be waived; remove stale waivers instead"));
                     }
-                    if !manual::DESIGN_QUALITY_CODES.contains(&code.as_str()) {
+                    if !is_quality_code(&code) {
                         return Err(DltError::invalid(format!("unknown design-quality rule_code {code:?}")));
                     }
                     let why = reason.filter(|s| !s.is_empty()).ok_or_else(|| DltError::invalid("reason is required for action=add"))?;
@@ -1393,50 +1724,157 @@ impl McpServer {
                 other => return Err(DltError::invalid(format!("unknown waiver action {other}"))),
             }
         };
-        if matches!(action, "add" | "remove") {
-            // Immediately re-filter cached diagnostics so waiving an error unblocks strict export (and removing re-blocks, `BUG-11`).
-            let mut diag_map = lock(&self.last_diagnostics);
-            if let Some((_, raw, filtered, _)) = diag_map.get_mut(artifact_id) {
-                let (updated, _) = design_quality::apply_waivers(raw.clone(), &list);
-                *filtered = updated;
-            }
-        }
         Ok(tool_success(json!({ "artifact_id": artifact_id, "action": action, "waivers": list }), vec![]))
     }
 
-    /// Applies artifact waivers to `value["diagnostics"]`, stores post-waiver diagnostics for export safety,
-    /// and returns `(waived_count, stale_waiver_count, counts_by_severity)` when diagnostics were processed (`MCP-03`).
-    fn apply_artifact_waivers(
-        &self,
-        artifact_id: &str,
-        revision: Option<u64>,
-        full_check: bool,
-        value: &mut Value,
-    ) -> Option<(usize, usize, design_quality::SeverityCounts)> {
-        let raw = value.get("diagnostics")?.as_array()?;
-        let parsed: Vec<Diagnostic> = raw.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect();
+    /// `raw` after the artifact's waivers, and how many of them matched. A waiver is stale (`UNUSED_WAIVER`) only when its rule
+    /// ran: not in a revision that was not checked, and not for a taste rule that was not asked for.
+    fn after_waivers(&self, artifact_id: &str, raw: Vec<Diagnostic>, checked: bool, taste: bool) -> (Vec<Diagnostic>, usize) {
+        let waivers = lock(&self.waivers).get(artifact_id).cloned().unwrap_or_default();
+        let (mut kept, waived) = design_quality::apply_waivers(raw, &waivers);
+        // Canvas and Slides run the taste rules only on request; other kinds have their own use of these codes.
+        let opt_in = matches!(lock(&self.guides).artifacts.get(artifact_id), Some((ArtifactKind::Canvas | ArtifactKind::Slides, _)));
+        kept.retain(|d| {
+            let rule = d.params.get("waived_rule").and_then(Value::as_str).unwrap_or_default();
+            d.code != design_quality::UNUSED_WAIVER || (checked && (taste || !opt_in || !design_quality::TASTE_ADVISORY_CODES.contains(&rule)))
+        });
+        (kept, waived)
+    }
+
+    /// Records the diagnostics a call answered for a revision, applies the artifact's waivers to `value["diagnostics"]`, and
+    /// returns `(waived_count, stale_waiver_count, counts_by_severity)` when the revision was checked (`MCP-03`). A result that
+    /// says nothing about its revision (undo, redo, no diagnostics) is recorded as unchecked and its waivers are left alone.
+    fn record_check(&self, artifact_id: &str, method: &str, taste: bool, value: &mut Value) -> Option<(usize, usize, design_quality::SeverityCounts)> {
+        let from_either = |key: &str| value.get(key).or_else(|| value.get("receipt").and_then(|receipt| receipt.get(key)));
+        let revision = from_either("revision").and_then(Value::as_u64);
+        let parsed: Option<Vec<Diagnostic>> =
+            from_either("diagnostics").and_then(Value::as_array).map(|raw| raw.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect());
+        let noted = from_either("notes").and_then(Value::as_array).into_iter().flatten().any(|note| note["code"] == DIAGNOSTICS_UNCHECKED);
+        let restored = matches!(method, "history.undo" | "history.redo") && parsed.as_ref().is_none_or(Vec::is_empty);
+        let raw = parsed.filter(|_| !noted && !restored);
+        let Some(raw) = raw else {
+            lock(&self.checks).entry(artifact_id.to_owned()).or_default().insert(revision, RevisionCheck::unchecked());
+            if let Some(object) = value.as_object_mut() {
+                object.insert("diagnostics_checked".to_owned(), json!(false));
+            }
+            return None;
+        };
         self.refresh_waivers(false);
-        let artifact_waivers = lock(&self.waivers).get(artifact_id).cloned().unwrap_or_default();
-        let (filtered, waived_count) = design_quality::apply_waivers(parsed.clone(), &artifact_waivers);
+        let (filtered, waived_count) = self.after_waivers(artifact_id, raw.clone(), true, taste);
         let stale_count = filtered.iter().filter(|d| d.code == design_quality::UNUSED_WAIVER).count();
         let counts = design_quality::counts_by_severity(&filtered);
-        if !artifact_waivers.is_empty() {
-            if let Ok(serialized) = serde_json::to_value(&filtered) {
-                value["diagnostics"] = serialized;
+        if value.get("diagnostics").is_some() && lock(&self.waivers).contains_key(artifact_id) {
+            value["diagnostics"] = json!(filtered);
+        }
+        let check = RevisionCheck { state: DiagnosticState::Checked(raw), full: method == "artifact.validate", taste };
+        lock(&self.checks).entry(artifact_id.to_owned()).or_default().insert(revision, check);
+        Some((waived_count, stale_count, counts))
+    }
+
+    /// The findings of the opt-in taste rules on a Canvas or a deck, computed here from the core's view of the revision. The
+    /// other kinds have none (`Ok(None)`).
+    fn taste_advisories(&self, artifact_id: &str, revision: Option<u64>) -> DltResult<Option<Vec<Diagnostic>>> {
+        let options = design_quality::DesignQualityOptions { include_taste_advisories: true };
+        let slides = match self.artifact_info(artifact_id)? {
+            Some((ArtifactKind::Slides, _)) => true,
+            Some((ArtifactKind::Canvas, _)) => false,
+            _ => return Ok(None),
+        };
+        let pages: Vec<Page> = self
+            .inspect_pages(artifact_id, revision)?
+            .into_iter()
+            .map(|page| serde_json::from_value(page).map_err(|e| DltError::new(ErrorCode::Internal, format!("unreadable page: {e}"))))
+            .collect::<DltResult<_>>()?;
+        let mut found = if slides {
+            design_quality::deck_quality_warnings_with_options(&pages, &BTreeMap::new(), options)
+        } else {
+            let frames = self.canvas_frames(artifact_id, revision).unwrap_or_else(|| node_bounds(&pages));
+            design_quality::design_quality_warnings_with_options(&pages, &frames, options)
+        };
+        found.retain(|d| design_quality::TASTE_ADVISORY_CODES.contains(&d.code.as_str()));
+        Ok(Some(found))
+    }
+
+    /// The laid-out frame of every node of a Canvas document. The core gives them with a render, so a tiny one is asked for.
+    fn canvas_frames(&self, artifact_id: &str, revision: Option<u64>) -> Option<BTreeMap<String, Rect>> {
+        let params = json!({
+            "artifact_id": artifact_id, "expected_revision": revision?, "page_index": 0,
+            "profile": { "dpi": 1, "transparent": false }, "region": null, "include_node_frames": true,
+        });
+        let snapshot = self.backend.call("render.get", params).ok()?;
+        serde_json::from_value(snapshot.pointer("/scene/metadata/node_frames")?.clone()).ok()
+    }
+
+    /// The full check of `revision`, with the taste rules when `taste`: from this connection, else asked of the core, which
+    /// can validate any stored revision.
+    fn full_check(&self, artifact_id: &str, revision: u64, taste: bool) -> Result<RevisionCheck, String> {
+        let known = lock(&self.checks).get(artifact_id).and_then(|checks| checks.by_revision.get(&Some(revision))).cloned();
+        if let Some(known) = known.filter(|check| check.full && (check.taste || !taste)) {
+            return Ok(known);
+        }
+        let mut raw = self.checked_raw_diagnostics(artifact_id, Some(revision))?;
+        let mut taste_ran = false;
+        if taste {
+            if let Some(found) = self.taste_advisories(artifact_id, Some(revision)).map_err(|error| error.message)? {
+                raw.extend(found);
+                taste_ran = true;
             }
         }
-        lock(&self.last_diagnostics).insert(artifact_id.to_owned(), (revision, parsed, filtered, full_check));
-        Some((waived_count, stale_count, counts))
+        let check = RevisionCheck { state: DiagnosticState::Checked(raw), full: true, taste: taste_ran };
+        lock(&self.checks).entry(artifact_id.to_owned()).or_default().insert(Some(revision), check.clone());
+        Ok(check)
+    }
+
+    /// `artifact_validate(compare_revision)`: what the findings of `now`, the revision just validated, add to and resolve from
+    /// an earlier one's (`taste`: with the taste rules). Both sides are read after the waivers of now. A finding is unchanged when its rule, node and severity agree.
+    fn comparison(&self, artifact_id: &str, now: &RevisionCheck, taste: bool, compare_revision: u64) -> Value {
+        let before = match self.full_check(artifact_id, compare_revision, taste) {
+            Ok(before) => before,
+            Err(why) => {
+                return json!({
+                    "compare_revision": compare_revision,
+                    "unavailable": format!("revision {compare_revision} could not be checked, so there is nothing to compare with ({why})"),
+                });
+            }
+        };
+        let findings = |check: &RevisionCheck| -> Vec<Diagnostic> {
+            let (mut kept, _) = self.after_waivers(artifact_id, check.raw().unwrap_or_default().to_vec(), true, check.taste);
+            // A stored check may hold taste findings that this call did not ask for.
+            let unasked = check.taste && !taste;
+            kept.retain(|d| d.code != design_quality::UNUSED_WAIVER && !(unasked && design_quality::TASTE_ADVISORY_CODES.contains(&d.code.as_str())));
+            design_quality::dedup_diagnostics(kept)
+        };
+        let mut earlier = findings(&before);
+        let (mut added, mut changed, mut unchanged) = (Vec::new(), Vec::new(), Vec::new());
+        let compact = |d: &Diagnostic| json!({ "code": d.code, "node_id": d.node_id, "severity": design_quality::severity_of(d).as_str(), "message": d.message });
+        for finding in findings(now) {
+            let mut item = compact(&finding);
+            match earlier.iter().position(|d| d.code == finding.code && d.node_id == finding.node_id) {
+                Some(at) => {
+                    let prior = design_quality::severity_of(&earlier.remove(at));
+                    if prior == design_quality::severity_of(&finding) {
+                        unchanged.push(item);
+                    } else {
+                        item["previous_severity"] = json!(prior.as_str());
+                        changed.push(item);
+                    }
+                }
+                None => added.push(item),
+            }
+        }
+        let resolved: Vec<_> = earlier.iter().map(compact).collect();
+        json!({ "compare_revision": compare_revision, "added": added, "resolved": resolved, "changed": changed, "unchanged": unchanged })
     }
 
     /// Unwaived diagnostics of the revision an export names, for the strict export gate: this connection's
     /// `artifact.validate` answer for exactly that revision, else a fresh `artifact.validate` of that revision. A check that
     /// fails or answers no diagnostics is an `Err`, never an empty list. (`bugs/strict-export-session.md`)
     fn checked_raw_diagnostics(&self, artifact_id: &str, revision: Option<u64>) -> Result<Vec<Diagnostic>, String> {
-        let cached = lock(&self.last_diagnostics)
+        let cached = lock(&self.checks)
             .get(artifact_id)
-            .filter(|(rev, _, _, full_check)| *full_check && revision.is_some() && *rev == revision)
-            .map(|(_, raw, _, _)| raw.clone());
+            .and_then(|checks| checks.by_revision.get(&revision))
+            .filter(|check| check.full && revision.is_some())
+            .and_then(|check| check.raw().map(<[Diagnostic]>::to_vec));
         if let Some(raw) = cached {
             return Ok(raw);
         }
@@ -1458,65 +1896,143 @@ impl McpServer {
 
     /// Unresolved `error`-severity quality defects of `artifact_id` at `expected_revision`, waived with the shared waiver
     /// registry as it is now. `check` (strict gate): the diagnostics come from `checked_raw_diagnostics`; otherwise from
-    /// whatever answer this connection holds for that revision (none: no defects known).
-    fn export_error_codes(&self, artifact_id: &str, expected_revision: Option<u64>, check: bool) -> Result<Vec<String>, String> {
+    /// whatever answer this connection holds for that revision, and without one the export is reported as unchecked.
+    fn export_check(&self, artifact_id: &str, expected_revision: Option<u64>, check: bool) -> ExportCheck {
         let raw = if check {
-            self.checked_raw_diagnostics(artifact_id, expected_revision)?
+            match self.checked_raw_diagnostics(artifact_id, expected_revision) {
+                Ok(raw) => raw,
+                Err(why) => return ExportCheck::Failed(why),
+            }
         } else {
-            lock(&self.last_diagnostics)
-                .get(artifact_id)
-                .filter(|(rev, _, _, _)| expected_revision.is_none() || *rev == expected_revision)
-                .map(|(_, raw, _, _)| raw.clone())
-                .unwrap_or_default()
+            let known = lock(&self.checks).get(artifact_id).and_then(|checks| checks.get(expected_revision)).and_then(|check| check.raw().map(<[Diagnostic]>::to_vec));
+            match known {
+                Some(raw) => raw,
+                None => return ExportCheck::Unchecked,
+            }
         };
         // Read right before the verdict: another bridge of the workspace may have added or removed a waiver.
         self.refresh_waivers(check);
-        let waivers = lock(&self.waivers).get(artifact_id).cloned().unwrap_or_default();
-        let (diags, _) = design_quality::apply_waivers(raw, &waivers);
-        Ok(diags
-            .iter()
-            .filter(|d| !d.blocking && design_quality::severity_of(d) == design_quality::QualitySeverity::Error)
-            .map(|d| format!("{} ({})", d.code, d.node_id.as_deref().unwrap_or("-")))
-            .collect())
+        let (diags, _) = self.after_waivers(artifact_id, raw, true, false);
+        ExportCheck::Checked(
+            diags
+                .iter()
+                .filter(|d| !d.blocking && design_quality::severity_of(d) == design_quality::QualitySeverity::Error)
+                .map(|d| format!("{} ({})", d.code, d.node_id.as_deref().unwrap_or("-")))
+                .collect(),
+        )
     }
 
-    /// Export safety evaluation for `artifact.export`: `errors` (from `export_error_codes`; `Err`: the quality check
-    /// failed) and whether `render_get` was called on this revision (skipped for formats without `render_get`: WebCode,
-    /// Xlsx, Xlsm). Returns `(rendered, render_required, rendered_pages, error_codes, warnings)`.
-    fn export_safety_report(
-        &self,
-        artifact_id: &str,
-        expected_revision: Option<u64>,
-        errors: Result<Vec<String>, String>,
-    ) -> (bool, bool, Vec<u32>, Vec<String>, Vec<String>) {
+    /// Pages of a document of `total` pages that were not drawn whole: of `wanted` when the export names its pages, else of
+    /// every page a default export writes (a Canvas component page is not one).
+    fn unrendered_pages(&self, artifact_id: &str, kind: Option<ArtifactKind>, coverage: &RenderCoverage, wanted: Option<&[u32]>) -> Vec<u32> {
+        let Some(total) = coverage.total_pages.filter(|total| *total > 1) else { return Vec::new() };
+        let mut missing: Vec<u32> = match wanted {
+            Some(pages) => pages.iter().copied().filter(|page| *page < total && !coverage.pages.contains(page)).collect(),
+            None => (0..total).filter(|page| !coverage.pages.contains(page)).collect(),
+        };
+        if wanted.is_none() && !missing.is_empty() && kind == Some(ArtifactKind::Canvas) {
+            if let Ok(pages) = self.inspect_pages(artifact_id, Some(coverage.revision)) {
+                missing.retain(|index| pages.get(*index as usize).is_none_or(|page| page.get("role").and_then(Value::as_str) != Some("component")));
+            }
+        }
+        missing
+    }
+
+    /// Export safety evaluation for `artifact.export`: the quality check's verdict, and which pages of this revision `render_get`
+    /// delivered whole (skipped for formats without `render_get`: WebCode, Xlsx, Xlsm).
+    fn export_safety_report(&self, artifact_id: &str, options: &Value, check: ExportCheck) -> ExportSafety {
+        let expected_revision = options.get("expected_revision").and_then(Value::as_u64);
+        let wanted: Option<Vec<u32>> = options
+            .get("page_indices")
+            .and_then(Value::as_array)
+            .map(|pages| pages.iter().filter_map(Value::as_u64).filter_map(|page| u32::try_from(page).ok()).collect());
         let kind = self.artifact_info(artifact_id).ok().flatten().map(|(k, _)| k);
         let render_required = !matches!(kind, Some(ArtifactKind::WebCode | ArtifactKind::Xlsx | ArtifactKind::Xlsm));
-        let rendered_pages: Vec<u32> = lock(&self.rendered_revisions)
+        let coverage = lock(&self.rendered_revisions)
             .get(artifact_id)
-            .filter(|(rev, _)| expected_revision.is_none() || Some(*rev) == expected_revision)
-            .map(|(_, pages)| pages.iter().copied().collect())
+            .and_then(|recent| recent.iter().rev().find(|coverage| expected_revision.is_none_or(|revision| coverage.revision == revision)))
+            .cloned()
             .unwrap_or_default();
-        let rendered = !rendered_pages.is_empty();
-        let mut warnings = Vec::new();
-        let error_codes = match errors {
-            Ok(codes) => codes,
-            Err(why) => {
-                let revision = expected_revision.map_or_else(|| "the current revision".to_owned(), |r| format!("revision {r}"));
-                warnings.push(format!("the quality check of {revision} failed, so its defects are unknown ({why})"));
-                Vec::new()
+        let rendered = !coverage.pages.is_empty();
+        let unrendered_pages = if render_required { self.unrendered_pages(artifact_id, kind, &coverage, wanted.as_deref()) } else { Vec::new() };
+        let revision = expected_revision.map_or_else(|| "the current revision".to_owned(), |r| format!("revision {r}"));
+        let (mut blockers, mut notices) = (Vec::new(), Vec::new());
+        let (checked, error_codes) = match check {
+            ExportCheck::Checked(codes) => (true, codes),
+            ExportCheck::Unchecked => {
+                notices.push(format!("{revision} was not validated on this connection, so its defects are unknown; call artifact_validate"));
+                (false, Vec::new())
+            }
+            ExportCheck::Failed(why) => {
+                blockers.push(format!("the quality check of {revision} failed, so its defects are unknown ({why})"));
+                (false, Vec::new())
             }
         };
         if !error_codes.is_empty() {
-            warnings.push(format!(
-                "{} unresolved error-severity quality defect(s) remain before export: {}",
-                error_codes.len(),
-                error_codes.join(", ")
-            ));
+            blockers.push(format!("{} unresolved error-severity quality defect(s) remain before export: {}", error_codes.len(), error_codes.join(", ")));
         }
         if render_required && !rendered {
-            warnings.push("render_get was not called on this revision before export; visually verify the rendered output".to_owned());
+            blockers.push(if coverage.partial.is_empty() {
+                "render_get was not called for this revision on this connection; visually verify the rendered output".to_owned()
+            } else {
+                format!(
+                    "no whole page of this revision was seen before export (page_index {:?}: only a region, or the image was not delivered); call render_get without region",
+                    coverage.partial
+                )
+            });
+        } else if !unrendered_pages.is_empty() {
+            notices.push(format!("render_get did not show page_index {unrendered_pages:?} of this revision; check them before you deliver the file"));
         }
-        (rendered, render_required, rendered_pages, error_codes, warnings)
+        ExportSafety { checked, error_codes, rendered, render_required, rendered_pages: coverage.pages.into_iter().collect(), unrendered_pages, blockers, notices }
+    }
+
+    /// Notes what a `render_get` answer showed. Only a whole page whose image reached the client counts as seen.
+    fn record_render(&self, artifact_id: &str, revision: u64, page_index: u32, whole: bool, total_pages: Option<u32>) {
+        let mut rendered = lock(&self.rendered_revisions);
+        let recent = rendered.entry(artifact_id.to_owned()).or_default();
+        let mut coverage = if let Some(index) = recent.iter().position(|entry| entry.revision == revision) {
+            recent.remove(index)
+        } else {
+            if recent.len() == RENDERED_REVISIONS_PER_ARTIFACT { recent.remove(0); }
+            RenderCoverage { revision, ..Default::default() }
+        };
+        if whole {
+            coverage.pages.insert(page_index);
+        } else {
+            coverage.partial.insert(page_index);
+        }
+        coverage.total_pages = total_pages.or(coverage.total_pages);
+        recent.push(coverage);
+    }
+
+    /// The findings that belong in the metrics of a rendered scene: its own and those of the revision's check, each once and
+    /// after waivers. In a one-page scene of a longer document, only the page's and the document's own (without a node).
+    /// Returns them with the number left out as other pages', and whether the revision was checked.
+    fn render_findings(&self, artifact_id: &str, revision: Option<u64>, scene: &RenderScene) -> (Vec<Diagnostic>, usize, bool) {
+        let check = {
+            let checks = lock(&self.checks);
+            checks.get(artifact_id).and_then(|checks| checks.get(revision).or_else(|| checks.by_revision.get(&None))).cloned().unwrap_or_else(RevisionCheck::unchecked)
+        };
+        let checked = check.raw().is_some();
+        let raw = design_quality::dedup_diagnostics(scene.diagnostics.iter().chain(check.raw().unwrap_or_default()).cloned());
+        self.refresh_waivers(false);
+        let (mut found, _) = self.after_waivers(artifact_id, raw, checked, check.taste);
+        let total = scene.metadata.get("total_pages").and_then(Value::as_u64).unwrap_or(0);
+        let [page] = scene.pages.as_slice() else { return (found, 0, checked) };
+        if total <= 1 {
+            return (found, 0, checked);
+        }
+        // The core left only this page's and the document's findings in the scene.
+        let mut here = design_quality::drawn_ids(page);
+        here.extend(scene.diagnostics.iter().filter_map(|d| d.node_id.as_deref()));
+        let is_here = |d: &Diagnostic| d.node_id.as_deref().is_none_or(|id| here.contains(id));
+        let paged = matches!(lock(&self.guides).artifacts.get(artifact_id), Some((ArtifactKind::Canvas | ArtifactKind::Slides, _)));
+        // A group draws nothing itself, so a node that is not drawn here is looked up in the document.
+        let page_of = if paged && !found.iter().all(is_here) { self.pages_of_nodes(artifact_id, revision) } else { None };
+        let before = found.len();
+        found.retain(|d| is_here(d) || d.node_id.as_ref().zip(page_of.as_ref()).and_then(|(id, pages)| pages.get(id)) == Some(&(page.page_index as usize)));
+        let elsewhere = before - found.len();
+        (found, elsewhere, checked)
     }
 
     fn run(&self, call: &PendingCall, delivered: &mut Vec<GuidePart>) -> DltResult<Value> {
@@ -1549,42 +2065,63 @@ impl McpServer {
     /// [`McpServer::run`] once the guide gate let the call through.
     fn run_passed(&self, call: &PendingCall, delivered: &mut Vec<GuidePart>) -> DltResult<Value> {
         match call.tool.post {
-            Post::Guide => self.run_guide(call, delivered),
+            Post::Guide => {
+                let result = self.run_guide(call, delivered)?;
+                if let (Some(id), Some(mode)) = (call.arguments["artifact_id"].as_str(), call.arguments["mode"].as_str().and_then(DesignMode::parse)) {
+                    lock(&self.explicit_modes).insert(id.to_owned(), mode);
+                }
+                Ok(result)
+            }
             Post::Waive => self.run_waive(call),
             // Text only: the answer is read by the model, and a copy in structuredContent would double it on the wire (bug 19).
             Post::OperationSchema => crate::catalog::operation_schema(&call.arguments)
                 .map(|answer| json!({ "content": [{ "type": "text", "text": answer.to_string() }], "isError": false })),
             Post::None => {
-                // Optional strict export safety gate before calling backend (`dry_run: true` stays unblocked, `BUG-11`).
+                // The gate limits new writes. A replay still reports this connection's actual preview and diagnostics.
                 let is_dry_run = call.arguments.get("dry_run").and_then(Value::as_bool) == Some(true);
-                // The strict gate's verdict, reused for the result's `export_safety` once the export went through.
-                let mut gate_errors: Option<Vec<String>> = None;
+                let mut completed = Value::Null;
+                let mut gate_safety = None;
                 if call.tool.method == "artifact.export" && self.strict_export && !is_dry_run {
+                    completed = match self.backend.call("artifact.export_receipt", call.arguments.clone()) {
+                        Ok(receipt) => receipt,
+                        Err(e) if e.code == ErrorCode::UnsupportedOperation => Value::Null, // Older host: enforce the gate.
+                        Err(e) => return Err(e),
+                    };
                     if let Some(artifact_id) = call.arguments.pointer("/options/artifact_id").and_then(Value::as_str) {
-                        let expected_rev = call.arguments.pointer("/options/expected_revision").and_then(Value::as_u64);
-                        let errors = self.export_error_codes(artifact_id, expected_rev, true);
-                        gate_errors = errors.clone().ok();
-                        let (rendered, render_required, rendered_pages, error_codes, safety_warnings) =
-                            self.export_safety_report(artifact_id, expected_rev, errors);
-                        if !safety_warnings.is_empty() {
+                        let options = &call.arguments["options"];
+                        let check = self.export_check(artifact_id, options.get("expected_revision").and_then(Value::as_u64), true);
+                        let safety = self.export_safety_report(artifact_id, options, check);
+                        if completed.is_null() && !safety.blockers.is_empty() {
+                            let mut structured = safety.to_json();
+                            structured["code"] = json!("EXPORT_QUALITY_BLOCKED");
+                            structured["artifact_id"] = json!(artifact_id);
                             return Ok(json!({
-                                "content": [{ "type": "text", "text": format!("EXPORT_QUALITY_BLOCKED: {}", safety_warnings.join("; ")) }],
-                                "structuredContent": {
-                                    "code": "EXPORT_QUALITY_BLOCKED",
-                                    "artifact_id": artifact_id,
-                                    "rendered": rendered,
-                                    "render_required": render_required,
-                                    "rendered_pages": rendered_pages,
-                                    "unresolved_errors": error_codes.len(),
-                                    "error_codes": error_codes,
-                                    "warnings": safety_warnings,
-                                },
+                                "content": [{ "type": "text", "text": format!("EXPORT_QUALITY_BLOCKED: {}", safety.blockers.join("; ")) }],
+                                "structuredContent": structured,
                                 "isError": true,
                             }));
                         }
+                        gate_safety = Some(safety);
                     }
                 }
-                let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
+                // Two arguments of artifact_validate are answered here; the core does not know them.
+                let mut arguments = call.arguments.clone();
+                let mut take = |key: &str| if call.tool.method == "artifact.validate" { arguments.as_object_mut().and_then(|args| args.remove(key)).unwrap_or_default() } else { Value::Null };
+                let include_taste = match take("include_taste_advisories") {
+                    Value::Null => false,
+                    Value::Bool(include) => include,
+                    _ => return Err(DltError::invalid("include_taste_advisories must be a boolean")),
+                };
+                let compare_revision = match take("compare_revision") {
+                    Value::Null => None,
+                    given => Some(given.as_u64().ok_or_else(|| DltError::invalid("compare_revision must be a revision number"))?),
+                };
+                let mut value = if completed.is_null() { self.backend.call(call.tool.method, arguments)? } else { completed };
+                if call.tool.method == "templates.list" {
+                    for template in value["templates"].as_array_mut().into_iter().flatten() {
+                        template["preview_available"] = json!(template["kind"] != "web_code");
+                    }
+                }
                 let mut extra: Vec<Value> = Vec::new();
                 if matches!(
                     call.tool.method,
@@ -1606,52 +2143,56 @@ impl McpServer {
                         .or_else(|| value.pointer("/receipt/artifact_id").and_then(Value::as_str))
                         .map(str::to_owned);
                     if let Some(artifact_id) = target_id {
-                        let rev = value
-                            .get("revision")
-                            .and_then(Value::as_u64)
-                            .or_else(|| value.pointer("/receipt/revision").and_then(Value::as_u64));
-                        let full_check = call.tool.method == "artifact.validate";
-                        if let Some((waived_count, stale_waivers, counts)) = self.apply_artifact_waivers(&artifact_id, rev, full_check, &mut value) {
-                            if call.tool.method == "artifact.validate" {
-                                value["quality_summary"] = json!({
-                                    "counts_by_severity": counts,
-                                    "waived_count": waived_count,
-                                    "stale_waivers": stale_waivers,
-                                });
+                        let taste = include_taste.then(|| self.taste_advisories(&artifact_id, value.get("revision").and_then(Value::as_u64)));
+                        let taste_ran = matches!(taste, Some(Ok(Some(_))));
+                        if let (Some(Ok(Some(found))), Some(diagnostics)) = (&taste, value.get_mut("diagnostics").and_then(Value::as_array_mut)) {
+                            diagnostics.extend(found.iter().map(|d| json!(d)));
+                        }
+                        let summary = self.record_check(&artifact_id, call.tool.method, taste_ran, &mut value);
+                        if let Some((waived_count, stale_waivers, counts)) = summary.filter(|_| call.tool.method == "artifact.validate") {
+                            value["quality_summary"] = json!({
+                                "counts_by_severity": counts,
+                                "waived_count": waived_count,
+                                "stale_waivers": stale_waivers,
+                            });
+                            match taste {
+                                None => {}
+                                Some(Ok(Some(_))) => value["quality_summary"]["taste_advisories"] = json!({ "checked": true }),
+                                Some(Ok(None)) => value["quality_summary"]["taste_advisories"] = json!({ "checked": false, "reason": "the taste rules cover Canvas and Slides only" }),
+                                Some(Err(error)) => value["quality_summary"]["taste_advisories"] = json!({ "checked": false, "reason": error.message }),
                             }
-                        } else if !matches!(call.tool.method, "artifact.validate") {
-                            // Mutation succeeded without returning fresh diagnostics (e.g. undo/redo):
-                            // drop any stale cached diagnostics so earlier revisions cannot falsely block export.
-                            lock(&self.last_diagnostics).remove(&artifact_id);
+                            if let Some(compare_revision) = compare_revision {
+                                let revision = value.get("revision").and_then(Value::as_u64);
+                                let now = lock(&self.checks).get(&artifact_id).and_then(|checks| checks.get(revision)).cloned();
+                                value["comparison"] = self.comparison(&artifact_id, &now.unwrap_or_else(RevisionCheck::unchecked), taste_ran, compare_revision);
+                            }
+                        }
+                        if call.tool.method == "changes.apply" {
+                            self.record_applied_look(&artifact_id, &call.arguments);
+                        }
+                        if call.tool.method != "artifact.validate" {
+                            lock(&self.guides).existing.insert(artifact_id);
                         }
                     }
                 }
                 if call.tool.method == "artifact.export" {
                     if let Some(artifact_id) = call.arguments.pointer("/options/artifact_id").and_then(Value::as_str) {
-                        let expected_rev = call.arguments.pointer("/options/expected_revision").and_then(Value::as_u64);
-                        let errors = match gate_errors.take() {
-                            Some(codes) => Ok(codes),
-                            None => self.export_error_codes(artifact_id, expected_rev, false),
-                        };
-                        let (rendered, render_required, rendered_pages, error_codes, mut safety_warnings) =
-                            self.export_safety_report(artifact_id, expected_rev, errors);
+                        let options = &call.arguments["options"];
+                        let mut safety = gate_safety.unwrap_or_else(|| {
+                            let check = self.export_check(artifact_id, options.get("expected_revision").and_then(Value::as_u64), false);
+                            self.export_safety_report(artifact_id, options, check)
+                        });
                         let formula_warnings = value["diagnostics"].as_array().into_iter().flatten()
                             .filter(|d| matches!(d["code"].as_str(), Some("FORMULA_ERROR" | "CALCULATION_INCOMPLETE"))).count();
                         if formula_warnings > 0 {
-                            safety_warnings.push(format!("{formula_warnings} workbook calculation warning(s). See diagnostics for the affected cells."));
+                            safety.notices.push(format!("{formula_warnings} workbook calculation warning(s). See diagnostics for the affected cells."));
                         }
-                        value["export_safety"] = json!({
-                            "rendered": rendered,
-                            "render_required": render_required,
-                            "rendered_pages": rendered_pages,
-                            "unresolved_errors": error_codes.len(),
-                            "error_codes": error_codes,
-                            "warnings": safety_warnings,
-                        });
-                        if !safety_warnings.is_empty() {
+                        value["export_safety"] = safety.to_json();
+                        let warnings = safety.warnings();
+                        if !warnings.is_empty() {
                             extra.push(json!({
                                 "type": "text",
-                                "text": format!("Export safety notice:\n- {}", safety_warnings.join("\n- "))
+                                "text": format!("Export safety notice:\n- {}", warnings.join("\n- "))
                             }));
                         }
                     }
@@ -1661,6 +2202,7 @@ impl McpServer {
             }
             Post::RenderPreview => {
                 let mut value = self.backend.call(call.tool.method, call.arguments.clone())?;
+                let (content, image_error) = inline_preview(self.backend.as_ref(), &value, "preview", "render preview")?;
                 if let Some(artifact_id) = call.arguments.get("artifact_id").and_then(Value::as_str) {
                     let rev = value
                         .get("revision")
@@ -1672,40 +2214,30 @@ impl McpServer {
                         .and_then(Value::as_u64)
                         .or_else(|| value.pointer("/scene/pages/0/page_index").and_then(Value::as_u64))
                         .unwrap_or(0) as u32;
-                    if let Some(r) = rev {
-                        let mut rendered = lock(&self.rendered_revisions);
-                        match rendered.get_mut(artifact_id) {
-                            Some((stored_rev, pages)) if *stored_rev == r => {
-                                pages.insert(page_idx);
-                            }
-                            Some((stored_rev, pages)) if r > *stored_rev => {
-                                *stored_rev = r;
-                                pages.clear();
-                                pages.insert(page_idx);
-                            }
-                            None => {
-                                let mut pages = BTreeSet::new();
-                                pages.insert(page_idx);
-                                rendered.insert(artifact_id.to_owned(), (r, pages));
-                            }
-                            _ => {}
-                        }
+                    let scene = value.get("scene").and_then(|scene| serde_json::from_value::<RenderScene>(scene.clone()).ok());
+                    if let Some(revision) = rev {
+                        let region = call.arguments.get("region").and_then(|region| serde_json::from_value::<Rect>(region.clone()).ok());
+                        let page_size = scene.as_ref().and_then(|scene| scene.pages.first()).map(|page| page.size);
+                        let whole_page = region.is_none_or(|r| page_size.is_some_and(|size| r.x <= 0 && r.y <= 0 && r.x + r.width >= size.width && r.y + r.height >= size.height));
+                        // A preview that was named but not inlined (too large, or of a type clients do not show) was not seen.
+                        let delivered = image_error.is_none() && (value.get("preview").is_none_or(Value::is_null) || !content.is_empty());
+                        let total_pages = scene.as_ref().and_then(|scene| scene.metadata.get("total_pages")).and_then(Value::as_u64).and_then(|total| u32::try_from(total).ok());
+                        self.record_render(artifact_id, revision, page_idx, whole_page && delivered, total_pages);
                     }
-                    if let Some(scene_val) = value.get("scene") {
-                        if let Ok(scene) = serde_json::from_value::<RenderScene>(scene_val.clone()) {
-                            let tracked = lock(&self.last_diagnostics)
-                                .get(artifact_id)
-                                .filter(|(cached_rev, _, _, _)| rev.is_none() || cached_rev.is_none() || *cached_rev == rev)
-                                .map(|(_, _, diags, _)| diags.clone())
-                                .unwrap_or_default();
-                            let metrics = design_quality::scene_metrics(&scene, &tracked);
-                            if !metrics.is_empty() {
-                                value["quality_metrics"] = json!(metrics);
+                    if let Some(mut scene) = scene {
+                        let (found, elsewhere, checked) = self.render_findings(artifact_id, rev, &scene);
+                        scene.diagnostics.clear();
+                        let metrics = design_quality::scene_metrics(&scene, &found);
+                        if !metrics.is_empty() {
+                            value["quality_metrics"] = json!(metrics);
+                            // Without a check the metrics know only what the layout reported.
+                            value["diagnostics_checked"] = json!(checked);
+                            if elsewhere > 0 {
+                                value["findings_on_other_pages"] = json!(elsewhere);
                             }
                         }
                     }
                 }
-                let (content, image_error) = inline_preview(self.backend.as_ref(), &value, "preview", "render preview")?;
                 note_image_error(&mut value, image_error);
                 let summary = summary_of(&value, RENDER_SUMMARY_KEYS);
                 Ok(tool_success_with_summary(value, summary, content))
@@ -1744,8 +2276,26 @@ impl McpServer {
     }
 }
 
+/// The archetype ids to leave out: the asked ones and those of the last designs.
+fn with_history(recent: &[String], latest: &[HistoryEntry]) -> Vec<String> {
+    recent.iter().cloned().chain(latest.iter().map(|entry| entry.archetype_id.clone())).collect()
+}
+
+/// Every node's own bounds by id.
+fn node_bounds(pages: &[Page]) -> BTreeMap<String, Rect> {
+    fn walk(nodes: &[Node], out: &mut BTreeMap<String, Rect>) {
+        for node in nodes {
+            out.insert(node.id.clone(), node.bounds);
+            walk(&node.children, out);
+        }
+    }
+    let mut out = BTreeMap::new();
+    pages.iter().for_each(|page| walk(&page.nodes, &mut out));
+    out
+}
+
 /// Text summary keys of a `render.get` snapshot: its id is what the other `render_*` queries take.
-const RENDER_SUMMARY_KEYS: &[&str] = &["id", "artifact_id", "revision", "preview", "quality_metrics", "image_error"];
+const RENDER_SUMMARY_KEYS: &[&str] = &["id", "artifact_id", "revision", "preview", "quality_metrics", "diagnostics_checked", "findings_on_other_pages", "image_error"];
 /// Text summary keys of a template preview.
 const TEMPLATE_SUMMARY_KEYS: &[&str] = &["kind", "template", "preset", "dpi", "asset", "page_size", "image_error"];
 
@@ -2100,6 +2650,8 @@ mod tests {
     impl ToolBackend for Fake {
         fn call(&self, method: &str, params: Value) -> DltResult<Value> {
             self.calls.lock().unwrap().push((method.to_string(), params.clone()));
+            // Simulate a host that predates receipt probes. The strict gate must still run.
+            if method == "artifact.export_receipt" { return Err(DltError::unsupported("unknown method")); }
             if method == "asset.read" {
                 let sha = params["sha256"].as_str().unwrap();
                 let Some((_, bytes)) = self.assets.iter().find(|(h, _)| h == sha) else {
@@ -2233,6 +2785,8 @@ mod tests {
         assert!(names.contains(&"changes_apply".to_string()));
         assert!(names.contains(&"workspace_list".to_string()), "workspace.list remains available in JobBound scope");
         assert!(!names.contains(&"job_start".to_string()));
+        let gui = text_of(&run_tool(&s, "design_guide", json!({"topic":"gui"})));
+        assert!(gui.contains("context_read") && !gui.contains("ui_command_run"));
     }
 
     #[test]
@@ -2866,24 +3420,24 @@ mod tests {
         ready(&s);
         assert_eq!(run_tool(&s, "design_guide", json!({"artifact_id":"a1"}))["isError"], false);
 
-        // Register a waiver for COLOR_STOCK_DEFAULT on node `cta`.
+        // Register a waiver for TEXT_TINY on node `cta`.
         let added = run_tool(&s, "design_quality_waive", json!({
-            "action": "add", "artifact_id": "a1", "rule_code": "COLOR_STOCK_DEFAULT", "target_id": "cta", "reason": "user brand blue"
+            "action": "add", "artifact_id": "a1", "rule_code": "TEXT_TINY", "target_id": "cta", "reason": "legal line"
         }));
         assert_eq!(added["isError"], false, "{added}");
 
-        // Validate returns COLOR_STOCK_DEFAULT (waived!) + TEXT_PLACEHOLDER (error, unwaived!).
+        // Validate returns TEXT_TINY (waived!) + TEXT_PLACEHOLDER (error, unwaived!).
         fake.answers.lock().unwrap().push_back(Ok(json!({
             "artifact_id": "a1", "revision": 2,
             "diagnostics": [
-                {"code":"COLOR_STOCK_DEFAULT","message":"brand blue","node_id":"cta","blocking":false,"params":{"severity":"advisory"}},
+                {"code":"TEXT_TINY","message":"small text","node_id":"cta","blocking":false,"params":{"severity":"warning"}},
                 {"code":"TEXT_PLACEHOLDER","message":"placeholder","node_id":"hero","blocking":false,"params":{"severity":"error"}}
             ],
             "capabilities": {}
         })));
         let validated = run_tool(&s, "artifact_validate", json!({"artifact_id":"a1"}));
         let diags = validated["structuredContent"]["diagnostics"].as_array().unwrap();
-        assert!(!diags.iter().any(|d| d["code"] == "COLOR_STOCK_DEFAULT"), "waived warning suppressed");
+        assert!(!diags.iter().any(|d| d["code"] == "TEXT_TINY"), "waived warning suppressed");
         assert!(diags.iter().any(|d| d["code"] == "TEXT_PLACEHOLDER"));
         assert_eq!(validated["structuredContent"]["quality_summary"]["waived_count"], 1);
         assert_eq!(validated["structuredContent"]["quality_summary"]["counts_by_severity"]["error"], 1);
@@ -3371,7 +3925,8 @@ mod tests {
             let refused = run_tool(&server, "operation_schema", json!({ "ops": ops }));
             assert_eq!(refused["isError"], true, "{refused}");
             assert_eq!(refused["structuredContent"]["code"], "INVALID_ARGUMENT", "{refused}");
-            assert!(refused.to_string().len() < 4_000, "the refusal stays short: {} bytes", refused.to_string().len());
+            // It names every exposed operation (record 493: 4,017 bytes).
+            assert!(refused.to_string().len() < 4_100, "the refusal stays short: {} bytes", refused.to_string().len());
             assert!(!refused.to_string().contains(&long[..200]), "the long name is not echoed whole");
         }
         assert_eq!(backend.calls.lock().unwrap().len(), 0, "no backend call for a local tool");
@@ -3509,7 +4064,11 @@ mod tests {
         let full_names = list_names(&full);
         let compact_names = list_names(&compact);
         assert_eq!(full_names.len() - compact_names.len(), GUI_INTERNAL_TOOLS.len());
+        let full_guide = text_of(&run_tool(&full, "design_guide", json!({"topic":"gui"})));
+        let compact_guide = text_of(&run_tool(&compact, "design_guide", json!({"topic":"gui"})));
         for hidden in GUI_INTERNAL_TOOLS {
+            assert!(full_guide.contains(hidden));
+            assert!(!compact_guide.contains(hidden));
             assert!(full_names.iter().any(|n| n == hidden));
             assert!(!compact_names.iter().any(|n| n == hidden));
         }
@@ -3573,8 +4132,11 @@ mod tests {
     }
     /// Measured 2026-12-11 (bug 19 review): 138,724 bytes, the compact list with every operation whole and OfficeEdit in
     /// full (before fix 2 the default was 122,919 with OfficeEdit collapsed); ~2 % margin. Record 437 adds `set_page_borders`
-    /// and its `PageBorder` (the operations up to it measure 141,644).
-    const FULL_CHANGE_SCHEMA_LIST_BUDGET: usize = 143_000;
+    /// and its `PageBorder` (the operations up to it measure 141,644). Record 487 adds `above` and `into` (`SplitInto`) to the
+    /// table edits (143,030), record 493 `resolve_revision`. The `artifact_validate` options, `design_guide` palette/stage
+    /// constraints, `figure_render_link` representation enum, and record 490 `Style.char_scale_x_milli` bring it to 146,002;
+    /// the ceiling for any list is 150,000.
+    const FULL_CHANGE_SCHEMA_LIST_BUDGET: usize = 147_500;
 
     /// Bug 19 review, fix 1: an INVALID_ARGUMENT refusal of a change set names its name-only operations with the lookup.
     #[test]
@@ -3768,6 +4330,161 @@ mod tests {
     /// The `revision` of every `artifact.validate` the backend received (`None`: the current one).
     fn validate_calls(fake: &Fake) -> Vec<Option<u64>> {
         fake.calls.lock().unwrap().iter().filter(|(m, _)| m == "artifact.validate").map(|(_, p)| p["revision"].as_u64()).collect()
+    }
+
+    struct ExportWorkspace(Mutex<designllm_core::Workspace>);
+
+    impl ToolBackend for ExportWorkspace {
+        fn call(&self, method: &str, params: Value) -> DltResult<Value> {
+            let response = lock(&self.0).dispatch(crate::protocol::request(method, params));
+            match response.error {
+                Some(error) => Err(error),
+                None => Ok(response.result.unwrap_or_default()),
+            }
+        }
+    }
+
+    fn export_connection(root: &Path) -> McpServer {
+        let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = Arc::new(designllm_render::Renderer::bundled_only(&fonts).unwrap());
+        let engines: Vec<Arc<dyn designllm_contracts::EngineAdapter>> = vec![
+            Arc::new(designllm_canvas::CanvasEngine), Arc::new(designllm_slides::SlidesEngine), Arc::new(designllm_canvas::WebEngine),
+        ];
+        let workspace = designllm_core::Workspace::open(&root.join("workspace"), engines, renderer).unwrap();
+        let server = McpServer::new(Arc::new(ExportWorkspace(Mutex::new(workspace))), Scope::Workspace).with_strict_export(true);
+        ready(&server);
+        answer(&server, "workspace_list", json!({}));
+        server
+    }
+
+    fn export_args(server: &McpServer, kind: &str, target: &Path) -> Value {
+        let created = answer(server, "artifact_create", json!({"request_id": designllm_contracts::new_id(), "actor":"audit", "kind":kind, "title":"Report"}));
+        let id = &created["id"];
+        if kind != "web_code" {
+            answer(server, "render_get", json!({"artifact_id":id, "expected_revision":0, "page_index":0}));
+        }
+        json!({"request_id":designllm_contracts::new_id(), "target_path":target, "overwrite":false,
+            "options":{"artifact_id":id, "expected_revision":0, "format":"pdf", "required_editability":"none", "profile":{"dpi":72,"transparent":false}}})
+    }
+
+    #[test]
+    fn strict_export_replays_only_the_completed_request_after_reconnect() {
+        let dir = waiver_dir("export-reconnect");
+        let path = dir.0.join("report.pdf");
+        let a = export_connection(&dir.0);
+        let args = export_args(&a, "slides", &path);
+        let first = answer(&a, "artifact_export", args.clone());
+        assert_eq!(first["sha256"], sha256(&std::fs::read(&path).unwrap()));
+        assert_eq!(answer(&a, "artifact_export", args.clone()), first);
+        drop(a);
+
+        let b = export_connection(&dir.0);
+        let retry = answer(&b, "artifact_export", args.clone());
+        assert_eq!(retry["export_safety"]["rendered"], false, "the receipt is not a preview on B");
+        for key in ["request_id", "artifact_id", "revision", "sha256", "bytes", "target_path", "format", "mime", "editability", "diagnostics"] {
+            assert_eq!(retry[key], first[key], "{key}");
+        }
+        let other = dir.0.join("other.pdf");
+        for (pointer, value) in [
+            ("/request_id", json!(designllm_contracts::new_id())), ("/target_path", json!(other)),
+            ("/options/profile/dpi", json!(96)), ("/options/format", json!("PDF")), ("/overwrite", json!(true)),
+        ] {
+            let mut changed = args.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            let refusal = run_tool(&b, "artifact_export", changed);
+            let report = &refusal["structuredContent"];
+            assert_eq!(report["code"], "EXPORT_QUALITY_BLOCKED", "{pointer}: {refusal}");
+            assert_eq!(report["rendered"], false);
+            assert_eq!(report["checked"], true);
+        }
+        assert!(!other.exists());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(answer(&b, "artifact_export", args.clone())["sha256"], first["sha256"]);
+        assert!(!path.exists(), "replay must not recreate the file");
+        answer(&b, "render_get", json!({"artifact_id":args["options"]["artifact_id"], "expected_revision":0, "page_index":0}));
+        let mut changed = args;
+        changed["target_path"] = json!(other);
+        assert_eq!(run_tool(&b, "artifact_export", changed)["structuredContent"]["code"], "REQUEST_ID_MISMATCH");
+        assert!(!other.exists());
+    }
+
+    #[test]
+    fn export_format_variants_match_in_dry_run_and_written_files() {
+        let dir = waiver_dir("export-format");
+        let server = export_connection(&dir.0);
+        for (kind, formats) in [
+            ("canvas", ["pdf", "PDF", " pdf ", "png", "PNG", " PnG "]),
+            ("slides", ["pdf", "PDF", " PdF ", "png", "PNG", " png "]),
+            ("web_code", ["html", "HTML", " HTML ", "zip", "ZIP", " ZiP "]),
+        ] {
+            let mut args = export_args(&server, kind, &dir.0.join("report"));
+            let mut hashes = BTreeMap::new();
+            for (n, format) in formats.into_iter().enumerate() {
+                let canonical = format.trim().to_ascii_lowercase();
+                let path = dir.0.join(format!("{kind}-{n}.{canonical}"));
+                args["request_id"] = json!(designllm_contracts::new_id());
+                args["target_path"] = json!(path);
+                args["options"]["format"] = json!(format);
+                args["dry_run"] = json!(true);
+                let dry = answer(&server, "artifact_export", args.clone());
+                assert!(!path.exists());
+                assert_eq!(dry["format"], canonical);
+                args["dry_run"] = json!(false);
+                let written = answer(&server, "artifact_export", args.clone());
+                for key in ["format", "mime", "bytes", "editability", "diagnostics"] {
+                    assert_eq!(dry[key], written[key], "{kind} {format:?} {key}");
+                }
+                let hash = sha256(&std::fs::read(&path).unwrap());
+                assert_eq!(written["sha256"], hash);
+                assert_eq!(hashes.entry(canonical).or_insert_with(|| hash.clone()), &hash, "{kind} {format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn strict_export_remembers_previewed_revisions_in_either_order() {
+        let dir = waiver_dir("preview-order");
+        for order in [[1, 0], [0, 1]] {
+            let fake = Arc::new(Fake::default());
+            let s = strict_connection(&fake, &dir);
+            for revision in order {
+                render_revision(&s, &fake, revision);
+            }
+            for revision in [0, 1, 2] {
+                lock(&fake.answers).push_back(validated(revision, false));
+                let result = export_a1(&s, revision, &format!("req-{revision}"));
+                if revision == 2 {
+                    assert_eq!(result["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{result}");
+                } else {
+                    assert_eq!(result["isError"], false, "{order:?} revision {revision}: {result}");
+                    assert_eq!(result["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_export_evicts_the_least_recently_rendered_revision_per_artifact() {
+        let fake = Arc::new(Fake::default());
+        let dir = waiver_dir("preview-bound");
+        let s = strict_connection(&fake, &dir);
+        s.record_render("a2", 1, 0, true, None);
+        for rev in 0..RENDERED_REVISIONS_PER_ARTIFACT as u64 {
+            s.record_render("a1", rev, 0, true, None);
+        }
+        s.record_render("a1", 0, 1, true, None);
+        s.record_render("a1", RENDERED_REVISIONS_PER_ARTIFACT as u64, 2, false, None);
+        assert_eq!(lock(&s.rendered_revisions)["a1"].len(), RENDERED_REVISIONS_PER_ARTIFACT);
+        assert_eq!(lock(&s.rendered_revisions)["a2"][0].revision, 1);
+        lock(&fake.answers).push_back(validated(0, false));
+        assert_eq!(export_a1(&s, 0, "kept")["structuredContent"]["export_safety"]["rendered_pages"], json!([0, 1]));
+        for rev in [1, RENDERED_REVISIONS_PER_ARTIFACT as u64] {
+            lock(&fake.answers).push_back(validated(rev, false));
+            assert_eq!(export_a1(&s, rev, "blocked")["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED");
+        }
+        render_revision(&s, &fake, 1);
+        lock(&fake.answers).push_back(validated(1, false));
+        assert_eq!(export_a1(&s, 1, "again")["structuredContent"]["export_safety"]["rendered_pages"], json!([0]));
     }
 
     /// `bugs/strict-export-session.md`: connection B never validated, yet exporting the revision connection A found an error in
@@ -3969,5 +4686,473 @@ mod tests {
         assert_eq!(replies[0]["error"]["code"], PARSE_ERROR);
         assert_eq!(replies[1]["id"], 1, "{text}");
         assert!(replies[1].get("result").is_some(), "{text}");
+    }
+
+    /// A host with one document `a1` that keeps its revisions, unlike the queue of [`Fake`]: what it answers depends on the
+    /// revision asked for, as the core's answers do.
+    #[derive(Default)]
+    struct Host(Mutex<HostState>);
+    struct HostState {
+        kind: &'static str,
+        title: &'static str,
+        revision: u64,
+        /// The findings `artifact.validate` has for a revision.
+        findings: BTreeMap<u64, Vec<Value>>,
+        /// The node ids of each page.
+        pages: Vec<Vec<&'static str>>,
+        component_page: Option<usize>,
+        stock_blue: bool,
+        preview: Value,
+        calls: Vec<(String, Value)>,
+    }
+    impl Default for HostState {
+        fn default() -> Self {
+            Self {
+                kind: "canvas",
+                title: "Poster",
+                revision: 1,
+                findings: BTreeMap::new(),
+                pages: vec![vec!["p1.title"], vec!["p2.title"]],
+                component_page: None,
+                stock_blue: false,
+                preview: Value::Null,
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    fn finding(code: &str, node: Option<&str>, severity: &str) -> Value {
+        json!({ "code": code, "message": format!("{code} found"), "node_id": node, "blocking": false, "params": { "severity": severity } })
+    }
+
+    impl ToolBackend for Host {
+        fn call(&self, method: &str, params: Value) -> DltResult<Value> {
+            use designllm_contracts::{NodeExt, NodeKind, PageRole, Primitive, RenderPage, Size, Style};
+            let mut host = lock(&self.0);
+            host.calls.push((method.to_owned(), params.clone()));
+            let revision = params["revision"].as_u64().unwrap_or(host.revision);
+            let findings = host.findings.get(&revision).cloned().unwrap_or_default();
+            let (size, frame) = (Size { width: 1_000_000, height: 1_000_000 }, Rect { x: 100_000, y: 100_000, width: 200_000, height: 200_000 });
+            Ok(match method {
+                "workspace.list" => json!({ "workspace_id": "w", "artifacts": [
+                    { "id": "a1", "kind": host.kind, "title": host.title, "revision": host.revision, "engine_id": "e", "dirty": false }
+                ] }),
+                "artifact.validate" if revision > host.revision => return Err(DltError::new(ErrorCode::RevisionConflict, format!("no revision {revision}"))),
+                "artifact.validate" => json!({ "artifact_id": "a1", "revision": revision, "diagnostics": findings, "capabilities": {} }),
+                "changes.apply" => {
+                    host.revision += 1;
+                    let findings = host.findings.get(&host.revision).cloned().unwrap_or_default();
+                    json!({ "artifact_id": "a1", "revision": host.revision, "diagnostics": findings })
+                }
+                "history.undo" | "history.redo" => {
+                    host.revision += 1;
+                    json!({ "artifact_id": "a1", "revision": host.revision, "diagnostics": [],
+                        "notes": [{ "code": DIAGNOSTICS_UNCHECKED, "message": "call artifact_validate" }] })
+                }
+                "artifact.inspect" => {
+                    let fill = if host.stock_blue { "#2563EB" } else { "#7A4A2B" };
+                    let pages: Vec<Page> = host.pages.iter().enumerate().map(|(index, ids)| Page {
+                        id: format!("p{}", index + 1), size, notes: String::new(), name: None,
+                        role: (host.component_page == Some(index)).then_some(PageRole::Component),
+                        ..serde_json::from_value(json!({ "id": "p", "size": size, "nodes": ids.iter().map(|id| Node {
+                            id: (*id).to_owned(), kind: NodeKind::Rectangle, bounds: frame, text: String::new(),
+                            style: Style { fill: fill.into(), ..Style::default() }, asset: None, children: Vec::new(), layout: None,
+                            interactions: Vec::new(), variants: BTreeMap::new(), ext: NodeExt::default(),
+                        }).collect::<Vec<_>>() })).unwrap()
+                    }).collect();
+                    json!({ "id": "a1", "revision": revision, "body": { "type": host.kind, "document": { "pages": pages } } })
+                }
+                "render.get" => {
+                    let index = params["page_index"].as_u64().unwrap_or(0) as usize;
+                    // The core keeps the findings of the page and of the document in a one-page scene.
+                    let here = findings.into_iter().filter(|d| d["node_id"].as_str().is_none_or(|id| host.pages[index].contains(&id)));
+                    let scene = RenderScene {
+                        pages: vec![RenderPage {
+                            id: format!("p{}", index + 1), page_index: index as u32, size,
+                            primitives: host.pages[index].iter().map(|id| Primitive::Shape {
+                                node_id: (*id).to_owned(), bounds: frame, shape: "rectangle".into(), style: Style { fill: "#7A4A2B".into(), ..Style::default() },
+                            }).collect(),
+                            source_map: vec![], node_transforms: vec![], node_clips: vec![],
+                        }],
+                        font_fingerprint: String::new(),
+                        diagnostics: here.map(|d| serde_json::from_value(d).unwrap()).collect(),
+                        metadata: [("total_pages".to_owned(), json!(host.pages.len()))].into(),
+                        links: vec![],
+                    };
+                    json!({ "id": "snap", "artifact_id": "a1", "revision": host.revision, "scene": scene, "preview": host.preview })
+                }
+                "artifact.export_receipt" => Value::Null,
+                "artifact.export" => json!({ "target_path": "C:\\temp\\a1.png", "sha256": "a".repeat(64) }),
+                _ => json!({ "ok": true }),
+            })
+        }
+    }
+
+    fn host_server(state: HostState, workspace: Option<&WaiverDir>, strict: bool) -> (Arc<Host>, McpServer) {
+        let host = Arc::new(Host(Mutex::new(state)));
+        let server = connect(&host, workspace, strict);
+        (host, server)
+    }
+
+    fn connect(host: &Arc<Host>, workspace: Option<&WaiverDir>, strict: bool) -> McpServer {
+        let backend: Arc<dyn ToolBackend> = host.clone();
+        let mut server = McpServer::new(backend, Scope::Workspace).with_strict_export(strict);
+        server.live_workspace = workspace.map(|dir| dir.0.clone());
+        ready(&server);
+        server
+    }
+
+    /// The structured answer of a call that must succeed.
+    fn answer(server: &McpServer, tool: &str, arguments: Value) -> Value {
+        let result = run_tool(server, tool, arguments);
+        assert_eq!(result["isError"], false, "{tool}: {result}");
+        result["structuredContent"].clone()
+    }
+
+    fn render_page(server: &McpServer, revision: u64, page: u32, region: Value) -> Value {
+        answer(server, "render_get", json!({ "artifact_id": "a1", "expected_revision": revision, "page_index": page, "region": region,
+            "profile": { "dpi": 72, "zoom_milli": 1000, "quality": "draft" } }))
+    }
+
+    fn undo(server: &McpServer) -> Value {
+        answer(server, "history_undo", json!({ "request_id": "00000000-0000-4000-8000-000000000009", "actor": "agent", "workspace_id": "w", "artifact_id": "a1",
+            "expected_revision": 1, "allowed_intents": ["content"] }))
+    }
+
+    fn codes_in(list: &Value) -> Vec<&str> {
+        list.as_array().unwrap().iter().map(|d| d["code"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn an_undone_revision_is_unchecked_and_its_waivers_stay_valid() {
+        let error = || finding("TEXT_PLACEHOLDER", Some("p1.title"), "error");
+        let state = HostState { findings: [(1, vec![error()]), (2, vec![error()])].into(), pages: vec![vec!["p1.title"]], ..Default::default() };
+        let (_host, s) = host_server(state, None, false);
+        answer(&s, "workspace_list", json!({}));
+        answer(&s, "design_quality_waive", json!({ "action": "add", "artifact_id": "a1", "rule_code": "TEXT_PLACEHOLDER", "target_id": "p1.title", "reason": "sample text wanted" }));
+        assert_eq!(answer(&s, "artifact_validate", json!({ "artifact_id": "a1" }))["quality_summary"]["waived_count"], 1);
+
+        let undone = undo(&s);
+        assert_eq!((&undone["revision"], &undone["diagnostics_checked"], &undone["diagnostics"]), (&json!(2), &json!(false), &json!([])), "no UNUSED_WAIVER: {undone}");
+
+        let rendered = render_page(&s, 2, 0, Value::Null);
+        assert_eq!(rendered["diagnostics_checked"], false, "{rendered}");
+        assert_eq!(rendered["quality_metrics"][0]["counts_by_severity"], json!({ "error": 0, "warning": 0, "advisory": 0 }), "the waived finding of the layout is not counted");
+
+        let safety = export_a1(&s, 2, "req-undo")["structuredContent"]["export_safety"].clone();
+        assert_eq!((&safety["checked"], &safety["unresolved_errors"], &safety["rendered"]), (&json!(false), &Value::Null, &json!(true)), "{safety}");
+        assert!(safety["warnings"][0].as_str().unwrap().contains("not validated"), "{safety}");
+
+        // A real check of the restored revision settles both, and the waiver still matches.
+        let validated = answer(&s, "artifact_validate", json!({ "artifact_id": "a1" }));
+        assert_eq!((&validated["quality_summary"]["waived_count"], &validated["quality_summary"]["stale_waivers"]), (&json!(1), &json!(0)), "{validated}");
+        let safety = export_a1(&s, 2, "req-checked")["structuredContent"]["export_safety"].clone();
+        assert_eq!((&safety["checked"], &safety["unresolved_errors"], &safety["warnings"]), (&json!(true), &json!(0), &json!([])), "{safety}");
+    }
+
+    #[test]
+    fn an_undone_revision_keeps_the_errors_its_render_finds() {
+        let state = HostState { findings: [(2, vec![finding("TEXT_CLIPPED", Some("p1.title"), "error")])].into(), ..Default::default() };
+        let (_host, s) = host_server(state, None, false);
+        undo(&s);
+        let rendered = render_page(&s, 2, 0, Value::Null);
+        assert_eq!(rendered["quality_metrics"][0]["counts_by_severity"]["error"], 1, "{rendered}");
+        assert_eq!(rendered["diagnostics_checked"], false);
+    }
+
+    /// The strict gate checks what undo restored instead of trusting its empty list.
+    #[test]
+    fn strict_export_validates_an_undone_revision() {
+        let state = HostState { findings: [(2, vec![finding("TEXT_PLACEHOLDER", Some("p1.title"), "error")])].into(), ..Default::default() };
+        let (_host, s) = host_server(state, None, true);
+        undo(&s);
+        render_page(&s, 2, 0, Value::Null);
+        let refused = export_a1(&s, 2, "req-strict");
+        assert_eq!(refused["structuredContent"]["code"], "EXPORT_QUALITY_BLOCKED", "{refused}");
+        assert_eq!(refused["structuredContent"]["error_codes"], json!(["TEXT_PLACEHOLDER (p1.title)"]));
+    }
+
+    #[test]
+    fn page_metrics_count_each_finding_of_the_page_once_and_keep_document_findings_apart() {
+        let findings = vec![
+            finding("TEXT_PLACEHOLDER", Some("p1.title"), "error"),
+            finding("TEXT_TINY", Some("p2.title"), "warning"),
+            finding("CONTRAST_LOW", Some("p2.title"), "error"),
+            finding("SLIDE_TOPIC_TITLES", None, "warning"),
+        ];
+        let state = HostState { findings: [(1, findings)].into(), ..Default::default() };
+        let (_host, s) = host_server(state, None, false);
+        answer(&s, "workspace_list", json!({}));
+        answer(&s, "artifact_validate", json!({ "artifact_id": "a1" }));
+        for (page, own, elsewhere) in [(0, json!({ "error": 1, "warning": 0, "advisory": 0 }), 2), (1, json!({ "error": 1, "warning": 1, "advisory": 0 }), 1)] {
+            let rendered = render_page(&s, 1, page, Value::Null);
+            let metrics = &rendered["quality_metrics"];
+            assert_eq!((metrics.as_array().unwrap().len(), &metrics[0]["page_index"]), (1, &json!(page)), "{metrics}");
+            // The render and the cached check both report the page's findings.
+            assert_eq!(metrics[0]["counts_by_severity"], own, "page {page}: {metrics}");
+            assert_eq!(metrics[0]["document_counts_by_severity"], json!({ "error": 0, "warning": 1, "advisory": 0 }), "page {page}");
+            assert_eq!((&rendered["findings_on_other_pages"], &rendered["diagnostics_checked"]), (&json!(elsewhere), &json!(true)), "page {page}");
+        }
+    }
+
+    #[test]
+    fn export_safety_counts_only_whole_delivered_pages() {
+        let (host, s) = host_server(HostState::default(), None, false);
+        answer(&s, "workspace_list", json!({}));
+        answer(&s, "artifact_validate", json!({ "artifact_id": "a1" }));
+        let safety = |request: &str| export_a1(&s, 1, request)["structuredContent"]["export_safety"].clone();
+
+        // A crop, then an image too large to send: neither showed the page.
+        render_page(&s, 1, 0, json!({ "x": 0, "y": 0, "width": 500_000, "height": 500_000 }));
+        lock(&host.0).preview = json!({ "sha256": "b".repeat(64), "mime": "image/png", "bytes": INLINE_IMAGE_LIMIT + 1 });
+        assert_eq!(render_page(&s, 1, 1, Value::Null)["image_error"]["code"], IMAGE_TOO_LARGE);
+        lock(&host.0).preview = Value::Null;
+        let report = safety("req-1");
+        assert_eq!((&report["rendered"], &report["rendered_pages"], &report["unrendered_pages"]), (&json!(false), &json!([]), &json!([0, 1])), "{report}");
+        assert!(report["warnings"][0].as_str().unwrap().contains("no whole page"), "{report}");
+
+        // A region that covers the page is a whole page.
+        render_page(&s, 1, 0, json!({ "x": 0, "y": 0, "width": 1_000_000, "height": 1_000_000 }));
+        let report = safety("req-2");
+        assert_eq!((&report["rendered"], &report["rendered_pages"], &report["unrendered_pages"]), (&json!(true), &json!([0]), &json!([1])), "{report}");
+        assert!(report["warnings"][0].as_str().unwrap().contains("[1]"), "{report}");
+
+        render_page(&s, 1, 1, Value::Null);
+        let report = safety("req-3");
+        assert_eq!((&report["unrendered_pages"], &report["warnings"], &report["checked"]), (&json!([]), &json!([]), &json!(true)), "{report}");
+    }
+
+    #[test]
+    fn unrendered_pages_are_those_the_export_writes() {
+        let state = HostState { pages: vec![vec!["p1.title"], vec!["p2.title"], vec!["p3.title"]], component_page: Some(2), ..Default::default() };
+        let (_host, s) = host_server(state, None, false);
+        answer(&s, "workspace_list", json!({}));
+        render_page(&s, 1, 0, Value::Null);
+        assert_eq!(export_a1(&s, 1, "req-all")["structuredContent"]["export_safety"]["unrendered_pages"], json!([1]), "a component page is not exported");
+        let mut named = json!({
+            "request_id": "req-named",
+            "options": { "artifact_id": "a1", "expected_revision": 1, "format": "png", "required_editability": "none", "allowed_losses": [], "page_indices": [0] },
+            "target_path": "C:\\temp\\a1.png", "overwrite": false
+        });
+        assert_eq!(answer(&s, "artifact_export", named.clone())["export_safety"]["unrendered_pages"], json!([]));
+        named["options"]["page_indices"] = json!([0, 2]);
+        assert_eq!(answer(&s, "artifact_export", named)["export_safety"]["unrendered_pages"], json!([2]));
+    }
+
+    #[test]
+    fn an_explicit_mode_stays_with_its_artifact() {
+        let (_host, s) = host_server(HostState { title: "Sales dashboard", ..Default::default() }, None, false);
+        assert_eq!(answer(&s, "design_guide", json!({ "artifact_id": "a1" }))["mode"], "operate");
+        assert_eq!(answer(&s, "design_guide", json!({ "artifact_id": "a1", "mode": "experience" }))["mode"], "experience");
+        for later in [json!({ "artifact_id": "a1" }), json!({ "artifact_id": "a1", "stage": "build" }), json!({ "artifact_id": "a1", "topic": "directions" }), json!({ "artifact_id": "a1", "topic": "palette" })] {
+            assert_eq!(answer(&s, "design_guide", later.clone())["mode"], "experience", "{later}");
+        }
+        assert_eq!(answer(&s, "design_guide", json!({ "artifact_id": "a1", "mode": "read" }))["mode"], "read", "the newest one counts");
+        assert_eq!(answer(&s, "design_guide", json!({ "artifact_id": "a1" }))["mode"], "read");
+    }
+
+    #[test]
+    fn failed_guides_leave_mode_intact_and_stages_require_compatible_inputs() {
+        let (_host, s) = host_server(HostState { title: "Sales dashboard", ..Default::default() }, None, false);
+        answer(&s, "design_guide", json!({"artifact_id":"a1","mode":"operate"}));
+        for args in [
+            json!({"artifact_id":"a1","mode":"experience","topic":"palette","seed_color":"#ghijkl"}),
+            json!({"artifact_id":"a1","mode":"experience","topic":"missing"}),
+            json!({"stage":"build"}),
+        ] {
+            assert_eq!(run_tool(&s, "design_guide", args)["isError"], true);
+        }
+        for stage in ["explore", "build"] {
+            for topic in ["directions", "paper-archetypes", "palette"] {
+                let args = json!({"artifact_id":"a1","mode":"experience","stage":stage,"topic":topic});
+                assert_eq!(run_tool(&s, "design_guide", args)["isError"], true);
+            }
+        }
+        assert_eq!(answer(&s, "design_guide", json!({"artifact_id":"a1"}))["mode"], "operate");
+    }
+
+    #[test]
+    fn direct_web_directions_and_build_topics_match_the_engine() {
+        let (_host, s) = host_server(HostState { kind:"web_code", title: "Settings", ..Default::default() }, None, false);
+        let guide = |args| text_of(&run_tool(&s, "design_guide", args));
+        for mode in ["persuade", "experience", "read", "operate"] {
+            let directions = guide(json!({"artifact_id":"a1","topic":"directions","mode":mode}));
+            assert!(!directions.replace("render_get is refused", "").contains("render_get") && directions.contains("web_materialize"), "{directions}");
+            assert!(!directions.contains("remove_page"), "{directions}");
+        }
+        for (kind, title, topic) in [("web_code","Settings","web-code"), ("figure","Plot","paper-figure"), ("canvas","Method overview","paper-diagram")] {
+            let (_host, s) = host_server(HostState { kind, title, ..Default::default() }, None, false);
+            let build = text_of(&run_tool(&s, "design_guide", json!({"artifact_id":"a1","stage":"build","topic":topic})));
+            let alone = text_of(&run_tool(&s, "design_guide", json!({"artifact_id":"a1","stage":"build"})));
+            assert_eq!(build.split_once("DesignLLMTool step-scoped").unwrap().1, alone.split_once("DesignLLMTool step-scoped").unwrap().1, "{kind}");
+        }
+    }
+
+    #[test]
+    fn the_explore_stage_uses_the_subject() {
+        let explore = |arguments: Value| {
+            let (_host, s) = host_server(HostState { title: "Untitled", ..Default::default() }, None, false);
+            text_of(&run_tool(&s, "design_guide", arguments))
+        };
+        let with = explore(json!({ "artifact_id": "a1", "stage": "explore", "subject": "specialty coffee roastery" }));
+        let without = explore(json!({ "artifact_id": "a1", "stage": "explore" }));
+        assert!(with.contains("specialty coffee roastery"), "{with}");
+        assert!(!without.contains("specialty coffee roastery") && without.contains("Untitled"));
+    }
+
+    #[test]
+    fn taste_rules_run_on_request_only() {
+        for kind in ["canvas", "slides"] {
+            let (host, s) = host_server(HostState { kind, stock_blue: true, ..Default::default() }, None, false);
+            answer(&s, "workspace_list", json!({}));
+            answer(&s, "design_quality_waive", json!({ "action": "add", "artifact_id": "a1", "rule_code": "COLOR_STOCK_DEFAULT", "target_id": "p1.title", "reason": "brand blue" }));
+
+            let plain = answer(&s, "artifact_validate", json!({ "artifact_id": "a1" }));
+            assert_eq!(plain["diagnostics"], json!([]), "{kind}: a waiver of a rule that did not run is not stale");
+            assert!(plain["quality_summary"].get("taste_advisories").is_none());
+
+            let taste = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "include_taste_advisories": true }));
+            assert_eq!(taste["quality_summary"]["taste_advisories"], json!({ "checked": true }), "{kind}");
+            assert_eq!(taste["quality_summary"]["waived_count"], 1, "{kind}: {taste}");
+            let found: Vec<(&str, &str)> = taste["diagnostics"].as_array().unwrap().iter().map(|d| (d["code"].as_str().unwrap(), d["node_id"].as_str().unwrap())).collect();
+            assert_eq!(found, [("COLOR_STOCK_DEFAULT", "p2.title")], "{kind}");
+            assert!(lock(&host.0).calls.iter().filter(|(m, _)| m == "artifact.validate").all(|(_, p)| p == &json!({ "artifact_id": "a1" })), "the core does not know the arguments");
+        }
+        let (_host, s) = host_server(HostState { kind: "docx", ..Default::default() }, None, false);
+        let other = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "include_taste_advisories": true }));
+        assert_eq!(other["quality_summary"]["taste_advisories"]["checked"], false, "{other}");
+        assert_eq!(run_tool(&s, "artifact_validate", json!({ "artifact_id": "a1", "include_taste_advisories": "yes" }))["isError"], true);
+    }
+
+    #[test]
+    fn compare_revision_lists_what_was_added_resolved_and_kept() {
+        let kept = || finding("TEXT_TINY", Some("p1.title"), "warning");
+        let state = HostState {
+            revision: 3,
+            findings: [
+                (1, vec![kept(), finding("CONTRAST_LOW", Some("label"), "warning"), finding("CONTRAST_LOW", Some("p1.title"), "error"), finding("TEXT_PLACEHOLDER", Some("p2.title"), "error")]),
+                (3, vec![kept(), finding("CONTRAST_LOW", Some("label"), "error"), finding("TEXT_CLIPPED", Some("p2.title"), "error"), finding("TEXT_PLACEHOLDER", Some("p2.title"), "error")]),
+            ].into(),
+            ..Default::default()
+        };
+        let (_host, s) = host_server(state, None, false);
+        answer(&s, "workspace_list", json!({}));
+        answer(&s, "design_quality_waive", json!({ "action": "add", "artifact_id": "a1", "rule_code": "TEXT_PLACEHOLDER", "target_id": "p2.title", "reason": "sample" }));
+
+        // Revision 1 was never checked on this connection: the core is asked.
+        let checked = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "compare_revision": 1 }));
+        let comparison = &checked["comparison"];
+        assert_eq!(comparison["compare_revision"], 1);
+        assert_eq!(codes_in(&comparison["changed"]), ["CONTRAST_LOW"]);
+        assert_eq!(comparison["changed"][0]["previous_severity"], "warning");
+        assert_eq!(comparison["changed"][0]["severity"], "error");
+        assert_eq!(codes_in(&comparison["added"]), ["TEXT_CLIPPED"], "{comparison}");
+        assert_eq!(codes_in(&comparison["resolved"]), ["CONTRAST_LOW"], "{comparison}");
+        assert_eq!(codes_in(&comparison["unchanged"]), ["TEXT_TINY"], "waived findings are on neither side: {comparison}");
+        assert_eq!(checked["revision"], 3);
+
+        assert!(answer(&s, "artifact_validate", json!({ "artifact_id": "a1" })).get("comparison").is_none());
+        let missing = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "compare_revision": 9 }));
+        assert!(missing["comparison"]["unavailable"].as_str().unwrap().contains("revision 9"), "{missing}");
+        assert!(missing["comparison"].get("added").is_none(), "an unknown revision is not a clean one");
+        assert_eq!(run_tool(&s, "artifact_validate", json!({ "artifact_id": "a1", "compare_revision": "one" }))["isError"], true);
+    }
+
+    #[test]
+    fn a_comparison_with_the_taste_rules_runs_them_on_both_revisions() {
+        let (_host, s) = host_server(HostState { revision: 2, stock_blue: true, ..Default::default() }, None, false);
+        answer(&s, "workspace_list", json!({}));
+        answer(&s, "artifact_validate", json!({ "artifact_id": "a1" }));
+        let checked = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "include_taste_advisories": true, "compare_revision": 1 }));
+        let comparison = &checked["comparison"];
+        assert_eq!((codes_in(&comparison["added"]).len(), codes_in(&comparison["unchanged"])), (0, vec!["COLOR_STOCK_DEFAULT"; 2]), "{comparison}");
+        // Without them, the stored taste findings are not compared either.
+        let plain = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "compare_revision": 1 }));
+        assert_eq!(plain["comparison"], json!({ "compare_revision": 1, "added": [], "resolved": [], "changed": [], "unchanged": [] }));
+    }
+
+    /// The change set with the operations of a palette answer.
+    fn apply_palette(server: &McpServer, palette: &Value) {
+        let mut change = change_set("a1");
+        change["allowed_intents"] = json!(["design"]);
+        change["operations"] = palette["apply"]["canvas"]["operations"].clone();
+        answer(server, "changes_apply", change);
+    }
+
+    #[test]
+    fn applied_looks_are_remembered_by_the_next_session_of_the_workspace() {
+        let dir = waiver_dir("design-history");
+        let (_host, s) = host_server(HostState { revision: 0, ..Default::default() }, Some(&dir), false);
+        let first = answer(&s, "design_guide", json!({ "artifact_id": "a1", "topic": "palette", "subject": "jazz festival" }));
+        assert_eq!(first["diversity"], json!({ "checked": true, "compared_with": [], "overlaps": [] }));
+        assert!(!dir.0.join(".designllm").exists(), "an offer alone is not a design");
+        apply_palette(&s, &first["palettes"][0]);
+        let stored: Value = serde_json::from_slice(&std::fs::read(dir.0.join(".designllm").join("design_history.json")).unwrap()).unwrap();
+        assert_eq!((stored.as_array().unwrap().len(), &stored[0]["artifact_id"]), (1, &json!("a1")), "{stored}");
+
+        // Another session, another artifact.
+        let (_host, next) = host_server(HostState::default(), Some(&dir), false);
+        let directions = answer(&next, "design_guide", json!({ "topic": "directions", "mode": "persuade", "subject": "jazz festival" }));
+        assert_eq!(directions["diversity"]["compared_with"], stored, "{directions}");
+        let palettes = run_tool(&next, "design_guide", json!({ "topic": "palette", "mode": "persuade", "subject": "jazz festival" }));
+        let overlaps = palettes["structuredContent"]["diversity"]["overlaps"].as_array().unwrap();
+        assert!(overlaps.iter().all(|o| !o["axes"].as_array().unwrap().contains(&json!("accent_hue_bucket"))), "the recommendations avoid the used hue: {overlaps:?}");
+        assert!(text_of(&palettes).contains("Diversity check"), "{palettes}");
+
+        // A brand colour decides the look, and an edit keeps the document's own.
+        let brand = answer(&next, "design_guide", json!({ "topic": "palette", "seed_color": "#0B6E4F" }));
+        assert_eq!(brand["diversity"]["checked"], false, "{brand}");
+        let edit = answer(&next, "design_guide", json!({ "artifact_id": "a1", "topic": "directions" }));
+        assert_eq!(edit["diversity"]["checked"], false, "{edit}");
+    }
+
+    #[test]
+    fn without_a_workspace_folder_no_design_history_is_kept() {
+        let (_host, s) = host_server(HostState { revision: 0, ..Default::default() }, None, false);
+        let offered = answer(&s, "design_guide", json!({ "artifact_id": "a1", "topic": "palette" }));
+        apply_palette(&s, &offered["palettes"][0]);
+        assert_eq!(answer(&s, "design_guide", json!({ "topic": "palette" }))["diversity"]["compared_with"], json!([]));
+    }
+
+    #[test]
+    fn the_palette_topic_answers_without_the_host_and_names_wrong_arguments() {
+        let (host, s) = host_server(HostState::default(), None, false);
+        let recommended = answer(&s, "design_guide", json!({ "topic": "palette", "mode": "operate", "subject": "clinic scheduling" }));
+        assert_eq!((&recommended["action"], &recommended["mode"], recommended["palettes"].as_array().unwrap().len()), (&json!("recommended"), &json!("operate"), 3));
+        let generated = answer(&s, "design_guide", json!({ "topic": "palette", "seed_color": "#E4572E", "scheme": "triadic", "polarity": "dark" }));
+        let palettes = generated["palettes"].as_array().unwrap();
+        assert_eq!((palettes.len(), &generated["action"], &palettes[0]["scheme"], &palettes[0]["polarity"]), (1, &json!("generated"), &json!("triadic"), &json!("dark")), "{generated}");
+        assert_eq!(palettes[0]["colors"].as_object().unwrap().len(), 5);
+        for wrong in [json!({ "topic": "palette", "seed_color": "sea" }), json!({ "topic": "palette", "scheme": "neon" }), json!({ "topic": "palette", "polarity": "dim" })] {
+            assert_eq!(run_tool(&s, "design_guide", wrong.clone())["isError"], true, "{wrong}");
+        }
+        assert!(lock(&host.0).calls.is_empty(), "nothing was asked of the host");
+
+        // With an artifact the answer carries its guide and unlocks changes, like the directions.
+        let bound = run_tool(&s, "design_guide", json!({ "artifact_id": "a1", "topic": "palette" }));
+        assert!(bound["structuredContent"]["guide"].is_string(), "{bound}");
+        assert_eq!(run_tool(&s, "changes_apply", change_set("a1"))["isError"], false);
+    }
+
+    #[test]
+    fn the_motion_and_archetype_topics_answer_without_the_host_and_an_artifact_adds_its_guide() {
+        let (host, s) = host_server(HostState::default(), None, false);
+        let motion = run_tool(&s, "design_guide", json!({ "topic": "motion" }));
+        assert_eq!(motion["structuredContent"]["topic"], "motion");
+        assert!(text_of(&motion).contains("prefers-reduced-motion"), "{motion}");
+
+        let all = answer(&s, "design_guide", json!({ "topic": "paper-archetypes" }));
+        assert_eq!((&all["result"], all["archetypes"].as_array().unwrap().len()), (&json!("all"), 10));
+        let matched = run_tool(&s, "design_guide", json!({ "topic": "paper-archetypes", "subject": "diffusion transformer" }));
+        let found = matched["structuredContent"]["archetypes"].as_array().unwrap();
+        assert!((1..=3).contains(&found.len()) && found[0]["id"] == "diffusion_denoising", "{matched}");
+        assert!(text_of(&matched).contains("Step 2: draw fresh editable Canvas vector nodes"));
+        let none = answer(&s, "design_guide", json!({ "topic": "paper-archetypes", "subject": "quarterly sales" }));
+        assert_eq!((&none["result"], none["all_ids"].as_array().unwrap().len()), (&json!("no strong match"), 10));
+        assert!(lock(&host.0).calls.is_empty(), "nothing was asked of the host");
+
+        let bound = run_tool(&s, "design_guide", json!({ "artifact_id": "a1", "topic": "paper-archetypes", "subject": "rag" }));
+        assert_eq!((&bound["structuredContent"]["artifact_id"], bound["structuredContent"]["guide"].is_string()), (&json!("a1"), true), "{bound}");
+        assert_eq!(run_tool(&s, "changes_apply", change_set("a1"))["isError"], false);
     }
 }

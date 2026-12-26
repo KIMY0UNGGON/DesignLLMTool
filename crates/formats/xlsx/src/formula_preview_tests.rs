@@ -68,8 +68,8 @@ fn negative_data_bar_options_survive_save_and_reopen() {
         let book = apply_ops(&book, &assets, vec![set_text("1!A1", "-10"), set_text("1!A2", "20")]);
         let options = WorkbookDataBarOptions { axis: WorkbookDataBarAxis::Automatic, axis_color: Some("#000000".into()), negative_fill_color: Some("#FF0000".into()), ..Default::default() };
         let rule = WorkbookCfRule { priority: 1, stop_if_true: false, format: None, kind: WorkbookCfKind::DataBar {
-            min: WorkbookCfPoint { kind: "min".into(), value: String::new() },
-            max: WorkbookCfPoint { kind: "max".into(), value: String::new() },
+            min: WorkbookCfPoint { kind: "min".into(), value: String::new(), gte: true },
+            max: WorkbookCfPoint { kind: "max".into(), value: String::new(), gte: true },
             color: "#638EC6".into(), show_value: true, options: Some(options.clone()),
         } };
         let book = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::AddConditionalFormat { range: "A1:A2".into(), rule })]);

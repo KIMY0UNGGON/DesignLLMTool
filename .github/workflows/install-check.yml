@@ -15,7 +15,31 @@ permissions:
   contents: read
 
 jobs:
+  release:
+    # head_branch can also be a branch named v*. Only a tag build ran build.yml's release upload.
+    if: >-
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v')
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+    outputs:
+      attached: ${{ steps.upload.outputs.attached }}
+    steps:
+      - id: upload
+        name: Check the build's release upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          attached="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$BUILD_ID/jobs" --jq '
+            [.jobs[].steps[] | select(.name | startswith("Run softprops/action-gh-release@"))]
+            | if length == 0 then error("No release step found in build.yml") else any(.conclusion == "success") end')"
+          echo "attached=$attached" >> "$GITHUB_OUTPUT"
+
   install:
+    needs: release
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.release.outputs.attached == 'true') }}
     strategy:
       fail-fast: false
       matrix:
@@ -24,11 +48,6 @@ jobs:
           - { runner: ubuntu-22.04-arm, platform: linux-arm64 }
           - { runner: macos-15, platform: macos-arm64 }
           - { runner: macos-15-intel, platform: macos-x64 }
-    # Only a successful build of a pushed `v*` tag, which attached the packages to its release.
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' &&
-      startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -37,13 +56,19 @@ jobs:
 
       - name: Install from the release
         shell: bash
+        env:
+          BUILD_TAG: ${{ github.event.workflow_run.head_branch }}
         run: |
+          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && [ "$BUILD_TAG" != "v$version" ]; then
+            echo "::error::The build tag does not match Cargo.toml version $version"
+            exit 1
+          fi
           # cargo and rustup are taken off PATH: the install must not need Rust.
           clean_path="$(echo "$PATH" | tr ':' '\n' | grep -v -e '\.cargo' -e 'rustup' | paste -sd ':' -)"
           PATH="$clean_path" ./install.sh --client print 2>&1 | tee install.log
           grep -q '^Unpacked DesignLLMTool-.*-mcp-${{ matrix.platform }} into release/' install.log
           test ! -e target
-          version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml | tr -d '\r' | head -n 1)"
           exe="release/DesignLLMTool-${version}-mcp-${{ matrix.platform }}/DesignLLMTool"
           # --client print does not run the executable; the version check install.sh makes before registering is done here.
           reported="$("$exe" --version)"

@@ -73,12 +73,11 @@ fn fn_accrintm_error_issue_after_settlement() {
 }
 
 #[test]
-fn fn_accrintm_error_issue_equals_settlement() {
-    // Boundary: same-day is error per Microsoft spec, not zero accrual
+fn fn_accrintm_zero_issue_equals_settlement() {
     let mut model = new_empty_model();
     model._set("A1", "=ACCRINTM(39539, 39539, 0.1, 1000, 3)");
     model.evaluate();
-    assert_eq!(model._get_text("A1"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"0");
 }
 
 #[test]

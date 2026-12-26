@@ -34,6 +34,36 @@ fn open_fixture(bytes: &[u8], assets: &TestAssets) -> Artifact {
 }
 
 #[test]
+fn strict_workbook_keeps_its_namespaces_and_cell_text_after_editing() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = "xl/worksheets/sheet1.xml";
+    let url = "http://purl.oclc.org/ooxml/spreadsheetml/main";
+    pkg.set_part(part, format!(r#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>{url}</t></is></c><c r="B1" t="d"><v>1990-01-01</v></c></row></sheetData></worksheet>"#).into_bytes()).unwrap();
+    sheet::namespaces(&mut pkg, true).unwrap();
+    let assets = TestAssets::default();
+    let artifact = open_fixture(&pkg.encode().unwrap(), &assets);
+    let cells = &sheets(&artifact).unwrap()[0].cells;
+    assert_eq!(cells["A1"].input, url);
+    assert_eq!(cells["B1"].numeric_value, Some(32874.0));
+    let edited = edit_fixture(&artifact, &assets, "1!C1", "25");
+    let saved = package_of(&edited, &assets);
+    assert!(sheet::is_strict(&saved).unwrap());
+    let xml = sheet::document(saved.part(part).unwrap()).unwrap();
+    assert!(xml.descendants().any(|n| n.has_tag_name((url, "c")) && n.attribute("r") == Some("C1")));
+    assert!(xml.descendants().any(|n| n.has_tag_name((url, "t")) && n.text() == Some(url)));
+}
+
+#[test]
+fn empty_relationships_on_normal_sheets_remain_invalid() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = "xl/workbook.xml";
+    let text = std::str::from_utf8(pkg.part(part).unwrap()).unwrap().replace("r:id=\"rId1\"", "r:id=\"\"");
+    pkg.set_part(part, text.into_bytes()).unwrap();
+    sheet::prepare_view(&mut pkg).unwrap();
+    assert!(sheet::parts(&pkg).is_err());
+}
+
+#[test]
 fn macro_table_bounds_reject_malformed_ref_and_preserve_vba_on_edit() {
     let source = include_bytes!("../../../../fixtures/office/native-macro.xlsm");
     let mut pkg = Package::open(source).unwrap();
@@ -135,7 +165,7 @@ fn unsupported_formulas_keep_their_source_cache_and_never_write_invalid_errors()
 }
 
 #[test]
-fn three_dimensional_formula_keeps_cache_while_supported_formula_recalculates() {
+fn three_dimensional_sum_and_ordinary_formula_recalculate() {
     let bytes = include_bytes!("../testdata/16_formulas_arrays_3d.xlsx");
     let assets = TestAssets::default();
     let artifact = open_fixture(bytes, &assets);
@@ -144,9 +174,86 @@ fn three_dimensional_formula_keeps_cache_while_supported_formula_recalculates() 
     let pkg = Package::open(&assets.read(&native(&artifact).unwrap().asset).unwrap()).unwrap();
     let part = &sheet::parts(&pkg).unwrap()[0];
     let doc = sheet::document(pkg.part(part).unwrap()).unwrap();
-    for (addr, value) in [("F2", "60"), ("G20", "40")] {
+    for (addr, value) in [("F2", "70"), ("G20", "40")] {
         let cell = doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(addr)).unwrap();
         assert_eq!(sheet::child(cell, "v").and_then(|n| n.text()), Some(value));
+    }
+}
+
+#[test]
+fn row_insert_moves_individual_references_but_keeps_the_common_sheet_span_address() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    for index in 1..4 {
+        tabs::insert(&mut pkg, index, &format!("Sheet{}", index + 1)).unwrap();
+    }
+    let parts = sheet::parts(&pkg).unwrap();
+    for (part, n) in parts.iter().zip([2, 5, 6, 7]) {
+        let bytes = sheet::set_cell(&pkg, part, "C1", 1, 3, &n.to_string()).unwrap();
+        pkg.set_part(part, bytes).unwrap();
+    }
+    names::add(&mut pkg, "TotalRange", None, "Sheet1:Sheet4!$C$1", false, None).unwrap();
+    let formula = "=SUM(Sheet1:Sheet4!C1)";
+    for (addr, col, expr) in [("B2", 2, formula), ("D2", 4, "=COUNT(Sheet1:Sheet4!C1)"), ("E2", 5, "=SUM(TotalRange)")] {
+        let bytes = sheet::set_cell(&pkg, &parts[0], addr, 2, col, expr).unwrap();
+        pkg.set_part(&parts[0], bytes).unwrap();
+    }
+    structural::apply(&mut pkg, 0, refshift::Axis::Row, 0, 1, true).unwrap();
+    let a = open_fixture(&pkg.encode().unwrap(), &TestAssets::default());
+    let cells = &sheets(&a).unwrap()[0].cells;
+    assert_eq!(cells["B3"].input, formula);
+    assert_eq!(cells["B3"].numeric_value, Some(18.0));
+    assert_eq!(cells["D3"].numeric_value, Some(3.0));
+    assert_eq!(cells["E3"].numeric_value, Some(18.0));
+    assert_eq!(cells["E3"].input, "=SUM(TotalRange)");
+    assert_eq!(cells["C2"].numeric_value, Some(2.0));
+}
+
+#[test]
+fn embedded_lookup_uses_the_link_relationship_and_recalculates_after_a_key_edit() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = "xl/workbook.xml";
+    let book = std::str::from_utf8(pkg.part(part).unwrap()).unwrap().replace("</sheets>",
+        r#"</sheets><externalReferences><externalReference xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="link"/></externalReferences>"#);
+    pkg.set_part(part, book.into_bytes()).unwrap();
+    let rel = opc::rels_part_for(part);
+    let rels = std::str::from_utf8(pkg.part(&rel).unwrap()).unwrap().replace("</Relationships>",
+        r#"<Relationship Id="link" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/externalLink" Target="externalLinks/data.xml"/></Relationships>"#);
+    pkg.set_part(&rel, rels.into_bytes()).unwrap();
+    pkg.set_part("xl/externalLinks/data.xml", br#"<externalLink xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+        <externalBook><sheetNames><sheetName val="Data"/></sheetNames><sheetDataSet><sheetData sheetId="0">
+        <row r="1"><cell r="A1" t="str"><v>C</v></cell><cell r="B1"><v>333</v></cell></row>
+        <row r="2"><cell r="A2" t="str"><v>D</v></cell><cell r="B2"><v>444</v></cell></row>
+        </sheetData></sheetDataSet></externalBook></externalLink>"#.to_vec()).unwrap();
+    let sheet = &sheet::parts(&pkg).unwrap()[0];
+    table_create::create(&mut pkg, sheet, ((1, 4), (2, 5)), true, Some("LocalData"), None).unwrap();
+    let formula = "=VLOOKUP(B1,[1]Data!A1:B2,2)";
+    for (addr, col, text) in [("B1", 2, "C"), ("A1", 1, formula)] {
+        let bytes = sheet::set_cell(&pkg, sheet, addr, 1, col, text).unwrap();
+        pkg.set_part(sheet, bytes).unwrap();
+    }
+    let assets = TestAssets::default();
+    let a = open_fixture(&pkg.encode().unwrap(), &assets);
+    assert_eq!(sheets(&a).unwrap()[0].cells["A1"].display, "333");
+    let edited = edit_fixture(&a, &assets, "1!B1", "DLTWORD");
+    let cell = &sheets(&edited).unwrap()[0].cells["A1"];
+    assert_eq!(cell.input, formula);
+    assert_eq!(cell.display, "444");
+    assert!(sheet::lookup_table(&pkg, "[1]Data!A1:B3").is_none());
+    assert!(sheet::lookup_table(&pkg, "[2]Data!A1:B2").is_none());
+}
+
+#[test]
+fn edate_zero_and_text_format_sections_follow_excel() {
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = "xl/worksheets/sheet1.xml";
+    pkg.set_part(part, br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">
+        <c r="A1"><f>EDATE(0,0)</f></c><c r="B1"><f>EDATE(0,1)</f></c><c r="C1"><f>EDATE(0,2)</f></c>
+        <c r="D1"><f>TEXT("jello",";;;-@-@-")</f></c><c r="E1"><f>TEXT(TRUE(),";;;""hi""")</f></c>
+        <c r="F1"><f>EDATE(1,2147483647)</f></c>
+        </row></sheetData></worksheet>"#.to_vec()).unwrap();
+    let model = read_model(&pkg.encode().unwrap()).unwrap();
+    for (col, value) in ["0", "31", "60", "-jello-jello-", "hi", "#NUM!"].iter().enumerate() {
+        assert_eq!(model.get_formatted_cell_value(0, 1, col as i32 + 1).unwrap(), *value);
     }
 }
 
@@ -754,9 +861,9 @@ fn merge_and_split_preserve_anchor_and_reject_overlaps() {
     assert!(sheet::edit_merge(&mut pkg, &part, &merge).is_err());
     sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Merge { row: 2, column: 0, row_span: 1, column_span: 2 }).unwrap();
     assert!(std::str::from_utf8(pkg.part(&part).unwrap()).unwrap().contains("count=\"2\""));
-    assert!(sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Split { row: 1, column: 1 }).is_err());
-    sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Split { row: 0, column: 0 }).unwrap();
-    sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Split { row: 2, column: 0 }).unwrap();
+    assert!(sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Split { row: 1, column: 1, into: None }).is_err());
+    sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Split { row: 0, column: 0, into: None }).unwrap();
+    sheet::edit_merge(&mut pkg, &part, &OfficeEdit::Split { row: 2, column: 0, into: None }).unwrap();
     assert!(!std::str::from_utf8(pkg.part(&part).unwrap()).unwrap().contains("mergeCells"));
     read_model(&pkg.encode().unwrap()).unwrap();
 }
@@ -858,7 +965,7 @@ fn sheet_management_updates_formulas_names_views_and_app_properties() {
     assert_eq!(doc.descendants().find(|n| n.tag_name().name() == "formula1").unwrap().text(), Some("'My Sheet'!B1"));
     assert_eq!(doc.descendants().find(|n| n.tag_name().name() == "formula2").unwrap().text(), Some("'My Sheet'!B2"));
     tabs::insert(&mut pkg, 0, "First").unwrap();
-    tabs::reorder(&mut pkg, &["4".into(), "2".into(), "3".into(), "1".into()]).unwrap();
+    tabs::reorder(&mut pkg, &["4".into(), "2".into(), "3".into(), "1".into()], None).unwrap();
     let book = sheet::document(pkg.part("xl/workbook.xml").unwrap()).unwrap();
     let names: Vec<_> = book.descendants().filter(|n| n.tag_name().name() == "sheet").map(|n| n.attribute("name").unwrap()).collect();
     assert_eq!(names, ["Third", "Sheet1", "My Sheet", "First"]);
@@ -1142,6 +1249,29 @@ fn formula_preservation_inspect_reentry_and_reopen() {
 }
 
 #[test]
+fn recalculation_prefixes_future_functions_in_existing_formulas() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let mut pkg = package_of(&new_book_of_kind(&assets, kind), &assets);
+        let part = sheet::parts(&pkg).unwrap().remove(0);
+        let xml = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>AGGREGATE(9,4,A1)</f><v>0</v></c><c r="C1" t="str"><f>"AGGREGATE(1)"</f><v>AGGREGATE(1)</v></c><c r="D1"><f><![CDATA[AGGREGATE(9,4,A1)]]></f><v>0</v></c></row></sheetData></worksheet>"#;
+        pkg.set_part(&part, xml.to_vec()).unwrap();
+        let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+        let asset = assets.put(&pkg.encode().unwrap(), MIME).unwrap();
+        let original = WorkbookEngine.open(&OpenInput { kind, title: "fixture".into(), asset }, &ctx).unwrap();
+        let changed = apply_ops(&original, &assets, vec![set_text("1!A1", "3")]);
+        let pkg = package_of(&changed, &assets);
+        let doc = sheet::document(pkg.part(&part).unwrap()).unwrap();
+        let formula = |addr| doc.descendants().find(|n| n.attribute("r") == Some(addr) && n.has_tag_name("c")).and_then(|c| sheet::child(c, "f")).and_then(|f| f.text());
+        assert_eq!(formula("B1"), Some("_xlfn.AGGREGATE(9,4,A1)"));
+        assert_eq!(formula("C1"), Some("\"AGGREGATE(1)\""));
+        let d1 = doc.descendants().find(|n| n.attribute("r") == Some("D1") && n.has_tag_name("c")).unwrap();
+        let raw = &pkg.part(&part).unwrap()[sheet::child(d1, "f").unwrap().range()];
+        assert_eq!(raw, br#"<f><![CDATA[AGGREGATE(9,4,A1)]]></f>"#);
+    }
+}
+
+#[test]
 fn formula_preservation_shared_inputs_follow_references_and_manual_cache() {
     let mut pkg = Package::open(&blank().unwrap()).unwrap();
     let sheet = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
@@ -1215,7 +1345,7 @@ fn sheet_operations_keep_views_and_last_visible_sheet_valid() {
     let doc = sheet::document(pkg.part("xl/workbook.xml").unwrap()).unwrap();
     let view = doc.descendants().find(|n| n.tag_name().name() == "workbookView").unwrap();
     assert_eq!((view.attribute("activeTab"), view.attribute("firstSheet")), (Some("3"), Some("0")));
-    tabs::reorder(&mut pkg, &["4".into(), "2".into(), "3".into(), "1".into()]).unwrap();
+    tabs::reorder(&mut pkg, &["4".into(), "2".into(), "3".into(), "1".into()], None).unwrap();
     let doc = sheet::document(pkg.part("xl/workbook.xml").unwrap()).unwrap();
     let view = doc.descendants().find(|n| n.tag_name().name() == "workbookView").unwrap();
     assert_eq!((view.attribute("activeTab"), view.attribute("firstSheet")), (Some("0"), Some("3")));
@@ -1442,14 +1572,15 @@ fn structural_edits_update_table_columns_and_refuse_header_deletion() {
     assert_eq!(doc.root_element().attribute("ref"), Some("B2:D5"));
     assert_eq!(doc.descendants().find(|n| n.has_tag_name((ns, "autoFilter"))).unwrap().attribute("ref"), Some("B2:D5"));
     let names: Vec<_> = doc.descendants().filter(|n| n.has_tag_name((ns, "tableColumn"))).map(|n| n.attribute("name").unwrap()).collect();
-    assert_eq!(names, ["Column1", "Column2", "Value"]);
+    let inserted = if builtin_formats::korean() { "세로 막대형1" } else { "Column2" };
+    assert_eq!(names, ["Column1", inserted, "Value"]);
     assert_eq!(doc.descendants().find(|n| n.has_tag_name((ns, "tableColumns"))).unwrap().attribute("count"), Some("3"));
     let sheet = sheet::document(pkg.part(&part).unwrap()).unwrap();
-    assert!(sheet.descendants().any(|n| n.has_tag_name((ns, "c")) && n.attribute("r") == Some("C2") && n.descendants().any(|x| x.text() == Some("Column2"))));
+    assert!(sheet.descendants().any(|n| n.has_tag_name((ns, "c")) && n.attribute("r") == Some("C2") && n.descendants().any(|x| x.text() == Some(inserted))));
     structural::apply(&mut pkg, 0, refshift::Axis::Column, 1, 1, false).unwrap();
     let doc = sheet::document(pkg.part("xl/tables/table1.xml").unwrap()).unwrap();
     let names: Vec<_> = doc.descendants().filter(|n| n.has_tag_name((ns, "tableColumn"))).map(|n| n.attribute("name").unwrap()).collect();
-    assert_eq!(names, ["Column2", "Value"]);
+    assert_eq!(names, [inserted, "Value"]);
     assert_eq!(doc.root_element().attribute("ref"), Some("B2:C5"));
     let bytes = pkg.part(&part).unwrap();
     let sheet = sheet::document(bytes).unwrap();

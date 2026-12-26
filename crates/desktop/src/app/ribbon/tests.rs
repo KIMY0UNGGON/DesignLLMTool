@@ -405,7 +405,7 @@ fn the_cell_commands_are_enabled_in_the_first_frame_after_a_sheet_rename() {
 }
 
 /// Every ribbon tab. `Tab::id` matches each variant, so a new variant is listed here by hand when it is added.
-const EVERY_TAB: [Tab; 12] = [Tab::Home, Tab::Insert, Tab::Design, Tab::PageLayout, Tab::References, Tab::Formulas, Tab::Data, Tab::Review, Tab::View, Tab::TableDesign, Tab::PivotAnalyze, Tab::PivotDesign];
+const EVERY_TAB: [Tab; 13] = [Tab::Home, Tab::Insert, Tab::Design, Tab::PageLayout, Tab::References, Tab::Formulas, Tab::Data, Tab::Review, Tab::View, Tab::WordTable, Tab::TableDesign, Tab::PivotAnalyze, Tab::PivotDesign];
 
 #[test]
 fn every_ribbon_tab_id_is_in_the_nav_ribbon_tab_schema() {

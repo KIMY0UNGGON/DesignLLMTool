@@ -194,8 +194,7 @@ impl<'a> Model<'a> {
             } => ParsedDefinedName::LambdaDefinition(parameters, *lambda_body),
             // A reference to a sheet that does not exist, or a formula that does
             // not parse, is invalid as a whole.
-            Node::ErrorKind(_)
-            | Node::ParseErrorKind { .. }
+            Node::ParseErrorKind { .. }
             | Node::WrongReferenceKind { .. }
             | Node::WrongRangeKind { .. } => ParsedDefinedName::InvalidDefinedNameFormula,
             // An expression, a constant or a relative reference. The names in it

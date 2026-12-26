@@ -172,31 +172,94 @@ impl<'a> Model<'a> {
     }
 }
 
-/// Old style binary search over an already materialized vector of values.
-/// Returns the index of the matching element or the largest element smaller
-/// than `target`. Returns `-2` if `target` is smaller than every element.
-pub(crate) fn binary_search_on_array(target: &CalcResult, array: &[CalcResult]) -> i32 {
-    // We apply binary search leftmost for value in the array
-    let mut l = 0;
-    let mut r = array.len();
-    while l < r {
-        let m = (l + r) / 2;
-        match compare_values(&array[m], target) {
-            -1 => {
-                l = m + 1;
+pub(super) fn same_kind(a: &CalcResult, b: &CalcResult) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+}
+
+// Punctuation sorts before digits and letters in an approximate text search.
+// Wildcards are literal here, including "~".
+fn lookup_cmp(value: &CalcResult, target: &CalcResult) -> i32 {
+    if let (CalcResult::String(a), CalcResult::String(b)) = (value, target) {
+        let key = |ch: char| (!ch.is_ascii_punctuation(), ch);
+        return a
+            .to_uppercase()
+            .chars()
+            .map(key)
+            .cmp(b.to_uppercase().chars().map(key)) as i32;
+    }
+    compare_values(value, target)
+}
+
+// Retain original offsets while searching only comparable entries. Descending
+// MATCH stops at the first tie. Ascending searches take the last equal item.
+pub(super) fn approximate_index(
+    target: &CalcResult,
+    array: &[CalcResult],
+    descending: bool,
+) -> Option<usize> {
+    let offsets: Vec<_> = array
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| same_kind(v, target).then_some(i))
+        .collect();
+    let cmp = |i: usize| lookup_cmp(&array[offsets[i]], target);
+    if descending {
+        let mut found = None;
+        for (i, &offset) in offsets.iter().enumerate() {
+            let order = cmp(i);
+            if order < 0 {
+                break;
             }
-            1 => {
-                r = m;
+            found = Some(offset);
+            if order == 0 {
+                break;
             }
+        }
+        return found;
+    }
+    let (mut lo, mut hi) = (0, offsets.len());
+    while lo < hi {
+        let mut mid = lo + (hi - lo - 1) / 2;
+        match cmp(mid) {
+            -1 => lo = mid + 1,
+            1 => hi = mid,
             _ => {
-                return m as i32;
+                while mid + 1 < hi && cmp(mid + 1) == 0 {
+                    mid += 1;
+                }
+                return Some(offsets[mid]);
             }
         }
     }
-    // If target is less than the minimum return #N/A
-    if l == 0 {
-        return -2;
+    lo.checked_sub(1).map(|i| offsets[i])
+}
+
+pub(super) fn typed_binary_index(
+    target: &CalcResult,
+    array: &[CalcResult],
+    ascending: bool,
+    larger: bool,
+) -> Option<i32> {
+    if array.is_empty() {
+        return None;
     }
-    // Now l points to the leftmost element
-    (l - 1) as i32
+    let search = |values: &[CalcResult]| match (ascending, larger) {
+        (true, true) => binary_search_or_greater(target, values),
+        (true, false) => binary_search_or_smaller(target, values),
+        (false, true) => binary_search_descending_or_greater(target, values),
+        (false, false) => binary_search_descending_or_smaller(target, values),
+    };
+    if array.iter().all(|v| same_kind(v, target)) {
+        return search(array);
+    }
+    let (offsets, values): (Vec<_>, Vec<_>) = array
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| same_kind(v, target))
+        .map(|(i, v)| (i as i32, v.clone()))
+        .unzip();
+    if values.is_empty() {
+        return None;
+    }
+    search(&values).map(|i| offsets[i as usize])
 }

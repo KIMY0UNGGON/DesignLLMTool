@@ -189,3 +189,140 @@ fn a_series_turned_into_a_line_makes_a_combination_chart_that_survives_a_save() 
     let refused = edit(&inserted, &assets, &object, OfficeEdit::EditChart { index: before as u32, spec });
     assert!(refused.is_err(), "a pie does not combine with columns");
 }
+
+#[test]
+fn a_scatter_changed_to_a_line_keeps_its_x_values_as_categories() {
+    // Excel (measured 2026-12-13): a scatter of Data!B1:D7 changed to a line reads its categories from the x range, and both
+    // series keep that range as their categories. A line that names its categories keeps them.
+    let assets = Assets::default();
+    let original = open_bytes(FIXTURE, &assets);
+    let (sheet, object) = data_object(&original);
+    let index = sheets(&original).unwrap()[sheet].drawings.len();
+    let made = edit(&original, &assets, &object, OfficeEdit::InsertChart { data: "A1:C5".into(), place: "E40:M56".into(), chart_type: WorkbookChartType::Scatter }).unwrap();
+    let mut spec = spec_at(&made, sheet, index);
+    let x = spec.series[0].x_values.clone().expect("a scatter series has x values");
+    spec.chart_type = WorkbookChartType::Line;
+    spec.categories = None;
+    let changed = edit(&made, &assets, &object, OfficeEdit::EditChart { index: index as u32, spec: spec.clone() }).unwrap();
+    let back = spec_at(&changed, sheet, index);
+    assert_eq!(back.chart_type, WorkbookChartType::Line);
+    assert_eq!(back.categories.as_deref(), Some(x.as_str()));
+    spec.categories = Some("Data!$A$2:$A$3".into());
+    let named = edit(&made, &assets, &object, OfficeEdit::EditChart { index: index as u32, spec }).unwrap();
+    assert_eq!(spec_at(&named, sheet, index).categories.as_deref(), Some("Data!$A$2:$A$3"));
+}
+
+#[test]
+fn a_pie_whose_range_grows_keeps_a_series_for_each_column() {
+    // Excel (measured 2026-12-13): a pie of Data!B1:B7 whose range is widened to A1:C7 saves two series, and the pie draws
+    // the first only. The insert of a pie keeps one series.
+    let assets = Assets::default();
+    let original = open_bytes(FIXTURE, &assets);
+    let (sheet, object) = data_object(&original);
+    let index = sheets(&original).unwrap()[sheet].drawings.len();
+    let made = edit(&original, &assets, &object, OfficeEdit::InsertChart { data: "A1:B5".into(), place: "E40:M56".into(), chart_type: WorkbookChartType::Pie }).unwrap();
+    assert_eq!(spec_at(&made, sheet, index).series.len(), 1);
+    let widened = edit(&made, &assets, &object, OfficeEdit::SetChartData { index: index as u32, data: "A1:C5".into() }).unwrap();
+    let (reopened, _) = reopen(&widened, &assets);
+    let back = spec_at(&reopened, sheet, index);
+    assert_eq!(back.chart_type, WorkbookChartType::Pie);
+    assert_eq!(back.series.len(), 2);
+    assert_eq!(back.series[1].values, "Data!$C$2:$C$5");
+}
+
+#[test]
+fn a_series_a_widened_range_adds_takes_the_type_of_the_last_plot_group() {
+    // Excel (measured 2026-12-13): columns B (bar), C (line) widened to A1:D7 give D a line. With B and D bars and C a line,
+    // widened to A1:E7, E is a line: the last plot group decides, not the last series.
+    let assets = Assets::default();
+    let original = open_bytes(FIXTURE, &assets);
+    let (sheet, object) = data_object(&original);
+    let index = sheets(&original).unwrap()[sheet].drawings.len();
+    let made = edit(&original, &assets, &object, OfficeEdit::InsertChart { data: "A1:C5".into(), place: "E40:M56".into(), chart_type: WorkbookChartType::ColumnClustered }).unwrap();
+    let mut spec = spec_at(&made, sheet, index);
+    spec.series[1].chart_type = Some(WorkbookChartType::Line);
+    let combined = edit(&made, &assets, &object, OfficeEdit::EditChart { index: index as u32, spec }).unwrap();
+    let widened = edit(&combined, &assets, &object, OfficeEdit::SetChartData { index: index as u32, data: "A1:D5".into() }).unwrap();
+    let (reopened, _) = reopen(&widened, &assets);
+    let back = spec_at(&reopened, sheet, index);
+    assert_eq!(back.series.len(), 3);
+    assert_eq!(back.series[1].chart_type, Some(WorkbookChartType::Line));
+    assert_eq!(back.series[2].chart_type, Some(WorkbookChartType::Line), "D takes the line of the last group");
+}
+
+#[test]
+fn a_widened_range_after_bars_then_a_line_gives_the_new_series_the_line() {
+    let assets = Assets::default();
+    let original = open_bytes(FIXTURE, &assets);
+    let (sheet, object) = data_object(&original);
+    let index = sheets(&original).unwrap()[sheet].drawings.len();
+    let made = edit(&original, &assets, &object, OfficeEdit::InsertChart { data: "A1:D5".into(), place: "E40:M56".into(), chart_type: WorkbookChartType::ColumnClustered }).unwrap();
+    let mut spec = spec_at(&made, sheet, index);
+    assert_eq!(spec.series.len(), 3, "three value columns");
+    spec.series[1].chart_type = Some(WorkbookChartType::Line);
+    let combined = edit(&made, &assets, &object, OfficeEdit::EditChart { index: index as u32, spec }).unwrap();
+    let widened = edit(&combined, &assets, &object, OfficeEdit::SetChartData { index: index as u32, data: "A1:E5".into() }).unwrap();
+    let (reopened, _) = reopen(&widened, &assets);
+    let back = spec_at(&reopened, sheet, index);
+    assert_eq!(back.series.len(), 4);
+    assert_eq!(back.series[2].chart_type, None, "the added bar column keeps the bar type");
+    assert_eq!(back.series[3].chart_type, Some(WorkbookChartType::Line), "E takes the line of the last group");
+}
+
+#[test]
+fn an_edit_of_title_or_type_keeps_the_manual_value_axis_settings() {
+    // Excel (measured 2026-12-13): a title change, a change to a line and an added series keep the value axis's minimum, maximum,
+    // major unit and number format. The product's edit used to write the axis back to automatic.
+    let assets = Assets::default();
+    let original = open_bytes(FIXTURE, &assets);
+    let (sheet, object) = data_object(&original);
+    let index = sheets(&original).unwrap()[sheet].drawings.len();
+    let made = edit(&original, &assets, &object, OfficeEdit::InsertChart { data: "A1:B4".into(), place: "E40:M56".into(), chart_type: WorkbookChartType::ColumnClustered }).unwrap();
+    let WorkbookDrawingKind::Chart { part, .. } = &sheets(&made).unwrap()[sheet].drawings[index].kind else { panic!("chart") };
+    let (_, mut package) = reopen(&made, &assets);
+    let chart = std::str::from_utf8(package.part(part).unwrap()).unwrap();
+    let (before, rest) = chart.split_once("<c:valAx>").unwrap();
+    let (axis, after) = rest.split_once("</c:valAx>").unwrap();
+    let custom = axis.replace("</c:scaling>", r#"<c:max val="100"/><c:min val="10"/></c:scaling>"#)
+        .replace(r#"formatCode="General" sourceLinked="1""#, r#"formatCode="0.00" sourceLinked="0""#);
+    let custom = format!(r#"<c:valAx>{custom}<c:majorUnit val="10"/></c:valAx>"#);
+    package.set_part(part, format!("{before}{custom}{after}").into_bytes()).unwrap();
+    let book = open_bytes(&package.encode().unwrap(), &assets);
+    let mut spec = spec_at(&book, sheet, index);
+    spec.title = Some("Renamed".into());
+    let titled = edit(&book, &assets, &object, OfficeEdit::EditChart { index: index as u32, spec: spec.clone() }).unwrap();
+    spec.chart_type = WorkbookChartType::Line;
+    let lined = edit(&titled, &assets, &object, OfficeEdit::EditChart { index: index as u32, spec }).unwrap();
+    for changed in [&titled, &lined] {
+        let (_, saved) = reopen(changed, &assets);
+        let xml = std::str::from_utf8(saved.part(part).unwrap()).unwrap();
+        let value_axis = &xml[xml.find("<c:valAx>").unwrap()..];
+        assert!(value_axis.contains(r#"<c:max val="100"/><c:min val="10"/>"#), "the maximum and minimum stay");
+        assert!(value_axis.contains(r#"<c:majorUnit val="10"/>"#), "the major unit stays");
+        assert!(value_axis.contains(r#"formatCode="0.00" sourceLinked="0""#), "the number format stays");
+    }
+}
+
+#[test]
+fn inserted_charts_use_excels_textless_title_and_bottom_legend() {
+    use WorkbookChartType::*;
+    let assets = Assets::default();
+    let original = open_bytes(FIXTURE, &assets);
+    let (sheet, object) = data_object(&original);
+    let index = sheets(&original).unwrap()[sheet].drawings.len();
+    for chart_type in [ColumnClustered, BarClustered, Line, Pie, Scatter, Area] {
+        let made = edit(&original, &assets, &object, OfficeEdit::InsertChart {
+            data: "A1:C7".into(), place: "A10:G28".into(), chart_type,
+        }).unwrap();
+        let (again, package) = reopen(&made, &assets);
+        let WorkbookDrawingKind::Chart { part, .. } = &sheets(&again).unwrap()[sheet].drawings[index].kind else { panic!("chart") };
+        let bytes = package.part(part).unwrap();
+        let xml = std::str::from_utf8(bytes).unwrap();
+        let title = xml.split_once("<c:title>").unwrap().1.split_once("</c:title>").unwrap().0;
+        assert!(!title.contains("<c:tx>"));
+        assert!(title.contains(r#"lang="ko-KR""#) && xml.contains(r#"<c:autoTitleDeleted val="0"/>"#));
+        let chart = designllm_drawingml_chart::parse(bytes, None).unwrap();
+        assert_eq!(chart.legend.unwrap().0, "b");
+        assert_eq!(chart.title.unwrap().0, if chart_type == Pie { chart.series[0].name.as_str() } else { "차트 제목" });
+    }
+}

@@ -11,6 +11,7 @@
 //!   properties, whichever side was chosen.
 //! - 음영 on whole paragraphs: `w:pPr/w:shd w:val="clear" w:color="auto" w:fill="RRGGBB"`; on characters the same `w:shd` in
 //!   the run properties.
+//! - On table cells (their ids in `paragraph_ids`): `w:tcPr/w:tcBorders` and `w:tcPr/w:shd` (`table_structure/cell_format.rs`).
 //! - 링크: `w:hyperlink r:id w:history="1"` (and `w:tooltip` for a ScreenTip) around the runs, an external hyperlink
 //!   relationship, and the character style "Hyperlink" on each run.
 
@@ -26,6 +27,7 @@ use crate::ops;
 use crate::props;
 use crate::review::{refuse_marker_text, replace_text_marks, RANGE_END, RANGE_START};
 use crate::styles::StyleTable;
+use crate::table_structure::cell_format;
 use crate::tree::{self as tree, is_w, Tree, NS_W};
 use crate::write;
 
@@ -78,6 +80,10 @@ pub(crate) fn apply(
                     let mut seen = std::collections::BTreeSet::new();
                     if paragraph_ids.iter().any(|id| !seen.insert(id)) {
                         return Err(DltError::invalid("set_borders_shading names a paragraph twice"));
+                    }
+                    if cell_format::names_a_cell(artifact, paragraph_ids)? {
+                        let format = cell_format::CellFormat { ids: paragraph_ids, borders: edit.borders.as_deref(), mode: edit.mode, shading: edit.shading.clone() };
+                        return cell_format::format_cells(engine, artifact, original, &format, context);
                     }
                     let marks = paragraph_ids
                         .iter()

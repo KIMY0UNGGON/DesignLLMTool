@@ -3,7 +3,7 @@ use regex_lite as regex;
 
 use crate::number_format::parse_finite_number;
 use crate::{
-    calc_result::CalcResult,
+    calc_result::{numbers_equal, CalcResult},
     expressions::token::{is_english_error_string, Error},
     formatter::format::parse_date,
     locale::Locale,
@@ -43,7 +43,7 @@ fn error_sort_rank(e: &Error) -> u8 {
 pub(crate) fn values_are_equal(left: &CalcResult, right: &CalcResult) -> bool {
     match (left, right) {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-            if (value2 - value1).abs() < f64::EPSILON {
+            if numbers_equal(*value1, *value2) {
                 return true;
             }
             false
@@ -70,7 +70,7 @@ pub(crate) fn compare_values(left: &CalcResult, right: &CalcResult) -> i32 {
         (CalcResult::Number(value1), CalcResult::Number(value2)) => {
             let value1 = to_excel_precision(*value1, 15);
             let value2 = to_excel_precision(*value2, 15);
-            if (value2 - value1).abs() < f64::EPSILON {
+            if numbers_equal(value1, value2) {
                 return 0;
             }
             if value1 < value2 {
@@ -280,15 +280,7 @@ fn result_is_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
 }
 
 fn result_is_not_equal_to_string(calc_result: &CalcResult, target: &str) -> bool {
-    match calc_result {
-        CalcResult::String(s) => {
-            if target != s.to_lowercase() {
-                return true;
-            }
-            false
-        }
-        _ => false,
-    }
+    !result_is_equal_to_string(calc_result, target)
 }
 
 fn result_is_less_than_string(calc_result: &CalcResult, target: &str) -> bool {
@@ -374,6 +366,7 @@ pub(crate) fn build_criteria<'a>(
     locale: &'a Locale,
 ) -> Box<dyn Fn(&CalcResult) -> bool + 'a> {
     match value {
+        CalcResult::String(s) if s == "=" => Box::new(|x| matches!(x, CalcResult::EmptyCell)),
         CalcResult::String(s) => {
             if let Some(v) = s.strip_prefix("<=") {
                 // TODO: I am not implementing <= ERROR or <= BOOLEAN

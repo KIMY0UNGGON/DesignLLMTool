@@ -150,8 +150,7 @@ fn test_fn_t_inv_2t_smoke() {
     assert_eq!(model._get_text("A3"), *"0");
 
     // NB: Excel returns -0.699812061 for T.INV.2T(1.5, 10)
-    // which seems inconsistent with its documented behavior
-    assert_eq!(model._get_text("A7"), *"#NUM!");
+    assert_eq!(model._get_text("A7"), *"-0.699812061");
 
     assert_eq!(model._get_text("A4"), *"#ERROR!");
     assert_eq!(model._get_text("A5"), *"#ERROR!");

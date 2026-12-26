@@ -1,15 +1,4 @@
 # Known differences of the crossed-condition Hangul replay (hangul_axes.rs). One key per line; see docs/office/hangul-axes.md.
-convert convert/hwpx-to-hwp/long refused
-convert convert/hwpx-to-hwp/merged refused
-convert convert/hwpx-to-hwp/table refused
-convert convert/hwpx-to-hwp/text refused
-hangul-read table/blockmerged/empty/merge/1023
-hangul-read table/blockmerged/filled/delete_cols/0
-hangul-read table/blockmerged/filled/merge/1023
-hangul-read table/plain/empty/merge/1023
-hangul-read table/plain/filled/merge/1023
-hangul-read table/vmerged/empty/merge/0122
-hangul-read table/vmerged/filled/merge/0122
 layout layout/A4/batang+times/1000/fixed18/long starts
 layout layout/A4/batang+times/1000/fixed18/short starts
 layout layout/A4/batang+times/1000/pct100/short starts
@@ -37,29 +26,24 @@ layout layout/A4/dotum/1000/pct160/long starts
 layout layout/A4/dotum/1000/pct160/short pages
 layout layout/A4/dotum/1000/pct160/short starts
 layout layout/A4/dotum/1200/pct160/long pages
-layout layout/B5/batang+times/1000/fixed18/long starts
-layout layout/B5/batang+times/1000/fixed18/short starts
-layout layout/B5/batang/1000/fixed18/short starts
-layout layout/B5/dotum/1000/fixed18/short starts
+layout layout/B5/batang+times/1000/pct160/long pages
+layout layout/B5/batang/1000/fixed18/long starts
+layout layout/B5/batang/1000/pct160/long pages
+layout layout/B5/dotum/1000/fixed18/long starts
+layout layout/B5/dotum/1000/pct160/long pages
 layout layout/feature/after10/batang/long starts
 layout layout/feature/after10/batang/short pages
 layout layout/feature/after10/batang/short starts
 layout layout/feature/after10/dotum/long starts
 layout layout/feature/after10/dotum/short pages
 layout layout/feature/after10/dotum/short starts
-layout layout/feature/columns2/batang/long pages
-layout layout/feature/columns2/batang/long starts
 layout layout/feature/columns2/batang/short pages
 layout layout/feature/columns2/batang/short starts
-layout layout/feature/columns2/dotum/long pages
-layout layout/feature/columns2/dotum/long starts
 layout layout/feature/columns2/dotum/short pages
 layout layout/feature/columns2/dotum/short starts
-layout layout/feature/footnotes/batang/long pages
 layout layout/feature/footnotes/batang/long starts
 layout layout/feature/footnotes/batang/short pages
 layout layout/feature/footnotes/batang/short starts
-layout layout/feature/footnotes/dotum/long pages
 layout layout/feature/footnotes/dotum/long starts
 layout layout/feature/footnotes/dotum/short pages
 layout layout/feature/footnotes/dotum/short starts
@@ -77,45 +61,7 @@ layout layout/feature/pagebreak/batang/short starts
 layout layout/feature/pagebreak/dotum/long pages
 layout layout/feature/pagebreak/dotum/short pages
 layout layout/feature/pagebreak/dotum/short starts
-layout layout/feature/table30/batang/long pages
-layout layout/feature/table30/batang/long starts
 layout layout/feature/table30/batang/short pages
 layout layout/feature/table30/batang/short starts
-layout layout/feature/table30/dotum/long pages
-layout layout/feature/table30/dotum/long starts
 layout layout/feature/table30/dotum/short pages
 layout layout/feature/table30/dotum/short starts
-table table/blockmerged/empty/merge/0012 refused
-table table/blockmerged/empty/merge/0022 refused
-table table/blockmerged/empty/merge/0122 refused
-table table/blockmerged/empty/merge/1023 spans
-table table/blockmerged/filled/delete_cols/0 spans
-table table/blockmerged/filled/delete_rows/0 refused
-table table/blockmerged/filled/insert_cols/1 spans
-table table/blockmerged/filled/insert_cols/3 spans
-table table/blockmerged/filled/insert_rows/1 spans
-table table/blockmerged/filled/insert_rows/3 spans
-table table/blockmerged/filled/merge/0012 refused
-table table/blockmerged/filled/merge/0022 refused
-table table/blockmerged/filled/merge/0122 refused
-table table/blockmerged/filled/merge/1023 spans
-table table/blockmerged/filled/text/22 refused
-table table/floating/filled/insert_rows/1 refused
-table table/floating/filled/merge/0012 refused
-table table/hmerged/empty/merge/0021 refused
-table table/hmerged/empty/merge/0122 refused
-table table/hmerged/empty/merge/1023 refused
-table table/hmerged/empty/merge/1122 refused
-table table/hmerged/filled/insert_rows/0 spans
-table table/hmerged/filled/merge/0021 refused
-table table/hmerged/filled/merge/0122 refused
-table table/hmerged/filled/merge/1023 refused
-table table/hmerged/filled/merge/1122 refused
-table table/plain/empty/merge/1023 spans
-table table/plain/filled/merge/1023 spans
-table table/vmerged/empty/merge/0012 refused
-table table/vmerged/empty/merge/0122 spans
-table table/vmerged/empty/merge/1023 refused
-table table/vmerged/filled/merge/0012 refused
-table table/vmerged/filled/merge/0122 spans
-table table/vmerged/filled/merge/1023 refused

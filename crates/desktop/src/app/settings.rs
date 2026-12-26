@@ -22,6 +22,7 @@ pub(super) struct GuiSettings {
     pub seen_store_backups: BTreeSet<String>,
     /// The UI language (`ko`, `en`); missing or unknown is Korean (`i18n::Language::from_code`).
     pub language: String,
+    pub theme: String,
     /// Per Figure artifact id: the output profile chosen for it and its PNG export DPI. They are the window's choices, not
     /// the document's, so they live here and come back when the Figure opens again.
     pub figure_outputs: BTreeMap<String, FigureOutput>,
@@ -42,6 +43,7 @@ pub(super) struct SettingsChanges {
     pub starred: BTreeSet<String>,
     pub runner: bool,
     pub language: bool,
+    pub theme: bool,
     /// Figures whose output profile this window chose, and those whose export DPI it chose: each field is merged on its own,
     /// so a DPI chosen in one window keeps the profile another window chose.
     pub figure_profiles: BTreeSet<String>,
@@ -229,6 +231,11 @@ impl DesktopApp {
         self.ai_model = settings.model.clone();
         self.home.workspace_info.seen_backups = settings.seen_store_backups;
         self.language = crate::i18n::Language::from_code(&settings.language);
+        self.theme_preference = match settings.theme.as_str() {
+            "system" => "system",
+            "dark" => "dark",
+            _ => "light",
+        };
         if !settings.error_indicator.is_empty() {
             super::workbook::error_check::load_indicator_setting(&settings.error_indicator);
         }
@@ -316,6 +323,7 @@ impl DesktopApp {
                 settings.model = self.ai_model.clone();
                 settings.effort = self.ai_effort.clone();
             }
+            if changes.theme { settings.theme = self.theme_preference.into(); }
             if changes.language {
                 settings.language = self.language.code().to_owned();
             }
@@ -373,6 +381,15 @@ impl DesktopApp {
         self.save_settings();
     }
 
+    pub(crate) fn apply_theme(&self, ctx: &eframe::egui::Context) {
+        use eframe::egui::ThemePreference;
+        ctx.set_theme(match self.theme_preference {
+            "system" => ThemePreference::System,
+            "dark" => ThemePreference::Dark,
+            _ => ThemePreference::Light,
+        });
+    }
+
     /// Switches the UI language: the next frame draws in it, and it is kept with the other settings.
     pub(crate) fn set_language(&mut self, language: crate::i18n::Language) {
         // The same language again is skipped only once it is written: a failed save is tried again.
@@ -402,6 +419,7 @@ mod tests {
             effort: "max".into(),
             seen_store_backups: ["backups/a.db".to_owned()].into_iter().collect(),
             language: "en".into(),
+            theme: "system".into(),
             figure_outputs: [("fig".to_owned(), FigureOutput { profile: Some("high_res_print".into()), dpi: 600 })].into_iter().collect(),
             dock_tabs: [("right.canvas".to_owned(), "activity".to_owned())].into_iter().collect(),
             error_indicator: "#FF0000".into(),

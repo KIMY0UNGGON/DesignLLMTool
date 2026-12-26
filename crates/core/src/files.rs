@@ -312,7 +312,7 @@ pub(crate) fn read_artifact_input(path: &Path, file: fs::File, kind: Option<Arti
         (Some(kind), _) => kind,
         (None, "xlsm") => ArtifactKind::Xlsm,
         (None, "xlsx") => ArtifactKind::Xlsx,
-        (None, "pptx") => ArtifactKind::Slides,
+        (None, "pptx" | "pptm") => ArtifactKind::Slides,
         (None, "docx") => ArtifactKind::Docx,
         (None, "hwpx") => ArtifactKind::Hwpx,
         (None, "hwp") => ArtifactKind::Hwp,
@@ -344,6 +344,7 @@ pub(crate) fn mime_for(path: &Path, bytes: &[u8]) -> String {
         "xlsm" => "application/vnd.ms-excel.sheet.macroEnabled.12",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "pptm" => "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "hwpx" => "application/hwp+zip",
         "hwp" => "application/x-hwp",
@@ -727,6 +728,11 @@ pub struct ExportResult {
     pub sha256: String, pub bytes: u64, pub mime: String, pub editability: Editability, pub diagnostics: Vec<Diagnostic>,
 }
 
+// Fingerprint the original arguments, including the exact spelling of the format, before encoding.
+fn export_key(req: &ExportFileRequest) -> DltResult<crate::receipts::RequestKey> {
+    key_for("artifact.export", &req.request_id, req)
+}
+
 /// Layout options of a workbook: `&F` is the artifact title; `&D` and `&T` are the local date and time at export,
 /// in Excel's format (`yyyy-MM-dd` and `h:mm AM/PM` under ko-KR). `images` are the drawing pictures of the sheets.
 pub(crate) fn workbook_layout_options(
@@ -829,8 +835,8 @@ fn local_clock() -> (i32, u32, u32, u32, u32) {
 /// Encodes a workbook artifact as PDF or PNG pages through the workbook layout (X5-E). Other requests go to the engine.
 pub(crate) fn export_encoded(engine: &dyn EngineAdapter, artifact: &Artifact, request: &ExportRequest, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
     if let ArtifactBody::Workbook(sheets) = &artifact.body {
-        let format = request.format.trim().to_ascii_lowercase();
-        if matches!(format.as_str(), "pdf" | "png") {
+        let format = request.format.as_str();
+        if matches!(format, "pdf" | "png") {
             let images = workbook_images(artifact, sheets, ctx.assets);
             let charts = workbook_chart_parts(artifact, sheets, ctx.assets);
             let laid_out = designllm_workbook_render::layout(sheets, ctx.renderer, &workbook_layout_options(&artifact.title, images, charts))?;
@@ -846,7 +852,7 @@ pub(crate) fn export_encoded(engine: &dyn EngineAdapter, artifact: &Artifact, re
                 }
             }
             let scene = designllm_workbook_render::select_pages(&laid_out, request.page_indices.as_deref());
-            let mut output = ctx.renderer.encode(&scene, &format, &request.profile, ctx.assets)?;
+            let mut output = ctx.renderer.encode(&scene, format, &request.profile, ctx.assets)?;
             output.diagnostics.extend(engine.validate(artifact, ctx));
             return Ok(output);
         }
@@ -952,10 +958,10 @@ impl Workspace {
         };
         let ext = artifact_native_extension(row.kind);
         let got = Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-        // An HWP document saved as .hwpx (or an HWPX document as .hwp) is converted by its engine, which checks the file.
-        let converts = matches!((row.kind, got.as_str()), (ArtifactKind::Hwp, "hwpx") | (ArtifactKind::Hwpx, "hwp"));
+        // An HWP/HWPX cross-format save or macro-enabled Slides .pptm save goes through the engine's checked export path.
+        let converts = matches!((row.kind, got.as_str()), (ArtifactKind::Hwp, "hwpx") | (ArtifactKind::Hwpx, "hwp") | (ArtifactKind::Slides, "pptm"));
         if ext == "designllm" {
-            if matches!(got.as_str(), "pptx" | "ppt" | "docx" | "doc" | "xlsx" | "xlsm" | "xls" | "hwpx" | "hwp" | "odt" | "odp" | "ods" | "rtf" | "pdf" | "svg" | "png" | "html" | "htm" | "zip" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "csv" | "tsv" | "txt" | "md" | "css" | "js" | "mp4" | "webm") {
+            if matches!(got.as_str(), "pptx" | "pptm" | "ppt" | "docx" | "doc" | "xlsx" | "xlsm" | "xls" | "hwpx" | "hwp" | "odt" | "odp" | "ods" | "rtf" | "pdf" | "svg" | "png" | "html" | "htm" | "zip" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "tif" | "tiff" | "csv" | "tsv" | "txt" | "md" | "css" | "js" | "mp4" | "webm") {
                 return Err(invalid(format!("a {:?} artifact is saved as .designllm; use artifact.export for supported output formats, not .{got} with artifact.save", row.kind)));
             }
         } else if got != ext && !converts {
@@ -1036,41 +1042,68 @@ impl Workspace {
         Ok(result)
     }
 
+    /// Read-only probe for the strict bridge. A mismatched ID or rejection is never proof of completion.
+    pub(crate) fn export_receipt(&self, req: ExportFileRequest) -> DltResult<Value> {
+        Ok(match store::find_receipt(&self.conn, &export_key(&req)?)? {
+            Some(Ok(result)) => result,
+            _ => Value::Null,
+        })
+    }
+
     /// artifact.export: other-format output. Refuses (EXPORT_LOSS_REQUIRED) when the output's
     /// editability is below the request or a blocking loss is not in allowed_losses.
-    pub(crate) fn export(&mut self, req: ExportFileRequest) -> DltResult<Value> {
-        if req.dry_run == Some(true) { return self.export_dry_run(req); }
-        let key = key_for("artifact.export", &req.request_id, &req)?;
-        if let Some(found) = store::find_receipt(&self.conn, &key)? { return found; }
+    pub(crate) fn export(&mut self, mut req: ExportFileRequest) -> DltResult<Value> {
+        let key = if req.dry_run == Some(true) {
+            None
+        } else {
+            let key = export_key(&req)?;
+            if let Some(found) = store::find_receipt(&self.conn, &key)? { return found; }
+            Some(key)
+        };
+        req.options.format = req.options.format.trim().to_ascii_lowercase();
         let o = &req.options;
-        let format = o.format.trim().to_ascii_lowercase();
+        let format = o.format.as_str();
         if format.is_empty() { return Err(invalid("format is empty")); }
         if o.profile.dpi == 0 || o.profile.dpi > 9_600 { return Err(invalid("profile.dpi must be 1..=9600")); }
         let (row, engine, artifact, _hash) = self.load_revision(&o.artifact_id, Some(o.expected_revision))?;
         let staging = self.staging();
         let renderer = self.renderer.clone();
         let ctx = EngineContext { assets: &staging, renderer: &*renderer };
-        check_node_export(&*engine, &artifact, &ctx, &format, o.node_ids.as_deref())?;
-        if o.node_ids.is_none() && matches!(format.as_str(), "png" | "svg") {
+        check_node_export(&*engine, &artifact, &ctx, format, o.node_ids.as_deref())?;
+        if o.node_ids.is_none() && matches!(format, "png" | "svg") {
             let pages = match &o.page_indices {
                 Some(p) => p.len(),
                 None => self.scene_for(&o.artifact_id, o.expected_revision)?.scene.pages.len(),
             };
             if pages != 1 { return Err(invalid(format!("{format} export writes exactly one page; pass page_indices with one entry ({pages} selected)"))); }
         }
-        let (target, refused) = check_target_or_pending(&self.conn, &self.root, &req.target_path, req.overwrite, req.expected_target_hash.as_deref(), &row.id, o.expected_revision, "", "export", self.agent_paths())?;
-        let earlier = match refused {
-            None => None,
-            Some((e, rows)) if rows.is_empty() => return Err(e),
-            Some((_, rows)) => Some(rows),
+        let mut dry_target = None;
+        let publication = if let Some(key) = key {
+            let (target, refused) = check_target_or_pending(&self.conn, &self.root, &req.target_path, req.overwrite, req.expected_target_hash.as_deref(), &row.id, o.expected_revision, "", "export", self.agent_paths())?;
+            let earlier = match refused {
+                None => None,
+                Some((e, rows)) if rows.is_empty() => return Err(e),
+                Some((_, rows)) => Some(rows),
+            };
+            Some((key, target, earlier))
+        } else {
+            if !req.target_path.trim().is_empty() {
+                dry_target = Some(check_target(&self.root, &req.target_path, req.overwrite, req.expected_target_hash.as_deref(), self.agent_paths())?.path.to_string_lossy().into_owned());
+            }
+            None
         };
         let out = export_encoded(&*engine, &artifact, o, &ctx)?;
-        let not_allowed: Vec<Diagnostic> = out.diagnostics.iter().filter(|d| d.blocking && !o.allowed_losses.iter().any(|a| a == &d.code)).cloned().collect();
-        if editability_rank(out.editability) < editability_rank(o.required_editability) || !not_allowed.is_empty() {
-            let mut losses = not_allowed;
-            if editability_rank(out.editability) < editability_rank(o.required_editability) {
-                losses.push(Diagnostic { code: "editability_below_required".into(), message: format!("output is {:?}, required {:?}", out.editability, o.required_editability), node_id: None, blocking: true, params: Default::default() });
-            }
+        let mut losses: Vec<Diagnostic> = out.diagnostics.iter().filter(|d| d.blocking && !o.allowed_losses.iter().any(|a| a == &d.code)).cloned().collect();
+        if editability_rank(out.editability) < editability_rank(o.required_editability) {
+            losses.push(Diagnostic { code: "editability_below_required".into(), message: format!("output is {:?}, required {:?}", out.editability, o.required_editability), node_id: None, blocking: true, params: Default::default() });
+        }
+        let Some((key, target, earlier)) = publication else {
+            return to_value(&ExportDryRun {
+                dry_run: true, artifact_id: row.id, revision: o.expected_revision, format: req.options.format, mime: out.mime, bytes: out.bytes.len() as u64,
+                editability: out.editability, losses, diagnostics: out.diagnostics, target_path: dry_target,
+            });
+        };
+        if !losses.is_empty() {
             return Err(err(ErrorCode::ExportLossRequired, "export would lose required editability or content; nothing was written").diags(losses));
         }
         let hash = match earlier {
@@ -1089,7 +1122,7 @@ impl Workspace {
             }
         };
         let result = ExportResult {
-            request_id: key.request_id.clone(), artifact_id: row.id.clone(), revision: o.expected_revision, format, target_path: target.path.to_string_lossy().into_owned(),
+            request_id: key.request_id.clone(), artifact_id: row.id.clone(), revision: o.expected_revision, format: o.format.clone(), target_path: target.path.to_string_lossy().into_owned(),
             sha256: hash, bytes: out.bytes.len() as u64, mime: out.mime.clone(), editability: out.editability, diagnostics: out.diagnostics.clone(),
         };
         let value = to_value(&result)?;
@@ -1100,38 +1133,5 @@ impl Workspace {
         fire(&self.hook, FaultPoint::TxnBeforeCommit)?;
         tx.commit().map_err(sql)?;
         Ok(value)
-    }
-
-    /// artifact.export with dry_run: the same checks and the same encode, then the losses a real
-    /// export would refuse for. No file, receipt, temp registration or event; request_id is not used.
-    fn export_dry_run(&mut self, req: ExportFileRequest) -> DltResult<Value> {
-        let o = &req.options;
-        let format = o.format.trim().to_ascii_lowercase();
-        if format.is_empty() { return Err(invalid("format is empty")); }
-        if o.profile.dpi == 0 || o.profile.dpi > 9_600 { return Err(invalid("profile.dpi must be 1..=9600")); }
-        let (row, engine, artifact, _hash) = self.load_revision(&o.artifact_id, Some(o.expected_revision))?;
-        let staging = self.staging();
-        let renderer = self.renderer.clone();
-        let ctx = EngineContext { assets: &staging, renderer: &*renderer };
-        check_node_export(&*engine, &artifact, &ctx, &format, o.node_ids.as_deref())?;
-        if o.node_ids.is_none() && matches!(format.as_str(), "png" | "svg") {
-            let pages = match &o.page_indices {
-                Some(p) => p.len(),
-                None => self.scene_for(&o.artifact_id, o.expected_revision)?.scene.pages.len(),
-            };
-            if pages != 1 { return Err(invalid(format!("{format} export writes exactly one page; pass page_indices with one entry ({pages} selected)"))); }
-        }
-        let target_path = if req.target_path.trim().is_empty() { None } else {
-            Some(check_target(&self.root, &req.target_path, req.overwrite, req.expected_target_hash.as_deref(), self.agent_paths())?.path.to_string_lossy().into_owned())
-        };
-        let out = export_encoded(&*engine, &artifact, o, &ctx)?;
-        let mut losses: Vec<Diagnostic> = out.diagnostics.iter().filter(|d| d.blocking && !o.allowed_losses.iter().any(|a| a == &d.code)).cloned().collect();
-        if editability_rank(out.editability) < editability_rank(o.required_editability) {
-            losses.push(Diagnostic { code: "editability_below_required".into(), message: format!("output is {:?}, required {:?}", out.editability, o.required_editability), node_id: None, blocking: true, params: Default::default() });
-        }
-        to_value(&ExportDryRun {
-            dry_run: true, artifact_id: row.id, revision: o.expected_revision, format, mime: out.mime, bytes: out.bytes.len() as u64,
-            editability: out.editability, losses, diagnostics: out.diagnostics, target_path,
-        })
     }
 }

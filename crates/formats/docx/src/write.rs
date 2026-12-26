@@ -38,6 +38,7 @@ pub const REL_COMMENTS: &str = "http://schemas.openxmlformats.org/officeDocument
 /// The relationship types of the comment parts that Word writes beside `comments.xml`.
 pub(crate) const REL_COMMENTS_EXTENDED: &str = "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
 pub(crate) const REL_COMMENTS_IDS: &str = "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds";
+pub(crate) const REL_COMMENTS_EXTENSIBLE: &str = "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible";
 const REL_HYPERLINK: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink";
 /// Content type of `word/numbering.xml`.
 pub(crate) const CT_NUMBERING: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
@@ -87,16 +88,18 @@ fn encode_error(message: impl Into<String>) -> DltError {
     DltError::new(ErrorCode::Internal, message.into())
 }
 
-/// A marker that a save takes out of a paragraph that stays: the paragraph's model id, the marker's qualified name, and its
-/// occurrence among the protected children of that qualified name. The preservation manifest names markers this way.
-pub type RemovedMarker = (Id, String, u32);
+/// Remaining original regions after marker removals, for all parts of the same source paragraph.
+pub struct RemovedMarker {
+    owners: Vec<Id>,
+    kept: Vec<OpaqueRegion>,
+}
 
 /// Result of a native encode: the package bytes, and the original parts the encode dropped because nothing
 /// references them after the change (the media of pictures that the change replaced or removed).
 pub struct Encoded {
     pub bytes: Vec<u8>,
     pub released_parts: Vec<String>,
-    /// The markers that the save takes out of paragraphs that stay.
+    /// Replacement regions for paragraphs where the save removes markers.
     pub removed_markers: Vec<RemovedMarker>,
 }
 
@@ -223,6 +226,7 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
     write_created_lists(&mut package, &state.records, &doc_part)?;
     crate::footnote::drop_dereferenced(&mut package, &doc_part, &doc_bytes)?;
     crate::footnote::write(&mut package, &doc_part, &new_notes)?;
+    crate::footnote::mark_deleted(&mut package, &doc_part, &doc_bytes)?;
     let released_parts = drop_unused_parts(&mut package, dropped_parts)?;
     Ok(Encoded { bytes: package.encode()?, released_parts, removed_markers: plan.anchors })
 }
@@ -307,22 +311,24 @@ fn owner_paths(records: &Records) -> BTreeSet<Vec<usize>> {
         .collect()
 }
 
-/// A paragraph with an original path: its model id, and the child indices of its markers that the model holds. A marker
+/// A paragraph with an original path: its model ids, and the child indices of its markers that the model holds. A marker
 /// is held as the `lead` of a run, or as the `tail` of the paragraph.
+#[derive(Default)]
 struct ParaSlots {
-    id: Id,
+    ids: Vec<Id>,
     held: BTreeSet<usize>,
     tail: BTreeSet<usize>,
 }
 
 /// The paragraphs of `document` that have an original path, by that path.
 fn paragraph_slots(document: &FlowDocument, records: &Records) -> BTreeMap<Vec<usize>, ParaSlots> {
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<Vec<usize>, ParaSlots> = BTreeMap::new();
     designllm_flow::tree::for_each_paragraph(document, |p| {
         let rec = records.get(&p.id);
         let (Some(path), Some(Rec::Paragraph { tail, .. })) = (model::element_path(rec), rec) else { return };
         // The parts of a paragraph that Enter split (393) share its element's slots; the first part names them.
-        let slots = out.entry(path.clone()).or_insert_with(|| ParaSlots { id: p.id.clone(), held: BTreeSet::new(), tail: BTreeSet::new() });
+        let slots = out.entry(path.clone()).or_default();
+        slots.ids.push(p.id.clone());
         slots.tail.extend(tail.iter().copied());
         slots.held.extend(tail.iter().copied());
         for run in &p.runs {
@@ -493,7 +499,7 @@ struct MarkerPlan {
     restored_lead: BTreeMap<Vec<usize>, Vec<usize>>,
     /// Per paragraph path: the markers that are written back after the last run.
     restored_tail: BTreeMap<Vec<usize>, Vec<usize>>,
-    /// The markers that the save takes out of paragraphs that stay.
+    /// Replacement regions for paragraphs where the save removes markers.
     anchors: Vec<RemovedMarker>,
 }
 
@@ -666,8 +672,9 @@ fn plan_markers(doc_bytes: &[u8], package: &Package, doc_part: &str, original: &
             removed_slots.push(slot);
         }
     }
+    let mut gone: BTreeMap<Vec<usize>, BTreeSet<usize>> = BTreeMap::new();
     for (owner, index) in removed_slots {
-        let (Some(now), Some(then)) = (after.get(&owner), before.get(&owner)) else {
+        let (Some(_), Some(then)) = (after.get(&owner), before.get(&owner)) else {
             return Err(encode_error("a removed marker has no paragraph"));
         };
         let paragraph = tree::node_at(tree.root(), &owner).ok_or_else(|| encode_error("a removed marker has no element"))?;
@@ -676,13 +683,33 @@ fn plan_markers(doc_bytes: &[u8], package: &Package, doc_part: &str, original: &
         // Markers of the same bytes are told apart by their order, as the parser numbers the atoms.
         let digest = sha256(tree.raw(&tree.span(child)));
         let earlier = children[..index].iter().filter(|c| sha256(tree.raw(&tree.span(**c))) == digest).count();
-        let atoms = original.atoms.get(&then.id).map(Vec::as_slice).unwrap_or_default();
-        let atom = atoms
+        let atoms = original.atoms.get(&then.ids[0]).map(Vec::as_slice).unwrap_or_default();
+        let (position, _) = atoms
             .iter()
-            .filter(|atom| atom.sha == digest)
+            .enumerate()
+            .filter(|(_, atom)| atom.sha == digest)
             .nth(earlier)
             .ok_or_else(|| encode_error("a removed marker has no atom record"))?;
-        plan.anchors.push((now.id.clone(), atom.qname.clone(), atom.occ));
+        gone.entry(owner).or_default().insert(position);
+    }
+    // The save reports cumulative removals. Always number survivors from the original, never from a prior edit's manifest.
+    for (path, removed) in gone {
+        let owners = &after[&path].ids;
+        let mut counts = BTreeMap::new();
+        let mut kept = Vec::new();
+        for (index, atom) in original.atoms[&before[&path].ids[0]].iter().enumerate() {
+            if removed.contains(&index) {
+                continue;
+            }
+            let occ = counts.entry(&atom.qname).or_insert(0u32);
+            kept.push(OpaqueRegion {
+                part: doc_part.to_string(),
+                anchor: format!("{}#{}[{occ}]", owners[0], atom.qname),
+                sha256: atom.sha.clone(),
+            });
+            *occ += 1;
+        }
+        plan.anchors.push(RemovedMarker { owners: owners.clone(), kept });
     }
     plan.comments = comments;
     Ok(plan)
@@ -811,28 +838,13 @@ fn relink_parent(raw: &[u8], old: &str, new: Option<String>) -> Vec<u8> {
     }
 }
 
-/// Brings the preservation manifest of the document part in line with a save. `removed` holds the markers that the save
-/// takes out of paragraphs that stay, as (model id, qualified name, occurrence). Their regions leave the manifest, and so do
-/// the regions of owners that the model no longer has. The occurrences after a removed one in the same paragraph move up,
-/// so that each region names the marker it covers in the written document.
+/// Replace the regions of affected paragraphs once. Split paragraphs are re-anchored to their parts below.
 pub fn settle_removed_markers(manifest: &mut PreservationManifest, doc_part: &str, removed: &[RemovedMarker], owners: &BTreeSet<Id>) {
-    let gone: BTreeSet<(String, String, u32)> = removed.iter().cloned().collect();
-    let mut kept: Vec<OpaqueRegion> = Vec::new();
-    for mut region in std::mem::take(&mut manifest.opaque_regions) {
-        let Some((owner, qname, occ)) = parse_anchor(&region.anchor).filter(|_| region.part == doc_part) else {
-            kept.push(region);
-            continue;
-        };
-        if !owners.contains(&owner) || gone.contains(&(owner.clone(), qname.clone(), occ)) {
-            continue;
-        }
-        let earlier = gone.iter().filter(|(o, q, g)| *o == owner && *q == qname && *g < occ).count() as u32;
-        if earlier > 0 {
-            region.anchor = format!("{owner}#{qname}[{}]", occ - earlier);
-        }
-        kept.push(region);
-    }
-    manifest.opaque_regions = kept;
+    let reset: BTreeSet<_> = removed.iter().flat_map(|r| &r.owners).collect();
+    manifest.opaque_regions.retain(|region| {
+        region.part != doc_part || parse_anchor(&region.anchor).is_none_or(|(owner, _, _)| owners.contains(&owner) && !reset.contains(&owner))
+    });
+    manifest.opaque_regions.extend(removed.iter().flat_map(|r| r.kept.iter().cloned()));
 }
 
 /// Brings the preservation regions of paragraphs that Enter split (393) in line with the written document `written`. A region
@@ -2067,7 +2079,7 @@ impl<'a> Writer<'a> {
                     Piece::Within { origin, source, deleted, bytes }
                 }
                 (Some(Revision::Deleted { date, .. }), None) => Piece::Deleted { date: date.clone(), bytes },
-                (Some(Revision::Inserted { .. }), None) => Piece::Plain(self.wrap_revision(bytes, record.revision.as_ref())),
+                (Some(Revision::Inserted { .. }), None) => Piece::Inserted(self.wrap_revision(bytes, record.revision.as_ref())),
                 // An empty run inside a field deleted whole as a tracked change (Word writes one in a field's code) goes in the
                 // deletion (414b).
                 (None, None) if run.text.is_empty() && record.from.is_none() && record.origin.is_some_and(|index| rec.tracked_deleted.contains_key(&index)) => {
@@ -2087,7 +2099,14 @@ impl<'a> Writer<'a> {
         for &index in &tail {
             pieces.push(self.marker_piece(&children, index, rec)?);
         }
-        let pieces = self.link_groups(pieces, &children, rec.path.as_deref())?;
+        let mut pieces = self.link_groups(pieces, &children, rec.path.as_deref())?;
+        // Word shows the old result before its replacement when a field or text beside a deletion fills the paragraph.
+        if let [Piece::Inserted(_), rest @ ..] = pieces.as_slice() {
+            let standalone = !rec.tracked_deleted.is_empty() || children.iter().any(|n| is_w(*n, "fldSimple") || is_w(*n, "del"));
+            if standalone && rest.iter().all(|piece| matches!(piece, Piece::Deleted { .. } | Piece::KeptDeletion(_))) {
+                pieces.rotate_left(1);
+            }
+        }
         let mut used_ids = self.used_revision_ids.borrow_mut();
         parts.extend(self.deletion_parts(pieces, &mut used_ids)?);
         drop(used_ids);
@@ -2255,18 +2274,32 @@ impl<'a> Writer<'a> {
             let whole = dates.len() == 1 && group.iter().all(|piece| matches!(piece, Piece::Linked { deleted: Some(_), .. }));
             let inserted_dates: BTreeSet<&String> = group.iter().filter_map(|piece| if let Piece::Linked { inserted, .. } = piece { inserted.as_ref() } else { None }).collect();
             let inserted_whole = inserted_dates.len() == 1 && group.iter().all(|piece| matches!(piece, Piece::Linked { inserted: Some(_), .. }));
-            if whole || inserted_whole {
-                let date = dates.into_iter().chain(inserted_dates).next().cloned().unwrap_or_default();
+            // Replacing a standalone link leaves two HYPERLINK fields until Word resolves the revisions (414).
+            let replaced = out.is_empty() && rest.peek().is_none() && dates.len() == 1 && dates == inserted_dates
+                && matches!(&group[0], Piece::Linked { inserted: Some(_), .. })
+                && group[1..].iter().all(|piece| matches!(piece, Piece::Linked { deleted: Some(_), .. }));
+            let code = if whole || inserted_whole || replaced {
                 let link = match &from {
                     Some(path) => tree::node_at(self.tree.root(), path).and_then(|element| elements(element).get(origin).copied()),
                     None => children.get(origin).copied(),
                 }
                 .ok_or_else(|| encode_error("link index is out of range"))?;
-                let runs: Vec<Vec<u8>> = group.into_iter().map(|piece| piece.bytes().to_vec()).collect();
-                if whole {
-                    out.extend(self.deleted_link_field(link, runs, &date)?);
-                } else {
-                    out.push(Piece::Plain(self.inserted_link_field(link, runs, &date)?));
+                // A replacement can keep the original wrapper if a field cannot carry all its attributes.
+                let code = self.hyperlink_code(link);
+                if replaced { code.ok() } else { Some(code?) }
+            } else {
+                None
+            };
+            if let Some(code) = code {
+                let date = dates.into_iter().chain(inserted_dates).next().cloned().unwrap_or_default();
+                let end = self.field_end(group.last().ok_or_else(|| encode_error("a link has no run"))?.bytes())?;
+                let mut runs: Vec<Vec<u8>> = group.into_iter().map(|piece| piece.bytes().to_vec()).collect();
+                let deleted = if replaced { runs.split_off(1) } else if whole { std::mem::take(&mut runs) } else { Vec::new() };
+                if !deleted.is_empty() {
+                    out.extend(self.deleted_link_field(&code, deleted, &end, &date)?);
+                }
+                if !runs.is_empty() {
+                    out.push(Piece::Plain(self.inserted_link_field(&code, runs, &end, &date)?));
                 }
                 continue;
             }
@@ -2312,11 +2345,15 @@ impl<'a> Writer<'a> {
     /// a deleted run of that deletion (`w:instrText` as `w:delInstrText`).
     fn marker_piece(&self, children: &[Node<'a, 'a>], index: usize, rec: &ParaRec) -> DltResult<Piece> {
         let node = children.get(index).copied().ok_or_else(|| encode_error("marker index is out of range"))?;
+        let revision = ["ins", "del", "moveFrom", "moveTo"].iter().any(|name| is_w(node, name));
         Ok(match rec.tracked_deleted.get(&index) {
-            Some(_) if ["ins", "del", "moveFrom", "moveTo"].iter().any(|name| is_w(node, name)) => {
+            Some(_) if revision => {
                 return Err(DltError::invalid("a field whose code holds a tracked change cannot be deleted as a tracked change yet"));
             }
             Some(date) => Piece::Deleted { date: date.clone(), bytes: deleted_run_markup(self.raw_of(node))? },
+            // An existing revision must stay a sibling even when both neighbours are deleted in the same second.
+            None if is_w(node, "del") => Piece::KeptDeletion(self.raw_of(node)),
+            None if revision => Piece::Plain(self.raw_of(node)),
             None => Piece::Joinable(self.raw_of(node)),
         })
     }
@@ -2324,29 +2361,23 @@ impl<'a> Writer<'a> {
     /// A link that one tracked deletion of `date` took whole, as Word writes it (414b, `tracked_object_delete.py` link,
     /// `tracked_field_forms.py`): a `HYPERLINK` field inside the deletion. Its begin, code and separator runs have no properties,
     /// its result is the link's deleted `runs`, and its end run takes the properties of the last one.
-    fn deleted_link_field(&self, link: Node<'a, 'a>, runs: Vec<Vec<u8>>, date: &str) -> DltResult<Vec<Piece>> {
-        let code = self.hyperlink_code(link)?;
-        let last = runs.last().ok_or_else(|| encode_error("a deleted link has no run"))?;
-        let end = self.field_end(last)?;
+    fn deleted_link_field(&self, code: &str, runs: Vec<Vec<u8>>, end: &[u8], date: &str) -> DltResult<Vec<Piece>> {
         let deleted = |bytes: Vec<u8>| Piece::Deleted { date: date.to_string(), bytes };
-        let mut out = vec![deleted(FIELD_BEGIN.as_bytes().to_vec()), deleted(field_code(&code, "w:delInstrText")?), deleted(FIELD_SEPARATE.as_bytes().to_vec())];
+        let mut out = vec![deleted(FIELD_BEGIN.as_bytes().to_vec()), deleted(field_code(code, "w:delInstrText")?), deleted(FIELD_SEPARATE.as_bytes().to_vec())];
         out.extend(runs.into_iter().map(deleted));
-        out.push(deleted(end));
+        out.push(deleted(end.to_vec()));
         Ok(out)
     }
 
     /// A link this engine inserted whole (a tracked paste of a copy that holds it, 413), as Word writes it (measured,
     /// `tests/word-oracle/tracked_paste_link.py`): one `w:ins` around the `HYPERLINK` field's begin, code (`w:instrText`),
     /// separator, the link's runs and end, the end run with the last run's `w:rPr`. Reject All leaves no link, as Word's.
-    fn inserted_link_field(&self, link: Node<'a, 'a>, runs: Vec<Vec<u8>>, date: &str) -> DltResult<Vec<u8>> {
-        let code = self.hyperlink_code(link)?;
-        let last = runs.last().ok_or_else(|| encode_error("an inserted link has no run"))?;
-        let end = self.field_end(last)?;
-        let mut bytes = [FIELD_BEGIN.as_bytes().to_vec(), field_code(&code, "w:instrText")?, FIELD_SEPARATE.as_bytes().to_vec()].concat();
+    fn inserted_link_field(&self, code: &str, runs: Vec<Vec<u8>>, end: &[u8], date: &str) -> DltResult<Vec<u8>> {
+        let mut bytes = [FIELD_BEGIN.as_bytes().to_vec(), field_code(code, "w:instrText")?, FIELD_SEPARATE.as_bytes().to_vec()].concat();
         for run in runs {
             bytes.extend(run);
         }
-        bytes.extend(end);
+        bytes.extend_from_slice(end);
         Ok(self.wrap_revision(bytes, Some(&crate::ops::own_insertion(date))))
     }
 
@@ -2409,9 +2440,8 @@ impl<'a> Writer<'a> {
 
     /// A simple field deleted as a tracked change (414b), as Word writes it (`tracked_object_delete.py` fldsimple,
     /// `tracked_field_forms.py`): a field of its own whose begin keeps `w:fldLock`, its `w:instr` as `w:delInstrText`, a
-    /// separator, its runs as deleted runs and an end that takes the last run's properties. Word drops `w:dirty` because it
-    /// updates the field on open; it is kept on the begin, which this engine cannot update. A simple field that holds anything
-    /// but runs, or no run, is refused.
+    /// separator, its runs as deleted runs and an end that takes the last run's properties. Word drops `w:dirty` when converting
+    /// the field to a deletion. A simple field that holds anything but runs, or no run, is refused.
     fn deleted_simple_field(&self, field: Node<'a, 'a>, copied: bool) -> DltResult<Vec<u8>> {
         let refused = |what: &str| DltError::invalid(format!("a simple field {what} cannot be deleted as a tracked change yet"));
         let runs = elements(field);
@@ -2425,7 +2455,6 @@ impl<'a> Writer<'a> {
             match (attribute.namespace(), attribute.name()) {
                 (Some(NS_W), "instr") => {}
                 (Some(NS_W), "fldLock") if on(attribute.value()) => begin.push_str(" w:fldLock=\"1\""),
-                (Some(NS_W), "dirty") if on(attribute.value()) => begin.push_str(" w:dirty=\"true\""),
                 (Some(NS_W), "fldLock" | "dirty") => {}
                 (_, name) => return Err(refused(&format!("with the attribute {name}"))),
             }
@@ -2635,6 +2664,13 @@ impl<'a> Writer<'a> {
             Some(node) => tree::parts_of(self.tree, node, props::rpr_rank),
             None => Vec::new(),
         };
+        // Text typed just beyond a link has its character style but no source run in the paragraph.
+        if orig_run.is_none() {
+            if let Some(Rec::Run { rstyle: Some(style), .. }) = self.records.get(&run.id) {
+                let markup = format!("<w:rStyle w:val=\"{}\"/>", bx::escape_attr(style)?);
+                tree::set_part(&mut rpr_parts, "w:rStyle", 1, markup.into_bytes());
+            }
+        }
         props::apply_run_props(&mut rpr_parts, &record.direct, &run.style, &RunProps::parse(orig_rpr, self.theme))?;
         let mut parts: Vec<Part> = Vec::new();
         if orig_rpr.is_some() || !rpr_parts.is_empty() {
@@ -2723,7 +2759,13 @@ impl<'a> Writer<'a> {
                     parts.push(new_grid()?);
                 }
             } else if is_w(child, "tblGrid") && grid_changed {
-                parts.push(Part { key: "w:tblGrid".into(), rank: u32::MAX, bytes: grid_markup(&open_head(self.tree, child)?, &t.column_widths)? });
+                let mut bytes = grid_markup(&open_head(self.tree, child)?, &t.column_widths)?;
+                // The former grid of a tracked change stays, after the columns.
+                if let Some(change) = elements(child).into_iter().find(|n| is_w(*n, "tblGridChange")) {
+                    let end = bytes.len() - b"</w:tblGrid>".len();
+                    bytes.splice(end..end, self.raw_of(change));
+                }
+                parts.push(Part { key: "w:tblGrid".into(), rank: u32::MAX, bytes });
             } else {
                 parts.push(Part { key: "other".into(), rank: u32::MAX, bytes: self.raw_of(child) });
             }
@@ -3213,6 +3255,8 @@ fn deleted_run_markup(bytes: Vec<u8>) -> DltResult<Vec<u8>> {
 enum Piece {
     /// Written as it is.
     Plain(Vec<u8>),
+    Inserted(Vec<u8>),
+    KeptDeletion(Vec<u8>),
     /// A deleted run (its markup without the `w:del`), with the date of its deletion.
     Deleted { date: String, bytes: Vec<u8> },
     /// A marker or a comment reference run that is not changed. It joins a deletion that it lies inside.
@@ -3241,7 +3285,8 @@ enum Piece {
 impl Piece {
     fn bytes(&self) -> &[u8] {
         match self {
-            Piece::Plain(bytes) | Piece::Joinable(bytes) | Piece::Deleted { bytes, .. } | Piece::Within { bytes, .. } | Piece::Linked { bytes, .. } => bytes,
+            Piece::Plain(bytes) | Piece::Inserted(bytes) | Piece::KeptDeletion(bytes) | Piece::Joinable(bytes)
+            | Piece::Deleted { bytes, .. } | Piece::Within { bytes, .. } | Piece::Linked { bytes, .. } => bytes,
         }
     }
 }
@@ -3264,7 +3309,7 @@ fn grid_of(table: Node<'_, '_>) -> DltResult<Vec<i64>> {
         return twips.into_iter().map(units::twips_to_emu).collect();
     };
     let mut out = Vec::new();
-    for col in elements(grid) {
+    for col in elements(grid).into_iter().filter(|n| !is_w(*n, "tblGridChange")) {
         let twips = w_attr(col, "w").and_then(units::parse_int).unwrap_or(0);
         out.push(units::twips_to_emu(twips)?);
     }
@@ -4361,6 +4406,18 @@ pub(crate) mod tracked_writer_tests {
             _ => String::new(),
         }).collect::<Vec<_>>();
         assert_eq!((reread.document.sections.len(), texts(0), texts(1)), (2, vec!["One".to_string(), "Added".to_string()], vec!["Two".to_string()]));
+    }
+
+    #[test]
+    fn first_page_hiding_requires_a_word_title_page_story() {
+        let (mut state, styles) = state_of(&package_without_sect("<w:p/>"));
+        let section_id = state.document.sections[0].id.clone();
+        for (hide_first_header, hide_first_footer) in [(true, false), (false, true)] {
+            let setup = PageSetup { hide_first_header, hide_first_footer, ..Default::default() };
+            let op = Operation::SetPageSetup { section_id: section_id.clone(), setup };
+            let error = apply_operations(&mut state, &[op], &styles, &NoAssets).err().expect("Word refuses Hangul visibility");
+            assert!(error.message.contains("w:titlePg") && error.message.contains("StoryKind::First"));
+        }
     }
 
     #[test]

@@ -66,7 +66,7 @@ pub fn layout(sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &Lay
     let mut truncated = false;
     for (sheet_no, ws) in sheets.iter().enumerate().filter(|(_, ws)| ws.visible && !ws.very_hidden) {
         let setup: WorkbookPageSetup = ws.page_setup.clone().unwrap_or_default();
-        let Some(mut grid) = geometry::Grid::new_measured(ws, &setup, renderer) else {
+        let Some(mut grid) = geometry::Grid::build(ws, &setup, renderer, Some(&options.print_date)) else {
             if setup.print_area.is_some() {
                 return Err(designllm_contracts::DltError::unsupported(format!("cannot lay out the print area of {}", ws.name)));
             }
@@ -85,28 +85,29 @@ pub fn layout(sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &Lay
     }
     let job_total = (paginate::MAX_PAGES - room) as u32;
     let mut pages: Vec<RenderPage> = Vec::new();
+    let mut diagnostics = Vec::new();
     for sheet in &mut planned {
         let before = pages.len() as u32;
         for (area, plan) in &sheet.plans {
             sheet.grid.print = *area;
             let numbering = Numbering { before, job_total, on_sheet: pages.len() as u32 - before };
-            pages.append(&mut sheet_pages(sheet, plan, sheets, renderer, options, numbering)?);
+            pages.append(&mut sheet_pages(sheet, plan, sheets, renderer, options, numbering, &mut diagnostics)?);
         }
     }
     for (index, page) in pages.iter_mut().enumerate() {
         page.page_index = index as u32;
     }
-    let diagnostics = truncated.then(|| Diagnostic {
+    diagnostics.extend(truncated.then(|| Diagnostic {
         code: "WORKBOOK_PAGES_TRUNCATED".into(),
         message: format!("the print job has more than {} pages; only the first {} are laid out", paginate::MAX_PAGES, paginate::MAX_PAGES),
         node_id: None,
         blocking: false,
         params: BTreeMap::new(),
-    });
+    }));
     Ok(RenderScene {
         pages,
         font_fingerprint: renderer.font_catalog_fingerprint(),
-        diagnostics: diagnostics.into_iter().collect(),
+        diagnostics,
         metadata: BTreeMap::new(),
         links: Vec::new(),
     })
@@ -165,7 +166,7 @@ struct Numbering {
     on_sheet: u32,
 }
 
-fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions, numbering: Numbering) -> DltResult<Vec<RenderPage>> {
+fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet], renderer: &dyn RenderProvider, options: &LayoutOptions, numbering: Numbering, diagnostics: &mut Vec<Diagnostic>) -> DltResult<Vec<RenderPage>> {
     let SheetPlan { sheet_no, ws, setup, grid, .. } = sheet;
     let sheet_no = *sheet_no;
     let scale = plan.scale;
@@ -194,10 +195,11 @@ fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet
         let tb = draw::TileBox::new(&grid, tile, (x + head_w, y + head_h), scale);
         let mut primitives: Vec<Primitive> = Vec::new();
         let mut node_transforms = Vec::new();
-        painter.paint(&tb, &mut primitives, &mut node_transforms)?;
+        let mut node_clips = Vec::new();
+        painter.paint(&tb, &mut primitives, &mut node_transforms, &mut node_clips)?;
         painter.masks(&tb, paper.width, &mut primitives);
         let charts = charts::ChartSource { parts: &options.charts, sheets };
-        objects::draw(&grid, tile, (x + head_w, y + head_h), scale, sheet_no, n, renderer, &options.images, &charts, &mut primitives, &mut node_transforms)?;
+        objects::draw(&grid, tile, (x + head_w, y + head_h), scale, sheet_no, n, renderer, &options.images, &charts, &mut primitives, &mut node_transforms, &mut node_clips, diagnostics)?;
         painter.headings(&tb, (x, y), &mut primitives)?;
         let on_sheet = numbering.on_sheet + n as u32;
         let fields = header::Fields {
@@ -216,7 +218,7 @@ fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet
             primitives,
             source_map: Vec::new(),
             node_transforms,
-            node_clips: Vec::new(),
+            node_clips,
         });
     }
     Ok(pages)

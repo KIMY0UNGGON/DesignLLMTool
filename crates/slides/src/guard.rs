@@ -61,6 +61,10 @@ fn check_operation(operation: &Operation, pages: &[Page]) -> DltResult<()> {
             check_patch(&remaining, CONTEXT, node_ids.first().map(String::as_str))
         }
         Operation::SetTextStyleRange { range, patch } => check_patch(patch, CONTEXT, Some(range.paragraph_id.as_str())),
+        Operation::AddNode { node, parent_id: None, .. } if node.ext.table.is_some() => {
+            // The table writer validates the group and consumes it as a graphic frame, outside the shape model.
+            node.children.iter().try_for_each(|cell| check_node(cell, CONTEXT))
+        }
         Operation::AddNode { node, .. } => check_node(node, CONTEXT),
         Operation::InsertPage { page, .. } => check_page(page, CONTEXT),
         Operation::SetPageSize { .. }

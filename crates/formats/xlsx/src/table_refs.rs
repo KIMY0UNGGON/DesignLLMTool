@@ -35,6 +35,7 @@ impl TableInfo {
 
 /// What a rewrite changes.
 pub(crate) enum Mode<'a> {
+    Calculate,
     /// Every reference to `table` becomes an absolute A1 reference on its sheet.
     ToA1 { table: &'a str },
     /// The column `old` of `table` becomes `new` inside its references.
@@ -173,7 +174,7 @@ pub(crate) fn escape_column(name: &str) -> String {
 
 /// A bare column name cannot hold these characters; it is then written in its own brackets.
 fn needs_brackets(name: &str) -> bool {
-    name.chars().any(|c| matches!(c, '[' | ']' | '#' | '\'' | '@' | ',' | ':')) || name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace)
+    name.chars().any(|c| matches!(c, '#' | '@' | ',' | ':')) || name.starts_with(char::is_whitespace) || name.ends_with(char::is_whitespace)
 }
 
 fn item(text: &str) -> Option<Item> {
@@ -374,6 +375,12 @@ fn rename_column(chars: &[char], open: usize, close: usize, spec: &Spec, old: &s
 /// `[...]` (chars[open..=close]) inside `table`: its replacement, or None when the mode leaves it as written.
 fn group(table: &TableInfo, chars: &[char], open: usize, close: usize, site: Site, mode: &Mode) -> Option<String> {
     match mode {
+        Mode::Calculate => {
+            let spec = parse_body(chars, open + 1, close)?;
+            let (first, last) = table.data_rows();
+            if spec.this_row && !site.row.is_some_and(|row| (first..=last).contains(&row)) { return None; }
+            to_a1(table, &spec, site)
+        }
         Mode::ToA1 { table: target } if same(&table.name, target) => to_a1(table, &parse_body(chars, open + 1, close)?, site),
         Mode::RenameColumn { table: target, old, new } if same(&table.name, target) => {
             rename_column(chars, open, close, &parse_body(chars, open + 1, close)?, old, new)
@@ -385,7 +392,7 @@ fn group(table: &TableInfo, chars: &[char], open: usize, close: usize, site: Sit
 /// `표1[...]` (name run, then brackets): the whole replacement. For a column rename the name run is kept.
 fn qualified(table: &TableInfo, run: &str, chars: &[char], open: usize, close: usize, site: Site, mode: &Mode) -> Option<String> {
     match mode {
-        Mode::ToA1 { .. } => group(table, chars, open, close, site, mode),
+        Mode::Calculate | Mode::ToA1 { .. } => group(table, chars, open, close, site, mode),
         Mode::RenameColumn { .. } => Some(format!("{run}{}", group(table, chars, open, close, site, mode)?)),
         Mode::RenameTable { old, new } => same(run, old).then(|| format!("{new}{}", chars[open..=close].iter().collect::<String>())),
     }
@@ -398,6 +405,20 @@ fn bare(table: &TableInfo, run: &str, site: Site, mode: &Mode) -> Option<String>
         Mode::RenameTable { old, new } if same(run, old) => Some(new.to_string()),
         _ => None,
     }
+}
+
+/// A malformed range blocks table edits, but must not prevent opening an embedded chart workbook.
+pub(crate) fn calculation_tables(pkg: &Package) -> Vec<TableInfo> {
+    load(pkg).unwrap_or_default()
+}
+
+/// Keep unresolved and external references on the existing cache-preserving path.
+pub(crate) fn for_calculation(formula: &str, tables: &[TableInfo], sheet: &str, row: i32, column: i32) -> Option<String> {
+    if tables.is_empty() || !formula.contains('[') { return None; }
+    let table = tables.iter().find(|t| same(&t.sheet, sheet) && t.contains(row, column));
+    let site = Site { table: table.map(|t| t.name.as_str()), row: Some(row) };
+    let expanded = rewrite(formula, site, tables, &Mode::Calculate);
+    (expanded != formula && !expanded.contains('[')).then_some(expanded)
 }
 
 /// Rewrites the structured references of one formula. Text that no rule applies to is returned unchanged.

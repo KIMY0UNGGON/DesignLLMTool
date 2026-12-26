@@ -1,4 +1,5 @@
 mod isomitted;
+mod offline;
 
 use crate::functions::Function;
 use crate::{
@@ -24,9 +25,46 @@ fn get_system() -> String {
 }
 
 impl<'a> Model<'a> {
+    pub(crate) fn reference_areas(
+        &mut self,
+        op: &str,
+        args: &[Node],
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let mut bounds = match self.get_reference(&args[0], cell) {
+            Ok(r) => r,
+            Err(e) => return e,
+        };
+        for arg in &args[1..] {
+            let other = match self.get_reference(arg, cell) {
+                Ok(r) => r,
+                Err(e) => return e,
+            };
+            if op == " " {
+                bounds.left.row = bounds.left.row.max(other.left.row);
+                bounds.left.column = bounds.left.column.max(other.left.column);
+                bounds.right.row = bounds.right.row.min(other.right.row);
+                bounds.right.column = bounds.right.column.min(other.right.column);
+                if bounds.left.sheet != other.left.sheet
+                    || bounds.left.row > bounds.right.row
+                    || bounds.left.column > bounds.right.column
+                {
+                    return CalcResult::new_error(Error::NULL, cell, "Disjoint references".into());
+                }
+            }
+        }
+        CalcResult::Number(if op == " " { 1.0 } else { args.len() as f64 })
+    }
+
     pub(crate) fn fn_isnumber(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() == 1 {
             match self.evaluate_node_in_context(&args[0], cell) {
+                CalcResult::Array(mut a) => {
+                    for v in a.iter_mut().flatten() {
+                        *v = ArrayNode::Boolean(matches!(v, ArrayNode::Number(_)));
+                    }
+                    return CalcResult::Array(a);
+                }
                 CalcResult::Number(_) => return CalcResult::Boolean(true),
                 _ => {
                     return CalcResult::Boolean(false);
@@ -165,10 +203,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let value = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.abs().trunc() as i64,
+            Ok(f) => f.abs().trunc(),
             Err(s) => return s,
         };
-        CalcResult::Boolean(value % 2 == 1)
+        CalcResult::Boolean(value % 2.0 == 1.0)
     }
 
     pub(crate) fn fn_iseven(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -176,10 +214,10 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let value = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f.abs().trunc() as i64,
+            Ok(f) => f.abs().trunc(),
             Err(s) => return s,
         };
-        CalcResult::Boolean(value % 2 == 0)
+        CalcResult::Boolean(value % 2.0 == 0.0)
     }
 
     // ISFORMULA arg needs to be a reference or something that evaluates to a reference
@@ -288,6 +326,9 @@ impl<'a> Model<'a> {
         // The arg could be a defined name or a table
         // let  = &args[0];
         match &args[0] {
+            Node::ReferenceKind { sheet_index, .. } | Node::RangeKind { sheet_index, .. } => {
+                return CalcResult::Number(f64::from(*sheet_index) + 1.0);
+            }
             Node::DefinedNameKind((name, scope, _))
             | Node::QualifiedNameKind {
                 defined: (name, scope, _),
@@ -385,7 +426,17 @@ impl<'a> Model<'a> {
                     message: "Arrays not supported yet".to_string(),
                 }
             }
-            CalcResult::Array(_) | CalcResult::Lambda(_) => {
+            CalcResult::Array(mut a) => {
+                for v in a.iter_mut().flatten() {
+                    match v {
+                        ArrayNode::Error(_) | ArrayNode::Number(_) => {}
+                        ArrayNode::Boolean(true) => *v = ArrayNode::Number(1.0),
+                        _ => *v = ArrayNode::Number(0.0),
+                    }
+                }
+                return CalcResult::Array(a);
+            }
+            CalcResult::Lambda(_) => {
                 return CalcResult::Error {
                     error: Error::NIMPL,
                     origin: cell,
@@ -403,10 +454,13 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         if arg_count == 1 {
-            return CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "Sheets function with an argument is not implemented".to_string(),
+            return match self.get_reference(&args[0], cell) {
+                Ok(r) => CalcResult::Number(f64::from(r.left.sheet.abs_diff(r.right.sheet)) + 1.0),
+                Err(CalcResult::Error {
+                    error: Error::VALUE,
+                    ..
+                }) => CalcResult::new_error(Error::NA, cell, "SHEETS requires a reference".into()),
+                Err(e) => e,
             };
         }
         let sheet_count = self.workbook.worksheets.len() as f64;
@@ -460,12 +514,60 @@ impl<'a> Model<'a> {
                 CalcResult::String(address)
             }
             "COL" => CalcResult::Number(reference.column as f64),
-            "COLOR" | "FORMAT" | "PARENTHESES" | "PREFIX" | "PROTECT" | "WIDTH" => {
-                CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "info_type not implemented".to_string(),
+            "WIDTH" => {
+                let width = self
+                    .get_column_width(reference.sheet, reference.column)
+                    .unwrap_or(crate::constants::DEFAULT_COLUMN_WIDTH);
+                let chars = if width == crate::constants::DEFAULT_COLUMN_WIDTH {
+                    8.0
+                } else {
+                    (width / crate::constants::COLUMN_WIDTH_FACTOR).round()
+                };
+                CalcResult::Number(chars)
+            }
+            "PROTECT" => CalcResult::Number(1.0),
+            "PREFIX" => {
+                let prefix = if matches!(self.evaluate_cell(reference), CalcResult::String(_)) {
+                    "'"
+                } else {
+                    ""
+                };
+                CalcResult::String(prefix.into())
+            }
+            "COLOR" | "FORMAT" | "PARENTHESES" => {
+                let style = self
+                    .get_style_for_cell(reference.sheet, reference.row, reference.column)
+                    .unwrap_or_default();
+                let fmt = style.num_fmt.to_ascii_uppercase();
+                let negative = fmt.split(';').nth(1).unwrap_or_default();
+                let color = negative.contains("[RED]");
+                let parens = negative.contains('(');
+                if info_type != "FORMAT" {
+                    return CalcResult::Number(u8::from(if info_type == "COLOR" {
+                        color
+                    } else {
+                        parens
+                    }) as f64);
                 }
+                let code = match fmt.split(';').next().unwrap_or_default() {
+                    "0" => "F0",
+                    "0.00" => "F2",
+                    "#,##0" => ",0",
+                    "#,##0.00" => ",2",
+                    "0%" => "P0",
+                    "0.00%" => "P2",
+                    "0.00E+00" => "S2",
+                    "M/D/YY" | "MM/DD/YY" => "D4",
+                    "H:MM" => "D9",
+                    "H:MM:SS" => "D8",
+                    _ => "G",
+                };
+                CalcResult::String(format!(
+                    "{}{}{}",
+                    code,
+                    if color { "-" } else { "" },
+                    if parens { "()" } else { "" }
+                ))
             }
             "CONTENTS" => self.evaluate_cell(reference),
             "FILENAME" => {
@@ -518,19 +620,31 @@ impl<'a> Model<'a> {
         // See build.rs
         let release = env!("GIT_VERSION");
         match type_text.as_str() {
-            "DIRECTORY" | "ORIGIN" | "OSVERSION" => CalcResult::Error {
-                error: Error::NIMPL,
-                origin: cell,
-                message: "type_text not implemented".to_string(),
-            },
+            "ORIGIN" => CalcResult::String("$A:$A$1".into()),
+            "DIRECTORY" => CalcResult::String(String::new()),
+            "OSVERSION" => CalcResult::String(get_system()),
 
             // For now we just show the count of sheets in the current workbook
             "NUMFILE" => CalcResult::Number(self.workbook.worksheets.len() as f64),
 
             // At the moment we always do automatic recalc
-            "RECALC" => CalcResult::String("Automatic".to_string()),
+            "RECALC" => CalcResult::String(
+                if self.evaluation.korean_text_format {
+                    "자동"
+                } else {
+                    "Automatic"
+                }
+                .into(),
+            ),
             "RELEASE" => CalcResult::String(release.to_string()),
-            "SYSTEM" => CalcResult::String(get_system()),
+            "SYSTEM" => CalcResult::String(
+                if cfg!(target_os = "macos") {
+                    "mac"
+                } else {
+                    "pcdos"
+                }
+                .into(),
+            ),
             "TIMEZONE" => CalcResult::String(self.get_timezone()),
             "TIMEZONES" => {
                 let mut tzs = get_all_timezones();

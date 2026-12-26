@@ -1,9 +1,9 @@
-﻿use super::*;
+use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Axis { Row, Column }
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Change<'a> { pub sheet: &'a str, pub axis: Axis, pub at: u32, pub count: u32, pub insert: bool }
+pub(super) struct Change<'a> { pub sheet: &'a str, pub axis: Axis, pub at: u32, pub count: u32, pub insert: bool, pub table_data: &'a [(u32, u32, u32)] }
 
 impl Change<'_> {
     pub fn limit(self) -> u32 { match self.axis { Axis::Row => 1_048_576, Axis::Column => 16_384 } }
@@ -83,7 +83,7 @@ fn render(r: &Ref) -> String {
     }
     out
 }
-fn qualifier(s: &str, start: usize) -> Option<(usize, Vec<String>)> {
+pub(super) fn qualifier(s: &str, start: usize) -> Option<(usize, Vec<String>)> {
     fn part(s: &str, start: usize) -> Option<(usize, String)> {
         let mut i = start; let mut result = String::new();
         if s[i..].starts_with('\'') {
@@ -113,6 +113,86 @@ fn qualifier(s: &str, start: usize) -> Option<(usize, Vec<String>)> {
     if names.len() > 2 || names.iter().any(|n| n.contains(['[', ']'])) || !s[i..].starts_with('!') { return None; }
     Some((i + 1, names))
 }
+/// Arguments of a single call whose inputs are literals or references.
+pub(super) fn simple_args(text: &str) -> Option<(&str, Vec<&str>)> {
+    let (name, rest) = text.split_once('(')?;
+    let rest = rest.strip_suffix(')')?;
+    let mut args = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    for (i, ch) in rest.char_indices() {
+        if let Some(q) = quote {
+            if q == ch { quote = None; }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else if ch == ',' {
+            args.push(rest[start..i].trim());
+            start = i + 1;
+        } else if matches!(ch, '(' | ')' | '{' | '}') {
+            return None;
+        }
+    }
+    if quote.is_some() { return None; }
+    args.push(rest[start..].trim());
+    Some((name, args))
+}
+
+pub(super) fn literal(arg: &str) -> Option<String> {
+    let inner = arg.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.replace("\"\"", "").contains('"') { return None; }
+    Some(inner.replace("\"\"", "\""))
+}
+
+/// A simple VLOOKUP with a cell key, a table reference and no nested arguments.
+pub(super) fn lookup_args(text: &str) -> Option<(&str, &str, &str)> {
+    if !text.get(..8)?.eq_ignore_ascii_case("VLOOKUP(") { return None; }
+    let (key, rest) = text[8..].strip_suffix(')')?.split_once(',')?;
+    super::sheet::coordinate(&key.trim().replace('$', "").to_ascii_uppercase()).ok()?;
+    let (table, options) = rest.split_once(',')?;
+    if table.contains(['"', '(', ')']) || options.contains(['(', ')']) { return None; }
+    Some((key, table.trim(), options))
+}
+
+/// Expand a single 3-D argument in the calculation copy. Relative names depend on the caller's position.
+pub(super) fn span_aggregate(formula: &str, sheets: &[String], defined: &[super::names::DefinedName]) -> Option<String> {
+    let (function, arg) = formula.split_once('(')?;
+    if !["SUM", "COUNT", "COUNTA", "AVERAGE", "MIN", "MAX", "PRODUCT", "STDEV", "STDEVP", "VAR", "VARP"]
+        .iter().any(|f| function.eq_ignore_ascii_case(f)) { return None; }
+    let arg = arg.strip_suffix(')')?;
+    let named = !arg.contains('!');
+    let arg = if named {
+        let mut matches = defined.iter().filter(|n| n.name.eq_ignore_ascii_case(arg));
+        let name = matches.next()?;
+        if name.scope.is_some() || matches.next().is_some() { return None; }
+        &name.refers_to
+    } else { arg };
+    let (end, names) = qualifier(arg, 0)?;
+    let [first, last] = names.as_slice() else { return None };
+    let range = &arg[end..];
+    let (stop, start_cell) = reference(range, 0)?;
+    let end_cell = if stop == range.len() {
+        start_cell.clone()
+    } else {
+        let tail = range[stop..].strip_prefix(':')?;
+        let (stop, cell) = reference(tail, 0)?;
+        if stop != tail.len() { return None; }
+        cell
+    };
+    if start_cell.kind != Kind::Cell || end_cell.kind != Kind::Cell { return None; }
+    if named && !(start_cell.row_abs && start_cell.col_abs && end_cell.row_abs && end_cell.col_abs) { return None; }
+    let rows = i64::from(start_cell.row.abs_diff(end_cell.row) + 1);
+    let cols = i64::from(start_cell.col.abs_diff(end_cell.col) + 1);
+    let index = |name: &str| sheets.iter().position(|s| s.to_lowercase() == name.to_lowercase());
+    let (a, b) = (index(first)?, index(last)?);
+    let span = &sheets[a.min(b)..=a.max(b)];
+    if span.len() > 255 || rows * cols * span.len() as i64 > 1_000_000 {
+        return None;
+    }
+    if arg[..end].contains("':'") { return Some("#NAME?".into()); }
+    let args = span.iter().map(|name| format!("{}!{range}", super::tabs::quoted(name))).collect::<Vec<_>>();
+    Some(format!("{function}({})", args.join(",")))
+}
+
 fn ident(c: char) -> bool { c.is_alphanumeric() || matches!(c, '_' | '.' | '\\') }
 
 /// Rewrite references without changing quoted strings, names, table references or external links.
@@ -122,17 +202,17 @@ pub(super) fn rewrite(formula: &str, formula_sheet: Option<&str>, sheets: &[Stri
 
 /// Rewrites the references of `formula` for a cell insert or delete block on sheet `target`.
 pub(super) fn rewrite_band(formula: &str, formula_sheet: Option<&str>, sheets: &[String], target: &str, band: &super::cellband::Band) -> DltResult<String> {
-    let dummy = Change { sheet: target, axis: Axis::Row, at: 0, count: 1, insert: true };
+    let dummy = Change { sheet: target, axis: Axis::Row, at: 0, count: 1, insert: true, table_data: &[] };
     transform(formula, formula_sheet, sheets, dummy, None, None, Some(band))
 }
 
 pub(super) fn translate(formula: &str, row: i64, col: i64) -> DltResult<String> {
-    let dummy = Change { sheet: "", axis: Axis::Row, at: 0, count: 1, insert: true };
+    let dummy = Change { sheet: "", axis: Axis::Row, at: 0, count: 1, insert: true, table_data: &[] };
     transform(formula, None, &[], dummy, Some((row, col)), None, None)
 }
 
 pub(super) fn move_references(formula: &str, formula_sheet: Option<&str>, sheets: &[String], sheet: &str, bounds: ((u32, u32), (u32, u32)), offset: (i64, i64)) -> DltResult<String> {
-    let dummy = Change { sheet, axis: Axis::Row, at: 0, count: 1, insert: true };
+    let dummy = Change { sheet, axis: Axis::Row, at: 0, count: 1, insert: true, table_data: &[] };
     transform(formula, formula_sheet, sheets, dummy, None, Some((bounds, offset)), None)
 }
 
@@ -144,6 +224,24 @@ fn translated(r: &mut Ref, row: i64, col: i64) -> bool {
     };
     (r.kind == Kind::Column || r.row_abs || apply(&mut r.row, row, 1_048_576))
         && (r.kind == Kind::Row || r.col_abs || apply(&mut r.col, col, 16_384))
+}
+
+// Normalize a cut along a single axis to a forward move, then mirror the result for an upward or leftward cut.
+fn moved_interval(lo: u32, hi: u32, start: u32, end: u32, delta: i64) -> (u32, u32) {
+    let (lo, hi, start, end, d) = if delta < 0 {
+        (-(hi as i64), -(lo as i64), -(end as i64), -(start as i64), -delta)
+    } else { (lo as i64, hi as i64, start as i64, end as i64, delta) };
+    let (dest, last) = (start + d, end + d);
+    let (a, b) = if lo < start && (start..=end).contains(&hi) {
+        (lo, hi + d)
+    } else if (start..=end).contains(&lo) && hi >= dest {
+        ((lo + d).min(end + 1), hi.max(last))
+    } else if lo < dest && (dest..last).contains(&hi) {
+        (lo, dest - 1)
+    } else if dest <= end && lo > end && lo <= last && hi > last {
+        (last + 1, hi)
+    } else { (lo, hi) };
+    if delta < 0 { ((-b) as u32, (-a) as u32) } else { (a as u32, b as u32) }
 }
 
 fn transform(formula: &str, formula_sheet: Option<&str>, sheets: &[String], change: Change<'_>, translation: Option<(i64, i64)>, moved: Option<(((u32, u32), (u32, u32)), (i64, i64))>, band: Option<&super::cellband::Band>) -> DltResult<String> {
@@ -245,8 +343,14 @@ fn transform(formula: &str, formula_sheet: Option<&str>, sheets: &[String], chan
                         let (top, bottom) = (first.row.min(last.row), first.row.max(last.row));
                         let (left, right) = (first.col.min(last.col), first.col.max(last.col));
                         let contained = top >= bounds.0.0 && bottom <= bounds.1.0 && left >= bounds.0.1 && right <= bounds.1.1;
-                        if contained && prefix_names.as_ref().is_some_and(|v| v.len() > 1) {
-                            return Err(DltError::unsupported("moving a 3-D reference is not supported"));
+                        let overwritten = i64::from(top) >= i64::from(bounds.0.0) + row && i64::from(bottom) <= i64::from(bounds.1.0) + row
+                            && i64::from(left) >= i64::from(bounds.0.1) + col && i64::from(right) <= i64::from(bounds.1.1) + col;
+                        let intersects = top <= bounds.1.0 && bottom >= bounds.0.0 && left <= bounds.1.1 && right >= bounds.0.1;
+                        if prefix_names.as_ref().is_some_and(|v| v.len() > 1) {
+                            if contained || overwritten { return Err(DltError::unsupported("moving a 3-D reference is not supported")); }
+                            out.push_str(&formula[i..end]);
+                            i = end;
+                            continue;
                         }
                         if contained {
                             let shift = |r: &mut Ref| {
@@ -261,6 +365,20 @@ fn transform(formula: &str, formula_sheet: Option<&str>, sheets: &[String], chan
                             }
                             out.push_str(&formula[i..ref_start]); out.push_str(&render(&first));
                             if let Some(r) = second { out.push(':'); out.push_str(second_prefix); out.push_str(&render(&r)); }
+                        } else if overwritten && !intersects {
+                            out.push_str(&formula[i..ref_start]);
+                            out.push_str("#REF!");
+                        } else if let Some(mut last) = second {
+                            let set = |a: &mut u32, b: &mut u32, (lo, hi)| {
+                                (*a, *b) = if *a <= *b { (lo, hi) } else { (hi, lo) };
+                            };
+                            if col == 0 && left >= bounds.0.1 && right <= bounds.1.1 {
+                                set(&mut first.row, &mut last.row, moved_interval(top, bottom, bounds.0.0, bounds.1.0, row));
+                            } else if row == 0 && top >= bounds.0.0 && bottom <= bounds.1.0 {
+                                set(&mut first.col, &mut last.col, moved_interval(left, right, bounds.0.1, bounds.1.1, col));
+                            }
+                            out.push_str(&formula[i..ref_start]); out.push_str(&render(&first));
+                            out.push(':'); out.push_str(second_prefix); out.push_str(&render(&last));
                         } else { out.push_str(&formula[i..end]); }
                     } else { out.push_str(&formula[i..end]); }
                 } else if let Some(band) = band {
@@ -283,13 +401,22 @@ fn transform(formula: &str, formula_sheet: Option<&str>, sheets: &[String], chan
                             None => out.push_str("#REF!"),
                         }
                     } else { out.push_str(&formula[i..end]); }
-                } else if targets {
+                } else if targets && prefix_names.as_ref().is_none_or(|names| names.len() == 1) {
+                    // A single-sheet edit cannot move the common address of a 3-D reference.
                     let axis_present = first.kind == Kind::Cell || matches!((first.kind, change.axis), (Kind::Row, Axis::Row) | (Kind::Column, Axis::Column));
                     if axis_present {
                         let value = |r: &Ref| if change.axis == Axis::Row { r.row } else { r.col };
                         let a = value(&first); let b = second.as_ref().map(&value).unwrap_or(a);
                         let reverse = a > b;
-                        if let Some((lo, hi)) = change.interval(a.min(b), a.max(b))? {
+                        if let Some((mut lo, hi)) = change.interval(a.min(b), a.max(b))? {
+                            // Only a range covering all data rows within the table grows at its leading edge.
+                            if a.min(b) == change.at && first.kind == Kind::Cell && second.as_ref().is_some_and(|last| {
+                                change.table_data.iter().any(|&(bottom, left, right)| {
+                                    bottom == a.max(b) && first.col.min(last.col) >= left && first.col.max(last.col) <= right
+                                })
+                            }) {
+                                lo = change.at;
+                            }
                             let (a, b) = if reverse { (hi, lo) } else { (lo, hi) };
                             let set = |r: &mut Ref, v| if change.axis == Axis::Row { r.row = v } else { r.col = v };
                             set(&mut first, a); if let Some(r) = &mut second { set(r, b); }
@@ -330,9 +457,21 @@ mod tests {
         assert_eq!(run("SUM(A1:C3)", "Sheet1").unwrap(), "SUM(A1:C3)");
     }
     #[test]
+    fn insertion_at_table_start_expands_only_full_data_ranges() {
+        let change = Change { sheet: "Main", axis: Axis::Row, at: 1, count: 1, insert: true, table_data: &[(4, 0, 2)] };
+        let sheets = ["Main".to_owned()];
+        for (before, after) in [
+            ("B2:B5", "B2:B6"), ("$B$2:$B$5", "$B$2:$B$6"), ("B2:C5", "B2:C6"),
+            ("B2:B4", "B3:B5"), ("B2:B6", "B3:B7"), ("B2:D5", "B3:D6"), ("B2", "B3"),
+        ] {
+            assert_eq!(rewrite(before, Some("Main"), &sheets, change).unwrap(), after);
+        }
+    }
+
+    #[test]
     fn rewrites_formula_tokens_and_ranges() {
         let sheets = ["Sheet1", "데이터", "Sheet3", "Other"].map(str::to_string);
-        let rows = Change { sheet: "데이터", axis: Axis::Row, at: 2, count: 2, insert: true };
+        let rows = Change { sheet: "데이터", axis: Axis::Row, at: 2, count: 2, insert: true, table_data: &[] };
         let cases = [
             ("A1", "A1"), ("A3", "A5"), ("$A3", "$A5"), ("A$3", "A$5"), ("$A$3", "$A$5"),
             ("A2:A4", "A2:A6"), ("A3:A4", "A5:A6"), ("A1:A2", "A1:A2"),
@@ -340,7 +479,7 @@ mod tests {
             ("SUM(A1,A3)", "SUM(A1,A5)"), ("\"A3\"&A3", "\"A3\"&A5"),
             ("\"A3\"\"A3\"&A3", "\"A3\"\"A3\"&A5"),
             ("'데이터'!A3", "'데이터'!A5"), ("Sheet1!A3", "Sheet1!A3"),
-            ("Sheet1:Sheet3!A3", "Sheet1:Sheet3!A5"), ("'Sheet1:Sheet3'!A3", "'Sheet1:Sheet3'!A5"),
+            ("Sheet1:Sheet3!A3", "Sheet1:Sheet3!A3"), ("'Sheet1:Sheet3'!A3", "'Sheet1:Sheet3'!A3"),
             ("Sheet3:Other!A3", "Sheet3:Other!A3"),
             ("LOG10(A3)", "LOG10(A5)"), ("A3_name+A3", "A3_name+A5"),
             ("Table1[A3]+A3", "Table1[A3]+A5"), ("Table1[[#Headers],[A3]]+A3", "Table1[[#Headers],[A3]]+A5"),

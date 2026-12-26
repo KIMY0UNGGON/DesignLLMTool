@@ -111,7 +111,7 @@ pub(crate) fn read_written(bytes: &[u8]) -> designllm_contracts::DltResult<parse
     let rels_map: BTreeMap<String, String> = rels.iter().map(|r| (r.id.clone(), opc::resolve_target(&doc_part, &r.target).unwrap_or_default())).collect();
     let styles_bytes = package.part(&crate::write::styles_part(&rels, &doc_part)).ok().map(|b| b.to_vec());
     let theme_bytes = written_theme_bytes(&package, &doc_part, &rels);
-    let styles = StyleTable::parse_with_theme(styles_bytes.as_deref(), theme_bytes.as_deref())?;
+    let styles = written_styles(styles_bytes.as_deref(), theme_bytes.as_deref())?;
     let read = |name: &str| package.part(name).ok().map(|b| b.to_vec());
     parse::parse_document(&doc_bytes, &styles, &rels_map, &read)
 }
@@ -179,7 +179,7 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
     let styles_name = crate::write::styles_part(&rels, &doc_part);
     let styles_bytes = package.part(&styles_name).ok().map(|b| b.to_vec());
     let theme_bytes = written_theme_bytes(&package, &doc_part, &rels);
-    let styles = match StyleTable::parse_with_theme(styles_bytes.as_deref(), theme_bytes.as_deref()) {
+    let styles = match written_styles(styles_bytes.as_deref(), theme_bytes.as_deref()) {
         Ok(styles) => styles,
         Err(error) => {
             result.diagnostics.push(diag::blocking(diag::VERIFY_MISMATCH, format!("styles cannot be read: {}", error.message), None));
@@ -268,6 +268,12 @@ pub fn verify_output(artifact: &Artifact, bytes: &[u8]) -> PreservationVerificat
         result.diagnostics.push(diag::blocking(diag::PACKAGE_STRUCTURE, error, None));
     }
     result
+}
+
+/// The styles of a written package as the engine reads them when it opens it (`engine::original_of`): what a missing styles or
+/// theme part leaves open comes from Word's Normal template.
+fn written_styles(styles: Option<&[u8]>, theme: Option<&[u8]>) -> designllm_contracts::DltResult<StyleTable> {
+    StyleTable::parse_as_word(Some(styles.unwrap_or(crate::styles::WORD_TEMPLATE_STYLES.as_bytes())), theme)
 }
 
 /// The theme part of the written package, found through the document's relationships. Theme font references in the
@@ -483,5 +489,23 @@ mod tests {
         };
         assert_eq!(heading(&resolved), "Calibri Light");
         assert_eq!(heading(&plain), crate::styles::FALLBACK_FONT);
+    }
+
+    /// A document that names no East Asian font (record 494: the check read its styles without the face Word gives such text, so it differed from the model and an unedited file could not be saved).
+    #[test]
+    fn a_document_without_an_east_asian_font_is_verified_as_it_was_read() {
+        use crate::paragraph_split_tests::{docx, Doc};
+        let mut package = Package::open(&docx("<w:p><w:r><w:t>Text 글</w:t></w:r></w:p>", false)).unwrap();
+        let styles = r#"<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Arial" w:hAnsi="Arial"/></w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style></w:styles>"#;
+        let rels = String::from_utf8(package.part("word/_rels/document.xml.rels").unwrap().to_vec()).unwrap();
+        let theme = rels.split("<Relationship ").find(|r| r.contains("/theme")).map(|r| format!("<Relationship {}", r.split("/>").next().unwrap()) + "/>");
+        if let Some(theme) = theme {
+            package.set_part("word/_rels/document.xml.rels", rels.replace(&theme, "").into_bytes()).unwrap();
+        }
+        package.set_part("word/styles.xml", styles.as_bytes().to_vec()).unwrap();
+        let doc = Doc::from_bytes(&package.encode().unwrap());
+        let report = verify_output(doc.artifact(), &doc.save_bytes());
+        let blocking: Vec<_> = report.diagnostics.iter().filter(|d| d.blocking).map(|d| d.message.clone()).collect();
+        assert!(blocking.is_empty(), "{blocking:?}");
     }
 }

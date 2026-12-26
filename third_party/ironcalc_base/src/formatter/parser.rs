@@ -13,6 +13,8 @@ pub enum TextToken {
     Spacer(char),
     // Text
     Raw,
+    General,
+    Fraction,
     Digit(Digit),
     Period,
     // Dates
@@ -41,6 +43,11 @@ pub enum TextToken {
     ElapsedSecondPadded,
     AMPM,
 }
+pub struct Fraction {
+    pub numerator: String,
+    pub denominator: String,
+}
+
 pub struct NumberPart {
     pub color: Option<i32>,
     pub condition: Option<(Compare, f64)>,
@@ -53,12 +60,16 @@ pub struct NumberPart {
     pub is_scientific: bool,
     pub scientific_minus: bool,
     pub exponent_digit_count: i32,
-    pub currency: Option<char>,
+    pub fraction: Option<Fraction>,
 }
 
 pub struct DatePart {
     pub color: Option<i32>,
+    pub condition: Option<(Compare, f64)>,
     pub use_ampm: bool,
+    pub short_ampm: bool,
+    pub korean: bool,
+    pub fractional_seconds: u32,
     pub tokens: Vec<TextToken>,
 }
 
@@ -76,6 +87,7 @@ pub enum ParsePart {
 pub struct Parser {
     pub parts: Vec<ParsePart>,
     lexer: Lexer,
+    separator: bool,
 }
 
 #[derive(PartialEq, Copy, Clone)]
@@ -100,6 +112,18 @@ impl NumberState {
 }
 
 impl ParsePart {
+    pub fn condition(&self) -> Option<&(Compare, f64)> {
+        match self {
+            Self::Number(p) => p.condition.as_ref(),
+            Self::Date(p) => p.condition.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn is_text(&self) -> bool {
+        matches!(self, Self::Number(p) if p.tokens.iter().any(|t| matches!(t, TextToken::Raw)))
+    }
+
     pub fn is_error(&self) -> bool {
         match &self {
             ParsePart::Date(..) => false,
@@ -126,10 +150,12 @@ impl Parser {
     pub fn new(format: &str) -> Self {
         let lexer = Lexer::new(format);
         let parts = vec![];
-        Parser { parts, lexer }
+        Parser { parts, lexer, separator: false }
     }
     pub fn parse(&mut self) {
-        while self.lexer.peek_token() != Token::EOF {
+        // A final semicolon introduces an empty (hidden) section.
+        while self.separator || self.lexer.peek_token() != Token::EOF {
+            self.separator = false;
             let part = self.parse_part();
             self.parts.push(part);
         }
@@ -155,15 +181,20 @@ impl Parser {
         let mut exponent_digit_count = 0;
         let mut number = NumberState::Integer;
         let mut index = 0;
-        let mut currency = None;
-        let mut is_time = false;
+        let mut fraction = None;
+        let mut korean = false;
+        let mut short_ampm = false;
+        let mut fractional_seconds = 0;
 
         while token != Token::EOF && token != Token::Separator {
-            let next_token = self.lexer.next_token();
+            let mut next_token = self.lexer.next_token();
             let token_is_digit = token.is_digit();
             is_number = is_number || token_is_digit;
             let next_token_is_digit = next_token.is_digit();
             if token_is_digit {
+                if fraction.is_some() {
+                    return ParsePart::Error(ErrorPart {});
+                }
                 if is_scientific {
                     exponent_digit_count += 1;
                 } else if found_decimal_dot {
@@ -173,12 +204,20 @@ impl Parser {
                 }
             }
             match token {
-                Token::General => {
-                    if tokens.is_empty() {
-                        return ParsePart::General(GeneralPart {});
-                    } else {
+                Token::General => tokens.push(TextToken::General),
+                Token::Fraction(denominator) => {
+                    if !last_token_is_digit || !number.is_integer() {
                         return ParsePart::Error(ErrorPart {});
                     }
+                    let start = tokens.iter().rposition(|t| !matches!(t, TextToken::Digit(_)))
+                        .map_or(0, |i| i + 1);
+                    let numerator: String = tokens.drain(start..).filter_map(|t| match t {
+                        TextToken::Digit(d) => Some(d.kind),
+                        _ => None,
+                    }).collect();
+                    digit_count -= numerator.len() as i32;
+                    fraction = Some(Fraction { numerator, denominator });
+                    tokens.push(TextToken::Fraction);
                 }
                 Token::Comma => {
                     // If it is in between digit tokens then we use the thousand separator
@@ -194,6 +233,17 @@ impl Parser {
                 Token::Percent => {
                     tokens.push(TextToken::Literal('%'));
                     percent += 1;
+                }
+                Token::Period if matches!(tokens.last(), Some(TextToken::Second | TextToken::SecondPadded
+                    | TextToken::ElapsedSecond | TextToken::ElapsedSecondPadded)) && next_token == Token::Zero => {
+                    while next_token == Token::Zero {
+                        fractional_seconds += 1;
+                        next_token = self.lexer.next_token();
+                    }
+                    if fractional_seconds > 3 {
+                        return ParsePart::Error(ErrorPart {});
+                    }
+                    tokens.push(TextToken::Period);
                 }
                 Token::Period => {
                     if is_number && !found_decimal_dot {
@@ -211,10 +261,13 @@ impl Parser {
                     color = Some(index);
                 }
                 Token::Condition(cmp, value) => {
+                    if value.abs() >= 1e308 {
+                        return ParsePart::Error(ErrorPart {});
+                    }
                     condition = Some((cmp, value));
                 }
                 Token::Currency(c) => {
-                    currency = Some(c);
+                    tokens.push(TextToken::Literal(c));
                 }
                 Token::QuestionMark => {
                     tokens.push(TextToken::Digit(Digit {
@@ -241,9 +294,6 @@ impl Parser {
                     index += 1;
                 }
                 Token::Literal(value) => {
-                    if value == ':' {
-                        is_time = true;
-                    }
                     tokens.push(TextToken::Literal(value));
                 }
                 Token::Text(value) => {
@@ -279,23 +329,17 @@ impl Parser {
                     is_date = true;
                     tokens.push(TextToken::MonthName);
                 }
-                Token::Month => {
-                    if is_time {
-                        // minute
-                        tokens.push(TextToken::Minute);
-                    } else {
-                        is_date = true;
-                        tokens.push(TextToken::Month);
-                    }
+                Token::Month | Token::MonthPadded => {
+                    is_date = true;
+                    tokens.push(if token == Token::Month { TextToken::Month } else { TextToken::MonthPadded });
                 }
-                Token::MonthPadded => {
-                    if is_time {
-                        // minute padded
-                        tokens.push(TextToken::MinutePadded);
-                    } else {
-                        is_date = true;
-                        tokens.push(TextToken::MonthPadded);
-                    }
+                Token::Locale(tag) => {
+                    korean = matches!(tag.trim_start_matches('0'), "412" | "ko-KR");
+                }
+                Token::KoreanDay(long) => {
+                    is_date = true;
+                    korean = true;
+                    tokens.push(if long { TextToken::DayName } else { TextToken::DayNameShort });
                 }
                 Token::MonthLetter => {
                     is_date = true;
@@ -311,25 +355,22 @@ impl Parser {
                 }
                 Token::Hour => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::Hour);
                 }
                 Token::HourPadded => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::HourPadded);
                 }
                 Token::Second => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::Second);
                 }
                 Token::SecondPadded => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::SecondPadded);
                 }
-                Token::AMPM => {
+                Token::AMPM | Token::ShortAmPm => {
+                    short_ampm = token == Token::ShortAmPm;
                     is_date = true;
                     use_ampm = true;
                     tokens.push(TextToken::AMPM);
@@ -359,45 +400,61 @@ impl Parser {
                 Token::EOF => {}
                 Token::ElapsedHour => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::ElapsedHour);
                 }
                 Token::ElapsedMinute => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::ElapsedMinute);
                 }
                 Token::ElapsedSecond => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::ElapsedSecond);
                 }
                 Token::ElapsedHourPadded => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::ElapsedHourPadded);
                 }
                 Token::ElapsedMinutePadded => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::ElapsedMinutePadded);
                 }
                 Token::ElapsedSecondPadded => {
                     is_date = true;
-                    is_time = true;
                     tokens.push(TextToken::ElapsedSecondPadded);
                 }
             }
             last_token_is_digit = token_is_digit;
             token = next_token;
         }
+        self.separator = token == Token::Separator;
+        if matches!(tokens.as_slice(), [TextToken::General]) && color.is_none() && condition.is_none() {
+            return ParsePart::General(GeneralPart {});
+        }
         if is_date {
             if is_number {
                 return ParsePart::Error(ErrorPart {});
             }
+            // A one- or two-letter m is a minute immediately after hours or before seconds.
+            let mut previous = None;
+            for i in 0..tokens.len() {
+                use TextToken::*;
+                if matches!(tokens[i], Literal(_) | Text(_) | Ghost(_) | Spacer(_)) { continue; }
+                if matches!(tokens[i], Month | MonthPadded) {
+                    let next = tokens[i + 1..].iter().find(|t| !matches!(t, Literal(_) | Text(_) | Ghost(_) | Spacer(_)));
+                    if matches!(previous.map(|j: usize| &tokens[j]), Some(Hour | HourPadded | ElapsedHour | ElapsedHourPadded))
+                        || matches!(next, Some(Second | SecondPadded)) {
+                        tokens[i] = if matches!(tokens[i], Month) { Minute } else { MinutePadded };
+                    }
+                }
+                previous = Some(i);
+            }
             ParsePart::Date(DatePart {
                 color,
+                condition,
                 use_ampm,
+                short_ampm,
+                korean,
+                fractional_seconds,
                 tokens,
             })
         } else {
@@ -413,7 +470,7 @@ impl Parser {
                 is_scientific,
                 scientific_minus,
                 exponent_digit_count,
-                currency,
+                fraction,
             })
         }
     }

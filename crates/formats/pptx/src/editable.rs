@@ -68,7 +68,7 @@ fn offset_of(dist: i64, dir: i64) -> (i64, i64) {
 
 /// The direction and distance `(dir, dist)` of the offset (x, y). The hint, a direction and distance the shadow already
 /// has, is kept when it gives this offset back exactly; otherwise both are computed from the offset.
-fn dir_dist_of(x: i64, y: i64, hint: Option<(i64, i64)>) -> (i64, i64) {
+pub(crate) fn dir_dist_of(x: i64, y: i64, hint: Option<(i64, i64)>) -> (i64, i64) {
     if let Some((dir, dist)) = hint {
         if (0..DIR_TURN).contains(&dir) && (0..=MAX_COORDINATE).contains(&dist) && offset_of(dist, dir) == (x, y) {
             return (dir, dist);
@@ -387,6 +387,9 @@ mod tests {
     fn a_diagonal_offset_without_a_direction_gets_one_from_its_offset() {
         let shadow = canonical_shadow(&Shadow { x: 3_000, y: -4_000, blur: 0, spread: 0, color: "#000000".into(), direction_60000ths: None, distance_emu: None });
         assert_eq!((shadow.x, shadow.y, shadow.distance_emu), (3_000, -4_000, Some(5_000)));
+        let check = |s: &Shadow| crate::guard::check_shadows(std::slice::from_ref(s), designllm_contracts::NodeKind::Rectangle, "n", "in slides");
+        check(&shadow).unwrap();
+        assert!(check(&Shadow { x: MAX_COORDINATE, y: MAX_COORDINATE, ..shadow.clone() }).is_err());
         let mut losses = Vec::new();
         let xml = effect_list_xml(std::slice::from_ref(&shadow), "n", &mut losses).unwrap();
         assert_eq!(with_element(&xml, read_effect_list), Some(vec![shadow]), "{xml}");

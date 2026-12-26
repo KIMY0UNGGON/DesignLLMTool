@@ -88,6 +88,19 @@ impl<'a> Model<'a> {
             Ok(f) => f.floor() as u32,
             Err(e) => return e,
         };
+        if self.evaluation.korean_text_format {
+            match n {
+                1..=128 | 255 => return CalcResult::String((n as u8 as char).to_string()),
+                129..=254 => return CalcResult::String(" ".into()),
+                0x8100..=0xffff => {
+                    let bytes = (n as u16).to_be_bytes();
+                    return CalcResult::String(
+                        std::str::from_utf8(&bytes).unwrap_or("�").to_owned(),
+                    );
+                }
+                _ => {}
+            }
+        }
         match win1252_to_char(n) {
             Some(c) => CalcResult::String(c.to_string()),
             None => CalcResult::new_error(Error::VALUE, cell, "Invalid character code".to_string()),
@@ -105,6 +118,16 @@ impl<'a> Model<'a> {
         };
         match s.chars().next() {
             None => CalcResult::new_error(Error::VALUE, cell, "Empty string".to_string()),
+            Some(c) if self.evaluation.korean_text_format && !c.is_ascii() => {
+                let first = if c.len_utf16() == 2 {
+                    char::REPLACEMENT_CHARACTER
+                } else {
+                    c
+                };
+                let mut bytes = [0; 4];
+                first.encode_utf8(&mut bytes);
+                CalcResult::Number(u16::from_be_bytes([bytes[0], bytes[1]]) as f64)
+            }
             Some(c) => match char_to_win1252(c) {
                 Some(n) => CalcResult::Number(n as f64),
                 None => CalcResult::new_error(
@@ -126,17 +149,28 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         match char::from_u32(n) {
-            Some(c) if n > 0 => CalcResult::String(c.to_string()),
-            _ => {
-                CalcResult::new_error(Error::VALUE, cell, "Invalid Unicode code point".to_string())
+            Some(c) if n > 0 && n & 0xffff < 0xfffe && !(0xfdd0..=0xfdef).contains(&n) => {
+                CalcResult::String(c.to_string())
             }
+            _ => CalcResult::new_error(
+                if n > 0 && n <= 0x10ffff {
+                    Error::NA
+                } else {
+                    Error::VALUE
+                },
+                cell,
+                "Invalid Unicode code point".to_string(),
+            ),
         }
     }
 
     /// CLEAN(text) — Removes all non-printable characters (code points 0-31) from text.
     pub(crate) fn fn_clean(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.apply_text_unary(args, cell, |s| {
-            s.chars().filter(|&c| (c as u32) >= 32).collect()
+            super::byte_functions::control_units(s)
+                .chars()
+                .filter(|&c| (c as u32) >= 32)
+                .collect()
         })
     }
 

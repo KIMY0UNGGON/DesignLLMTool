@@ -15,6 +15,8 @@ use designllm_package::Package;
 
 use crate::word_axes::{Assets, Product};
 
+mod nts_composite;
+
 /// Tolerance of a line measurement (pt). Word's PDF baselines are read to 0.01 pt; the model's residuals are below 0.02.
 const TOL: f64 = 0.05;
 /// Tolerance of a table row measurement (pt). Word's table tails vary by about 0.1 pt between cases.
@@ -894,6 +896,39 @@ fn word_16_cell_margins_bottom_0_and_200_exact_30pt() {
 fn word_16_cell_margins_top_0_and_200_exact_30pt() {
     let word = [("R01C2", 114.98), ("R02C1", 144.98), ("R03C1", 174.98), ("R04C1", 204.98), ("AFTER", 225.02)];
     check_table3(&mar3((0, 0), (200, 0), EXACT_600), 114.98, &word);
+}
+
+/// A side that neither the cell nor the table of a file gives comes from the table style (record 265, `M_*` of
+/// tests/word-oracle/table_cell_widow_cases.py): the cell's padding and the first margin, which places the table, both read it.
+#[test]
+fn a_files_table_takes_the_missing_cell_margins_from_its_table_style() {
+    use designllm_contracts::{CellPadding, FlowBlock};
+    const TWIP: i64 = 635;
+    let sides = |top: i64, right: i64, bottom: i64, left: i64| CellPadding { top: Some(top * TWIP), right: Some(right * TWIP), bottom: Some(bottom * TWIP), left: Some(left * TWIP) };
+    let mar = |name: &str, inner: &str| format!("<w:{name}>{inner}</w:{name}>");
+    let side = |name: &str, w: u32| format!(r#"<w:{name} w:w="{w}" w:type="dxa"/>"#);
+    let style = |inner: String| format!(r#"<w:style w:type="table" w:styleId="T3"><w:name w:val="Grid 300"/><w:tblPr>{}</w:tblPr></w:style>"#, mar("tblCellMar", &inner));
+    let wide = style(side("left", 300) + &side("right", 300));
+    let tall = style(side("top", 200) + &side("bottom", 200));
+    let (named, none) = (r#"<w:tblStyle w:val="T3"/>"#, "");
+    for (case, styles, tblpr, tcpr, want) in [
+        ("M_normal108", none, none.to_string(), String::new(), sides(0, 108, 0, 108)),
+        ("M_explicit300_normal108", wide.as_str(), named.to_string(), String::new(), sides(0, 300, 0, 300)),
+        ("M_explicit_tb200", tall.as_str(), named.to_string(), String::new(), sides(200, 0, 200, 0)),
+        ("the table's own left", wide.as_str(), named.to_string() + &mar("tblCellMar", &side("left", 50)), String::new(), sides(0, 300, 0, 50)),
+        ("the cell's own left", wide.as_str(), named.to_string(), mar("tcMar", &side("left", 70)), sides(0, 300, 0, 70)),
+    ] {
+        let table = format!("<w:tbl><w:tblPr>{tblpr}</w:tblPr><w:tblGrid><w:gridCol w:w=\"9000\"/></w:tblGrid><w:tr><w:tc><w:tcPr>{tcpr}</w:tcPr>{}</w:tc></w:tr></w:tbl>", line_para("R01C1"));
+        let bytes = package_styled(&(table + &line_para("AFTER")), TNR, 12, styles);
+        let document = crate::verify::read_written(&bytes).unwrap().document;
+        let table = document.sections.iter().flat_map(|s| &s.blocks).find_map(|b| if let FlowBlock::Table(t) = b { Some(t) } else { None }).expect(case);
+        assert_eq!(table.rows[0][0].padding, want, "{case}");
+        let package = Package::open(&bytes).unwrap();
+        let tree = crate::tree::Tree::parse(package.part("word/document.xml").unwrap()).unwrap();
+        let node = tree.root().descendants().find(|n| crate::tree::is_w(*n, "tbl")).unwrap();
+        let styles = crate::styles::StyleTable::parse(Some(package.part("word/styles.xml").unwrap())).unwrap();
+        assert_eq!(Some(crate::table_rows::table_frame(node, &styles).first_margin), want.left, "{case}");
+    }
 }
 
 // PGB (§4.2 page boundary): a filler line of `d` pt (exact) leaving `r` pt on page 1, then a table of three one-column rows, all
@@ -2327,11 +2362,11 @@ fn word_16_font_slots_a_run_does_not_name_come_from_its_style() {
 /// `mark_slot_cases.py` round 7 (record 311, kr-nts__13): a run of ① or ■ under a style naming only ascii and eastAsia (바탕) takes
 /// the hAnsi face. With no `w:docDefaults` that is the Normal template's 맑은 고딕 (AFTER − B001 31.10, U+00A0 too); a U+00A0 under
 /// document defaults naming hAnsi Times New Roman, or naming only ascii (TNR or 맑은 고딕), is Word's Times New Roman (25.34). ASCII
-/// text keeps the style's ascii 바탕 (26.78), and so does ① when the run names hAnsi 바탕. (Under a TNR hAnsi Word draws ① in
-/// Cambria Math, 25.58; the product's fallback for it differs and is not tested here.)
+/// text keeps the style's ascii 바탕 (26.78), and so does ① when the run names hAnsi 바탕. Under a TNR hAnsi Word draws ① in
+/// Cambria Math (25.58) and ⑴ and ⓐ in MS Gothic, with the line of an East Asian face (26.78, record 313).
 #[test]
 fn word_16_hansi_text_takes_the_hansi_face_or_words_default() {
-    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang"];
+    const FONTS: &[&str] = &["Times New Roman", "Malgun Gothic", "Batang", "Cambria Math", "MS Gothic"];
     if !Product::new().has_fonts("word_16_hansi_text_takes_the_hansi_face_or_words_default", FONTS) {
         return;
     }
@@ -2356,9 +2391,14 @@ fn word_16_hansi_text_takes_the_hansi_face_or_words_default() {
         ("h_ascii", test("T001 text", ""), String::new(), 26.78),
         ("h_named", test("\u{2460}", r#"<w:rFonts w:hAnsi="바탕"/>"#), String::new(), 26.78),
         ("h_nb", test("\u{a0}", ""), String::new(), 31.10),
-        ("h_dd_tnr_nb", test("\u{a0}", ""), all_tnr, 25.34),
+        ("h_dd_tnr_nb", test("\u{a0}", ""), all_tnr.clone(), 25.34),
         ("h_dd_noh_nb", test("\u{a0}", ""), format!(r#"<w:rFonts w:ascii="{TNR}"/>"#), 25.34),
         ("h_dd_noh_mal_nb", test("\u{a0}", ""), r#"<w:rFonts w:ascii="맑은 고딕"/>"#.to_string(), 25.34),
+        ("h_dd_tnr", test("\u{2460}", ""), all_tnr.clone(), 25.58),
+        ("h_dd_noh", test("\u{2460}", ""), format!(r#"<w:rFonts w:ascii="{TNR}"/>"#), 25.58),
+        ("h_dd_noh_mal", test("\u{2460}", ""), r#"<w:rFonts w:ascii="맑은 고딕"/>"#.to_string(), 25.58),
+        ("h_dd_tnr_paren", test("\u{2474}", ""), all_tnr.clone(), 26.78),
+        ("h_dd_tnr_letter", test("\u{24d0}", ""), all_tnr.clone(), 26.78),
     ];
     for (name, body, defaults, word) in cases {
         let mut package = Package::open(&package_styled(&format!("{}{body}{}", token("B001 before"), token("AFTER line")), TNR, 12, "")).unwrap();
@@ -9138,8 +9178,7 @@ fn word_16_balanced_spaces_take_half_a_full_width_space_and_twice_the_spacing() 
         let Some(found) = oracle_differences_skip21(jsonl, prefix, &cases, (0.5, 0.5), hwp_form_case, &[]) else { return };
         differences.extend(found.into_iter().map(|d| format!("{prefix}{d}")));
     }
-    // `dbl/`: per face `가나 あ漢ab` at −1 pt; the Hangul, the space and the kana (가, 나, あ), as the Han and Latin letters after
-    // them take the East Asian-Latin space, which is not measured with character spacing.
+    // `dbl/`: per face `가나 あ漢ab` at −1 pt, including Han and both Latin letters (334).
     for record in jsonl.lines().skip(1) {
         let record: serde_json::Value = serde_json::from_str(record).unwrap();
         let id = record["id"].as_str().unwrap();
@@ -9151,7 +9190,7 @@ fn word_16_balanced_spaces_take_half_a_full_width_space_and_twice_the_spacing() 
         let word: Vec<(String, f64, f64)> = lines.iter().flat_map(|line| line.as_array().unwrap().iter().filter(|c| !c[0].as_str().unwrap().trim().is_empty()).map(|c| (c[0].as_str().unwrap().to_owned(), c[1].as_f64().unwrap(), c[2].as_f64().unwrap()))).collect();
         assert_eq!(word.len(), product.len(), "{id}");
         // Word's PDF names 나 가 in MS Gothic and Yu Gothic: the characters are matched by position.
-        let checked = ["가", "나", "あ"];
+        let checked = ["가", "나", "あ", "漢", "a", "b"];
         if let Some((w, p)) = word.iter().zip(&product).find(|(w, p)| checked.contains(&w.0.as_str()) && ((w.1 - p.1).abs() > 0.5 || (w.2 - p.2).abs() > 0.5)) {
             differences.push(format!("{id}: Word {w:?}, product {p:?}"));
         }
@@ -11791,4 +11830,56 @@ fn a_merged_cell_divided_by_a_page_break_aligns_its_text_in_its_part_as_word_doe
         }
     }
     assert!(misses.is_empty(), "{misses:#?}");
+}
+
+/// Reduced NTS table, Word 16.0.10417 Korean PDF (word-corpus-roundtrip.md, record 335).
+#[test]
+fn word_16_one_dot_leader_rows_take_the_substitute_faces_height() {
+    if !Product::new().has_fonts("one dot leader", &["Batang", "Malgun Gothic", "MS Gothic", "HCR Batang"]) {
+        return;
+    }
+    let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    let rows = ["․", "․", "․", "․", "․", "․", "․", "■", "■"].map(|mark| format!(
+        r#"<w:tr><w:tc><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:rPr><w:rFonts w:ascii="함초롬바탕" w:eastAsia="함초롬바탕"/><w:sz w:val="20"/></w:rPr><w:t>{mark}</w:t></w:r><w:r><w:rPr><w:rFonts w:ascii="신명 중명조" w:eastAsia="신명 중명조"/><w:sz w:val="20"/></w:rPr><w:t xml:space="preserve"> 신청인의 사업</w:t></w:r></w:p></w:tc></w:tr>"#
+    )).concat();
+    let params = serde_json::json!({"parts": {
+        "document": format!(r#"<w:document {w}><w:body><w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid>{rows}</w:tbl><w:sectPr/></w:body></w:document>"#),
+        "settings": format!(r#"<w:settings {w}><w:compat><w:spaceForUL/><w:balanceSingleByteDoubleByteWidth/><w:doNotLeaveBackslashAlone/><w:ulTrailSpace/><w:doNotExpandShiftReturn/><w:adjustLineHeightInTable/><w:useFELayout/></w:compat></w:settings>"#),
+        "styles": format!(r#"<w:styles {w}/>"#)
+    }});
+    let Some(scene) = product_scene(&hwp_form_case("nts", &params)) else { return };
+    let mut positions = Vec::new();
+    for primitive in &scene.pages[0].primitives {
+        if let Primitive::Text { origin, text, shaped, .. } = primitive {
+            let face = match text.as_str() {
+                "․" => "MS Gothic",
+                "■" => "Malgun Gothic",
+                _ => continue,
+            };
+            assert!(shaped.fonts_used.iter().any(|f| designllm_render::face_matches_family(f, face)));
+            positions.push(pt(origin.y));
+        }
+    }
+    let word = [95.90, 108.86, 121.94, 134.90, 147.98, 160.94, 173.90, 189.74, 207.02];
+    assert_eq!(positions.len(), word.len());
+    for (y, expected) in positions.iter().zip(word) {
+        assert!((y - positions[0] - (expected - word[0])).abs() < 0.5, "{positions:?}");
+    }
+}
+
+#[test]
+fn word_16_auto_space_uses_the_left_runs_spacing_across_a_style_boundary() {
+    if !Product::new().has_fonts("auto space across runs", &["Malgun Gothic"]) {
+        return;
+    }
+    let w = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
+    for (balance, width) in [("<w:balanceSingleByteDoubleByteWidth/>", 10.08), ("", 11.28)] {
+        let params = serde_json::json!({"parts": {
+            "document": format!(r#"<w:document {w}><w:body><w:p><w:r><w:rPr><w:spacing w:val="-20"/></w:rPr><w:t>漢</w:t></w:r><w:r><w:t>a</w:t></w:r></w:p><w:sectPr/></w:body></w:document>"#),
+            "settings": format!(r#"<w:settings {w}><w:compat>{balance}</w:compat></w:settings>"#),
+            "styles": format!(r#"<w:styles {w}><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Malgun Gothic" w:eastAsia="Malgun Gothic"/><w:sz w:val="20"/></w:rPr></w:rPrDefault></w:docDefaults></w:styles>"#)
+        }});
+        let Some(text) = product_graphemes13(&hwp_form_case("split", &params)) else { return };
+        assert!((text[1].1 - text[0].1 - width).abs() < 0.2, "{text:?}");
+    }
 }

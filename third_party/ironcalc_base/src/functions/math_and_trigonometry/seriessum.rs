@@ -24,9 +24,6 @@ impl<'a> Model<'a> {
             Ok(v) => v,
             Err(e) => return e,
         };
-        if x == 0.0 {
-            return CalcResult::new_error(Error::NUM, cell, "SERIESSUM: x=0".to_string());
-        }
         let n = match self.get_number_no_bools(&args[1], cell) {
             Ok(v) => v,
             Err(e) => return e,
@@ -36,6 +33,9 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
+        if x == 0.0 && n <= 0.0 {
+            return CalcResult::new_error(Error::NUM, cell, "Undefined power".into());
+        }
         let coeffs = match self.eval_to_array(&args[3], cell) {
             Ok(a) => a,
             Err(e) => return e,
@@ -47,19 +47,22 @@ impl<'a> Model<'a> {
             for node in row {
                 let coeff = match node {
                     ArrayNode::Number(v) => *v,
-                    ArrayNode::Boolean(b) => {
-                        if *b {
-                            1.0
-                        } else {
-                            0.0
+                    ArrayNode::String(text) => match self.cast_number(text) {
+                        Some(n) => n,
+                        None => {
+                            return CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Invalid coefficient".into(),
+                            )
                         }
-                    }
+                    },
                     ArrayNode::Empty => 0.0,
-                    ArrayNode::String(_) => {
+                    ArrayNode::Boolean(_) => {
                         return CalcResult::new_error(
                             Error::VALUE,
                             cell,
-                            "SERIESSUM: coefficients must be numeric".to_string(),
+                            "Invalid coefficient".into(),
                         )
                     }
                     ArrayNode::Error(e) => {

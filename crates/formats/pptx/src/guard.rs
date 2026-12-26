@@ -131,7 +131,7 @@ pub fn check_shadow_preset(preset: &str, node_id: &str, context: &str) -> DltRes
 }
 
 /// Refuses the shadows of a node that the canonical form cannot hold (see `editable`): a rectangle or ellipse kind (the
-/// preset is checked by `check_shadow_preset`), at most one shadow, no spread, an offset on one axis, and a colour of
+/// preset is checked by `check_shadow_preset`), at most one shadow, no spread, a representable distance, and a colour of
 /// `#RRGGBB` or `#RRGGBBAA`. A blur is written with a loss entry instead of being refused. An empty list is always
 /// accepted, so a shadow can be cleared on any node.
 pub fn check_shadows(shadows: &[Shadow], kind: NodeKind, node_id: &str, context: &str) -> DltResult<()> {
@@ -149,18 +149,15 @@ pub fn check_shadows(shadows: &[Shadow], kind: NodeKind, node_id: &str, context:
     if shadow.spread != 0 {
         return Err(refuse(format!("shadow spread is not supported {context} yet"), id));
     }
-    if shadow.x != 0 && shadow.y != 0 {
-        return Err(refuse(
-            format!("a diagonal shadow offset is not supported {context} yet; the offset must lie on one axis"),
-            id,
-        ));
-    }
     if shadow.blur < 0 {
         return Err(DltError::invalid(format!("{node_id}: a shadow blur cannot be negative")));
     }
     let max = MAX_COORDINATE as u64;
     if [shadow.x, shadow.y, shadow.blur].iter().any(|value| value.unsigned_abs() > max) {
         return Err(refuse(format!("a shadow value is outside the range that PowerPoint stores {context}"), id));
+    }
+    if crate::editable::dir_dist_of(shadow.x, shadow.y, shadow.direction_60000ths.zip(shadow.distance_emu)).1 > MAX_COORDINATE {
+        return Err(refuse(format!("shadow distance is outside the range that PowerPoint stores {context}"), id));
     }
     if parse_colour(&shadow.color).is_none() {
         return Err(DltError::invalid(format!("{node_id}: shadow colour {:?} must be #RRGGBB or #RRGGBBAA", shadow.color)));

@@ -40,6 +40,11 @@ fn text_props(size: u32, fill: &str) -> String {
 
 /// The chart part for `spec`, with `cache` written beside its references.
 pub fn write(spec: &WorkbookChartSpec, cache: &ChartCache) -> String {
+    write_with_title(spec, cache, false)
+}
+
+/// Excel supplies the title of a newly inserted chart from its language or its single series.
+pub fn write_with_title(spec: &WorkbookChartSpec, cache: &ChartCache, automatic: bool) -> String {
     let mut out = String::with_capacity(4096);
     out.push_str(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>"#);
     out.push_str(r#"<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">"#);
@@ -49,6 +54,12 @@ pub fn write(spec: &WorkbookChartSpec, cache: &ChartCache) -> String {
             out.push_str("<c:title>");
             rich_text(&mut out, title, 1400, true);
             out.push_str(r#"<c:overlay val="0"/></c:title><c:autoTitleDeleted val="0"/>"#);
+        }
+        None if automatic => {
+            out.push_str(r#"<c:title><c:overlay val="0"/><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln><a:effectLst/></c:spPr>"#);
+            out.push_str(r#"<c:txPr><a:bodyPr rot="0" spcFirstLastPara="1" vertOverflow="ellipsis" vert="horz" wrap="square" anchor="ctr" anchorCtr="1"/><a:lstStyle/><a:p><a:pPr>"#);
+            out.push_str(r#"<a:defRPr sz="1400" b="0" i="0" u="none" strike="noStrike" kern="1200" spc="0" baseline="0"><a:solidFill><a:schemeClr val="tx1"><a:lumMod val="65000"/><a:lumOff val="35000"/></a:schemeClr></a:solidFill>"#);
+            out.push_str(r#"<a:latin typeface="+mn-lt"/><a:ea typeface="+mn-ea"/><a:cs typeface="+mn-cs"/></a:defRPr></a:pPr><a:endParaRPr lang="ko-KR"/></a:p></c:txPr></c:title><c:autoTitleDeleted val="0"/>"#);
         }
         None => out.push_str(r#"<c:autoTitleDeleted val="1"/>"#),
     }
@@ -164,9 +175,9 @@ fn plot(out: &mut String, spec: &WorkbookChartSpec, cache: &ChartCache) {
         WorkbookChartType::Pie | WorkbookChartType::Doughnut => {
             let doughnut = spec.chart_type == WorkbookChartType::Doughnut;
             out.push_str(if doughnut { r#"<c:doughnutChart><c:varyColors val="1"/>"# } else { r#"<c:pieChart><c:varyColors val="1"/>"# });
-            // A pie shows its first series only, as Excel does.
-            if let Some(item) = spec.series.first() {
-                pie_series(out, item, &cached_of(0), spec, cache);
+            // Every series is kept; a pie draws its first series only, as Excel does.
+            for (index, item) in spec.series.iter().enumerate() {
+                pie_series(out, index, item, &cached_of(index), spec, cache);
             }
             out.push_str(if doughnut { r#"<c:firstSliceAng val="0"/><c:holeSize val="50"/></c:doughnutChart>"# } else { r#"<c:firstSliceAng val="0"/></c:pieChart>"# });
         }
@@ -221,8 +232,8 @@ fn area_series(out: &mut String, index: usize, item: &WorkbookChartSeries, cache
 }
 
 /// `c:ser` of a pie or doughnut: slices take the automatic colours of the theme (`varyColors`).
-fn pie_series(out: &mut String, item: &WorkbookChartSeries, cached: &SeriesCache, spec: &WorkbookChartSpec, cache: &ChartCache) {
-    open_series(out, 0, item, cached);
+fn pie_series(out: &mut String, index: usize, item: &WorkbookChartSeries, cached: &SeriesCache, spec: &WorkbookChartSpec, cache: &ChartCache) {
+    open_series(out, index, item, cached);
     data_labels(out, spec);
     categories(out, spec, cache);
     values(out, &item.values, &cached.values);
@@ -486,6 +497,19 @@ mod tests {
         assert_eq!(back.series[0].chart_type, None);
         assert_eq!(back.series[1].chart_type, Some(WorkbookChartType::Line));
         assert_eq!(write(&back, &cached), xml, "the spec read back writes the same part");
+    }
+
+    #[test]
+    fn a_pie_writes_every_series_and_reads_them_back() {
+        // Excel saves both series of a pie whose range covers two columns (measured 2026-12-13); the pie draws the first.
+        let (pie, cached) = two_series(WorkbookChartType::Pie, None);
+        let xml = write(&pie, &cached);
+        assert_eq!(xml.matches("<c:ser>").count(), 2, "both series are written");
+        let chart = crate::parse(xml.as_bytes(), None).expect("the pie reads back");
+        let back = crate::spec_of(&chart).expect("the pie has a spec");
+        assert_eq!(back.chart_type, WorkbookChartType::Pie);
+        assert_eq!(back.series.len(), 2);
+        assert_eq!(back.series[1].values, "Sheet1!$C$2:$C$4");
     }
 
     #[test]

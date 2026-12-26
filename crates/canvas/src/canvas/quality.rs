@@ -216,6 +216,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_poster_sizes_leave_room_for_the_hero_placeholder() {
+        let renderer = renderer();
+        for info in templates::catalog().into_iter().filter(|info| info.id == "poster_a3") {
+            let doc = templates::build(&info.id, info.size.unwrap()).unwrap();
+            let found = laid_out_warnings(&doc, &renderer);
+            assert!(!found.iter().any(|d| d.code == "PADDING_CRAMPED"), "{found:?}");
+        }
+    }
+
     /// The review's false positives: a bracketed label before its value is text, not a field. The poster with its facts written
     /// as `[장소] 성수동 새봄홀` passes.
     #[test]

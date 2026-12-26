@@ -946,7 +946,7 @@ fn poster_a3(width: i64, height: i64) -> CanvasDocument {
         at(0, 0, 1, 1),
         rounded(graded("#FDBA74", "#FB923C", 90_000), 8 * MM),
         LayoutSpec { mode: "column".into(), justify: Some(designllm_contracts::Justify::Center), align: "center".into(), width_mode: "fill".into(), height_mode: "fill".into(), ..Default::default() },
-        vec![leaf("hero.message", NodeKind::Text, at(0, 0, 1, 1), text_style(96 * PT, "#431407", true, "center"), "[핵심 메시지]", size_spec("fill", "hug"))],
+        vec![leaf("hero.message", NodeKind::Text, at(0, 0, 1, 1), text_style(if width <= 210 * MM { 68 * PT } else { 96 * PT }, "#431407", true, "center"), "[핵심 메시지]", size_spec("fill", "hug"))],
     );
     let glyphs = ["map-pin", "info", "phone"];
     let items: Vec<Node> = ["[장소]", "[주최]", "[문의 번호]"]

@@ -212,7 +212,7 @@ fn op_scope(op: &Operation, existing: &BTreeSet<String>) -> Option<(Vec<String>,
         // A header or footer edit names no node: a whole-document change, as for UpdateFields.
         SetStoryText { .. } => return None,
         // A comment is named by its w:id, not a node; accepting or rejecting the changes reaches the whole document.
-        RemoveComment { .. } | ResolveAllRevisions { .. } => return None,
+        RemoveComment { .. } | ReplyComment { .. } | SetCommentDone { .. } | ResolveAllRevisions { .. } | ResolveRevision { .. } => return None,
         // Each of these addresses what op_targets lists and creates nothing. Listed, not `_`: an Operation added to the
         // enum must be placed here and in op_targets (both matches are exhaustive).
         ReplaceText { .. } | SetTextStyleRange { .. } | SetText { .. } | SetGeometry { .. } | RemoveNode { .. }
@@ -573,7 +573,7 @@ mod tests {
     #[test]
     fn workbook_structure_changes_require_whole_document_scope() {
         use designllm_contracts::OfficeEdit::*;
-        for edit in [InsertRows { row: 0, count: 1 }, DeleteRows { row: 0, count: 1 }, InsertColumns { column: 0, count: 1 }, DeleteColumns { column: 0, count: 1 }, CopyRange { from: "A1".into(), to: "B1".into(), mode: Default::default() }, MoveRange { from: "A1".into(), to: "B1".into() }, AutoFill { source: "A1".into(), destination: "A1:A2".into(), kind: Default::default() }] {
+        for edit in [InsertRows { row: 0, count: 1, above: false }, DeleteRows { row: 0, count: 1 }, InsertColumns { column: 0, count: 1 }, DeleteColumns { column: 0, count: 1 }, CopyRange { from: "A1".into(), to: "B1".into(), mode: Default::default() }, MoveRange { from: "A1".into(), to: "B1".into() }, AutoFill { source: "A1".into(), destination: "A1:A2".into(), kind: Default::default() }] {
             let op = Operation::EditOfficeObject { object_id: "1".into(), edit };
             assert!(op_scope(&op, &BTreeSet::new()).is_none());
         }

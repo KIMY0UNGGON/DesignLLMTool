@@ -14,7 +14,7 @@ use super::Screen;
 const KINDS: [&str; 2] = ["hwpx", "hwp"];
 
 /// A `kind` document with `가나다라` (centred), `마바사` and `아자차` (right), drawn in the editor.
-fn three(host: &mut Host, kind: &str) -> (String, Window, [String; 3]) {
+pub(super) fn three(host: &mut Host, kind: &str) -> (String, Window, [String; 3]) {
     three_with(host, kind, None)
 }
 
@@ -166,7 +166,7 @@ fn hangul_range_cut_and_paste_over_a_selection() {
 }
 
 /// A two-cell table (`칸` | `칸`).
-fn table_block() -> designllm_contracts::FlowBlock {
+pub(super) fn table_block() -> designllm_contracts::FlowBlock {
     use designllm_contracts::{FlowBlock, Paragraph, ParagraphFormat, Style, Table, TableCell, TextRun};
     let new_id = designllm_contracts::new_id;
     let cell = || TableCell {
@@ -279,8 +279,125 @@ fn hangul_range_over_a_table_or_a_picture_removes_it() {
     }
 }
 
+/// An HWPX file whose table or picture floats (글자처럼 취급 off) after the first letter of `마바사`, as Hangul saves one, opened in
+/// the editor: its id and window, and the paragraphs' ids.
+fn floating(host: &mut Host, object: &str) -> (String, Window, [String; 3]) {
+    let block = if object == "table" { table_block() } else { picture_block(host) };
+    let (made, _, _) = three_with(host, "hwpx", Some(block));
+    let dir = std::env::temp_dir().join(format!("designllm-story-{}", designllm_contracts::new_id()));
+    std::fs::create_dir(&dir).expect("a scratch directory");
+    let path = dir.join("floating.hwpx");
+    let revision = host.artifact(&made).revision;
+    host.call("artifact.save", json!({
+        "request_id": designllm_contracts::new_id(), "artifact_id": made, "expected_revision": revision,
+        "target_path": path.to_string_lossy(), "overwrite": false, "expected_target_hash": null,
+    }))
+    .expect("saved");
+    let mut package = designllm_package::Package::open(&std::fs::read(&path).expect("the file")).expect("a package");
+    let part = "Contents/section0.xml";
+    let xml = String::from_utf8(package.part(part).expect("the section").to_vec()).expect("UTF-8");
+    let tag = if object == "table" { "tbl" } else { "pic" };
+    // The object leaves its own paragraph, which goes, and stands in the text of the one before.
+    let from = xml.find(&format!("<hp:{tag} ")).expect("the object");
+    let to = xml.find(&format!("</hp:{tag}>")).expect("its end") + tag.len() + "</hp:>".len();
+    let inline = &xml[from..to];
+    let outer = (xml[..from].rfind("<hp:p ").expect("its paragraph"), to + xml[to..].find("</hp:p>").expect("the paragraph's end") + "</hp:p>".len());
+    let mut moved = inline.replacen(r#"treatAsChar="1""#, r#"treatAsChar="0""#, 1);
+    assert_ne!(moved, inline, "the object was inline");
+    if !moved.contains("textWrap=\"TOP_AND_BOTTOM\"") {
+        moved = moved.replacen("textWrap=\"SQUARE\"", "textWrap=\"TOP_AND_BOTTOM\"", 1);
+    }
+    let rest = format!("{}{}", &xml[..outer.0], &xml[outer.1..]);
+    let floated = rest.replacen("마바사</hp:t>", &format!("마</hp:t>{moved}<hp:t>바사</hp:t>"), 1);
+    assert_ne!(floated, rest, "the text to stand in");
+    package.set_part(part, floated.into_bytes()).expect("the section");
+    std::fs::write(&path, package.encode().expect("a package")).expect("written");
+    let opened = host.call("artifact.open", json!({ "request_id": designllm_contracts::new_id(), "actor": "test", "path": path.to_string_lossy(), "kind": "hwpx" }))
+        .expect("opened");
+    let _ = std::fs::remove_dir_all(&dir);
+    let id = opened["id"].as_str().expect("an id").to_owned();
+    let mut window = Window::open_with_previews(host, &id);
+    window.app.screen = Screen::Editor;
+    window.settled_draw(host, 1.0);
+    assert_eq!((window.app.floats().len(), objects(host, &id)), (1, 1), "the {object} floats and is a block");
+    let ids = ["가나다라", "마바사", "아자차"].map(|text| id_of(host, &id, text));
+    (id, window, ids)
+}
+
+/// Keys around a floating table or picture (record 488). The object is a block between the paragraph it stands in and the next one,
+/// but in the text it is not between them: Backspace and Delete join the two and the object stays. A selection after its place in the
+/// text leaves it; one with the object in it is refused, and nothing changes.
+#[test]
+fn hangul_keys_around_a_floating_object() {
+    for object in ["table", "picture"] {
+        let joined = [pair("가나다라", "center"), pair("마바사아자차", "left")];
+        for (from, pressed, at) in [(2, Key::Backspace, 0), (1, Key::Delete, 3)] {
+            let mut host = Host::start();
+            let (id, mut window, ids) = floating(&mut host, object);
+            crate::app::story_enter_tests::edit(&mut window, &mut host, &ids[from], at);
+            press(&mut window, &mut host, vec![key(pressed, Modifiers::NONE)]);
+            let notice = window.app.notices.current(std::time::Instant::now()).map(|notice| notice.text.clone());
+            assert_eq!(body(&mut host, &id)[..2], joined, "{object} {pressed:?} ({notice:?})");
+            assert_eq!((objects(&mut host, &id), window.app.floats().len()), (1, 1), "{object} {pressed:?}: the object stays");
+            assert_eq!(editor_selection(&window), (ids[1].clone(), 3, 3), "{object} {pressed:?}: where the texts meet");
+            let (again, window) = from_file(&mut window, &mut host, &id, "hwpx", &format!("float_{object}_{pressed:?}"));
+            assert_eq!(body(&mut host, &again)[..2], joined, "{object} {pressed:?}: saved");
+            assert_eq!((objects(&mut host, &again), window.app.floats().len()), (1, 1), "{object} {pressed:?}: saved");
+        }
+
+        let mut host = Host::start();
+        let (id, mut window, [_, second, third]) = floating(&mut host, object);
+        select(&mut window, &mut host, (&second, 2), (&third, 1));
+        press(&mut window, &mut host, vec![Event::Text("X".into())]);
+        let notice = window.app.notices.current(std::time::Instant::now()).map(|notice| notice.text.clone());
+        assert_eq!(body(&mut host, &id)[1].0, "마바X자차", "{object}: typed after its place ({notice:?})");
+        assert_eq!((objects(&mut host, &id), window.app.floats().len()), (1, 1), "{object}: it stays");
+
+        let mut host = Host::start();
+        let (id, mut window, [first, second, third]) = floating(&mut host, object);
+        let (before, revision) = (body(&mut host, &id), host.artifact(&id).revision);
+        for (from, to) in [((&first, 2), (&third, 1)), ((&second, 0), (&third, 1)), ((&second, 1), (&third, 1)), ((&first, 2), (&second, 2))] {
+            select(&mut window, &mut host, (from.0, from.1), (to.0, to.1));
+            press(&mut window, &mut host, vec![key(Key::Delete, Modifiers::NONE)]);
+            assert_eq!(window.message().as_deref(), Some("한글 문서에서는 떠 있는 표나 그림이 낀 선택을 아직 지우거나 덮어쓸 수 없습니다"), "{object}");
+        }
+        window.step(&mut host, "edit.select_all", json!({})).expect("select all");
+        press(&mut window, &mut host, Vec::new());
+        press(&mut window, &mut host, vec![key(Key::Delete, Modifiers::NONE)]);
+        assert_eq!((body(&mut host, &id), host.artifact(&id).revision), (before, revision), "{object}: nothing changed");
+
+        // The caret goes down past the object and up again.
+        crate::app::story_enter_tests::edit(&mut window, &mut host, &first, 1);
+        for pressed in [Key::ArrowDown, Key::ArrowDown, Key::ArrowUp, Key::ArrowUp] {
+            press(&mut window, &mut host, vec![key(pressed, Modifiers::NONE)]);
+        }
+        assert_eq!(editor_selection(&window).0, first, "{object}: back in the first paragraph");
+        window.app.finish_inline_text_edit();
+        press(&mut window, &mut host, Vec::new());
+        crate::app::story_enter_tests::edit(&mut window, &mut host, &second, 3);
+        press(&mut window, &mut host, vec![key(Key::ArrowRight, Modifiers::NONE)]);
+        // Right goes into the table's first cell, as it does with a table in the text, and past a picture.
+        let next = if object == "table" { id_of(&mut host, &id, "칸") } else { third.clone() };
+        assert_eq!(editor_selection(&window), (next, 0, 0), "{object}: Right at the end");
+    }
+}
+
+/// Remove the floating table after committing its cell text, then reopen the file.
+#[test]
+fn a_floating_table_takes_text_and_is_deleted() {
+    let mut host = Host::start();
+    let (id, mut window, _) = floating(&mut host, "table");
+    let cell = id_of(&mut host, &id, "칸");
+    crate::app::story_enter_tests::edit(&mut window, &mut host, &cell, 1);
+    press(&mut window, &mut host, vec![Event::Text("막이".into())]);
+    assert_eq!(first_cell(&mut host, &id)[0].0, "칸막이");
+    window.step(&mut host, "doc.table.delete_table", json!({})).expect("delete floating table");
+    let (again, _) = from_file(&mut window, &mut host, &id, "hwpx", "float_cell");
+    assert_eq!(objects(&mut host, &again), 0);
+}
+
 /// The paragraphs of the body's first table's first cell: text and alignment.
-fn first_cell(host: &mut Host, id: &str) -> Vec<(String, String)> {
+pub(super) fn first_cell(host: &mut Host, id: &str) -> Vec<(String, String)> {
     let document = super::story_range_tests::flow(host, id);
     let cell = document.sections.iter().flat_map(|section| &section.blocks).find_map(|block| match block {
         designllm_contracts::FlowBlock::Table(table) => table.rows.first().and_then(|row| row.first()).cloned(),

@@ -46,7 +46,7 @@ impl DesktopApp {
             }
             let name = THEME_COLOR_SLOTS[slot];
             let current = stored.colors.get(name).map_or("", String::as_str);
-            if let Some(value) = committed_text(ui, Id::new(("slides-theme-colour", name)), current, "#RRGGBB", editable) {
+            if let Some(value) = committed_text(ui, Id::new(("slides-theme-colour", name)), current, "색", "#RRGGBB", editable) {
                 sends.push(json!({ "colors": { name: value } }));
             }
         });
@@ -60,7 +60,7 @@ impl DesktopApp {
             }
             .unwrap_or("");
             row(ui, palette, Some(label), |ui| {
-                if let Some(value) = committed_text(ui, Id::new(("slides-theme-face", field)), current, "", editable) {
+                if let Some(value) = committed_text(ui, Id::new(("slides-theme-face", field)), current, label, "", editable) {
                     sends.push(json!({ field: value }));
                 }
             });
@@ -74,12 +74,12 @@ impl DesktopApp {
 
 /// A one-line text field whose draft lives while it has focus. Returns the draft when the field loses focus with a value
 /// other than `current` and not blank.
-fn committed_text(ui: &mut Ui, id: Id, current: &str, hint: &str, enabled: bool) -> Option<String> {
+fn committed_text(ui: &mut Ui, id: Id, current: &str, label: &str, hint: &str, enabled: bool) -> Option<String> {
     let draft_id = id.with("draft");
     let mut draft = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| current.to_owned());
     let palette = theme::palette(ui.ctx());
     let width = ui.available_width();
-    let response = widgets::edit_line(ui, &palette, &mut draft, widgets::Field { hint, width, id: Some(id), enabled, ..Default::default() });
+    let response = widgets::edit_line(ui, &palette, &mut draft, widgets::Field { record: Some(label), hint, width, id: Some(id), enabled, ..Default::default() });
     if response.has_focus() {
         ui.data_mut(|data| data.insert_temp(draft_id, draft.clone()));
     } else {

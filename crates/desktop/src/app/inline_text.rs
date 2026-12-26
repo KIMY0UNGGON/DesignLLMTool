@@ -64,22 +64,29 @@ impl DesktopApp {
         }
     }
 
-    pub(super) fn inline_text_operation(session: &InlineTextEdit, edit: &TextInputEdit) -> Result<Operation, String> {
+    pub(super) fn inline_text_operations(session: &InlineTextEdit, edit: &TextInputEdit) -> Result<Vec<Operation>, String> {
         if session.kind != ArtifactKind::Slides {
-            return Ok(Operation::ReplaceText {
-                range: TextRange { paragraph_id: session.node_id.clone(), start: edit.range.start, end: edit.range.end },
-                text: edit.text.clone(),
-            });
+            let range = TextRange { paragraph_id: session.node_id.clone(), start: edit.range.start, end: edit.range.end };
+            // Hangul types over a selection by removing it and inserting at its start, so the new text takes the shape the
+            // characters before it have (record 154). HWP and HWPX send the two steps in one change; Word keeps one replacement.
+            if matches!(session.kind, ArtifactKind::Hwp | ArtifactKind::Hwpx) && range.start < range.end && !edit.text.is_empty() {
+                let at = TextRange { paragraph_id: range.paragraph_id.clone(), start: range.start, end: range.start };
+                return Ok(vec![
+                    Operation::ReplaceText { range, text: String::new() },
+                    Operation::ReplaceText { range: at, text: edit.text.clone() },
+                ]);
+            }
+            return Ok(vec![Operation::ReplaceText { range, text: edit.text.clone() }]);
         }
         let range = edit.paragraph_range.as_ref().ok_or_else(|| "슬라이드의 여러 문단을 가로지르는 편집은 지원되지 않습니다".to_owned())?;
-        Ok(Operation::ReplaceText {
+        Ok(vec![Operation::ReplaceText {
             range: TextRange {
                 paragraph_id: format!("{}#p{}", session.node_id, edit.paragraph_index),
                 start: range.start,
                 end: range.end,
             },
             text: edit.text.clone(),
-        })
+        }])
     }
 
     /// Queues a frame's edits in the order they were typed. An IME commit belongs to the composition that made it: the one
@@ -110,6 +117,15 @@ impl DesktopApp {
 
     pub(super) fn process_inline_text_adapter_input(&mut self, ctx: &Context, input: &mut egui::RawInput) {
         self.release_cell_composition_tabs(input);
+        // A tab cannot be written into an HWP or HWPX paragraph yet (HWPX's text refuses it; record 480). The editor would drop it
+        // without a word, so the paste is refused with a notice and the editor gets no tab.
+        if self.inline_text_edit.as_ref().is_some_and(|session| matches!(session.kind, designllm_contracts::ArtifactKind::Hwp | designllm_contracts::ArtifactKind::Hwpx)) {
+            let tab = |event: &egui::Event| matches!(event, egui::Event::Paste(text) if text.contains('\t'));
+            if input.events.iter().any(tab) {
+                input.events.retain(|event| !tab(event));
+                self.notices.error("한글 문서에는 탭 글자를 아직 붙여넣을 수 없습니다. 탭을 뺀 글을 붙여넣으세요", None, std::time::Instant::now());
+            }
+        }
         // A key that moves a table cell's edit to another cell ends this edit: the rest of the frame's input is not this cell's.
         if self.take_inline_cell_navigation(ctx, input) {
             input.events.retain(|event| !matches!(event,
@@ -257,8 +273,8 @@ impl DesktopApp {
             }
             return;
         }
-        let operation = match Self::inline_text_operation(session, &edit) {
-            Ok(operation) => operation,
+        let operations = match Self::inline_text_operations(session, &edit) {
+            Ok(operations) => operations,
             Err(message) => {
                 let session_id = session.id;
                 if let Some(session) = self.inline_text_edit.as_mut() {
@@ -295,7 +311,7 @@ impl DesktopApp {
             allowed_intents: [Intent::Content].into_iter().collect(),
             job_ref: None,
             read_dependencies: Vec::new(),
-            operations: vec![operation],
+            operations,
         };
         let params = match serde_json::to_value(change) {
             Ok(params) => params,

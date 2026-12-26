@@ -1,8 +1,10 @@
 //! Word's Home > 클립보드 > 서식 복사 in a DOCX document. Pressing the button copies the formatting where the selection is; the
 //! next place the user clicks or drags over takes it. A double click keeps the painter armed until Esc or another press.
-//! The copied formatting and the changes it makes are `designllm_flow::painter`'s (bugs/docx-format-painter.md).
+//! The copied formatting and the changes it makes are `designllm_flow::painter`'s (bugs/docx-format-painter.md). HWP and HWPX take
+//! them as 모양 복사, in the terms their engines write ([`hangul_operations`]).
 
 use super::*;
+use designllm_contracts::{FlowDocument, Style, StyleField, StylePatch};
 use designllm_flow::painter::{copy_paint, paint_operations, DocPaint};
 use eframe::egui::Key;
 
@@ -14,6 +16,80 @@ pub(super) struct DocPainter {
     /// The pointer went down on the document (`Some(0)`), or came up there this many frames ago. The formatting goes on once the
     /// click's caret or the drag's range has reached the selection.
     pressed: Option<u8>,
+}
+
+/// The painter's changes in the terms of the HWP and HWPX engines. Word's changes clear a value the paragraph style gives; a Hangul
+/// character has every value itself and those engines refuse the clearing, so the values the target does not have yet are set.
+/// The paragraph keeps its own page break, and the source without a style leaves the target its style.
+fn hangul_operations(flow: &FlowDocument, paint: &DocPaint, operations: Vec<Operation>) -> Vec<Operation> {
+    let mut restyled: Option<Option<&Style>> = None;
+    operations
+        .into_iter()
+        .filter_map(|operation| match operation {
+            Operation::SetParagraphStyle { .. } if paint.paragraph.as_ref().is_none_or(|(style, _)| style.is_none()) => None,
+            Operation::SetParagraphStyle { paragraph_id, style } => {
+                restyled = Some(flow.styles.get(&style));
+                Some(Operation::SetParagraphStyle { paragraph_id, style })
+            }
+            Operation::SetParagraphFormat { paragraph_id, mut format } => {
+                format.page_break_before = designllm_flow::tree::find_paragraph(flow, &paragraph_id).is_some_and(|target| target.format.page_break_before);
+                Some(Operation::SetParagraphFormat { paragraph_id, format })
+            }
+            Operation::SetTextStyleRange { range, .. } => {
+                let patch = hangul_patch(flow, &range, &paint.text, restyled);
+                (patch != StylePatch::default()).then_some(Operation::SetTextStyleRange { range, patch })
+            }
+            other => Some(other),
+        })
+        .collect()
+}
+
+/// The character values of `source` that some character of `range` does not have. `restyled` is the paragraph style the same change
+/// puts on the paragraph (`Some(None)`: one the model does not list), whose values the characters may take before this patch.
+fn hangul_patch(flow: &FlowDocument, range: &TextRange, source: &Style, restyled: Option<Option<&Style>>) -> StylePatch {
+    let mut now: Vec<&Style> = Vec::new();
+    if let Some(paragraph) = designllm_flow::tree::find_paragraph(flow, &range.paragraph_id) {
+        let logical = designllm_flow::LogicalParagraph::new(paragraph);
+        let graphemes = logical.graphemes.iter().take(range.end as usize).skip(range.start as usize);
+        now.extend(graphemes.flat_map(|grapheme| &grapheme.pieces).filter_map(|piece| paragraph.runs.get(piece.run)).map(|run| &run.style));
+    }
+    let differs = |same: &dyn Fn(&Style) -> bool| match restyled {
+        Some(None) => true,
+        Some(Some(style)) => !same(style) || !now.iter().all(|style| same(style)),
+        None => !now.iter().all(|style| same(style)),
+    };
+    let on = |value: Option<bool>| value.unwrap_or(false);
+    let mut patch = StylePatch::default();
+    if differs(&|style| style.font_family == source.font_family) {
+        patch.font_family = Some(source.font_family.clone());
+    }
+    if differs(&|style| style.font_size == source.font_size) {
+        patch.font_size = Some(source.font_size);
+    }
+    if differs(&|style| style.color.eq_ignore_ascii_case(&source.color)) {
+        patch.color = Some(source.color.clone());
+    }
+    if differs(&|style| style.bold == source.bold) {
+        patch.bold = Some(source.bold);
+    }
+    if differs(&|style| style.italic == source.italic) {
+        patch.italic = Some(source.italic);
+    }
+    if differs(&|style| on(style.underline) == on(source.underline)) {
+        patch.underline = Some(on(source.underline));
+    }
+    if differs(&|style| on(style.strikethrough) == on(source.strikethrough)) {
+        patch.strikethrough = Some(on(source.strikethrough));
+    }
+    if differs(&|style| style.baseline == source.baseline) {
+        match source.baseline {
+            Some(baseline) => patch.baseline = Some(baseline),
+            None => {
+                patch.clear.insert(StyleField::Baseline);
+            }
+        }
+    }
+    patch
 }
 
 impl DesktopApp {
@@ -53,9 +129,20 @@ impl DesktopApp {
         let ArtifactBody::Flow(flow) = &self.artifact.as_ref().ok_or("문서가 열려 있지 않습니다")?.body else {
             return Err("서식 복사는 문서에서만 됩니다".into());
         };
+        let targets: Vec<TextRange> = paragraph_ids.iter().filter_map(|id| super::story::whole_paragraph(flow, id)).collect();
+        self.paint_ranges(&painter.paint, &targets)
+    }
+
+    /// Puts `paint` on every range of `targets` as one change.
+    pub(super) fn paint_ranges(&mut self, paint: &DocPaint, targets: &[TextRange]) -> Result<(), String> {
+        let ArtifactBody::Flow(flow) = &self.artifact.as_ref().ok_or("문서가 열려 있지 않습니다")?.body else {
+            return Err("서식 복사는 문서에서만 됩니다".into());
+        };
+        let hangul = self.active.as_ref().is_some_and(|active| super::story::hangul_kind(active.kind));
         let mut operations = Vec::new();
-        for target in paragraph_ids.iter().filter_map(|id| super::story::whole_paragraph(flow, id)) {
-            operations.extend(paint_operations(flow, &painter.paint, &target, super::ribbon::docx_word_at).map_err(str::to_owned)?);
+        for target in targets {
+            let painted = paint_operations(flow, paint, target, super::ribbon::docx_word_at).map_err(str::to_owned)?;
+            operations.extend(if hangul { hangul_operations(flow, paint, painted) } else { painted });
         }
         if operations.is_empty() {
             return Ok(());
@@ -69,14 +156,7 @@ impl DesktopApp {
         if !painter.sticky {
             self.doc_painter = None;
         }
-        let ArtifactBody::Flow(flow) = &self.artifact.as_ref().ok_or("문서가 열려 있지 않습니다")?.body else {
-            return Err("서식 복사는 문서에서만 됩니다".into());
-        };
-        let operations = paint_operations(flow, &painter.paint, target, super::ribbon::docx_word_at).map_err(str::to_owned)?;
-        if operations.is_empty() {
-            return Ok(());
-        }
-        self.kind_change(operations)
+        self.paint_ranges(&painter.paint, std::slice::from_ref(target))
     }
 
     /// Each frame of the board while the painter is armed: a press on the board starts a gesture, its release ends it, and two

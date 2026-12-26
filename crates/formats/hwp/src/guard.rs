@@ -9,6 +9,17 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PicturePlan { pub asset: AssetRef, pub inserted: bool }
 
+/// Direct record edits know every expected byte, including the control trees of notes and pictures.
+pub(super) fn check_record_edit(expected: &Hwp5, saved: &Hwp5) -> designllm_contracts::DltResult<()> {
+    // A planned section is in records before it has a CFB stream. Compare the complete set of record and opaque streams.
+    if expected.records != saved.records || expected.streams.iter().any(|(path, stream)| {
+        !expected.records.contains_key(path) && saved.streams.get(path).is_none_or(|s| s.raw != stream.raw)
+    }) || saved.streams.keys().any(|path| !expected.streams.contains_key(path) && !expected.records.contains_key(path)) {
+        return Err(designllm_contracts::DltError::new(designllm_contracts::ErrorCode::UnsafeRoundtrip, "HWP records or preserved streams changed on save"));
+    }
+    Ok(())
+}
+
 /// Changes an edit is allowed to make.
 #[derive(Debug, Clone, Default)]
 pub struct Plan {
@@ -23,12 +34,20 @@ pub struct Plan {
     /// Sections whose first paragraph was split at its start (`NativeEdit::InsertLeadingParagraph`): the section definition
     /// controls moved to the new first paragraph (see `leading_split`).
     pub section_defs_moved: BTreeSet<usize>,
+    /// (section, original paragraph) whose text and trailing table now have separate hosts.
+    pub split_tables: BTreeSet<(usize, usize)>,
+    /// Summary property ID and the exact new display text.
+    pub summary: BTreeMap<u32, String>,
     /// Original paragraphs intentionally removed: (section, original index).
     pub deleted: BTreeSet<(usize, usize)>,
     /// Output paragraphs whose own records may change: (section, output index).
     pub edited: BTreeSet<(usize, usize)>,
     /// Hosts of directly edited cell paragraphs (text, character or paragraph formatting).
     pub subtree_edited: BTreeSet<(usize, usize)>,
+    /// Hosts of splits and joins. Only text-derived mask bits and checked highlight ranges can move.
+    pub boundaries: BTreeSet<(usize, usize)>,
+    /// Text hosts losing their only picture or table. Section/column definitions still compare byte for byte.
+    pub objects_removed: BTreeSet<(usize, usize)>,
     /// Hosts whose table cells gained or lost paragraphs by Enter or a join (record 452): a cell's paragraph list may grow or
     /// shrink by paragraphs without controls; every control stays (see `compare_cell_lists`).
     pub cells_restructured: BTreeSet<(usize, usize)>,
@@ -37,6 +56,8 @@ pub struct Plan {
     /// Output paragraphs whose PARA_HEADER style id may change: an empty first paragraph of a section that took the next
     /// paragraph's text and shapes (`NativeEdit::JoinParagraphs` with `second_shape`, record 412).
     pub style_edited: BTreeSet<(usize, usize)>,
+    /// Hosts with a table cell paragraph whose style id may change (`NativeEdit::ParagraphStyle` in a cell).
+    pub cell_style_edited: BTreeSet<(usize, usize)>,
     /// Sections whose PAGE_DEF may change.
     pub page_edited: BTreeSet<usize>,
     /// Output paragraphs whose table CTRL_HEADER width/height may change (column widths).
@@ -50,7 +71,7 @@ pub struct Plan {
     /// CHAR_SHAPE records the edited model holds (set by every applied edit); with named style changes the saved file
     /// must hold exactly this many and ID_MAPPINGS[9] must say so.
     pub char_shapes: Option<usize>,
-    /// With named style changes: the runs (UTF-16 start, shape id) of every top-level output paragraph in the edited
+    /// When check_runs is set, the runs (UTF-16 start, shape id) of every top-level output paragraph in the edited
     /// model, per (section, output paragraph). Edited and new paragraphs must be saved with exactly these runs.
     pub expected_runs: BTreeMap<(usize, usize), Vec<(u32, u32)>>,
     /// Final cell paragraphs, in record order, for new hosts or hosts with a direct cell edit.
@@ -75,7 +96,32 @@ type Remap = BTreeMap<u8, BTreeMap<u32, u32>>;
 static NO_REMAP: Remap = BTreeMap::new();
 
 impl Plan {
-    /// The named style changes composed from the original file to the output.
+    pub(super) fn check_runs(&self) -> bool {
+        !self.named_styles.is_empty() || !self.split_tables.is_empty() || !self.summary.is_empty()
+    }
+
+    /// False for the text, true for the relocated table. Further inserts can separate them.
+    pub(super) fn table_part(&self, si: usize, j: usize, original: usize) -> Option<bool> {
+        self.split_tables.contains(&(si, original)).then(|| self.origin[si][..j].contains(&Some(original)))
+    }
+
+    /// The original index of output paragraph `j` of section `si` when no edit touched the paragraph or anything in it. Its
+    /// saved records must be the original ones.
+    pub(super) fn untouched(&self, si: usize, j: usize) -> Option<usize> {
+        let original = (*self.origin.get(si)?.get(j)?)?;
+        let at = (si, j);
+        let paragraph = [&self.edited, &self.subtree_edited, &self.cells_restructured, &self.page_break_edited, &self.style_edited, &self.cell_style_edited, &self.table_resized];
+        let touched = paragraph.iter().any(|set| set.contains(&at))
+            || self.pictures.range((si, j, 0)..=(si, j, usize::MAX)).next().is_some()
+            || self.pictures_replaced.range((si, j, 0)..=(si, j, usize::MAX)).next().is_some()
+            // A named style change gives other paragraphs new character shapes; a page edit and a leading insert change the
+            // section definition, which is in a paragraph.
+            || !self.named_styles.is_empty()
+            || self.page_edited.contains(&si)
+            || (self.section_defs_moved.contains(&si) && original == 0);
+        (!touched).then_some(original)
+    }
+
     fn remap(&self) -> Remap {
         let mut m: Remap = BTreeMap::new();
         for n in &self.named_styles {
@@ -113,14 +159,23 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
         d.push(block("hwp_header_changed", format!("FileHeader changed: {} flags {:#x} -> {} flags {:#x}", original.header.version_string(), original.header.flags, output.header.version_string(), output.header.flags)));
     }
     // Streams.
+    let sync = !plan.summary.is_empty();
+    if sync {
+        parts += 1;
+        if !crate::summary::matches(original, output, &plan.summary) {
+            d.push(block("hwp_summary_mismatch", "Summary properties, field marks or display text differ from the edit"));
+        }
+    }
     for (path, s) in &original.streams {
+        if sync && path == crate::summary::PATH { continue; }
         if DERIVED.contains(&path.as_str()) { continue; }
         let Some(o) = output.streams.get(path) else { d.push(block("hwp_stream_removed", format!("Stream {} is missing from the saved file", path.escape_debug()))); continue };
-        if path == "/DocInfo" || path.starts_with("/BodyText/") { continue; }
+        if path == "/DocInfo" || path.starts_with("/BodyText/") || (path.starts_with("/ViewText/Section") && original.records.contains_key(path)) { continue; }
         parts += 1;
         if o.raw != s.raw { d.push(block("hwp_stream_changed", format!("Unmodelled stream {} changed", path.escape_debug()))); }
     }
     for path in output.streams.keys() {
+        if sync && path == crate::summary::PATH { continue; }
         if original.streams.contains_key(path) || DERIVED.contains(&path.as_str()) || plan.new_streams.contains(path) { continue; }
         d.push(block("hwp_unexpected_stream", format!("Saved file adds stream {}", path.escape_debug())));
     }
@@ -131,6 +186,9 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
     }
     // DocInfo.
     parts += 1;
+    if original.header.flags & inspect::FILE_FLAG_TRACK_CHANGES != 0 && original.id_mappings().get(16..18) != output.id_mappings().get(16..18) {
+        d.push(block("hwp_review_mismatch", "The HWP revision counts changed"));
+    }
     let remap = plan.remap();
     if plan.named_styles.is_empty() {
         d.extend(check_docinfo(original.doc_info(), output.doc_info(), plan));
@@ -149,7 +207,7 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
     for (k, entry) in output.bin_data_entries().iter().enumerate().skip(plan.original_bin_data) {
         let position = k + 1;
         match entry {
-            Some(e) if e.kind() == 1 => match output.bin_data_payload(position as u16) {
+            Some(e) if e.kind() == 1 => match output.embedded_payload(position, e) {
                 Ok(bytes) if !bytes.is_empty() => {}
                 Ok(_) => d.push(block("hwp_bin_data_inconsistent", format!("Added BinData {position} ({}) is empty", e.stream_path()))),
                 Err(problem) => d.push(block("hwp_bin_data_inconsistent", format!("Added BinData {position}: {problem}"))),
@@ -162,6 +220,16 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
     if osecs != nsecs { d.push(block("hwp_sections_changed", format!("Section streams changed: {osecs:?} -> {nsecs:?}"))); }
     for (si, sp) in osecs.iter().enumerate() {
         let (Some(a), Some(b)) = (original.records.get(sp), output.records.get(sp)) else { continue };
+        if sp.starts_with("/ViewText/") {
+            let main = format!("/BodyText/Section{si}");
+            if let Some(flat) = output.records.get(&main) {
+                for p in inspect::section_consistency(flat) { d.push(block("hwp_section_inconsistent", format!("{main}: {p}"))); }
+            }
+            if !crate::review::body(original, si, b, plan).is_ok_and(|expected| output.records.get(&main) == Some(&expected)) {
+                d.push(block("hwp_review_mismatch", format!("{main} does not preserve the edits and tracked revisions in {sp}")));
+            }
+            parts += 1;
+        }
         parts += 1;
         let (ta, tb) = match (inspect::build_tree(a), inspect::build_tree(b)) {
             (Ok(x), Ok(y)) => (x, y),
@@ -177,15 +245,19 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
             }
         } else { None };
         let referenced: BTreeSet<usize> = origin.iter().flatten().copied().collect();
+        for &(_, i) in plan.split_tables.range((si, 0)..=(si, usize::MAX)) {
+            if origin.iter().filter(|&&v| v == Some(i)).count() != 2 {
+                d.push(block("hwp_split_table_missing", format!("{sp}: incomplete split of paragraph {i}")));
+            }
+        }
         for i in 0..ta.len() {
             if !referenced.contains(&i) && !plan.deleted.contains(&(si, i)) { d.push(block("hwp_paragraph_removed", format!("{sp}: original paragraph {i} is missing"))); }
         }
         for (j, o) in origin.iter().enumerate() {
-            // With named style changes, an edited or new paragraph holds exactly the runs of the edited model.
-            if !plan.named_styles.is_empty() && (o.is_none() || plan.edited.contains(&(si, j))) {
-                if !plan.expected_runs.get(&(si, j)).is_some_and(|expected| has_runs(b, &tb[j], expected)) {
-                    d.push(block("hwp_named_style_runs_changed", format!("{sp}: paragraph {j} saved runs differ from the edited document")));
-                }
+            // Markers and object-only hosts have shapes invisible in the projected text.
+            if plan.check_runs() && (o.is_none() || plan.edited.contains(&(si, j)))
+                && !plan.expected_runs.get(&(si, j)).is_some_and(|expected| has_runs(b, &tb[j], expected)) {
+                d.push(block("hwp_named_style_runs_changed", format!("{sp}: paragraph {j} saved runs differ from the edited document")));
             }
             if !plan.named_styles.is_empty() && (o.is_none() || plan.subtree_edited.contains(&(si, j))) {
                 let original_host = o.and_then(|i| ta.get(i));
@@ -199,16 +271,37 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
             let split = leading.as_ref().filter(|l| l.rest == j);
             let stripped = split.map(|l| RecNode { index: na.index, children: na.children.iter().enumerate().filter(|(k, _)| !l.moved.contains(k)).map(|(_, c)| c.clone()).collect() });
             let na = stripped.as_ref().unwrap_or(na);
+            let part = plan.table_part(si, j, *i);
+            let separated = part.map(|tail| {
+                let mut node = na.clone();
+                node.children.retain(|c| {
+                    let r = &a[c.index];
+                    r.tag != inspect::TAG_CTRL_HEADER || r.payload.starts_with(b" lbt") == tail
+                });
+                node
+            });
+            let na = separated.as_ref().unwrap_or(na);
+            if let Some(tail) = part {
+                let mask = |r: &Record| r.payload.get(4..8).map(|v| u32::from_le_bytes(v.try_into().unwrap()));
+                let expected = if tail { 1 << 11 } else if split.is_some() { 0 } else { mask(&a[na.index]).unwrap_or_default() & !(1 << 11) };
+                if mask(&b[tb[j].index]) != Some(expected) { d.push(block("hwp_table_mask", format!("{sp}: incorrect table mask at {j}"))); }
+                let (old, new) = (&a[na.index].payload, &b[tb[j].index].payload);
+                if (!tail && split.is_none() && (old.get(18..22) != new.get(18..22) || old.get(11) != new.get(11)))
+                    || (tail && new.get(11) != Some(&0)) {
+                    d.push(block("hwp_split_table_header", format!("{sp}: split changed paragraph identity or breaks at {j}")));
+                }
+            }
             regions += 1;
             let resize = plan.table_resized.contains(&(si, j));
             let mode = Mode {
+                boundary: plan.boundaries.contains(&(si, j)), remove_object: plan.objects_removed.contains(&(si, j)),
                 own: plan.edited.contains(&(si, j)),
                 subtree: plan.subtree_edited.contains(&(si, j)) || (resize && plan.named_styles.is_empty()),
                 cells: plan.cells_restructured.contains(&(si, j)),
-                page: plan.page_edited.contains(&si), resize, break_bit: plan.page_break_edited.contains(&(si, j)), style: plan.style_edited.contains(&(si, j)), remap: &remap,
-                ctrl_mask_moved: split.is_some(),
+                page: plan.page_edited.contains(&si), resize, break_bit: plan.page_break_edited.contains(&(si, j)), style: plan.style_edited.contains(&(si, j)), cell_style: plan.cell_style_edited.contains(&(si, j)), remap: &remap,
+                ctrl_mask_moved: split.is_some() || part.is_some(),
             };
-            let pictures: BTreeSet<usize> = plan.pictures_replaced.iter().filter(|(s, p, _)| *s == si && *p == j).map(|x| x.2).collect();
+            let pictures: BTreeSet<usize> = plan.pictures_replaced.range((si, j, 0)..=(si, j, usize::MAX)).map(|x| x.2).collect();
             if let Some(problem) = compare_paragraph(a, na, b, &tb[j], mode, &pictures) {
                 d.push(block("hwp_unrelated_record_changed", format!("{sp}: paragraph {j} (original {i}): {problem}")));
             }
@@ -218,7 +311,8 @@ pub fn check(original: &Hwp5, output: &Hwp5, plan: &Plan) -> GuardReport {
 }
 
 /// A leading insert (`NativeEdit::InsertLeadingParagraph`) splits the original first paragraph. The new first paragraph
-/// takes the section and column definitions, and the original paragraph follows without them.
+/// takes the section and column definitions, and the original paragraph follows without them. Between the two there may be
+/// more new paragraphs, from further inserts before the original first paragraph.
 pub(super) struct LeadingSplit {
     /// Output index of the original first paragraph.
     pub(super) rest: usize,
@@ -227,9 +321,10 @@ pub(super) struct LeadingSplit {
 }
 
 pub(super) fn leading_split(a: &[Record], ta: &[RecNode], b: &[Record], tb: &[RecNode], origin: &[Option<usize>]) -> Result<LeadingSplit, String> {
-    if origin.first() != Some(&None) || origin.get(1) != Some(&Some(0)) {
-        return Err("the section definition moved, but the output does not start with a new paragraph before the original first paragraph".into());
-    }
+    let rest = match origin.iter().position(Option::is_some) {
+        Some(rest) if rest > 0 && origin[rest] == Some(0) => rest,
+        _ => return Err("the section definition moved, but the output does not start with a new paragraph before the original first paragraph".into()),
+    };
     let (Some(orig), Some(first)) = (ta.first(), tb.first()) else { return Err("the section has no first paragraph".into()) };
     let ctrl_id = |r: &Record| r.payload.get(0..4).map(|p| inspect::ctrl_id_string(u32::from_le_bytes(p.try_into().unwrap())));
     let ctrl_positions: Vec<usize> = orig.children.iter().enumerate().filter(|(_, c)| a[c.index].tag == inspect::TAG_CTRL_HEADER).map(|(k, _)| k).collect();
@@ -247,10 +342,14 @@ pub(super) fn leading_split(a: &[Record], ta: &[RecNode], b: &[Record], tb: &[Re
     if ctrl_positions.iter().any(section_def) && !moved.iter().any(section_def) {
         return Err("the section definition did not move to the new first paragraph".into());
     }
-    Ok(LeadingSplit { rest: 1, moved })
+    let definition = |c: &RecNode| b[c.index].tag == inspect::TAG_CTRL_HEADER && matches!(ctrl_id(&b[c.index]).as_deref(), Some("secd" | "cold"));
+    if tb.iter().take(rest).skip(1).any(|p| p.children.iter().any(definition)) {
+        return Err("a new paragraph after the first one holds a section or column definition".into());
+    }
+    Ok(LeadingSplit { rest, moved })
 }
 
-fn runs(payload: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
+pub(super) fn runs(payload: &[u8]) -> impl Iterator<Item = (u32, u32)> + '_ {
     payload.chunks_exact(8).map(|r| (u32::from_le_bytes(r[..4].try_into().unwrap()), u32::from_le_bytes(r[4..].try_into().unwrap())))
 }
 
@@ -408,7 +507,7 @@ fn face_name_growth(ra: &[&Record], rb: &[&Record], counts: (Option<[usize; 7]>,
 
 /// The DocInfo changes of named style edits, checked before the general comparison: a planned STYLE record changes
 /// only its character shape id, to the composed target; the shape an edit appended is its source shape with only the
-/// face ids, base size, bold/italic bits and text colour changed; ID_MAPPINGS changes only the counts of tags that edits
+/// face ids, base size, text colour and the bold, italic, underline, strikethrough and script bits changed; ID_MAPPINGS changes only the counts of tags that edits
 /// append. Returns both record lists with the planned STYLE ids blanked, for `check_docinfo`, and the problems.
 fn named_style_docinfo(a: &[Record], b: &[Record], plan: &Plan) -> (Vec<Record>, Vec<Record>, Vec<Diagnostic>) {
     let mut d = Vec::new();
@@ -430,9 +529,9 @@ fn named_style_docinfo(a: &[Record], b: &[Record], plan: &Plan) -> (Vec<Record>,
     for n in &plan.named_styles {
         let (Some(&src), Some(&made)) = (cb.get(n.old as usize), cb.get(n.new as usize)) else { d.push(block("hwp_named_style_shape_changed", format!("Character shape {} or {} of a named style change is missing", n.old, n.new))); continue };
         if (n.new as usize) < ca.len() { d.push(block("hwp_named_style_shape_changed", format!("Character shape {} of a named style change is not an appended one", n.new))); }
-        let masked = |p: &[u8]| { let mut v = p.to_vec(); for r in [0..14, 42..46, 52..56] { blank(&mut v, r); } if let Some(x) = v.get_mut(46) { *x &= !0x03; } v };
+        let masked = |p: &[u8]| { let mut v = p.to_vec(); for r in [0..14, 42..46, 52..56] { blank(&mut v, r); } for (at, bits) in [(46, 0x0F), (47, 0x80), (48, 0x1D), (49, 0x3C)] { if let Some(x) = v.get_mut(at) { *x &= !bits; } } v };
         if b[src].payload.len() != b[made].payload.len() || masked(&b[src].payload) != masked(&b[made].payload) {
-            d.push(block("hwp_named_style_shape_changed", format!("Character shape {} differs from its source {} outside face, size, bold, italic and colour", n.new, n.old)));
+            d.push(block("hwp_named_style_shape_changed", format!("Character shape {} differs from its source {} outside face, size, colour, bold, italic, underline, strikethrough and script", n.new, n.old)));
         }
     }
     let ids = |recs: &[Record]| recs.iter().find(|r| r.tag == inspect::TAG_ID_MAPPINGS).map(|r| r.payload.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect::<Vec<_>>()).unwrap_or_default();
@@ -450,7 +549,12 @@ fn named_style_docinfo(a: &[Record], b: &[Record], plan: &Plan) -> (Vec<Record>,
 
 #[derive(Clone, Copy)]
 /// `remap`: named style changes (per paragraph style: original character shape id -> saved id) that PARA_CHAR_SHAPE records may show.
-struct Mode<'a> { own: bool, subtree: bool, cells: bool, page: bool, resize: bool, break_bit: bool, style: bool, ctrl_mask_moved: bool, remap: &'a Remap }
+struct Mode<'a> { remove_object: bool, boundary: bool, own: bool, subtree: bool, cells: bool, page: bool, resize: bool, break_bit: bool, style: bool, cell_style: bool, ctrl_mask_moved: bool, remap: &'a Remap }
+
+const UNCHANGED: Mode<'static> = Mode {
+    remove_object: false, boundary: false, own: false, subtree: false, cells: false, page: false, resize: false,
+    break_bit: false, style: false, cell_style: false, ctrl_mask_moved: false, remap: &NO_REMAP,
+};
 
 /// A top-level paragraph. Controls listed in `pictures` (CTRL_HEADER ordinals) are pictures whose
 /// image and size were replaced: only those fields may differ (see `compare_picture`).
@@ -483,7 +587,7 @@ fn compare_picture(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode) -> Op
         let (rx, ry) = (&a[x.index], &b[y.index]);
         if rx.tag != ry.tag || rx.level != ry.level { return Some(format!("picture record {} became {}", inspect::tag_name(rx.tag), inspect::tag_name(ry.tag))); }
         if rx.tag != inspect::TAG_SHAPE_COMPONENT {
-            if let Some(p) = compare_node(a, x, b, y, Mode { own: false, subtree: false, cells: false, page: false, resize: false, break_bit: false, style: false, ctrl_mask_moved: false, remap: &NO_REMAP }, false) { return Some(p); }
+            if let Some(p) = compare_node(a, x, b, y, UNCHANGED, false) { return Some(p); }
             continue;
         }
         let base = if rx.payload.len() >= 8 && rx.payload[0..4] == rx.payload[4..8] { 8 } else { 4 };
@@ -499,10 +603,15 @@ fn compare_picture(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode) -> Op
                 if extra == 17 || extra == 18 { pic.push(82..90); }
                 if ru.payload.len() != rv.payload.len() || masked(&ru.payload, &pic) != masked(&rv.payload, &pic) { return Some("SHAPE_COMPONENT_PICTURE changed outside points, crop, image id and extent".into()); }
                 if !u.children.is_empty() || !v.children.is_empty() { return Some("SHAPE_COMPONENT_PICTURE has child records".into()); }
-            } else if let Some(p) = compare_node(a, u, b, v, Mode { own: false, subtree: false, cells: false, page: false, resize: false, break_bit: false, style: false, ctrl_mask_moved: false, remap: &NO_REMAP }, false) { return Some(p); }
+            } else if let Some(p) = compare_node(a, u, b, v, UNCHANGED, false) { return Some(p); }
         }
     }
     None
+}
+
+/// Whether an untouched top-level paragraph has its original records (its line segments aside, which are a cache).
+pub(super) fn same_paragraph(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode) -> bool {
+    compare_node(a, na, b, nb, UNCHANGED, true).is_none()
 }
 
 /// Compare two record subtrees. `top` marks the top-level paragraph.
@@ -518,9 +627,25 @@ fn compare_node(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode, mode: Mo
                 let mut y = rb.payload.clone();
                 // Line seg count follows layout; bit 31 of nchars marks the last paragraph of a list
                 // (position-derived, verified by section_consistency).
-                for range in [16..18usize] { blank(&mut x, range.clone()); blank(&mut y, range); }
+                blank(&mut x, 16..18);
+                blank(&mut y, 16..18);
                 if let (Some(a3), Some(b3)) = (x.get_mut(3), y.get_mut(3)) { *a3 &= 0x7F; *b3 &= 0x7F; }
                 if own { for range in [0..4usize, 8..10, 12..14] { blank(&mut x, range.clone()); blank(&mut y, range); } }
+                if top && mode.remove_object {
+                    if let Some(mask) = x.get_mut(5) { *mask &= !0x08; }
+                }
+                if own && mode.boundary {
+                    let expected = nb.children.iter().filter(|n| b[n.index].tag == inspect::TAG_PARA_TEXT)
+                        .fold(0, |bits, n| bits | crate::object_keep::control_characters(&b[n.index].payload));
+                    if inspect::para_header(&rb.payload).is_none_or(|h| (h.control_mask ^ expected) & 0xc000_0700 != 0) {
+                        return Some("PARA_HEADER mask differs from inline controls".into());
+                    }
+                    for bytes in [&mut x, &mut y] {
+                        if let Some(v) = bytes.get_mut(5) { *v &= !0x07; } // title mark, tab, line break
+                        if let Some(v) = bytes.get_mut(7) { *v &= !0xc0; } // nonbreaking and fixed spaces
+                        blank(bytes, 14..16);
+                    }
+                }
                 if mode.ctrl_mask_moved {
                     // The section definition left this paragraph with its control bits and section break bits, and the part
                     // that keeps the text is a new paragraph object: control mask and break bits may lose bits, never gain any,
@@ -531,8 +656,8 @@ fn compare_node(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode, mode: Mo
                     if brk(&rb.payload) & !brk(&ra.payload) != 0 { return Some("PARA_HEADER break bits gained when the section definition moved".into()); }
                     for range in [4..8usize, 11..12, 18..22] { blank(&mut x, range.clone()); blank(&mut y, range); }
                 }
-                // The style id may change only in a paragraph that took another paragraph's shapes.
-                if mode.style { blank(&mut x, 10..11); blank(&mut y, 10..11); }
+                // The style id may change only in a paragraph that took another paragraph's shapes or got a style.
+                if mode.style || (!top && mode.cell_style) { blank(&mut x, 10..11); blank(&mut y, 10..11); }
                 // The explicit page break bit (0x04) may change only in a paragraph that a page break edit names.
                 if mode.break_bit {
                     if let Some(v) = x.get_mut(11) { *v &= !0x04; }
@@ -551,18 +676,34 @@ fn compare_node(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode, mode: Mo
             if tags(&ra.payload) != tags(&rb.payload) { return Some("range tags changed".into()); }
         }
         inspect::TAG_PAGE_DEF if mode.page => {}
+        // PageView checks the requested bits. Keep every other byte of the section control.
+        inspect::TAG_CTRL_HEADER if mode.page && ra.payload.starts_with(b"dces") && ra.payload.len() >= 8 => {
+            let mut expected = ra.payload.clone();
+            if let Some(flags) = rb.payload.get(4) { expected[4] = (expected[4] & !3) | (flags & 3); }
+            if expected != rb.payload || ra.level != rb.level { return Some("secd changed outside first-page visibility".into()); }
+        }
         inspect::TAG_TABLE | inspect::TAG_LIST_HEADER if mode.subtree || mode.resize => {}
-        inspect::TAG_CTRL_HEADER if mode.resize && ra.payload.get(0..4) == Some(&b" lbt"[..]) => {
+        // The text of a cell can take more or fewer lines, and the height of the table (bytes 20..24) follows. Its width
+        // (16..20) changes only with the columns.
+        inspect::TAG_CTRL_HEADER if (mode.resize || mode.subtree) && ra.payload.get(0..4) == Some(&b" lbt"[..]) => {
+            let size = if mode.resize { 16..24 } else { 20..24 };
             let (mut x, mut y) = (ra.payload.clone(), rb.payload.clone());
-            blank(&mut x, 16..24);
-            blank(&mut y, 16..24);
+            blank(&mut x, size.clone());
+            blank(&mut y, size);
             if x != y || ra.level != rb.level { return Some("table CTRL_HEADER changed outside its size".into()); }
         }
         _ => { if ra.payload != rb.payload || ra.level != rb.level { return Some(format!("{} changed", inspect::tag_name(ra.tag))); } }
     }
     // Children: same sequence except optional PARA_TEXT / PARA_LINE_SEG presence in edited paragraphs.
-    let optional = |r: &Record| matches!(r.tag, inspect::TAG_PARA_LINE_SEG) || (own && r.tag == inspect::TAG_PARA_TEXT);
-    let ca: Vec<&RecNode> = na.children.iter().filter(|c| !optional(&a[c.index])).collect();
+    let optional = |r: &Record| r.tag == inspect::TAG_PARA_LINE_SEG || own && (r.tag == inspect::TAG_PARA_TEXT
+        || mode.boundary && r.tag == inspect::TAG_PARA_RANGE_TAG && r.payload.len().is_multiple_of(12)
+            && r.payload.chunks_exact(12).all(|v| v[11] == 2 || v[8..] == [0; 4]));
+    let mut ca: Vec<&RecNode> = na.children.iter().filter(|c| !optional(&a[c.index])).collect();
+    if top && mode.remove_object && ra.tag == inspect::TAG_PARA_HEADER {
+        let n = ca.len();
+        ca.retain(|c| a[c.index].tag != inspect::TAG_CTRL_HEADER || !matches!(a[c.index].payload.get(..4), Some(b" lbt" | b" osg")));
+        if ca.len() + 1 != n { return Some("object removal did not match a single table or picture".into()); }
+    }
     let cb: Vec<&RecNode> = nb.children.iter().filter(|c| !optional(&b[c.index])).collect();
     if mode.cells && ra.tag == inspect::TAG_CTRL_HEADER && ra.payload.get(0..4) == Some(&b" lbt"[..]) && ca.len() != cb.len() {
         return compare_cell_lists(a, &ca, b, &cb, Mode { own: false, break_bit: false, style: false, ctrl_mask_moved: false, cells: false, ..mode });

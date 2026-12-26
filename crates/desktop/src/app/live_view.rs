@@ -359,12 +359,15 @@ fn range_bounds(page: &RenderPage, target: &Target) -> Vec<(u32, Bounds)> {
 
 impl DesktopApp {
     pub(super) fn live_view_menu_item(&mut self, ui: &mut Ui, p: &crate::theme::Palette) {
+        let reason = crate::i18n::tr("DESIGNLLM_LIVE_VIEW 환경 변수로 설정되어 있습니다");
         let response = ui
             .add_enabled_ui(self.live.forced.is_none(), |ui| {
                 crate::widgets::menu_item(ui, p, Some(""), "작업 과정 보기", "", self.live.enabled)
             })
             .inner
-            .on_disabled_hover_text(crate::i18n::tr("DESIGNLLM_LIVE_VIEW 환경 변수로 설정되어 있습니다"));
+            .on_disabled_hover_text(reason.as_ref());
+        crate::widgets::disabled_reason(&response, &reason);
+        crate::widgets::toggle_state(&response, self.live.enabled);
         if response.clicked() {
             self.invoke_ui("view.live_view", json!({}));
         }
@@ -848,6 +851,12 @@ fn feed_row(ui: &mut Ui, p: &crate::theme::Palette, open: Option<bool>, depth: u
     let width = ui.available_width();
     let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, HEIGHT), sense);
+    if enabled {
+        crate::widgets::control_info(&response, text, egui::accesskit::Role::Button, open);
+        crate::widgets::focus_ring(ui, &response, p);
+    } else {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, text));
+    }
     if !ui.is_rect_visible(rect) { return response; }
     let painter = ui.painter_at(rect);
     if enabled && response.hovered() {

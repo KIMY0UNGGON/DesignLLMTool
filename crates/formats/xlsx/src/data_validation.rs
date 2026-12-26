@@ -9,6 +9,9 @@ use roxmltree::Node;
 use std::ops::Range;
 
 const MAIN: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+/// The extension namespaces of `x14:dataValidations` and its `xm:sqref` and `xm:f` children.
+const X14: &str = "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main";
+const XM: &str = "http://schemas.microsoft.com/office/excel/2006/main";
 /// The worksheet children that come after `dataValidations` in CT_Worksheet order.
 const AFTER_VALIDATIONS: &[&str] = &[
     "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks", "customProperties",
@@ -17,11 +20,21 @@ const AFTER_VALIDATIONS: &[&str] = &[
 ];
 const OPERATORS: &[&str] = &["between", "notBetween", "equal", "notEqual", "greaterThan", "lessThan", "greaterThanOrEqual", "lessThanOrEqual"];
 
-/// The data validations of the sheet, in file order.
+/// The data validations of the sheet, in file order: the `dataValidations` block, then the `x14:dataValidations` of the extension
+/// list. Excel writes a list that points at another sheet in the extension, so both are read.
 pub(crate) fn view(sheet: &[u8]) -> DltResult<Vec<WorkbookDataValidation>> {
     let doc = document(sheet)?;
-    let Some(container) = doc.root_element().children().find(|n| n.has_tag_name((MAIN, "dataValidations"))) else { return Ok(Vec::new()) };
-    Ok(container.children().filter(|n| n.has_tag_name((MAIN, "dataValidation"))).filter_map(read_validation).collect())
+    let root = doc.root_element();
+    let mut out = Vec::new();
+    if let Some(container) = root.children().find(|n| n.has_tag_name((MAIN, "dataValidations"))) {
+        out.extend(container.children().filter(|n| n.has_tag_name((MAIN, "dataValidation"))).filter_map(|n| read_validation(n, false)));
+    }
+    for ext in root.children().filter(|n| n.has_tag_name((MAIN, "extLst"))).flat_map(|list| list.children()).filter(|n| n.has_tag_name((MAIN, "ext"))) {
+        for container in ext.children().filter(|n| n.has_tag_name((X14, "dataValidations"))) {
+            out.extend(container.children().filter(|n| n.has_tag_name((X14, "dataValidation"))).filter_map(|n| read_validation(n, true)));
+        }
+    }
+    Ok(out)
 }
 
 /// Applies one validation edit to the worksheet XML and returns the new bytes.
@@ -112,8 +125,16 @@ fn cut_existing(sheet: &[u8], target: &[sqref::Rect]) -> DltResult<(Vec<Splice>,
     Ok((splices, removed))
 }
 
-fn read_validation(node: Node) -> Option<WorkbookDataValidation> {
-    let formula = |name: &str| node.children().find(|n| n.has_tag_name((MAIN, name))).and_then(|n| n.text()).map(str::to_owned);
+/// One rule. In the extension (`ext`), the range is the `xm:sqref` child and each formula is the `xm:f` text of its `x14:formula` child.
+fn read_validation(node: Node, ext: bool) -> Option<WorkbookDataValidation> {
+    let formula = |name: &str| {
+        if ext {
+            node.children().find(|n| n.has_tag_name((X14, name))).and_then(|n| n.children().find(|f| f.has_tag_name((XM, "f")))).and_then(|f| f.text()).map(str::to_owned)
+        } else {
+            node.children().find(|n| n.has_tag_name((MAIN, name))).and_then(|n| n.text()).map(str::to_owned)
+        }
+    };
+    let sqref = if ext { node.children().find(|n| n.has_tag_name((XM, "sqref"))).and_then(|n| n.text()).unwrap_or("") } else { node.attribute("sqref").unwrap_or("") };
     let on = |name: &str| matches!(node.attribute(name), Some("1" | "true"));
     let operator = node.attribute("operator").unwrap_or("between").to_owned();
     let two = operator == "between" || operator == "notBetween";
@@ -156,7 +177,7 @@ fn read_validation(node: Node) -> Option<WorkbookDataValidation> {
         text: node.attribute("error").unwrap_or("").to_owned(),
     });
     Some(WorkbookDataValidation {
-        ranges: node.attribute("sqref").unwrap_or("").split_whitespace().map(str::to_owned).collect(),
+        ranges: sqref.split_whitespace().map(str::to_owned).collect(),
         rule: WorkbookValidation {
             kind,
             ignore_blank: on("allowBlank"),
@@ -406,6 +427,18 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!(read[0].ranges, vec!["B2:B11".to_owned()]);
         assert_eq!(read[0].rule, whole("1", "10"));
+    }
+
+    /// A list that Excel saved against another sheet lives in the extension list, with `xm:sqref` and `xm:f` children.
+    #[test]
+    fn view_reads_the_extension_list_on_another_sheet() {
+        let sheet = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main" xmlns:xm="http://schemas.microsoft.com/office/excel/2006/main"><sheetData/><extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}"><x14:dataValidations count="1"><x14:dataValidation type="list" allowBlank="1" showErrorMessage="1"><x14:formula1><xm:f>Lists!$A$1:$A$2</xm:f></x14:formula1><xm:sqref>G1:G3</xm:sqref></x14:dataValidation></x14:dataValidations></ext></extLst></worksheet>"#;
+        let found = view(sheet.as_bytes()).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].ranges, vec!["G1:G3".to_owned()]);
+        assert_eq!(found[0].rule.kind, WorkbookValidationKind::List { source: WorkbookListSource::Range { range: "Lists!$A$1:$A$2".into() } });
+        assert!(found[0].rule.alert.is_some());
     }
 
     #[test]

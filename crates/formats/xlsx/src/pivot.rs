@@ -126,7 +126,8 @@ fn find(pkg: &Package, parts: &[String], name: &str) -> DltResult<Found> {
 fn put(pkg: &mut Package, part: &str, row: i32, column: i32, value: &Out) -> DltResult<()> {
     let input = match value {
         Out::Blank => String::new(),
-        Out::Number(n) => format!("{n}"),
+        // -0.0 == 0.0, but it would be written as "-0".
+        Out::Number(n) => format!("{}", if *n == 0.0 { 0.0 } else { *n }),
         Out::Text(text) => format!("'{text}"),
     };
     let bytes = sheet::set_cell(pkg, part, &a1(row, column), row, column, &input)?;
@@ -454,6 +455,37 @@ pub(super) fn refuse_table_source_removal(pkg: &Package, name: &str) -> DltResul
     Ok(())
 }
 
+/// A whole data-row change can resize a source without changing its field identities.
+pub(super) fn source_edits(pkg: &Package, parts: &[String], change: super::refshift::Change<'_>) -> DltResult<Vec<(String, Vec<u8>)>> {
+    let mut edits = BTreeMap::new();
+    let names = super::structural::names(pkg)?;
+    for table in find_all(pkg, parts)? {
+        let cache = read_cache_meta(pkg, &table.cache)?;
+        let (index, old) = cache_source(pkg, &names, &cache)?;
+        if names[index] != change.sheet { continue; }
+        let new = super::structural::shift_range(&old, change)?;
+        if new.as_ref() == Some(&old) { continue; }
+        let (top, _, _, _) = rect(&old)?;
+        let Some(new) = new.filter(|_| change.axis == super::refshift::Axis::Row && change.at >= top as u32) else {
+            return Err(DltError::unsupported(format!("cannot shift pivot source {}!{old} for {}", change.sheet, table.name)));
+        };
+        let (t, l, b, r) = rect(&new)?;
+        pivot_cache::check_size(t, l, b, r)?;
+        let report = sheet::document(pkg.part(&table.sheet)?)?;
+        if sheet::child(report.root_element(), "sheetProtection").is_some() {
+            return Err(DltError::unsupported("cannot resize the source of a protected pivot"));
+        }
+        refuse_protected_shared_cache(pkg, parts, &table)?;
+        if cache.source_name.is_some() { continue; } // The table edit owns its range.
+        let bytes = pkg.part(&table.cache)?;
+        let doc = sheet::document(bytes)?;
+        let source = doc.descendants().find(|n| n.has_tag_name((NS, "worksheetSource"))).ok_or_else(|| invalid("missing pivot source"))?;
+        let edit = xml::set_attribute(bytes, &source.range(), "ref", &new)?;
+        edits.insert(table.cache, xml::apply_checked(bytes, vec![edit])?);
+    }
+    Ok(edits.into_iter().collect())
+}
+
 /// A pivot on another sheet can still depend on the cells being shifted.
 pub(super) fn check_source_move(pkg: &Package, parts: &[String], sheet: &str, moves: impl Fn(&str) -> DltResult<bool>) -> DltResult<()> {
     for table in find_all(pkg, parts)? {
@@ -483,9 +515,9 @@ fn source_of(names: &[String], source: &WorkbookPivotSource) -> DltResult<(usize
     Ok((index, source.range.to_ascii_uppercase()))
 }
 
-/// The name of a new pivot table: `PivotTable{n}` with the smallest free `n`.
+/// Korean Excel uses the first free numbered caption in a new workbook.
 fn default_name(found: &[Found]) -> String {
-    (1..).map(|n| format!("PivotTable{n}")).find(|name| !found.iter().any(|f| f.name.eq_ignore_ascii_case(name))).unwrap_or_default()
+    (1..).map(|n| format!("피벗 테이블{n}")).find(|name| !found.iter().any(|f| f.name.eq_ignore_ascii_case(name))).unwrap_or_default()
 }
 
 /// Adds `pivotCache` to the workbook (creating `pivotCaches` when absent) and returns the next cache id.
@@ -670,7 +702,13 @@ fn rebuild(pkg: &mut Package, model: &Model, names: &[String], parts: &[String],
         let (t, l, b, r) = rect(&source_ref)?;
         pivot_cache::read_source(model, source_index as u32, ((t, l), (b, r)))?
     };
-    let layout = super::pivot_layout::compute(&source, &spec)?;
+    // The items keep the display order of the table being refreshed (bug 103); a new item follows them.
+    let previous: Vec<Vec<String>> = source
+        .fields
+        .iter()
+        .map(|name| parsed.items.iter().find(|(field, _, _)| field == name).map(|(_, labels, _)| labels.clone()).unwrap_or_default())
+        .collect();
+    let layout = super::pivot_layout::compute_keeping_order(&source, &spec, &previous)?;
 
     // The old cells go first (the page fields and the body), then the new block at the same top-left cell.
     let old_location = rect(&parsed.location_ref)?;
@@ -743,7 +781,13 @@ fn delete(pkg: &mut Package, parts: &[String], found: &Found) -> DltResult<Vec<S
 pub(super) fn apply(pkg: &mut Package, model: &Model, names: &[String], parts: &[String], object: usize, edit: &OfficeEdit) -> DltResult<Vec<String>> {
     let object_part = parts.get(object).cloned().ok_or_else(|| invalid("unknown worksheet"))?;
     match edit {
-        OfficeEdit::PivotCreate { source, cell, name, spec, .. } => protected_edit(pkg, &object_part, true, |pkg| create(pkg, model, names, parts, &object_part, source, cell, name.as_deref(), spec)),
+        OfficeEdit::PivotCreate { source, cell, name, spec, new_sheet } => {
+            let mut source = source.clone();
+            if *new_sheet && source.sheet as usize >= object {
+                source.sheet = source.sheet.checked_add(1).ok_or_else(|| invalid("invalid source sheet"))?;
+            }
+            protected_edit(pkg, &object_part, true, |pkg| create(pkg, model, names, parts, &object_part, &source, cell, name.as_deref(), spec))
+        }
         OfficeEdit::PivotSetSpec { name, spec } => {
             let found = find(pkg, parts, name)?;
             refuse_protected_shared_cache(pkg, parts, &found)?;
@@ -808,6 +852,14 @@ pub(super) fn snapshot(pkg: &Package, parts: &[String]) -> DltResult<Option<Befo
     if found.is_empty() {
         return Ok(None);
     }
+    // An unwritable source has no snapshot. sync still reports the failed refresh and preserves its cache.
+    let names = super::structural::names(pkg)?;
+    if found.iter().all(|table| {
+        read_cache_meta(pkg, &table.cache).and_then(|cache| cache_source(pkg, &names, &cache))
+            .and_then(|(_, reference)| rect(&reference)).is_ok_and(|(t, l, b, r)| pivot_cache::check_size(t, l, b, r).is_err())
+    }) {
+        return Ok(Some(Before::new()));
+    }
     // A workbook that cannot be read here is left to the edit itself, which reads it again; no snapshot means every table refreshes.
     let Ok(model) = super::read_model(&pkg.encode()?) else { return Ok(None) };
     let names: Vec<String> = model.get_worksheets_properties().iter().map(|p| p.name.clone()).collect();
@@ -861,6 +913,46 @@ pub(super) fn sync(pkg: &mut Package, parts: &[String], before: Option<&Before>,
         }
     }
     Ok(out)
+}
+
+pub(super) fn is_data_call(text: &str) -> bool {
+    text.get(.."GETPIVOTDATA(".len()).is_some_and(|s| s.eq_ignore_ascii_case("GETPIVOTDATA("))
+}
+
+/// Resolve a static GETPIVOTDATA against the displayed axes so ordinary dependents use the same value.
+pub(super) fn data_reference(pkg: &Package, names: &[String], current: usize, text: &str) -> Option<String> {
+    let (_, args) = super::refshift::simple_args(text)?;
+    let [field, address, pairs @ ..] = args.as_slice() else { return None };
+    let field = super::refshift::literal(field)?;
+    if pairs.len() % 2 != 0 || pairs.len() > 252 { return None; }
+    let filters = pairs.chunks_exact(2).map(|pair| {
+        let value = super::refshift::literal(pair[1]).or_else(|| pair[1].parse::<f64>().ok().map(|n| n.to_string()))?;
+        Some((super::refshift::literal(pair[0])?, value))
+    }).collect::<Option<Vec<_>>>()?;
+    if filters.iter().map(|(name, _)| name.to_lowercase()).collect::<BTreeSet<_>>().len() != filters.len() {
+        return Some("#REF!".into());
+    }
+    let (index, addr) = match super::refshift::qualifier(address, 0) {
+        Some((end, sheets)) if sheets.len() == 1 => (names.iter().position(|n| n.eq_ignore_ascii_case(&sheets[0]))?, &address[end..]),
+        None => (current, *address),
+        _ => return None,
+    };
+    let anchor = rect(&addr.replace('$', "")).ok()?;
+    let parts = sheet::parts(pkg).ok()?;
+    for table in find_all(pkg, std::slice::from_ref(parts.get(index)?)).ok()? {
+        let bytes = pkg.part(&table.table).ok()?;
+        let doc = sheet::document(bytes).ok()?;
+        let root = doc.root_element();
+        let area = rect(sheet::child(root, "location")?.attribute("ref")?).ok()?;
+        if !overlaps(area, anchor) { continue; }
+        if root.attribute("dataOnRows").is_some_and(|v| matches!(v, "1" | "true")) { return None; }
+        let cache = read_cache_meta(pkg, &table.cache).ok()?;
+        let parsed = pivot_xml::parse_table(bytes, &cache.fields, pkg.part("xl/styles.xml").unwrap_or_default()).ok()?;
+        let Some((r, c)) = pivot_xml::data_offset(root, &parsed, &field, &filters) else { break };
+        if r > (area.2 - area.0) as usize || c > (area.3 - area.1) as usize { break; }
+        return Some(format!("{}!{}", super::tabs::quoted(&names[index]), a1(area.0 + r as i32, area.1 + c as i32)));
+    }
+    Some("#REF!".into())
 }
 
 /// The pivot tables whose body sits on a sheet, as the contract describes them.

@@ -548,14 +548,30 @@ fn where_differ(a: &Value, b: &Value) -> String {
 // ---------------------------------------------------------------- the product
 
 enum Outcome {
-    /// The product has no operation for the edit.
-    Unsupported(String),
     /// The product's engine or its save verification refused the edit.
     Refused(String),
 }
 
+/// The blocks as the cases count them: a floating object belongs to the paragraph that holds it, whose id begins the object's id,
+/// and is not a block of its own.
 fn flat(flow: &FlowDocument) -> Vec<&FlowBlock> {
-    flow.sections.iter().flat_map(|s| s.blocks.iter()).collect()
+    let mut out = Vec::new();
+    let mut host = None;
+    for block in flow.sections.iter().flat_map(|s| s.blocks.iter()) {
+        let id = match block {
+            FlowBlock::Paragraph(p) => {
+                host = Some(format!("{}/", p.id));
+                &p.id
+            }
+            FlowBlock::Table(t) => &t.id,
+            FlowBlock::Image(node) => &node.id,
+            FlowBlock::Opaque { id, .. } => id,
+        };
+        if !host.as_ref().is_some_and(|host| id.starts_with(host.as_str())) {
+            out.push(block);
+        }
+    }
+    out
 }
 
 fn paragraph_at<'a>(blocks: &[&'a FlowBlock], i: usize) -> Result<&'a Paragraph, Outcome> {
@@ -596,7 +612,8 @@ fn new_paragraph(flow: &FlowDocument, model: &Paragraph, text: &str, style: Opti
     Paragraph { id: new_id(), runs: vec![TextRun { id: new_id(), text: text.into(), style: run_style, protected: false }], style_ref: style.or(model.style_ref.clone()), format }
 }
 
-fn edit_ops(product: &Product, meta: &Value, case: &Value, flow: &FlowDocument) -> Result<Vec<Operation>, Outcome> {
+fn edit_ops(product: &Product, meta: &Value, case: &Value, artifact: &designllm_contracts::Artifact) -> Result<Vec<Operation>, Outcome> {
+    let flow = crate::body(artifact).unwrap();
     let e = &case["edit"];
     let blocks = flat(flow);
     let n = |v: &Value| int(v) as usize;
@@ -612,9 +629,22 @@ fn edit_ops(product: &Product, meta: &Value, case: &Value, flow: &FlowDocument) 
                     },
                     _ => return Err(Outcome::Refused("the product models no table there".into())),
                 },
-                place => return Err(Outcome::Unsupported(format!("the product's model holds no {place} text, so no operation edits it"))),
+                place => {
+                    let tag = if place == "note" { "footNote" } else { place };
+                    let scene = HwpxEngine.layout(artifact, &product.ctx()).map_err(|e| Outcome::Refused(e.message))?;
+                    scene.pages.iter().flat_map(|p| &p.primitives).find_map(|p| {
+                        let designllm_contracts::Primitive::Text { node_id, .. } = p else { return None };
+                        let (id, _) = node_id.rsplit_once("#r")?;
+                        id.contains(&format!("hp:{tag}")).then(|| id.to_owned())
+                    }).ok_or_else(|| Outcome::Refused(format!("no drawn {place} paragraph")))?
+                }
             };
-            Ok(vec![Operation::ReplaceText { range: TextRange { paragraph_id, start: n(&e["start"]) as u32, end: n(&e["end"]) as u32 }, text: e["text"].as_str().unwrap().into() }])
+            // The oracle types over the selection: Hangul deletes it, then inserts the text at the caret.
+            // The oracle starts after the automatic number. The layout includes it as one grapheme.
+            let offset = u32::from(e["where"] == "note");
+            let (start, end, text) = (offset + n(&e["start"]) as u32, offset + n(&e["end"]) as u32, e["text"].as_str().unwrap().to_string());
+            let replace = |end: u32, text: String| Operation::ReplaceText { range: TextRange { paragraph_id: paragraph_id.clone(), start, end }, text };
+            Ok(if start < end && !text.is_empty() { vec![replace(end, String::new()), replace(start, text)] } else { vec![replace(end, text)] })
         }
         "swap" => Ok(vec![Operation::ReplaceText { range: TextRange { paragraph_id: model.id.clone(), start: SWAP_AT, end: SWAP_AT + 1 }, text: SWAP.1.into() }]),
         "para" => {
@@ -639,8 +669,6 @@ fn edit_ops(product: &Product, meta: &Value, case: &Value, flow: &FlowDocument) 
                             f.line_spacing = hu(&value[1]);
                         }
                         "pb" => f.page_break_before = true,
-                        "kn" => return Err(Outcome::Unsupported("the paragraph format has no keep-with-next field".into())),
-                        "wo" => return Err(Outcome::Unsupported("the paragraph format has no widow and orphan control field".into())),
                         other => panic!("unknown paragraph change {other}"),
                     }
                 }
@@ -648,8 +676,14 @@ fn edit_ops(product: &Product, meta: &Value, case: &Value, flow: &FlowDocument) 
             }
             Ok(ops)
         }
-        "style" => Err(Outcome::Unsupported("no operation applies a named style to an existing paragraph (set_named_style changes a style's definition)".into())),
-        "level" if e["list"] == "outline" => Err(Outcome::Unsupported("an outline level is a named style (개요 n), and no operation applies one to an existing paragraph".into())),
+        "style" => {
+            let style = &style_names(meta)[n(&e["style"])];
+            e["blocks"].as_array().unwrap().iter().map(|b| Ok(Operation::SetParagraphStyle { paragraph_id: paragraph_at(&blocks, n(b))?.id.clone(), style: style.clone() })).collect()
+        }
+        // An outline level is a named style (개요 n).
+        "level" if e["list"] == "outline" => {
+            Ok(vec![Operation::SetParagraphStyle { paragraph_id: paragraph_at(&blocks, n(&e["block"]))?.id.clone(), style: format!("개요 {}", int(&e["level"]) + 1) }])
+        }
         "level" => {
             let p = paragraph_at(&blocks, n(&e["block"]))?;
             let mut f = p.format.clone();
@@ -659,9 +693,7 @@ fn edit_ops(product: &Product, meta: &Value, case: &Value, flow: &FlowDocument) 
         "insert" => {
             let block = &e["block"];
             let names = style_names(meta);
-            let new = if block.get("section").is_some() {
-                return Err(Outcome::Unsupported("no operation inserts a section".into()));
-            } else if let Some(text) = block.get("p") {
+            let new = if let Some(text) = block.get("p") {
                 let style = block.get("st").map(|s| names[n(s)].clone());
                 FlowBlock::Paragraph(new_paragraph(flow, model, &run_text(text), style, block.get("pb").is_some_and(|v| int(v) == 1)))
             } else if let Some(table) = block.get("table") {
@@ -696,20 +728,31 @@ fn edit_ops(product: &Product, meta: &Value, case: &Value, flow: &FlowDocument) 
             } else {
                 panic!("unknown block {block}")
             };
-            Ok(vec![Operation::InsertFlowBlock { section_id: flow.sections[0].id.clone(), index: n(&e["at"]) as u32, block: new }])
+            let section_id = flow.sections[0].id.clone();
+            let index = n(&e["at"]) as u32;
+            let mut operations = vec![Operation::InsertFlowBlock { section_id: section_id.clone(), index, block: new }];
+            if block.get("section").is_some() {
+                operations.push(Operation::InsertSectionBreak { section_id, index });
+            }
+            Ok(operations)
         }
         other => panic!("unknown edit {other}"),
     }
 }
 
 /// Opens `bytes`, applies the operations `ops` builds from the model, saves and verifies the save.
-fn change(product: &Product, bytes: &[u8], ops: impl FnOnce(&FlowDocument) -> Result<Vec<Operation>, Outcome>) -> Result<Vec<u8>, Outcome> {
+fn change(product: &Product, bytes: &[u8], ops: impl FnOnce(&designllm_contracts::Artifact) -> Result<Vec<Operation>, Outcome>) -> Result<Vec<u8>, Outcome> {
     let artifact = product.open(bytes).map_err(|e| Outcome::Refused(format!("open: {}", e.message)))?;
-    let ops = ops(crate::body(&artifact).unwrap())?;
+    let ops = ops(&artifact)?;
     let ctx = product.ctx();
     let changed = HwpxEngine.prepare_change(&artifact, &ops, &ctx).map_err(|e| Outcome::Refused(e.message))?.artifact;
-    let saved = HwpxEngine.encode_native(&changed, &ctx).map_err(|e| Outcome::Refused(e.message))?;
-    let report = HwpxEngine.verify_saved(&changed, &saved.bytes, &ctx).map_err(|e| Outcome::Refused(e.message))?;
+    save(product, &changed)
+}
+
+fn save(product: &Product, changed: &designllm_contracts::Artifact) -> Result<Vec<u8>, Outcome> {
+    let ctx = product.ctx();
+    let saved = HwpxEngine.encode_native(changed, &ctx).map_err(|e| Outcome::Refused(e.message))?;
+    let report = HwpxEngine.verify_saved(changed, &saved.bytes, &ctx).map_err(|e| Outcome::Refused(e.message))?;
     let blocking: Vec<String> = saved.diagnostics.iter().chain(&report.diagnostics).filter(|d| d.blocking).map(|d| d.message.clone()).collect();
     if !blocking.is_empty() {
         return Err(Outcome::Refused(format!("save verification: {}", blocking.join("; "))));
@@ -718,7 +761,25 @@ fn change(product: &Product, bytes: &[u8], ops: impl FnOnce(&FlowDocument) -> Re
 }
 
 fn product_output(product: &Product, meta: &Value, case: &Value, input: &[u8]) -> Result<Vec<u8>, Outcome> {
-    change(product, input, |flow| edit_ops(product, meta, case, flow))
+    let e = &case["edit"];
+    let flag = |key: &str| e["set"].get(key).map(|value| int(value) != 0);
+    if flag("kn").is_some() || flag("wo").is_some() {
+        let artifact = product.open(input).map_err(|e| Outcome::Refused(e.message))?;
+        let blocks = flat(crate::body(&artifact).unwrap());
+        let ids = e["blocks"].as_array().unwrap().iter().map(|b| Ok(paragraph_at(&blocks, int(b) as usize)?.id.clone())).collect::<Result<Vec<_>, Outcome>>()?;
+        let changed = HwpxEngine.set_paragraph_pagination(&artifact, &ids, flag("kn"), flag("wo"), &product.ctx()).map_err(|e| Outcome::Refused(e.message))?;
+        return save(product, &changed.artifact);
+    }
+    let bytes = change(product, input, |artifact| edit_ops(product, meta, case, artifact))?;
+    if e["block"]["section"]["landscape"] == 1 {
+        return change(product, &bytes, |artifact| {
+            let new = &crate::body(artifact).unwrap().sections[1];
+            let mut setup = new.setup.clone();
+            std::mem::swap(&mut setup.size.width, &mut setup.size.height);
+            Ok(vec![Operation::SetPageSetup { section_id: new.id.clone(), setup }])
+        });
+    }
+    Ok(bytes)
 }
 
 /// First and last page (1-based) of every block as the product lays out its file, or why there is none.
@@ -754,6 +815,7 @@ fn touched(case: &Value, input_blocks: usize) -> (BTreeSet<usize>, Option<(usize
     let e = &case["edit"];
     let n = |v: &Value| int(v) as usize;
     match e["kind"].as_str().unwrap() {
+        "text" if matches!(e["where"].as_str(), Some("note" | "header" | "footer")) => (BTreeSet::new(), None),
         "text" | "level" => (e.get("block").filter(|b| !b.is_null()).map(|b| BTreeSet::from([n(b)])).unwrap_or_default(), None),
         "swap" => (BTreeSet::from([input_blocks - 1]), None),
         "para" | "style" => (e["blocks"].as_array().unwrap().iter().map(n).collect(), None),
@@ -803,10 +865,6 @@ fn observe_case(product: &Product, meta: &Value, case: &Value) -> BTreeMap<Strin
     }
     let saved = match product_output(product, meta, case, &input) {
         Ok(saved) => saved,
-        Err(Outcome::Unsupported(why)) => {
-            found.insert(format!("{family} {id} unsupported"), why);
-            return found;
-        }
         Err(Outcome::Refused(_)) if hangul.get("refused").is_some() => return found,
         Err(Outcome::Refused(why)) => {
             found.insert(format!("{family} {id} refused"), format!("Hangul applied it, product refused: {why}"));
@@ -870,7 +928,15 @@ fn observe_case(product: &Product, meta: &Value, case: &Value) -> BTreeMap<Strin
             moved.push(format!("block {i}{}", where_differ(&a, &b)));
         }
     }
-    if before["secs"] != ours["secs"] || before["subs"] != ours["subs"] {
+    let mut subs = before["subs"].clone();
+    if let Some(place @ ("note" | "header" | "footer")) = case["edit"]["where"].as_str() {
+        subs[place][0] = theirs["subs"][place][0].clone();
+    }
+    let mut sections = before["secs"].clone();
+    if case["edit"]["block"].get("section").is_some() {
+        sections.as_array_mut().unwrap().push(theirs["secs"][1].clone());
+    }
+    if sections != ours["secs"] || subs != ours["subs"] {
         moved.push(format!("sections or header, footer, notes: {} / {}", short(&json!([&before["secs"], &before["subs"]])), short(&json!([&ours["secs"], &ours["subs"]]))));
     }
     if out_blocks.len() != before["blocks"].as_array().unwrap().len() + inserted.map(|x| x.1).unwrap_or(0) {
@@ -881,8 +947,8 @@ fn observe_case(product: &Product, meta: &Value, case: &Value) -> BTreeMap<Strin
     }
     match product.open(&saved) {
         Ok(_) => {
-            let again = change(product, &saved, |flow| {
-                let p = last_paragraph(flow).ok_or_else(|| Outcome::Refused("no paragraph".into()))?;
+            let again = change(product, &saved, |artifact| {
+                let p = last_paragraph(crate::body(artifact).unwrap()).ok_or_else(|| Outcome::Refused("no paragraph".into()))?;
                 Ok(vec![Operation::ReplaceText { range: TextRange { paragraph_id: p.id.clone(), start: 0, end: 1 }, text: REPEAT.1.into() }])
             });
             match again {
@@ -896,7 +962,7 @@ fn observe_case(product: &Product, meta: &Value, case: &Value) -> BTreeMap<Strin
                         found.insert(format!("repeat {id}"), "an unrelated layout-neutral edit moved pages".into());
                     }
                 }
-                Err(Outcome::Refused(why) | Outcome::Unsupported(why)) => {
+                Err(Outcome::Refused(why)) => {
                     found.insert(format!("repeat {id}"), format!("the unrelated edit was refused: {why}"));
                 }
             }
@@ -944,6 +1010,18 @@ fn replay() -> BTreeMap<String, String> {
 }
 
 #[test]
+fn a_page_break_needs_a_preceding_paragraph() {
+    let (meta, cases) = cases();
+    let product = Product::new();
+    let case = cases.iter().find(|c| c["id"] == "insert/pagebreak/0").unwrap();
+    let (input, _) = build(&meta, &case["doc"]);
+    let result = product_output(&product, &meta, case, &input);
+    assert!(matches!(result, Err(Outcome::Refused(why)) if why.contains(case["hangul"]["refused"].as_str().unwrap())));
+    let after = cases.iter().find(|c| c["id"] == "insert/pagebreak/1").unwrap();
+    assert!(product_output(&product, &meta, after, &input).is_ok());
+}
+
+#[test]
 fn hangul_axes2_known_differences_only() {
     ratchet(&replay(), KNOWN, "hangul_axes2_known.txt");
 }
@@ -979,7 +1057,6 @@ fn hangul_axes2_write_inputs() {
                 record["output_file"] = json!(output_file);
                 record["output_sha"] = json!(sha256(&output));
             }
-            Err(Outcome::Unsupported(why)) => record["outcome"] = json!(format!("unsupported: {why}")),
             Err(Outcome::Refused(why)) => record["outcome"] = json!(format!("refused: {why}")),
         }
         out.push_str(&format!("{record}\n"));

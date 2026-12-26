@@ -94,10 +94,15 @@ impl DesktopApp {
                             self.invoke_ui("workbook.name_new", json!({}));
                         }
                         let names = self.formula_name_list();
-                        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                        if let Some(SplitAction::Menu(item)) = split_button(ui, "name-use", crate::i18n::tr("수식에서 사용").as_ref(), false, &refs) {
-                            self.invoke_ui("workbook.name_use", json!({ "name": names[item] }));
-                        }
+                        let use_name = ui.add_enabled_ui(!names.is_empty(), |ui| small_button(ui, "name-use", "수식에서 사용", false)).inner;
+                        egui::Popup::menu(&use_name).show(|ui| {
+                            for name in names {
+                                if ui.button(&name).clicked() {
+                                    self.invoke_ui("workbook.name_use", json!({ "name": name }));
+                                    ui.close();
+                                }
+                            }
+                        });
                         if small_button(ui, "name-create", crate::i18n::tr("선택 영역에서 만들기...").as_ref(), false).clicked() {
                             self.invoke_ui("workbook.name_from_selection", json!({}));
                         }
@@ -120,7 +125,7 @@ impl DesktopApp {
                     });
                     ui.vertical(|ui| {
                         // A view switch only: the grid paints formulas instead of values. It is not a registered command.
-                        if small_button(ui, "audit-show", crate::i18n::tr("수식 표시").as_ref(), showing).clicked() {
+                        if super::widgets::button(ui, "audit-show", crate::i18n::tr("수식 표시").as_ref(), Some(showing), false).clicked() {
                             if let Some(grid) = self.active.as_ref().and_then(|a| self.workbook_grids.get_mut(&a.id)) {
                                 grid.show_formulas = !grid.show_formulas;
                             }

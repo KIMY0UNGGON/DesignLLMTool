@@ -58,6 +58,8 @@ pub enum CommandScope {
     Flow,
     /// Word documents only: views drawn from Word's own rules (편집 기호 표시).
     Docx,
+    /// HWP and HWPX documents only: Hangul's 쪽 나누기 and 병합 해제, which the DOCX engine does another way.
+    Hangul,
     OfficeText,
     Figure,
     Workbook,
@@ -176,7 +178,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "nav.open_project", label: "작업물 열기", permission: Permission::Read, shortcut: "", args: ARTIFACT, scope: CommandScope::Always, awaits_reply: false },
     CommandSpec { id: "nav.open_file", label: "파일 열기", permission: Permission::Content, shortcut: "Ctrl+O", args: r#"{"type":"object","required":["path"],"description":"열 파일의 절대 경로를 지정합니다.","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["canvas","web_code","slides","docx","hwpx","hwp","figure","xlsx","xlsm"],"description":"작업물 종류. 빼면 확장자나 이 도구의 파일에 적힌 종류로 정합니다."}}}"#, scope: CommandScope::Always, awaits_reply: false },
     CommandSpec { id: "nav.toggle_ribbon", label: "리본", permission: Permission::Read, shortcut: "Ctrl+F1", args: NONE, scope: CommandScope::Editor, awaits_reply: false },
-    CommandSpec { id: "nav.ribbon_tab", label: "리본 탭 선택", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["tab"],"properties":{"tab":{"type":"string","enum":["home","insert","design","page_layout","references","formulas","data","review","view","table_design","pivot_analyze","pivot_design"]}}}"#, scope: CommandScope::Editor, awaits_reply: false },
+    CommandSpec { id: "nav.ribbon_tab", label: "리본 탭 선택", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["tab"],"properties":{"tab":{"type":"string","enum":["home","insert","design","page_layout","references","formulas","data","review","view","word_table","table_design","pivot_analyze","pivot_design"]}}}"#, scope: CommandScope::Editor, awaits_reply: false },
     CommandSpec { id: "workbook.copy", label: "복사", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Workbook, awaits_reply: false },
     CommandSpec { id: "workbook.cut", label: "잘라내기", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Workbook, awaits_reply: false },
     CommandSpec { id: "workbook.paste", label: "붙여넣기", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Workbook, awaits_reply: false },
@@ -340,8 +342,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "view.zoom_page", label: "이 페이지만 보기", permission: Permission::Read, shortcut: "", args: PAGE_INDEX, scope: CommandScope::Editor, awaits_reply: false },
     CommandSpec { id: "view.toggle_guides", label: "안내선 보기", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Editor, awaits_reply: false },
     CommandSpec { id: "edit.select_all", label: "모두 선택", permission: Permission::Read, shortcut: "Ctrl+A", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
-    CommandSpec { id: "view.formatting_marks", label: "편집 기호 표시", permission: Permission::Read, shortcut: "Ctrl+Shift+8", args: NONE, scope: CommandScope::Docx, awaits_reply: false },
-    CommandSpec { id: "view.ruler", label: "눈금자", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Docx, awaits_reply: false },
+    CommandSpec { id: "view.formatting_marks", label: "편집 기호 표시", permission: Permission::Read, shortcut: "Ctrl+Shift+8", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "view.ruler", label: "눈금자", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "view.navigation_pane", label: "탐색 창", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Docx, awaits_reply: false },
     CommandSpec { id: "view.toggle_snap", label: "안내선에 맞춤", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Editor, awaits_reply: false },
     CommandSpec { id: "view.live_view", label: "작업 과정 보기", permission: Permission::FileWrite, shortcut: "", args: NONE, scope: CommandScope::Always, awaits_reply: false },
@@ -359,7 +361,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "edit.redo", label: "다시 실행", permission: Permission::Content, shortcut: "Ctrl+Y", args: NONE, scope: CommandScope::Editor, awaits_reply: true },
     // UI only: open the find/replace popover on the field the command names (no change to the document).
     CommandSpec { id: "edit.find", label: "찾기", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::OfficeText, awaits_reply: false },
-    CommandSpec { id: "edit.replace", label: "바꾸기", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::OfficeText, awaits_reply: false },
+    CommandSpec { id: "edit.replace", label: "바꾸기", permission: Permission::Read, shortcut: "Ctrl+H", args: NONE, scope: CommandScope::OfficeText, awaits_reply: false },
     // Node operations.
     CommandSpec { id: "edit.delete", label: "삭제", permission: Permission::Content, shortcut: "Delete", args: NONE, scope: CommandScope::Editor, awaits_reply: false },
     CommandSpec { id: "edit.copy", label: "복사", permission: Permission::Read, shortcut: "Ctrl+C", args: NONE, scope: CommandScope::CanvasSlides, awaits_reply: false },
@@ -393,7 +395,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "add.image", label: "이미지", permission: Permission::Content, shortcut: "Ctrl+Shift+K", args: ARG_AT, scope: CommandScope::Editor, awaits_reply: false },
     CommandSpec { id: "add.table", label: "표", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"rows":{"type":"integer","minimum":1},"columns":{"type":"integer","minimum":1}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "add.page_break", label: "페이지 나누기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"blank":{"type":"boolean","description":"true: 빈 페이지(페이지 나누기 두 개)."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
-    CommandSpec { id: "canvas.table.add", label: "표", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"rows":{"type":"integer","minimum":1},"columns":{"type":"integer","minimum":1,"maximum":24},"at":{"type":"object","description":"삽입할 위치(add.text와 같은 뜻). 표의 가운데 점을 줍니다.","required":["x","y"],"properties":{"page_index":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}}}}}"#, scope: CommandScope::Canvas, awaits_reply: false },
+    CommandSpec { id: "canvas.table.add", label: "표", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"rows":{"type":"integer","minimum":1},"columns":{"type":"integer","minimum":1,"maximum":24},"at":{"type":"object","description":"삽입할 위치(add.text와 같은 뜻). 표의 가운데 점을 줍니다.","required":["x","y"],"properties":{"page_index":{"type":"integer","minimum":0},"x":{"type":"number"},"y":{"type":"number"}}}}}"#, scope: CommandScope::CanvasSlides, awaits_reply: false },
     CommandSpec { id: "canvas.table.add_row", label: "행 추가", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["table_id"],"properties":{"table_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Canvas, awaits_reply: false },
     CommandSpec { id: "canvas.table.remove_row", label: "행 삭제", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["table_id"],"properties":{"table_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Canvas, awaits_reply: false },
     CommandSpec { id: "canvas.table.add_column", label: "열 추가", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["table_id"],"properties":{"table_id":{"type":"string"},"index":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Canvas, awaits_reply: false },
@@ -529,10 +531,27 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "figure.image_calibration", label: "측정 보정", permission: Permission::Data, shortcut: "", args: r#"{"type":"object","required":["calibration"],"properties":{"panel_id":{"type":"string"},"calibration":{"description":"측정 보정. null이면 보정을 지웁니다.","oneOf":[{"type":"object","required":["length","unit","pixel_span"],"properties":{"length":{"type":"string","minLength":1,"description":"실제 길이. 0보다 큰 십진수 문자열"},"unit":{"type":"string","minLength":1},"pixel_span":{"type":"string","minLength":1,"description":"같은 길이의 픽셀 간격. 0보다 큰 십진수 문자열"},"evidence_id":{"type":"string","minLength":1}}},{"type":"null"}]}}}"#, scope: CommandScope::Figure, awaits_reply: false },
     // Text documents.
     CommandSpec { id: "doc.paragraph_format", label: "문단 서식", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"align":{"type":"string","enum":["left","center","right","justify","distribute"]},"indent":{"type":"number"},"space_before":{"type":"number","minimum":0},"space_after":{"type":"number","minimum":0},"line_spacing":{"type":"number","minimum":0},"line_spacing_percent":{"type":"number","minimum":1,"maximum":1000},"left_indent":{"type":"number"},"right_indent":{"type":"number"},"list":{"type":"string","enum":["bullet","numbered","none"]},"marker":{"type":"string","minLength":1,"maxLength":32}}}"#, scope: CommandScope::Flow, awaits_reply: false },
-    CommandSpec { id: "doc.page_setup", label: "쪽 설정", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"section_id":{"type":"string"},"paper":{"type":"string","enum":["a4","letter"]},"orientation":{"type":"string","enum":["portrait","landscape"]},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1},"margin_left":{"type":"number","minimum":0},"margin_top":{"type":"number","minimum":0},"margin_right":{"type":"number","minimum":0},"margin_bottom":{"type":"number","minimum":0},"columns":{"type":"integer","minimum":1,"maximum":13},"column_spacing":{"type":"number","minimum":0},"section_start":{"type":"string","enum":["next_page","continuous","even_page","odd_page"]}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.page_setup", label: "쪽 설정", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"section_id":{"type":"string"},"paper":{"type":"string","enum":["a4","letter"]},"orientation":{"type":"string","enum":["portrait","landscape"]},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1},"margin_left":{"type":"number","minimum":0},"margin_top":{"type":"number","minimum":0},"margin_right":{"type":"number","minimum":0},"margin_bottom":{"type":"number","minimum":0},"columns":{"type":"integer","minimum":1,"maximum":13},"column_spacing":{"type":"number","minimum":0},"hide_first_header":{"type":"boolean"},"hide_first_footer":{"type":"boolean"},"section_start":{"type":"string","enum":["next_page","continuous","even_page","odd_page"]}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.named_style", label: "스타일 바꾸기", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"font_family":{"type":"string"},"font_size":{"type":"number","minimum":1},"color":{"type":"string"},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"clear_overrides":{"type":"boolean"}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.insert_rows_above", label: "위에 삽입", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.insert_rows_below", label: "아래에 삽입", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.insert_columns_left", label: "왼쪽에 삽입", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.insert_columns_right", label: "오른쪽에 삽입", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.delete_rows", label: "행 삭제", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.delete_columns", label: "열 삭제", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.delete_table", label: "표 삭제", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.merge_cells", label: "셀 병합", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.row_height", label: "행 높이", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["height"],"properties":{"height":{"type":"number","exclusiveMinimum":0,"maximum":1584,"description":"커서가 있는 행의 높이(pt). 높이가 고정인 행은 고정으로 남고, 나머지는 최소 높이가 됩니다."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.align_cells", label: "셀 세로 맞춤", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["align"],"properties":{"align":{"type":"string","enum":["top","middle","bottom"]}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.split_cell", label: "셀 분할", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"rows":{"type":"integer","minimum":1,"maximum":63},"columns":{"type":"integer","minimum":1,"maximum":63}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.cell_borders", label: "셀 테두리", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["borders"],"properties":{"borders":{"type":"string","enum":["top","bottom","left","right","outside","all","none"],"description":"고른 칸들의 테두리. top, bottom, left, right: 고른 영역의 그 가장자리(있으면 지웁니다). outside: 네 가장자리. all: 칸마다 네 변. none: 지우기."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.cell_shading", label: "셀 음영", permission: Permission::Design, shortcut: "", args: r##"{"type":"object","required":["color"],"properties":{"color":{"type":"string","description":"#RRGGBB 또는 none(색 없음). 고른 칸에 칠합니다."}}}"##, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.table.unmerge_cell", label: "병합 해제", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Hangul, awaits_reply: false },
+    CommandSpec { id: "doc.page_break", label: "쪽 나누기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"offset":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Hangul, awaits_reply: false },
+    CommandSpec { id: "doc.picture_size", label: "그림 크기", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["width","height"],"properties":{"image_id":{"type":"string","minLength":1,"description":"그림의 id. 없으면 고른 그림."},"width":{"type":"number","minimum":1,"maximum":1000,"description":"mm"},"height":{"type":"number","minimum":1,"maximum":1000,"description":"mm"}}}"#, scope: CommandScope::Hangul, awaits_reply: false },
     CommandSpec { id: "doc.table_columns", label: "열 너비", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["column_widths"],"properties":{"table_id":{"type":"string"},"column_widths":{"type":"array","items":{"type":"number"}}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.section_break", label: "구역 나누기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"start":{"type":"string","enum":["next_page","continuous","even_page","odd_page"]}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.column_break", label: "단 나누기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"offset":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Docx, awaits_reply: false },
     CommandSpec { id: "doc.footnote", label: "각주 삽입", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"paragraph_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"text":{"type":"string","minLength":1}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.endnote", label: "미주 삽입", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"paragraph_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"text":{"type":"string","minLength":1}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.bookmark", label: "책갈피", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["name"],"properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"name":{"type":"string","minLength":1,"maxLength":200}}}"#, scope: CommandScope::Flow, awaits_reply: false },
@@ -542,16 +561,21 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "doc.page_color", label: "페이지 색", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"color":{"type":"string","pattern":"^#?[0-9A-Fa-f]{6}$","description":"RRGGBB. 없으면 페이지 색을 지웁니다(색 없음)."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.page_borders", label: "페이지 테두리", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["style"],"properties":{"style":{"type":"string","enum":["single","double","none"],"description":"상자의 선 종류(실선, 이중선). none: 페이지 테두리를 지웁니다."},"size":{"type":"integer","minimum":2,"maximum":96,"description":"선 굵기(1/8 pt). 기본 4(½ pt)."},"color":{"type":"string","pattern":"^#?[0-9A-Fa-f]{6}$","description":"RRGGBB. 없으면 자동."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.endnote_position", label: "미주 위치", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["section_end"],"properties":{"section_end":{"type":"boolean","description":"true: 구역 끝, false: 문서 끝."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
-    CommandSpec { id: "doc.shape", label: "도형", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["shape"],"properties":{"shape":{"type":"string","enum":["rectangle","ellipse","line","arrow"],"description":"사각형, 타원, 선, 화살표"},"paragraph_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"width":{"type":"number","exclusiveMinimum":0,"description":"pt, 기본 144"},"height":{"type":"number","minimum":0,"description":"pt, 기본 72"},"left":{"type":"number","description":"단에서 pt"},"top":{"type":"number","description":"단락 위에서 pt"}},"additionalProperties":false}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.shape", label: "도형", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["shape"],"properties":{"shape":{"type":"string","enum":["rectangle","ellipse","line","arrow","rounded_rectangle","triangle","diamond","right_arrow","left_arrow","rectangle_callout","star5"],"description":"HWPX 문서는 rectangle, ellipse, line, arrow만 넣습니다."},"paragraph_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"width":{"type":"number","exclusiveMinimum":0,"description":"pt, 기본 144"},"height":{"type":"number","minimum":0,"description":"pt, 기본 72"},"left":{"type":"number","description":"단에서 pt"},"top":{"type":"number","description":"단락 위에서 pt"}},"additionalProperties":false}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.watermark", label: "워터마크", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"text":{"type":"string","enum":["기밀","복사 금지","초안","예제","급함","긴급"],"description":"Word 워터마크 갤러리의 글. 없으면 워터마크를 지웁니다."},"horizontal":{"type":"boolean","description":"true: 가로(갤러리의 2번), 아니면 대각선(1번)."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.update_fields", label: "필드 업데이트", permission: Permission::Content, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
-    CommandSpec { id: "doc.header_footer", label: "머리글/바닥글 편집", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["part","text"],"properties":{"part":{"type":"string","enum":["header","footer"]},"text":{"type":"string"},"fields":{"type":"boolean","description":"true: {PAGE}와 {NUMPAGES}를 쪽 번호와 쪽 수 필드로 씁니다."},"paragraph_id":{"type":"string"}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.header_footer", label: "머리글/바닥글 편집", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["part","text"],"properties":{"part":{"type":"string","enum":["header","footer"]},"text":{"type":"string"},"unlink":{"type":"boolean"},"fields":{"type":"boolean","description":"true: {PAGE}와 {NUMPAGES}를 쪽 번호와 쪽 수 필드로 씁니다."},"pages":{"type":"string","enum":["default","odd","even","first"],"description":"default는 모든 쪽(짝수 쪽을 따로 지정하면 홀수 쪽), even은 짝수 쪽, first는 구역 첫 쪽입니다. 한글에서 첫 쪽에 다른 글을 넣으려면 둘째 쪽에 시작하는 문단이 필요합니다."},"paragraph_id":{"type":"string"}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.paragraph_style", label: "스타일 적용", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["style"],"properties":{"paragraph_id":{"type":"string"},"style":{"type":"string","minLength":1,"description":"단락 스타일의 styleId 또는 이름(예: Heading1, heading 1)."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.track_changes", label: "변경 내용 추적", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["on"],"properties":{"on":{"type":"boolean"}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.comment", label: "새 메모", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"text":{"type":"string","minLength":1,"description":"메모 내용. 범위가 비면 커서가 놓인 낱말에 답니다."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.comment_delete", label: "메모 삭제", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["comment_id"],"properties":{"comment_id":{"type":"string","minLength":1,"description":"native.preserved[\"docx.comments\"]의 id."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.comment_reply", label: "메모 회신", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["comment_id","text"],"properties":{"comment_id":{"type":"string","minLength":1,"description":"native.preserved[\"docx.comments\"]의 id. 회신의 id를 주면 그 스레드의 첫 메모에 답니다."},"text":{"type":"string","minLength":1,"description":"회신 내용."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.comment_done", label: "메모 완료", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["comment_id","done"],"properties":{"comment_id":{"type":"string","minLength":1,"description":"native.preserved[\"docx.comments\"]의 id."},"done":{"type":"boolean","description":"true: 완료로 표시, false: 다시 열기."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.toc", label: "목차 삽입", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string","description":"이 문단이 든 블록 앞에 넣습니다. 없으면 커서의 블록, 그것도 없으면 문서 처음."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.revisions", label: "변경 내용 모두 적용/거절", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["accept"],"properties":{"accept":{"type":"boolean","description":"true: 모두 적용, false: 모두 거절."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.revision", label: "변경 내용 하나 적용/적용 안 함", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["accept"],"properties":{"accept":{"type":"boolean","description":"true: 적용, false: 적용 안 함."},"revision_id":{"type":"string","minLength":1,"description":"native.preserved[\"docx.revisions\"]의 id. 없으면 고른 글자의 변경이나 커서 바로 뒤 글자의 변경을 처리하고 다음 변경을 고릅니다."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.revision_previous", label: "이전 변경 내용", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "doc.revision_next", label: "다음 변경 내용", permission: Permission::Read, shortcut: "", args: NONE, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.borders", label: "테두리", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","required":["sides"],"properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"sides":{"type":"array","items":{"type":"string","enum":["top","bottom","left","right"]},"description":"빈 배열은 테두리 없음."},"mode":{"type":"string","enum":["toggle","add","replace"],"description":"기본 toggle(Word의 테두리 단추). 단락 일부를 고르면 글자에 상자 테두리를 씁니다."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.shading", label: "음영", permission: Permission::Design, shortcut: "", args: r##"{"type":"object","required":["color"],"properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"color":{"type":"string","description":"#RRGGBB 또는 none(색 없음). 단락 일부를 고르면 그 글자에, 아니면 단락에 칠합니다."}}}"##, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "doc.hyperlink", label: "링크", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["url"],"properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"url":{"type":"string","minLength":1},"tooltip":{"type":"string","description":"화면 설명(ScreenTip)."}}}"#, scope: CommandScope::Flow, awaits_reply: false },
@@ -567,7 +591,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "text.set", label: "글 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["node_id","text"],"properties":{"node_id":{"type":"string"},"text":{"type":"string"}}}"#, scope: CommandScope::TextSetSupported, awaits_reply: false },
     CommandSpec { id: "text.replace_all", label: "모두 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["find","text"],"properties":{"find":{"type":"string","minLength":1},"text":{"type":"string"}}}"#, scope: CommandScope::OfficeText, awaits_reply: false },
     CommandSpec { id: "text.replace", label: "문단 글 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string"},"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0}}}"#, scope: CommandScope::Flow, awaits_reply: false },
-    CommandSpec { id: "text.style_range", label: "고른 글자 모양", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strikethrough":{"type":"boolean"},"font_size":{"type":"number","minimum":1},"font_family":{"type":"string","description":"글꼴 상자: 한글·한자 글꼴이면 한글 글꼴로도 씁니다(Word와 같음)."},"east_asia_family":{"type":"string","description":"한글 글꼴만 따로 정합니다(Word 문서)."},"color":{"type":"string"},"highlight":{"type":"string","description":"텍스트 강조 색: Word 강조 색의 #RRGGBB, 또는 none(색 없음)."},"baseline":{"type":"string","enum":["superscript","subscript","none"]},"clear_formatting":{"type":"boolean"}}}"#, scope: CommandScope::Flow, awaits_reply: false },
+    CommandSpec { id: "text.style_range", label: "고른 글자 모양", permission: Permission::Design, shortcut: "", args: r#"{"type":"object","properties":{"paragraph_id":{"type":"string"},"start":{"type":"integer","minimum":0},"end":{"type":"integer","minimum":0},"bold":{"type":"boolean"},"italic":{"type":"boolean"},"underline":{"type":"boolean"},"strikethrough":{"type":"boolean"},"font_size":{"type":"number","minimum":1},"font_family":{"type":"string","description":"글꼴 상자: 한글·한자 글꼴이면 한글 글꼴로도 씁니다(Word와 같음)."},"east_asia_family":{"type":"string","description":"한글 글꼴만 따로 정합니다(Word 문서)."},"color":{"type":"string"},"highlight":{"type":"string","description":"텍스트 강조 색: Word 강조 색의 #RRGGBB, 또는 none(색 없음)."},"baseline":{"type":"string","enum":["superscript","subscript","none"]},"clear_formatting":{"type":"boolean"},"char_ratio":{"type":"integer","minimum":50,"maximum":200,"description":"한글 문서 장평(%)"},"char_rel_size":{"type":"integer","minimum":10,"maximum":250,"description":"한글 문서 상대 크기(%)"},"char_offset":{"type":"integer","minimum":-100,"maximum":100,"description":"한글 문서 글자 위치(%)"},"letter_spacing_percent":{"type":"integer","minimum":-50,"maximum":50,"description":"한글 문서 자간(%)"}}}"#, scope: CommandScope::Flow, awaits_reply: false },
     CommandSpec { id: "text.list", label: "목록", permission: Permission::Content, shortcut: "", args: TEXT_LIST, scope: CommandScope::Canvas, awaits_reply: false },
     CommandSpec { id: "web.replace_source", label: "소스 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["content"],"properties":{"path":{"type":"string"},"content":{"type":"string"},"expected_hash":{"type":"string"}}}"#, scope: CommandScope::Web, awaits_reply: false },
     CommandSpec { id: "web.mapped_edit", label: "매핑 값 바꾸기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["mapping_id","property","value"],"properties":{"path":{"type":"string"},"mapping_id":{"type":"string","minLength":1},"property":{"type":"string","minLength":1},"value":{"type":"string"},"expected_hash":{"type":"string"}}}"#, scope: CommandScope::Web, awaits_reply: false },
@@ -604,7 +628,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec { id: "home.preset", label: "크기 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"preset":{"type":"string"},"width":{"type":"number","minimum":1},"height":{"type":"number","minimum":1}}}"#, scope: CommandScope::Home, awaits_reply: false },
     CommandSpec { id: "home.runner", label: "실행기 고르기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"runtime":{"type":"string","enum":["claude","agy","codex"]},"model":{"type":"string"},"effort":{"type":"string","enum":["minimal","low","medium","high","xhigh","max"]}}}"#, scope: CommandScope::Always, awaits_reply: false },
     CommandSpec { id: "home.search", label: "프로젝트 찾기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}"#, scope: CommandScope::Home, awaits_reply: false },
-    CommandSpec { id: "home.use_template", label: "템플릿으로 만들기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["template"],"properties":{"template":{"type":"string","enum":["mobile_app","login","landing_page","dashboard","social_post","poster_a3","resume","invitation","banner","webgl_animation"]},"title":{"type":"string"},"kind":{"type":"string","enum":["canvas","web_code"]}}}"#, scope: CommandScope::Home, awaits_reply: false },
+    CommandSpec { id: "home.use_template", label: "템플릿으로 만들기", permission: Permission::Content, shortcut: "", args: r#"{"type":"object","required":["template"],"properties":{"template":{"type":"string","minLength":1},"title":{"type":"string"},"kind":{"type":"string","enum":["canvas","web_code"]}}}"#, scope: CommandScope::Home, awaits_reply: false },
     CommandSpec { id: "home.workspace", label: "작업공간 열기", permission: Permission::Read, shortcut: "", args: r#"{"type":"object","properties":{"path":{"type":"string"}}}"#, scope: CommandScope::Home, awaits_reply: false },
     CommandSpec { id: "workbook.format_painter", label: "서식 복사", permission: Permission::Read, shortcut: "", args: PAINTER_ARGS, scope: CommandScope::Workbook, awaits_reply: false },
     CommandSpec { id: "workbook.cell_style_apply", label: "셀 스타일 적용", permission: Permission::Design, shortcut: "", args: NAME_ARGS, scope: CommandScope::Workbook, awaits_reply: false },
@@ -639,7 +663,6 @@ pub const COMMANDS: &[CommandSpec] = &[
 /// Commands whose engine path or control is not built yet. They stay in the registry, agents see
 /// them as `enabled: false`, and no control on screen shows them (no control that does not work).
 pub const NOT_WIRED: &[&str] = &[
-    "web.refresh",
     "add.pen", "add.pencil", "add.memo", "add.arrow",
     // A window serves one workspace host; opening another workspace needs the host to restart on it.
     "file.overwrite", "home.workspace",
@@ -683,7 +706,7 @@ pub fn ui_intents_for(spec: &CommandSpec, kind: ArtifactKind) -> BTreeSet<Intent
     if spec.id == "workbook.filter_sort" {
         return [Intent::Content, Intent::Design, Intent::Data].into_iter().collect();
     }
-    if spec.id == "add.figure_image" || spec.id == "workbook.merge_center" || spec.id == "workbook.clear_all" || matches!(spec.id, "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.sort_ascending" | "workbook.sort_descending" | "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats" | "doc.paste") {
+    if spec.id == "add.figure_image" || spec.id == "workbook.merge_center" || spec.id == "workbook.clear_all" || matches!(spec.id, "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.sort_ascending" | "workbook.sort_descending" | "workbook.paste" | "workbook.paste_values" | "workbook.paste_formats" | "doc.paste" | "doc.page_break") {
         return [Intent::Content, Intent::Design].into_iter().collect();
     }
     // An output profile restyles the panels (design) and, when the figure has a common legend whose swatches show the
@@ -931,9 +954,13 @@ pub fn keyboard_shortcut(spec: &CommandSpec) -> Option<KeyboardShortcut> {
     if spec.shortcut.is_empty() {
         return None;
     }
+    parse_shortcut(spec.shortcut)
+}
+
+pub(crate) fn parse_shortcut(binding: &str) -> Option<KeyboardShortcut> {
     let mut modifiers = Modifiers::NONE;
     let mut key = None;
-    for part in spec.shortcut.split('+') {
+    for part in binding.split('+') {
         match part {
             "Ctrl" => modifiers = modifiers | Modifiers::COMMAND,
             "Shift" => modifiers = modifiers | Modifiers::SHIFT,
@@ -942,6 +969,16 @@ pub fn keyboard_shortcut(spec: &CommandSpec) -> Option<KeyboardShortcut> {
         }
     }
     key.map(|key| KeyboardShortcut::new(modifiers, key))
+}
+
+/// egui's consume_shortcut also consumes keys with extra Shift or Alt.
+pub(crate) fn consume_exact(input: &mut eframe::egui::InputState, shortcut: &KeyboardShortcut) -> bool {
+    let before = input.events.len();
+    input.events.retain(|event| !matches!(event,
+        eframe::egui::Event::Key { key, modifiers, pressed: true, .. }
+            if *key == shortcut.logical_key && modifiers.matches_exact(shortcut.modifiers)
+    ));
+    input.events.len() != before
 }
 
 fn key_named(name: &str) -> Option<Key> {
@@ -991,6 +1028,7 @@ fn key_named(name: &str) -> Option<Key> {
         "S" => Key::S,
         "T" => Key::T,
         "V" => Key::V,
+        "W" => Key::W,
         "Y" => Key::Y,
         "Z" => Key::Z,
         _ => return None,
@@ -1000,8 +1038,9 @@ fn key_named(name: &str) -> Option<Key> {
 /// True for commands whose shortcut is a bare letter or symbol. Those must not fire while a text
 /// field has the keyboard (typing `T` in a label must not select the text tool).
 pub fn is_bare_key(spec: &CommandSpec) -> bool {
-    let is_function_key = spec.shortcut.len() > 1 && spec.shortcut.starts_with('F') && spec.shortcut[1..].chars().all(|c| c.is_ascii_digit());
-    !spec.shortcut.is_empty() && !spec.shortcut.contains('+') && !is_function_key
+    let key = spec.shortcut.strip_prefix("Shift+").unwrap_or(spec.shortcut);
+    let is_function_key = key.len() > 1 && key.starts_with('F') && key[1..].chars().all(|c| c.is_ascii_digit());
+    !key.is_empty() && !key.contains('+') && !is_function_key
 }
 
 /// The core calls a command's arm sends, as the arm states them: `method`, or `method:operation` for a change set.
@@ -1157,6 +1196,18 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "doc.paragraph_format" => &["changes.apply:set_paragraph_format", "selection.set"][..],
         "doc.page_setup" => &["changes.apply:set_page_setup", "selection.set"][..],
         "doc.named_style" => &["changes.apply:set_named_style", "selection.set"][..],
+        "doc.table.delete_table" => &["changes.apply:remove_node"][..],
+        "doc.table.insert_rows_above" | "doc.table.insert_rows_below" | "doc.table.insert_columns_left" | "doc.table.insert_columns_right"
+        | "doc.table.merge_cells" | "doc.table.split_cell" | "doc.table.unmerge_cell" | "doc.table.row_height" => &["changes.apply:edit_office_object", "selection.set"][..],
+        "doc.table.align_cells" => &["changes.apply:set_style", "selection.set"][..],
+        "doc.table.cell_borders" | "doc.table.cell_shading" => &["changes.apply:set_borders_shading", "selection.set"][..],
+        // The engine splits the paragraph at the character U+000E, as Word's column break does.
+        "doc.column_break" => &["changes.apply:replace_text"][..],
+        // The caret goes to the cell that takes the deleted place.
+        "doc.table.delete_rows" | "doc.table.delete_columns" => &["changes.apply:edit_office_object", "selection.set"][..],
+        "doc.picture_size" => &["changes.apply:set_geometry", "selection.set"][..],
+        // The caret's paragraph is split and the new one starts a page: one change set.
+        "doc.page_break" => &["changes.apply:split_paragraph", "changes.apply:set_paragraph_format", "selection.set"][..],
         "doc.table_columns" => &["changes.apply:set_table_dimensions", "selection.set"][..],
         // A start other than the next page is set on the section before the break, which the new section copies, and the old
         // section's setup is put back: one change set.
@@ -1179,8 +1230,12 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "doc.track_changes" => &["changes.apply:set_track_changes", "selection.set"][..],
         "doc.comment" => &["changes.apply:insert_comment", "selection.set"][..],
         "doc.comment_delete" => &["changes.apply:remove_comment", "selection.set"][..],
+        "doc.comment_reply" => &["changes.apply:reply_comment", "selection.set"][..],
+        "doc.comment_done" => &["changes.apply:set_comment_done", "selection.set"][..],
         "doc.toc" => &["changes.apply:insert_table_of_contents", "selection.set"][..],
         "doc.revisions" => &["changes.apply:resolve_all_revisions", "selection.set"][..],
+        "doc.revision" => &["changes.apply:resolve_revision", "selection.set"][..],
+        "doc.revision_previous" | "doc.revision_next" => &["selection.set"][..],
         "doc.borders" | "doc.shading" => &["changes.apply:set_borders_shading", "selection.set"][..],
         "doc.hyperlink" => &["changes.apply:insert_hyperlink", "selection.set"][..],
         "doc.list_template" => &["changes.apply:apply_list_template", "selection.set"][..],
@@ -1193,7 +1248,7 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
         "web.replace_source" => &["changes.apply:replace_web_source"][..],
         "web.mapped_edit" => &["changes.apply:mapped_web_edit"][..],
         "web.open_file" => &["selection.set"][..],
-        "web.edit_mode" => &[] as &[&str],
+        "web.edit_mode" | "web.refresh" => &[] as &[&str],
         "add.page" | "add.slide" => &["changes.apply:insert_page", "selection.set"][..],
         "props.position" | "props.size" | "props.align" | "props.distribute" => &["changes.apply:set_geometry", "selection.set"][..],
         "props.image_fit" => &["changes.apply:set_node_appearance", "selection.set"][..],
@@ -1244,7 +1299,7 @@ pub(crate) fn core_calls(id: &str) -> Option<&'static [&'static str]> {
 const ONE_CHANGE_SET: &[&str] =
     &["repeat.create", "canvas.table.add_row", "canvas.table.remove_row", "canvas.table.add_column", "canvas.table.remove_column",
         // The panel styles and, with a common legend, its recolouring: one change set (figure_profile.rs).
-        "figure.output_profile", "workbook.merge_center", "doc.section_break",
+        "figure.output_profile", "workbook.merge_center", "doc.section_break", "doc.page_break",
         // AutoSum-family results: the formula and the copied number format go in one change set (workbook.rs).
         "workbook.sum", "workbook.average", "workbook.count", "workbook.max", "workbook.min"];
 
@@ -1471,7 +1526,7 @@ mod tests {
         assert!(ui_intents(find("props.fill").unwrap()).contains(&Intent::Design));
         assert!(ui_intents(find("view.zoom_in").unwrap()).is_empty());
         assert!(ui_intents(find("ai.request").unwrap()).is_empty(), "starting a job changes nothing by itself");
-        assert!(!available("web.refresh"));
+        assert!(available("web.refresh"));
         assert!(available("edit.undo"));
         // The AI intent switch turns on any intent, so an agent run needs a change class and every intent.
         let toggle = find("ai.toggle_intent").unwrap();

@@ -164,98 +164,50 @@ pub(crate) fn compute_xnpv(
     Ok(xnpv)
 }
 
-fn compute_xnpv_prime(rate: f64, values: &[f64], dates: &[f64]) -> Result<f64, (Error, String)> {
-    let mut xnpv = 0.0;
-    let d0 = dates[0];
-    let n = values.len();
-    for i in 1..n {
-        let vi = values[i];
-        let di = dates[i];
-        let ratio = (di - d0) / 365.0;
-        let power = (1.0 + rate).powf(ratio + 1.0);
-        xnpv -= vi * ratio / power;
-    }
-    if xnpv.is_infinite() || xnpv.is_nan() {
-        return Err((Error::NUM, "NaN".to_string()));
-    }
-    Ok(xnpv)
-}
-
-fn compute_xirr_newton_raphson(
-    values: &[f64],
-    dates: &[f64],
-    guess: f64,
-) -> Result<f64, (Error, String)> {
-    let mut xirr = guess;
-    let max_iterations = 100;
-    let eps = 1e-7;
-    for _ in 1..=max_iterations {
-        let f = compute_xnpv(xirr, values, dates)?;
-        let f_prime = compute_xnpv_prime(xirr, values, dates)?;
-        let new_xirr = xirr - f / f_prime;
-        if (new_xirr - xirr).abs() < eps {
-            return Ok(new_xirr);
-        }
-        xirr = new_xirr;
-    }
-    Err((Error::NUM, "Failed to converge".to_string()))
-}
-
-// NOTES:
-// 1. If the cash-flows (value[i] for i > 0) are always of the same sign, the function is monotonous
-// 3. Say (d_max, v_max) are the pair where d_max is the largest date,
-//    then if v_max and v_0 have different signs, it's guaranteed there is a zero
-// The algorithm needs to be improved but it works so far in all practical cases
+// Excel 16 brackets from the guess by powers of two. The final midpoint
+// consequently depends on the guess, even for a unique positive root.
 pub(crate) fn compute_xirr(
     values: &[f64],
     dates: &[f64],
     guess: f64,
 ) -> Result<f64, (Error, String)> {
-    if guess <= -1.0 {
-        return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
+    let invalid = || (Error::NUM, "No internal rate of return".into());
+    if guess <= -1.0 || values.iter().all(|v| *v >= 0.0) || values.iter().all(|v| *v <= 0.0) {
+        return Err(invalid());
     }
-    // The values cannot be all positive or all negative
-    if values.iter().all(|&x| x >= 0.0) || values.iter().all(|&x| x <= 0.0) {
-        return Err((Error::NUM, "Failed to converge".to_string()));
-    }
-    if let Ok(f) = compute_xirr_newton_raphson(values, dates, guess) {
-        return Ok(f);
-    };
-    // We try bisection
-    let max_iterations = 50;
-    let eps = 1e-8;
-    // This will miss 0's very close to -1
-    let x1 = -0.9999;
-    let x2 = 100.0;
-    let f1 = compute_xnpv(x1, values, dates)?;
-    let f2 = compute_xnpv(x2, values, dates)?;
-    if f1 * f2 > 0.0 {
-        // The root is not within the limits (or there are two roots)
-        // We try Newton-Raphson above the upper limit
-        // (we cannot go to the left of -1)
-        if let Ok(f) = compute_xirr_newton_raphson(values, dates, 200.0) {
-            return Ok(f);
-        };
-        return Err((Error::NUM, "Failed to converge".to_string()));
-    }
-
-    let (mut rtb, mut dx) = if f1 < 0.0 {
-        (x1, x2 - x1)
-    } else {
-        (x2, x1 - x2)
-    };
-
-    for _ in 1..max_iterations {
-        dx *= 0.5;
-        let x_mid = rtb + dx;
-        let f_mid = compute_xnpv(x_mid, values, dates)?;
-        if f_mid <= 0.0 {
-            rtb = x_mid;
+    let f0 = compute_xnpv(0.0, values, dates)?;
+    let mut lo = 0.0;
+    let mut hi = if guess == 0.0 { 0.00001 } else { guess };
+    for _ in 0..100 {
+        let value = compute_xnpv(hi, values, dates)?;
+        if value == 0.0 || f0 == 0.0 || value.is_sign_positive() != f0.is_sign_positive() {
+            for _ in 0..100 {
+                let mid = (lo + hi) * 0.5;
+                if (hi - lo).abs() <= (1.0 + 2.0 * mid.abs()) * 1e-8 {
+                    return Ok(mid);
+                }
+                let value = compute_xnpv(mid, values, dates)?;
+                if value == 0.0 || f0 == 0.0 || value.is_sign_positive() != f0.is_sign_positive() {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            return Err(invalid());
         }
-        if f_mid.abs() < eps || dx.abs() < eps {
-            return Ok(x_mid);
+        if hi >= 1.0 && (value - f0).is_sign_positive() == f0.is_sign_positive() {
+            lo = 0.0;
+            hi = -0.5;
+        } else if hi < 0.0 {
+            lo = hi;
+            hi = (hi - 1.0) * 0.5;
+            if hi <= -1.0 {
+                return Err(invalid());
+            }
+        } else {
+            lo = hi;
+            hi *= 2.0;
         }
     }
-
-    Err((Error::NUM, "Failed to converge".to_string()))
+    Err(invalid())
 }

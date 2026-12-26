@@ -11,6 +11,8 @@ pub(in crate::conditional) enum Expr {
     Str(String),
     Bool(bool),
     Ref { row: i64, col: i64, abs_row: bool, abs_col: bool },
+    Range(Box<Expr>, Box<Expr>),
+    Error(String),
     Neg(Box<Expr>),
     Pos(Box<Expr>),
     /// `first op1 e1 op2 e2 ...`: all binary operators are left-associative, as Excel's are (`2^3^2` is 64).
@@ -58,10 +60,22 @@ pub(in crate::conditional) enum Func {
     IsNumber,
     IsText,
     IsError,
+    IfError,
     Len,
     Abs,
     Mod,
     Round,
+    Trim,
+    Row,
+    Column,
+    Sum,
+    Count,
+    CountA,
+    CountIf,
+    Min,
+    Max,
+    Average,
+    IsLogical,
 }
 
 pub(in crate::conditional) fn func_named(name: &str) -> Option<Func> {
@@ -73,10 +87,22 @@ pub(in crate::conditional) fn func_named(name: &str) -> Option<Func> {
         "ISNUMBER" => Func::IsNumber,
         "ISTEXT" => Func::IsText,
         "ISERROR" => Func::IsError,
+        "IFERROR" => Func::IfError,
         "LEN" => Func::Len,
         "ABS" => Func::Abs,
         "MOD" => Func::Mod,
         "ROUND" => Func::Round,
+        "TRIM" => Func::Trim,
+        "ROW" => Func::Row,
+        "COLUMN" => Func::Column,
+        "SUM" => Func::Sum,
+        "COUNT" => Func::Count,
+        "COUNTA" => Func::CountA,
+        "COUNTIF" => Func::CountIf,
+        "MIN" => Func::Min,
+        "MAX" => Func::Max,
+        "AVERAGE" => Func::Average,
+        "ISLOGICAL" => Func::IsLogical,
         _ => return None,
     })
 }
@@ -84,7 +110,9 @@ pub(in crate::conditional) fn func_named(name: &str) -> Option<Func> {
 pub(in crate::conditional) fn arity_ok(func: Func, count: usize) -> bool {
     match func {
         Func::And | Func::Or => count >= 1,
-        Func::Mod | Func::Round => count == 2,
+        Func::Mod | Func::Round | Func::CountIf | Func::IfError => count == 2,
+        Func::Row | Func::Column => count <= 1,
+        Func::Sum | Func::Count | Func::CountA | Func::Min | Func::Max | Func::Average => count >= 1,
         _ => count == 1,
     }
 }
@@ -204,7 +232,13 @@ impl Parser {
             return Some(args);
         }
         loop {
-            args.push(self.expression()?);
+            let mut arg = self.expression()?;
+            if self.take_op(&[":"]).is_some() {
+                let last = self.primary()?;
+                if !matches!(arg, Expr::Ref { .. }) || !matches!(last, Expr::Ref { .. }) { return None; }
+                arg = Expr::Range(Box::new(arg), Box::new(last));
+            }
+            args.push(arg);
             if self.take_op(&[","]).is_none() {
                 self.take_op(&[")"])?;
                 return Some(args);

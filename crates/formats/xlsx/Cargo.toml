@@ -17,3 +17,6 @@ ovba = "=0.7.1"
 roxmltree = "0.21.2"
 serde_json.workspace = true
 sha2.workspace = true
+
+[dev-dependencies]
+designllm-render.workspace = true

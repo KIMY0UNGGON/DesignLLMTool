@@ -132,6 +132,7 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
             }
             Primitive::Text { node_id, origin, text, style, shaped, .. } => {
                 let id = esc(node_id);
+                let scale_x = crate::char_scale_x(style);
                 let fill = fx::paint(diags, "fill", &style.color, node_id, crate::effects::opacity(style));
                 let color = diags.color(&style.color, node_id).map(hex).unwrap_or_else(|| "none".into());
                 // v1.2 opacity on the synthetic bold stroke too (v1.1 output unchanged).
@@ -146,9 +147,10 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
                             let _ = writeln!(defs, "<path id=\"g{}-{}\" d=\"{}\"/>", face.key, g.glyph_id, p.0);
                         }
                         let s = style.font_size as f64 / f64::from(face.units_per_em);
-                        let skew = if style.italic && !face.italic { s * 0.2126 } else { 0.0 };
+                        let sx = s * scale_x;
+                        let skew = if style.italic && !face.italic { sx * 0.2126 } else { 0.0 };
                         let bold = if crate::synthetic_bold(style, face.weight) { format!(" stroke=\"{color}\" stroke-width=\"{}\"{fade}", f64::from(face.units_per_em) * 0.03) } else { String::new() };
-                        let _ = writeln!(body, "<use href=\"#g{}-{}\" transform=\"matrix({s} 0 {skew} {} {} {})\"{bold}/>", face.key, g.glyph_id, -s, origin.x + g.position.x, origin.y + g.position.y);
+                        let _ = writeln!(body, "<use href=\"#g{}-{}\" transform=\"matrix({sx} 0 {skew} {} {} {})\"{bold}/>", face.key, g.glyph_id, -s, origin.x + g.position.x, origin.y + g.position.y);
                     }
                     body.push_str("</g>\n");
                 } else {
@@ -172,11 +174,17 @@ pub(crate) fn encode_svg(glyphs: &GlyphSource<'_>, page: &RenderPage, assets: &d
                         String::new()
                     };
                     let italic = if style.italic { " font-style=\"italic\"" } else { "" };
-                    let width = shaped.size.width;
+                    // textLength is in the unscaled text coordinate system. Keep the baseline start fixed.
+                    let (width, transform) = if scale_x == 1.0 {
+                        (shaped.size.width, String::new())
+                    } else {
+                        let x = origin.x;
+                        ((shaped.size.width as f64 / scale_x).round() as i64, format!(" transform=\"translate({x} 0) scale({scale_x} 1) translate({} 0)\"", -x))
+                    };
                     let length = if width > 0 && text.chars().count() > 1 { format!(" textLength=\"{width}\" lengthAdjust=\"spacing\"") } else { String::new() };
                     // v1.2 letter spacing (CSS: after every character), so textLength needs no adjustment.
                     let spacing = match style.letter_spacing { Some(ls) if ls != 0 => format!(" letter-spacing=\"{ls}\""), _ => String::new() };
-                    let _ = writeln!(body, "<text data-node-id=\"{id}\" xml:space=\"preserve\" x=\"{}\" y=\"{}\" font-family=\"{family}, sans-serif\" font-size=\"{}\"{weight}{italic}{fill}{spacing}{length}>{}</text>", origin.x, origin.y, style.font_size, esc(text));
+                    let _ = writeln!(body, "<text data-node-id=\"{id}\" xml:space=\"preserve\" x=\"{}\" y=\"{}\"{transform} font-family=\"{family}, sans-serif\" font-size=\"{}\"{weight}{italic}{fill}{spacing}{length}>{}</text>", origin.x, origin.y, style.font_size, esc(text));
                 }
                 let stroke = fx::paint(diags, "stroke", &style.color, node_id, crate::effects::opacity(style));
                 for (from, to, width) in crate::shape::text_decorations(glyphs, *origin, style, shaped)? {

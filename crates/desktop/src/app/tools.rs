@@ -101,6 +101,8 @@ pub(super) fn icon_picker(ui: &mut Ui, palette: &theme::Palette) -> Option<Strin
                         ui.painter().rect_filled(rect, egui::CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
                     }
                     crate::icons::paint(ui, Rect::from_center_size(rect.center(), egui::Vec2::splat(theme::ICON_IN_BUTTON)), &format!("content:{}", entry.name), palette.ink);
+                    crate::widgets::button_info(&response, &crate::i18n::tr(&entry.purpose));
+                    crate::widgets::focus_ring(ui, &response, palette);
                     if response.on_hover_text(crate::i18n::tr(&entry.purpose)).clicked() {
                         chosen = Some(entry.name.clone());
                     }
@@ -133,10 +135,10 @@ impl DesktopApp {
         let images_ok = self.feature_write_supported(Feature::Images);
         // tokens / canvas-board: select · hand │ text · frame · shape ▾ · (pen ▾ · memo when built) │ insert ▾.
         float_bar(ctx, palette, "tool-group", board, FloatPlace::BottomCenter, Bar::Tools, |ui| {
-            if widgets::icon_button(ui, palette, "tool-select", "선택  V", view.tool == Tool::Select).clicked() {
+            if widgets::icon_toggle(ui, palette, "tool-select", "선택  V", view.tool == Tool::Select).clicked() {
                 self.view().tool = Tool::Select;
             }
-            if widgets::icon_button(ui, palette, "tool-hand", "손  H", view.tool == Tool::Hand).clicked() {
+            if widgets::icon_toggle(ui, palette, "tool-hand", "손  H", view.tool == Tool::Hand).clicked() {
                 self.view().tool = Tool::Hand;
             }
             widgets::group_separator(ui, palette);
@@ -171,7 +173,7 @@ impl DesktopApp {
                 self.invoke_ui("add.pen", json!({}));
             }
             if kind == Some(designllm_contracts::ArtifactKind::Canvas)
-                && widgets::icon_button(
+                && widgets::icon_toggle(
                     ui,
                     palette,
                     "tool-memo",
@@ -183,10 +185,10 @@ impl DesktopApp {
                 self.view().tool = if view.tool == Tool::Memo { Tool::Select } else { Tool::Memo };
             }
             if kind == Some(designllm_contracts::ArtifactKind::Canvas) {
-                if widgets::icon_button(ui, palette, "layout-grid", &tooltip_for("view.toggle_guides"), view.guides_visible).clicked() {
+                if widgets::icon_toggle(ui, palette, "layout-grid", &tooltip_for("view.toggle_guides"), view.guides_visible).clicked() {
                     self.invoke_ui("view.toggle_guides", json!({}));
                 }
-                if widgets::icon_button(ui, palette, "align-h-center", &tooltip_for("view.toggle_snap"), view.snap_guides).clicked() {
+                if widgets::icon_toggle(ui, palette, "align-h-center", &tooltip_for("view.toggle_snap"), view.snap_guides).clicked() {
                     self.invoke_ui("view.toggle_snap", json!({}));
                 }
             }
@@ -393,10 +395,10 @@ impl DesktopApp {
             .figure_document()
             .is_some_and(|figure| figure.panels.iter().any(|panel| matches!(panel.body, designllm_contracts::PanelBody::Diagram(_))));
         float_bar(ctx, palette, "figure-tool-group", board, FloatPlace::BottomCenter, Bar::Tools, |ui| {
-            if widgets::icon_button(ui, palette, "tool-select", "선택  V", view.tool == Tool::Select).clicked() {
+            if widgets::icon_toggle(ui, palette, "tool-select", "선택  V", view.tool == Tool::Select).clicked() {
                 self.view().tool = Tool::Select;
             }
-            if widgets::icon_button(ui, palette, "tool-hand", "손  H", view.tool == Tool::Hand).clicked() {
+            if widgets::icon_toggle(ui, palette, "tool-hand", "손  H", view.tool == Tool::Hand).clicked() {
                 self.view().tool = Tool::Hand;
             }
             widgets::group_separator(ui, palette);

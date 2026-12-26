@@ -53,7 +53,7 @@ impl Ord for CalcResult {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (CalcResult::Number(value1), CalcResult::Number(value2)) => {
-                if (value2 - value1).abs() < f64::EPSILON {
+                if numbers_equal(*value1, *value2) {
                     return Ordering::Equal;
                 }
                 if value1 < value2 {
@@ -107,3 +107,9 @@ impl PartialEq for CalcResult {
 }
 
 impl Eq for CalcResult {}
+
+/// Equality of two numbers within the relative precision of an `f64`. A fixed absolute tolerance made 1E-17 equal to
+/// 0, but Excel compares 1E-17 and 0 as different numbers.
+pub(crate) fn numbers_equal(a: f64, b: f64) -> bool {
+    (a - b).abs() <= f64::EPSILON * a.abs().max(b.abs())
+}

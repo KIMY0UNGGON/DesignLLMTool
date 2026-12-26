@@ -27,12 +27,17 @@
 #   --client NAME   auto (every installed client), claude, codex, gemini, agy, or print (only print the configuration).
 #                   gemini only prints the entry to add by hand.
 #   --background    Register the server with --background: tools run without opening the desktop window.
+#   --skills        Also copy the agent skills of this clone (.agents/skills/designllm-*) to ~/.agents/skills, and to
+#                   ~/.claude/skills with --client claude or when ~/.claude exists. Files of the same name there are
+#                   replaced; a skill folder that is a link is kept as it is. With --dry-run or --client print the copies
+#                   are only listed.
 #   --build         Build from source instead of using or downloading a package (also with --client print).
 #   --dry-run       Print the commands without running them (nothing is downloaded, built, started or changed).
 #
 # Examples:
 #   ./install.sh
 #   ./install.sh --client claude --project ~/papers/my-paper
+#   ./install.sh --skills
 
 set -euo pipefail
 
@@ -42,6 +47,7 @@ CLIENT="auto"
 BACKGROUND=0
 DRY_RUN=0
 FORCE_BUILD=0
+SKILLS=0
 
 die() { echo "error: $*" >&2; exit 1; }
 warn() { echo "warning: $*" >&2; }
@@ -52,8 +58,9 @@ while [ $# -gt 0 ]; do
         --client) [ $# -ge 2 ] || die "--client needs a name"; CLIENT="$2"; shift 2 ;;
         --background) BACKGROUND=1; shift ;;
         --build) FORCE_BUILD=1; shift ;;
+        --skills) SKILLS=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
-        -h|--help) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
 done
@@ -737,6 +744,40 @@ json_string() {
     text="${text//$'\n'/\\n}"
     printf '"%s"' "$text"
 }
+# --skills: copies the designllm-* skill folders of this clone to the user's skill folders. Only plain folders with a plain
+# name are copied, and a skill folder that is a link at the destination is not written to. Sets SKILLS_OK=0 when a copy
+# failed.
+SKILLS_OK=1
+install_skills() {
+    local source="$ROOT/.agents/skills" skill name target destination found=0
+    local targets=("$HOME/.agents/skills")
+    if [ "$CLIENT" = "claude" ] || [ -d "$HOME/.claude" ]; then targets+=("$HOME/.claude/skills"); fi
+    for skill in "$source"/designllm-*; do
+        [ -d "$skill" ] || continue
+        found=1
+        name="${skill##*/}"
+        if ! [[ "$name" =~ ^designllm-[a-z0-9]+(-[a-z0-9]+)*$ ]] || [ ! -f "$skill/SKILL.md" ] || [ -n "$(find "$skill" -type l)" ]; then
+            warn "skill $skill was not installed: it needs a plain designllm-<name> folder with a SKILL.md and no links."
+            SKILLS_OK=0; continue
+        fi
+        for target in "${targets[@]}"; do
+            destination="$target/$name"
+            if [ -L "$destination" ]; then
+                warn "$destination is a link; kept as it is."
+            elif [ "$PREVIEW" = 1 ]; then
+                echo "> copy $skill to $destination"
+            elif mkdir -p "$destination" && cp -R "$skill/." "$destination/"; then
+                echo "Installed skill $destination"
+            else
+                warn "skill $destination was not installed."
+                SKILLS_OK=0
+            fi
+        done
+    done
+    if [ "$found" = 0 ]; then warn "--skills: there are no designllm-* skills in $source, so none were installed."; fi
+}
+if [ "$SKILLS" = 1 ]; then install_skills; fi
+
 JSON_ARGS=""
 for arg in "${SERVER_ARGS[@]}"; do JSON_ARGS="$JSON_ARGS${JSON_ARGS:+, }$(json_string "$arg")"; done
 
@@ -783,3 +824,4 @@ if [ ${#FAILED[@]} -gt 0 ]; then
     warn "Not registered: $(join "${FAILED[@]}")."
     exit 1
 fi
+if [ "$SKILLS_OK" = 0 ]; then exit 1; fi

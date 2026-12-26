@@ -108,6 +108,12 @@ pub struct ShapeMap {
     pub custom_tail_end_size: bool,
     /// Placeholder type when the shape is a placeholder (`title`, `body`, and so on).
     pub placeholder: Option<String>,
+    /// `p:ph/@idx` of a placeholder. `layout_plan::ORPHAN_IDX` when it takes no layout placeholder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_idx: Option<u32>,
+    /// `p:ph/@sz` of a placeholder (`half`, `quarter`, ...), when the element has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder_sz: Option<String>,
     /// Render features that this engine does not draw exactly (for example `rotation`, `crop`).
     pub render_notes: Vec<String>,
     /// Anchor of the shape element in its slide part. Used to drop preservation regions when the shape is removed.
@@ -123,11 +129,34 @@ pub struct BodyMap {
     pub anchor: String,
     /// True for `wrap="square"`, false for `wrap="none"`.
     pub wrap_square: bool,
+    /// A bare normAutofit also opts in to recalculation on text edits.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub shrink_fit: bool,
+    /// `a:normAutofit fontScale` in thousandths of a percent; 100000 when the text is not shrunk.
+    #[serde(default = "full_scale")]
+    pub font_scale: u32,
+    /// `a:normAutofit lnSpcReduction` in thousandths of a percent; 0 when the line spacing is not reduced.
+    #[serde(default)]
+    pub line_reduction: u32,
+    /// True for `a:spAutoFit`: the shape height follows the text when the text changes (PowerPoint measured: the
+    /// height includes both insets and the 517/512 factor, also when the text gets shorter).
+    #[serde(default)]
+    pub shape_fit: bool,
+    /// The first paragraph mark determines the line height when the shape is cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_font_size: Option<i64>,
+}
+
+fn full_scale() -> u32 {
+    100_000
 }
 
 impl Default for BodyMap {
     fn default() -> Self {
-        Self { insets: [91_440, 45_720, 91_440, 45_720], anchor: "t".into(), wrap_square: true }
+        Self {
+            insets: [91_440, 45_720, 91_440, 45_720], anchor: "t".into(), wrap_square: true,
+            shrink_fit: false, font_scale: 100_000, line_reduction: 0, shape_fit: false, end_font_size: None,
+        }
     }
 }
 
@@ -182,12 +211,32 @@ fn is_zero_pct(value: &u32) -> bool {
     *value == 0
 }
 
+/// Formatting underneath the hyperlink's theme colour and underline.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct LinkStyle {
+    pub id: String,
+    pub color: String,
+    pub underline: Option<bool>,
+}
+
+impl LinkStyle {
+    pub fn restore(&self, style: &mut Style) {
+        style.color.clone_from(&self.color);
+        style.underline = self.underline;
+    }
+}
+
 /// A run of characters with one style, a line break, or a protected inline element.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SegmentMap {
     /// `chars` Unicode scalar values that share `style`.
-    Run { chars: u32, style: Style },
+    Run {
+        chars: u32,
+        style: Style,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Box<LinkStyle>>,
+    },
     /// `a:br`. One logical character, U+000B.
     Break,
     /// `a:fld` or any unmodelled paragraph child. One logical character, U+FFFC. Never edited as text.

@@ -8,17 +8,20 @@
 //! and a `w:comment` whose paragraph (style "annotation text") opens with the `w:annotationRef` run. The five annotation styles
 //! Word adds with the first comment are added when the document has none of them. The comment parts beside `comments.xml`
 //! (`commentsExtended.xml`, `commentsIds.xml`, `commentsExtensible.xml`) get the new comment's entry when the document has
-//! them; none is made.
+//! them; none is made. [`crate::comment_thread`] has the replies and the 완료 state.
 //!
 //! Accepting or rejecting every change follows ECMA-376 Part 1 §17.13.5 for each kind of revision: an insertion is kept
 //! (accept) or removed with its content (reject), a deletion the other way round; a move's source is a deletion and its
 //! destination an insertion; a removed paragraph mark joins its paragraph to the next one, which keeps its own properties; a
 //! row inserted or deleted is kept or removed; a property change keeps the current properties (accept) or restores the
 //! recorded ones (reject). The zero-width marks inside removed content (bookmarks, comment ranges) stay where it was. A
-//! comment whose reference is removed leaves with its entry. Kinds whose result is not measured against Word refuse the whole
-//! operation: cell insertions, deletions and merges, custom XML ranges, a numbering change rejected, a change inside an
-//! equation, a removed note reference, a removed paragraph mark before a table or at the end of its container or with a
-//! section break, a removed row with a vertical merge, a removed field part.
+//! comment whose reference is removed leaves with its entry. A cell inserted or deleted is kept or removed with its row's other
+//! cells left as they are. Kinds whose result is not measured against Word refuse the whole operation: cell merges, custom XML
+//! ranges, a numbering change rejected, a change inside an equation, a removed note reference, a removed paragraph mark before
+//! a table that stays or at the end of its container or with a section break, a removed row or cell with a vertical merge, the
+//! last cell of a row removed, a removed field part.
+//!
+//! [`crate::review_change`] resolves one change, or the ones a selection touches, with the same resolver.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -30,6 +33,7 @@ use designllm_package::Package;
 use roxmltree::Node;
 use serde_json::{json, Value};
 
+use crate::comment_thread;
 use crate::footnote;
 use crate::guard;
 use crate::styles::StyleTable;
@@ -46,8 +50,7 @@ const CT_COMMENTS: &str = "application/vnd.openxmlformats-officedocument.wordpro
 const REL_HEADER: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header";
 const REL_FOOTER: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer";
 const REL_ENDNOTES: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/endnotes";
-const REL_COMMENTS_EXTENSIBLE: &str = "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible";
-const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
+pub(crate) const NS_W15: &str = "http://schemas.microsoft.com/office/word/2012/wordml";
 const NS_W16CID: &str = "http://schemas.microsoft.com/office/word/2016/wordml/cid";
 const NS_W16CEX: &str = "http://schemas.microsoft.com/office/word/2018/wordml/cex";
 
@@ -55,9 +58,19 @@ const NS_W16CEX: &str = "http://schemas.microsoft.com/office/word/2018/wordml/ce
 /// set, as each rebuilds the document from its package.
 pub(crate) fn package_operation(operations: &[Operation]) -> DltResult<Option<&Operation>> {
     let is_package = |operation: &Operation| {
+        if let Operation::EditOfficeObject { edit, .. } = operation {
+            return crate::table_structure::is_structure_edit(edit);
+        }
+        // Only table cells have a vertical alignment.
+        if let Operation::SetStyle { patch, .. } = operation {
+            return patch.vertical_align.is_some();
+        }
+        if let Operation::ReplaceText { text, .. } = operation {
+            return text == crate::column_break::COLUMN_BREAK;
+        }
         matches!(
             operation,
-            Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. }
+            Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::ReplyComment { .. } | Operation::SetCommentDone { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::ResolveRevision { .. }
                 | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::InsertBookmark { .. }
                 | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. }
         )
@@ -102,7 +115,7 @@ pub(crate) fn story_parts(package: &Package, doc_part: &str) -> DltResult<Vec<St
 }
 
 /// The prefix that `node`'s scope gives the WordprocessingML namespace, refusing a part that does not use `w`.
-fn require_w_prefix(node: Node<'_, '_>, part: &str) -> DltResult<()> {
+pub(crate) fn require_w_prefix(node: Node<'_, '_>, part: &str) -> DltResult<()> {
     if node.lookup_namespace_uri(Some("w")) != Some(NS_W) {
         return Err(DltError::unsupported(format!("the part {part} does not use the w prefix for WordprocessingML")));
     }
@@ -110,7 +123,7 @@ fn require_w_prefix(node: Node<'_, '_>, part: &str) -> DltResult<()> {
 }
 
 /// `bytes` (an XML part) with `markup` before the root's end tag, whatever the root's namespace.
-fn append_to_any_root(bytes: &[u8], markup: &str) -> DltResult<Vec<u8>> {
+pub(crate) fn append_to_any_root(bytes: &[u8], markup: &str) -> DltResult<Vec<u8>> {
     let tree = Tree::parse(bytes)?;
     let root = tree.root();
     let span = tree.span(root);
@@ -130,7 +143,7 @@ fn append_to_any_root(bytes: &[u8], markup: &str) -> DltResult<Vec<u8>> {
 }
 
 /// A fresh hexadecimal id below 0x80000000 that `taken` does not hold (Word's `w14:paraId` and `w16cid:durableId`).
-fn fresh_hex_id(taken: &mut BTreeSet<String>) -> String {
+pub(crate) fn fresh_hex_id(taken: &mut BTreeSet<String>) -> String {
     loop {
         let uuid = designllm_contracts::new_id().replace('-', "");
         let value = u32::from_str_radix(&uuid[..8], 16).unwrap_or(1) & 0x7FFF_FFFF;
@@ -148,7 +161,7 @@ pub(crate) struct NewComment {
     text: String,
     author: String,
     initials: String,
-    date: String,
+    pub(crate) date: String,
 }
 
 impl NewComment {
@@ -167,13 +180,13 @@ impl NewComment {
 
 /// The ids of the annotation styles, with Word's definitions of those the document lacks (measured: the five styles Word
 /// adds with the first comment).
-struct CommentStyles {
-    reference: String,
-    text: String,
-    missing: Vec<String>,
+pub(crate) struct CommentStyles {
+    pub(crate) reference: String,
+    pub(crate) text: String,
+    pub(crate) missing: Vec<String>,
 }
 
-fn comment_styles(styles: &StyleTable) -> CommentStyles {
+pub(crate) fn comment_styles(styles: &StyleTable) -> CommentStyles {
     let named = |name: &str, kind: &str| footnote::style_named(styles, name, kind);
     let normal = styles.default_paragraph.clone().or_else(|| named("Normal", "paragraph"));
     let based_normal = normal.map(|id| format!(r#"<w:basedOn w:val="{id}"/>"#)).unwrap_or_default();
@@ -354,6 +367,45 @@ pub(crate) fn replace_text_marks(xml: &[u8], marks: &[(char, String)]) -> DltRes
     bx::apply_checked(xml, splices)
 }
 
+/// The `w:comment` of `comment` with id `id`: a paragraph a line in the style `text_style`, the first with the annotation mark in
+/// the style `reference` (both escaped), the last with the paragraph id `para_id` that the parts beside `comments.xml` name.
+pub(crate) fn comment_entry(id: i64, comment: &NewComment, reference: &str, text_style: &str, para_id: Option<&str>) -> DltResult<String> {
+    let (author, initials) = (bx::escape_attr(&comment.author)?, bx::escape_attr(&comment.initials)?);
+    let lines: Vec<&str> = comment.text.split('\n').collect();
+    let mut entry = format!(r#"<w:comment w:id="{id}" w:author="{author}" w:date="{}" w:initials="{initials}">"#, comment.date);
+    for (k, line) in lines.iter().enumerate() {
+        let attrs = match para_id {
+            Some(para) if k + 1 == lines.len() => format!(r#" w14:paraId="{para}" w14:textId="77777777""#),
+            _ => String::new(),
+        };
+        let mark = if k == 0 { format!(r#"<w:r><w:rPr><w:rStyle w:val="{reference}"/></w:rPr><w:annotationRef/></w:r>"#) } else { String::new() };
+        let text = if line.is_empty() { String::new() } else { format!("<w:r>{}</w:r>", write::text_markup(line)?) };
+        entry.push_str(&format!(r#"<w:p{attrs}><w:pPr><w:pStyle w:val="{text_style}"/></w:pPr>{mark}{text}</w:p>"#));
+    }
+    entry.push_str("</w:comment>");
+    Ok(entry)
+}
+
+/// Adds the entries of a new comment, whose last paragraph has the id `para_id`, to the parts beside `comments.xml` that the
+/// document has: an answer to the comment whose last paragraph is `parent`, when given, made at `date`.
+pub(crate) fn add_side_entries(package: &mut Package, rels: &[Relationship], doc_part: &str, para_id: &str, parent: Option<&str>, date: &str) -> DltResult<()> {
+    let durable = fresh_hex_id(&mut BTreeSet::new());
+    let parent = parent.map(|parent| format!(r#" {{p}}:paraIdParent="{parent}""#)).unwrap_or_default();
+    for (kind, ns, markup) in [
+        (write::REL_COMMENTS_EXTENDED, NS_W15, format!(r#"<{{p}}:commentEx {{p}}:paraId="{para_id}"{parent} {{p}}:done="0"/>"#)),
+        (write::REL_COMMENTS_IDS, NS_W16CID, format!(r#"<{{p}}:commentId {{p}}:paraId="{para_id}" {{p}}:durableId="{durable}"/>"#)),
+        (write::REL_COMMENTS_EXTENSIBLE, NS_W16CEX, format!(r#"<{{p}}:commentExtensible {{p}}:durableId="{durable}" {{p}}:dateUtc="{date}"/>"#)),
+    ] {
+        let Some(name) = write::related_part(rels, doc_part, kind).filter(|name| package.has_part(name)) else { continue };
+        let bytes = package.part(&name)?.to_vec();
+        let prefix = Tree::parse(&bytes)?.root().lookup_prefix(ns).map(str::to_string);
+        // A side part whose root does not declare its namespace with a prefix is left as it is.
+        let Some(prefix) = prefix.filter(|p| !p.is_empty()) else { continue };
+        package.set_part(&name, append_to_any_root(&bytes, &markup.replace("{p}", &prefix))?)?;
+    }
+    Ok(())
+}
+
 /// The package `bytes`, whose main document text holds [`RANGE_START`] and [`RANGE_END`] once each, with a comment on the text
 /// between them.
 pub(crate) fn insert_comment(bytes: &[u8], comment: &NewComment) -> DltResult<Vec<u8>> {
@@ -390,23 +442,9 @@ pub(crate) fn insert_comment(bytes: &[u8], comment: &NewComment) -> DltResult<Ve
     let side = |kind: &str| write::related_part(&rels, &doc_part, kind).filter(|name| package.has_part(name));
     let extended = side(write::REL_COMMENTS_EXTENDED);
     let ids_part = side(write::REL_COMMENTS_IDS);
-    let extensible = side(REL_COMMENTS_EXTENSIBLE);
+    let extensible = side(write::REL_COMMENTS_EXTENSIBLE);
     let para_id = (with_para_id && (extended.is_some() || ids_part.is_some() || extensible.is_some())).then(|| fresh_hex_id(&mut para_ids));
-    let author = bx::escape_attr(&comment.author)?;
-    let initials = bx::escape_attr(&comment.initials)?;
-    let lines: Vec<&str> = comment.text.split('\n').collect();
-    let mut entry = format!(r#"<w:comment w:id="{id}" w:author="{author}" w:date="{}" w:initials="{initials}">"#, comment.date);
-    for (k, line) in lines.iter().enumerate() {
-        let last = k + 1 == lines.len();
-        let attrs = match (&para_id, last) {
-            (Some(para), true) => format!(r#" w14:paraId="{para}" w14:textId="77777777""#),
-            _ => String::new(),
-        };
-        let mark = if k == 0 { format!(r#"<w:r><w:rPr><w:rStyle w:val="{reference}"/></w:rPr><w:annotationRef/></w:r>"#) } else { String::new() };
-        let text = if line.is_empty() { String::new() } else { format!("<w:r>{}</w:r>", write::text_markup(line)?) };
-        entry.push_str(&format!(r#"<w:p{attrs}><w:pPr><w:pStyle w:val="{text_style}"/></w:pPr>{mark}{text}</w:p>"#));
-    }
-    entry.push_str("</w:comment>");
+    let entry = comment_entry(id, comment, &reference, &text_style, para_id.as_deref())?;
     match (&existing, &comments_bytes) {
         (Some(name), Some(bytes)) => package.set_part(name, footnote::append_to_root(bytes, "comments", &entry)?)?,
         _ => {
@@ -425,20 +463,7 @@ pub(crate) fn insert_comment(bytes: &[u8], comment: &NewComment) -> DltResult<Ve
         }
     }
     if let Some(para) = &para_id {
-        let mut durable_taken = BTreeSet::new();
-        let durable = fresh_hex_id(&mut durable_taken);
-        for (part, ns, markup) in [
-            (&extended, NS_W15, format!(r#"<{{p}}:commentEx {{p}}:paraId="{para}" {{p}}:done="0"/>"#)),
-            (&ids_part, NS_W16CID, format!(r#"<{{p}}:commentId {{p}}:paraId="{para}" {{p}}:durableId="{durable}"/>"#)),
-            (&extensible, NS_W16CEX, format!(r#"<{{p}}:commentExtensible {{p}}:durableId="{durable}" {{p}}:dateUtc="{}"/>"#, comment.date)),
-        ] {
-            let Some(name) = part else { continue };
-            let bytes = package.part(name)?.to_vec();
-            let prefix = Tree::parse(&bytes)?.root().lookup_prefix(ns).map(str::to_string);
-            // A side part whose root does not declare its namespace with a prefix is left as it is.
-            let Some(prefix) = prefix.filter(|p| !p.is_empty()) else { continue };
-            package.set_part(name, append_to_any_root(&bytes, &markup.replace("{p}", &prefix))?)?;
-        }
+        add_side_entries(&mut package, &rels, &doc_part, para, None, &comment.date)?;
     }
     if let Some(bytes) = styles_bytes.filter(|_| !styles.missing.is_empty()) {
         package.set_part(&styles_name, footnote::append_to_root(&bytes, "styles", &styles.missing.concat())?)?;
@@ -468,7 +493,7 @@ fn comment_mark_splices(tree: &Tree<'_>, ids: &BTreeSet<String>) -> Vec<bx::Spli
 
 /// Takes the comments `ids` out of the story parts of `package` and their entries out of the comments part and the parts
 /// beside it.
-fn drop_comments(package: &mut Package, doc_part: &str, ids: &BTreeSet<String>) -> DltResult<()> {
+pub(crate) fn drop_comments(package: &mut Package, doc_part: &str, ids: &BTreeSet<String>) -> DltResult<()> {
     if ids.is_empty() {
         return Ok(());
     }
@@ -492,17 +517,13 @@ fn drop_comments(package: &mut Package, doc_part: &str, ids: &BTreeSet<String>) 
     Ok(())
 }
 
-/// The package `bytes` without comment `comment_id` (Word's Review > Delete).
+/// The package `bytes` without comment `comment_id` and the replies below it (Word's `Comment.DeleteRecursively`).
 pub(crate) fn remove_comment(bytes: &[u8], comment_id: &str) -> DltResult<Vec<u8>> {
     let mut package = guard::open_input_package(bytes)?;
     let doc_part = write::main_document_part(&package)?;
-    let comments = summary_of(&package, &doc_part)?.comments;
-    if !comments.iter().any(|c| c.get("id").and_then(Value::as_str) == Some(comment_id)) {
-        let mut error = DltError::new(designllm_contracts::ErrorCode::NotFound, format!("comment {comment_id} was not found in the document"));
-        error.affected_ids = vec![comment_id.to_string()];
-        return Err(error);
-    }
-    drop_comments(&mut package, &doc_part, &BTreeSet::from([comment_id.to_string()]))?;
+    let rels = write::read_rels(&package, &doc_part)?;
+    let ids = comment_thread::with_replies(&comment_thread::comments(&package, &rels, &doc_part)?, comment_id)?;
+    drop_comments(&mut package, &doc_part, &ids)?;
     package.encode()
 }
 
@@ -520,14 +541,14 @@ const REVISION_MARKS: [&str; 13] = [
     "customXmlMoveToRangeEnd",
 ];
 
-fn is_revision(node: Node<'_, '_>) -> bool {
+pub(crate) fn is_revision(node: Node<'_, '_>) -> bool {
     node.is_element() && node.tag_name().namespace() == Some(NS_W) && {
         let name = node.tag_name().name();
         REVISIONS.contains(&name) || REVISION_MARKS.contains(&name)
     }
 }
 
-fn local<'i>(node: Node<'_, 'i>) -> &'i str {
+pub(crate) fn local<'i>(node: Node<'_, 'i>) -> &'i str {
     node.tag_name().name()
 }
 
@@ -542,7 +563,7 @@ fn is_range_mark(node: Node<'_, '_>) -> bool {
 }
 
 /// The marks of a move's source and destination ranges, which leave with the move.
-fn is_move_range(node: Node<'_, '_>) -> bool {
+pub(crate) fn is_move_range(node: Node<'_, '_>) -> bool {
     ["moveFromRangeStart", "moveFromRangeEnd", "moveToRangeStart", "moveToRangeEnd"].iter().any(|n| is_w(node, n))
 }
 
@@ -562,10 +583,27 @@ fn change_of(name: &str) -> Option<&'static str> {
     })
 }
 
-/// One story part rewritten with every change accepted or rejected.
+/// The revision elements of a part that a command takes when it does not take them all (`review_change`, record 493).
+#[derive(Default)]
+pub(crate) struct Chosen {
+    /// The revision elements (`w:ins`, `w:rPrChange`, ...) and the range marks of moves that the command takes.
+    pub(crate) elements: std::collections::HashSet<roxmltree::NodeId>,
+    /// Insertions, deletions and run formatting changes taken only in the selected runs.
+    pub(crate) partly: std::collections::HashSet<roxmltree::NodeId>,
+    /// Selected byte ranges in each run's text, including deleted text in All Markup.
+    pub(crate) parts: std::collections::HashMap<roxmltree::NodeId, Vec<std::ops::Range<usize>>>,
+    /// The `w:id` of the next piece that a split change needs.
+    pub(crate) next_id: i64,
+}
+
+/// One story part rewritten with every change, or the chosen ones, accepted or rejected.
 struct Resolver<'t, 'a> {
     tree: &'t Tree<'a>,
     accept: bool,
+    /// The changes taken; `None` is all of them. What is not taken keeps its bytes.
+    chosen: Option<&'t Chosen>,
+    /// The `w:id` for the next piece of a split change (`Chosen::next_id`).
+    next_id: i64,
     /// Elements that hold a revision element (and so are rebuilt rather than copied).
     dirty: std::collections::HashSet<roxmltree::NodeId>,
     /// Comments whose reference was removed with the content that held it.
@@ -576,10 +614,16 @@ struct Resolver<'t, 'a> {
     dropped: std::collections::HashSet<roxmltree::NodeId>,
 }
 
+/// Whether a command takes the whole revision element `node`.
+fn takes_whole(chosen: Option<&Chosen>, node: Node<'_, '_>) -> bool {
+    chosen.is_none_or(|c| c.elements.contains(&node.id()) && !c.partly.contains(&node.id()))
+}
+
 /// Whether `node` leaves with a change that holds it: an insertion (or a move here) rejected, a deletion (or a move away) accepted.
-fn removed_by_change(node: Node<'_, '_>, accept: bool) -> bool {
+fn removed_by_change(node: Node<'_, '_>, accept: bool, chosen: Option<&Chosen>) -> bool {
     node.ancestors().skip(1).any(|a| {
         a.tag_name().namespace() == Some(NS_W)
+            && takes_whole(chosen, a)
             && match local(a) {
                 "ins" | "moveTo" => !accept,
                 "del" | "moveFrom" => accept,
@@ -593,7 +637,7 @@ fn removed_by_change(node: Node<'_, '_>, accept: bool) -> bool {
 /// caption, record 425) puts the begin and code in one `w:ins` and the result and end in the next, the separator run between
 /// them outside; Word's Reject All takes the whole field, separator included (tracked_resolve_saved.py). Returns the field
 /// characters of those fields (nested ones included) and their runs that no change holds.
-fn whole_fields(tree: &Tree<'_>, accept: bool) -> (std::collections::HashSet<roxmltree::NodeId>, std::collections::HashSet<roxmltree::NodeId>) {
+fn whole_fields(tree: &Tree<'_>, accept: bool, chosen: Option<&Chosen>) -> (std::collections::HashSet<roxmltree::NodeId>, std::collections::HashSet<roxmltree::NodeId>) {
     struct Open {
         begin_removed: bool,
         /// Whether every run so far leaves with a change or is a field character alone.
@@ -604,7 +648,7 @@ fn whole_fields(tree: &Tree<'_>, accept: bool) -> (std::collections::HashSet<rox
     let (mut chars, mut dropped) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     let mut open: Vec<Open> = Vec::new();
     for run in tree.root().descendants().filter(|n| is_w(*n, "r")) {
-        let removed = removed_by_change(run, accept);
+        let removed = removed_by_change(run, accept, chosen);
         let kids: Vec<Node<'_, '_>> = run.children().filter(|c| c.is_element() && !is_w(*c, "rPr")).collect();
         let fld_char = match kids.as_slice() {
             [one] if is_w(*one, "fldChar") => Some(*one),
@@ -639,14 +683,17 @@ fn whole_fields(tree: &Tree<'_>, accept: bool) -> (std::collections::HashSet<rox
 }
 
 impl<'t, 'a> Resolver<'t, 'a> {
-    fn new(tree: &'t Tree<'a>, accept: bool) -> DltResult<Self> {
+    fn new(tree: &'t Tree<'a>, accept: bool, chosen: Option<&'t Chosen>) -> DltResult<Self> {
         let mut dirty = std::collections::HashSet::new();
         for node in tree.root().descendants().filter(|n| is_revision(*n)) {
+            if chosen.is_some_and(|c| !c.elements.contains(&node.id())) {
+                continue;
+            }
             let name = local(node);
             if name.starts_with("customXml") {
                 return Err(refusal(format!("a custom XML revision mark (w:{name})")));
             }
-            if matches!(name, "cellIns" | "cellDel" | "cellMerge") {
+            if name == "cellMerge" || (chosen.is_none() && matches!(name, "cellIns" | "cellDel")) {
                 return Err(refusal(format!("a table cell revision (w:{name})")));
             }
             if node.ancestors().any(|a| a.tag_name().namespace() == Some(NS_M)) {
@@ -664,7 +711,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
                 }
             }
         }
-        let (whole, dropped) = whole_fields(tree, accept);
+        let (whole, dropped) = whole_fields(tree, accept, chosen);
         // A dropped run's elements are rebuilt, so that it can be left out.
         for run in dropped.iter().filter_map(|id| tree.doc.get_node(*id)) {
             for ancestor in run.ancestors().skip(1) {
@@ -673,7 +720,17 @@ impl<'t, 'a> Resolver<'t, 'a> {
                 }
             }
         }
-        Ok(Self { tree, accept, dirty, removed_comments: BTreeSet::new(), whole, dropped })
+        Ok(Self { tree, accept, chosen, next_id: chosen.map_or(0, |c| c.next_id), dirty, removed_comments: BTreeSet::new(), whole, dropped })
+    }
+
+    /// Whether the command takes the revision element `node`, whole or in part.
+    fn takes(&self, node: Node<'_, '_>) -> bool {
+        self.chosen.is_none_or(|c| c.elements.contains(&node.id()))
+    }
+
+    /// Whether the command takes the revision element `node` only in some of its text.
+    fn takes_partly(&self, node: Node<'_, '_>) -> bool {
+        self.chosen.is_some_and(|c| c.partly.contains(&node.id()))
     }
 
     fn raw(&self, node: Node<'_, '_>) -> &'a [u8] {
@@ -697,7 +754,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
     /// Whether a paragraph's mark leaves: a deleted or moved-away mark accepted, an inserted or moved-here mark rejected.
     fn mark_removed(&self, p: Node<'_, '_>) -> bool {
         let Some(mark) = p.children().find(|c| is_w(*c, "pPr")).and_then(|ppr| ppr.children().find(|c| is_w(*c, "rPr"))) else { return false };
-        mark.children().any(|c| match (is_w(c, "del") || is_w(c, "moveFrom"), is_w(c, "ins") || is_w(c, "moveTo")) {
+        mark.children().filter(|c| self.takes(*c)).any(|c| match (is_w(c, "del") || is_w(c, "moveFrom"), is_w(c, "ins") || is_w(c, "moveTo")) {
             (true, _) => self.accept,
             (_, true) => !self.accept,
             _ => false,
@@ -707,7 +764,13 @@ impl<'t, 'a> Resolver<'t, 'a> {
     /// Whether a row leaves: a deleted row accepted or an inserted row rejected.
     fn row_removed(&self, tr: Node<'_, '_>) -> bool {
         let Some(trpr) = tr.children().find(|c| is_w(*c, "trPr")) else { return false };
-        trpr.children().any(|c| (is_w(c, "del") && self.accept) || (is_w(c, "ins") && !self.accept))
+        trpr.children().filter(|c| self.takes(*c)).any(|c| (is_w(c, "del") && self.accept) || (is_w(c, "ins") && !self.accept))
+    }
+
+    /// Whether a cell leaves: a deleted cell accepted or an inserted cell rejected (only one change at a time, 493).
+    fn cell_removed(&self, tc: Node<'_, '_>) -> bool {
+        let Some(tcpr) = tc.children().find(|c| is_w(*c, "tcPr")) else { return false };
+        self.chosen.is_some() && tcpr.children().filter(|c| self.takes(*c)).any(|c| (is_w(c, "cellDel") && self.accept) || (is_w(c, "cellIns") && !self.accept))
     }
 
     /// Notes what removed content takes with it: the comments whose reference it holds (a note whose reference it holds goes with
@@ -726,6 +789,8 @@ impl<'t, 'a> Resolver<'t, 'a> {
                     Some("end") => depth -= 1,
                     _ => {}
                 }
+            } else if self.chosen.is_some() && !self.takes(n) && (is_move_range(n) || is_w(n, "moveFrom") || is_w(n, "moveTo")) {
+                return Err(refusal("removed content that holds a part of a move".to_string()));
             }
         }
         if depth != 0 {
@@ -756,7 +821,16 @@ impl<'t, 'a> Resolver<'t, 'a> {
         }
         let in_w = node.tag_name().namespace() == Some(NS_W);
         let name = local(node);
-        if in_w && matches!(name, "ins" | "del" | "moveFrom" | "moveTo") {
+        if in_w && matches!(name, "ins" | "del") && self.takes_partly(node) {
+            return self.emit_partial_change(node, out);
+        }
+        if in_w && name == "r" && node.children().find(|c| is_w(*c, "rPr")).is_some_and(|rpr| rpr.children().any(|c| self.takes_partly(c))) {
+            for (range, selected) in self.run_ranges(node) {
+                self.emit_run_piece(node, &range, selected, restore, out)?;
+            }
+            return Ok(());
+        }
+        if in_w && matches!(name, "ins" | "del" | "moveFrom" | "moveTo") && self.takes(node) {
             if node.parent().is_some_and(is_block_container) {
                 return Err(refusal(format!("a tracked change (w:{name}) around blocks")));
             }
@@ -772,7 +846,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
             }
             return Ok(());
         }
-        if in_w && name.starts_with("move") && name.contains("Range") {
+        if in_w && name.starts_with("move") && name.contains("Range") && self.takes(node) {
             return Ok(());
         }
         if restore && in_w && matches!(name, "delText" | "delInstrText") {
@@ -790,16 +864,36 @@ impl<'t, 'a> Resolver<'t, 'a> {
             out.extend_from_slice(text.as_bytes());
             return Ok(());
         }
-        if in_w && change_of(name).is_some() && (self.dirty.contains(&node.id()) || node.children().any(|c| is_revision(c))) {
+        if in_w && change_of(name).is_some() && (self.dirty.contains(&node.id()) || node.children().any(|c| is_revision(c) && self.takes(c))) {
             return self.emit_properties(node, out);
         }
         if !self.dirty.contains(&node.id()) && !(restore && node.descendants().any(|d| is_w(d, "delText") || is_w(d, "delInstrText"))) {
             out.extend_from_slice(self.raw(node));
             return Ok(());
         }
+        let start = out.len();
         out.extend(self.open(node)?);
+        let content = out.len();
         self.emit_children(node, restore, out)?;
+        // H04: removing an internal link's entire result leaves an empty HYPERLINK field.
+        // Keep external relationships, extra attributes and any surviving range marks intact.
+        if self.chosen.is_some() && is_w(node, "hyperlink") && node.attributes().len() == 1
+            && out[content..].iter().all(u8::is_ascii_whitespace) && node.parent().is_some_and(|p| p.lookup_namespace_uri(Some("w")) == Some(NS_W))
+        {
+            if let Some(anchor) = w_attr(node, "anchor") {
+                let anchor = bx::escape_text(&anchor.replace('\\', "\\\\").replace('"', "\\\""))?;
+                out.truncate(start);
+                out.extend_from_slice(format!(r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> HYPERLINK \l "{anchor}" \h </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#).as_bytes());
+                return Ok(());
+            }
+        }
         out.extend(self.close(node)?);
+        if let Some(chosen) = self.chosen.filter(|_| is_w(node, "tbl")) {
+            if let Some(table) = crate::table_structure::review_grid(self.tree, node, &out[start..], chosen, self.accept)? {
+                out.truncate(start);
+                out.extend(table.as_bytes());
+            }
+        }
         Ok(())
     }
 
@@ -841,10 +935,21 @@ impl<'t, 'a> Resolver<'t, 'a> {
                 self.take(child)?;
                 continue;
             }
+            if is_w(child, "tc") && self.cell_removed(child) {
+                if child.descendants().any(|d| is_w(d, "vMerge")) {
+                    return Err(refusal("a removed table cell that is vertically merged".to_string()));
+                }
+                if !node.children().any(|c| is_w(c, "tc") && !self.cell_removed(c)) {
+                    return Err(refusal("a removed table cell that is the last of its row".to_string()));
+                }
+                self.take(child)?;
+                continue;
+            }
             if is_w(child, "tbl") {
                 let rows: Vec<_> = child.children().filter(|c| is_w(*c, "tr")).collect();
                 if !rows.is_empty() && rows.iter().all(|row| self.row_removed(*row)) {
-                    if carry.is_some() {
+                    // A paragraph that kept nothing and the table after it leave together (word-review-one.jsonl G06).
+                    if carry.as_ref().is_some_and(|carried| !carried.is_empty()) {
                         return Err(refusal("a removed paragraph mark before a table".to_string()));
                     }
                     self.take(child)?;
@@ -878,13 +983,15 @@ impl<'t, 'a> Resolver<'t, 'a> {
     fn emit_properties(&mut self, node: Node<'_, '_>, out: &mut Vec<u8>) -> DltResult<()> {
         let name = local(node);
         let change_name = change_of(name).unwrap_or_default();
-        let change = node.children().find(|c| is_w(*c, change_name));
-        let marks = |c: Node<'_, '_>| ["ins", "del", "moveFrom", "moveTo"].iter().any(|n| is_w(c, n));
+        let change = node.children().find(|c| is_w(*c, change_name) && self.takes(*c));
+        let marks = |c: Node<'_, '_>| ["ins", "del", "moveFrom", "moveTo", "cellIns", "cellDel"].iter().any(|n| is_w(c, n));
+        // A mark that the command does not take stays: ahead of a run's or a mark's properties, after a row's or a cell's.
+        let kept: Vec<Node<'_, '_>> = node.children().filter(|c| c.is_element() && marks(*c) && !self.takes(*c)).collect();
         out.extend(self.open(node)?);
         match change.filter(|_| !self.accept) {
             None => {
                 for child in node.children() {
-                    if Some(child) == change || (child.is_element() && marks(child) && matches!(name, "rPr" | "trPr" | "numPr")) {
+                    if Some(child) == change || (child.is_element() && marks(child) && self.takes(child) && matches!(name, "rPr" | "trPr" | "numPr" | "tcPr")) {
                         continue;
                     }
                     self.emit(child, false, out)?;
@@ -898,6 +1005,11 @@ impl<'t, 'a> Resolver<'t, 'a> {
                             out.extend_from_slice(self.raw(child));
                         }
                     }
+                    "rPr" => {
+                        for child in &kept {
+                            out.extend_from_slice(self.raw(*child));
+                        }
+                    }
                     "tblGrid" if !is_w(old, "tblGrid") => return Err(refusal("a w:tblGridChange without its former grid".to_string())),
                     _ => {}
                 }
@@ -905,7 +1017,25 @@ impl<'t, 'a> Resolver<'t, 'a> {
                     if child.is_element() && marks(child) {
                         continue;
                     }
+                    // A former pgSz can restore dimensions alone (Word 16, word-review-model §8.5).
+                    if name == "sectPr" && is_w(child, "pgSz") && w_attr(child, "orient").is_none()
+                        && node.children().any(|n| is_w(n, "pgSz") && w_attr(n, "orient") == Some("landscape"))
+                    {
+                        require_w_prefix(child, "section properties")?;
+                        let span = self.tree.span(child);
+                        let start = self.tree.start_tag(&span)?;
+                        let mut tag = crate::tree::StartTag::parse(self.tree.raw(&start))?;
+                        tag.set("w:orient", "landscape")?;
+                        out.extend(tag.render().as_bytes());
+                        out.extend_from_slice(&self.tree.bytes[start.end..span.end]);
+                        continue;
+                    }
                     out.extend_from_slice(self.raw(child));
+                }
+                if name != "rPr" {
+                    for child in &kept {
+                        out.extend_from_slice(self.raw(*child));
+                    }
                 }
                 if name == "pPr" {
                     for child in node.children().filter(|c| is_w(*c, "rPr") || is_w(*c, "sectPr")) {
@@ -917,10 +1047,126 @@ impl<'t, 'a> Resolver<'t, 'a> {
         out.extend(self.close(node)?);
         Ok(())
     }
+
+    /// The text of run `run` cut at the edges of its selected ranges (`Chosen::parts`), each piece with whether it is selected.
+    fn run_ranges(&self, run: Node<'_, '_>) -> Vec<(std::ops::Range<usize>, bool)> {
+        let length = crate::review_change::run_text(run).len();
+        let mut out = Vec::new();
+        let mut at = 0;
+        for range in self.chosen.and_then(|c| c.parts.get(&run.id())).into_iter().flatten() {
+            if at < range.start {
+                out.push((at..range.start, false));
+            }
+            out.push((range.clone(), true));
+            at = range.end;
+        }
+        if at < length || out.is_empty() {
+            out.push((at..length, false));
+        }
+        out
+    }
+
+    /// The bytes `range` of the text of the plain run `run`, as a run of its own: `selected` text with the formatting change that
+    /// the command takes resolved, other text as it stands. A piece after the first takes a `w:id` of its own for its change.
+    fn emit_run_piece(&mut self, run: Node<'_, '_>, range: &std::ops::Range<usize>, selected: bool, restore: bool, out: &mut Vec<u8>) -> DltResult<()> {
+        let length = crate::review_change::run_text(run).len();
+        let rpr = run.children().find(|c| is_w(*c, "rPr"));
+        let changed = rpr.is_some_and(|rpr| rpr.children().any(|c| is_w(c, "rPrChange") && self.takes(c)));
+        if *range == (0..length) && !restore && !(selected && changed) {
+            out.extend_from_slice(self.raw(run));
+            return Ok(());
+        }
+        out.extend(self.open(run)?);
+        if let Some(rpr) = rpr {
+            if selected && changed {
+                self.emit_properties(rpr, out)?;
+            } else {
+                match rpr.children().find(|c| is_w(*c, "rPrChange")).filter(|_| range.start > 0) {
+                    Some(change) => out.extend(self.with_fresh_id(rpr, change)?),
+                    None => out.extend_from_slice(self.raw(rpr)),
+                }
+            }
+        }
+        let mut at = 0;
+        for child in run.children().filter(|c| c.is_element() && !is_w(*c, "rPr")) {
+            let is_text = is_w(child, "t") || is_w(child, "delText");
+            let text = if is_text { bx::direct_text(child) } else { String::new() };
+            let length = match () {
+                () if is_text => text.len(),
+                () if is_w(child, "lastRenderedPageBreak") => 0,
+                () => 1,
+            };
+            let (start, end) = (at.max(range.start), (at + length).min(range.end));
+            if start == at && end == at + length && (length > 0 || at >= range.start && at < range.end) {
+                self.emit(child, restore, out)?;
+            } else if start < end {
+                let piece = text.get(start - at..end - at).ok_or_else(|| DltError::invalid("a selection edge falls inside a character"))?;
+                let name = bx::qname(self.tree.bytes, self.tree.span(child).start)?;
+                let name = if restore { name.replace("delText", "t") } else { name };
+                out.extend_from_slice(format!(r#"<{name} xml:space="preserve">{}</{name}>"#, bx::escape_text(piece)?).as_bytes());
+            }
+            at += length;
+        }
+        out.extend(self.close(run)?);
+        Ok(())
+    }
+
+    /// The raw bytes of `node` with the `w:id` of the revision element `change` inside it replaced by a new one.
+    fn with_fresh_id(&mut self, node: Node<'_, '_>, change: Node<'_, '_>) -> DltResult<Vec<u8>> {
+        let (outer, inner) = (self.tree.span(node), self.tree.span(change));
+        let tag = self.tree.start_tag(&inner)?;
+        Ok([&self.tree.bytes[outer.start..tag.start], self.fresh_tag(change)?.as_slice(), &self.tree.bytes[tag.end..outer.end]].concat())
+    }
+
+    /// The start tag of the revision element `change` with a new `w:id`.
+    fn fresh_tag(&mut self, change: Node<'_, '_>) -> DltResult<Vec<u8>> {
+        let mut tag = crate::tree::StartTag::parse(self.tree.raw(&self.tree.start_tag(&self.tree.span(change))?))?;
+        tag.set("w:id", &self.next_id.to_string())?;
+        self.next_id += 1;
+        Ok(tag.render().into_bytes())
+    }
+
+    /// Kept text separates the two surviving changes. Removed text joins them (T01, T02, T05).
+    fn emit_partial_change(&mut self, change: Node<'_, '_>, out: &mut Vec<u8>) -> DltResult<()> {
+        let deletion = is_w(change, "del");
+        let close = self.close(change)?;
+        let mut open: Vec<u8> = Vec::new();
+        let mut first = true;
+        for child in change.children() {
+            let ranges = if is_w(child, "r") { self.run_ranges(child) } else { vec![(0..0, false)] };
+            for (range, selected) in ranges {
+                if !is_w(child, "r") {
+                    self.emit(child, false, &mut open)?;
+                } else if !selected {
+                    self.emit_run_piece(child, &range, false, false, &mut open)?;
+                } else if self.accept != deletion {
+                    if !open.is_empty() {
+                        self.push_change(change, &mut open, &mut first, &close, out)?;
+                    }
+                    self.emit_run_piece(child, &range, true, deletion, out)?;
+                } else {
+                    self.take(child)?;
+                }
+            }
+        }
+        if !open.is_empty() {
+            self.push_change(change, &mut open, &mut first, &close, out)?;
+        }
+        Ok(())
+    }
+
+    /// Keep the original id on the first surviving piece only.
+    fn push_change(&mut self, change: Node<'_, '_>, content: &mut Vec<u8>, first: &mut bool, close: &[u8], out: &mut Vec<u8>) -> DltResult<()> {
+        out.extend(if std::mem::take(first) { self.open(change)? } else { self.fresh_tag(change)? });
+        out.append(content);
+        out.extend_from_slice(close);
+        Ok(())
+    }
 }
 
-fn refusal(what: String) -> DltError {
-    let message = format!("accepting or rejecting all changes is refused: the document holds {what}, whose result is not measured against Word");
+/// A tracked change that is not resolved, with the reason.
+pub(crate) fn refusal(what: String) -> DltError {
+    let message = format!("accepting or rejecting tracked changes is refused: the document holds {what}, whose result is not measured against Word");
     let mut error = DltError::unsupported(message.clone());
     error.diagnostics.push(crate::diag::blocking(crate::diag::UNSUPPORTED_FIELD, message, None));
     error
@@ -929,7 +1175,7 @@ fn refusal(what: String) -> DltError {
 /// The package `bytes` with every tracked change of its story parts accepted (`accept`) or rejected, as Word's Review > Accept
 /// All Changes / Reject All Changes.
 pub(crate) fn resolve_all(bytes: &[u8], accept: bool) -> DltResult<Vec<u8>> {
-    let mut package = guard::open_input_package(bytes)?;
+    let package = guard::open_input_package(bytes)?;
     let doc_part = write::main_document_part(&package)?;
     // Styles and numbering hold no tracked change that Word's commands resolve here; one there refuses.
     let rels = write::read_rels(&package, &doc_part)?;
@@ -940,12 +1186,22 @@ pub(crate) fn resolve_all(bytes: &[u8], accept: bool) -> DltResult<Vec<u8>> {
             }
         }
     }
-    let original_body = package.part(&doc_part)?.to_vec();
+    rewrite(package, &doc_part, accept, None)
+}
+
+/// `package` with the changes `chosen` of its story parts (all of them when `None`) accepted or rejected, and without the
+/// comments and notes whose reference that takes out.
+pub(crate) fn rewrite(mut package: Package, doc_part: &str, accept: bool, chosen: Option<&BTreeMap<String, Chosen>>) -> DltResult<Vec<u8>> {
+    let original_body = package.part(doc_part)?.to_vec();
     let mut removed = BTreeSet::new();
-    for name in story_parts(&package, &doc_part)? {
+    for name in story_parts(&package, doc_part)? {
+        let part = chosen.map(|parts| parts.get(&name));
+        if part.is_some_and(|part| part.is_none()) {
+            continue;
+        }
         let bytes = package.part(&name)?.to_vec();
         let tree = Tree::parse(&bytes)?;
-        let mut resolver = Resolver::new(&tree, accept)?;
+        let mut resolver = Resolver::new(&tree, accept, part.flatten())?;
         if resolver.dirty.is_empty() {
             continue;
         }
@@ -957,11 +1213,16 @@ pub(crate) fn resolve_all(bytes: &[u8], accept: bool) -> DltResult<Vec<u8>> {
         removed.extend(std::mem::take(&mut resolver.removed_comments));
         bx::check_well_formed(&out)?;
         package.set_part(&name, out)?;
+        // The body comes first: a note deleted with its reference (`footnote::mark_deleted`) leaves before its own changes, the
+        // removed marks of all its paragraphs among them, are resolved. The changes chosen are places in the part as it was.
+        if chosen.is_none() && name == doc_part {
+            crate::footnote::drop_dereferenced(&mut package, doc_part, &original_body)?;
+        }
     }
-    drop_comments(&mut package, &doc_part, &removed)?;
+    drop_comments(&mut package, doc_part, &removed)?;
     // A footnote or endnote whose reference the resolve removed goes with it, as Word removes it (record 425,
     // tests/word-oracle/tracked_insert_cases.py with tracked_resolve_saved.py).
-    crate::footnote::drop_dereferenced(&mut package, &doc_part, &original_body)?;
+    crate::footnote::drop_dereferenced(&mut package, doc_part, &original_body)?;
     package.encode()
 }
 
@@ -1077,21 +1338,27 @@ fn summary_of(package: &Package, doc_part: &str) -> DltResult<Summary> {
     let mut comments = Vec::new();
     if let Some(name) = comments_name {
         let tree = Tree::parse(package.part(&name)?)?;
+        let threads = comment_thread::comments(package, &rels, doc_part)?;
         let mut entries: Vec<(usize, Value)> = Vec::new();
         for (k, node) in tree.root().children().filter(|n| is_w(*n, "comment")).enumerate() {
             let Some(id) = w_attr(node, "id") else { continue };
             let rank = order.iter().position(|o| o == id).unwrap_or(order.len() + k);
-            entries.push((
-                rank,
-                json!({
-                    "id": id,
-                    "author": w_attr(node, "author").unwrap_or_default(),
-                    "initials": w_attr(node, "initials").unwrap_or_default(),
-                    "date": w_attr(node, "date").unwrap_or_default(),
-                    "text": text_of(node),
-                    "anchor": anchors.get(id).cloned().unwrap_or_default(),
-                }),
-            ));
+            let mut entry = json!({
+                "id": id,
+                "author": w_attr(node, "author").unwrap_or_default(),
+                "initials": w_attr(node, "initials").unwrap_or_default(),
+                "date": w_attr(node, "date").unwrap_or_default(),
+                "text": text_of(node),
+                "anchor": anchors.get(id).cloned().unwrap_or_default(),
+            });
+            let thread = threads.iter().find(|comment| comment.id == id);
+            if let Some(parent) = thread.and_then(|comment| comment.parent.as_ref()) {
+                entry["parent"] = json!(parent);
+            }
+            if thread.is_some_and(|comment| comment.done) {
+                entry["done"] = json!(true);
+            }
+            entries.push((rank, entry));
         }
         entries.sort_by_key(|(rank, _)| *rank);
         comments = entries.into_iter().map(|(_, value)| value).collect();
@@ -1107,7 +1374,7 @@ mod tests {
     fn resolve_body(body: &str, accept: bool) -> DltResult<String> {
         let xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#);
         let tree = Tree::parse(xml.as_bytes())?;
-        let mut resolver = Resolver::new(&tree, accept)?;
+        let mut resolver = Resolver::new(&tree, accept, None)?;
         let mut out = Vec::new();
         resolver.emit(tree.root(), false, &mut out)?;
         let text = String::from_utf8(out).unwrap();
@@ -1140,7 +1407,7 @@ mod tests {
         let body = r#"<w:p><w:del w:id="5" w:author="A" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>a</w:delText></w:r><w:bookmarkStart w:id="9" w:name="b"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="7"/></w:r></w:del><w:r><w:t>z</w:t></w:r></w:p>"#;
         let xml = format!(r#"<w:document xmlns:w="{NS_W}"><w:body>{body}</w:body></w:document>"#);
         let tree = Tree::parse(xml.as_bytes()).unwrap();
-        let mut resolver = Resolver::new(&tree, true).unwrap();
+        let mut resolver = Resolver::new(&tree, true, None).unwrap();
         let mut out = Vec::new();
         resolver.emit(tree.root(), false, &mut out).unwrap();
         let text = String::from_utf8(out).unwrap();

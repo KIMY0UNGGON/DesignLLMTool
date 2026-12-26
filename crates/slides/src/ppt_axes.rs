@@ -456,6 +456,108 @@ impl Run<'_> {
     }
 }
 
+#[test]
+fn an_inherited_shrink_and_new_anchor_share_one_body() {
+    use designllm_contracts::{StylePatch, VerticalAlign};
+    let env = Env::new();
+    let truth = truth();
+    let case = truth.cases.iter().find(|c| c["id"] == "text/shrink/placeholder/latin/32/none").unwrap();
+    let input = input_of(&truth, case);
+    let xml = slide_xml(&input, 0).replace(r#"<a:bodyPr wrap="square"><a:normAutofit/></a:bodyPr>"#, "<a:bodyPr/>");
+    let id = named(&shapes_of(&xml), "T1").id;
+    let mut pkg = Package::open(&input).unwrap();
+    pkg.set_part("ppt/slides/slide1.xml", xml.into_bytes()).unwrap();
+    let opened = env.open(&pkg.encode().unwrap()).unwrap();
+    let node = node_by_id(&opened, 0, id).unwrap();
+    let patch = StylePatch { vertical_align: Some(VerticalAlign::Bottom), ..Default::default() };
+    let edited = env.change(&opened, vec![
+        Operation::SetText { node_id: node.id.clone(), text: node.text.repeat(4) },
+        Operation::SetStyle { node_ids: vec![node.id.clone()], patch },
+    ]).unwrap();
+    let saved = env.save(&edited).unwrap();
+    let xml = slide_xml(&saved, 0);
+    assert!(xml.contains(r#"<a:bodyPr anchor="b"><a:normAutofit fontScale="92500" lnSpcReduction="20000"/>"#));
+    let report = SlidesEngine.verify_saved(&edited, &saved, &env.ctx()).unwrap();
+    assert!(!report.diagnostics.iter().any(|d| d.blocking), "{:?}", report.diagnostics);
+    if let Some(dir) = std::env::var_os("DLT_PPT_DUMP") {
+        std::fs::write(Path::new(&dir).join("inherited.pptx"), saved).unwrap();
+    }
+}
+
+#[test]
+fn clearing_uses_the_paragraph_mark_or_the_last_run_when_absent() {
+    let env = Env::new();
+    let truth = truth();
+    let case = truth.cases.iter().find(|c| c["id"] == "text/edit/textbox/shape/latin/32/long").unwrap();
+    let bytes = overlay(&input_of(&truth, case), &case["output"]);
+    let source = slide_xml(&bytes, 0);
+    let doc = Document::parse(&source).unwrap();
+    let mark = doc.descendants().find(|n| n.has_tag_name((NS_A, "endParaRPr"))).unwrap().range();
+    for (replacement, points, height) in [("", 32, 584775), (r#"<a:endParaRPr sz="1800"/>"#, 18, 369332)] {
+        let mut xml = source.clone();
+        xml.replace_range(mark.clone(), replacement);
+        let mut pkg = Package::open(&bytes).unwrap();
+        pkg.set_part("ppt/slides/slide1.xml", xml.into_bytes()).unwrap();
+        let opened = env.open(&pkg.encode().unwrap()).unwrap();
+        let id = named(&shapes_of(&source), "T1").id;
+        let node_id = node_by_id(&opened, 0, id).unwrap().id.clone();
+        let edited = env.change(&opened, vec![Operation::SetText { node_id, text: String::new() }]).unwrap();
+        let saved = env.save(&edited).unwrap();
+        let reopened = env.open(&saved).unwrap();
+        let node = node_by_id(&reopened, 0, id).unwrap();
+        assert_eq!((node.style.font_size, node.bounds.height), (points * PT, height));
+        let report = SlidesEngine.verify_saved(&edited, &saved, &env.ctx()).unwrap();
+        assert!(!report.diagnostics.iter().any(|d| d.blocking), "{:?}", report.diagnostics);
+        if let Some(dir) = std::env::var_os("DLT_PPT_DUMP") {
+            std::fs::write(Path::new(&dir).join(format!("mark-{points}.pptx")), saved).unwrap();
+        }
+    }
+}
+
+#[test]
+fn edited_autofit_matches_powerpoint_and_survives_save() {
+    let env = Env::new();
+    let truth = truth();
+    let check = |key: &str, repeats: usize, expected: &str, height: Option<i64>| {
+        let case = truth.cases.iter().find(|case| case["id"] == key).unwrap();
+        let mut input = input_of(&truth, case);
+        if height.is_some() {
+            input = overlay(&input, &case["output"]); // Start with the tall box from PowerPoint.
+        }
+        let id = named(&shapes_of(&slide_xml(&input, 0)), "T1").id;
+        let opened = env.open(&input).unwrap();
+        let node = node_by_id(&opened, 0, id).unwrap();
+        let text = if repeats == 0 && height.is_none() { "Short".into() } else { node.text.repeat(repeats) };
+        let edited = env.change(&opened, vec![Operation::SetText { node_id: node.id.clone(), text }]).unwrap();
+        let saved = env.save(&edited).unwrap();
+        let shapes = shapes_of(&slide_xml(&saved, 0));
+        let actual = named(&shapes, "T1");
+        assert_eq!(actual.autofit, expected, "{key} × {repeats}");
+        let reopened = env.open(&saved).unwrap();
+        let back = node_by_id(&reopened, 0, id).unwrap();
+        assert_eq!(back.bounds.height, height.unwrap_or(node.bounds.height), "{key}");
+        assert_eq!(back.style.font_size, node.style.font_size);
+        let report = SlidesEngine.verify_saved(&edited, &saved, &env.ctx()).unwrap();
+        assert!(!report.diagnostics.iter().any(|d| d.blocking), "{key}: {:?}", report.diagnostics);
+        if let Some(dir) = std::env::var_os("DLT_PPT_DUMP") {
+            let dir = Path::new(&dir).join("autofit");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(format!("{}-{repeats}.pptx", key.replace('/', "-"))), saved).unwrap();
+        }
+    };
+    for (kind, size, height) in [("textbox", 18, 369332), ("textbox", 32, 584775), ("placeholder", 18, 341632), ("placeholder", 32, 535531)] {
+        check(&format!("text/edit/{kind}/shape/latin/{size}/long"), 0, "spAutoFit", Some(height));
+    }
+    check("text/shrink/textbox/latin/18/85000-10000", 0, "normAutofit", None);
+    check("text/shrink/textbox/latin/18/none", 1, "normAutofit lnSpcReduction=10000", None);
+    for (key, repeats, scale) in [
+        ("textbox/latin/18", 2, 70000), ("textbox/latin/18", 4, 47500), ("textbox/korean/18", 2, 85000),
+        ("textbox/latin/32", 8, 25000), ("textbox/korean/32", 1, 62500), ("placeholder/latin/32", 4, 92500),
+    ] {
+        check(&format!("text/shrink/{key}/none"), repeats, &format!("normAutofit fontScale={scale} lnSpcReduction=20000"), None);
+    }
+}
+
 fn text_case(run: &mut Run, truth: &Truth, case: &Value) {
     let env = run.env;
     let input = input_of(truth, case);
@@ -622,8 +724,8 @@ fn table_case(run: &mut Run, truth: &Truth, case: &Value) {
         let edit = match step["op"].as_str().unwrap() {
             "table_text" => OfficeEdit::TableText { row: n(step, "row"), column: n(step, "col"), text: step["text"].as_str().unwrap().into() },
             "merge" => OfficeEdit::Merge { row: n(step, "row"), column: n(step, "col"), row_span: n(step, "rows"), column_span: n(step, "cols") },
-            "split" => OfficeEdit::Split { row: n(step, "row"), column: n(step, "col") },
-            "insert_row" => OfficeEdit::InsertRows { row: n(step, "index"), count: 1 },
+            "split" => OfficeEdit::Split { row: n(step, "row"), column: n(step, "col"), into: None },
+            "insert_row" => OfficeEdit::InsertRows { row: n(step, "index"), count: 1, above: false },
             "delete_row" => OfficeEdit::DeleteRows { row: n(step, "index"), count: 1 },
             "insert_col" => OfficeEdit::InsertColumns { column: n(step, "index"), count: 1 },
             "delete_col" => OfficeEdit::DeleteColumns { column: n(step, "index"), count: 1 },

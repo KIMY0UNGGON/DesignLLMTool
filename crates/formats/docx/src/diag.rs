@@ -49,6 +49,9 @@ pub const PICTURE_ALT_SOURCE_UNSUPPORTED: &str = "docx.picture_alt_source_unsupp
 /// Informational: a legacy workspace does not model an imported picture's alt text; its source description stays intact.
 pub const LEGACY_PICTURE_ALT_PRESERVED: &str = "docx.legacy_picture_alt_preserved";
 
+/// Informational: cells of a table were deleted for good although Track Changes is on, as Word does
+/// (`table_structure.rs`).
+pub const TABLE_DELETED_UNTRACKED: &str = "docx.table_deleted_untracked";
 /// Blocking: a saved package does not match the model (the byte-level or semantic check failed).
 pub const VERIFY_MISMATCH: &str = "docx.verify_mismatch";
 /// Blocking: an immutable package part changed.

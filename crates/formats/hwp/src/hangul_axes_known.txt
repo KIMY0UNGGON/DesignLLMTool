@@ -1,9 +1,1 @@
 # Known differences of the crossed-condition Hangul replay (hangul_axes.rs, HWP families). One key per line; see docs/office/hangul-axes.md.
-hwp-table hwp-table/blockmerged/filled/insert_cols/1 spans
-hwp-table hwp-table/blockmerged/filled/insert_rows/1 spans
-hwp-table hwp-table/blockmerged/filled/merge/0022 refused
-hwp-table hwp-table/blockmerged/filled/merge/0122 refused
-hwp-table hwp-table/blockmerged/filled/text/22 refused
-hwp-table hwp-table/hmerged/filled/merge/0122 refused
-hwp-table hwp-table/vmerged/filled/merge/0012 refused
-hwp-table hwp-table/vmerged/filled/merge/0122 spans

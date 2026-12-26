@@ -103,6 +103,7 @@ pub(in crate::conditional) fn tokenize(text: &str) -> Option<Vec<Tok>> {
             ('>', _) => ">",
             ('(', _) => "(",
             (')', _) => ")",
+            (':', _) => ":",
             (',', _) => ",",
             _ => return None,
         };

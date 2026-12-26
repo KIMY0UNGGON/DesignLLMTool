@@ -114,6 +114,10 @@ fn filtered(case: &Value, formulas: &Value) -> String {
 }
 
 fn replay(strict: bool) {
+    builtin_formats::with_locale("ko-KR", || replay_korean(strict));
+}
+
+fn replay_korean(strict: bool) {
     let data: Vec<Value> = OBSERVATIONS
         .lines()
         .chain(BOUNDARIES.lines())

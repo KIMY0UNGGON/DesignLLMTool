@@ -16,16 +16,23 @@ impl<'a> Model<'a> {
             }
             CalcResult::Array(arr) => match self.values_from_array(arr) {
                 Ok(v) => v.into_iter().flatten().collect::<Vec<_>>(),
-                Err(e) => {
-                    return Err(CalcResult::new_error(
-                        Error::VALUE,
-                        cell,
-                        format!("{:?}", e),
-                    ))
-                }
+                Err(e) => return Err(CalcResult::new_error(e, cell, "Error in array".to_string())),
             },
             CalcResult::Number(n) => vec![n],
-            CalcResult::EmptyCell | CalcResult::EmptyArg => vec![],
+            CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                match self.cast_number(&value) {
+                    Some(n) => vec![n],
+                    None => {
+                        return Err(CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected numeric value".to_string(),
+                        ))
+                    }
+                }
+            }
+            CalcResult::String(_) | CalcResult::EmptyCell | CalcResult::EmptyArg => vec![],
+            error @ CalcResult::Error { .. } => return Err(error),
             _ => {
                 return Err(CalcResult::new_error(
                     Error::VALUE,
@@ -154,7 +161,16 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let sig = if args.len() == 3 {
+        let n = sorted.len();
+        if x < sorted[0] || x > sorted[n - 1] {
+            return CalcResult::new_error(
+                Error::NA,
+                cell,
+                "PERCENTRANK.INC: x not in range of array".to_string(),
+            );
+        }
+
+        let sig = if args.len() == 3 && !matches!(args[2], Node::EmptyArgKind) {
             match self.get_number(&args[2], cell) {
                 Ok(v) => {
                     let s = v.floor() as i32;
@@ -172,15 +188,6 @@ impl<'a> Model<'a> {
         } else {
             3
         };
-
-        let n = sorted.len();
-        if x < sorted[0] || x > sorted[n - 1] {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "PERCENTRANK.INC: x not in range of array".to_string(),
-            );
-        }
 
         let rank = percentrank_inc_impl(&sorted, x);
         let factor = 10f64.powi(sig);
@@ -217,7 +224,17 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let sig = if args.len() == 3 {
+        let n = sorted.len();
+        // EXC range is strictly inside the array bounds
+        if x < sorted[0] || x > sorted[n - 1] {
+            return CalcResult::new_error(
+                Error::NA,
+                cell,
+                "PERCENTRANK.EXC: x not strictly inside range of array".to_string(),
+            );
+        }
+
+        let sig = if args.len() == 3 && !matches!(args[2], Node::EmptyArgKind) {
             match self.get_number(&args[2], cell) {
                 Ok(v) => {
                     let s = v.floor() as i32;
@@ -235,16 +252,6 @@ impl<'a> Model<'a> {
         } else {
             3
         };
-
-        let n = sorted.len();
-        // EXC range is strictly inside the array bounds
-        if x < sorted[0] || x > sorted[n - 1] {
-            return CalcResult::new_error(
-                Error::NA,
-                cell,
-                "PERCENTRANK.EXC: x not strictly inside range of array".to_string(),
-            );
-        }
 
         let rank = percentrank_exc_impl(&sorted, x);
         let factor = 10f64.powi(sig);

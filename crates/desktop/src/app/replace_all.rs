@@ -75,13 +75,11 @@ impl DesktopApp {
 
     pub(super) fn replace_popover(&mut self, ui: &mut Ui, p: &theme::Palette) {
         let response = widgets::icon_button(ui, p, "search", "찾아 바꾸기", false);
-        if !self.key_dialog_open() && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::H)) {
-            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
-        }
+        let popup = egui::Popup::default_response_id(&response);
         // The find and replace commands open the popover and put the focus on the field they name.
         let focus = self.find_replace_focus.take();
         if focus.is_some() {
-            egui::Popup::open_id(ui.ctx(), egui::Popup::default_response_id(&response));
+            egui::Popup::open_id(ui.ctx(), popup);
         }
         egui::Popup::from_toggle_button_response(&response)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -92,6 +90,8 @@ impl DesktopApp {
                 let replace_response = widgets::text_field(ui, p, &mut text, "바꿀 내용", 240.0);
                 match focus {
                     Some(FindField::Find) => find_response.request_focus(),
+                    // Ctrl+H starts at the text to find, as in Word and Hangul, and goes on to the replacement once there is one.
+                    Some(FindField::Replace) if find.is_empty() => find_response.request_focus(),
                     Some(FindField::Replace) => replace_response.request_focus(),
                     None => {}
                 }

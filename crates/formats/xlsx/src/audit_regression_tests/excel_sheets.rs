@@ -155,13 +155,6 @@ fn operations(case: &Value) -> Vec<Operation> {
         let s = |key: &str| op[key].as_str().unwrap().to_owned();
         let n = |key: &str| op[key].as_u64().unwrap() as u32;
         match op["op"].as_str().unwrap() {
-            "move_sheet" => {
-                let mut next = order.clone();
-                next.retain(|x| *x != s("sheet"));
-                next.insert(n("to") as usize, s("sheet"));
-                ops.push(Operation::ReorderPages { page_ids: next.iter().map(|x| index(&order, x)).collect() });
-                order = next;
-            }
             "delete_sheet" => {
                 ops.push(Operation::RemovePage { page_id: index(&order, &s("sheet")) });
                 order.retain(|x| *x != s("sheet"));
@@ -178,7 +171,7 @@ fn operations(case: &Value) -> Vec<Operation> {
             }
             "hide_sheet" => ops.push(office(index(&order, &s("sheet")), OfficeEdit::SetSheetVisibility { visible: false })),
             "set" => ops.push(Operation::SetText { node_id: format!("{}!{}", index(&order, &s("sheet")), s("cell")), text: s("text") }),
-            "insert_rows" => ops.push(office(index(&order, &s("sheet")), OfficeEdit::InsertRows { row: n("row") - 1, count: n("count") })),
+            "insert_rows" => ops.push(office(index(&order, &s("sheet")), OfficeEdit::InsertRows { row: n("row") - 1, count: n("count"), above: false })),
             "delete_rows" => ops.push(office(index(&order, &s("sheet")), OfficeEdit::DeleteRows { row: n("row") - 1, count: n("count") })),
             "insert_columns" => ops.push(office(index(&order, &s("sheet")), OfficeEdit::InsertColumns { column: column_index(&s("column")) - 1, count: n("count") })),
             "delete_columns" => ops.push(office(index(&order, &s("sheet")), OfficeEdit::DeleteColumns { column: column_index(&s("column")) - 1, count: n("count") })),
@@ -197,12 +190,29 @@ fn operations(case: &Value) -> Vec<Operation> {
     ops
 }
 
+fn run_case(case: &Value, kind: ArtifactKind) -> Result<(Vec<u8>, Vec<String>), String> {
+    let bytes = build(case, kind, true);
+    let ops = case["ops"].as_array().unwrap();
+    if let [op] = ops.as_slice() {
+        if op["op"] == "move_sheet" {
+            let from = case["order"].as_array().unwrap().iter().position(|name| name == &op["sheet"]).unwrap();
+            let to = op["to"].as_u64().unwrap() as usize;
+            let assets = Assets::default();
+            let ctx = EngineContext { assets: &assets, renderer: &Renderer };
+            let book = engine_open(&bytes, kind, &assets);
+            let prepared = WorkbookEngine.prepare_sheet_move(&book, from, to, &ctx).map_err(|e| e.message)?;
+            return Ok((WorkbookEngine.encode_native(&prepared.artifact, &ctx).unwrap().bytes, prepared.changed_ids));
+        }
+    }
+    run_ops(&bytes, kind, operations(case))
+}
+
 /// Ok((saved bytes, changed ids)) or Err(refusal text).
 fn run_ops(bytes: &[u8], kind: ArtifactKind, ops: Vec<Operation>) -> Result<(Vec<u8>, Vec<String>), String> {
     let assets = Assets::default();
     let ctx = EngineContext { assets: &assets, renderer: &Renderer };
     let book = engine_open(bytes, kind, &assets);
-    let prepared = WorkbookEngine.prepare_change(&book, &ops, &ctx).map_err(|e| e.message)?;
+    let prepared = builtin_formats::with_locale("ko-KR", || WorkbookEngine.prepare_change(&book, &ops, &ctx)).map_err(|e| e.message)?;
     Ok((WorkbookEngine.encode_native(&prepared.artifact, &ctx).unwrap().bytes, prepared.changed_ids))
 }
 
@@ -360,7 +370,7 @@ fn observe(case: &Value, kind: ArtifactKind) -> Observed {
             setup.insert(format!("setup {family}"), format!("touch refused: {message}"));
         }
     }
-    let result = run_ops(&build(case, kind, true), kind, operations(case));
+    let result = run_case(case, kind);
     let (output, changed) = match (result, case["excel"].get("error")) {
         (Err(message), None) => {
             excel.insert(format!("excel {id} refused"), format!("Excel applied it, refused: {message}"));
@@ -484,10 +494,40 @@ pub(super) fn products() -> Vec<super::excel_axes::Produced> {
     let mut out = Vec::new();
     for case in super::excel_axes::case_lines(CASES) {
         for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
-            if let Ok((saved, _)) = run_ops(&build(&case, kind, true), kind, operations(&case)) {
+            if let Ok((saved, _)) = run_case(&case, kind) {
                 out.push((case["id"].as_str().unwrap().to_owned(), kind, saved));
             }
         }
     }
     out
+}
+
+#[test]
+fn adjacent_moves_keep_direction_and_ambiguous_permutations_are_refused() {
+    let cases = super::excel_axes::case_lines(CASES);
+    for id in ["sheets/move/Pre/1", "sheets/move/Start/0"] {
+        let case = cases.iter().find(|c| c["id"] == id).unwrap();
+        let actual = snapshot(&run_case(case, ArtifactKind::Xlsx).unwrap().0);
+        assert_eq!(actual["cells"]["Check!A12"], case["excel"]["after"]["cells"]["Check!A12"]);
+        let order = Operation::ReorderPages { page_ids: ["2", "1", "3", "4", "5"].map(String::from).to_vec() };
+        let bytes = build(case, ArtifactKind::Xlsx, true);
+        assert!(run_ops(&bytes, ArtifactKind::Xlsx, vec![order]).unwrap_err().contains("3-D"));
+    }
+}
+
+#[test]
+fn deleting_each_sheet_refreshes_the_span_dependents_and_only_the_deleted_chart_series() {
+    for case in super::excel_axes::case_lines(CASES).iter().filter(|c| matches!(c["id"].as_str(),
+        Some("sheets/delete/Start" | "sheets/delete/O'Brien" | "sheets/delete/End"))) {
+        let actual = snapshot(&run_case(case, ArtifactKind::Xlsx).unwrap().0);
+        let excel = &case["excel"]["after"];
+        for cell in ["Check!A1", "Check!A8", "Check!A9", "Check!A11", "End!B1"] {
+            assert_eq!(actual["cells"][cell], excel["cells"][cell], "{cell}");
+        }
+        let series = actual["charts"]["Check"].as_array().unwrap();
+        assert_eq!(series.len(), 2);
+        for (i, entry) in series.iter().enumerate() {
+            assert!(same_series(&excel["charts"]["Check"][i], entry));
+        }
+    }
 }

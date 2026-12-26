@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use designllm_contracts::{Artifact, Diagnostic, DltResult, EngineContext, FlowBlock, FlowDocument, Id, NodeClip, PageSetup, Paragraph, ParagraphFormat, Point, Primitive, RenderScene, Section, Size, Style, TextRun};
+use designllm_contracts::{Artifact, Diagnostic, DltError, DltResult, EngineContext, FlowBlock, FlowDocument, Id, NodeClip, PageSetup, Paragraph, ParagraphFormat, Point, Primitive, RenderScene, Section, Size, Style, TextRange, TextRun};
 use designllm_flow as flow;
 
 use crate::engine;
@@ -110,6 +110,104 @@ pub(crate) struct Area {
     clips: Vec<NodeClip>,
 }
 
+/// Replace text in a note by the paragraph id assigned by label_blocks (word-note-edit-model.md).
+/// The note mark is one protected grapheme. Use the current save so earlier body edits survive.
+pub(crate) fn replace_text(
+    engine: &engine::DocxEngine, artifact: &Artifact, range: &TextRange, text: &str, context: &EngineContext<'_>,
+) -> DltResult<Option<Artifact>> {
+    use designllm_package::xml::{self as bx, Splice};
+    let id = &range.paragraph_id;
+    let Some((prefix, _)) = id.split_once('#') else { return Ok(None) };
+    let Some((story, key)) = prefix.split_once('-') else { return Ok(None) };
+    let Some(kind) = NoteKind::ALL.into_iter().find(|k| k.element() == story) else { return Ok(None) };
+    let Some(number) = key.strip_prefix(kind.key_prefix()) else { return Ok(None) };
+    if flow::tree::find_node(engine::document_of(artifact)?, id).is_some() {
+        return Ok(None);
+    }
+    flow::validate_edit_text(text)?;
+    if engine::native_of(artifact)?.preserved.get(engine::TRACK_REVISIONS).and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(DltError::unsupported("editing note text with Track Changes on"));
+    }
+    let missing = || DltError::invalid(format!("no referenced note paragraph {id}"));
+    let notes = load(artifact, context)?.ok_or_else(missing)?;
+    if !notes.refs.iter().any(|reference| reference.key == key) {
+        return Err(missing());
+    }
+    let blocks = notes.bodies.get(key).ok_or_else(missing)?;
+    let (index, paragraph) = blocks.iter().filter_map(|block| match block {
+        FlowBlock::Paragraph(p) => Some(p),
+        _ => None,
+    }).enumerate().find(|(_, p)| p.id == *id).ok_or_else(missing)?;
+    let logical = flow::LogicalParagraph::new(paragraph);
+    let mut spans = logical.text_spans(range.start, range.end)?;
+    if spans.is_empty() {
+        if let Some((run, at)) = logical.insertion_point(range.start) {
+            spans.push(flow::RunPiece { run, bytes: at..at });
+        }
+    }
+    let bytes = engine.encode_with_released(artifact, context)?.0.bytes;
+    let mut package = guard::open_input_package(&bytes)?;
+    let main = crate::write::main_document_part(&package)?;
+    let (name, related) = crate::footnote::part_name(&package, &main, kind)?;
+    if !related { return Err(missing()); }
+    let xml = package.part(&name)?;
+    let tree = tree::Tree::parse(xml)?;
+    let mut matches = tree.root().children().filter(|n| is_w(*n, story) && w_attr(*n, "id") == Some(number));
+    let note = matches.next().ok_or_else(missing)?;
+    if matches.next().is_some() || !matches!(w_attr(note, "type"), None | Some("normal")) {
+        return Err(missing());
+    }
+    let p = note.children().filter(|n| is_w(*n, "p")).nth(index).ok_or_else(missing)?;
+    let complex = || DltError::unsupported("the note paragraph must contain only direct text runs and the note mark");
+    let runs: Vec<_> = elements(p).into_iter().filter(|n| !is_w(*n, "pPr")).collect();
+    if runs.len() != paragraph.runs.len() || !runs.iter().all(|n| is_w(*n, "r")) {
+        return Err(complex());
+    }
+    let mut edits = Vec::new();
+    if spans.is_empty() {
+        // A cleared note still has its protected number. Type after it in a new, unstyled run.
+        let mark = format!("{story}Ref");
+        if range.start != logical.len() || p.lookup_namespace_uri(Some("w")) != Some(tree::NS_W)
+            || !runs.iter().all(|r| elements(*r).iter().all(|n| is_w(*n, "rPr") || is_w(*n, &mark)))
+        {
+            return Err(complex());
+        }
+        let run = format!("<w:r>{}</w:r>", crate::write::text_markup(text)?);
+        edits.push(bx::insert_child(xml, &tree.span(p), None, &run)?);
+    }
+    for (i, span) in spans.into_iter().enumerate() {
+        let run = runs[span.run];
+        let value = &paragraph.runs[span.run].text;
+        if !parse::is_plain_run(run) || parse::plain_run_text(run) != *value || run.lookup_namespace_uri(Some("w")) != Some(tree::NS_W) {
+            return Err(complex());
+        }
+        // Splice only touched children. A neighbouring break can carry a wrapping rule (w:clear).
+        let mut at = 0;
+        let mut insert = if i == 0 { text } else { "" };
+        for child in elements(run) {
+            if is_w(child, "rPr") || is_w(child, "lastRenderedPageBreak") { continue; }
+            let start = at;
+            at += if is_w(child, "t") { bx::direct_text(child).len() } else { 1 };
+            if span.bytes.is_empty() && span.bytes.start == start && start < value.len() {
+                edits.push(bx::insert_at(tree.span(child).start, &crate::write::text_markup(insert)?));
+                break;
+            }
+            if span.bytes.start >= at || span.bytes.end <= start { continue; }
+            let mut part = value[start..at].to_owned();
+            part.replace_range(span.bytes.start.saturating_sub(start)..span.bytes.end.min(at) - start, insert);
+            edits.push(Splice { range: tree.span(child), replacement: crate::write::text_markup(&part)?.into_bytes() });
+            insert = "";
+            if span.bytes.end <= at { break; }
+        }
+        if span.bytes.is_empty() && span.bytes.start == value.len() {
+            edits.push(bx::insert_child(xml, &tree.span(run), None, &crate::write::text_markup(insert)?)?);
+        }
+    }
+    let updated = bx::apply_checked(xml, edits)?;
+    package.set_part(&name, updated)?;
+    engine.rebuild(artifact, &package.encode()?, "note text", context).map(Some)
+}
+
 /// The notes of the document, or `None` when it has no reference to a note.
 pub(crate) fn load(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Option<Notes>> {
     let refs = references(artifact, context)?;
@@ -142,7 +240,9 @@ pub(crate) fn load(artifact: &Artifact, context: &EngineContext<'_>) -> DltResul
     let kinds: Vec<NoteKind> = new_notes.iter().map(|(kind, _)| *kind).collect();
     let note_styles = if kinds.is_empty() { original.styles.clone() } else { crate::footnote::with_note_styles(&original.styles, &kinds)? };
     let mut sources: Vec<(Vec<u8>, &str)> = Vec::new();
-    for (part, label) in [("word/footnotes.xml", "footnote"), ("word/endnotes.xml", "endnote")] {
+    let (footnotes, _) = crate::footnote::part_name(&package, &original.doc_part, NoteKind::Footnote)?;
+    let (endnotes, _) = crate::footnote::part_name(&package, &original.doc_part, NoteKind::Endnote)?;
+    for (part, label) in [(&footnotes, "footnote"), (&endnotes, "endnote")] {
         if let Ok(bytes) = package.part(part) {
             sources.push((bytes.to_vec(), label));
         }
@@ -182,8 +282,8 @@ pub(crate) fn load(artifact: &Artifact, context: &EngineContext<'_>) -> DltResul
         Ok(bytes) => parse::note_separators(bytes, kind, &original.styles),
         Err(_) => Ok((None, None)),
     };
-    let (footnote, continuation) = read_separators("word/footnotes.xml", "footnote")?;
-    let (endnote, _) = read_separators("word/endnotes.xml", "endnote")?;
+    let (footnote, continuation) = read_separators(&footnotes, "footnote")?;
+    let (endnote, _) = read_separators(&endnotes, "endnote")?;
     let separators = Separators { footnote: separator_format(footnote), continuation: separator_format(continuation), endnote: separator_format(endnote) };
     let slot_bodies = footnote_slots(&refs, &bodies, &mut mark_styles);
     let mut lines = BTreeMap::new();
@@ -642,6 +742,93 @@ mod tests {
     use designllm_contracts::{RenderProvider, EMU_PER_PT};
     use designllm_render::{mul_div_round, Renderer};
     use std::path::PathBuf;
+
+    #[test]
+    fn replace_text_in_existing_notes_keeps_the_marks_and_other_parts() {
+        use crate::paragraph_split_tests::Doc;
+        use designllm_contracts::Operation;
+        use designllm_package::Package;
+        let mut doc = Doc::open("<w:p><w:r><w:t>ABCD</w:t></w:r></w:p>", false);
+        let paragraph_id = doc.paragraphs()[0].id.clone();
+        doc.apply(vec![Operation::InsertEndnote { paragraph_id: paragraph_id.clone(), offset: 3, text: "original end".into() }]).unwrap();
+        doc.apply(vec![Operation::InsertFootnote { paragraph_id, offset: 1, text: "original foot".into() }]).unwrap();
+        let mut input = Package::open(&doc.save_bytes()).unwrap();
+        let foot = "word/footnotes.xml";
+        let xml = String::from_utf8(input.part(foot).unwrap().to_vec()).unwrap();
+        input.set_part(foot, xml.replace("original foot", r#"orig</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>inal foot</w:t><w:br w:clear="all"/><w:t>tail"#).into_bytes()).unwrap();
+        let mut cases = vec![("edited", input.encode().unwrap())];
+        let folder = std::env::var_os("DLT_NOTE_EDIT_DIR").map(PathBuf::from);
+        if let Some(path) = &folder {
+            cases.push(("edited_word", std::fs::read(path.join("notes.docx")).unwrap()));
+        }
+        let replace = |id: &str, start, end, text: &str| Operation::ReplaceText {
+            range: TextRange { paragraph_id: id.to_string(), start, end }, text: text.into(),
+        };
+        for (case, bytes) in cases {
+            let mut doc = Doc::from_bytes(&bytes);
+            let before = Package::open(&doc.save_bytes()).unwrap();
+            for (id, part, mark) in [("footnote-f1#1", foot, "footnoteRef"), ("endnote-e1#1", "word/endnotes.xml", "endnoteRef")] {
+                assert!(doc.apply(vec![replace(id, 0, 1, "lost")]).is_err());
+                assert!(doc.apply(vec![replace(id, 2, 99, "past")]).is_err());
+                doc.apply(vec![replace(id, 2, 10, "바꿈 &")]).unwrap();
+                doc.apply(vec![replace(id, 4, 4, "!")]).unwrap();
+                let saved = doc.save_bytes();
+                let package = Package::open(&saved).unwrap();
+                let xml = std::str::from_utf8(package.part(part).unwrap()).unwrap();
+                assert!(xml.contains("바꿈! &amp;") && xml.contains(mark), "{xml}");
+                assert_eq!(before.part("word/document.xml").unwrap(), package.part("word/document.xml").unwrap());
+                if part == foot {
+                    assert_eq!(before.part("word/endnotes.xml").unwrap(), package.part("word/endnotes.xml").unwrap());
+                    if case == "edited" {
+                        assert!(xml.contains("<w:b/>"));
+                        assert!(xml.contains(r#"<w:br w:clear="all"/><w:t>tail</w:t>"#));
+                    }
+                }
+                doc = Doc::from_bytes(&saved);
+            }
+            assert!(doc.apply(vec![replace("footnote-f0#1", 0, 0, "separator")]).is_err());
+            let scene = doc.scene();
+            let shown: String = scene.pages.iter().flat_map(|p| &p.primitives).filter_map(|p| match p {
+                Primitive::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(shown.matches("바꿈!").count(), 2, "{shown}");
+            if let Some(path) = &folder { std::fs::write(path.join(format!("{case}.docx")), doc.save_bytes()).unwrap(); }
+        }
+    }
+
+    #[test]
+    fn a_relocated_footnote_can_be_cleared_and_retyped_without_touching_the_mark() {
+        use crate::paragraph_split_tests::Doc;
+        use designllm_contracts::Operation;
+        use designllm_package::Package;
+        let mut doc = Doc::open("<w:p><w:r><w:t>A</w:t></w:r></w:p>", false);
+        let paragraph_id = doc.paragraphs()[0].id.clone();
+        doc.apply(vec![Operation::InsertFootnote { paragraph_id, offset: 1, text: "abc".into() }]).unwrap();
+        let mut package = Package::open(&doc.save_bytes()).unwrap();
+        for name in ["word/_rels/document.xml.rels", "[Content_Types].xml"] {
+            let xml = std::str::from_utf8(package.part(name).unwrap()).unwrap().replace("footnotes.xml", "mynotes.xml");
+            package.set_part(name, xml.into_bytes()).unwrap();
+        }
+        let name = "word/mynotes.xml";
+        package.set_part(name, package.part("word/footnotes.xml").unwrap().to_vec()).unwrap();
+        package.remove_part("word/footnotes.xml").unwrap();
+        let mut doc = Doc::from_bytes(&package.encode().unwrap());
+        let edit = |end, text: &str| Operation::ReplaceText {
+            range: TextRange { paragraph_id: "footnote-f1#1".into(), start: 1, end }, text: text.into(),
+        };
+        doc.apply(vec![edit(5, "")]).unwrap();
+        doc.apply(vec![edit(1, " again")]).unwrap();
+        let saved = doc.save_bytes();
+        let package = Package::open(&saved).unwrap();
+        let xml = std::str::from_utf8(package.part(name).unwrap()).unwrap();
+        assert!(xml.contains("footnoteRef") && xml.contains(" again") && !xml.contains("abc"));
+        if let Some(path) = std::env::var_os("DLT_NOTE_EDIT_DIR") {
+            std::fs::write(PathBuf::from(path).join("relocated.docx"), saved).unwrap();
+        }
+        doc.apply(vec![Operation::SetTrackChanges { on: true }]).unwrap();
+        assert!(doc.apply(vec![edit(1, "tracked")]).is_err());
+    }
 
     const TEXT_WIDTH: i64 = 5_000_000 * 100;
 

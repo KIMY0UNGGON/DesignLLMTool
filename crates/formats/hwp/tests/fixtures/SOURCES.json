@@ -46,6 +46,14 @@
       "files": {
         "test-image.hwp": "a854b822c3150d9731b8ba0687160b2120be1078fc5c91221566a15176de3e20"
       }
+    },
+    {
+      "id": "made-with-hangul-11",
+      "origin": "Made for this repository with Hangul 11.0.0.9083 through COM (tests/hangul-oracle/corpus_roundtrip.py). No user content.",
+      "files": {
+        "hangul_letter_table.hwp": "79ab58aec5dc14bcad6979efbd5f4ea389f7bf358197bbcb826e88ea2b618f45",
+        "hangul_links_long_table.hwp": "bb5212d0318422d663ee50840db5bb24d576675ca4cda89a1b9d62b3ed5ed179"
+      }
     }
   ]
 }

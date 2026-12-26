@@ -1,6 +1,7 @@
 use statrs::distribution::{Continuous, ContinuousCDF, Normal, StudentsT};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile::quantile_on_line;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -309,8 +310,12 @@ impl<'a> Model<'a> {
             }
         };
 
-        // Two-sided CI => use 1 - alpha/2
-        let t_crit = t_dist.inverse_cdf(1.0 - alpha / 2.0);
+        // Two-sided CI => the lower tail alpha/2, negated
+        let t_crit = if df >= 1e5 {
+            -super::quantile::student_point(alpha / 2.0, df)
+        } else {
+            -quantile_on_line(alpha / 2.0, |x| t_dist.cdf(x))
+        };
         if !t_crit.is_finite() {
             return CalcResult::Error {
                 error: Error::NUM,

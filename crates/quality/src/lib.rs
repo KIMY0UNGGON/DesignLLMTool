@@ -10,12 +10,15 @@
 
 use designllm_contracts::{
     Diagnostic, FigureDocument, FlowBlock, FlowDocument, Gradient, Node, NodeKind, Page, PanelBody, Primitive, Rect,
-    RenderPage, RenderScene, Shadow, Style, WebDocument, EMU_PER_CSS_PX, EMU_PER_MM, EMU_PER_PT,
+    RenderPage, RenderScene, Shadow, Style, EMU_PER_CSS_PX, EMU_PER_MM, EMU_PER_PT,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+
+mod web_rules;
+pub use web_rules::{web_quality_warnings, web_style_colors};
 
 /// Severity tier of a design-quality diagnostic: `error` (objective legibility/layout defect),
 /// `warning` (structural/readability weakness), or `advisory` (taste / generic AI-pattern hint).
@@ -84,6 +87,8 @@ pub const PADDING_CRAMPED: &str = "PADDING_CRAMPED";
 pub const EDGE_FLUSH: &str = "EDGE_FLUSH";
 /// Non-whitespace leaf content occupies too much of the page area (leaving too little breathing room).
 pub const WHITESPACE_CROWDED: &str = "WHITESPACE_CROWDED";
+/// A Canvas page or a slide shows nothing: no text, picture, path, line or shape besides a page-sized background.
+pub const PAGE_EMPTY: &str = "PAGE_EMPTY";
 /// Recorded waiver no longer matches any active diagnostic (the underlying defect was fixed).
 pub const UNUSED_WAIVER: &str = "UNUSED_WAIVER";
 /// Figure text or series swatch has insufficient contrast against its background.
@@ -97,6 +102,22 @@ pub const DOC_TABLE_CELL_CROWDED: &str = "DOC_TABLE_CELL_CROWDED";
 /// DOCX: a cell of an exact-height row, a cell box or a text box hides part of its content (the DOCX layout reports it,
 /// `designllm_flow::DOC_CONTENT_CLIPPED`). Word hides the same content without telling; a warning, so it never blocks an export.
 pub const DOC_CONTENT_CLIPPED: &str = "DOC_CONTENT_CLIPPED";
+/// WebCode: a chromatic 2 to 8 px stripe on the left (inline-start) edge of a card, row or callout.
+pub const WEB_COLORED_LEFT_BORDER: &str = "WEB_COLORED_LEFT_BORDER";
+/// WebCode: a dialog inside another dialog.
+pub const WEB_NESTED_MODAL: &str = "WEB_NESTED_MODAL";
+/// WebCode: many badges on one page that only say everything is normal (Active, On time, Delivered).
+pub const WEB_BADGE_SPAM: &str = "WEB_BADGE_SPAM";
+/// WebCode: an `<img>` whose box has no size before the file loads, so the page shifts when it does.
+pub const WEB_IMG_NO_DIMENSIONS: &str = "WEB_IMG_NO_DIMENSIONS";
+/// WebCode: table or list rows that each end in a bare View or Details link instead of being the target themselves.
+pub const WEB_ROW_VIEW_LINK: &str = "WEB_ROW_VIEW_LINK";
+/// WebCode: the CSS moves things and the project never asks for `prefers-reduced-motion`.
+pub const MOTION_NO_REDUCED: &str = "MOTION_NO_REDUCED";
+/// WebCode: a transition or keyframe animates a property that makes the browser lay the page out again on every frame.
+pub const MOTION_LAYOUT_PROP: &str = "MOTION_LAYOUT_PROP";
+/// WebCode: a control's transition takes over 600 ms or starts slowly (`ease-in`).
+pub const MOTION_SLOW_UI: &str = "MOTION_SLOW_UI";
 
 /// Default severity classification for a design-quality diagnostic code and its measured params.
 pub fn default_severity(code: &str, params: &BTreeMap<String, Value>) -> QualitySeverity {
@@ -109,11 +130,11 @@ pub fn default_severity(code: &str, params: &BTreeMap<String, Value>) -> Quality
                 QualitySeverity::Warning
             }
         }
-        NODE_OVERLAP_TEXT | GRAY_ON_COLOR | TYPE_HIERARCHY_FLAT | TEXT_TINY | PADDING_CRAMPED | EDGE_FLUSH | WHITESPACE_CROWDED
+        PAGE_EMPTY | NODE_OVERLAP_TEXT | GRAY_ON_COLOR | TYPE_HIERARCHY_FLAT | TEXT_TINY | PADDING_CRAMPED | EDGE_FLUSH | WHITESPACE_CROWDED
         | SLIDE_TEXT_DENSE | SLIDE_TOPIC_TITLES | SLIDE_PLAIN_CLOSING | TEXT_SIZE_SPREAD | LAYOUT_ALL_CENTERED
         | TITLE_LINE_BREAKS | "TOUCH_TARGET_SMALL" | "OUT_OF_PAGE" | "CHILD_OUTSIDE_PARENT"
         | SKIPPED_HEADING | DOC_EXCESS_EMPTY_PARAGRAPHS
-        | DOC_TABLE_CELL_CROWDED | DOC_CONTENT_CLIPPED => QualitySeverity::Warning,
+        | DOC_TABLE_CELL_CROWDED | DOC_CONTENT_CLIPPED | WEB_NESTED_MODAL | WEB_IMG_NO_DIMENSIONS | MOTION_NO_REDUCED => QualitySeverity::Warning,
         _ => QualitySeverity::Advisory,
     }
 }
@@ -188,6 +209,12 @@ const EYEBROW_WORDS: usize = 4;
 const EYEBROW_CHARS: usize = 32;
 /// Section numbers on one page, from this count (01, 02 and 03 all present).
 const SECTION_NUMBERS: u32 = 3;
+/// A line runs through a text when at least this much of it (EMU, 4 CSS px) and this share of the text's shorter inner side lies
+/// inside the text's inner box. The inner box leaves out this share of the font size on each side: an underline, or a connector
+/// that ends at the text, stays outside it.
+const LINE_THROUGH_MIN: f64 = 4.0 * EMU_PER_CSS_PX as f64;
+const LINE_THROUGH_SHARE: f64 = 0.5;
+const LINE_TEXT_INSET: f64 = 0.25;
 /// An accent bar is at most this thick (EMU, 8 CSS px) and at least this many times as long as it is thick.
 const ACCENT_BAR_MAX: i64 = 8 * EMU_PER_CSS_PX;
 const ACCENT_BAR_RATIO: i64 = 4;
@@ -264,6 +291,10 @@ pub struct DesignQualityOptions {
     pub include_taste_advisories: bool,
 }
 
+/// The rules [`DesignQualityOptions::include_taste_advisories`] turns on.
+pub const TASTE_ADVISORY_CODES: &[&str] =
+    &[BACKGROUND_CREAM, COLOR_STOCK_DEFAULT, TEXT_EYEBROW, TEXT_SECTION_NUMBER, SHADOW_HARD_OFFSET, LAYOUT_REPEATED_CARDS];
+
 /// Filler clichés, matched as whole words in lower case. A hyphen or space inside an entry is a word break.
 /// Ordinary verbs (`unlock`, `leverage`, `elevate`, `empower`) are excluded to avoid legitimate-copy false positives.
 const FILLER_WORDS: &[&str] =
@@ -271,8 +302,15 @@ const FILLER_WORDS: &[&str] =
 /// Filler phrases of Korean copy, matched as substrings.
 const FILLER_PHRASES: &[&str] = &["혁신적인", "원활한", "차원이 다른", "새로운 차원"];
 /// Placeholder copy, matched as whole words or Korean names with particles.
-const PLACEHOLDER_WORDS: &[&str] = &["lorem ipsum", "john doe", "jane doe", "acme", "techcorp"];
+const PLACEHOLDER_WORDS: &[&str] = &["lorem ipsum", "john doe", "jane doe", "techcorp"];
 const PLACEHOLDER_PHRASES: &[&str] = &["홍길동", "oo회사"];
+/// Prompt texts an empty field shows (PowerPoint's and design tools'). They count only as a whole line, trailing punctuation
+/// aside: inside a sentence (`Untitled is a film`, `제목을 입력하세요 버튼`) they are ordinary words.
+const PLACEHOLDER_PROMPTS: &[&str] = &[
+    "제목을 입력하세요", "부제목을 입력하세요", "내용을 입력하세요", "텍스트를 입력하세요", "여기에 입력", "여기에 입력하세요", "여기에 제목 입력",
+    "여기에 내용 입력", "여기에 텍스트 입력", "click to add title", "click to add subtitle", "click to add text", "click to add notes",
+    "add title", "add subtitle", "add a title", "add a subtitle", "untitled",
+];
 
 /// The bracketed fields the built-in Canvas templates insert for the author to replace (`designllm-canvas` templates.rs), as
 /// written there. A field counts only as a whole piece of a text: the whole text, or a piece between separators
@@ -486,6 +524,19 @@ pub fn deck_quality_warnings_with_backgrounds(pages: &[Page], page_backgrounds: 
     deck_quality_warnings_with_options(pages, page_backgrounds, DesignQualityOptions::default())
 }
 
+/// Same as [`deck_quality_warnings_with_backgrounds`] for a deck whose file holds slide objects the pages do not: an imported
+/// chart, table, group or SmartArt graphic is kept as it is in the file, not as a node. `with_kept_objects` names the pages
+/// that have one. Such a page shows something, so it is not reported as `PAGE_EMPTY`.
+pub fn deck_quality_warnings_with_kept_objects(
+    pages: &[Page],
+    page_backgrounds: &BTreeMap<String, String>,
+    with_kept_objects: &BTreeSet<String>,
+) -> Vec<Diagnostic> {
+    let mut out = deck_quality_warnings_with_backgrounds(pages, page_backgrounds);
+    out.retain(|d| d.code != PAGE_EMPTY || !d.node_id.as_ref().is_some_and(|page| with_kept_objects.contains(page)));
+    out
+}
+
 /// Same as [`deck_quality_warnings_with_backgrounds`], with explicit [`DesignQualityOptions`].
 pub fn deck_quality_warnings_with_options(
     pages: &[Page],
@@ -569,8 +620,47 @@ fn warnings_for(
             out.extend(node_warnings(item.node, index, &flat, &nodes, page, frames, surface, diagram_like, page_bg, &visible_containers, options));
         }
         out.extend(page_warnings(&nodes, page, frames, surface, diagram_like, options));
+        out.extend(page_empty_warning(&flat, page, frames));
     }
     out
+}
+
+/// PAGE_EMPTY: nothing on the page is visible except, at most, page-sized backgrounds. A component page is a source that default
+/// exports leave out, so it may be empty.
+fn page_empty_warning(flat: &[FlatNode<'_>], page: &Page, frames: &BTreeMap<String, Rect>) -> Option<Diagnostic> {
+    if page.role == Some(designllm_contracts::PageRole::Component) || flat.iter().any(|item| is_page_content(item.node, page, frames)) {
+        return None;
+    }
+    Some(warning(
+        PAGE_EMPTY,
+        &page.id,
+        format!(
+            "page {} has no visible text, image, table, path or shape besides a background; add its content or delete the page",
+            page.id
+        ),
+    ))
+}
+
+/// Whether a visible node is content of its page rather than its background or an empty box.
+fn is_page_content(node: &Node, page: &Page, frames: &BTreeMap<String, Rect>) -> bool {
+    // Rows and cells draw on any kind of node that holds a table.
+    if node.ext.table.is_some() {
+        return true;
+    }
+    match node.kind {
+        NodeKind::Text => !node.text.trim().is_empty(),
+        NodeKind::Image | NodeKind::Video | NodeKind::Path | NodeKind::Line => true,
+        // A group is content through its children, or when it draws rows, cells or a component without them.
+        NodeKind::Group => node.ext.repeat.is_some() || node.ext.instance.is_some(),
+        NodeKind::Rectangle | NodeKind::Ellipse => {
+            let painted = node.style.gradient.is_some()
+                || visible_color(&node.style.fill, &node.style)
+                || (node.style.stroke_width > 0 && visible_color(&node.style.stroke, &node.style))
+                || !node.style.shadows.is_empty();
+            let background = frames.get(&node.id).is_some_and(|frame| covers_share(*frame, page, 0.85));
+            !node.text.trim().is_empty() || (painted && !background)
+        }
+    }
 }
 
 /// The visible text of a slide, in draw order.
@@ -819,8 +909,8 @@ fn node_warnings(
         if emoji_as_icon(&node.text) {
             out.push(warning(ICON_EMOJI, &node.id, format!("text {} starts with an emoji or is only emoji, so it reads as an icon", node.id)));
         }
-        if !holds_fields && placeholder(&node.text) {
-            out.push(warning(TEXT_PLACEHOLDER, &node.id, format!("text {} is placeholder copy", node.id)));
+        if !holds_fields {
+            out.extend(placeholder_warning(&node.id, &node.text));
         }
         if let Some(diag) = contrast_and_gray_warnings(node, index, flat, frames, surface, page_bg, eff_op) {
             out.extend(diag);
@@ -833,7 +923,8 @@ fn node_warnings(
         if let Some(diag) = text_clipped_warning(node, page, frames, surface == PageSurface::Slides) {
             out.push(diag);
         }
-        if let Some(diag) = text_overlap_warning(node, index, flat, frames) {
+        let line = || (surface == PageSurface::Canvas).then(|| line_through_text_warning(node, index, flat, frames)).flatten();
+        if let Some(diag) = text_overlap_warning(node, index, flat, frames).or_else(line) {
             out.push(diag);
         }
         if let Some(diag) = padding_cramped_warning(node, index, nodes, page, frames, surface, visible_containers) {
@@ -1491,11 +1582,16 @@ fn estimated_text_bounds(node: &Node, tf: Rect) -> (i64, i64, i64, i64) {
         return (tf.x, tf.y, tf.width, tf.height);
     }
     let spacing = node.style.letter_spacing.unwrap_or(0).max(0) as f64;
-    let line_width_upper = |line: &str| -> f64 {
+    let line_width = |line: &str| -> f64 {
         let count = line.chars().count();
         let glyphs: f64 = line
             .chars()
-            .map(|c| if is_cjk(c) { 1.05 } else if c.is_whitespace() { 0.35 } else { 0.65 })
+            .map(|c| {
+                if is_cjk(c) { 1.0 }
+                else if c.is_whitespace() || "ilI.,:;|!'()[]·-".contains(c) { 0.30 }
+                else if c.is_ascii_uppercase() || "mw".contains(c) { 0.70 }
+                else { 0.54 }
+            })
             .sum::<f64>()
             * fs;
         glyphs + spacing * count.saturating_sub(1) as f64
@@ -1503,7 +1599,7 @@ fn estimated_text_bounds(node: &Node, tf: Rect) -> (i64, i64, i64, i64) {
     let explicit_lines: Vec<&str> = node.text.lines().collect();
     let max_line_w = explicit_lines
         .iter()
-        .map(|l| line_width_upper(l).round() as i64)
+        .map(|l| line_width(l).round() as i64)
         .max()
         .unwrap_or(0)
         .min(tf.width);
@@ -1520,7 +1616,7 @@ fn estimated_text_bounds(node: &Node, tf: Rect) -> (i64, i64, i64, i64) {
             if trimmed.is_empty() {
                 1
             } else {
-                ((line_width_upper(trimmed) / (tf.width as f64).max(1.0)).ceil() as usize).max(1)
+                ((line_width(trimmed) / (tf.width as f64).max(1.0)).ceil() as usize).max(1)
             }
         })
         .sum::<usize>()
@@ -1644,17 +1740,15 @@ fn is_opaque_occluder_with_opacity(node: &Node, eff_op: f64) -> bool {
     }
 }
 
-/// NODE_OVERLAP_TEXT: text is significantly overlapped by another text node or occluded by a higher z-order opaque node.
-/// Uses Warning severity, skips ancestor-descendant pairs and faint watermarks, and compares estimated text height
-/// instead of empty box padding.
+fn text_ink(node: &Node, frame: Rect) -> Rect {
+    let (x, y, width, height) = estimated_text_bounds(node, frame);
+    Rect { x, y, width, height }
+}
+
+/// Compare aligned text spans. Opaque covers still occupy their entire frame.
 fn text_overlap_warning(node: &Node, index: usize, flat: &[FlatNode<'_>], frames: &BTreeMap<String, Rect>) -> Option<Diagnostic> {
     let raw_tf = frames.get(&node.id).copied().filter(|f| f.width > 0 && f.height > 0)?;
-    let tf = if node.kind == NodeKind::Text {
-        let (_, vy, _, vh) = estimated_text_bounds(node, raw_tf);
-        Rect { x: raw_tf.x, y: vy, width: raw_tf.width, height: vh }
-    } else {
-        raw_tf
-    };
+    let tf = text_ink(node, raw_tf);
     let t_area = i128::from(tf.width) * i128::from(tf.height);
     if t_area <= 0 {
         return None;
@@ -1671,12 +1765,7 @@ fn text_overlap_warning(node: &Node, index: usize, flat: &[FlatNode<'_>], frames
         if !is_text && !is_cover {
             continue;
         }
-        let cf = if cover.kind == NodeKind::Text {
-            let (_, vy, _, vh) = estimated_text_bounds(cover, raw_cf);
-            Rect { x: raw_cf.x, y: vy, width: raw_cf.width, height: vh }
-        } else {
-            raw_cf
-        };
+        let cf = if is_text && !is_cover { text_ink(cover, raw_cf) } else { raw_cf };
         let Some((iw, ih)) = rect_intersection(tf, cf) else { continue };
         if iw < OVERLAP_MIN_PX || ih < OVERLAP_MIN_PX {
             continue;
@@ -1696,6 +1785,99 @@ fn text_overlap_warning(node: &Node, index: usize, flat: &[FlatNode<'_>], frames
                 .with_param("other", cover.id.clone()),
             );
         }
+    }
+    None
+}
+
+/// The box inside a text's own glyphs that a line must enter to run through it: the text's conservative width and line count,
+/// placed by its alignment, less `LINE_TEXT_INSET` of the font size on each side.
+fn inner_text_box(node: &Node, frame: Rect) -> Option<(f64, f64, f64, f64)> {
+    let fs = node.style.font_size as f64;
+    if fs <= 0.0 {
+        return None;
+    }
+    let (frame_w, frame_h) = (frame.width as f64, frame.height as f64);
+    let line_width = |line: &str| line.trim().chars().map(conservative_char_width).sum::<f64>() * fs;
+    let width = node.text.lines().map(line_width).fold(0.0, f64::max).min(frame_w);
+    let lines: f64 = node.text.lines().map(|line| (line_width(line) / frame_w).ceil().max(1.0)).sum();
+    let line_height = node.style.line_height_milli.map_or(1.2, |m| (f64::from(m) / 1000.0).clamp(1.0, 2.5));
+    let height = (lines * fs * line_height).min(frame_h);
+    let x = frame.x as f64
+        + match node.style.align.as_str() {
+            "center" => (frame_w - width) / 2.0,
+            "right" => frame_w - width,
+            _ => 0.0,
+        };
+    let y = frame.y as f64
+        + match node.style.vertical_align {
+            Some(designllm_contracts::VerticalAlign::Middle) => (frame_h - height) / 2.0,
+            Some(designllm_contracts::VerticalAlign::Bottom) => frame_h - height,
+            _ => 0.0,
+        };
+    let inset = fs * LINE_TEXT_INSET;
+    let (x0, y0, x1, y1) = (x + inset, y + inset, x + width - inset, y + height - inset);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+}
+
+/// Length of the part of the segment `from`-`to` inside the box (Liang-Barsky clipping).
+fn length_inside(from: (f64, f64), to: (f64, f64), (x0, y0, x1, y1): (f64, f64, f64, f64)) -> f64 {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let (mut start, mut end) = (0.0_f64, 1.0_f64);
+    for (step, room) in [(-dx, from.0 - x0), (dx, x1 - from.0), (-dy, from.1 - y0), (dy, y1 - from.1)] {
+        if step == 0.0 {
+            if room < 0.0 {
+                return 0.0;
+            }
+        } else if step < 0.0 {
+            start = start.max(room / step);
+        } else {
+            end = end.min(room / step);
+        }
+    }
+    (end - start).max(0.0) * dx.hypot(dy)
+}
+
+/// NODE_OVERLAP_TEXT for a visible line drawn through a label, above or below it. A line that an opaque node hides under
+/// the text (a connector behind its block, a label with its own fill) does not count, nor one that only touches the text's edge.
+fn line_through_text_warning(node: &Node, index: usize, flat: &[FlatNode<'_>], frames: &BTreeMap<String, Rect>) -> Option<Diagnostic> {
+    let turned = |node: &Node| node.ext.rotation_millidegrees.is_some_and(|turn| turn != 0);
+    if turned(node) {
+        return None;
+    }
+    let frame = frames.get(&node.id).copied().filter(|f| f.width > 0 && f.height > 0)?;
+    let inner = inner_text_box(node, frame)?;
+    let least = LINE_THROUGH_MIN.max((inner.2 - inner.0).min(inner.3 - inner.1) * LINE_THROUGH_SHARE);
+    let hides = |cover: &FlatNode<'_>| {
+        is_opaque_occluder_with_opacity(cover.node, cover.effective_opacity)
+            && frames.get(&cover.node.id).is_some_and(|c| {
+                (c.x as f64) <= inner.0 && (c.y as f64) <= inner.1 && (c.x + c.width) as f64 >= inner.2 && (c.y + c.height) as f64 >= inner.3
+            })
+    };
+    let own_fill = rgba(&node.style.fill).is_some_and(|(_, _, _, alpha)| f64::from(alpha) / 255.0 * flat[index].effective_opacity >= 0.5);
+    for (line_index, item) in flat.iter().enumerate() {
+        let line = item.node;
+        let stroke = rgba(&line.style.stroke).map_or(0.0, |(_, _, _, alpha)| f64::from(alpha) / 255.0 * item.effective_opacity);
+        if line.kind != NodeKind::Line || line.style.stroke_width <= 0 || stroke < 0.3 || turned(line) {
+            continue;
+        }
+        let Some(lf) = frames.get(&line.id) else { continue };
+        let (left, right) = (lf.x as f64, (lf.x + lf.width) as f64);
+        let (top, bottom) = if line.ext.flip_h == line.ext.flip_v { (lf.y as f64, (lf.y + lf.height) as f64) } else { ((lf.y + lf.height) as f64, lf.y as f64) };
+        if length_inside((left, top), (right, bottom), inner) < least {
+            continue;
+        }
+        if line_index < index && (own_fill || flat[line_index + 1..index].iter().any(hides)) {
+            continue;
+        }
+        return Some(
+            warning_with_severity(
+                NODE_OVERLAP_TEXT,
+                &node.id,
+                format!("line {} runs through text {}; route the line around the text or move the text off it", line.id, node.id),
+                QualitySeverity::Warning,
+            )
+            .with_param("other", line.id.clone()),
+        );
     }
     None
 }
@@ -1751,8 +1933,7 @@ fn padding_cramped_warning(
 ) -> Option<Diagnostic> {
     let tf = frames.get(&node.id).copied().filter(|f| f.width > 0 && f.height > 0)?;
     if node.kind == NodeKind::Rectangle {
-        // Slides shapes have built-in DrawingML text-body insets (`lIns`/`tIns`/`rIns`/`bIns`)
-        // and refuse `vertical_align`, so skip Canvas-style self-box padding checks on Slides.
+        // Slides shapes use DrawingML text-body insets.
         if surface == PageSurface::Slides {
             return None;
         }
@@ -2228,7 +2409,26 @@ fn filler_count(text: &str) -> usize {
     english + korean
 }
 
+fn placeholder_warning(id: &str, text: &str) -> Option<Diagnostic> {
+    if placeholder(text) {
+        return Some(warning(TEXT_PLACEHOLDER, id, format!("{id} contains placeholder copy")));
+    }
+    text.split(|c: char| !c.is_alphanumeric()).any(|word| word.eq_ignore_ascii_case("acme")).then(|| {
+        let explicit = ["[acme]", "<acme>", "{{acme}}"].iter().any(|field| text.to_ascii_lowercase().contains(field));
+        let severity = if explicit { QualitySeverity::Error } else { QualitySeverity::Advisory };
+        warning_with_severity(TEXT_PLACEHOLDER, id, format!("Check whether ACME in {id} is a template name"), severity)
+    })
+}
+
 fn placeholder(text: &str) -> bool {
+    // Exact fields from slides_example_operations and their Korean equivalents.
+    const FIELDS: &[&str] = &[
+        "<presenter>", "<team>", "<date>", "<venue>", "<the user's churn report>", "<contact>",
+        "<발표자>", "<팀>", "<날짜>", "<장소>", "<출처>", "<연락처>",
+    ];
+    if FIELDS.iter().any(|field| text.contains(field)) {
+        return true;
+    }
     let words = words(text);
     let particles = ["", "은", "는", "이", "가", "을", "를", "의", "과", "와", "도", "만", "에게", "께", "께서", "에서", "으로", "로", "입니다", "이다"];
     PLACEHOLDER_WORDS.iter().any(|phrase| count_phrase(&words, *phrase) > 0)
@@ -2240,6 +2440,15 @@ fn placeholder(text: &str) -> bool {
                 })
             })
         }))
+        || text.lines().any(prompt_line)
+}
+
+/// Whether a line is nothing but one of `PLACEHOLDER_PROMPTS`.
+fn prompt_line(line: &str) -> bool {
+    let line = compose_hangul(line).to_lowercase();
+    let words = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = words.trim_matches(|c: char| !c.is_alphanumeric());
+    PLACEHOLDER_PROMPTS.contains(&bare)
 }
 
 /// Hue in degrees (0..360) and chroma (0..=1) of a colour. A grey has chroma 0.
@@ -2606,7 +2815,11 @@ pub struct PageQualityMetrics {
     pub font_sizes_pt: Vec<f64>,
     pub overlap_count: usize,
     pub clipped_count: usize,
+    /// The findings on this page's nodes.
     pub counts_by_severity: SeverityCounts,
+    /// The findings about the whole document (no node), kept apart because every page's metrics repeat them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_counts_by_severity: Option<SeverityCounts>,
 }
 
 fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> PageQualityMetrics {
@@ -2624,6 +2837,7 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
     // Shapes drawn so far for contrast compositing: (node_id, bounds, style, is_image)
     let mut painted_below: Vec<(&str, Rect, Option<&Style>, bool)> = Vec::new();
     let mut text_boxes: Vec<(usize, &str, Rect)> = Vec::new();
+    let ink = |bounds: &Rect, x, width| if width > 0 { Rect { x, width, ..*bounds } } else { *bounds };
     let slack = EMU_PER_CSS_PX;
 
     for (idx, prim) in page.primitives.iter().enumerate() {
@@ -2661,7 +2875,7 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
                     painted_below.push((node_id.as_str(), *bounds, style.as_ref(), true));
                 }
             }
-            Primitive::Text { node_id, bounds, style, text, .. } => {
+            Primitive::Text { node_id, bounds, style, text, origin, shaped } => {
                 if text.trim().is_empty() || bounds.width <= 0 || bounds.height <= 0 {
                     continue;
                 }
@@ -2764,7 +2978,7 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
                         }
                     }
                 }
-                text_boxes.push((idx, node_id.as_str(), *bounds));
+                text_boxes.push((idx, node_id.as_str(), ink(bounds, origin.x, shaped.size.width)));
             }
             Primitive::Line { .. } => {}
         }
@@ -2775,7 +2989,7 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
         let t_area = i128::from(tb.width) * i128::from(tb.height);
         for other in page.primitives.iter().skip(t_idx + 1) {
             let (o_id, ob, is_text) = match other {
-                Primitive::Text { node_id, bounds, text, .. } if !text.trim().is_empty() => (node_id.as_str(), *bounds, true),
+                Primitive::Text { node_id, bounds, text, origin, shaped, .. } if !text.trim().is_empty() => (node_id.as_str(), ink(bounds, origin.x, shaped.size.width), true),
                 Primitive::Shape { node_id, bounds, style, .. }
                     if style.gradient.is_some() || visible_color(&style.fill, style) =>
                 {
@@ -2805,6 +3019,7 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
         }
     }
 
+    let (of_document, on_nodes): (Vec<Diagnostic>, Vec<Diagnostic>) = diagnostics.iter().cloned().partition(|d| d.node_id.is_none());
     for d in diagnostics {
         if matches!(d.code.as_str(), TEXT_CLIPPED | "TEXT_OVERFLOW" | DOC_CONTENT_CLIPPED) {
             clipped_nodes.insert(d.node_id.clone().unwrap_or_else(|| d.code.clone()));
@@ -2832,37 +3047,40 @@ fn page_metrics_from_render(page: &RenderPage, diagnostics: &[Diagnostic]) -> Pa
         font_sizes_pt: font_sizes.into_iter().map(|t| t as f64 / 10.0).collect(),
         overlap_count: overlap_pairs.len(),
         clipped_count: clipped_nodes.len(),
-        counts_by_severity: counts_by_severity(diagnostics),
+        counts_by_severity: counts_by_severity(&on_nodes),
+        document_counts_by_severity: (!of_document.is_empty()).then(|| counts_by_severity(&of_document)),
     }
 }
 
-/// Computes quantitative layout/visual metrics for every page of a `RenderScene`, scoping node-targeted diagnostics to
-/// the page that owns each node so multi-page scenes do not multiply defect counts by the page count.
+/// `diagnostics` without the repeats: a finding with the code, node and message of an earlier one. The render and the validation
+/// of a revision report the same finding twice.
+pub fn dedup_diagnostics(diagnostics: impl IntoIterator<Item = Diagnostic>) -> Vec<Diagnostic> {
+    let mut seen = BTreeSet::new();
+    diagnostics.into_iter().filter(|d| seen.insert((d.code.clone(), d.node_id.clone(), d.message.clone()))).collect()
+}
+
+/// The ids a laid-out page draws or maps: its own, and its nodes'. A node that draws nothing itself (a group) is not among them.
+pub fn drawn_ids(page: &RenderPage) -> BTreeSet<&str> {
+    let drawn = page.primitives.iter().map(|primitive| match primitive {
+        Primitive::Shape { node_id, .. }
+        | Primitive::Text { node_id, .. }
+        | Primitive::Image { node_id, .. }
+        | Primitive::Line { node_id, .. }
+        | Primitive::Path { node_id, .. } => node_id.as_str(),
+    });
+    std::iter::once(page.id.as_str()).chain(drawn).chain(page.source_map.iter().map(|region| region.node_id.as_str())).collect()
+}
+
+/// Computes quantitative layout/visual metrics for every page of a `RenderScene` from its own findings and `diagnostics`, each
+/// finding once. A finding on a node counts on the page that draws the node. One on a node that no page draws counts on the
+/// first page of a whole-document scene. A one-page scene cut from a longer document counts every finding given, so the caller
+/// passes only that page's.
 pub fn scene_metrics(scene: &RenderScene, diagnostics: &[Diagnostic]) -> Vec<PageQualityMetrics> {
-    let mut combined = scene.diagnostics.clone();
-    combined.extend_from_slice(diagnostics);
+    let combined = dedup_diagnostics(scene.diagnostics.iter().chain(diagnostics).cloned());
     if scene.pages.len() <= 1 {
         return scene.pages.iter().map(|page| page_metrics_from_render(page, &combined)).collect();
     }
-    let page_nodes: Vec<BTreeSet<&str>> = scene
-        .pages
-        .iter()
-        .map(|page| {
-            let mut ids: BTreeSet<&str> = page.source_map.iter().map(|m| m.node_id.as_str()).collect();
-            for p in &page.primitives {
-                let id = match p {
-                    Primitive::Shape { node_id, .. }
-                    | Primitive::Text { node_id, .. }
-                    | Primitive::Image { node_id, .. }
-                    | Primitive::Line { node_id, .. }
-                    | Primitive::Path { node_id, .. } => node_id.as_str(),
-                };
-                ids.insert(id);
-            }
-            ids.insert(page.id.as_str());
-            ids
-        })
-        .collect();
+    let page_nodes: Vec<BTreeSet<&str>> = scene.pages.iter().map(drawn_ids).collect();
     scene
         .pages
         .iter()
@@ -2893,8 +3111,16 @@ pub fn scene_metrics(scene: &RenderScene, diagnostics: &[Diagnostic]) -> Vec<Pag
 pub fn figure_quality_warnings(doc: &FigureDocument, _scene: Option<&RenderScene>) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let paper = (255.0, 255.0, 255.0);
+    if doc.panels.is_empty() {
+        out.push(warning(PAGE_EMPTY, "figure", "Figure has no panels".into()));
+    }
+    out.extend(placeholder_warning("caption", &doc.caption));
     for panel in &doc.panels {
+        out.extend(placeholder_warning(&panel.id, &panel.label));
         if let PanelBody::Plot(plot) = &panel.body {
+            for axis in [&plot.x_axis, &plot.y_axis] {
+                out.extend(placeholder_warning(&panel.id, &axis.label));
+            }
             // Check panel text colour contrast on white paper ground.
             if let Some((tr, tg, tb, ta)) = rgba(&panel.style.color) {
                 let fg = composite_over((f64::from(tr), f64::from(tg), f64::from(tb)), f64::from(ta) / 255.0, paper);
@@ -2941,7 +3167,15 @@ pub fn figure_quality_warnings(doc: &FigureDocument, _scene: Option<&RenderScene
             }
         }
         if let PanelBody::Diagram(diagram) = &panel.body {
+            if diagram.nodes.iter().all(|n| n.ext.hidden == Some(true) || n.style.opacity_milli == Some(0) || (n.kind == NodeKind::Text && n.text.trim().is_empty())) {
+                out.push(warning(PAGE_EMPTY, &panel.id, format!("Diagram panel {} has no visible content", panel.id)));
+            }
+            for edge in &diagram.edges {
+                out.extend(placeholder_warning(&edge.id, &edge.label));
+            }
             for dnode in &diagram.nodes {
+                if dnode.ext.hidden == Some(true) || dnode.style.opacity_milli == Some(0) { continue; }
+                out.extend(placeholder_warning(&dnode.id, &dnode.text));
                 if !dnode.text.trim().is_empty() {
                     // Alpha-composite diagram node fill over white paper so 8-digit transparent fills
                     // (`#00000000`, `#FFFFFF00`, `"transparent"`) resolve to `#FFFFFF` instead of black.
@@ -2971,7 +3205,11 @@ pub fn figure_quality_warnings(doc: &FigureDocument, _scene: Option<&RenderScene
         }
     }
     if let Some(legend) = &doc.common_legend {
+        if let Some(title) = &legend.title {
+            out.extend(placeholder_warning("common-legend", title));
+        }
         for item in &legend.items {
+            out.extend(placeholder_warning("common-legend", &item.label));
             if !item.color.eq_ignore_ascii_case("#F0E442") {
                 if let Some((r, g, b, a)) = rgba(&item.color) {
                     let swatch = composite_over((f64::from(r), f64::from(g), f64::from(b)), f64::from(a) / 255.0, paper);
@@ -3176,300 +3414,6 @@ pub fn flow_quality_warnings_with_headings(doc: &FlowDocument, style_heading_lev
     out
 }
 
-fn strip_delimited(input: &str, open: &str, close: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut pos = 0;
-    while let Some(rel) = input[pos..].find(open) {
-        let start = pos + rel;
-        out.push_str(&input[pos..start]);
-        let body = start + open.len();
-        if let Some(end_rel) = input[body..].find(close) {
-            pos = body + end_rel + close.len();
-        } else {
-            pos = input.len();
-            break;
-        }
-    }
-    out.push_str(&input[pos..]);
-    out
-}
-
-fn strip_html_block(html: &str, tag: &str) -> String {
-    let lower = html.to_ascii_lowercase();
-    let open = format!("<{tag}");
-    let close = format!("</{tag}>");
-    let mut out = String::with_capacity(html.len());
-    let mut pos = 0;
-    while let Some(rel) = lower[pos..].find(&open) {
-        let start = pos + rel;
-        out.push_str(&html[pos..start]);
-        if let Some(end_rel) = lower[start..].find(&close) {
-            pos = start + end_rel + close.len();
-        } else {
-            pos = html.len();
-            break;
-        }
-    }
-    out.push_str(&html[pos..]);
-    out
-}
-
-fn extract_visible_html_text(html: &str) -> String {
-    let no_comments = strip_delimited(html, "<!--", "-->");
-    let no_script = strip_html_block(&no_comments, "script");
-    let no_style = strip_html_block(&no_script, "style");
-    let mut text = String::new();
-    let mut in_tag = false;
-    for c in no_style.chars() {
-        match c {
-            '<' => {
-                in_tag = true;
-                text.push(' ');
-            }
-            '>' => in_tag = false,
-            _ if !in_tag => text.push(c),
-            _ => {}
-        }
-    }
-    text
-}
-
-fn extract_css_blocks(content: &str, is_html: bool) -> Vec<String> {
-    let mut blocks = Vec::new();
-    if !is_html {
-        blocks.push(strip_delimited(content, "/*", "*/"));
-        return blocks;
-    }
-    let clean_html = strip_html_block(&strip_delimited(content, "<!--", "-->"), "script");
-    let lower = clean_html.to_ascii_lowercase();
-    let mut pos = 0;
-    while let Some(rel) = lower[pos..].find("<style") {
-        let start = pos + rel;
-        let Some(gt) = lower[start..].find('>') else { break };
-        let body_start = start + gt + 1;
-        if let Some(end_rel) = lower[body_start..].find("</style>") {
-            blocks.push(strip_delimited(&clean_html[body_start..body_start + end_rel], "/*", "*/"));
-            pos = body_start + end_rel + 8;
-        } else {
-            break;
-        }
-    }
-    // Also extract inline style="..." attributes as synthetic declaration blocks.
-    let mut s_pos = 0;
-    while let Some(rel) = lower[s_pos..].find("style=\"") {
-        let val_start = s_pos + rel + 7;
-        if let Some(end_rel) = clean_html[val_start..].find('"') {
-            let body = strip_delimited(&clean_html[val_start..val_start + end_rel], "/*", "*/");
-            blocks.push(format!("inline {{ {body} }}"));
-            s_pos = val_start + end_rel + 1;
-        } else {
-            break;
-        }
-    }
-    blocks
-}
-
-/// Brace-depth-aware lightweight CSS rule splitter returning `(selector, own_declarations)` pairs
-/// so `@media { ... }` wrappers and nested CSS rules (`.card { .child { ... } }`) do not cross-pollute.
-fn parse_css_rules(css: &str) -> Vec<(String, String)> {
-    let mut rules = Vec::new();
-    let mut stack: Vec<(String, String)> = Vec::new();
-    let mut buf = String::new();
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
-    for c in css.chars() {
-        if let Some(q) = in_quote {
-            buf.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == q {
-                in_quote = None;
-            }
-            continue;
-        }
-        match c {
-            '"' | '\'' => {
-                in_quote = Some(c);
-                buf.push(c);
-            }
-            '{' => {
-                // In nested CSS, declarations before the child selector end at the last `;`.
-                if let Some((_, parent_decls)) = stack.last_mut() {
-                    if let Some(semi) = buf.rfind(';') {
-                        parent_decls.push_str(&buf[..=semi]);
-                        let sel = buf[semi + 1..].trim().to_owned();
-                        buf.clear();
-                        stack.push((sel, String::new()));
-                        continue;
-                    }
-                }
-                let sel = buf.trim().to_owned();
-                buf.clear();
-                stack.push((sel, String::new()));
-            }
-            '}' => {
-                if let Some((sel, mut decls)) = stack.pop() {
-                    decls.push_str(&buf);
-                    buf.clear();
-                    if !sel.starts_with('@') && !decls.trim().is_empty() {
-                        rules.push((sel, decls));
-                    }
-                } else {
-                    buf.clear();
-                }
-            }
-            _ => buf.push(c),
-        }
-    }
-    rules
-}
-
-fn css_selector_is_root(selector: &str) -> bool {
-    selector.split(',').all(|part| {
-        let s = part.trim().to_ascii_lowercase();
-        s == "html" || s == ":root"
-    })
-}
-
-fn css_selector_is_disabled(selector: &str) -> bool {
-    let lower = selector.to_ascii_lowercase();
-    lower.contains(":disabled") || lower.contains("[disabled")
-}
-
-fn css_value_is_dynamic_or_composite(val: &str) -> bool {
-    let lower = val.to_ascii_lowercase();
-    lower.contains("gradient(") || lower.contains("url(") || lower.contains("var(")
-}
-
-fn parse_hex_token(val: &str) -> Option<String> {
-    if css_value_is_dynamic_or_composite(val) {
-        return None;
-    }
-    // An opaque colour only (any hex form, white or black): a translucent one has no contrast of its own to judge.
-    val.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '!'))
-        .find_map(|tok| {
-            let t = tok.trim();
-            let colour = if t.starts_with('#') {
-                designllm_contracts::color::parse_hex(t)
-            } else {
-                designllm_contracts::color::named(t).filter(|_| t.eq_ignore_ascii_case("white") || t.eq_ignore_ascii_case("black"))
-            };
-            colour.filter(|c| c.a == 255).map(designllm_contracts::color::Rgba::to_hex)
-        })
-}
-
-fn parse_css_font_size_px(val: &str) -> Option<f64> {
-    let token = val.split_whitespace().next()?.trim_end_matches(';');
-    if let Some(n) = token.strip_suffix("px") {
-        return n.parse::<f64>().ok();
-    }
-    if let Some(n) = token.strip_suffix("pt") {
-        return n.parse::<f64>().ok().map(|pt| pt * (96.0 / 72.0));
-    }
-    if let Some(n) = token.strip_suffix("rem") {
-        return n.parse::<f64>().ok().map(|rem| rem * 16.0);
-    }
-    None
-}
-
-/// Static design-quality diagnostics for a `WebDocument` (HTML + CSS):
-/// - `TEXT_PLACEHOLDER`: placeholder copy in visible HTML text (HTML comments/scripts stripped).
-/// - `TEXT_TINY`: CSS `font-size` below 11 px (excludes `html`/`:root` rem-reset rules).
-/// - `CONTRAST_LOW`: CSS rule / inline style declaring solid foreground and background colours below WCAG minimums
-///   (excludes `gradient()`/`url()`/`var()` and `:disabled` selectors).
-/// All static web checks are capped at `QualitySeverity::Warning` (never `Error`).
-pub fn web_quality_warnings(doc: &WebDocument) -> Vec<Diagnostic> {
-    let mut out = Vec::new();
-    for (path, file) in &doc.files {
-        let lower_path = path.to_ascii_lowercase();
-        let is_html = lower_path.ends_with(".html") || lower_path.ends_with(".htm");
-        let is_css = lower_path.ends_with(".css");
-        if !is_html && !is_css {
-            continue;
-        }
-        if is_html {
-            let visible = extract_visible_html_text(&file.content);
-            if placeholder(&visible) {
-                out.push(warning_with_severity(
-                    TEXT_PLACEHOLDER,
-                    path,
-                    format!("HTML file {path} contains placeholder copy"),
-                    QualitySeverity::Warning,
-                ));
-            }
-        }
-        let mut reported_tiny = false;
-        let mut reported_contrast = false;
-        for css in extract_css_blocks(&file.content, is_html) {
-            for (selector, decls) in parse_css_rules(&css) {
-                let is_root = css_selector_is_root(&selector);
-                let is_disabled = css_selector_is_disabled(&selector);
-                let mut fg: Option<String> = None;
-                let mut bg: Option<String> = None;
-                let mut bg_dynamic = false;
-                let mut font_px: Option<f64> = None;
-                for decl in decls.split(';') {
-                    let Some((prop, val)) = decl.split_once(':') else { continue };
-                    let prop = prop.trim().to_ascii_lowercase();
-                    let val = val.trim();
-                    match prop.as_str() {
-                        "color" => fg = parse_hex_token(val),
-                        "background" | "background-color" => {
-                            if css_value_is_dynamic_or_composite(val) {
-                                bg_dynamic = true;
-                                bg = None;
-                            } else if let Some(hex) = parse_hex_token(val) {
-                                bg_dynamic = false;
-                                bg = Some(hex);
-                            }
-                        }
-                        "font-size" => {
-                            if let Some(px) = parse_css_font_size_px(val) {
-                                font_px = Some(px);
-                                if !is_root && px > 0.0 && px < 11.0 && !reported_tiny {
-                                    reported_tiny = true;
-                                    out.push(
-                                        warning_with_severity(
-                                            TEXT_TINY,
-                                            path,
-                                            format!("{path} sets font-size to {px:.1} px, below the 11 px readability minimum"),
-                                            QualitySeverity::Warning,
-                                        )
-                                        .with_param("size_px", (px * 10.0).round() / 10.0)
-                                        .with_param("min_px", 11),
-                                    );
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !reported_contrast && !is_disabled && !bg_dynamic {
-                    if let (Some(fg_hex), Some(bg_hex)) = (fg, bg) {
-                        let min_req = if font_px.is_some_and(|px| px >= 24.0) { CONTRAST_LARGE_MIN } else { CONTRAST_BODY_MIN };
-                        if let Some(ratio) = contrast_ratio(&fg_hex, &bg_hex).filter(|&r| r < min_req) {
-                            reported_contrast = true;
-                            out.push(
-                                warning_with_severity(
-                                    CONTRAST_LOW,
-                                    path,
-                                    format!("{path} pairs {fg_hex} on {bg_hex} ({ratio:.2}:1), below {min_req:.1}:1"),
-                                    QualitySeverity::Warning,
-                                )
-                                .with_param("ratio", (ratio * 10.0).round() / 10.0)
-                                .with_param("min", min_req),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3666,6 +3610,27 @@ mod tests {
     }
 
     #[test]
+    fn slide_example_fields_are_blocking_even_inside_a_line() {
+        for field in [
+            "<presenter>", "<team>", "<date>", "<venue>", "<the user's churn report>", "<contact>",
+            "<발표자>", "<팀>", "<날짜>", "<장소>", "<출처>", "<연락처>",
+            "<presenter>, <team>", "<date> · <venue>", "Source: <the user's churn report>",
+        ] {
+            let deck = pages(vec![text("byline", &format!("Info · {field}."), 12, "left")]);
+            let found = deck_quality_warnings(&deck);
+            let fields: Vec<_> = found.iter().filter(|d| d.code == TEXT_PLACEHOLDER).collect();
+            assert_eq!(fields.len(), 1, "{field}");
+            assert_eq!(severity_of(fields[0]), QualitySeverity::Error);
+        }
+        for filled in [
+            "x < 5", "a < b > c", "< 10%", "0 < p < 0.05", "<update>", "<teamwork>",
+            "Kim, Research team", "2026-12-26 · 서울", "Source: churn report", "연락처 · kim@example.org",
+        ] {
+            assert!(!placeholder(filled), "{filled}");
+        }
+    }
+
+    #[test]
     fn korean_placeholder_requires_a_word_boundary_or_known_particle() {
         for copy in ["홍길동", "홍길동은 발표자", "홍길동의 소개", "홍길동에게는", "홍길동님", "홍길동씨가", "홍길동께서", "OO회사에서도", "OO회사의 제품", "(홍길동)"] {
             assert!(placeholder(copy), "{copy}");
@@ -3806,7 +3771,8 @@ mod tests {
         inner.children = vec![text("placeholder", "홍길동", 12, "left"), text("closing", "감사합니다", 12, "left")];
         group.children.push(inner);
         group.ext.hidden = Some(true);
-        assert!(deck_quality_warnings(&pages(vec![group.clone()])).is_empty());
+        let nothing_seen: Vec<String> = deck_quality_warnings(&pages(vec![group.clone()])).into_iter().map(|d| d.code).collect();
+        assert_eq!(nothing_seen, [PAGE_EMPTY]);
         group.ext.hidden = Some(false);
         let found = deck_quality_warnings(&pages(vec![group.clone()]));
         assert!(found.iter().any(|d| d.code == TEXT_PLACEHOLDER && d.node_id.as_deref() == Some("placeholder")));
@@ -3818,7 +3784,8 @@ mod tests {
     fn fully_transparent_groups_exclude_descendants_from_slide_checks() {
         let mut group = node("group", NodeKind::Group, "", Style { opacity_milli: Some(0), ..Style::default() });
         group.children = vec![text("placeholder", "홍길동", 12, "left"), text("closing", "감사합니다", 12, "left")];
-        assert!(deck_quality_warnings(&pages(vec![group.clone()])).is_empty());
+        let nothing_seen: Vec<String> = deck_quality_warnings(&pages(vec![group.clone()])).into_iter().map(|d| d.code).collect();
+        assert_eq!(nothing_seen, [PAGE_EMPTY]);
         group.style.opacity_milli = Some(1000);
         assert!(deck_quality_warnings(&pages(vec![group])).iter().any(|d| d.code == TEXT_PLACEHOLDER));
     }
@@ -3908,7 +3875,7 @@ mod tests {
         let mut frames = BTreeMap::new();
         let big = node("bg", NodeKind::Rectangle, "", purple("#7C3AED", "#4338CA"));
         frames.insert("bg".to_string(), rect(0, 0, 1920, 1080));
-        assert_eq!(codes(&pages(vec![big]), &frames), [FILL_STOCK_GRADIENT]);
+        assert_eq!(codes(&pages(vec![big]), &frames), [FILL_STOCK_GRADIENT, PAGE_EMPTY]);
 
         let small = node("chip", NodeKind::Rectangle, "", purple("#7C3AED", "#4338CA"));
         frames.insert("chip".to_string(), rect(0, 0, 300, 200));
@@ -3916,22 +3883,22 @@ mod tests {
 
         let blue = node("bg", NodeKind::Rectangle, "", purple("#2563EB", "#1E3A8A"));
         frames.insert("bg".to_string(), rect(0, 0, 1920, 1080));
-        assert!(codes(&pages(vec![blue]), &frames).is_empty(), "blue stops are not purple");
+        assert_eq!(codes(&pages(vec![blue]), &frames), [PAGE_EMPTY], "blue stops are not purple");
 
         let grey = node("bg", NodeKind::Rectangle, "", purple("#6B6B80", "#707070"));
-        assert!(codes(&pages(vec![grey]), &frames).is_empty(), "greys have no purple hue");
+        assert_eq!(codes(&pages(vec![grey]), &frames), [PAGE_EMPTY], "greys have no purple hue");
     }
 
     #[test]
     fn gradient_requires_visible_purple_stops_after_node_opacity() {
         let frames = BTreeMap::from([("bg".to_owned(), rect(0, 0, 1920, 1080))]);
         for style in [purple("#8000FF00", "#4000FF00"), Style { opacity_milli: Some(0), ..purple("#7C3AED", "#4338CA") }, Style { opacity_milli: Some(1), ..purple("#8000FF01", "#4000FF01") }] {
-            assert!(codes(&pages(vec![node("bg", NodeKind::Rectangle, "", style)]), &frames).is_empty());
+            assert_eq!(codes(&pages(vec![node("bg", NodeKind::Rectangle, "", style)]), &frames), [PAGE_EMPTY]);
         }
         for style in [purple("#8000FF80", "#4000FF00"), Style { opacity_milli: Some(500), ..purple("#7C3AED", "#4338CA") }] {
-            assert_eq!(codes(&pages(vec![node("bg", NodeKind::Rectangle, "", style)]), &frames), [FILL_STOCK_GRADIENT]);
+            assert_eq!(codes(&pages(vec![node("bg", NodeKind::Rectangle, "", style)]), &frames), [FILL_STOCK_GRADIENT, PAGE_EMPTY]);
         }
-        assert!(codes(&pages(vec![node("bg", NodeKind::Rectangle, "", purple("#00FF0000", "#4338CA"))]), &frames).is_empty());
+        assert_eq!(codes(&pages(vec![node("bg", NodeKind::Rectangle, "", purple("#00FF0000", "#4338CA"))]), &frames), [PAGE_EMPTY]);
     }
 
     #[test]
@@ -4078,7 +4045,7 @@ mod tests {
         }).collect();
         assert!(codes_with_taste(&pages(cards.clone()), &frames).is_empty());
         for card in &mut cards { card.style.shadows[0].color = "#000000".into(); card.style.opacity_milli = Some(0); }
-        assert!(codes_with_taste(&pages(cards.clone()), &frames).is_empty());
+        assert_eq!(codes_with_taste(&pages(cards.clone()), &frames), [PAGE_EMPTY]);
         for card in &mut cards { card.style.opacity_milli = Some(1000); }
         assert_eq!(codes_with_taste(&pages(cards), &frames), [LAYOUT_REPEATED_CARDS]);
     }
@@ -4581,6 +4548,20 @@ mod tests {
     }
 
     #[test]
+    fn opposing_labels_share_a_frame_without_sharing_ink() {
+        let frame = rect(100, 100, 300, 40);
+        let frames = BTreeMap::from([("a".into(), frame), ("b".into(), frame)]);
+        for (align, overlap) in [("left", true), ("right", false)] {
+            let mut labels = vec![text("a", "Left", 14, "left"), text("b", "Right", 14, align)];
+            for label in &mut labels { label.bounds = frame; label.style.fill = "none".into(); }
+            let p = pages(labels);
+            for found in [design_quality_warnings(&p, &frames), deck_quality_warnings(&p)] {
+                assert_eq!(found.iter().any(|d| d.code == NODE_OVERLAP_TEXT), overlap, "{found:?}");
+            }
+        }
+    }
+
+    #[test]
     fn padding_cramped_and_edge_flush_flag_tight_spacing() {
         let card = node("card", NodeKind::Rectangle, "", Style { fill: "#F2F2F2".into(), stroke: "#D4D4D4".into(), stroke_width: px(1), ..Style::default() });
         let inner = text("inner", "Card copy", 14, "left");
@@ -4742,6 +4723,34 @@ mod tests {
         assert_eq!(m.overlap_count, 0);
         assert_eq!(m.clipped_count, 0);
         assert_eq!(m.counts_by_severity, SeverityCounts { error: 1, warning: 1, advisory: 0 });
+        let mut page = scene.pages[0].clone();
+        for (x, count) in [(250, 0), (50, 1)] {
+            if let Primitive::Text { bounds, origin, .. } = &mut page.primitives[2] {
+                *bounds = rect(50, 50, 400, 40);
+                origin.x = px(x);
+            }
+            assert_eq!(page_metrics_from_render(&page, &[]).overlap_count, count);
+        }
+    }
+
+    #[test]
+    fn blank_figures_empty_panels_and_editable_labels() {
+        use designllm_contracts::{Diagram, FigurePanel};
+        let mut doc = FigureDocument::new(Size { width: px(400), height: px(300) });
+        assert_eq!(figure_quality_warnings(&doc, None)[0].code, PAGE_EMPTY);
+        doc.panels.push(FigurePanel {
+            id: "p".into(), label: "A".into(), bounds: rect(0,0,400,300), style: Style::default(),
+            body: PanelBody::Diagram(Diagram { nodes: vec![], edges: vec![], evidence_ids: BTreeMap::new(), node_origins: BTreeMap::new() }),
+        });
+        assert_eq!(figure_quality_warnings(&doc, None)[0].code, PAGE_EMPTY);
+        let PanelBody::Diagram(diagram) = &mut doc.panels[0].body else { unreachable!() };
+        let mut label = text("label", "Lorem ipsum", 12, "left");
+        label.kind = NodeKind::Rectangle;
+        label.bounds = rect(20, 20, 180, 50);
+        diagram.nodes.push(label);
+        let found = figure_quality_warnings(&doc, None);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].code.as_str(), found[0].node_id.as_deref(), severity_of(&found[0])), (TEXT_PLACEHOLDER, Some("label"), QualitySeverity::Error));
     }
 
     #[test]
@@ -4897,40 +4906,6 @@ mod tests {
         assert!(diags.iter().any(|d| d.code == DOC_EXCESS_EMPTY_PARAGRAPHS && d.node_id.as_deref() == Some("e1")));
         assert!(diags.iter().any(|d| d.code == DOC_TABLE_CELL_CROWDED && d.node_id.as_deref() == Some("cell1")));
         assert!(!diags.iter().any(|d| d.code == DOC_TABLE_CELL_CROWDED && d.node_id.as_deref() == Some("w1")), "row_span must preserve column 1 width for w1");
-    }
-
-    #[test]
-    fn web_quality_warnings_handle_comments_nesting_gradients_disabled_and_cap_severity() {
-        use designllm_contracts::WebFile;
-        // Clean modern HTML/CSS with comments, rem root reset, gradients, CSS vars, :disabled, and @media nesting must produce 0 warnings.
-        let clean_html = r#"<!doctype html><html><head><style>
-            /* color: #eee; background: #fff; font-size: 6px; */
-            html { font-size: 10px; }
-            :root { font-size: 0.625rem; }
-            .hero { color: #ffffff; background: linear-gradient(180deg, #111111, #333333); }
-            .btn:disabled { color: #cccccc; background-color: #ffffff; }
-            .themed { color: var(--fg); background: var(--bg); }
-            @media (min-width: 768px) {
-                .card { background-color: #ffffff; .badge { color: #ffffff; background-color: #111111; } }
-            }
-        </style></head><body><!-- Lorem ipsum > John Doe --><script>const s = "Lorem ipsum style=\"color:#eee;background:#fff\"";</script><p>Real content</p></body></html>"#;
-        let clean_doc = WebDocument {
-            entry: "index.html".into(),
-            files: BTreeMap::from([("index.html".into(), WebFile { content: clean_html.into(), sha256: "a".repeat(64) })]),
-        };
-        assert!(web_quality_warnings(&clean_doc).is_empty(), "clean modern HTML/CSS should have 0 warnings: {:?}", web_quality_warnings(&clean_doc));
-
-        // Actual defects are reported, and all static web warnings are capped at Warning (never Error).
-        let bad_html = "<!doctype html><html><head><style>.muted { color: #ccc; background-color: #ffffff; font-size: 9px; }</style></head><body><p>Lorem ipsum dolor sit amet</p></body></html>";
-        let bad_doc = WebDocument {
-            entry: "index.html".into(),
-            files: BTreeMap::from([("index.html".into(), WebFile { content: bad_html.into(), sha256: "b".repeat(64) })]),
-        };
-        let diags = web_quality_warnings(&bad_doc);
-        assert!(diags.iter().any(|d| d.code == TEXT_PLACEHOLDER));
-        assert!(diags.iter().any(|d| d.code == TEXT_TINY));
-        assert!(diags.iter().any(|d| d.code == CONTRAST_LOW));
-        assert!(diags.iter().all(|d| severity_of(d) != QualitySeverity::Error), "static web checks must never emit Error: {diags:?}");
     }
 
     #[test]
@@ -5139,5 +5114,146 @@ mod tests {
         assert_eq!(metrics.len(), 2);
         assert_eq!(metrics[0].clipped_count, 1, "page 0 owns p1_txt");
         assert_eq!(metrics[1].clipped_count, 0, "page 1 must not inherit page 0's diagnostic");
+    }
+    #[test]
+    fn scene_metrics_count_a_repeated_finding_once_and_keep_document_findings_apart() {
+        let page = |index: u32, id: &str| RenderPage {
+            id: format!("page{index}"),
+            page_index: index,
+            size: Size { width: px(800), height: px(600) },
+            primitives: vec![Primitive::Shape { node_id: id.into(), bounds: rect(10, 10, 50, 50), shape: "rect".into(), style: Style::default() }],
+            source_map: vec![],
+            node_transforms: vec![],
+            node_clips: vec![],
+        };
+        let mut of_document = warning(LAYOUT_ALL_CENTERED, "x", "document finding".into());
+        of_document.node_id = None;
+        let tiny = warning(TEXT_TINY, "b", "tiny".into());
+        let scene = RenderScene {
+            pages: vec![page(0, "a"), page(1, "b")],
+            font_fingerprint: String::new(),
+            diagnostics: vec![tiny.clone(), of_document.clone()],
+            metadata: BTreeMap::new(),
+            links: vec![],
+        };
+        let metrics = scene_metrics(&scene, &[tiny.clone(), warning(TEXT_TINY, "b", "another".into()), of_document]);
+        let one = |warning| SeverityCounts { error: 0, warning, advisory: 0 };
+        assert_eq!((metrics[0].counts_by_severity, metrics[0].document_counts_by_severity), (one(0), Some(one(1))));
+        assert_eq!((metrics[1].counts_by_severity, metrics[1].document_counts_by_severity), (one(2), None));
+        assert_eq!(dedup_diagnostics([tiny.clone(), tiny]).len(), 1);
+    }
+
+    #[test]
+    fn a_page_without_visible_content_is_reported_unless_it_is_a_component() {
+        let empty = |nodes: Vec<Node>, frames: &BTreeMap<String, Rect>| codes(&pages(nodes), frames).contains(&PAGE_EMPTY.to_owned());
+        let filled = |id: &str| node(id, NodeKind::Rectangle, "", Style { fill: "#1C1C1C".into(), stroke_width: 0, ..Style::default() });
+        let frames = BTreeMap::from([("bg".into(), rect(0, 0, 1920, 1080)), ("a".into(), rect(100, 100, 400, 200))]);
+
+        assert!(empty(vec![], &frames));
+        assert!(empty(vec![filled("bg")], &frames), "a page-sized shape is the background");
+        assert!(empty(vec![text("a", "  ", 20, "left")], &frames), "an empty text box shows nothing");
+        let mut hidden = text("a", "Hidden", 20, "left");
+        hidden.ext.hidden = Some(true);
+        assert!(empty(vec![hidden], &frames));
+        assert!(empty(vec![node("a", NodeKind::Rectangle, "", Style { fill: "none".into(), stroke_width: 0, ..Style::default() })], &frames));
+
+        assert!(!empty(vec![text("a", "Launch", 20, "left")], &frames));
+        assert!(!empty(vec![filled("bg"), filled("a")], &frames));
+        for kind in [NodeKind::Image, NodeKind::Path, NodeKind::Line] {
+            assert!(!empty(vec![node("a", kind, "", Style::default())], &frames), "{kind:?}");
+        }
+
+        let found = design_quality_warnings(&pages(vec![]), &frames);
+        assert_eq!((found[0].code.as_str(), found[0].node_id.as_deref(), severity_of(&found[0])), (PAGE_EMPTY, Some("page"), QualitySeverity::Warning));
+        assert!(deck_quality_warnings(&pages(vec![])).iter().any(|d| d.code == PAGE_EMPTY), "a slide is checked too");
+
+        // A group shows what is in it, and rows and cells show on whichever node holds the table.
+        let group = |children: Vec<Node>| Node { children, ..node("g", NodeKind::Group, "", Style::default()) };
+        assert!(empty(vec![group(vec![])], &frames), "a group without children draws nothing");
+        assert!(empty(vec![group(vec![text("a", " ", 20, "left")])], &frames));
+        assert!(!empty(vec![group(vec![group(vec![text("a", "Launch", 20, "left")])])], &frames));
+        assert!(!empty(vec![group(vec![node("a", NodeKind::Image, "", Style::default())])], &frames));
+        for kind in [NodeKind::Group, NodeKind::Rectangle, NodeKind::Text] {
+            let mut table = node("a", kind, "", Style { fill: "none".into(), stroke_width: 0, ..Style::default() });
+            table.ext.table = Some(designllm_contracts::CanvasTable { rows: vec![], header_row_id: None, column_widths: None, cell_spans: BTreeMap::new() });
+            assert!(!empty(vec![table], &frames), "{kind:?} with a table");
+        }
+
+        // A deck names the slides whose file holds a chart, table or group that is no node; only their PAGE_EMPTY goes.
+        let slides = || [pages(vec![]), vec![Page { id: "other".into(), ..pages(vec![]).remove(0) }]].concat();
+        let reported = |kept: &[&str]| -> Vec<String> {
+            let kept = kept.iter().map(|id| id.to_string()).collect();
+            deck_quality_warnings_with_kept_objects(&slides(), &BTreeMap::new(), &kept).into_iter().filter(|d| d.code == PAGE_EMPTY).filter_map(|d| d.node_id).collect()
+        };
+        assert_eq!(reported(&[]), ["page", "other"]);
+        assert_eq!(reported(&["page"]), ["other"]);
+
+        let mut component = pages(vec![]);
+        component[0].role = Some(designllm_contracts::PageRole::Component);
+        assert!(design_quality_warnings(&component, &frames).is_empty());
+    }
+
+    #[test]
+    fn prompt_text_of_an_empty_field_is_a_placeholder_as_a_whole_line() {
+        for copy in [
+            "제목을 입력하세요", "제목을 입력하세요.", "내용을 입력하세요", "여기에 입력", "[여기에 입력]", "Click to add title", "CLICK TO ADD TITLE", "Add subtitle",
+            "Untitled", "Quarterly review\nClick to add subtitle",
+        ] {
+            assert!(placeholder(copy), "{copy}");
+        }
+        for copy in ["Untitled is a film", "제목을 입력하세요 버튼을 누릅니다", "여기에 입력한 값은 저장됩니다", "Add subtitles to a video", "입력", "제목"] {
+            assert!(!placeholder(copy), "{copy}");
+        }
+    }
+
+    #[test]
+    fn a_line_through_a_text_is_an_overlap_and_a_touching_connector_is_not() {
+        let stroked = |id: &str| node(id, NodeKind::Line, "", Style { stroke: "#1C1C1C".into(), stroke_width: px(2), fill: "none".into(), ..Style::default() });
+        let mut label = text("label", "Feature encoder", 20, "left");
+        label.style.fill = "none".into();
+        // The text is at (100, 100), 20 pt (27 px) high letters in a 40 px box.
+        let through = |line: Rect, nodes: Vec<Node>| {
+            let frames = BTreeMap::from([("label".into(), rect(100, 100, 300, 40)), ("line".into(), line), ("block".into(), rect(80, 80, 340, 80))]);
+            design_quality_warnings(&pages(nodes), &frames).into_iter().find(|d| d.code == NODE_OVERLAP_TEXT)
+        };
+        let pair = || vec![label.clone(), stroked("line")];
+
+        for (what, line) in [
+            ("a vertical connector", rect(160, 40, 0, 200)),
+            ("a horizontal line through the letters", rect(60, 115, 400, 0)),
+            ("a diagonal", rect(120, 60, 100, 120)),
+        ] {
+            let found = through(line, pair()).unwrap_or_else(|| panic!("{what}"));
+            assert_eq!((found.node_id.as_deref(), severity_of(&found)), (Some("label"), QualitySeverity::Warning), "{what}");
+            assert_eq!(found.params["other"], "line");
+            assert!(through(line, vec![stroked("line"), label.clone()]).is_some(), "{what}, below the text");
+        }
+        for (what, line) in [
+            ("a connector that ends at the top edge", rect(160, 40, 0, 62)),
+            ("a connector that starts at the left edge", rect(40, 115, 62, 0)),
+            ("an underline", rect(100, 134, 200, 0)),
+            ("a rule beside the text", rect(390, 40, 0, 200)),
+        ] {
+            assert!(through(line, pair()).is_none(), "{what}");
+        }
+
+        let vertical = rect(160, 40, 0, 200);
+        for kind in [NodeKind::Rectangle, NodeKind::Ellipse] {
+            let mut shape = label.clone();
+            shape.kind = kind;
+            shape.style.fill = "#FFFFFF".into();
+            assert!(through(vertical, vec![shape.clone(), stroked("line")]).is_some());
+            assert!(through(vertical, vec![stroked("line"), shape.clone()]).is_none());
+            shape.style.fill = "none".into();
+            assert!(through(vertical, vec![stroked("line"), shape]).is_some());
+        }
+        let mut unseen = stroked("line");
+        unseen.style.stroke = "none".into();
+        assert!(through(vertical, vec![label.clone(), unseen]).is_none(), "a line without a stroke draws nothing");
+        let block = node("block", NodeKind::Rectangle, "", Style { fill: "#F4F4F2".into(), stroke_width: 0, ..Style::default() });
+        assert!(through(vertical, vec![stroked("line"), block, label.clone()]).is_none(), "the block hides the connector under its label");
+        let mut masked = label.clone();
+        masked.style.fill = "#FFFFFF".into();
+        assert!(through(vertical, vec![stroked("line"), masked]).is_none(), "a label with its own fill masks the line");
     }
 }

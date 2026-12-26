@@ -129,7 +129,7 @@ fn fn_imcot() {
 
     assert_eq!(
         model._get_text("A1"),
-        "0.0049011823943045-0.999266927805902i"
+        "0.00490118239430447-0.999266927805902i"
     );
 }
 
@@ -142,7 +142,7 @@ fn fn_imtan() {
 
     assert_eq!(
         model._get_text("A1"),
-        "0.00490825806749607+1.00070953606723i"
+        "0.00490825806749606+1.00070953606723i"
     );
 }
 
@@ -165,4 +165,28 @@ fn fn_power() {
     assert_eq!(model._get_text("A2"), "-44+117i");
     assert_eq!(model._get_text("A3"), "TRUE");
     assert_eq!(model._get_text("A3"), "TRUE");
+}
+
+#[test]
+fn excel16_complex_values() {
+    let mut model = new_empty_model();
+    for (formula, want) in [
+        (r#"=IMREAL("")"#, "#NUM!"),
+        (r#"=IMABS(TRUE)"#, "#VALUE!"),
+        (r#"=IMSUM("i","+i","-i",1)"#, "1+i"),
+        (r#"=IMPRODUCT("j","-j","3+4j")"#, "3+4j"),
+        (r#"=IMLN("0")"#, "#NUM!"),
+        (r#"=IMCSC("0")"#, "#NUM!"),
+        (r#"=IMDIV("1","j")"#, "-j"),
+        (r#"=IMPOWER("i",2)"#, "-1+1.22514845490862E-16i"),
+        (r#"=COMPLEX(1E300,2.5)"#, "1E+300+2.5i"),
+        (
+            r#"=IMTAN("3+4i")"#,
+            "-0.000187346204629478+0.999355987381473i",
+        ),
+    ] {
+        model._set("A1", formula);
+        model.evaluate();
+        assert_eq!(model._get_text("A1"), want, "{formula}");
+    }
 }

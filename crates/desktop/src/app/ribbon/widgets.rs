@@ -36,16 +36,61 @@ impl RibbonGroup<'_> {
     }
 }
 
-fn button(ui: &mut Ui, icon: &str, label: &str, selected: bool, large: bool) -> Response {
+fn office_hint(ui: &Ui, icon: &str, label: &str) -> (String, String) {
+    use designllm_contracts::ArtifactKind;
+    let kind = ui.data(|d| d.get_temp::<ArtifactKind>(Id::new("ribbon-kind")));
+    let hangul = matches!(kind, Some(ArtifactKind::Hwp | ArtifactKind::Hwpx));
+    let mut text = crate::i18n::tr(label).into_owned();
+    if !hangul && kind != Some(ArtifactKind::Docx) { return (text.clone(), text); }
+    let key = match icon {
+        "bold" => "Ctrl+B", "italic" => "Ctrl+I", "underline" => "Ctrl+U",
+        "text-align-center" => if hangul { "Ctrl+Shift+C" } else { "Ctrl+E" },
+        "text-align-left" => if hangul { "Ctrl+Shift+L" } else { "Ctrl+L" },
+        "text-align-right" => if hangul { "Ctrl+Shift+R" } else { "Ctrl+R" },
+        "text-align-justify" => if hangul { "Ctrl+Shift+M" } else { "Ctrl+J" },
+        "link" => if hangul { "Ctrl+K, H" } else { "Ctrl+K" },
+        _ => match label {
+            "각주" | "Footnote" | "각주 삽입" | "Insert Footnote" => if hangul { "Ctrl+N, N" } else { "Ctrl+Alt+F" },
+            "미주" | "Endnote" | "미주 삽입" | "Insert Endnote" => if hangul { "Ctrl+N, E" } else { "Ctrl+Alt+D" },
+            "페이지 나누기" | "쪽 나누기" | "Page Break" => "Ctrl+Enter",
+            "서식 복사" => "Ctrl+Shift+C",
+            "모양 복사" => "Alt+C",
+            "기호" if hangul => "Ctrl+F10",
+            _ => "",
+        },
+    };
+    if !key.is_empty() { text.push_str("  "); text.push_str(key); }
+    let reason = match label {
+        "셀 병합" | "셀 합치기" | "Merge Cells" => "셀 두 개 이상을 선택하세요",
+        "셀 분할" | "셀 나누기" | "Split Cell" | "Split Cells" => "셀 하나를 선택하세요",
+        "행 높이" | "줄 높이" | "Row Height" => "한 행만 선택하세요",
+        "상호 참조" | "Cross-reference" => "책갈피를 먼저 만드세요",
+        "구역 나누기" => "구역을 나눌 본문 문단에 커서를 놓으세요",
+        _ => "문서에서 적용할 위치를 선택하세요",
+    };
+    let disabled = format!("{text} · {}", crate::i18n::tr(reason));
+    (text, disabled)
+}
+
+fn command_info(response: &Response, label: &str, selected: Option<bool>, hint: &(String, String)) {
+    crate::widgets::control_info(response, label, egui::accesskit::Role::Button, selected);
+    if !response.enabled() && hint.1 != label {
+        crate::widgets::disabled_reason(response, &hint.1);
+    } else if let Some((_, key)) = hint.0.split_once("  ") {
+        response.ctx.accesskit_node_builder(response.id, |node| node.set_keyboard_shortcut(key));
+    }
+}
+
+pub(super) fn button(ui: &mut Ui, icon: &str, label: &str, selected: Option<bool>, large: bool) -> Response {
     let p = theme::ribbon_palette(ui.ctx());
+    let hint = office_hint(ui, icon, label);
     let label = crate::i18n::tr(label);
     let font = theme::font(theme::Type::Body);
-    let width = if large { 76.0 } else {
-        ui.fonts_mut(|f| f.layout_no_wrap(label.to_string(), font.clone(), p.ink).size().x) + 27.0
-    };
+    let measured = ui.painter().layout_no_wrap(label.to_string(), font.clone(), p.ink).size().x;
+    let width = if large { 76.0_f32.max(measured + 10.0) } else { measured + 27.0 };
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, if large { 64.0 } else { 21.0 }), egui::Sense::click());
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, theme::RADIUS_SMALL, if selected { p.accent_soft } else { p.surface_2 });
+    if selected == Some(true) || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, theme::RADIUS_SMALL, if selected == Some(true) { p.accent_soft } else { p.surface_2 });
     }
     let ink = if ui.is_enabled() { p.ink } else { p.ink_3 };
     let icon_size = if large { 24.0 } else { 16.0 };
@@ -53,13 +98,14 @@ fn button(ui: &mut Ui, icon: &str, label: &str, selected: bool, large: bool) -> 
     icons::paint(ui, egui::Rect::from_center_size(center, Vec2::splat(icon_size)), icon, ink);
     let (pos, align) = if large { (egui::pos2(rect.center().x, rect.top() + 31.0), Align2::CENTER_TOP) } else { (egui::pos2(rect.left() + 22.0, rect.center().y), Align2::LEFT_CENTER) };
     ui.painter().text(pos, align, label.as_ref(), font, ink);
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label.as_ref()));
+    command_info(&response, &label, selected, &hint);
     crate::ui_record::note(ui, label.as_ref(), &response);
-    response
+    crate::widgets::focus_ring(ui, &response, &p);
+    response.on_hover_text(hint.0).on_disabled_hover_text(hint.1)
 }
 
-pub fn large_button(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response { button(ui, icon, label, selected, true) }
-pub fn small_button(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response { button(ui, icon, label, selected, false) }
+pub fn large_button(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response { button(ui, icon, label, selected.then_some(true), true) }
+pub fn small_button(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response { button(ui, icon, label, selected.then_some(true), false) }
 
 /// A ribbon tab. The selected one takes the strip colour with square bottom corners, so it joins the strip below.
 pub fn ribbon_tab(ui: &mut Ui, label: &str, on: bool, record: &str) -> Response {
@@ -76,21 +122,25 @@ pub fn ribbon_tab(ui: &mut Ui, label: &str, on: bool, record: &str) -> Response 
         ui.painter().rect_filled(rect, theme::RADIUS_CONTROL, band.hover);
     }
     ui.painter().text(egui::pos2(rect.left() + theme::SIDEBAR_TAB_PADDING_X, rect.center().y), Align2::LEFT_CENTER, &shown, font, ink);
+    crate::widgets::focus_ring(ui, &response, &theme::palette(ui.ctx()));
+    crate::widgets::control_info(&response, &shown, egui::accesskit::Role::Tab, Some(on));
     crate::ui_record::note(ui, record, &response);
     response
 }
 
-pub fn icon_button(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response {
+pub fn icon_button(ui: &mut Ui, icon: &str, label: &str, selected: Option<bool>) -> Response {
     let p = theme::ribbon_palette(ui.ctx());
+    let hint = office_hint(ui, icon, label);
     let label = crate::i18n::tr(label);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, theme::RADIUS_SMALL, if selected { p.accent_soft } else { p.surface_2 });
+    if selected == Some(true) || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, theme::RADIUS_SMALL, if selected == Some(true) { p.accent_soft } else { p.surface_2 });
     }
     icons::paint(ui, egui::Rect::from_center_size(rect.center(), Vec2::splat(16.0)), icon, if ui.is_enabled() { p.ink } else { p.ink_3 });
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label.as_ref()));
+    command_info(&response, &label, selected, &hint);
     crate::ui_record::note(ui, label.as_ref(), &response);
-    response.on_hover_text(label)
+    crate::widgets::focus_ring(ui, &response, &p);
+    response.on_hover_text(hint.0).on_disabled_hover_text(hint.1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,14 +251,41 @@ fn preview_font(ui: &Ui, name: &str) -> FontId {
     theme::display_font(false, 13.0)
 }
 
+fn commit_font_field(ui: &mut Ui, field: &Response, original: String, value: &mut String, valid: bool) -> bool {
+    crate::widgets::disabled_reason(field, &crate::i18n::tr("문서에서 적용할 위치를 선택하세요"));
+    let key = field.id.with("original");
+    if field.gained_focus() { ui.data_mut(|d| d.insert_temp(key, original)); }
+    if !valid && field.has_focus() {
+        ui.colored_label(ui.visuals().error_fg_color, crate::i18n::tr("입력한 값과 필수 항목을 확인하세요"));
+    }
+    if !field.lost_focus() { return false; }
+    let Some(before) = ui.data_mut(|d| d.remove_temp::<String>(key)) else { return false };
+    if !valid || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *value = before;
+        return false;
+    }
+    *value != before
+}
+
 /// Edits the filter in `value`; returns a selected family, or a typed family on Enter.
 pub fn font_family_combo(ui: &mut Ui, value: &mut String) -> Option<String> {
+    font_family_field(ui, value, false).0
+}
+
+/// `font_family_combo`, with the id of its text field. `focus` puts the keyboard in the field.
+pub fn font_family_field(ui: &mut Ui, value: &mut String, focus: bool) -> (Option<String>, egui::Id) {
     let mut result = None;
-    ui.horizontal(|ui| {
+    let field = ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let input = ui.add(egui::TextEdit::singleline(value).desired_width(125.0));
+        let original = value.clone();
+        let input = ui.add(egui::TextEdit::singleline(&mut *value).desired_width(125.0));
+        if focus {
+            input.request_focus();
+            input.scroll_to_me(None);
+        }
         crate::ui_record::note(ui, "글꼴", &input);
-        if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !value.trim().is_empty() { result = Some(value.trim().to_owned()); }
+        crate::widgets::accessible_name(&input, &crate::i18n::tr("글꼴"));
+        if commit_font_field(ui, &input, original, value, !value.trim().is_empty()) { result = Some(value.trim().to_owned()); }
         let arrow = crate::widgets::split_chevron(ui, &theme::ribbon_palette(ui.ctx()), "글꼴");
         let filter_id = arrow.id.with("filter");
         egui::Popup::from_toggle_button_response(&arrow).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
@@ -224,8 +301,9 @@ pub fn font_family_combo(ui: &mut Ui, value: &mut String) -> Option<String> {
                 }
             });
         });
-    });
-    result
+        input.id
+    }).inner;
+    (result, field)
 }
 
 pub const FONT_SIZES: [f32; 17] = [8.0, 9.0, 10.0, 10.5, 11.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 36.0, 48.0, 72.0];
@@ -239,9 +317,12 @@ pub fn font_size_combo(ui: &mut Ui, value: &mut String) -> Option<f32> {
     let mut result = None;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let input = ui.add(egui::TextEdit::singleline(value).desired_width(40.0));
+        let original = value.clone();
+        let input = ui.add(egui::TextEdit::singleline(&mut *value).desired_width(40.0));
         crate::ui_record::note(ui, "글꼴 크기", &input);
-        if input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { result = parse_font_size(value); }
+        crate::widgets::accessible_name(&input, &crate::i18n::tr("글꼴 크기"));
+        let size = parse_font_size(value).filter(|size| *size >= 1.0);
+        if commit_font_field(ui, &input, original, value, size.is_some()) { result = size; }
         let arrow = crate::widgets::split_chevron(ui, &theme::ribbon_palette(ui.ctx()), "글꼴 크기");
         egui::Popup::from_toggle_button_response(&arrow).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -278,7 +359,9 @@ pub fn colour_split_button_with(ui: &mut Ui, icon: &str, label: &str, selected: 
         let state_id = arrow.id.with("more-colours");
         egui::Popup::from_toggle_button_response(&arrow).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             let mut swatch = |ui: &mut Ui, color: Color32| {
-                let response = ui.add(egui::Button::new("").fill(color).min_size(Vec2::splat(18.0))).on_hover_text(format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b()));
+                let hex = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
+                let response = ui.add(egui::Button::new("").fill(color).min_size(Vec2::splat(18.0))).on_hover_text(&hex);
+                crate::widgets::accessible_name(&response, &hex);
                 if response.clicked() { result = Some(Some(color)); ui.close(); }
             };
             ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
@@ -295,12 +378,42 @@ pub fn colour_split_button_with(ui: &mut Ui, icon: &str, label: &str, selected: 
                 let mut hex = ui.ctx().data(|data| data.get_temp::<String>(hex_id).unwrap_or_default());
                 ui.horizontal(|ui| {
                     let input = ui.add(egui::TextEdit::singleline(&mut hex).hint_text("#RRGGBB").desired_width(90.0));
+                    crate::widgets::accessible_name(&input, "#RRGGBB");
                     let apply = ui.button("OK").clicked() || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                     if apply { if let Some(color) = crate::widgets::parse_hex(&hex) { result = Some(Some(color)); ui.close(); } }
                 });
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { hex.clear(); }
+                if !hex.is_empty() && crate::widgets::parse_hex(&hex).is_none() {
+                    ui.colored_label(ui.visuals().error_fg_color, crate::i18n::tr("색상은 #RRGGBB 형식으로 입력하세요"));
+                }
                 ui.ctx().data_mut(|data| data.insert_temp(hex_id, hex));
             }
         });
     });
     result
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use designllm_contracts::ArtifactKind;
+
+    #[test]
+    fn english_ribbon_measures_labels_and_uses_document_shortcuts() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for label in ["Table of Contents", "Cross-reference", "Insert Footnote", "Track Changes"] {
+                    let measured = ui.painter().layout_no_wrap(label.into(), theme::font(theme::Type::Body), Color32::BLACK).size().x;
+                    assert!(large_button(ui, "link", label, false).rect.width() >= measured);
+                }
+                for (kind, key) in [(ArtifactKind::Docx, "Ctrl+E"), (ArtifactKind::Hwp, "Ctrl+Shift+C"), (ArtifactKind::Hwpx, "Ctrl+Shift+C")] {
+                    ui.data_mut(|d| d.insert_temp(Id::new("ribbon-kind"), kind));
+                    assert!(office_hint(ui, "text-align-center", "가운데 맞춤").0.contains(key));
+                    assert!(office_hint(ui, "grid-span", "셀 병합").1.contains("두 개"));
+                }
+            });
+        });
+    }
 }

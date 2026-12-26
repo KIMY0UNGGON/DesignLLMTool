@@ -10,25 +10,36 @@
 //! character shape (font, size, colour, bold, italic), paragraph format (alignment, spacing,
 //! indent), named style definitions, page setup, block tables (cell text, column widths, new
 //! tables), block pictures (new pictures, resizing, and figure link updates from PNG renders), and
-//! same-format save. Not supported: removing blocks other than a paragraph a join takes away and a picture that is the sole content of
-//! its paragraph, reordering blocks, tables' structure, inline objects in new text, and floating
-//! objects (kept byte for byte, never edited or drawn). A paragraph whose runs carry unmodeled markup
+//! same-format save. Notes, headers and footers, links, bookmarks, text columns, new drawing objects, and the split, row height,
+//! alignment, borders and shading of table cells are edits of the package (`native`). Paragraphs, and tables and pictures alone in their paragraph, can be removed,
+//! floating ones too (`floats`). Not supported: removing a paragraph that holds a note or another hidden item, reordering blocks,
+//! inline objects in new text, and the other floating objects (kept byte for byte, never edited or drawn). A paragraph whose runs carry unmodeled markup
 //! keeps its runs: text and character-style edits to it are refused.
 #![forbid(unsafe_code)]
 
 pub mod diag;
+mod columns;
 mod doc;
 mod table_edit;
 mod export;
 mod figure;
+mod drawings;
+mod floats;
+mod frames;
 mod guard;
 mod header;
+mod hidden;
+mod lists;
+mod native;
 mod ops;
 mod paragraph_split;
 #[cfg(test)]
 mod paragraph_split_tests;
+#[cfg(test)]
+mod character_spacing_tests;
 pub mod package;
 mod section;
+mod stories;
 mod template;
 pub mod text;
 mod verify;
@@ -37,15 +48,37 @@ pub mod xmlx;
 #[cfg(test)]
 mod hangul_axes;
 #[cfg(test)]
+mod shape_tests;
+#[cfg(test)]
 mod hangul_axes2;
+#[cfg(test)]
+mod hangul_table_model;
+#[cfg(test)]
+mod corpus_roundtrip;
+#[cfg(test)]
+mod page_stories_tests;
+#[cfg(test)]
+mod columns_margin_tests;
+#[cfg(test)]
+mod character_shape_tests;
+#[cfg(test)]
+mod hidden_tests;
+#[cfg(test)]
+mod align_tests;
+#[cfg(test)]
+mod floating_tests;
+#[cfg(test)]
+mod frames_tests;
+#[cfg(test)]
+mod drawing_tests;
 
 use std::collections::{BTreeMap, HashSet};
 
 use designllm_contracts::{
     AssetRef, Artifact, ArtifactBody, ArtifactKind, CapabilityReport, ContentDigest, CreateRequest, Diagnostic,
     DltError, DltResult, Editability, EncodedOutput, EngineAdapter, EngineContext, ErrorCode, ExportRequest,
-    FlowBlock, FlowDocument, Feature, FeatureSupport, Id, NativeSource, Operation, OpenInput, PreparedChange,
-    PreservationVerification, RenderScene, Support, EMU_PER_HWPUNIT, json_hash,
+    FlowBlock, FlowDocument, FlowStyleInfo, FlowStyleKind, Feature, FeatureSupport, Id, NativeSource, Operation, OpenInput,
+    PreparedChange, PreservationVerification, RenderScene, Support, EMU_PER_HWPUNIT, HWPX_FLOATS_KEY, json_hash,
 };
 use designllm_contracts::design_policy::{DirectFormattingPolicy, FEATURE_ARTIFACT_DESIGN_SYSTEM};
 use designllm_contracts::{quantize, DesignSystemRef, TokenDef};
@@ -143,6 +176,37 @@ impl EngineAdapter for HwpxEngine {
         inspect_nodes(body(artifact)?, node_ids)
     }
 
+    /// `flow.styles`: the paragraph styles of the header (`hh:styles`), in document order, by the name Hangul shows. The
+    /// original package is read again, as the style table is not part of the edited model. The HWPX style entry has no
+    /// quick, hidden or built-in flag, so those are false.
+    fn flow_styles(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Vec<FlowStyleInfo>> {
+        let bytes = context.assets.read(&native(artifact)?.asset)?;
+        let pkg = package::open(&bytes)?;
+        let source = std::str::from_utf8(pkg.part(package::HEADER)?)
+            .map_err(|e| diag::malformed(format!("{} is not UTF-8: {e}", package::HEADER)))?;
+        let xml = xmlx::Xml::parse(source).map_err(|e| diag::malformed(format!("{}: {e}", package::HEADER)))?;
+        let header = header::parse(&xml).map_err(|e| diag::malformed(format!("{}: {e}", package::HEADER)))?;
+        Ok(header
+            .styles
+            .iter()
+            .filter(|style| !style.character)
+            .map(|style| {
+                let name = if style.name.is_empty() { style.eng_name.clone() } else { style.name.clone() };
+                FlowStyleInfo {
+                    id: name.clone(),
+                    kind: FlowStyleKind::Paragraph,
+                    display_name: Some(name),
+                    quick: false,
+                    hidden: false,
+                    builtin: false,
+                }
+            })
+            .filter(|info| !info.id.is_empty())
+            .collect())
+    }
+
+    /// The operations in order: a run of changes of the flow model at once (`ops::prepare`), and one by one the edits that rewrite
+    /// the package (`native::apply`).
     fn prepare_change(
         &self,
         artifact: &Artifact,
@@ -151,31 +215,36 @@ impl EngineAdapter for HwpxEngine {
     ) -> DltResult<PreparedChange> {
         guard::check_operations(operations)?;
         guard::check_body(body(artifact)?)?;
-        let original = context.assets.read(&native(artifact)?.asset)?;
-        let (_, loaded) = doc::load_bytes(&original, context.assets)?;
-        let mut lines = native_lines(artifact)?;
-        let locked = native_id_set(artifact, "regen_locked");
-        let source = native_id_set(artifact, "source_blocks");
-        let removable = removable_objects(artifact);
-        let inputs = ops::ChangeInputs {
-            assets: context.assets,
-            figure_links: &artifact.figure_links,
-            locked_paragraphs: &locked,
-            source_blocks: &source,
-            removable_objects: &removable,
-            loaded: &loaded,
+        let mut prepared = PreparedChange { artifact: artifact.clone(), changed_ids: Vec::new(), diagnostics: Vec::new() };
+        let add = |prepared: &mut PreparedChange, next: PreparedChange| {
+            prepared.artifact = next.artifact;
+            for id in next.changed_ids {
+                if !prepared.changed_ids.contains(&id) {
+                    prepared.changed_ids.push(id);
+                }
+            }
+            prepared.diagnostics.extend(next.diagnostics);
         };
-        let prepared = ops::prepare(body(artifact)?, operations, &inputs, &mut lines)?;
-        let mut candidate = artifact.clone();
-        let preserved = &mut candidate.native.as_mut().expect("native source checked above").preserved;
-        if lines.is_empty() {
-            preserved.remove(LINE_OVERRIDES);
-        } else {
-            preserved.insert(LINE_OVERRIDES.into(), json!(lines));
+        let mut from = 0;
+        for (index, operation) in operations.iter().enumerate() {
+            if !native::handles(body(&prepared.artifact)?, operation) {
+                continue;
+            }
+            let mut before = operations[from..index].to_vec();
+            before.extend(native::flow_part(body(&prepared.artifact)?, operation)?);
+            if !before.is_empty() {
+                let next = self.prepare_flow(&prepared.artifact, &before, context)?;
+                add(&mut prepared, next);
+            }
+            let (artifact, changed_ids, diagnostics) = native::apply(&prepared.artifact, operation, context)?;
+            add(&mut prepared, PreparedChange { artifact, changed_ids, diagnostics });
+            from = index + 1;
         }
-        candidate.body = ArtifactBody::Flow(prepared.body);
-        candidate.figure_links = prepared.figure_links;
-        Ok(PreparedChange { artifact: candidate, changed_ids: prepared.changed_ids, diagnostics: prepared.diagnostics })
+        if from == 0 || from < operations.len() {
+            let next = self.prepare_flow(&prepared.artifact, &operations[from..], context)?;
+            add(&mut prepared, next);
+        }
+        Ok(prepared)
     }
 
     fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
@@ -221,11 +290,12 @@ impl EngineAdapter for HwpxEngine {
         let document = body(artifact)?;
         guard::check_body(document)?;
         // The original sections tell which page-break carriers the save folds, as in visual export.
-        let Some(native) = artifact.native.as_ref() else { return export::layout(document, &[], &[], &ops::NativeLines::new(), context) };
-        let original = context.assets.read(&native.asset)?;
-        let (package, loaded) = doc::load_bytes(&original, context.assets)?;
-        let links = export::text_link_spans(document, &package)?;
-        export::layout(document, &loaded.sections, &links, &native_lines(artifact)?, context)
+        if artifact.native.is_none() { return export::layout(document, None, None, &[], &ops::NativeLines::new(), context) }
+        let (package, loaded) = native::load(artifact, context)?;
+        let links = export::text_link_spans(document, &package, &loaded)?;
+        let lines = native_lines(artifact)?;
+        let read = stories::read(&package, &loaded, document, &lines)?;
+        export::layout(&stories::layout_body(document, &loaded, &lines), Some(&loaded), Some(&read), &links, &lines, context)
     }
 
     fn encode_native(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<EncodedOutput> {
@@ -284,10 +354,62 @@ impl EngineAdapter for HwpxEngine {
             output.diagnostics.extend(report.diagnostics);
             return Ok(output);
         }
-        let original = context.assets.read(&native(artifact)?.asset)?;
-        let (package, loaded) = doc::load_bytes(&original, context.assets)?;
-        let links = export::text_link_spans(body(artifact)?, &package)?;
-        export::export_visual(body(artifact)?, &loaded.sections, &package, &links, &native_lines(artifact)?, request, context)
+        let (package, loaded) = native::load(artifact, context)?;
+        let links = export::text_link_spans(body(artifact)?, &package, &loaded)?;
+        let lines = native_lines(artifact)?;
+        let read = stories::read(&package, &loaded, body(artifact)?, &lines)?;
+        export::export_visual(&stories::layout_body(body(artifact)?, &loaded, &lines), &loaded, &read, &package, &links, &lines, request, context)
+    }
+}
+
+/// Changes of the flow model, with what the native file needs of them.
+impl HwpxEngine {
+    fn prepare_flow(&self, artifact: &Artifact, operations: &[Operation], context: &EngineContext<'_>) -> DltResult<PreparedChange> {
+        let (_, loaded) = native::load(artifact, context)?;
+        let mut lines = native_lines(artifact)?;
+        let locked = native_id_set(artifact, "regen_locked");
+        let source = native_id_set(artifact, "source_blocks");
+        let removable = removable_objects(artifact);
+        let inputs = ops::ChangeInputs {
+            assets: context.assets,
+            figure_links: &artifact.figure_links,
+            locked_paragraphs: &locked,
+            source_blocks: &source,
+            removable_objects: &removable,
+            loaded: &loaded,
+        };
+        let prepared = ops::prepare(body(artifact)?, operations, &inputs, &mut lines)?;
+        let mut candidate = artifact.clone();
+        let preserved = &mut candidate.native.as_mut().expect("native source checked above").preserved;
+        if lines.is_empty() {
+            preserved.remove(LINE_OVERRIDES);
+        } else {
+            preserved.insert(LINE_OVERRIDES.into(), json!(*lines));
+        }
+        if lines.chars.is_empty() {
+            preserved.remove(CHAR_EDITS);
+        } else {
+            preserved.insert(CHAR_EDITS.into(), json!(lines.chars));
+        }
+        if lines.resets.is_empty() {
+            preserved.remove(STYLE_RESETS);
+        } else {
+            preserved.insert(STYLE_RESETS.into(), json!(lines.resets));
+        }
+        if lines.lists.is_empty() {
+            preserved.remove(LISTS);
+        } else {
+            preserved.insert(LISTS.into(), json!(lines.lists));
+        }
+        if lines.hidden.is_empty() {
+            preserved.remove(HIDDEN_PLACES);
+        } else {
+            preserved.insert(HIDDEN_PLACES.into(), json!(lines.hidden));
+        }
+        keep_floats(preserved, &loaded, &prepared.body, &lines.hidden);
+        candidate.body = ArtifactBody::Flow(prepared.body);
+        candidate.figure_links = prepared.figure_links;
+        Ok(PreparedChange { artifact: candidate, changed_ids: prepared.changed_ids, diagnostics: prepared.diagnostics })
     }
 }
 
@@ -319,12 +441,24 @@ fn native(artifact: &Artifact) -> DltResult<&NativeSource> {
 }
 
 const LINE_OVERRIDES: &str = "line_spacing_overrides";
+const CHAR_EDITS: &str = "character_shape_edits";
+/// Paragraphs given the style they already had (`ops::NativeLines::resets`).
+const STYLE_RESETS: &str = "style_resets";
+/// Numbers and bullets that differ from the file's (`ops::NativeLines::lists`).
+const LISTS: &str = "paragraph_lists";
+/// Where the hidden items of edited paragraphs stand in their text (`ops::NativeLines::hidden`).
+const HIDDEN_PLACES: &str = "hidden_places";
 
 fn native_lines(artifact: &Artifact) -> DltResult<ops::NativeLines> {
-    match native(artifact)?.preserved.get(LINE_OVERRIDES) {
-        Some(value) => serde::Deserialize::deserialize(value).map_err(|e| DltError::invalid(format!("invalid HWPX line spacing overrides: {e}"))),
-        None => Ok(ops::NativeLines::new()),
+    fn read<T: serde::de::DeserializeOwned + Default>(source: &NativeSource, key: &str) -> DltResult<T> {
+        let value = source.preserved.get(key).cloned();
+        value.map_or_else(|| Ok(T::default()), |value| serde_json::from_value(value).map_err(|e| DltError::invalid(format!("invalid HWPX {key}: {e}"))))
     }
+    let source = native(artifact)?;
+    let mut lines = ops::NativeLines::with(read(source, LINE_OVERRIDES)?, read(source, STYLE_RESETS)?, read(source, LISTS)?, read(source, HIDDEN_PLACES)?);
+    lines.chars = read(source, CHAR_EDITS)?;
+    lines.aliases = native::aliases(artifact)?;
+    Ok(lines)
 }
 
 /// Native source record: the immutable original, small anchors, and part and region fingerprints.
@@ -359,7 +493,18 @@ fn native_source(asset: AssetRef, loaded: &doc::Loaded) -> NativeSource {
     preserved.insert("regen_locked".into(), json!(locked));
     let source_blocks: Vec<String> = loaded.sections.iter().flat_map(section::block_ids_of).collect();
     preserved.insert("source_blocks".into(), json!(source_blocks));
+    keep_floats(&mut preserved, loaded, &loaded.flow, &hidden::Places::default());
     NativeSource { asset, mappings, preserved, preservation: loaded.fingerprints.clone() }
+}
+
+/// Records where the floating objects of `body` stand (`HWPX_FLOATS_KEY`), for the keys of the paragraphs around them.
+fn keep_floats(preserved: &mut BTreeMap<String, Value>, loaded: &doc::Loaded, body: &FlowDocument, places: &hidden::Places) {
+    let floats: BTreeMap<Id, (Id, u32)> = floats::drawn(&loaded.sections, body, places).into_iter().map(|(id, float)| (id, (float.host, float.at))).collect();
+    if floats.is_empty() {
+        preserved.remove(HWPX_FLOATS_KEY);
+    } else {
+        preserved.insert(HWPX_FLOATS_KEY.into(), json!(floats));
+    }
 }
 
 /// Ids listed under a key of the native source record: the paragraphs whose runs a rewrite would drop
@@ -491,31 +636,31 @@ pub fn capability_report(artifact: &Artifact) -> CapabilityReport {
     );
     report.insert(
         Feature::TextStyle,
-        support(Supported, Approximate, Supported, Supported, Supported, "font face of the Hangul slot, size in 1/100 pt, colour, bold, italic; other style fields are not stored in HWPX text"),
+        support(Supported, Approximate, Supported, Supported, Supported, "font face of the Hangul slot, size in 1/100 pt, colour, bold, italic, underline (solid, below the text), strikethrough (solid), superscript and subscript; text ranges support character spacing (-50 to 50%), width (50 to 200%), relative size (10 to 250%) and offset (-100 to 100%) across seven language slots; the line shape and colour of an existing underline or strikethrough are kept but drawn as a solid line; other style fields are not stored in HWPX text"),
     );
     report.insert(
         Feature::NamedStyles,
-        support(Supported, Approximate, Supported, Supported, Supported, "named style definitions edit the referenced character shape; clear_overrides is not supported"),
+        support(Supported, Approximate, Supported, Supported, Supported, "named style definitions edit the referenced character shape; clear_overrides is not supported; set_paragraph_style and style_ref on a new paragraph apply a paragraph style by name as Hangul does"),
     );
     report.insert(
         Feature::Geometry,
-        support(Supported, Approximate, Supported, Supported, Supported, "picture width and height are editable (inline placement); floating object positions are preserved only"),
+        support(Supported, Approximate, Supported, Supported, Supported, "picture width and height are editable (inline placement); new rectangles, ellipses, lines and arrows (insert_shape) and text boxes in the line or beside the text (insert_text_box) take a size and a place in the paragraph; the place of an object that is there is preserved only"),
     );
     report.insert(
         Feature::PageSetup,
-        support(Supported, Approximate, Supported, Supported, Supported, "page size and margins in HWPUNIT (1/7200 inch) on the native grid"),
+        support(Supported, Approximate, Supported, Supported, Supported, "first-page header/footer visibility, page size and margins in HWPUNIT (1/7200 inch) on the native grid; the text columns that a section starts with, equal or of their own widths, with a line between them"),
     );
     report.insert(
         Feature::ParagraphFormat,
-        support(Supported, Approximate, Supported, Supported, Supported, "alignment, spacing before and after, first-line indent, and percent line spacing"),
+        support(Supported, Approximate, Supported, Supported, Supported, "alignment, spacing before and after, left/right margins and first-line indent, keep with next and widow control (HWPX API), percent line spacing, borders and shading (drawn in the body and in table cells, not in headers, footers, notes and text boxes), and lists: numbers in Hangul's default format and one-character bullets, numbers at levels 0 to 6 (list_indent, join_list); number formats, picture bullets and a restarted number cannot be set, and picture bullets are not drawn"),
     );
     report.insert(
         Feature::Tables,
-        support(Supported, Approximate, Supported, Supported, Supported, "block tables with resolved column grid: cell text, column widths, new tables; merged structure and tables inside text lines are preserved only"),
+        support(Supported, Approximate, Supported, Supported, Supported, "tables alone in their paragraph and floating tables, with a resolved column grid: removal, cell text, column widths, cell merge and unmerge, row and column insert and delete, split of an unmerged cell into rows and columns, row height, vertical alignment, and borders and shading of cells; new tables are block tables; a merge that would move a table, picture or inline object is refused; tables inside a line of text and tables without a resolved grid are preserved only"),
     );
     report.insert(
         Feature::Images,
-        support(Supported, Approximate, Supported, Supported, Supported, "block pictures: insert from PNG, BMP, JPEG, GIF; resize; a figure link replaces the PNG render of a block picture; floating pictures are preserved only"),
+        support(Supported, Approximate, Supported, Supported, Supported, "block pictures: insert from PNG, BMP, JPEG, GIF; resize; a figure link replaces the PNG render of a block picture; block and floating pictures can be removed"),
     );
     report.insert(
         Feature::Pages,
@@ -523,7 +668,7 @@ pub fn capability_report(artifact: &Artifact) -> CapabilityReport {
     );
     report.insert(
         Feature::Notes,
-        support(Unsupported, Unsupported, Unsupported, PreserveOnly, Supported, "footnotes and endnotes are preserved byte for byte, not shown or edited"),
+        support(Unsupported, Approximate, Supported, PreserveOnly, Supported, "footnotes and endnotes can be inserted and are drawn; replace_text edits ranges of existing note, header and footer paragraphs by their drawn IDs, keeping automatic numbers and fields; a note that is not edited is preserved byte for byte; headers and footers for both, odd, even or first pages take text with page numbers (set_story_text). Distinct first-page text requires a paragraph starting on page 2, and text takes links and bookmarks"),
     );
     for feature in [
         Feature::Diagram,
@@ -544,7 +689,7 @@ pub fn capability_report(artifact: &Artifact) -> CapabilityReport {
     // Contract v1.2 (P0): refused by the guards in guard.rs before any change, save, render, or export.
     report.insert(
         Feature::Effects,
-        support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "not supported: corner radius, opacity, shadows, gradients, line height, letter spacing, vertical align, font weight, stroke dash, cap and join are refused; HWPX stores none of them, except underline and strikethrough of text runs, which are read, drawn and kept on save (setting them is refused)"),
+        support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "not supported: corner radius, opacity, shadows, gradients, line height, vertical align, font weight, stroke dash, cap and join are refused; HWPX stores none of them; underline, strikethrough, superscript and subscript of text are supported (see text_style)"),
     );
     report.insert(
         Feature::VectorPaths,
@@ -564,11 +709,11 @@ pub fn capability_report(artifact: &Artifact) -> CapabilityReport {
     );
     report.insert(
         Feature::RenderPdf,
-        support(Supported, Approximate, Supported, Supported, Supported, "PDF of selected pages through the shared renderer; floating objects are listed as losses"),
+        support(Supported, Approximate, Supported, Supported, Supported, "PDF of selected pages through the shared renderer; headers, footers, page numbers, footnotes and endnotes are drawn; master pages, page borders, page backgrounds and floating objects are listed as losses"),
     );
     report.insert(
         Feature::RenderPng,
-        support(Supported, Approximate, Supported, Supported, Supported, "PNG of one page through the shared renderer; floating objects are listed as losses"),
+        support(Supported, Approximate, Supported, Supported, Supported, "PNG of one page through the shared renderer; headers, footers, page numbers, footnotes and endnotes are drawn; master pages, page borders, page backgrounds and floating objects are listed as losses"),
     );
     report.insert(
         Feature::HitTest,
@@ -675,6 +820,14 @@ mod tests {
         assert_eq!(report[&Feature::Plot].edit, Support::Unsupported);
         assert_eq!(report[&Feature::Tables].edit, Support::Supported);
         assert!(report.contains_key(&Feature::RenderPdf));
+        // What `table_edit` does and does not do (record 36).
+        let tables = &report[&Feature::Tables].reason;
+        assert!(tables.contains("cell merge and unmerge, row and column insert and delete"), "{tables}");
+        assert!(tables.contains("split of an unmerged cell") && tables.contains("row height, vertical alignment"), "{tables}");
+        let notes = &report[&Feature::Notes];
+        assert!(notes.edit == Support::Supported && notes.reason.contains("set_story_text"));
+        assert!(tables.contains("tables inside a line of text and tables without a resolved grid are preserved only"), "{tables}");
+        assert!(!tables.contains("merged structure"), "{tables}");
     }
 
     #[test]

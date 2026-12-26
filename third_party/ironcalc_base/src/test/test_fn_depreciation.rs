@@ -45,6 +45,21 @@ fn fn_vdb_no_switch() {
 }
 
 #[test]
+fn fn_vdb_fractional_start_excel() {
+    let mut model = new_empty_model();
+    model._set("A1", "=VDB(2400,300,10,1.5,2)");
+    model._set("A2", "=VDB(2400,300,10,1.5,3.5)");
+    model._set("A3", "=VDB(2400,300,10,1.25,1.75)");
+    model._set("A4", "=VDB(2400,300,10,1.5,2,2,TRUE)");
+    model._set("A5", "=VDB(2400,300,10,7.5,9)");
+    model.evaluate();
+    for (cell, expected) in [("A1", 172.8), ("A2", 622.08), ("A3", 182.4),
+        ("A4", 192.0), ("A5", 121.7908992)] {
+        assert!((num(&mut model, cell) - expected).abs() < 1e-6, "{cell}");
+    }
+}
+
+#[test]
 fn fn_vdb_errors() {
     let mut model = new_empty_model();
     model._set("A1", "=VDB(2400, 300, 10, 5, 3)"); // start > end
@@ -103,7 +118,7 @@ fn fn_amorlinc_first_period() {
 #[test]
 fn fn_amorlinc_errors() {
     let mut model = new_empty_model();
-    // salvage >= cost
+    // salvage equal to cost has no depreciation
     model._set(
         "A1",
         "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 2400, 1, 0.15, 1)",
@@ -113,29 +128,28 @@ fn fn_amorlinc_errors() {
         "A2",
         "=AMORLINC(2400, DATE(2008,8,19), DATE(2008,12,31), 300, 1, 0.15, 2)",
     );
-    // date_purchased >= first_period
+    // date_purchased > first_period
     model._set(
         "A3",
         "=AMORLINC(2400, DATE(2009,1,1), DATE(2008,12,31), 300, 1, 0.15, 1)",
     );
     model.evaluate();
 
-    assert_eq!(model._get_text("A1"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"0");
     assert_eq!(model._get_text("A2"), *"#NUM!");
     assert_eq!(model._get_text("A3"), *"#NUM!");
 }
 
 #[test]
-fn fn_forecast_ets_family_not_implemented() {
+fn amor_equal_dates_and_boolean_arguments() {
     let mut model = new_empty_model();
-    model._set("A1", "=FORECAST.ETS(5, {1,2,3}, {1,2,3})");
-    model._set("A2", "=FORECAST.ETS.CONFINT(5, {1,2,3}, {1,2,3})");
-    model._set("A3", "=FORECAST.ETS.SEASONALITY({1,2,3}, {1,2,3})");
-    model._set("A4", "=FORECAST.ETS.STAT({1,2,3}, {1,2,3}, 1)");
+    model._set("A1", "=AMORLINC(2400,45351,45351,300,2,0.05)");
+    model._set("A2", "=AMORDEGRC(2400,45351,45351,300,2,0.05)");
+    model._set("A3", "=AMORLINC(TRUE,45351,45535,300,2,0.05)");
+    model._set("A4", "=AMORDEGRC(2400,45351,45535,TRUE,2,0.05)");
     model.evaluate();
-
-    assert_eq!(model._get_text("A1"), *"#N/IMPL!");
-    assert_eq!(model._get_text("A2"), *"#N/IMPL!");
-    assert_eq!(model._get_text("A3"), *"#N/IMPL!");
-    assert_eq!(model._get_text("A4"), *"#N/IMPL!");
+    assert_eq!(model._get_text("A1"), "120");
+    assert_eq!(model._get_text("A2"), "230");
+    assert_eq!(model._get_text("A3"), "#VALUE!");
+    assert_eq!(model._get_text("A4"), "#VALUE!");
 }

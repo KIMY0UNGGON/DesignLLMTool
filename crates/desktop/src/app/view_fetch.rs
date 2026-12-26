@@ -64,6 +64,8 @@ impl DesktopApp {
         if !self.auto_following_figure_job_only() && self.ask_before_switch(&summary) {
             return;
         }
+        if self.active.as_ref().is_some_and(|a| a.id != summary.id)
+            && self.guard_file_leave(super::close_guard::FileLeave::Switch(summary.clone())) { return; }
         self.show_artifact(summary);
     }
 
@@ -113,6 +115,7 @@ impl DesktopApp {
         self.reservations_for = None;
         self.refusal_ids.clear();
         self.held_refusal_id = None;
+        self.lint_request = None;
         self.lint_warnings.clear();
         if let Some(id) = self.active.as_ref().map(|item| item.id.clone()) {
             self.call("targets.list", json!({ "artifact_id": id }), PendingAction::Reservations);

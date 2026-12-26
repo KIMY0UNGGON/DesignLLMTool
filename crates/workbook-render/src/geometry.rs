@@ -71,6 +71,17 @@ impl Edges {
         Edges { sums: sums.collect(), default, max }
     }
 
+    /// A fixed-size object ends in the first cell whose far edge reaches the requested extent.
+    fn far_cell(&self, start: u32, offset: i64, size: i64) -> u32 {
+        let end = self.through(start) + offset.saturating_add(size) as f64 / draw::EMU_PT;
+        let (mut lo, mut hi) = (start.min(self.max), self.max);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if self.through(mid) < end { lo = mid + 1; } else { hi = mid; }
+        }
+        lo
+    }
+
     /// The sizes of indices 1 to `n` together: the far edge of index `n`, which is the near edge of index `n + 1`. An `n` past
     /// the sheet counts as its last index.
     pub fn through(&self, n: u32) -> f64 {
@@ -173,10 +184,10 @@ fn spill_reach(
     let last = col_pt.len() as u32 - 1;
     let mut reach = print.c1;
     for (&(r, c), cell) in cells {
-        if !(print.r0..=print.r1).contains(&r) || c > print.c1 || cell.display.is_empty() || cell.numeric_value.is_some() || cell.wrap {
+        if !(print.r0..=print.r1).contains(&r) || c > print.c1 || draw::hidden_by_format(cell) || cell.numeric_value.is_some() || cell.wrap {
             continue;
         }
-        if !matches!(cell.align.as_str(), "" | "general" | "left") {
+        if !matches!(cell.align.as_str(), "" | "general" | "left" | "center" | "centerContinuous") {
             continue;
         }
         let style = Style {
@@ -187,8 +198,11 @@ fn spill_reach(
             ..Style::default()
         };
         let Ok(shaped) = draw::shape(renderer, &cell.display, &style) else { continue };
-        let width = shaped.size.width as f64 / draw::EMU_PT;
+        let mut width = shaped.size.width as f64 / draw::EMU_PT;
         let mut room = col_pt[c as usize];
+        if matches!(cell.align.as_str(), "center" | "centerContinuous") {
+            width = (width + room) / 2.0;
+        }
         let mut col = c;
         while room < width && col < last {
             col += 1;
@@ -267,8 +281,10 @@ impl crate::conditional::CfGrid for SheetValues<'_, '_> {
         use crate::conditional::CfValue;
         let Some(cell) = self.0.get(&(row, col)) else { return CfValue::Blank };
         match cell.value_kind.as_deref() {
-            Some("number") => cell.numeric_value.map_or(CfValue::Blank, CfValue::Number),
+            Some("boolean") => CfValue::Boolean(cell.display.eq_ignore_ascii_case("TRUE") || cell.input.eq_ignore_ascii_case("TRUE")),
+            Some("date" | "number") => cell.numeric_value.map_or(CfValue::Blank, CfValue::Number),
             Some("error") => CfValue::Error(cell.display.clone()),
+            Some("text") if cell.input.starts_with('=') => CfValue::Text(cell.display.clone()),
             _ if cell.display.is_empty() => CfValue::Blank,
             _ => CfValue::Text(cell.display.clone()),
         }
@@ -279,10 +295,10 @@ impl<'a> Grid<'a> {
     /// `None` when the sheet has no cell to print. The print range also takes the columns that unwrapped text overflows into,
     /// measured with `renderer`.
     pub fn new_measured(sheet: &'a Worksheet, setup: &WorkbookPageSetup, renderer: &dyn RenderProvider) -> Option<Grid<'a>> {
-        Self::build(sheet, setup, Some(renderer))
+        Self::build(sheet, setup, renderer, Some(""))
     }
 
-    fn build(sheet: &'a Worksheet, setup: &WorkbookPageSetup, renderer: Option<&dyn RenderProvider>) -> Option<Grid<'a>> {
+    pub(crate) fn build(sheet: &'a Worksheet, setup: &WorkbookPageSetup, renderer: &dyn RenderProvider, print_date: Option<&str>) -> Option<Grid<'a>> {
         let mut cells = HashMap::new();
         for (key, cell) in &sheet.cells {
             if let Some(rc) = parse_cell(key) {
@@ -303,18 +319,40 @@ impl<'a> Grid<'a> {
             let cc = c.saturating_add(1).clamp(1, MAX_COLUMN);
             Span { r0: rr, r1: rr, c0: cc, c1: cc }
         };
-        let drawn = sheet.drawings.iter().flat_map(|d| {
+        let drawings = || sheet.drawings.iter().filter(|d| print_date.is_none() || crate::objects::printable(d));
+        let drawn = drawings().flat_map(|d| {
             let from = clamp_anchor(d.from.row, d.from.col);
             let to = d.to.map(|t| clamp_anchor(t.row, t.col));
             std::iter::once(from).chain(to)
         });
-        let used = cells
+        let today = print_date.and_then(crate::conditional::dates::serial).or_else(|| {
+            cells.values().find(|c| c.input.eq_ignore_ascii_case("=TODAY()"))
+                .and_then(|c| c.numeric_value).filter(|v| (1.0..=2958465.0).contains(v)).map(|v| v as i32)
+        });
+        let bounds = sheet.conditional_formats.iter().flat_map(|block| &block.ranges)
+            .filter_map(|range| parse_range(range))
+            .filter(|span| span.r1 < MAX_ROW && span.c1 < MAX_COLUMN)
+            .reduce(Span::union);
+        let mut used = cells
             .keys()
             .map(|&(r, c)| Span { r0: r, r1: r, c0: c, c1: c })
             .chain(merges.iter().copied())
             .chain(drawn)
             .reduce(Span::union)
             .map(|s| Span { r0: 1, c0: 1, r1: s.r1.clamp(1, MAX_ROW), c1: s.c1.clamp(1, MAX_COLUMN) });
+        // A finite sqref can supply the only ink. A rule that matches nothing must not add blank pages.
+        let limit = used.into_iter().chain(bounds).reduce(Span::union);
+        let mut cf = None;
+        if let Some(limit) = limit.filter(|_| print_date.is_some() && setup.print_area.is_none() && bounds.is_some()) {
+            let matches = crate::conditional::evaluate_at(&sheet.conditional_formats, &SheetValues(&cells), limit.r1, limit.c1, today).cells;
+            for (&(r, c), effect) in &matches {
+                if effect.fill.is_some() || effect.scale_fill.is_some() {
+                    let span = Span { r0: 1, c0: 1, r1: r, c1: c };
+                    used = Some(used.map_or(span, |area| area.union(span)));
+                }
+            }
+            cf = Some(matches);
+        }
         // Size the sheet once. Each area is paginated separately, never the gaps between them.
         let mut areas = Vec::new();
         let mut print = if let Some(list) = &setup.print_area {
@@ -328,7 +366,7 @@ impl<'a> Grid<'a> {
         print.c0 = print.c0.clamp(1, MAX_COLUMN);
         print.c1 = print.c1.clamp(print.c0, MAX_COLUMN);
         // A defined print area is fixed; otherwise overflowing text can extend the range (see `spill_reach`).
-        let spill = renderer.filter(|_| setup.print_area.is_none());
+        let implicit = setup.print_area.is_none();
 
         let normal_pt = sheet.normal_font_size.unwrap_or(11.0);
         let normal_family = sheet.normal_font_family.clone().unwrap_or_else(|| "Calibri".into());
@@ -339,7 +377,9 @@ impl<'a> Grid<'a> {
             None => metrics::column_device_px(font.default_width, &font) * DEVICE_PT,
         };
         // Columns up to SPILL_COLUMNS past the print range are sized as well, for the overflow.
-        let last_col = if spill.is_some() { (print.c1 + SPILL_COLUMNS).min(MAX_COLUMN) } else { print.c1 };
+        let fixed = || drawings().filter(|d| d.to.is_none());
+        let has_extent = implicit && fixed().next().is_some();
+        let last_col = if has_extent { MAX_COLUMN } else if implicit { (print.c1 + SPILL_COLUMNS).min(MAX_COLUMN) } else { print.c1 };
         let mut col_pt = vec![default_col; (last_col + 1) as usize];
         col_pt[0] = 0.0;
         for w in &sheet.column_widths {
@@ -350,26 +390,41 @@ impl<'a> Grid<'a> {
         }
 
         let default_row = font.default_row_px * DEVICE_PT;
-        let mut row_pt = vec![default_row; (print.r1 + 1) as usize];
+        let last_row = if has_extent {
+            sheet.row_heights.keys().filter_map(|s| s.parse::<u32>().ok())
+                .chain(sheet.hidden_rows.iter().copied()).fold(print.r1, u32::max).min(MAX_ROW)
+        } else { print.r1 };
+        let mut row_pt = vec![default_row; (last_row + 1) as usize];
         row_pt[0] = 0.0;
         for (key, height) in &sheet.row_heights {
             if let Ok(r) = key.parse::<u32>() {
-                if (1..=print.r1).contains(&r) {
+                if (1..=last_row).contains(&r) {
                     row_pt[r as usize] = metrics::row_device_px(*height, &font) * DEVICE_PT;
                 }
             }
         }
         for &r in &sheet.hidden_rows {
-            if (1..=print.r1).contains(&r) {
+            if (1..=last_row).contains(&r) {
                 row_pt[r as usize] = 0.0;
             }
         }
 
-        if let Some(renderer) = spill {
+        if has_extent {
+            let columns = Edges::new(&col_pt, default_col, MAX_COLUMN);
+            let rows = Edges::new(&row_pt, default_row, MAX_ROW);
+            for drawing in fixed() {
+                let from = drawing.from;
+                print.c1 = print.c1.max(columns.far_cell(from.col, from.col_off, drawing.size_emu.0));
+                print.r1 = print.r1.max(rows.far_cell(from.row, from.row_off, drawing.size_emu.1));
+            }
+            row_pt.resize(print.r1 as usize + 1, default_row);
+            col_pt.truncate((print.c1 + SPILL_COLUMNS).min(MAX_COLUMN) as usize + 1);
+        }
+        if implicit {
             print.c1 = spill_reach(&cells, print, &col_pt, &normal_family, normal_pt, renderer);
         }
         if areas.is_empty() { areas.push(print); }
-        let cf = crate::conditional::evaluate(&sheet.conditional_formats, &SheetValues(&cells), print.r1, print.c1);
+        let cf = cf.unwrap_or_else(|| crate::conditional::evaluate_at(&sheet.conditional_formats, &SheetValues(&cells), print.r1, print.c1, today).cells);
         let heading_pt = setup.print_headings.then(|| {
             (metrics::row_heading_device_px(print.r1, &font) * DEVICE_PT, default_row)
         });
@@ -409,7 +464,7 @@ impl<'a> Grid<'a> {
 
     /// True when the cell shows nothing and is not part of a merge, so text may spill into it.
     pub fn is_blank(&self, row: u32, col: u32) -> bool {
-        self.merge_at(row, col).is_none() && self.cell(row, col).is_none_or(|c| c.display.is_empty())
+        self.merge_at(row, col).is_none() && self.cell(row, col).is_none_or(|c| c.display.is_empty() && c.input.is_empty())
     }
 }
 

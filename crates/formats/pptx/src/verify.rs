@@ -9,7 +9,7 @@
 //!
 //! A mismatch is blocking, so the core refuses the save with UNSAFE_ROUNDTRIP.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use designllm_contracts::{
     sha256, AssetRef, Diagnostic, Node, OpaqueRegion, Page, PartFingerprint, PreservationManifest, PreservationVerification, Size,
@@ -21,7 +21,7 @@ use designllm_package::{opc, Package};
 use crate::guard;
 use crate::theme::{self, Theme};
 use crate::model::{Mappings, PageMap, ShapeMap, ORIGIN_ADDED, ORIGIN_SOURCE};
-use crate::ns::{self, EXPECTED_TARGET_TYPES};
+use crate::ns;
 use crate::reader::{read_presentation, ReadPage, ReadShape};
 
 /// What the verifier compares the output against.
@@ -49,7 +49,7 @@ fn blocking(result: &mut PreservationVerification, code: &str, message: impl Int
 /// Verifies `bytes` against `input`. Never panics. Failures are diagnostics.
 pub fn verify_bytes(input: &VerifyInput<'_>, bytes: &[u8]) -> PreservationVerification {
     match open_saved(bytes) {
-        Ok(package) => verify_package(input, &package),
+        Ok(package) => verify_package(input, &package, None),
         Err(result) => result,
     }
 }
@@ -70,9 +70,9 @@ fn open_saved(bytes: &[u8]) -> Result<Package, PreservationVerification> {
 }
 
 /// `verify_bytes` on a saved package that is already open.
-fn verify_package(input: &VerifyInput<'_>, package: &Package) -> PreservationVerification {
+fn verify_package(input: &VerifyInput<'_>, package: &Package, original: Option<&Package>) -> PreservationVerification {
     let mut result = PreservationVerification::default();
-    let report = opc::verify(package, EXPECTED_TARGET_TYPES);
+    let report = crate::verify_opc(package);
     for error in &report.errors {
         blocking(&mut result, "PPTX_OPC_ERROR", error.clone());
     }
@@ -99,6 +99,11 @@ fn verify_package(input: &VerifyInput<'_>, package: &Package) -> PreservationVer
     for region in presentation.opaque.iter().chain(pages.iter().flat_map(|p| p.opaque.iter())) {
         output_regions.insert((region.part.clone(), region.anchor.clone()), region.sha256.clone());
     }
+    if let Some(base) = original {
+        if let Err(e) = check_relationships(input, base, package, &mut output_regions) {
+            blocking(&mut result, "PPTX_RELATIONSHIP_MISMATCH", e.message);
+        }
+    }
     for region in input.opaque {
         match output_regions.get(&(region.part.clone(), region.anchor.clone())) {
             Some(hash) if *hash == region.sha256 => result.checked_regions += 1,
@@ -121,20 +126,99 @@ fn verify_package(input: &VerifyInput<'_>, package: &Package) -> PreservationVer
     result
 }
 
+/// A copied relationship has a new target. Compare its entire private part graph before using the
+/// source path for the opaque hash. No two slides may share a copied chart, comment or attachment.
+fn check_relationships(
+    input: &VerifyInput<'_>,
+    base: &Package,
+    saved: &Package,
+    regions: &mut BTreeMap<(String, String), String>,
+) -> designllm_contracts::DltResult<()> {
+    use crate::xmlx::malformed;
+    let types = opc::ContentTypes::parse(base.part(opc::CONTENT_TYPES_PART)?)?;
+    let output_types = opc::ContentTypes::parse(saved.part(opc::CONTENT_TYPES_PART)?)?;
+    if types.content_type_for(ns::PRESENTATION_PART) != output_types.content_type_for(ns::PRESENTATION_PART) {
+        return Err(malformed("the presentation's main content type changed"));
+    }
+    let vba = |pkg: &Package| -> designllm_contracts::DltResult<_> {
+        if !pkg.has_part(ns::PRESENTATION_RELS_PART) { return Ok(Vec::new()); }
+        Ok(opc::parse_rels(pkg.part(ns::PRESENTATION_RELS_PART)?)?.into_iter()
+            .filter(|r| r.rel_type.ends_with("/vbaProject")).collect::<Vec<_>>())
+    };
+    let projects = vba(base)?;
+    if projects != vba(saved)? { return Err(malformed("the presentation's VBA relationship changed")); }
+    for rel in projects.iter().filter(|r| !r.external) {
+        let part = opc::resolve_target(ns::PRESENTATION_PART, &rel.target)?;
+        if types.content_type_for(&part) != output_types.content_type_for(&part) || base.part(&part)? != saved.part(&part)? {
+            return Err(malformed("the VBA project changed"));
+        }
+    }
+    let mut claimed = BTreeSet::new();
+    for page in input.pages {
+        let map: PageMap = crate::writer::mapping(input.mappings, &page.id)?;
+        if map.origin != crate::ORIGIN_COPY { continue; }
+        let source = map.copy_of.ok_or_else(|| malformed("copy has no original slide"))?;
+        let mut copies = BTreeMap::new();
+        let mut pending = vec![(source, map.part, true)];
+        while let Some((from, to, slide)) = pending.pop() {
+            let before = opc::rels_part_for(&from);
+            let after = opc::rels_part_for(&to);
+            let mut rels = if base.has_part(&before) { opc::parse_rels(base.part(&before)?)? } else { vec![] };
+            let mut output = if saved.has_part(&after) { opc::parse_rels(saved.part(&after)?)? } else { vec![] };
+            if slide {
+                rels.retain(|r| !ns::is_managed_rel_type(&r.rel_type));
+                output.retain(|r| !ns::is_managed_rel_type(&r.rel_type));
+            }
+            if rels.len() != output.len() {
+                return Err(malformed(format!("relationship count changed in {after}")));
+            }
+            for (rel, actual) in rels.iter().zip(&output) {
+                if rel.id != actual.id || rel.rel_type != actual.rel_type || rel.external != actual.external {
+                    return Err(malformed(format!("relationship {} changed in {after}", rel.id)));
+                }
+                if rel.external || !crate::writer::is_owned_rel_type(&rel.rel_type) {
+                    if rel.target != actual.target { return Err(malformed(format!("shared target changed in {after}"))); }
+                    continue;
+                }
+                let part = opc::resolve_target(&from, &rel.target)?;
+                let copy = opc::resolve_target(&to, &actual.target)?;
+                if let Some(previous) = copies.get(&part) {
+                    if previous != &copy { return Err(malformed(format!("inconsistent copy of {part}"))); }
+                    continue;
+                }
+                if base.has_part(&copy) || !claimed.insert(copy.clone())
+                    || types.content_type_for(&part) != output_types.content_type_for(&copy)
+                    || base.part(&part)? != saved.part(&copy)?
+                {
+                    return Err(malformed(format!("{copy} is not an independent copy of {part}")));
+                }
+                copies.insert(part.clone(), copy.clone());
+                pending.push((part, copy, false));
+            }
+            if slide {
+                for region in crate::reader::rel_regions(&after, &rels) {
+                    regions.insert((region.part, region.anchor), region.sha256);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A theme part that differs from the theme edit the model asks for (blocking).
 pub const PPTX_THEME_MISMATCH: &str = "PPTX_THEME_MISMATCH";
 
-/// `verify_bytes` for a deck with theme edits. Each theme part of the saved deck (`theme::theme_parts`) must be byte for
+/// Verify against the source package, including VBA and private relationships of slide copies.
+/// With a theme edit each theme part of the saved deck (`theme::theme_parts`) must be byte for
 /// byte the original part with `patch` written in (`theme::splice_theme`), and must read back with the values of
 /// `patch`; a theme part the save created (a new notes master) must be the edited slide master theme. Any other
-/// difference is blocking (PPTX_THEME_MISMATCH). Without a patch this is `verify_bytes`, where a changed theme part is
-/// PPTX_PART_CHANGED.
+/// difference is blocking (PPTX_THEME_MISMATCH). Without a patch a changed theme part is PPTX_PART_CHANGED.
 pub fn verify_bytes_with_theme(input: &VerifyInput<'_>, original: &Package, patch: Option<&ThemePatch>, bytes: &[u8]) -> PreservationVerification {
-    let Some(patch) = patch else { return verify_bytes(input, bytes) };
     let saved = match open_saved(bytes) {
         Ok(package) => package,
         Err(result) => return result,
     };
+    let Some(patch) = patch else { return verify_package(input, &saved, Some(original)) };
     let parts = match theme::theme_parts(original) {
         Ok(parts) => parts,
         Err(e) => {
@@ -149,7 +233,7 @@ pub fn verify_bytes_with_theme(input: &VerifyInput<'_>, original: &Package, patc
         manifest.parts.remove(part);
     }
     let unhashed = VerifyInput { pages: input.pages, mappings: input.mappings, slide_size: input.slide_size, manifest: &manifest, opaque: input.opaque };
-    let mut result = verify_package(&unhashed, &saved);
+    let mut result = verify_package(&unhashed, &saved, Some(original));
     let saved_parts = match theme::theme_parts(&saved) {
         Ok(saved_parts) => saved_parts,
         Err(e) => {

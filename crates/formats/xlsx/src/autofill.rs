@@ -73,7 +73,7 @@ fn cell_xml(pos: Pos, style: &str, out: &Out) -> DltResult<Vec<u8>> {
         Out::Empty => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}"/>"#),
         Out::Number(value) => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}"><v>{value}</v></c>"#),
         Out::Bool(flag) => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}" t="b"><v>{}</v></c>"#, u8::from(*flag)),
-        Out::Text(value) => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, xml::escape_text(value)?),
+        Out::Text(value) => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{}</t></is></c>"#, xml::escape_text(&sheet::encode_xstring(value))?),
         Out::Formula(formula) => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}"><f>{}</f></c>"#, xml::escape_text(formula)?),
         Out::Error(value) => format!(r#"<c xmlns="{NS}" r="{r}" s="{style}" t="e"><v>{}</v></c>"#, xml::escape_text(value)?),
     };
@@ -214,7 +214,7 @@ fn copied(source: &Source, shift: i64, vertical: bool) -> DltResult<Out> {
         Source::Error(text) => Out::Error(text.clone()),
         Source::Formula(text) => {
             let (rows, columns) = if vertical { (shift, 0) } else { (0, shift) };
-            Out::Formula(refshift::translate(text, rows, columns)?)
+            Out::Formula(translate_formula(text, rows, columns)?)
         }
     })
 }
@@ -276,6 +276,9 @@ fn date_series(values: &[f64], kind: AutoFillKind, index: i64) -> f64 {
     let (first, last) = (values[0], values[n - 1]);
     let steps = (n as i64 - 1).max(1);
     let fraction = first - first.floor();
+    if matches!(kind, AutoFillKind::Default | AutoFillKind::Series | AutoFillKind::Months) {
+        if let Some(day) = ironcalc::base::UserModel::autofill_month_end(values, index) { return day; }
+    }
     match kind {
         AutoFillKind::Weekdays => {
             let base = weekday_index(first);
@@ -321,24 +324,7 @@ fn text(line: &[Source], index: i64) -> Option<Out> {
             return Some(Out::Text(list[at as usize].clone()));
         }
     }
-    let split: Vec<(&str, &str)> = words
-        .iter()
-        .map(|word| {
-            let digits = word.len() - word.trim_end_matches(|c: char| c.is_ascii_digit()).len();
-            word.split_at(word.len() - digits)
-        })
-        .collect();
-    let prefix = split[0].0;
-    if split.iter().all(|(p, d)| !d.is_empty() && d.len() <= 18 && *p == prefix) {
-        let numbers: Vec<i64> = split.iter().map(|(_, d)| d.parse::<i64>().unwrap_or(0)).collect();
-        let width = split[0].1.len();
-        let padded = split[0].1.starts_with('0');
-        let step = if n >= 2 { (numbers[n - 1] - numbers[0]) / steps } else { 1 };
-        let value = numbers[0] + step * index;
-        let digits = if padded { format!("{:0width$}", value, width = width) } else { value.to_string() };
-        return Some(Out::Text(format!("{prefix}{digits}")));
-    }
-    None
+    ironcalc::base::UserModel::autofill_label(&words, index).map(Out::Text)
 }
 
 /// Fills `destination` from `source`, like Excel's AutoFill. The destination includes the source.

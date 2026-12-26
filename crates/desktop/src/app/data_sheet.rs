@@ -344,6 +344,7 @@ impl DesktopApp {
                 painter.text(Pos2::new(name.right() + 6.0, rect.center().y), Align2::LEFT_CENTER, unit, caption.clone(), palette.ink_3);
             }
             let response = ui.interact(rect, ui.id().with(("sheet-header", index)), Sense::click());
+            widgets::button_info(&response, &column.name);
             response.context_menu(|ui| {
                 ui.add_enabled_ui(sheet_ready, |ui| {
                     if widgets::menu_item(ui, palette, Some("chev-up"), "오름차순 정렬", "", false).clicked() {
@@ -373,7 +374,9 @@ impl DesktopApp {
             painter.rect_filled(number, CornerRadius::ZERO, palette.surface_2);
             painter.rect_stroke(number, CornerRadius::ZERO, line, StrokeKind::Inside);
             painter.text(number.center(), Align2::CENTER_CENTER, (row_index + 1).to_string(), caption.clone(), palette.ink_3);
-            ui.interact(number, ui.id().with(("sheet-row", row_index)), Sense::click()).context_menu(|ui| {
+            let header = ui.interact(number, ui.id().with(("sheet-row", row_index)), Sense::click());
+            widgets::button_info(&header, &(row_index + 1).to_string());
+            header.context_menu(|ui| {
                 if widgets::menu_item(ui, palette, Some("delete"), "행 삭제", "", false).clicked() {
                     remove = Some(("data.remove_row", json!({ "dataset_id": dataset.id, "row_id": row.id })));
                     ui.close();
@@ -421,7 +424,9 @@ impl DesktopApp {
                     let (align, x) = if numeric { (Align2::RIGHT_CENTER, rect.right() - 8.0) } else { (Align2::LEFT_CENTER, rect.left() + 8.0) };
                     painter.text(Pos2::new(x, rect.center().y), align, &cell.original, body.clone(), palette.ink);
                 }
-                if ui.interact(rect, ui.id().with(("sheet-cell", row_index, column_index)), Sense::click()).clicked() {
+                let response = ui.interact(rect, ui.id().with(("sheet-cell", row_index, column_index)), Sense::click());
+                widgets::button_info(&response, &format!("{} {} {}", row_index + 1, column.name, cell.map_or("", |cell| &cell.original)));
+                if response.clicked() {
                     start_edit = Some(DatasetCellEdit {
                         dataset_id: dataset.id.clone(),
                         version_hash: dataset.version_hash.clone(),

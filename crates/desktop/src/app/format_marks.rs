@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-use designllm_contracts::{ArtifactBody, ArtifactKind, FlowBlock, FlowDocument, Rect as EmuRect, RenderPage, SectionBreak};
+use designllm_contracts::{ArtifactBody, FlowBlock, FlowDocument, Rect as EmuRect, RenderPage, SectionBreak};
 use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use crate::{app::DesktopApp, theme};
@@ -187,11 +187,11 @@ fn marks_with(page: &RenderPage, document: &FlowDocument, ends: &Ends) -> Vec<Ma
 const MARK_INK: Color32 = Color32::from_rgb(0x4A, 0x6F, 0xA5);
 
 impl DesktopApp {
-    /// Draws the formatting marks of the Word page at `page_index` over its artboard `rect`, when 편집 기호 표시 is on and
+    /// Draws the formatting marks of the Word or Hangul page at `page_index` over its artboard `rect`, when 편집 기호 표시 is on and
     /// the page drawn is of the document's current revision (the source map and the text then agree). The marks of a page
     /// are worked out once per revision (`MarksCache`).
     pub(super) fn draw_formatting_marks(&mut self, painter: &Painter, palette: &theme::Palette, page_index: u32, rect: Rect) {
-        if !self.view_ref().formatting_marks || self.active.as_ref().is_none_or(|active| active.kind != ArtifactKind::Docx) {
+        if !self.view_ref().formatting_marks || self.active.as_ref().is_none_or(|active| !super::story::story_kind(active.kind)) {
             return;
         }
         let Some(artifact) = self.artifact.as_ref() else { return };
@@ -312,7 +312,7 @@ mod tests {
     }
 
     fn setup(section_break: SectionBreak) -> PageSetup {
-        PageSetup { size: Size { width: 1000, height: 2000 }, margin_left: 100, margin_top: 100, margin_right: 150, margin_bottom: 100, section_break, columns: Default::default() }
+        PageSetup { size: Size { width: 1000, height: 2000 }, margin_left: 100, margin_top: 100, margin_right: 150, margin_bottom: 100, section_break, ..Default::default() }
     }
 
     /// One line of `paragraph_id` from `start`, a box of width 10 per grapheme from x = 100, at `y`.

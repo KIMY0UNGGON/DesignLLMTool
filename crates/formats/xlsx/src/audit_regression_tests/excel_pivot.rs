@@ -14,7 +14,7 @@
 //! - `repeat`: opening the saved file again and editing an unrelated cell keeps every observation.
 //!
 //! The default test is a ratchet over the exact set in `excel_pivot_known.txt`; `excel_pivot_strict` lists every difference.
-use super::excel_axes::{empty, engine_open, position, ratchet, same_value, source, touch};
+use super::excel_axes::{empty, engine_open, position, ratchet, same_value, source};
 use super::*;
 use ::base64::Engine as _;
 
@@ -86,7 +86,7 @@ fn operation(artifact: &Artifact, step: &Value, labels: &BTreeMap<String, String
         "insert_rows" | "delete_rows" => {
             let object = sheet_number(artifact, step["sheet"].as_str().unwrap());
             let (row, count) = (number("row") - 1, number("count"));
-            office(object, if step["op"] == "insert_rows" { OfficeEdit::InsertRows { row, count } } else { OfficeEdit::DeleteRows { row, count } })
+            office(object, if step["op"] == "insert_rows" { OfficeEdit::InsertRows { row, count, above: false } } else { OfficeEdit::DeleteRows { row, count } })
         }
         "resize_table" => office(1, OfficeEdit::ResizeTable { name: text("name"), range: text("range") }),
         "format" => Operation::SetStyle {
@@ -422,7 +422,8 @@ fn invariants(case: &Value, seen: &Value, run: &Run, kind: ArtifactKind) -> BTre
     let assets = Assets::default();
     let ctx = EngineContext { assets: &assets, renderer: &Renderer };
     let book = engine_open(&run.bytes, kind, &assets);
-    match WorkbookEngine.prepare_change(&book, &[touch("18")], &ctx) {
+    let touch = Operation::SetText { node_id: format!("{}!Z1", sheet_number(&book, &order[0])), text: "18".into() };
+    match WorkbookEngine.prepare_change(&book, &[touch], &ctx) {
         Ok(changed) => {
             let again = WorkbookEngine.encode_native(&changed.artifact, &ctx).unwrap().bytes;
             let mut repeated = observe_saved(&again, &order, &run.labels);

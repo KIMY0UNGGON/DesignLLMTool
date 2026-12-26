@@ -28,6 +28,18 @@ impl<'a> Model<'a> {
                 CalcResult::Number(value) => {
                     accumulate(&mut sum, &mut sumsq, &mut count, value);
                 }
+                CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                    match self.cast_number(&value) {
+                        Some(value) => accumulate(&mut sum, &mut sumsq, &mut count, value),
+                        None => {
+                            return CalcResult::new_error(
+                                Error::VALUE,
+                                cell,
+                                "Expected numeric value".to_string(),
+                            )
+                        }
+                    }
+                }
                 CalcResult::Range { left, right } => {
                     if left.sheet != right.sheet {
                         return CalcResult::new_error(
@@ -98,7 +110,7 @@ impl<'a> Model<'a> {
         if count == 0 {
             // No numeric data at all
             return CalcResult::new_error(
-                Error::DIV,
+                Error::NUM,
                 cell,
                 "DEVSQ with no numeric data".to_string(),
             );

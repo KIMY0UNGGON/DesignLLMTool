@@ -381,11 +381,20 @@ fn insert_note(work: &mut State, paragraph_id: &str, offset: u32, text: &str, ki
     Ok(())
 }
 
+/// The note a reference run opens; none for a reference deleted as a tracked change, which shows no number.
+fn shown_note<'a>(records: &'a Records, id: &str) -> Option<&'a model::Footnote> {
+    match records.get(id) {
+        Some(Rec::Run { revision: Some(Revision::Deleted { .. }), .. }) => None,
+        Some(Rec::Run { note, .. }) => note.as_ref(),
+        _ => None,
+    }
+}
+
 /// The footnote and endnote reference runs of the document, in document order.
 fn note_runs(work: &State) -> Vec<Id> {
     let mut out = Vec::new();
     designllm_flow::tree::for_each_paragraph(&work.document, |p| {
-        out.extend(p.runs.iter().filter(|r| matches!(work.records.get(&r.id), Some(Rec::Run { note: Some(_), .. }))).map(|r| r.id.clone()));
+        out.extend(p.runs.iter().filter(|r| shown_note(&work.records, &r.id).is_some()).map(|r| r.id.clone()));
     });
     out
 }
@@ -398,7 +407,7 @@ fn renumber_notes(work: &mut State, changed: &mut Changed) {
     let mut renumbered = Vec::new();
     designllm_flow::tree::for_each_paragraph_mut(&mut work.document, |p| {
         for run in p.runs.iter_mut() {
-            if let Some(Rec::Run { note: Some(note), .. }) = records.get(&run.id) {
+            if let Some(note) = shown_note(records, &run.id) {
                 let kind = note.kind();
                 let number = numbers.entry(kind).or_default();
                 *number += 1;
@@ -463,12 +472,15 @@ fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut C
         }
         match spans.first() {
             Some(first) => (spans.clone(), (first.run, first.bytes.start), None),
-            None => match field_point.or_else(|| lp.insertion_point(range.start).map(|point| after_link_end(p, &work.records, &lp, range.start, point))) {
+            None => match field_point.or_else(|| lp.insertion_point(range.start).and_then(|point| after_link_end(p, &work.records, &lp, range.start, point))) {
                 Some(point) => (spans.clone(), point, None),
                 None => {
-                    // Only protected atoms (or nothing) next to the position: a new run is needed.
+                    // No adjacent plain run, or the paragraph ends with a link.
                     let at = if range.start == 0 {
                         0
+                    } else if range.start == lp.len() {
+                        // A link may still contain invisible runs after its last visible character.
+                        p.runs.len()
                     } else {
                         lp.graphemes[range.start as usize - 1].pieces.last().map(|piece| piece.run + 1).unwrap_or(0)
                     };
@@ -541,23 +553,11 @@ fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut C
     };
     let nonempty_before: BTreeSet<Id> = p.runs.iter().filter(|r| !r.protected && !r.text.is_empty()).map(|r| r.id.clone()).collect();
     if let Some(at) = new_run_at {
-        // The new run inherits the character style and direct formatting of its neighbour run.
-        let neighbour = if at > 0 { at - 1 } else { 0 };
-        let (style, neighbour_record) = match p.runs.get(neighbour) {
-            Some(r) if !r.protected => (r.style.clone(), run_record(&work.records, &r.id)),
-            Some(r) => (Style { ..r.style.clone() }, None),
-            None => (Style::default(), None),
-        };
-        let neighbour_id = p.runs.get(neighbour).map(|r| r.id.clone()).unwrap_or_default();
-        let (direct, rstyle, origin) = match neighbour_record {
-            Some((direct, rstyle, origin, false)) => (direct, rstyle, origin_outside_insertion(&work.records, &neighbour_id, origin)),
-            _ => (BTreeSet::new(), None, None),
-        };
-        let link = origin.and(run_link(&work.records, &neighbour_id));
-        let from = origin.and(run_from(&work.records, &neighbour_id));
+        let (style, direct, rstyle, _) = format_of(p, &work.records, Some(at.saturating_sub(1)));
+        let lead = take_leading_bookmarks(p, &mut work.records, at);
         let run_id = new_id();
         p.runs.insert(at, TextRun { style, ..TextRun::new(run_id.clone(), String::new()) });
-        work.records.insert(run_id.clone(), Rec::Run { origin, atom: false, direct, rstyle, lead: Vec::new(), range_starts: Vec::new(), range_ends: Vec::new(), revision: None, note: None, link, from });
+        work.records.insert(run_id.clone(), Rec::Run { origin: None, atom: false, direct, rstyle, lead, range_starts: Vec::new(), range_ends: Vec::new(), revision: None, note: None, link: None, from: None });
         changed.add(&run_id);
     }
     for piece in spans.iter().rev() {
@@ -602,16 +602,17 @@ fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut C
 
 /// Where text typed at grapheme boundary `at` goes when `point` (the end of the text before it) is the end of a link: at the
 /// start of the text after it, outside the link, as Word puts it (`ALM|B` typed X gives `ALM` linked, `XB` not; measured,
-/// `tests/word-oracle/inline_object_keys.py`, record 410). With no text after it the point stays (Word not measured).
-fn after_link_end(p: &Paragraph, records: &Records, lp: &LogicalParagraph, at: u32, point: (usize, usize)) -> (usize, usize) {
+/// `tests/word-oracle/inline_object_keys.py`, record 410). At paragraph end Word makes a new run in the last character's style.
+fn after_link_end(p: &Paragraph, records: &Records, lp: &LogicalParagraph, at: u32, point: (usize, usize)) -> Option<(usize, usize)> {
     let (run, byte) = point;
     let link = run_link(records, &p.runs[run].id);
     if link.is_none() || byte != p.runs[run].text.len() {
-        return point;
+        return Some(point);
     }
     match lp.graphemes.get(at as usize).filter(|next| !next.protected).and_then(|next| next.pieces.first()) {
-        Some(piece) if run_link(records, &p.runs[piece.run].id).is_none() => (piece.run, piece.bytes.start),
-        _ => point,
+        Some(piece) if run_link(records, &p.runs[piece.run].id).is_none() => Some((piece.run, piece.bytes.start)),
+        None if at == lp.len() => None,
+        _ => Some(point),
     }
 }
 
@@ -741,14 +742,13 @@ fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed
     // Word deletes a field the range takes whole inside one `w:del` (its characters, its code as `w:delInstrText` and its
     // result), and a link it takes whole as a deleted `HYPERLINK` field (record 414b, `tracked_object_delete.py`,
     // `tracked_field_forms.py`): the field's characters are marked here, and the save writes the link as a field. What Word does
-    // to a range that only crosses a field's edge, to typing over a whole field or link (it rewrites the paragraph), and to a
-    // field or link that already holds a tracked change is not done; those are refused and nothing changes.
+    // to a range that only crosses a field's edge and to a field or link that already holds a tracked change is not measured;
+    // those are refused and nothing changes. Text typed over a range that takes a field or link whole is an insertion beside
+    // that one deletion; typed over exactly a link it stays in the link (word-oracle/tracked_note_and_replace_cases.py).
     let fields = crate::field_keys::covered_fields(p, &work.records, range.start, range.end);
     let links = links_taken(p, &work.records, range.start, range.end);
     let refused = if crate::field_keys::deletion_cuts_field(p, &work.records, range.start, range.end) {
         Some("part of a field cannot be deleted as a tracked change")
-    } else if !text.is_empty() && (!(fields.is_empty() && links.is_empty()) || atom_shows_text(p, range)) {
-        Some("a whole field or link cannot be replaced as a tracked change")
     } else if fields.iter().any(|field| !field_takes_tracked(p, &work.records, field)) || links.iter().any(|link| !link_takes_tracked(p, &work.records, link)) {
         Some("a field or link that holds a tracked change or shows its code cannot be deleted whole as a tracked change")
     } else {
@@ -761,6 +761,12 @@ fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed
             Some(&range.paragraph_id),
         ));
     }
+    let over_link = !text.is_empty() && fields.is_empty() && links.len() == 1 && range_is_in_link(p, &work.records, range, &links[0]);
+    // The new text goes before the begin of a field it is typed over, and takes the formatting of the text around the range: a
+    // field's begin and a link's have none of the result's (Word's `w:noProof`, the style Hyperlink).
+    let field_begin = fields.first().and_then(|field| p.runs.get(field.begin_run)).map(|run| run.id.clone());
+    let replace_object = !text.is_empty() && !over_link && (!fields.is_empty() || !links.is_empty());
+    let around = if replace_object { text_beside(p, &work.records, range) } else { None };
     if !fields.is_empty() {
         crate::field_keys::delete_fields_tracked(p, &mut work.records, &fields, &date);
         changed.add(&p.id.clone());
@@ -786,10 +792,21 @@ fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed
         .unwrap_or(p.runs.len());
     let first_removed = spans.first().map(|piece| piece.run);
     let source = first_removed.or(if point > 0 { Some(point - 1) } else if point < p.runs.len() { Some(point) } else { None });
+    // Without surrounding text Word uses the paragraph defaults, not the field result's direct formatting.
+    let source = if replace_object && first_removed.is_none_or(|index| starts_object(p, &work.records, index, field_begin.as_deref())) {
+        around.and_then(|id| p.runs.iter().position(|run| run.id == id))
+    } else {
+        source
+    };
     let source = formatting_source(p, &work.records, source);
     let (style, direct, rstyle, origin) = format_of(p, &work.records, source);
-    let link = origin.and(source.and_then(|i| p.runs.get(i)).and_then(|run| run_link(&work.records, &run.id)));
-    let from = origin.and(source.and_then(|i| p.runs.get(i)).and_then(|run| run_from(&work.records, &run.id)));
+    // End, then typing, keeps the last character's formatting outside its hyperlink (410).
+    let neighbour = source.map(|i| &p.runs[i].id);
+    let linked = neighbour.and_then(|id| run_link(&work.records, id));
+    let at_link_end = spans.is_empty() && point == p.runs.len() && linked.is_some();
+    let origin = origin.filter(|_| !at_link_end);
+    let link = origin.and(linked);
+    let from = origin.and(neighbour.and_then(|id| run_from(&work.records, id)));
     // Removed runs, last to first, so earlier indices stay valid.
     let mut first_deleted: Option<Id> = None;
     for piece in spans.iter().rev() {
@@ -813,7 +830,7 @@ fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed
     }
     // New text goes before the first deletion: Word writes the insertion ahead of the deletion (w:ins, then w:del). A deleted
     // object counts (record 414).
-    let first_deleted = first_deleted.into_iter().chain(deleted_atoms).filter_map(|id| p.runs.iter().position(|r| r.id == id)).min();
+    let first_deleted = first_deleted.into_iter().chain(deleted_atoms).chain(field_begin.filter(|_| !text.is_empty())).filter_map(|id| p.runs.iter().position(|r| r.id == id)).min();
     let insert_at = match first_deleted {
         Some(index) => index,
         None => first_removed.unwrap_or(point),
@@ -848,17 +865,41 @@ fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed
     Ok(())
 }
 
-/// Whether graphemes `[start, end)` of the range hold a protected object that shows text rather than the object character: a
-/// simple field shows its result (a picture shows U+FFFC). Typing over a field with Track Changes on is not done (414b).
-fn atom_shows_text(p: &Paragraph, range: &TextRange) -> bool {
+/// Whether the shown text of `link` is exactly the range.
+fn range_is_in_link(p: &Paragraph, records: &Records, range: &TextRange, link: &LinkKey) -> bool {
     let lp = LogicalParagraph::new(p);
-    let (start, end) = (range.start as usize, (range.end as usize).min(lp.graphemes.len()));
-    start < end
-        && lp.graphemes[start..end]
-            .iter()
-            .filter(|grapheme| grapheme.protected)
-            .filter_map(|grapheme| grapheme.pieces.first())
-            .any(|piece| p.runs[piece.run].text != "\u{FFFC}")
+    p.runs.iter().enumerate().all(|(index, run)| {
+        let (first, last) = lp.run_range(index);
+        first >= last || last <= range.start || range.end <= first || link_of(records, &run.id).as_ref() == Some(link)
+    })
+}
+
+/// The link of a run.
+fn link_of(records: &Records, id: &str) -> Option<LinkKey> {
+    match records.get(id) {
+        Some(Rec::Run { origin: Some(origin), link: Some(_), from, .. }) => Some((*origin, from.clone())),
+        _ => None,
+    }
+}
+
+/// The text run nearest to the range, the one before it first, that is in no link and no field: the text typed over the range is
+/// formatted as it is.
+fn text_beside(p: &Paragraph, records: &Records, range: &TextRange) -> Option<Id> {
+    let lp = LogicalParagraph::new(p);
+    let results = crate::field_keys::field_results(p, records);
+    let plain = |index: &usize| {
+        let run = &p.runs[*index];
+        let (first, last) = lp.run_range(*index);
+        first < last && !run.protected && link_of(records, &run.id).is_none() && !results.iter().any(|field| field.graphemes.start <= first && last <= field.graphemes.end)
+    };
+    let before = (0..p.runs.len()).rev().filter(|index| lp.run_range(*index).0 < range.start).find(plain);
+    let after = || (0..p.runs.len()).filter(|index| lp.run_range(*index).1 > range.end).find(plain);
+    before.or_else(after).map(|index| p.runs[index].id.clone())
+}
+
+/// Whether the removed text that starts at run `index` starts with a link or with the field that begins at the run `begin`.
+fn starts_object(p: &Paragraph, records: &Records, index: usize, begin: Option<&str>) -> bool {
+    link_of(records, &p.runs[index].id).is_some() || begin.and_then(|id| p.runs.iter().position(|run| run.id == id)).is_some_and(|begin| begin <= index)
 }
 
 /// A `w:hyperlink` of a paragraph: its child index and the element it is a child of when that is not the paragraph (a copy, 395).
@@ -914,7 +955,7 @@ fn link_takes_tracked(p: &Paragraph, records: &Records, link: &LinkKey) -> bool 
 /// Deletes the protected atoms in `range` as a tracked change (record 414): each one becomes a deleted run that shows nothing
 /// (not protected, no text) and keeps its record, which the writer writes inside `w:del` (Word, `tracked_object_delete.py`:
 /// `<w:del><w:r><w:drawing/></w:r></w:del>`). An atom this engine's author inserted is removed outright, as its text is. A note
-/// reference is refused (its note, record 417). Returns how many graphemes the atoms were, and the ids of the atoms now deleted.
+/// reference is one: the save marks its note as deleted too (`footnote::mark_deleted`). Returns how many graphemes the atoms were, and the ids of the atoms now deleted.
 fn delete_atoms_tracked(p: &mut Paragraph, records: &mut Records, range: &TextRange, date: &str, changed: &mut Changed) -> DltResult<(u32, Vec<Id>)> {
     let atoms: Vec<usize> = {
         let lp = LogicalParagraph::new(p);
@@ -931,7 +972,7 @@ fn delete_atoms_tracked(p: &mut Paragraph, records: &mut Records, range: &TextRa
         changed.add(&id);
         match records.get_mut(&id) {
             Some(Rec::Run { revision: Some(Revision::Inserted { author, .. }), .. }) if author == model::REVISION_AUTHOR => drop_run(p, records, index)?,
-            Some(Rec::Run { atom: true, note: None, revision: revision @ None, .. }) => {
+            Some(Rec::Run { atom: true, revision: revision @ None, .. }) => {
                 let shown = std::mem::take(&mut p.runs[index].text);
                 p.runs[index].protected = false;
                 *revision = Some(Revision::Deleted { date: date.to_string(), text: shown, within: None, id: None });
@@ -2565,6 +2606,9 @@ fn set_page_setup(
     changed: &mut Changed,
     diagnostics: &mut Vec<designllm_contracts::Diagnostic>,
 ) -> DltResult<()> {
+    if setup.hide_first_header || setup.hide_first_footer {
+        return Err(DltError::unsupported("hide_first_header and hide_first_footer are Hangul settings. In DOCX use w:titlePg and StoryKind::First."));
+    }
     if let Some(problem) = page_setup_problem(setup) {
         return Err(DltError::invalid(problem));
     }
@@ -2607,6 +2651,7 @@ fn set_page_setup(
         margin_top: round("margin_top", setup.margin_top)?,
         margin_right: round("margin_right", setup.margin_right)?,
         margin_bottom: round("margin_bottom", setup.margin_bottom)?,
+        ..Default::default()
     };
     if let Some(problem) = page_setup_problem(&applied) {
         return Err(DltError::invalid(problem));

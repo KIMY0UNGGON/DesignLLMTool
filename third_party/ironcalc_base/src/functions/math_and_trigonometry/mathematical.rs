@@ -10,6 +10,14 @@ use crate::{
 };
 use std::f64::consts::PI;
 
+fn trig_argument(n: f64) -> Result<f64, Error> {
+    if n.abs() >= 134_217_728.0 {
+        Err(Error::NUM)
+    } else {
+        Ok(n)
+    }
+}
+
 impl<'a> Model<'a> {
     pub(crate) fn fn_min(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         self.min_or_max(args, cell, f64::min)
@@ -124,11 +132,11 @@ impl<'a> Model<'a> {
         let min_length = if arg_count == 3 {
             match self.get_number(&args[2], cell) {
                 Ok(f) => {
-                    if f < 0.0 {
+                    if !(0.0..256.0).contains(&f) {
                         return CalcResult::Error {
                             error: Error::NUM,
                             origin: cell,
-                            message: "Minimum length must be non-negative".to_string(),
+                            message: "Minimum length must be between 0 and 255".to_string(),
                         };
                     }
                     f.trunc() as usize
@@ -148,11 +156,11 @@ impl<'a> Model<'a> {
         }
 
         // number must be >= 0
-        if value < 0 {
+        if !(0..(1_i64 << 53)).contains(&value) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
-                message: "Number must be non-negative".to_string(),
+                message: "Number must be in [0, 2^53)".to_string(),
             };
         }
 
@@ -206,14 +214,15 @@ impl<'a> Model<'a> {
                 message: "Radix must be between 2 and 36".to_string(),
             };
         }
-        match i64::from_str_radix(&text, radix as u32) {
-            Ok(n) => CalcResult::Number(n as f64),
-            Err(_) => CalcResult::Error {
-                error: Error::VALUE,
-                origin: cell,
-                message: format!("'{}' is not a valid number in base {}", text, radix),
-            },
+        let text = text.trim_start();
+        let mut value = 0.0;
+        for ch in text.chars() {
+            let Some(digit) = ch.to_digit(radix as u32) else {
+                return CalcResult::new_error(Error::NUM, cell, "Invalid digit".into());
+            };
+            value = value * radix as f64 + digit as f64;
         }
+        CalcResult::Number(value)
     }
 
     /// SUM(number1, [number2], ...)
@@ -627,6 +636,9 @@ impl<'a> Model<'a> {
                 message: "Divide by 0".to_string(),
             };
         }
+        if (value / divisor).abs() >= 1_125_900_000_000.0 {
+            return CalcResult::new_error(Error::NUM, cell, "MOD quotient too large".into());
+        }
         let result = value - divisor * (value / divisor).floor();
         CalcResult::Number(result)
     }
@@ -743,7 +755,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let significance = if arg_count > 1 {
+        let significance = if arg_count > 1 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number(&args[1], cell) {
                 Ok(f) => f.abs(),
                 Err(s) => return s,
@@ -788,7 +800,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let significance = if arg_count > 1 {
+        let significance = if arg_count > 1 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number(&args[1], cell) {
                 Ok(f) => f.abs(),
                 Err(s) => return s,
@@ -819,7 +831,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let significance = if arg_count > 1 {
+        let significance = if arg_count > 1 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number(&args[1], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
@@ -865,7 +877,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let significance = if arg_count > 1 {
+        let significance = if arg_count > 1 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number(&args[1], cell) {
                 Ok(f) => f.abs(),
                 Err(s) => return s,
@@ -968,16 +980,20 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::ln(f))
     });
-    single_number_fn!(fn_sin, |f| Ok(f64::sin(f)));
-    single_number_fn!(fn_cos, |f| Ok(f64::cos(f)));
-    single_number_fn!(fn_tan, |f| Ok(f64::tan(f)));
+    single_number_fn!(fn_sin, |f| trig_argument(f).map(f64::sin));
+    single_number_fn!(fn_cos, |f| trig_argument(f).map(f64::cos));
+    single_number_fn!(fn_tan, |f| trig_argument(f).map(f64::tan));
     single_number_fn!(fn_sinh, |f| Ok(f64::sinh(f)));
     single_number_fn!(fn_cosh, |f| Ok(f64::cosh(f)));
     single_number_fn!(fn_tanh, |f| Ok(f64::tanh(f)));
     single_number_fn!(fn_asin, |f| Ok(f64::asin(f)));
     single_number_fn!(fn_acos, |f| Ok(f64::acos(f)));
     single_number_fn!(fn_atan, |f| Ok(f64::atan(f)));
-    single_number_fn!(fn_asinh, |f| Ok(f64::asinh(f)));
+    single_number_fn!(fn_asinh, |f: f64| if !(f * f).is_finite() {
+        Err(Error::NUM)
+    } else {
+        Ok(f64::asinh(f))
+    });
     single_number_fn!(fn_acosh, |f| Ok(f64::acosh(f)));
     single_number_fn!(fn_atanh, |f| Ok(f64::atanh(f)));
     single_number_fn!(fn_abs, |f| Ok(f64::abs(f)));
@@ -986,11 +1002,15 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::sqrt(f))
     });
-    single_number_fn!(fn_sqrtpi, |f: f64| if f < 0.0 {
-        Err(Error::NUM)
-    } else {
-        Ok((f * PI).sqrt())
-    });
+    single_number_fn!(
+        fn_sqrtpi,
+        |f: f64| if f < 0.0 {
+            Err(Error::NUM)
+        } else {
+            Ok((f * PI).sqrt())
+        },
+        false
+    );
 
     single_number_fn!(fn_acot, |f| {
         let v = f64::atan(1.0 / f);
@@ -1007,11 +1027,11 @@ impl<'a> Model<'a> {
     } else {
         Ok(0.5 * (f64::ln((f + 1.0) / (f - 1.0))))
     });
-    single_number_fn!(fn_cot, |f| if f == 0.0 {
+    single_number_fn!(fn_cot, |f| trig_argument(f).and_then(|n| if n == 0.0 {
         Err(Error::DIV)
     } else {
-        Ok(f64::cos(f) / f64::sin(f))
-    });
+        Ok(n.cos() / n.sin())
+    }));
     single_number_fn!(fn_coth, |f: f64| if f == 0.0 {
         Err(Error::DIV)
     } else if f.abs() > 20.0 {
@@ -1020,22 +1040,22 @@ impl<'a> Model<'a> {
     } else {
         Ok(f64::cosh(f) / f64::sinh(f))
     });
-    single_number_fn!(fn_csc, |f| if f == 0.0 {
+    single_number_fn!(fn_csc, |f| trig_argument(f).and_then(|n| if n == 0.0 {
         Err(Error::DIV)
     } else {
-        Ok(1.0 / f64::sin(f))
-    });
+        Ok(1.0 / n.sin())
+    }));
     single_number_fn!(fn_csch, |f| if f == 0.0 {
         Err(Error::DIV)
     } else {
         Ok(1.0 / f64::sinh(f))
     });
-    single_number_fn!(fn_sec, |f| Ok(1.0 / f64::cos(f)));
+    single_number_fn!(fn_sec, |f| trig_argument(f).map(|n| 1.0 / n.cos()));
     single_number_fn!(fn_sech, |f| Ok(1.0 / f64::cosh(f)));
     single_number_fn!(fn_exp, |f: f64| Ok(f64::exp(f)));
     single_number_fn!(fn_fact, |x: f64| {
         let x = x.floor();
-        if x < 0.0 {
+        if !(0.0..=170.0).contains(&x) {
             return Err(Error::NUM);
         }
         let mut acc = 1.0;
@@ -1046,22 +1066,26 @@ impl<'a> Model<'a> {
         }
         Ok(acc)
     });
-    single_number_fn!(fn_factdouble, |x: f64| {
-        let x = x.floor();
-        if x < -1.0 {
-            return Err(Error::NUM);
-        }
-        if x < 0.0 {
-            return Ok(1.0);
-        }
-        let mut acc = 1.0;
-        let mut k = if x % 2.0 == 0.0 { 2.0 } else { 1.0 };
-        while k <= x {
-            acc *= k;
-            k += 2.0;
-        }
-        Ok(acc)
-    });
+    single_number_fn!(
+        fn_factdouble,
+        |x: f64| {
+            let x = x.floor();
+            if !(-1.0..=300.0).contains(&x) {
+                return Err(Error::NUM);
+            }
+            if x < 0.0 {
+                return Ok(1.0);
+            }
+            let mut acc = 1.0;
+            let mut k = if x % 2.0 == 0.0 { 2.0 } else { 1.0 };
+            while k <= x {
+                acc *= k;
+                k += 2.0;
+            }
+            Ok(acc)
+        },
+        false
+    );
     single_number_fn!(fn_sign, |f| {
         if f == 0.0 {
             Ok(0.0)

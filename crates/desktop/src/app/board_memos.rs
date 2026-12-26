@@ -233,6 +233,7 @@ impl DesktopApp {
                     }
                 }
                 let already_selected = self.selected_board_memo.as_deref() == Some(memo.id.as_str());
+                crate::widgets::control_info(&response, &memo.text, egui::accesskit::Role::Button, Some(already_selected));
                 if response.double_clicked() || (response.clicked() && already_selected) {
                     self.region_clicked = true;
                     self.select_board_memo(&memo.id);
@@ -1402,6 +1403,8 @@ fn color_swatch(ui: &mut Ui, palette: &theme::Palette, hex: &str, selected: bool
     } else if response.hovered() {
         ui.painter().rect_stroke(rect.shrink(2.0), CornerRadius::same(6), Stroke::new(1.0, palette.accent), egui::StrokeKind::Inside);
     }
+    crate::widgets::control_info(&response, hex, egui::accesskit::Role::RadioButton, Some(selected));
+    crate::widgets::focus_ring(ui, &response, palette);
     response.clicked()
 }
 

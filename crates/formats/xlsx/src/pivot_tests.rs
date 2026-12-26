@@ -1,6 +1,6 @@
 //! Pivot tests (X5-F). The layout expectations are the cell texts Excel 16 (Korean) shows for the 5-row source table below; they were
 //! measured with COM in `target/agile/x5/p/p_exp2.py` and `p_exp3.py` (cases c01..c18 and d01..d10).
-use super::pivot_layout::{compute, number_text, Cell, Key, Out, Source};
+use super::pivot_layout::{compute, compute_keeping_order, number_text, Cell, Key, Layout, Out, Source};
 use super::*;
 #[path = "pivot_regression_tests.rs"]
 mod regression;
@@ -98,7 +98,7 @@ fn c03_column_field_with_two_values_nests_values_and_grand_per_value() {
 #[test]
 fn c04_two_values_without_columns_caption_in_header_row() {
     let s = spec(&["지역"], &[], vec![value("매출", WorkbookPivotFunction::Sum), value("수량", WorkbookPivotFunction::Sum)]);
-    expect(grid(&s), &[". | 값 | .", "행 레이블 | 합계 : 매출 | 합계 : 수량", "부산 | 35 | 7", "서울 | 37 | 8", "총합계 | 72 | 15"]);
+    expect(grid(&s), &["행 레이블 | 합계 : 매출 | 합계 : 수량", "부산 | 35 | 7", "서울 | 37 | 8", "총합계 | 72 | 15"]);
 }
 
 #[test]
@@ -326,6 +326,40 @@ fn d08_percent_of_column_beside_plain_sum() {
             "총합계 | 100.00% | 9 | 100.00% | 6 | 100.00% | 15",
         ],
     );
+}
+
+/// Sum over a record of blank cells is blank (bug 105); text in the record gives a positive 0, never -0.
+#[test]
+fn sum_of_blank_cells_is_blank_and_text_sums_to_positive_zero() {
+    use super::pivot_layout::aggregate;
+    let blank = Key::Blank;
+    assert_eq!(aggregate(WorkbookPivotFunction::Sum, &[&blank, &blank]), None);
+    assert_eq!(aggregate(WorkbookPivotFunction::Sum, &[]), None);
+    let text = Key::Text("x".into());
+    let zero = aggregate(WorkbookPivotFunction::Sum, &[&blank, &text]).expect("text record shows 0");
+    assert!(zero == 0.0 && zero.is_sign_positive(), "got {zero:?}");
+}
+
+/// A refresh keeps the item order of the table it replaces; a new item goes after them, in ascending order (bug 103). A sort wins.
+#[test]
+fn refresh_keeps_item_order_and_appends_new_items() {
+    let mut s = source();
+    s.records.push(vec![text("대구"), text("A"), num(1.0), num(1.0)]);
+    let labels = |layout: &Layout| layout.items[0].iter().map(|k| k.label()).collect::<Vec<_>>();
+    let rows = spec(&["지역"], &[], vec![value("매출", WorkbookPivotFunction::Sum)]);
+    let fresh = compute(&s, &rows).expect("layout");
+    assert_eq!(labels(&fresh), ["대구", "부산", "서울"]);
+    let previous = vec![vec!["서울".to_string(), "부산".to_string()], vec![], vec![], vec![]];
+    let kept = compute_keeping_order(&s, &rows, &previous).expect("layout");
+    assert_eq!(labels(&kept), ["서울", "부산", "대구"]);
+    let mut sorted = rows.clone();
+    sorted.sorts = vec![WorkbookPivotSort { field: "지역".into(), descending: true }];
+    let by_sort = compute_keeping_order(&s, &sorted, &previous).expect("layout");
+    assert_eq!(labels(&by_sort), ["서울", "부산", "대구"]);
+    let mut desc_previous = previous.clone();
+    desc_previous[0] = vec!["부산".to_string(), "서울".to_string()];
+    let by_sort_over_old = compute_keeping_order(&s, &sorted, &desc_previous).expect("layout");
+    assert_eq!(labels(&by_sort_over_old), ["서울", "부산", "대구"]);
 }
 
 /// The summary functions on the measured groups: 부산 = {30, 5}, 서울 = {10, 20, 7}, all = both. Values are the ones Excel 16 returned.
@@ -572,7 +606,7 @@ fn create_writes_the_body_and_a_table_that_reads_back_with_its_spec() {
     assert_eq!(input(&created, "F6"), "72");
     let tables = pivot_tables(&created);
     assert_eq!(tables.len(), 1);
-    assert_eq!(tables[0].name, "PivotTable1");
+    assert_eq!(tables[0].name, "피벗 테이블1");
     assert_eq!(tables[0].range, "E3:F6");
     assert_eq!(tables[0].spec.rows, vec!["지역".to_string()]);
     let package = package_of(&created, &assets);
@@ -601,13 +635,13 @@ fn set_spec_relays_the_body_and_keeps_the_table_name() {
         values: vec![value("매출", WorkbookPivotFunction::Sum)],
         ..Default::default()
     };
-    let laid = edit(&created, &assets, OfficeEdit::PivotSetSpec { name: "PivotTable1".into(), spec }).unwrap();
+    let laid = edit(&created, &assets, OfficeEdit::PivotSetSpec { name: "피벗 테이블1".into(), spec }).unwrap();
     assert_eq!(input(&laid, "E3"), "합계 : 매출");
     assert_eq!(input(&laid, "F3"), "열 레이블");
     assert_eq!(input(&laid, "F5"), "30");
     assert_eq!(input(&laid, "H7"), "72");
     let tables = pivot_tables(&laid);
-    assert_eq!(tables[0].name, "PivotTable1");
+    assert_eq!(tables[0].name, "피벗 테이블1");
     assert_eq!(tables[0].range, "E3:H7");
     assert_eq!(tables[0].spec.columns, vec!["제품".to_string()]);
 }
@@ -616,7 +650,7 @@ fn set_spec_relays_the_body_and_keeps_the_table_name() {
 fn delete_clears_the_cells_and_removes_the_table_parts() {
     let assets = Assets::default();
     let created = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();
-    let deleted = edit(&created, &assets, OfficeEdit::PivotDelete { name: "PivotTable1".into() }).unwrap();
+    let deleted = edit(&created, &assets, OfficeEdit::PivotDelete { name: "피벗 테이블1".into() }).unwrap();
     assert_eq!(input(&deleted, "E4"), "");
     assert_eq!(input(&deleted, "F6"), "");
     assert!(pivot_tables(&deleted).is_empty());
@@ -639,33 +673,33 @@ fn moving_a_pivot_source_is_refused_even_when_the_table_is_on_another_sheet() {
     let assets = Assets::default();
     let book = edit(&sales(&assets), &assets, by_region("A1:C6", "A3", true)).unwrap();
     for op in [
-        OfficeEdit::InsertRows { row: 0, count: 1 },
+        OfficeEdit::InsertRows { row: 0, count: 1, above: false },
         OfficeEdit::DeleteColumns { column: 0, count: 1 },
         OfficeEdit::InsertCells { range: "A2".into(), shift: InsertShift::Down },
     ] {
-        let err = edit(&book, &assets, op).unwrap_err();
+        let err = WorkbookEngine.prepare_change(&book, &[Operation::EditOfficeObject { object_id: "2".into(), edit: op }], &ctx(&assets)).unwrap_err();
         assert!(err.message.contains("pivot source"), "{}", err.message);
     }
-    edit(&book, &assets, OfficeEdit::InsertRows { row: 20, count: 1 }).unwrap();
+    WorkbookEngine.prepare_change(&book, &[Operation::EditOfficeObject { object_id: "2".into(), edit: OfficeEdit::InsertRows { row: 20, count: 1, above: false } }], &ctx(&assets)).unwrap();
 }
 
 #[test]
-fn create_on_a_new_sheet_appends_the_sheet_and_puts_the_table_there() {
+fn new_pivot_sheet_precedes_active_sheet_and_keeps_original_source() {
     let assets = Assets::default();
     let created = edit(&sales(&assets), &assets, by_region("A1:C6", "A3", true)).unwrap();
     assert_eq!(sheet_names(&created).len(), 2);
-    assert_eq!(sheet_names(&created)[1], "Sheet2");
-    assert_eq!(input_on(&created, 1, "A3"), "행 레이블");
-    assert_eq!(input_on(&created, 1, "B3"), "합계 : 매출");
-    assert_eq!(input_on(&created, 1, "A4"), "부산");
-    assert_eq!(input_on(&created, 1, "B4"), "35");
-    assert_eq!(input_on(&created, 1, "B6"), "72");
-    assert_eq!(input_on(&created, 0, "E3"), "", "the source sheet gets no table cells");
-    assert!(tables_on(&created, 0).is_empty());
-    let on_new = tables_on(&created, 1);
+    assert_eq!(sheet_names(&created)[0], "Sheet2");
+    assert_eq!(input_on(&created, 0, "A3"), "행 레이블");
+    assert_eq!(input_on(&created, 0, "B3"), "합계 : 매출");
+    assert_eq!(input_on(&created, 0, "A4"), "부산");
+    assert_eq!(input_on(&created, 0, "B4"), "35");
+    assert_eq!(input_on(&created, 0, "B6"), "72");
+    assert_eq!(input_on(&created, 1, "E3"), "", "the source sheet gets no table cells");
+    assert!(tables_on(&created, 1).is_empty());
+    let on_new = tables_on(&created, 0);
     assert_eq!(on_new.len(), 1);
-    assert_eq!((on_new[0].name.as_str(), on_new[0].range.as_str()), ("PivotTable1", "A3:B6"));
-    assert_eq!(on_new[0].source_sheet, sheet_names(&created)[0]);
+    assert_eq!((on_new[0].name.as_str(), on_new[0].range.as_str()), ("피벗 테이블1", "A3:B6"));
+    assert_eq!(on_new[0].source_sheet, sheet_names(&created)[1]);
 }
 
 #[test]
@@ -704,9 +738,9 @@ fn a_source_change_refreshes_the_table_without_a_refresh_command() {
 fn a_change_on_the_source_sheet_refreshes_a_table_on_a_new_sheet() {
     let assets = Assets::default();
     let created = edit(&sales(&assets), &assets, by_region("A1:C6", "A3", true)).unwrap();
-    let changed = typed(&created, &assets, &[("C3", "50")]);
-    assert_eq!(input_on(&changed, 1, "B5"), "67");
-    assert_eq!(input_on(&changed, 1, "B6"), "102");
+    let changed = WorkbookEngine.prepare_change(&created, &[Operation::SetText { node_id: "2!C3".into(), text: "50".into() }], &ctx(&assets)).unwrap().artifact;
+    assert_eq!(input_on(&changed, 0, "B5"), "67");
+    assert_eq!(input_on(&changed, 0, "B6"), "102");
 }
 
 #[test]
@@ -754,10 +788,10 @@ fn a_new_table_keeps_the_existing_table_and_the_sheet_data_validation() {
     let validated = edit(&sales(&assets), &assets, OfficeEdit::SetDataValidation { range: "D2:D6".into(), rule }).unwrap();
     let first = edit(&validated, &assets, region_sales("E3")).unwrap();
     let second = edit(&first, &assets, by_region("A1:C6", "A3", true)).unwrap();
-    assert_eq!(tables_on(&second, 0).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["PivotTable1"]);
-    assert_eq!(tables_on(&second, 1)[0].name, "PivotTable2");
-    assert_eq!(input_on(&second, 0, "F5"), "37");
-    assert!(sheet_xml(&second, &assets, 0).contains("dataValidation"), "the validation of the source sheet survives");
+    assert_eq!(tables_on(&second, 1).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["피벗 테이블1"]);
+    assert_eq!(tables_on(&second, 0)[0].name, "피벗 테이블2");
+    assert_eq!(input_on(&second, 1, "F5"), "37");
+    assert!(sheet_xml(&second, &assets, 1).contains("dataValidation"), "the validation of the source sheet survives");
 }
 
 #[test]
@@ -771,7 +805,7 @@ fn a_table_that_would_grow_over_a_value_is_refused_and_nothing_is_written() {
         values: vec![value("매출", WorkbookPivotFunction::Sum)],
         ..Default::default()
     };
-    let error = edit(&blocked, &assets, OfficeEdit::PivotSetSpec { name: "PivotTable1".into(), spec }).unwrap_err();
+    let error = edit(&blocked, &assets, OfficeEdit::PivotSetSpec { name: "피벗 테이블1".into(), spec }).unwrap_err();
     assert!(error.message.contains("G4"), "{}", error.message);
     assert_eq!(input(&blocked, "G4"), "x");
     assert_eq!(input(&blocked, "E4"), "부산");

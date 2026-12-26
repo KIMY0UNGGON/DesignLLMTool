@@ -79,6 +79,20 @@ fn vdb_depr_between(
     factor: f64,
     straight_line: bool,
 ) -> f64 {
+    if straight_line && start_period.fract() != 0.0 {
+        // Excel starts a new schedule at the fractional start, using the
+        // book value at that point and the original declining-balance rate.
+        let accumulated = vdb_total_depr(cost, salvage, life, start_period, factor, true);
+        let remaining_life = life - start_period;
+        return vdb_total_depr(
+            cost - accumulated,
+            salvage,
+            remaining_life,
+            end_period - start_period,
+            factor * remaining_life / life,
+            true,
+        );
+    }
     vdb_total_depr(cost, salvage, life, end_period, factor, straight_line)
         - vdb_total_depr(cost, salvage, life, start_period, factor, straight_line)
 }
@@ -372,8 +386,8 @@ impl<'a> Model<'a> {
         };
         // no_switch defaults to FALSE => switch to straight line.
         let no_switch = if arg_count > 6 {
-            match self.get_number(&args[6], cell) {
-                Ok(f) => f != 0.0,
+            match self.get_boolean(&args[6], cell) {
+                Ok(value) => value,
                 Err(s) => return s,
             }
         } else {
@@ -382,7 +396,7 @@ impl<'a> Model<'a> {
         if cost < 0.0
             || salvage < 0.0
             || life <= 0.0
-            || factor <= 0.0
+            || factor < 0.0
             || start_period < 0.0
             || start_period > life
             || end_period > life
@@ -394,6 +408,9 @@ impl<'a> Model<'a> {
         // When switching to straight line, life, start and end cannot all coincide.
         if !no_switch && life == start_period && start_period == end_period {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
+        }
+        if start_period == end_period || factor == 0.0 {
+            return CalcResult::Number(0.0);
         }
         let straight_line = !no_switch;
         let result = vdb_depr_between(
@@ -417,27 +434,27 @@ impl<'a> Model<'a> {
         if !(6..=7).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let cost = match self.get_number(&args[0], cell) {
+        let cost = match self.get_number_no_bools(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let date_purchased_serial = match self.get_number(&args[1], cell) {
+        let date_purchased_serial = match self.get_number_no_bools(&args[1], cell) {
             Ok(f) => f.floor() as i64,
             Err(s) => return s,
         };
-        let first_period_serial = match self.get_number(&args[2], cell) {
+        let first_period_serial = match self.get_number_no_bools(&args[2], cell) {
             Ok(f) => f.floor() as i64,
             Err(s) => return s,
         };
-        let salvage = match self.get_number(&args[3], cell) {
+        let salvage = match self.get_number_no_bools(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let period = match self.get_number(&args[4], cell) {
+        let period = match self.get_number_no_bools(&args[4], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[5], cell) {
+        let rate = match self.get_number_no_bools(&args[5], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
@@ -451,21 +468,21 @@ impl<'a> Model<'a> {
         };
         if cost < 0.0
             || salvage < 0.0
-            || salvage >= cost
+            || salvage > cost
             || period < 0.0
             || rate <= 0.0
-            || date_purchased_serial >= first_period_serial
+            || date_purchased_serial > first_period_serial
         {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         }
         if !(0..=4).contains(&basis) || basis == 2 {
             return CalcResult::new_error(Error::NUM, cell, "invalid basis".to_string());
         }
-        let date_purchased = match from_excel_date(date_purchased_serial) {
+        let date_purchased = match from_excel_date(date_purchased_serial.saturating_add(self.financial_date_offset())) {
             Ok(d) => d,
             Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
         };
-        let first_period = match from_excel_date(first_period_serial) {
+        let first_period = match from_excel_date(first_period_serial.saturating_add(self.financial_date_offset())) {
             Ok(d) => d,
             Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
         };
@@ -493,27 +510,27 @@ impl<'a> Model<'a> {
         if !(6..=7).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let cost = match self.get_number(&args[0], cell) {
+        let cost = match self.get_number_no_bools(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let date_purchased_serial = match self.get_number(&args[1], cell) {
+        let date_purchased_serial = match self.get_number_no_bools(&args[1], cell) {
             Ok(f) => f.floor() as i64,
             Err(s) => return s,
         };
-        let first_period_serial = match self.get_number(&args[2], cell) {
+        let first_period_serial = match self.get_number_no_bools(&args[2], cell) {
             Ok(f) => f.floor() as i64,
             Err(s) => return s,
         };
-        let salvage = match self.get_number(&args[3], cell) {
+        let salvage = match self.get_number_no_bools(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let period = match self.get_number(&args[4], cell) {
+        let period = match self.get_number_no_bools(&args[4], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[5], cell) {
+        let rate = match self.get_number_no_bools(&args[5], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
@@ -527,10 +544,10 @@ impl<'a> Model<'a> {
         };
         if cost < 0.0
             || salvage < 0.0
-            || salvage >= cost
+            || salvage > cost
             || period < 0.0
             || rate <= 0.0
-            || date_purchased_serial >= first_period_serial
+            || date_purchased_serial > first_period_serial
         {
             return CalcResult::new_error(Error::NUM, cell, "invalid parameters".to_string());
         }
@@ -546,11 +563,11 @@ impl<'a> Model<'a> {
                 "asset life cannot be in [0,3] or [4,5]".to_string(),
             );
         }
-        let date_purchased = match from_excel_date(date_purchased_serial) {
+        let date_purchased = match from_excel_date(date_purchased_serial.saturating_add(self.financial_date_offset())) {
             Ok(d) => d,
             Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
         };
-        let first_period = match from_excel_date(first_period_serial) {
+        let first_period = match from_excel_date(first_period_serial.saturating_add(self.financial_date_offset())) {
             Ok(d) => d,
             Err(s) => return CalcResult::new_error(Error::NUM, cell, s),
         };

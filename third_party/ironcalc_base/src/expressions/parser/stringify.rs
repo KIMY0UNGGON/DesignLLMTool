@@ -918,6 +918,33 @@ fn stringify(
             };
             format!("{x}^{y}")
         }
+        NamedFunctionKind { name, args, .. } if matches!(name.as_str(), "," | " ") => {
+            let parts: Vec<_> = args
+                .iter()
+                .map(|el| {
+                    stringify(
+                        el,
+                        context,
+                        displace_data,
+                        export_to_excel,
+                        locale,
+                        language,
+                    )
+                })
+                .collect();
+            if name == " " {
+                parts.join(" ")
+            } else {
+                format!(
+                    "({})",
+                    parts.join(if locale.numbers.symbols.decimal == "." {
+                        ","
+                    } else {
+                        ";"
+                    })
+                )
+            }
+        }
         NamedFunctionKind { name, args, id: _ } => format_function(
             &name.to_lowercase(),
             args,

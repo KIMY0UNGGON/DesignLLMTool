@@ -1,7 +1,5 @@
-//! Drawings of a worksheet (X5-E), placed by their cell anchors on each printed page. A picture is cut at the page edge (its
-//! `image_crop_pixel_rect` is the part on the page). A shape, line or chart is printed once, on the page where its top-left
-//! corner lies, whole: the renderer has no clip for those. Chart frames without a cached picture are a bordered placeholder
-//! with the chart title. Kinds the renderer does not draw (groups, SmartArt, OLE objects) print nothing.
+//! Worksheet drawings. Pictures use a source crop and charts keep the same plot under a page clip.
+//! Shapes and lines are printed on the page of their top-left corner.
 
 use crate::charts::{drawn_chart, ChartSource};
 use crate::draw::{emu, place, text_shape, wrap_lines, Halign, EMU_PT};
@@ -9,7 +7,7 @@ use crate::geometry::Grid;
 use crate::paginate::Tile;
 use crate::WorkbookImage;
 use designllm_contracts::{
-    DltResult, NodeTransform, PixelRect, Point, Primitive, Rect, RenderProvider, Style, WorkbookAnchor, WorkbookDrawing, WorkbookDrawingKind,
+    DltResult, NodeClip, NodeTransform, PixelRect, Point, Primitive, Rect, RenderProvider, Style, WorkbookAnchor, WorkbookDrawing, WorkbookDrawingKind,
 };
 use std::collections::BTreeMap;
 
@@ -22,6 +20,10 @@ const CHART_FRAME: &str = "#7F7F7F";
 const CHART_FILL: &str = "#FFFFFF";
 /// Outline of a line whose file gives none, in points.
 const DEFAULT_LINE_PT: f64 = 0.75;
+
+pub(crate) fn printable(drawing: &WorkbookDrawing) -> bool {
+    drawing.to.is_none() || drawing.size_emu != designllm_drawingml_chart::workbook::SCREEN_ONLY_EXTENT
+}
 
 /// Width of a column (1-based index) in points, unscaled.
 fn col_width(grid: &Grid, column: u32) -> f64 {
@@ -54,10 +56,10 @@ pub(crate) fn object_rect(grid: &Grid, drawing: &WorkbookDrawing) -> (f64, f64, 
 
 /// The rectangle of a page's tile on the sheet in points: (left, top, right, bottom). Tile indices are 1-based.
 fn tile_rect(grid: &Grid, tile: &Tile) -> (f64, f64, f64, f64) {
-    let left = tile.cols.first().map_or(0.0, |&c| grid.col_edges.through(c - 1));
-    let width: f64 = tile.cols.iter().map(|&c| col_width(grid, c)).sum();
-    let top = tile.rows.first().map_or(0.0, |&r| grid.row_edges.through(r - 1));
-    let height: f64 = tile.rows.iter().map(|&r| row_height(grid, r)).sum();
+    let left = tile.cols.get(tile.repeat_cols).map_or(0.0, |&c| grid.col_edges.through(c - 1));
+    let width: f64 = tile.cols[tile.repeat_cols..].iter().map(|&c| col_width(grid, c)).sum();
+    let top = tile.rows.get(tile.repeat_rows).map_or(0.0, |&r| grid.row_edges.through(r - 1));
+    let height: f64 = tile.rows[tile.repeat_rows..].iter().map(|&r| row_height(grid, r)).sum();
     (left, top, left + width, top + height)
 }
 
@@ -83,11 +85,17 @@ pub(crate) fn draw(
     charts: &ChartSource<'_>,
     out: &mut Vec<Primitive>,
     turns: &mut Vec<NodeTransform>,
+    clips: &mut Vec<NodeClip>,
+    diagnostics: &mut Vec<designllm_contracts::Diagnostic>,
 ) -> DltResult<()> {
     if grid.drawings.is_empty() {
         return Ok(());
     }
     let (tl, tt, tr, tb) = tile_rect(grid, tile);
+    let origin = (
+        origin.0 + tile.cols[..tile.repeat_cols].iter().map(|&c| crate::draw::device_scaled(col_width(grid, c), scale)).sum::<f64>(),
+        origin.1 + tile.rows[..tile.repeat_rows].iter().map(|&r| crate::draw::device_scaled(row_height(grid, r), scale)).sum::<f64>(),
+    );
     let page_x = |x: f64| origin.0 + (x - tl) * scale;
     let page_y = |y: f64| origin.1 + (y - tt) * scale;
     let page_rect = |l: f64, t: f64, r: f64, b: f64| Rect {
@@ -98,6 +106,7 @@ pub(crate) fn draw(
     };
     let family = grid.normal_family.clone();
     for (k, drawing) in grid.drawings.iter().enumerate() {
+        if !printable(drawing) { continue; }
         let (x0, y0, x1, y1) = object_rect(grid, drawing);
         let node = format!("s{sheet_no}-p{page_no}-obj{k}");
         // Only the tile that holds the object's top-left corner prints a whole object.
@@ -168,14 +177,35 @@ pub(crate) fn draw(
                 push_text(renderer, &format!("{node}-txt"), area, text, &text_style, scale, out)?;
             }
             WorkbookDrawingKind::Chart { title, media, part, .. } => {
-                if !owner {
-                    continue;
+                let (left, top, right, bottom) = (x0.max(tl), y0.max(tt), x1.min(tr), y1.min(tb));
+                if right <= left || bottom <= top { continue; }
+                let split = (left, top, right, bottom) != (x0, y0, x1, y1);
+                let rect = page_rect(left, top, right, bottom);
+                if split {
+                    clips.push(NodeClip { node_id: node.clone(), rect });
                 }
                 if let Some(chart) = drawn_chart(charts, part) {
                     let bounds = page_rect(x0, y0, x1, y1);
                     // X10: with the axis titles; a vertical title is turned by its node transform.
                     let (primitives, turned) = designllm_drawingml_chart::paint_turned(&chart, bounds, &node, renderer)?;
-                    out.extend(primitives);
+                    if split {
+                        clips.extend(turned.iter().map(|t| NodeClip { node_id: t.node_id.clone(), rect }));
+                    }
+                    // PDF extraction sees text even behind a clip. Omit labels outside this slice altogether.
+                    out.extend(primitives.into_iter().filter(|p| match p {
+                        Primitive::Text { bounds, node_id, .. } if split => {
+                            let bounds = if turned.iter().any(|t| t.node_id == *node_id) {
+                                Rect {
+                                    x: bounds.x + (bounds.width - bounds.height) / 2,
+                                    y: bounds.y + (bounds.height - bounds.width) / 2,
+                                    width: bounds.height, height: bounds.width,
+                                }
+                            } else { *bounds };
+                            bounds.x < rect.x + rect.width && bounds.x + bounds.width > rect.x
+                                && bounds.y < rect.y + rect.height && bounds.y + bounds.height > rect.y
+                        }
+                        _ => true,
+                    }));
                     turns.extend(turned);
                     continue;
                 }
@@ -190,6 +220,14 @@ pub(crate) fn draw(
                     });
                     continue;
                 }
+                let id = format!("chart-s{sheet_no}-d{k}");
+                if !diagnostics.iter().any(|d| d.node_id.as_ref() == Some(&id)) {
+                    diagnostics.push(designllm_contracts::Diagnostic {
+                        code: "WORKBOOK_CHART_PLACEHOLDER".into(),
+                        message: format!("{} chart {} ({}): no drawable series or cached picture", charts.sheets[sheet_no].name, k + 1, drawing.name),
+                        node_id: Some(id), blocking: false, params: BTreeMap::new(),
+                    });
+                }
                 let style = Style {
                     fill: CHART_FILL.into(),
                     stroke: CHART_FRAME.into(),
@@ -197,7 +235,7 @@ pub(crate) fn draw(
                     ..Style::default()
                 };
                 out.push(Primitive::Shape { node_id: node.clone(), bounds: page_rect(x0, y0, x1, y1), shape: "rect".into(), style });
-                if !title.is_empty() {
+                if owner && !title.is_empty() {
                     let area = (page_x(x0), page_y(y0), page_x(x1), page_y(y1));
                     let text_style = TextStyle { family: &family, size_pt: 11.0, color: None, bold: true, align: "ctr", middle: false };
                     push_text(renderer, &format!("{node}-title"), area, std::slice::from_ref(title), &text_style, scale, out)?;

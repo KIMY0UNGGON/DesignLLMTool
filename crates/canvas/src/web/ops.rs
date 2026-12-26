@@ -1,5 +1,7 @@
 //! WebCode operations. Each one needs the current file hash (`expected_hash`) and fails with SOURCE_CHANGED on mismatch.
 //! The new file hash is the sha256 of the new content. No-op edits are refused, so every commit changes content.
+//! `replace_web_source` also adds a file: for a path the project does not have, `expected_hash` is empty (or the sha256 of
+//! empty content). An empty hash means "this file does not exist yet", so it never overwrites a file that does.
 
 use super::html::{mapped_edit, mapping_hits, remove_attr, resolve_mapping, tokenize, Property, MAP_ATTR};
 use super::paths::validate_rel;
@@ -239,7 +241,21 @@ fn is_refresh_meta(content: &str, mapping_id: &str) -> bool {
     }
 }
 
+/// Whether `expected_hash` states that the file does not exist yet: empty, or the sha256 of empty content.
+fn expects_new_file(expected_hash: &str) -> bool {
+    expected_hash.is_empty() || expected_hash.eq_ignore_ascii_case(&sha256(b""))
+}
+
+/// Replaces a file, or adds it when the project has no such path and the caller expects none. Any other hash for a missing
+/// path is NOT_FOUND, and an empty hash for a file that exists is SOURCE_CHANGED. `validate_project` checks the new path
+/// against the others (case fold, file as folder) and the project limits before the change is committed.
 fn replace_source(doc: &mut WebDocument, path: &str, expected_hash: &str, content: &str) -> DltResult<()> {
+    if !doc.files.contains_key(path) && expects_new_file(expected_hash) {
+        validate_rel(path)?;
+        check_content(content)?;
+        doc.files.insert(path.to_string(), WebFile { content: content.to_string(), sha256: sha256(content.as_bytes()) });
+        return Ok(());
+    }
     let file = existing(doc, path)?;
     check_hash(path, file, expected_hash)?;
     check_content(content)?;
@@ -415,6 +431,54 @@ mod tests {
         assert_eq!(apply(&mut doc, &[same]).unwrap_err().diagnostics[0].code, "WEB_NO_CHANGE");
         let missing = Operation::ReplaceWebSource { path: "other.html".into(), expected_hash: hash, content: "x".into() };
         assert_eq!(apply(&mut doc, &[missing]).unwrap_err().code, ErrorCode::NotFound);
+    }
+
+    fn replace(path: &str, expected_hash: &str, content: &str) -> Operation {
+        Operation::ReplaceWebSource { path: path.into(), expected_hash: expected_hash.into(), content: content.into() }
+    }
+
+    #[test]
+    fn replace_source_adds_a_file_when_the_caller_expects_none() {
+        let empty = sha256(b"");
+        for expected in ["", empty.as_str(), &empty.to_ascii_uppercase()] {
+            let mut doc = doc_with("<p>a</p>");
+            // A later operation of the same list edits the file by its new hash.
+            let ops = [replace("js/motion.js", expected, "let a = 1;"), replace("js/motion.js", &sha256(b"let a = 1;"), "let a = 2;")];
+            assert_eq!(apply(&mut doc, &ops).unwrap(), ["js/motion.js"], "{expected:?}");
+            assert_eq!(doc.files["js/motion.js"].sha256, sha256(b"let a = 2;"));
+            assert_eq!(doc.files["index.html"].content, "<p>a</p>");
+            assert!(crate::web::validate_project(&doc).iter().all(|d| !d.blocking));
+        }
+    }
+
+    #[test]
+    fn a_new_file_never_overwrites_one_and_keeps_the_path_and_content_rules() {
+        let html = "<p>a</p>";
+        let mut doc = doc_with(html);
+        for expected in ["", &sha256(b""), &sha256(b"stale")] {
+            assert_eq!(apply(&mut doc, &[replace("index.html", expected, "x")]).unwrap_err().code, ErrorCode::SourceChanged, "{expected:?}");
+        }
+        for expected in [&sha256(b"stale"), "null", " "] {
+            assert_eq!(apply(&mut doc, &[replace("new.js", expected, "x")]).unwrap_err().code, ErrorCode::NotFound, "{expected:?}");
+        }
+        for path in ["../new.js", "/new.js", "a\\new.js", ""] {
+            assert!(apply(&mut doc, &[replace(path, "", "x")]).is_err(), "{path:?}");
+        }
+        assert_eq!(apply(&mut doc, &[replace("new.js", "", "\u{FEFF}x")]).unwrap_err().diagnostics[0].code, "WEB_BOM");
+        assert_eq!((doc.files.len(), doc.files["index.html"].content.as_str()), (1, html), "a refused operation writes nothing");
+        // A name that differs only in case is another file here but not on Windows: the project check refuses the change.
+        apply(&mut doc, &[replace("Index.html", "", "x")]).unwrap();
+        assert!(crate::web::validate_project(&doc).iter().any(|d| d.blocking && d.code == "WEB_PATH"));
+        // A mapped edit still needs an existing file.
+        let mapped = Operation::MappedWebEdit { path: "b.html".into(), expected_hash: String::new(), mapping_id: "m".into(), property: "text".into(), value: "x".into() };
+        assert_eq!(apply(&mut doc, &[mapped]).unwrap_err().code, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn an_existing_empty_file_is_replaced_by_its_own_hash() {
+        let mut doc = doc_with("");
+        apply(&mut doc, &[replace("index.html", &sha256(b""), "<p>b</p>")]).unwrap();
+        assert_eq!(doc.files["index.html"].content, "<p>b</p>");
     }
 
     #[test]

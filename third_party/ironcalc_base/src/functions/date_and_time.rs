@@ -21,35 +21,7 @@ fn last_day_of_feb(year: i32) -> u32 {
     }
 }
 
-// Maps a date serial number (date part only) to the Excel (year, month, day) it
-// represents, replicating Excel's fictional 29 February 1900 (the "1900
-// leap-year bug") so DAYS360 matches Excel for early-1900 serials. Returns
-// `None` when the serial is outside `0..=MAXIMUM_DATE_SERIAL_NUMBER`, which Excel
-// reports as `#NUM!`.
-fn excel_serial_to_ymd(serial: i64) -> Option<(i32, u32, u32)> {
-    if !(0..=MAXIMUM_DATE_SERIAL_NUMBER as i64).contains(&serial) {
-        return None;
-    }
-    // Excel renders serial 0 as "0 January 1900"; DAYS360 reads it as day 0 of
-    // January 1900 (not 31 December 1899), which is what makes it antisymmetric.
-    if serial == 0 {
-        return Some((1900, 1, 0));
-    }
-    // Excel's non-existent 29 February 1900 (serial 60).
-    if serial == 60 {
-        return Some((1900, 2, 29));
-    }
-    let date = if serial < 60 {
-        // Below the fictional leap day Excel counts serial 1 as 1900-01-01, so
-        // serial N is N days after 1899-12-31 (serial 0).
-        let base = chrono::NaiveDate::from_ymd_opt(1899, 12, 31)?;
-        base + chrono::Duration::days(serial)
-    } else {
-        // From 1900-03-01 (serial 61) onwards IronCalc's serials match Excel.
-        from_excel_date(serial).ok()?
-    };
-    Some((date.year(), date.month(), date.day()))
-}
+use crate::formatter::dates::{convert_to_serial_number, excel_serial_to_ymd, weekday_date};
 
 // Converts a raw numeric argument to a date serial (date part) for DAYS360,
 // rounding the time-of-day to the nearest second before discarding it. Excel
@@ -69,7 +41,15 @@ fn days360_us(start: (i32, u32, u32), end: (i32, u32, u32)) -> f64 {
     let mut day1 = day1 as i32;
     let mut day2 = day2 as i32;
 
-    if day1 == 31 || (m1 == 2 && day1 == last_day_of_feb(y1) as i32) {
+    if day1 == 31
+        || (m1 == 2
+            && day1
+                == if y1 == 1900 {
+                    29
+                } else {
+                    last_day_of_feb(y1) as i32
+                })
+    {
         day1 = 30;
     }
     if day2 == 31 && day1 == 30 {
@@ -141,23 +121,22 @@ fn seconds_of_day(v: f64) -> i64 {
 // Generate DAY / MONTH / YEAR helpers – simply convert the serial number to a
 // NaiveDate and return the requested component as a number.
 macro_rules! date_part_fn {
-    ($name:ident, $method:ident) => {
+    ($name:ident, $field:tt) => {
         pub(crate) fn $name(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
             if args.len() != 1 {
                 return CalcResult::new_args_number_error(cell);
             }
-            // Convert the serial number to a NaiveDate and return the requested
-            // component. Broadcasts element-wise over ranges/arrays. Uses the free
-            // function from_excel_date to avoid borrowing self in the closure.
             let offset = self.evaluation.date_offset;
-            self.apply_number_unary(
-                &args[0],
-                cell,
-                |f| match (f >= 0.0).then(|| (f.floor() as i64).checked_add(offset)).flatten().and_then(|n| from_excel_date(n).ok()) {
-                    Some(date) => Ok(date.$method() as f64),
+            self.apply_number_unary(&args[0], cell, |f| {
+                match (f >= 0.0)
+                    .then(|| (f.floor() as i64).checked_add(offset))
+                    .flatten()
+                    .and_then(excel_serial_to_ymd)
+                {
+                    Some(date) => Ok(date.$field as f64),
                     None => Err(Error::NUM),
-                },
-            )
+                }
+            })
         }
     };
 }
@@ -351,7 +330,7 @@ fn squeeze_separator_spaces(text: &str, separators: &[char]) -> String {
     result
 }
 
-fn parse_time_string(text: &str) -> Option<f64> {
+pub(super) fn parse_time_string(text: &str) -> Option<f64> {
     let text = squeeze_separator_spaces(text.trim(), &[':']);
     let text = text.as_str();
 
@@ -418,8 +397,6 @@ fn parse_time_with_normalization(text: &str) -> Option<f64> {
             parts[1].parse::<i32>(),
             parts[2].parse::<i32>(),
         ) {
-            // Only normalize specific edge cases that Excel handles
-            // Don't normalize arbitrary large values like 25:00:00
             if should_normalize_time_components(h, m, s) {
                 return Some(normalize_time_components(h, m, s));
             }
@@ -457,11 +434,11 @@ fn normalize_time_components(hour: i32, minute: i32, second: i32) -> f64 {
 // Check if time components should be normalized (only specific Excel edge cases)
 fn should_normalize_time_components(hour: i32, minute: i32, second: i32) -> bool {
     // Only normalize these specific cases that Excel handles:
-    // 1. Hour 24 with valid minutes/seconds
+    // 1. Hours through 9999 with valid minutes/seconds
     // 2. Hour 23 with minute 60 (becomes 24:00)
     // 3. Any time with second 60 that normalizes to exactly 24:00
 
-    if hour == 24 && (0..=59).contains(&minute) && (0..=59).contains(&second) {
+    if (24..=9999).contains(&hour) && (0..=59).contains(&minute) && (0..=59).contains(&second) {
         return true; // 24:MM:SS -> normalize to next day
     }
 
@@ -582,7 +559,7 @@ fn parse_year_simple(year_str: &str) -> Result<i32, String> {
 
 // Returns the whole days in a "H:M", "H:M:S" or "H:M:S.f" time part, so that
 // "24:00:00" rolls a date over to the next day like Excel does. Anything else is 0.
-fn whole_days_in_time(time: &str) -> i32 {
+pub(super) fn whole_days_in_time(time: &str) -> i32 {
     let time = squeeze_separator_spaces(time.trim(), &[':']);
     let parts: Vec<&str> = time.split(':').collect();
     if parts.len() < 2 || parts.len() > 3 {
@@ -609,6 +586,13 @@ fn whole_days_in_time(time: &str) -> i32 {
 pub(crate) fn parse_datevalue_text(value: &str) -> Result<i32, String> {
     // Trim whitespace and split off any time component (e.g., "2024-02-29 06:00" -> "2024-02-29").
     // The time component only counts through its whole days (e.g., "24:00:00" is the next day).
+    let korean;
+    let value = if let Some(date) = value.trim().strip_suffix('일') {
+        korean = date.replace(['년', '월'], "-").replace(' ', "");
+        &korean
+    } else {
+        value
+    };
     let squeezed = squeeze_separator_spaces(value.trim(), &['/', '-']);
     let mut date_str = squeezed.as_str();
     let mut time_str = "";
@@ -706,15 +690,26 @@ impl<'a> Model<'a> {
         let result = self.evaluate_node_in_context(node, cell);
         match result {
             CalcResult::Number(f) => Ok(f.floor() as i64),
-            CalcResult::String(s) => match parse_datevalue_text(&s) {
-                Ok(n) if i64::from(n) >= self.evaluation.date_offset => Ok(i64::from(n) - self.evaluation.date_offset),
-                Ok(_) => Err(CalcResult::new_error(Error::VALUE, cell, "Invalid date".to_string())),
-                Err(_) => Err(CalcResult::Error {
-                    error: Error::VALUE,
-                    origin: cell,
-                    message: "Invalid date".to_string(),
-                }),
-            },
+            CalcResult::String(s) => {
+                if let Some(n) = self.cast_number(&s) {
+                    return Ok(n.floor() as i64);
+                }
+                match parse_datevalue_text(&s) {
+                    Ok(n) if i64::from(n) >= self.evaluation.date_offset => {
+                        Ok(i64::from(n) - self.evaluation.date_offset)
+                    }
+                    Ok(_) => Err(CalcResult::new_error(
+                        Error::VALUE,
+                        cell,
+                        "Invalid date".to_string(),
+                    )),
+                    Err(_) => Err(CalcResult::Error {
+                        error: Error::VALUE,
+                        origin: cell,
+                        message: "Invalid date".to_string(),
+                    }),
+                }
+            }
             CalcResult::Boolean(b) => {
                 if b {
                     Ok(1)
@@ -740,9 +735,9 @@ impl<'a> Model<'a> {
     // -----------------------------------------------------------------------
     // Auto-generated DATE part helpers (DAY / MONTH / YEAR)
     // -----------------------------------------------------------------------
-    date_part_fn!(fn_day, day);
-    date_part_fn!(fn_month, month);
-    date_part_fn!(fn_year, year);
+    date_part_fn!(fn_day, 2);
+    date_part_fn!(fn_month, 1);
+    date_part_fn!(fn_year, 0);
 
     pub(crate) fn fn_eomonth(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let args_count = args.len();
@@ -763,7 +758,14 @@ impl<'a> Model<'a> {
             }
             Err(s) => return s,
         };
-        let date = match self.excel_date(serial_number, cell) {
+        let date = match self.excel_date(
+            if serial_number == 0 && self.evaluation.date_offset == 0 {
+                1
+            } else {
+                serial_number
+            },
+            cell,
+        ) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -820,8 +822,10 @@ impl<'a> Model<'a> {
         }
         match date_to_serial_number(1, month, year) {
             Ok(serial_number) => {
-                let end = serial_number - 1;
-                if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&end) || i64::from(end) < self.evaluation.date_offset {
+                let end = serial_number - if serial_number == 61 { 2 } else { 1 };
+                if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&end)
+                    || i64::from(end) < self.evaluation.date_offset
+                {
                     return CalcResult::Error {
                         error: Error::NUM,
                         origin: cell,
@@ -885,7 +889,9 @@ impl<'a> Model<'a> {
                 month_f.floor() as i32,
                 year,
             ) {
-                Ok(n) if i64::from(n) >= offset => ArrayNode::Number((i64::from(n) - offset) as f64),
+                Ok(n) if i64::from(n) >= offset => {
+                    ArrayNode::Number((i64::from(n) - offset) as f64)
+                }
                 Ok(_) => ArrayNode::Error(Error::NUM),
                 Err(_) => ArrayNode::Error(Error::NUM),
             }
@@ -950,7 +956,9 @@ impl<'a> Model<'a> {
                         let mo_f: Result<f64, Error> = elem!(month_na, r, c);
                         let dy_f: Result<f64, Error> = elem!(day_na, r, c);
                         let node = match (yr_f, mo_f, dy_f) {
-                            (Ok(yr), Ok(mo), Ok(dy)) => date_node(yr, mo, dy, self.evaluation.date_offset),
+                            (Ok(yr), Ok(mo), Ok(dy)) => {
+                                date_node(yr, mo, dy, self.evaluation.date_offset)
+                            }
                             (Err(e), _, _) => ArrayNode::Error(e),
                             (_, Err(e), _) => ArrayNode::Error(e),
                             (_, _, Err(e)) => ArrayNode::Error(e),
@@ -974,28 +982,46 @@ impl<'a> Model<'a> {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let date = match self.excel_date(serial_number, cell) {
-            Ok(d) => d,
-            Err(e) => return e,
-        };
         let months = match self.get_number_no_bools(&args[1], cell) {
-            Ok(c) => {
-                let t = c.trunc();
-                t as i32
-            }
+            Ok(c) => c.trunc() as i32,
             Err(s) => return s,
         };
-
-        let months_abs = months.unsigned_abs();
-
-        let native_date = if months > 0 {
-            date + Months::new(months_abs)
+        // Day zero of January is the day before the first of the shifted month.
+        let day_zero = serial_number == 0 && self.evaluation.date_offset == 0;
+        let date = if day_zero {
+            chrono::NaiveDate::from_ymd_opt(1900, 1, 1).unwrap()
         } else {
-            date - Months::new(months_abs)
+            match self.excel_date(serial_number, cell) {
+                Ok(d) => d,
+                Err(e) => return e,
+            }
         };
+        let delta = Months::new(months.unsigned_abs());
+        let shifted = if months >= 0 {
+            date.checked_add_months(delta)
+        } else {
+            date.checked_sub_months(delta)
+        };
+        let Some(native_date) = shifted else {
+            return CalcResult::new_error(Error::NUM, cell, "EDATE out of bounds".into());
+        };
+        if serial_number == 60 && self.evaluation.date_offset == 0 && months == 0 {
+            return CalcResult::Number(60.0);
+        }
+        let serial_number = convert_to_serial_number(native_date) - i32::from(day_zero)
+            + i32::from(
+                serial_number == 60
+                    && self.evaluation.date_offset == 0
+                    && native_date.day() == 28
+                    && native_date.with_day(29).is_some(),
+            );
+        if serial_number == 0 && day_zero {
+            return CalcResult::Number(0.0);
+        }
 
-        let serial_number = native_date.num_days_from_ce() - EXCEL_DATE_BASE;
-        if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&serial_number) || i64::from(serial_number) < self.evaluation.date_offset {
+        if !(MINIMUM_DATE_SERIAL_NUMBER..=MAXIMUM_DATE_SERIAL_NUMBER).contains(&serial_number)
+            || i64::from(serial_number) < self.evaluation.date_offset
+        {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -1016,7 +1042,20 @@ impl<'a> Model<'a> {
     where
         F: FnMut(i64) -> Result<(), CalcResult>,
     {
+        // WORKDAY's holiday operand is a vector even in legacy formulas.
+        let node = match node {
+            Node::ImplicitIntersection { child, .. } => child.as_ref(),
+            other => other,
+        };
         match self.evaluate_node_in_context(node, cell) {
+            CalcResult::EmptyArg => {}
+            CalcResult::String(s) => {
+                let value = self.cast_number(&s).ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Invalid holiday".into())
+                })?;
+                self.excel_date(value.floor() as i64, cell)?;
+                handle(value.floor() as i64)?;
+            }
             CalcResult::Number(v) => {
                 let serial = v.floor() as i64;
                 // Validate serial is in bounds
@@ -1140,7 +1179,7 @@ impl<'a> Model<'a> {
         };
         let mut count = 0i64;
         for serial in from..=to {
-            let date = match self.excel_date(serial, cell) {
+            let date = match self.weekday_date(serial, cell) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -1158,7 +1197,11 @@ impl<'a> Model<'a> {
         serial: i64,
         cell: CellReferenceIndex,
     ) -> Result<chrono::NaiveDate, CalcResult> {
-        match (serial >= 0).then(|| serial.checked_add(self.evaluation.date_offset)).flatten().and_then(|n| from_excel_date(n).ok()) {
+        match (serial >= 0)
+            .then(|| serial.checked_add(self.evaluation.date_offset))
+            .flatten()
+            .and_then(|n| from_excel_date(n).ok())
+        {
             Some(date) => Ok(date),
             None => Err(CalcResult::Error {
                 error: Error::NUM,
@@ -1168,9 +1211,23 @@ impl<'a> Model<'a> {
         }
     }
 
+    fn weekday_date(
+        &self,
+        serial: i64,
+        cell: CellReferenceIndex,
+    ) -> Result<chrono::NaiveDate, CalcResult> {
+        let number = (serial >= 0)
+            .then(|| serial.checked_add(self.evaluation.date_offset))
+            .flatten();
+        number.and_then(|n| weekday_date(n).ok()).ok_or_else(|| {
+            CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into())
+        })
+    }
+
     fn weekend_mask(
         &mut self,
         node: Option<&Node>,
+        error: Error,
         cell: CellReferenceIndex,
     ) -> Result<[bool; 7], CalcResult> {
         // Default: Saturday-Sunday weekend (pattern 1)
@@ -1226,18 +1283,21 @@ impl<'a> Model<'a> {
                 }
                 Ok(weekend)
             }
-            CalcResult::Boolean(_) => Err(CalcResult::new_error(
-                Error::VALUE,
+            CalcResult::Boolean(true) => Ok(weekend),
+            CalcResult::Boolean(false) | CalcResult::EmptyCell => Err(CalcResult::new_error(
+                Error::NUM,
                 cell,
-                "Invalid weekend".to_string(),
+                "Invalid weekend".into(),
             )),
-            e @ CalcResult::Error { .. } => Err(e),
+            CalcResult::Error { .. } => {
+                Err(CalcResult::new_error(error, cell, "Invalid weekend".into()))
+            }
             CalcResult::Range { .. } => Err(CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,
                 message: "Invalid weekend".to_string(),
             }),
-            CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(weekend),
+            CalcResult::EmptyArg => Ok(weekend),
             CalcResult::Array(_) | CalcResult::Lambda(_) => Err(CalcResult::Error {
                 error: Error::VALUE,
                 origin: cell,
@@ -1263,7 +1323,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
-        let weekend_pattern = match self.weekend_mask(args.get(2), cell) {
+        let weekend_pattern = match self.weekend_mask(args.get(2), Error::VALUE, cell) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -1286,7 +1346,7 @@ impl<'a> Model<'a> {
         };
         let mut count = 0i64;
         for serial in from..=to {
-            let date = match self.excel_date(serial, cell) {
+            let date = match self.weekday_date(serial, cell) {
                 Ok(d) => d,
                 Err(e) => return e,
             };
@@ -1395,7 +1455,7 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         let total_seconds = hour.floor() * 3600.0 + minute.floor() * 60.0 + second.floor();
-        if total_seconds < 0.0 {
+        if total_seconds < 0.0 || [hour, minute, second].iter().any(|v| v.trunc() > 32767.0) {
             return CalcResult::Error {
                 error: Error::NUM,
                 origin: cell,
@@ -1441,7 +1501,9 @@ impl<'a> Model<'a> {
         }
         match self.evaluate_node_in_context(&args[0], cell) {
             CalcResult::String(s) => match parse_datevalue_text(&s) {
-                Ok(n) if i64::from(n) >= self.evaluation.date_offset => CalcResult::Number((i64::from(n) - self.evaluation.date_offset) as f64),
+                Ok(n) if i64::from(n) >= self.evaluation.date_offset => {
+                    CalcResult::Number((i64::from(n) - self.evaluation.date_offset) as f64)
+                }
                 Ok(_) => CalcResult::new_error(Error::VALUE, cell, "Invalid date".to_string()),
                 Err(_) => CalcResult::Error {
                     error: Error::VALUE,
@@ -1508,30 +1570,34 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
 
+        let offset = self.evaluation.date_offset;
+        let (Some((sy, sm, sd)), Some((ey, em, ed))) = (
+            excel_serial_to_ymd(start_serial + offset),
+            excel_serial_to_ymd(end_serial + offset),
+        ) else {
+            return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.into());
+        };
+        let months = (ey - sy) * 12 + em as i32 - sm as i32 - i32::from(ed < sd);
         let result = match unit.as_str() {
-            "Y" => {
-                let mut years = end.year() - start.year();
-                if (end.month(), end.day()) < (start.month(), start.day()) {
-                    years -= 1;
-                }
-                years as f64
-            }
-            "M" => {
-                let mut months =
-                    (end.year() - start.year()) * 12 + (end.month() as i32 - start.month() as i32);
-                if end.day() < start.day() {
-                    months -= 1;
-                }
-                months as f64
-            }
+            "Y" => (months / 12) as f64,
+            "M" => months as f64,
             "D" => (end_serial - start_serial) as f64,
-            "YM" => {
-                let mut months =
-                    (end.year() - start.year()) * 12 + (end.month() as i32 - start.month() as i32);
-                if end.day() < start.day() {
-                    months -= 1;
+            "YM" => (months % 12) as f64,
+            "YD" if sy == ey => (end_serial - start_serial) as f64,
+            "YD" if sd == 0 || start_serial + offset == 60 => {
+                let year = ey - i32::from((em, ed) < (sm, sd));
+                match crate::formatter::dates::permissive_date_to_serial_number(
+                    sd as i32, sm as i32, year,
+                ) {
+                    Ok(n) => (end_serial + offset - i64::from(n)) as f64,
+                    Err(_) => {
+                        return CalcResult::new_error(
+                            Error::NUM,
+                            cell,
+                            "Invalid anniversary".into(),
+                        )
+                    }
                 }
-                (months % 12).abs() as f64
             }
             "YD" => {
                 // Helper to create a date or early-return with #NUM! if impossible
@@ -1583,6 +1649,16 @@ impl<'a> Model<'a> {
 
                 (end - start_adj).num_days() as f64
             }
+            "MD" if start_serial + offset <= 60 => {
+                let mut diff = ed as i32 - sd as i32;
+                if diff < 0 {
+                    let last = end_serial + offset - ed as i64;
+                    if let Some((_, _, day)) = excel_serial_to_ymd(last) {
+                        diff += day as i32;
+                    }
+                }
+                diff as f64
+            }
             "MD" => {
                 let mut months =
                     (end.year() - start.year()) * 12 + (end.month() as i32 - start.month() as i32);
@@ -1598,7 +1674,7 @@ impl<'a> Model<'a> {
             }
             _ => {
                 return CalcResult::Error {
-                    error: Error::VALUE,
+                    error: Error::NUM,
                     origin: cell,
                     message: "Invalid unit".to_string(),
                 };
@@ -1622,7 +1698,7 @@ impl<'a> Model<'a> {
         // Excel accepts any serial in 0..=MAXIMUM (a 0 serial is 1900-01-00) and
         // reports #NUM! otherwise. DAYS works directly on serials, so the dates
         // themselves are never materialised.
-        let range = 0..=MAXIMUM_DATE_SERIAL_NUMBER as i64;
+        let range = 0..=MAXIMUM_DATE_SERIAL_NUMBER as i64 - self.evaluation.date_offset;
         if !range.contains(&start_serial) || !range.contains(&end_serial) {
             return CalcResult::new_error(
                 Error::NUM,
@@ -1663,11 +1739,19 @@ impl<'a> Model<'a> {
             )
         };
         let offset = self.evaluation.date_offset;
-        let start = match (start_serial >= 0).then(|| start_serial.checked_add(offset)).flatten().and_then(excel_serial_to_ymd) {
+        let start = match (start_serial >= 0)
+            .then(|| start_serial.checked_add(offset))
+            .flatten()
+            .and_then(excel_serial_to_ymd)
+        {
             Some(ymd) => ymd,
             None => return out_of_range(),
         };
-        let end = match (end_serial >= 0).then(|| end_serial.checked_add(offset)).flatten().and_then(excel_serial_to_ymd) {
+        let end = match (end_serial >= 0)
+            .then(|| end_serial.checked_add(offset))
+            .flatten()
+            .and_then(excel_serial_to_ymd)
+        {
             Some(ymd) => ymd,
             None => return out_of_range(),
         };
@@ -1716,8 +1800,11 @@ impl<'a> Model<'a> {
         // already evaluated above, so we reuse it instead of re-evaluating the node.
         let offset = self.evaluation.date_offset;
         self.apply_number_unary_value(dates, cell, move |serial| {
-            let number = (serial >= 0.0).then(|| (serial.floor() as i64).checked_add(offset)).flatten().ok_or(Error::NUM)?;
-            let date = from_excel_date(number).map_err(|_| Error::NUM)?;
+            let number = (serial >= 0.0)
+                .then(|| (serial.floor() as i64).checked_add(offset))
+                .flatten()
+                .ok_or(Error::NUM)?;
+            let date = weekday_date(number).map_err(|_| Error::NUM)?;
             weekday_number(date, return_type)
         })
     }
@@ -1734,7 +1821,7 @@ impl<'a> Model<'a> {
             Ok(d) => d,
             Err(e) => return e,
         };
-        let return_type = if args.len() == 2 {
+        let return_type = if args.len() == 2 && !matches!(args[1], Node::EmptyArgKind) {
             match self.get_number_no_bools(&args[1], cell) {
                 Ok(f) => f as i32,
                 Err(s) => return s,
@@ -1743,7 +1830,10 @@ impl<'a> Model<'a> {
             1
         };
         if return_type == 21 {
-            let w = date.iso_week().week();
+            let w = match self.weekday_date(serial, cell) {
+                Ok(d) => d.iso_week().week(),
+                Err(e) => return e,
+            };
             return CalcResult::Number(w as f64);
         }
         let start_offset = match return_type {
@@ -1757,20 +1847,15 @@ impl<'a> Model<'a> {
             17 => chrono::Weekday::Sun,
             _ => return CalcResult::new_error(Error::NUM, cell, "Invalid return_type".to_string()),
         };
-        let mut first = match chrono::NaiveDate::from_ymd_opt(date.year(), 1, 1) {
-            Some(d) => d,
-            None => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    DATE_OUT_OF_RANGE_MESSAGE.to_string(),
-                );
-            }
+        let absolute = serial + self.evaluation.date_offset;
+        let jan1 = if absolute <= 60 {
+            1
+        } else {
+            absolute - i64::from(date.ordinal0())
         };
-        while first.weekday() != start_offset {
-            first -= chrono::Duration::days(1);
-        }
-        let week = (date - first).num_days() / 7 + 1;
+        // Serial 1 is a Sunday even though Gregorian 1900-01-01 was Monday.
+        let offset = (jan1 - 1 - i64::from(start_offset.num_days_from_sunday())).rem_euclid(7);
+        let week = (absolute - jan1 + offset).div_euclid(7) + 1;
         CalcResult::Number(week as f64)
     }
 
@@ -1781,8 +1866,11 @@ impl<'a> Model<'a> {
         // Broadcasts element-wise over a range/array date argument.
         let offset = self.evaluation.date_offset;
         self.apply_number_unary(&args[0], cell, move |serial| {
-            let number = (serial >= 0.0).then(|| (serial.floor() as i64).checked_add(offset)).flatten().ok_or(Error::NUM)?;
-            let date = from_excel_date(number).map_err(|_| Error::NUM)?;
+            let number = (serial >= 0.0)
+                .then(|| (serial.floor() as i64).checked_add(offset))
+                .flatten()
+                .ok_or(Error::NUM)?;
+            let date = weekday_date(number).map_err(|_| Error::NUM)?;
             Ok(date.iso_week().week() as f64)
         })
     }
@@ -1807,7 +1895,7 @@ impl<'a> Model<'a> {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let mut date = match self.excel_date(start_serial, cell) {
+        let mut date = match self.weekday_date(start_serial, cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -1848,7 +1936,9 @@ impl<'a> Model<'a> {
             }
         }
         let serial = date.num_days_from_ce() - EXCEL_DATE_BASE;
-        if i64::from(serial) < self.evaluation.date_offset { return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.to_string()); }
+        if i64::from(serial) < self.evaluation.date_offset {
+            return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.to_string());
+        }
         CalcResult::Number((i64::from(serial) - self.evaluation.date_offset) as f64)
     }
 
@@ -1861,16 +1951,21 @@ impl<'a> Model<'a> {
 
         if let Some(arg) = arg_option {
             let offset = self.evaluation.date_offset;
-            self.collect_serial_numbers(arg, cell, |serial| match serial.checked_add(offset).and_then(|n| from_excel_date(n).ok()) {
-                Some(date) => {
-                    holiday_set.insert(date);
-                    Ok(())
+            self.collect_serial_numbers(arg, cell, |serial| {
+                match serial
+                    .checked_add(offset)
+                    .and_then(|n| weekday_date(n).ok())
+                {
+                    Some(date) => {
+                        holiday_set.insert(date);
+                        Ok(())
+                    }
+                    None => Err(CalcResult::Error {
+                        error: Error::NUM,
+                        origin: cell,
+                        message: "Invalid holiday date".to_string(),
+                    }),
                 }
-                None => Err(CalcResult::Error {
-                    error: Error::NUM,
-                    origin: cell,
-                    message: "Invalid holiday date".to_string(),
-                }),
             })?;
         }
 
@@ -1889,7 +1984,7 @@ impl<'a> Model<'a> {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let mut date = match self.excel_date(start_serial, cell) {
+        let mut date = match self.weekday_date(start_serial, cell) {
             Ok(d) => d,
             Err(e) => return e,
         };
@@ -1897,7 +1992,7 @@ impl<'a> Model<'a> {
             Ok(f) => f.floor() as i32,
             Err(s) => return s,
         };
-        let weekend_mask = match self.weekend_mask(args.get(2), cell) {
+        let weekend_mask = match self.weekend_mask(args.get(2), Error::NUM, cell) {
             Ok(m) => m,
             Err(e) => return e,
         };
@@ -1945,8 +2040,15 @@ impl<'a> Model<'a> {
             }
         }
         let serial = date.num_days_from_ce() - EXCEL_DATE_BASE;
-        if i64::from(serial) < self.evaluation.date_offset { return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.to_string()); }
+        if i64::from(serial) < self.evaluation.date_offset {
+            return CalcResult::new_error(Error::NUM, cell, DATE_OUT_OF_RANGE_MESSAGE.to_string());
+        }
         CalcResult::Number((i64::from(serial) - self.evaluation.date_offset) as f64)
+    }
+
+    // Measurements in excel-coupon-boundaries.jsonl: the finance calendar applies the offset twice.
+    pub(super) fn financial_date_offset(&self) -> i64 {
+        2 * self.evaluation.date_offset
     }
 
     pub(crate) fn fn_yearfrac(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -1969,6 +2071,8 @@ impl<'a> Model<'a> {
         } else {
             0
         };
+        let (start_serial, end_serial) =
+            (start_serial.min(end_serial), start_serial.max(end_serial));
         let start_date = match self.excel_date(start_serial, cell) {
             Ok(d) => d,
             Err(e) => return e,
@@ -1977,38 +2081,31 @@ impl<'a> Model<'a> {
             Ok(d) => d,
             Err(e) => return e,
         };
-        let days = (end_date - start_date).num_days() as f64;
+        let days = (end_serial - start_serial) as f64;
         let result = match basis {
             0 => {
-                // YEARFRAC basis 0 uses the financial US 30/360 convention
-                // (`dateDiff360Us`, ModifyStartDate), which differs from the
-                // DAYS360 worksheet function for February month-ends: a
-                // February-end *end* date only collapses to 30 when the *start*
-                // is also a February month-end, and the `end == 31` rule tests
-                // the original (un-normalised) start day.
-                let last_day_feb = |year: i32| if is_leap_year(year) { 29 } else { 28 };
-                let sd_is_feb_last =
-                    start_date.month() == 2 && start_date.day() == last_day_feb(start_date.year());
-                let ed_is_feb_last =
-                    end_date.month() == 2 && end_date.day() == last_day_feb(end_date.year());
-                let mut sd_day = start_date.day() as i32;
-                let mut ed_day = end_date.day() as i32;
-
-                if ed_is_feb_last && sd_is_feb_last {
-                    ed_day = 30;
-                }
-                if ed_day == 31 && sd_day >= 30 {
-                    ed_day = 30;
-                }
-                if sd_day == 31 {
-                    sd_day = 30;
-                }
-                if sd_is_feb_last {
-                    sd_day = 30;
-                }
-                let d360 = (end_date.year() - start_date.year()) * 360
-                    + (end_date.month() as i32 - start_date.month() as i32) * 30
-                    + (ed_day - sd_day);
+                // Excel applies the workbook offset again to the US 30/360 date components.
+                let offset = self.financial_date_offset();
+                let (Some((y1, m1, sd)), Some((y2, m2, ed))) = (
+                    excel_serial_to_ymd(start_serial + offset),
+                    excel_serial_to_ymd(end_serial + offset),
+                ) else {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        DATE_OUT_OF_RANGE_MESSAGE.into(),
+                    );
+                };
+                let feb = m1 == 2 && sd == last_day_of_feb(y1);
+                let start = if sd == 31 || feb { 30 } else { sd };
+                let end = if (ed == 31 && sd >= 30) || (feb && m2 == 2 && ed == last_day_of_feb(y2))
+                {
+                    30
+                } else {
+                    ed
+                };
+                let d360 =
+                    (y2 - y1) * 360 + (m2 as i32 - m1 as i32) * 30 + end as i32 - start as i32;
                 d360 as f64 / 360.0
             }
             1 => {
@@ -2044,15 +2141,18 @@ impl<'a> Model<'a> {
             2 => days / 360.0,
             3 => days / 365.0,
             4 => {
-                let d360 = self.fn_days360(
-                    &[args[0].clone(), args[1].clone(), Node::NumberKind(1.0)],
-                    cell,
-                );
-                if let CalcResult::Number(n) = d360 {
-                    n / 360.0
-                } else {
-                    return d360;
-                }
+                let offset = self.financial_date_offset();
+                let (Some(start), Some(end)) = (
+                    excel_serial_to_ymd(start_serial + offset),
+                    excel_serial_to_ymd(end_serial + offset),
+                ) else {
+                    return CalcResult::new_error(
+                        Error::NUM,
+                        cell,
+                        DATE_OUT_OF_RANGE_MESSAGE.into(),
+                    );
+                };
+                days360_eu(start, end) / 360.0
             }
             _ => return CalcResult::new_error(Error::NUM, cell, "Invalid basis".to_string()),
         };

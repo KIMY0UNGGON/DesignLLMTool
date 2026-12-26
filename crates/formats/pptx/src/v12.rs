@@ -151,15 +151,19 @@ pub fn ln_xml(style: &Style, node_id: &str, losses: &mut Vec<Diagnostic>, tail: 
     ))
 }
 
+/// The `type` value of an endpoint marker, an ST_LineEndType value. The open arrowhead is `arrow`; there is no `open`.
+pub(crate) fn line_end_type(value: LineEnd) -> &'static str {
+    match value {
+        LineEnd::Open => "arrow",
+        LineEnd::Filled => "triangle",
+    }
+}
+
 /// Endpoint markers represented by the contract. OOXML width and length attributes are left at their standard defaults.
 pub(crate) fn line_end_xml(style: &Style) -> String {
     fn end(name: &str, marker: Option<LineEnd>) -> String {
-        let kind = match marker {
-            Some(LineEnd::Open) => "open",
-            Some(LineEnd::Filled) => "triangle",
-            None => return String::new(),
-        };
-        format!("<a:{name} type=\"{kind}\"/>")
+        let Some(value) = marker else { return String::new() };
+        format!("<a:{name} type=\"{}\"/>", line_end_type(value))
     }
     format!("{}{}", end("headEnd", style.stroke_start), end("tailEnd", style.stroke_end))
 }
@@ -419,6 +423,25 @@ pub fn unmapped_losses(style: &Style, kind: Kind, node_id: &str, losses: &mut Ve
     for field in style.non_default_v12_fields() {
         if let Some(reason) = unmapped_reason(field, kind) {
             losses.push(loss(node_id, field.name(), reason));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::line_end_xml;
+    use designllm_contracts::{LineEnd, Style};
+
+    /// ST_LineEndType in ECMA-376 Part 1, 20.1.10.33. `open` is not in it.
+    const ST_LINE_END_TYPE: [&str; 6] = ["none", "triangle", "stealth", "diamond", "oval", "arrow"];
+
+    #[test]
+    fn an_open_arrowhead_is_written_as_the_schema_value_arrow() {
+        let style = Style { stroke_start: Some(LineEnd::Open), stroke_end: Some(LineEnd::Filled), ..Style::default() };
+        let xml = line_end_xml(&style);
+        assert_eq!(xml, r#"<a:headEnd type="arrow"/><a:tailEnd type="triangle"/>"#);
+        for value in ["arrow", "triangle"] {
+            assert!(ST_LINE_END_TYPE.contains(&value));
         }
     }
 }

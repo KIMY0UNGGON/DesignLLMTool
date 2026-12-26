@@ -29,8 +29,6 @@ const GRID_CELL: Vec2 = Vec2::new(240.0, 180.0);
 pub(super) const TILES: &[(&str, &str, &str)] = &[
     ("blank", "빈 화면", "tpl-blank"),
     ("mobile", "모바일 앱", "tpl-mobile"),
-    ("ui", "UI 목업", "tpl-ui"),
-    ("wireframe", "와이어프레임", "tpl-wireframe"),
     ("slides", "슬라이드", "tpl-slides"),
     ("document", "문서", "tpl-document"),
     ("workbook", "스프레드시트", "data-sheet"),
@@ -38,7 +36,6 @@ pub(super) const TILES: &[(&str, &str, &str)] = &[
     ("poster", "포스터 · 전단", "tpl-poster"),
     ("social", "소셜 게시물", "tpl-social"),
     ("figure", "논문 그림", "tpl-figure"),
-    ("diagram", "구조도", "tpl-diagram"),
     ("web", "웹 코드", "tpl-web"),
     ("animation", "애니메이션", "tpl-animation"),
 ];
@@ -59,6 +56,7 @@ pub(super) struct HomeState {
     pub(super) project_folder: Option<std::path::PathBuf>,
     pub prompt: String,
     pub tile: String,
+    pub document_kind: ArtifactKind,
     pub focus_request: bool,
     pub list_view: bool,
     pub starred_only: bool,
@@ -96,6 +94,7 @@ impl Default for HomeState {
             project_folder: None,
             prompt: String::new(),
             tile: "blank".into(),
+            document_kind: ArtifactKind::Docx,
             focus_request: false,
             list_view: true,
             starred_only: false,
@@ -175,6 +174,7 @@ impl DesktopApp {
         let kind = match (tile, preset) {
             ("document", "hwp_a4") => ArtifactKind::Hwp,
             ("document", "hwpx_a4") => ArtifactKind::Hwpx,
+            ("document", _) if self.run_context.is_none() => self.home.document_kind,
             _ => kind,
         };
         let profile = if matches!(tile, "figure" | "diagram") { designllm_contracts::figure_rules::figure_output_profile(preset) } else { None };
@@ -325,6 +325,8 @@ impl DesktopApp {
                     ui.painter().rect_stroke(rect, CornerRadius::same(theme::RADIUS_CONTROL), Stroke::new(1.0, palette.derived(theme::Derived::DangerRing)), StrokeKind::Outside);
                     icon16(ui, Pos2::new(rect.left() + 8.0, rect.center().y - 8.0), default_icon, palette.ink_2);
                     ui.painter().text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink);
+                    widgets::button_info(&response, &crate::i18n::tr(label));
+                    widgets::focus_ring(ui, &response, palette);
                     back = response.clicked();
                 });
         });
@@ -426,7 +428,8 @@ impl DesktopApp {
         let name = widgets::truncate_to_width(ui, &self.workspace_name, bar.width() / 3.0, palette.ink);
         let button = Rect::from_min_max(Pos2::new(bar.left(), middle - 16.0), Pos2::new(bar.left() + 64.0 + verbatim_width(ui, &name, &name_font), middle + 16.0));
         let response = ui.interact(button, ui.id().with("home-workspace"), Sense::click()).on_hover_text(crate::i18n::tr("프로젝트 폴더 및 작업공간 정보"));
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &self.workspace_name));
+        widgets::button_info(&response, &self.workspace_name);
+        widgets::focus_ring(ui, &response, palette);
         crate::ui_record::note(ui, "작업공간 정보", &response);
         if response.hovered() || popup_open(ui, "home-workspace") {
             ui.painter().rect_filled(button, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
@@ -438,7 +441,6 @@ impl DesktopApp {
             }
             let label = "프로젝트 폴더 열기…";
             let choose = widgets::menu_item(ui, palette, Some("open"), label, "", false);
-            choose.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
             crate::ui_record::note_human_only(ui, label, &choose);
             if choose.clicked() {
                 ui.close();
@@ -447,6 +449,18 @@ impl DesktopApp {
             // The UI language, each in its own name; the choice shows from the next frame on.
             widgets::menu_separator(ui, palette);
             self.live_view_menu_item(ui, palette);
+            for (value, label) in [("system", "시스템"), ("light", "밝게"), ("dark", "어둡게")] {
+                let selected = self.theme_preference == value;
+                let item = widgets::menu_item(ui, palette, Some(""), label, "", selected);
+                widgets::toggle_state(&item, selected);
+                if item.clicked() {
+                    self.theme_preference = value;
+                    self.apply_theme(ui.ctx());
+                    self.settings_changes.theme = true;
+                    self.save_settings();
+                }
+            }
+            widgets::menu_separator(ui, palette);
             for language in crate::i18n::Language::ALL {
                 // "" keeps the icon place of 프로젝트 폴더 열기 above, so every label of the menu starts in one column.
                 if widgets::menu_item(ui, palette, Some(""), language.native_name(), "", self.language == language).clicked() {
@@ -471,6 +485,8 @@ impl DesktopApp {
         }
         icon16(ui, Pos2::new(open.left() + 8.0, middle - 8.0), "open", palette.ink_2);
         ui.painter().text(Pos2::new(open.left() + 30.0, middle), Align2::LEFT_CENTER, crate::i18n::tr("열기"), open_font, palette.ink);
+        widgets::button_info(&response, &crate::i18n::tr("열기"));
+        widgets::focus_ring(ui, &response, palette);
         if response.clicked() {
             self.invoke_ui("nav.open_file", json!({}));
         }
@@ -501,6 +517,7 @@ impl DesktopApp {
             // A mark with no artifact to open (an outside MCP client, or an app agent without a job) only shows its name.
             let sense = if artifact_id.is_some() { Sense::click() } else { Sense::hover() };
             let response = ui.interact(slot, ui.id().with(("home-agent", &agent.name)), sense).on_hover_text(crate::i18n::tr(&agent.name));
+            if artifact_id.is_some() { widgets::button_info(&response, &agent.name); }
             paint_agent(ui, palette, slot.center(), AgentMark::TOP_BAR, colour, &glyph, state);
             if response.clicked() {
                 if let Some(artifact_id) = artifact_id {
@@ -559,6 +576,8 @@ impl DesktopApp {
             }
             let name = template_name(template);
             ui.painter().text(Pos2::new(cell.left(), thumb.bottom() + 8.0 + 9.0), Align2::LEFT_CENTER, &name, theme::font(theme::Type::Body), palette.ink);
+            widgets::button_info(&response, &name);
+            widgets::focus_ring(ui, &response, palette);
             // The project is made under the name the tile shows.
             if response.clicked() {
                 self.invoke_ui("home.use_template", json!({ "template": template.id, "title": name, "kind": template.kind }));
@@ -599,6 +618,24 @@ impl DesktopApp {
                 if response.changed() {
                     self.home.prompt = prompt;
                 }
+                if !self.home.attachments.is_empty() {
+                    let mut remove = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!("{} {}  ", crate::i18n::tr("첨부"), self.home.attachments.len()));
+                        for (index, path) in self.home.attachments.iter().enumerate() {
+                            let name = std::path::Path::new(path).file_name().unwrap_or_default().to_string_lossy();
+                            if ui.button(format!("{name}  ×")).on_hover_text(path).clicked() { remove = Some(index); }
+                        }
+                    });
+                    if let Some(index) = remove { self.home.attachments.remove(index); }
+                }
+                if self.home.tile == "document" {
+                    ui.horizontal_wrapped(|ui| {
+                        for (kind, label) in [(ArtifactKind::Docx, "Word (DOCX)"), (ArtifactKind::Hwpx, "한글 (HWPX)"), (ArtifactKind::Hwp, "한글 (HWP)")] {
+                            ui.selectable_value(&mut self.home.document_kind, kind, crate::i18n::tr(label));
+                        }
+                    });
+                }
                 self.draw_ai_figure_refs(ui);
                 let enter_submits = ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
                 if response.has_focus() && enter_submits && !self.has_home_confirmation() && !self.home.prompt.trim().is_empty() {
@@ -634,8 +671,10 @@ impl DesktopApp {
         let response = outlined(ui, palette, attach, "home-attach", false);
         icon16(ui, Pos2::new(attach.left() + 10.0, attach.center().y - 8.0), "attach", palette.ink_2);
         ui.painter().text(Pos2::new(attach.left() + 32.0, attach.center().y), Align2::LEFT_CENTER, crate::i18n::tr("첨부"), body.clone(), palette.ink);
+        widgets::button_info(&response, &crate::i18n::tr("첨부"));
+        widgets::focus_ring(ui, &response, palette);
         if response.clicked() {
-            if let Some(path) = crate::dialogs::open_document(self.parent_hwnd) {
+            if let Some(path) = crate::dialogs::open_attachment(self.parent_hwnd) {
                 self.invoke_ui("home.attach", json!({ "path": path.to_string_lossy() }));
             }
         }
@@ -649,6 +688,8 @@ impl DesktopApp {
         ui.painter().rect_filled(go, CornerRadius::same(8), fill);
         icon16(ui, Pos2::new(go.left() + 12.0, go.center().y - 8.0), "send", palette.on_accent);
         ui.painter().text(Pos2::new(go.left() + 34.0, go.center().y), Align2::LEFT_CENTER, crate::i18n::tr("만들기"), bold, palette.on_accent);
+        widgets::button_info(&response, &crate::i18n::tr("만들기"));
+        widgets::focus_ring(ui, &response, palette);
         if response.clicked() {
             self.home_create_now();
         }
@@ -659,6 +700,8 @@ impl DesktopApp {
         let open = popup_open(ui, "home-runner");
         let response = outlined(ui, palette, runner, "home-runner", open);
         paint_two_line(ui, palette, runner, runtime, &model);
+        widgets::button_info(&response, &format!("{runtime} {model}"));
+        widgets::focus_ring(ui, &response, palette);
         let model_draft_id = egui::Id::new(HOME_RUNNER_DRAFT);
         let changes = self.runner_popover(ui, palette, &response, model_draft_id);
         for change in changes {
@@ -679,6 +722,8 @@ impl DesktopApp {
             ui.painter().rect_stroke(chip, CornerRadius::same(8), Stroke::new(1.0, palette.danger), StrokeKind::Inside);
             ui.painter().rect_stroke(chip, CornerRadius::same(8), Stroke::new(1.0, palette.danger), StrokeKind::Outside);
         }
+        widgets::button_info(&response, &crate::i18n::tr(&value));
+        widgets::focus_ring(ui, &response, palette);
         icon16(ui, Pos2::new(chip.left() + 10.0, chip.center().y - 8.0), icon, palette.ink_2);
         ui.painter().text(Pos2::new(chip.left() + 32.0, chip.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&value), body, palette.ink);
         icon16(ui, Pos2::new(chip.right() - 26.0, chip.center().y - 8.0), "chev-down", palette.ink_3);
@@ -701,14 +746,6 @@ impl DesktopApp {
             if let Some(id) = preset_menu(ui, palette, presets, current) {
                 chosen = Some(id);
                 ui.close();
-            }
-            if self.home.tile == "document" {
-                for (id, label) in [("hwp_a4", "HWP"), ("hwpx_a4", "HWPX")] {
-                    if widgets::menu_item_value(ui, palette, Some("kind-document"), label, "A4", self.home_preset == id).clicked() {
-                        chosen = Some(id);
-                        ui.close();
-                    }
-                }
             }
             if matches!(self.home.tile.as_str(), "figure" | "diagram") {
                 for profile in designllm_contracts::figure_rules::FIGURE_OUTPUT_PROFILES {
@@ -1006,6 +1043,8 @@ impl DesktopApp {
             icons::paint(ui, Rect::from_min_size(Pos2::new(tile.center().x - 24.0, tile.top() + 12.0), Vec2::splat(48.0)), icon, palette.ink_2);
             let (font, ink) = if selected { (theme::display_font(true, 12.0), palette.accent_ink) } else { (theme::display_font(false, 12.0), palette.ink) };
             ui.painter().text(Pos2::new(tile.center().x, tile.top() + 12.0 + 48.0 + 8.0 + 8.0), Align2::CENTER_CENTER, crate::i18n::tr(&*label), font, ink);
+            widgets::focus_ring(ui, &response, palette);
+            widgets::control_info(&response, &crate::i18n::tr(label), egui::accesskit::Role::Button, Some(selected));
             if response.clicked() {
                 clicked = Some(*id);
             }
@@ -1034,6 +1073,8 @@ impl DesktopApp {
                 ui.painter().rect_filled(rect, corner, palette.surface_2);
             }
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr(&label), font, color);
+            widgets::control_info(&response, &crate::i18n::tr(label), egui::accesskit::Role::Tab, Some(selected));
+            widgets::focus_ring(ui, &response, palette);
             if response.clicked() && !selected {
                 self.invoke_ui("home.tab", json!({ "tab": name }));
             }
@@ -1057,6 +1098,8 @@ impl DesktopApp {
                     ui.painter().rect_stroke(button, CornerRadius::same(6), Stroke::new(1.0, palette.line), StrokeKind::Outside);
                 }
                 icon16(ui, button.center() - Vec2::splat(8.0), icon, if on { palette.ink } else { palette.ink_2 });
+                widgets::control_info(&response, &crate::i18n::tr(label), egui::accesskit::Role::RadioButton, Some(on));
+                widgets::focus_ring(ui, &response, palette);
                 if response.clicked() && !on {
                     self.invoke_ui("home.view", json!({ "view": if list { "list" } else { "grid" } }));
                 }
@@ -1071,6 +1114,8 @@ impl DesktopApp {
                 ui.painter().rect_filled(star, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
             }
             icon16(ui, star.center() - Vec2::splat(8.0), if on { "star-fill" } else { "star" }, if on { palette.accent } else { palette.ink_2 });
+            widgets::control_info(&response, &crate::i18n::tr("별표만"), egui::accesskit::Role::Button, Some(on));
+            widgets::focus_ring(ui, &response, palette);
             if response.clicked() {
                 self.invoke_ui("home.starred_only", json!({ "on": !on }));
             }
@@ -1096,9 +1141,9 @@ impl DesktopApp {
             color: Some(palette.ink),
             borderless: true,
             ..Default::default()
-        })
-        .changed();
-        if edited {
+        });
+        widgets::accessible_name(&edited, &crate::i18n::tr("검색"));
+        if edited.changed() {
             self.invoke_ui("home.search", json!({ "text": search_text }));
         }
     }
@@ -1125,6 +1170,8 @@ impl DesktopApp {
         let response = ui.interact(star, ui.id().with(("home-star", &summary.id)), Sense::click()).on_hover_text(crate::i18n::tr("별표"));
         let starred = self.home.starred.contains(&summary.id);
         icon16(ui, star.center() - Vec2::splat(8.0), if starred { "star-fill" } else { "star" }, if starred { palette.star } else { palette.ink_3 });
+        widgets::control_info(&response, &format!("{} {}", crate::i18n::tr("별표"), summary.title), egui::accesskit::Role::Button, Some(starred));
+        widgets::focus_ring(ui, &response, palette);
         let mut cursor = star.left() - 12.0;
         if with_time {
             if let Some(modified) = summary.modified_at_ms {
@@ -1166,6 +1213,8 @@ impl DesktopApp {
             );
             let response = ui.interact(cell, ui.id().with(("home-cell", &summary.id)), Sense::click());
             crate::ui_record::note(ui, &summary.title, &response);
+            widgets::button_info(&response, &summary.title);
+            widgets::focus_ring(ui, &response, palette);
             let thumb = Rect::from_min_size(cell.min, GRID_CELL);
             ui.painter().rect_filled(thumb, CornerRadius::same(theme::RADIUS_FLOAT), palette.board);
             if let Some(page) = self.paint_thumb(ui, ThumbSource::Artifact(summary), thumb, Fit::Contain { margin: 12.0 }, CornerRadius::ZERO) {
@@ -1207,6 +1256,8 @@ impl DesktopApp {
         for summary in self.shown_projects() {
             let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 56.0), Sense::click());
             crate::ui_record::note(ui, &summary.title, &response);
+            widgets::button_info(&response, &summary.title);
+            widgets::focus_ring(ui, &response, palette);
             let content = Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.bottom() - 1.0));
             if response.hovered() {
                 ui.painter().rect_filled(content, CornerRadius::ZERO, palette.surface_2);
@@ -1296,8 +1347,9 @@ const TEMPLATE_NAMES: &[(&str, &str)] = &[
     ("resume", "이력서"),
     ("invitation", "초대장"),
     ("banner", "배너"),
-    // The web engine's built-in template (canvas/src/web/mod.rs).
+    // The web engine's built-in templates (canvas/src/web/mod.rs).
     ("webgl_animation", "WebGL 애니메이션"),
+    ("motion_showcase", "모션 쇼케이스"),
 ];
 
 /// The Korean name of a built-in template (its source text; `tr` gives the English).

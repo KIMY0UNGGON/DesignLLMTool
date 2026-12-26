@@ -36,13 +36,14 @@ fn cell_entry_types_and_precision_survive_save_and_reopen() {
             let ops: Vec<_> = entries.iter().map(|(cell, text)| set_text(&format!("1!{cell}"), text)).collect();
             if batch { book = apply_ops(&book, &assets, ops); } else { for op in ops { book = apply_ops(&book, &assets, vec![op]); } }
             let cells = &sheets(&book).unwrap()[0].cells;
-            for (cell, expected) in [("A1", 45293.0), ("A2", 1234.5), ("A3", 0.125), ("A4", 1234.5), ("A5", 123.0), ("A6", 1234567890123450.0), ("A8", 123456789012345.0), ("A10", 45293.0), ("A11", 12345678901234500.0), ("A12", 9007199254740990.0), ("A13", 3.14159265358979), ("A15", 1234.5)] {
+            for (cell, expected) in [("A1", 45293.0), ("A2", 1234.5), ("A3", 0.125), ("A4", 1234.5), ("A5", 123.0), ("A6", 1234567890123450.0), ("A8", 123456789012345.0), ("A10", 45293.0), ("A11", 12345678901234500.0), ("A12", 9007199254740990.0), ("A13", 3.14159265358979)] {
                 assert_eq!(cells[cell].numeric_value, Some(expected), "{kind:?} batch={batch} {cell}");
             }
             assert_eq!(cells["A7"].display, "1234567890123456");
             assert_eq!(cells["A7"].value_kind.as_deref(), Some("text"));
             assert_eq!(cells["A14"].display, "Item-1234567890123456");
-            assert!(cells["A15"].number_format.contains('₩'));
+            assert_eq!(cells["A15"].value_kind.as_deref(), Some("text"));
+            assert_eq!(cells["A15"].display, "₩1,234.50");
             assert_eq!(cells["A9"].numeric_value, Some(47885.125));
             assert_ne!(cells["A1"].number_format.to_ascii_lowercase(), "general");
             assert!(cells["A3"].number_format.contains('%'));
@@ -190,5 +191,175 @@ fn cell_entry_validation_checks_the_converted_value() {
     let book = apply_ops(&book, &assets, vec![set_text("1!A1", "12.5%")]);
     assert_eq!(sheets(&book).unwrap()[0].cells["A1"].numeric_value, Some(0.125));
     assert!(refused(&book, &assets, vec![set_text("1!A1", "250%") ]));
+    let bytes = package_of(&book, &assets).encode().unwrap();
+    assert!(entry_alert(&bytes, 0, 1, 1, "12.5%").unwrap().is_none());
+    let rule = serde_json::from_value(json!({"kind":{"type":"custom","formula":"ISNUMBER(B1)"},"alert":{"style":"stop"}})).unwrap();
+    let book = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::SetDataValidation { range: "B1".into(), rule })]);
+    for text in ["'=1+1", "'2"] {
+        assert!(refused(&book, &assets, vec![set_text("1!B1", text)]));
+        assert!(refused(&book, &assets, vec![sheet_edit(OfficeEdit::SetCellText { cell: "B1".into(), text: text.into(), confirmed: false })]));
+    }
     assert_eq!(sheets(&book).unwrap()[0].cells["A1"].numeric_value, Some(0.125));
+}
+
+fn reopen_entry(book: &Artifact, assets: &TestAssets, case: &str) -> Artifact {
+    let ctx = EngineContext { assets, renderer: &NoRenderer };
+    let saved = WorkbookEngine.encode_native(book, &ctx).unwrap();
+    if let Some(dir) = std::env::var_os("DLT_EXCEL_DUMP").filter(|_| book.kind == ArtifactKind::Xlsx) {
+        let dir = std::path::PathBuf::from(dir).join("input-tools");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{case}.xlsx")), &saved.bytes).unwrap();
+    }
+    let asset = assets.put(&saved.bytes, &saved.mime).unwrap();
+    WorkbookEngine.open(&OpenInput { kind: book.kind, title: case.into(), asset }, &ctx).unwrap()
+}
+
+#[test]
+fn excel_entry_types_formats_and_error_constants() {
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let mut ops = vec![
+            sheet_edit(OfficeEdit::CellFormat { range: "B1:B2".into(), number_format: Some("0%".into()), wrap_text: None }),
+            set_text("1!B1", "1/2"), set_text("1!B2", "12.5%"),
+        ];
+        let inputs = ["0 1/2", "1 1/2", "(1,234.50)", "1:30 PM", "12:30:45", "25:30", "Mar 2024", "1900-2-29",
+            "2024.1.2", "1월 2일", "오후 1:30", "'001", "$1,234.50", "1:30:45 AM", "(123)", "오전 1:30", "Jan-2", "2-Jan", "Jan 2, 2024", "2-Jan-24", "2 Jan 2024", "$-1"];
+        let errors = ["#DIV/0!", "#N/A", "#REF!", "#VALUE!", "#NAME?", "#NULL!", "#NUM!"];
+        for (i, text) in inputs.iter().enumerate() { ops.push(set_text(&format!("1!A{}", i + 1), text)); }
+        for (i, text) in errors.iter().enumerate() { ops.push(set_text(&format!("1!C{}", i + 1), text)); }
+        let book = apply_ops(&new_book_of_kind(&assets, kind), &assets, ops);
+        let reopened = reopen_entry(&book, &assets, "125");
+        let cells = &sheets(&reopened).unwrap()[0].cells;
+        for (addr, value) in [("A1", 0.5), ("A2", 1.5), ("A3", -1234.5), ("A4", 0.5625), ("A6", 1.0625),
+            ("A7", 45352.0), ("A8", 60.0), ("A13", 1234.5), ("A15", -123.0), ("A19", 45293.0), ("A20", 45293.0), ("A21", 45293.0), ("A22", -1.0), ("B1", 0.5)] {
+            assert_eq!(cells[addr].numeric_value, Some(value), "{addr}");
+        }
+        for (addr, value) in [("A1", " 1/2"), ("A4", "1:30 PM"), ("A5", "12:30:45"), ("A6", "25:30:00"), ("A9", "2024.1.2"),
+            ("A10", "1월 2일"), ("A11", "오후 1:30"), ("A12", "001"), ("A14", "1:30:45 AM"), ("A16", "오전 1:30"), ("B2", "13%")] {
+            assert_eq!(cells[addr].display, value, "{addr}");
+        }
+        assert_eq!(cells["A17"].numeric_value, cells["A18"].numeric_value);
+        assert!(cells["A17"].numeric_value.is_some());
+        let pkg = package_of(&book, &assets);
+        let doc = sheet::document(pkg.part(&sheet::parts(&pkg).unwrap()[0]).unwrap()).unwrap();
+        let cell = |addr: &str| doc.descendants().find(|n| n.attribute("r") == Some(addr)).unwrap();
+        for (i, text) in errors.iter().enumerate() {
+            let addr = format!("C{}", i + 1);
+            assert_eq!(cell(&addr).attribute("t"), Some("e"));
+            assert_eq!(cells[&addr].display, *text);
+        }
+        let styles = sheet::document(pkg.part("xl/styles.xml").unwrap()).unwrap();
+        let xfs = sheet::child(styles.root_element(), "cellXfs").unwrap();
+        let xf = |addr: &str| xfs.children().filter(|n| n.is_element()).nth(cell(addr).attribute("s").unwrap().parse().unwrap()).unwrap();
+        assert_eq!(xf("A12").attribute("quotePrefix"), Some("1"));
+        let unquoted = apply_ops(&reopened, &assets, vec![set_text("1!A12", "42"), set_text("1!D1", "normal")]);
+        assert_eq!(sheets(&unquoted).unwrap()[0].cells["A12"].numeric_value, Some(42.0));
+        for (addr, id) in [("A1", "12"), ("A4", "18"), ("A5", "21"), ("A6", "46"), ("A7", "17"), ("A8", "14"), ("A17", "16")] {
+            assert_eq!(xf(addr).attribute("numFmtId"), Some(id), "{addr}");
+        }
+    }
+}
+
+#[test]
+fn excel_entry_fill_month_ends_ordinals_and_reference_edges() {
+    let assets = TestAssets::default();
+    let fill = |source: &str, dest: &str| sheet_edit(OfficeEdit::AutoFill { source: source.into(), destination: dest.into(), kind: AutoFillKind::Default });
+    let book = apply_ops(&new_book(&assets), &assets, vec![
+        set_text("1!A1", "2024-01-31"), set_text("1!A2", "2024-02-29"), fill("A1:A2", "A1:A5"),
+        set_text("1!B1", "1st"), fill("B1", "B1:B23"), set_text("1!C6", "Q1"), fill("C6", "C1:C6"),
+        set_text("1!H1", "Item001"), fill("H1", "D1:H1"), set_text("1!H2", "1위"), fill("H2", "D2:H2"),
+        set_text("1!H3", "=SUM($A$3:A3)"), fill("H3", "D3:H3"), set_text("1!H4", "1분기"), fill("H4", "H4:H8"),
+    ]);
+    let reopened = reopen_entry(&book, &assets, "126");
+    let cells = &sheets(&reopened).unwrap()[0].cells;
+    for (addr, expected) in [("A3", "2024-03-31"), ("A4", "2024-04-30"), ("A5", "2024-05-31"), ("B2", "2nd"),
+        ("B3", "3rd"), ("B11", "11th"), ("B13", "13th"), ("B21", "21st"), ("B22", "22nd"), ("B23", "23rd"),
+        ("C5", "Q4"), ("C1", "Q4"), ("G1", "Item000"), ("D1", "Item003"), ("D2", "3위"), ("G3", "#REF!"), ("H8", "5분기")] {
+        assert_eq!(cells[addr].display, expected, "{addr}");
+    }
+    assert_eq!(cells["G3"].input, "=SUM(#REF!)");
+    assert_eq!(translate_formula(r#"=SUM(A1:$B$2)&"A1:B2""#, -1, 0).unwrap(), r#"=SUM(#REF!)&"A1:B2""#);
+    assert_eq!(translate_formula("=SUM($A$3:XFD3)", 0, 1).unwrap(), "=SUM(#REF!)");
+    assert_eq!(translate_formula("=SUM(A1:A1048576)", 1, 0).unwrap(), "=SUM(#REF!)");
+}
+
+#[test]
+fn excel_entry_relative_and_deleted_names_keep_the_original_formula() {
+    let assets = TestAssets::default();
+    let add = |name: &str, scope, refers_to: &str| sheet_edit(OfficeEdit::AddDefinedName {
+        name: name.into(), scope, refers_to: refers_to.into(), hidden: false, comment: None,
+    });
+    let mut other = Page::new("other", Size::slide());
+    other.name = Some("Other".into());
+    let book = apply_ops(&new_book(&assets), &assets, vec![
+        Operation::InsertPage { index: 1, page: other },
+        set_text("1!D3", "34"), set_text("1!A3", "31"), set_text("1!C4", "43"),
+        add("Prev", None, "Sheet1!A1048576"), add("LeftCell", None, "Sheet1!XFD1"),
+        add("FixedCol", None, "Sheet1!$A1048576"), add("Rate", None, "Sheet1!$A$3"), add("Rate", Some(1), "Sheet1!$D$3"),
+        set_text("1!D4", "=Prev"), set_text("1!D5", "=LeftCell"), set_text("1!C5", "53"), set_text("1!E4", "=FixedCol"),
+        set_text("1!F1", "=Rate*2"), set_text("1!F2", "=Other!Rate"), set_text("2!F1", "=Rate"),
+    ]);
+    assert_eq!(sheets(&book).unwrap()[0].cells["F1"].display, "62");
+    assert_eq!(sheets(&book).unwrap()[0].cells["F2"].display, "34");
+    let delete = |scope| sheet_edit(OfficeEdit::DeleteDefinedName { name: "Rate".into(), scope });
+    let local = apply_ops(&book, &assets, vec![delete(Some(1))]);
+    let local = reopen_entry(&local, &assets, "127-local");
+    assert_eq!(sheets(&local).unwrap()[0].cells["F2"].display, "#NAME?");
+    assert_eq!(sheets(&local).unwrap()[1].cells["F1"].display, "31");
+    let global = apply_ops(&book, &assets, vec![delete(None)]);
+    let global = reopen_entry(&global, &assets, "127-global");
+    let cells = &sheets(&global).unwrap()[0].cells;
+    for (addr, value) in [("D4", "34"), ("D5", "53"), ("E4", "31"), ("F1", "#NAME?"), ("F2", "34")] {
+        assert_eq!(cells[addr].display, value, "{addr}");
+    }
+    assert_eq!(cells["F1"].input, "=Rate*2");
+    assert_eq!(cells["D4"].input, "=Prev");
+    for (book, address) in [(&local, "F2"), (&global, "F1")] {
+        let pkg = package_of(book, &assets);
+        let doc = sheet::document(pkg.part(&sheet::parts(&pkg).unwrap()[0]).unwrap()).unwrap();
+        let cell = doc.descendants().find(|n| n.attribute("r") == Some(address)).unwrap();
+        assert_eq!(cell.attribute("t"), Some("e"));
+        assert_eq!(sheet::child(cell, "v").unwrap().text(), Some("#NAME?"));
+    }
+}
+
+#[test]
+fn excel_entry_xstring_roundtrip_cells_caches_and_literal_tokens() {
+    let controls: String = (0..32).map(char::from).collect();
+    let literal = "_x0007_한글_x005F_x0007_&<>";
+    let text = format!("{controls}{literal}");
+    assert_eq!(sheet::decode_xstring(&sheet::encode_xstring(&text)), text);
+    assert_eq!(sheet::encode_xstring("\t\n\r_x0007_\x07"), "\t\n\r_x005F_x0007__x0007_");
+    assert_eq!(sheet::decode_xstring("_x005F_x0007_"), "_x0007_");
+    for token in ["_xD800_", "_xDE03_", "_xDFFF_"] {
+        assert_eq!(sheet::encode_xstring(token), format!("_x005F_{}", &token[1..]));
+        assert_eq!(sheet::decode_xstring(&sheet::encode_xstring(token)), token);
+    }
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let book = apply_ops(&new_book_of_kind(&assets, kind), &assets, vec![
+            set_text("1!A1", "a\x07b"), set_text("1!A2", literal), set_text("1!A3", &text),
+            set_text("1!B1", "=LEN(A1)"), set_text("1!B2", "=CLEAN(A1)"), set_text("1!B3", "=FIND(\"b\",A1)"),
+            set_text("1!C1", "=CHAR(1)"), set_text("1!C2", "=UNICHAR(TRUE)"), set_text("1!C3", "=PROPER(A1)"),
+            set_text("1!D1", "=A2"), set_text("1!D2", "=LEN(A3)"), set_text("1!D3", "=UPPER(A1)"),
+        ]);
+        let reopened = reopen_entry(&book, &assets, "167");
+        let book = apply_ops(&reopened, &assets, vec![set_text("1!H1", "touch")]);
+        let cells = &sheets(&book).unwrap()[0].cells;
+        for (addr, expected) in [("A1", "a\x07b"), ("A2", literal), ("A3", text.as_str()), ("B1", "3"), ("B2", "ab"),
+            ("B3", "3"), ("C1", "\x01"), ("C2", "\x01"), ("C3", "A\x07B"), ("D1", literal), ("D3", "A\x07B")] {
+            assert_eq!(cells[addr].display, expected, "{addr}");
+        }
+        assert_eq!(cells["D2"].numeric_value, Some(text.encode_utf16().count() as f64));
+        let xml = sheet_xml_of(&book, &assets);
+        assert!(xml.contains("A_x0007_B") && xml.contains("_x0001_") && xml.contains("_x005F_x0007_"));
+        let mut pkg = package_of(&book, &assets);
+        calc::set_mode(&mut pkg, WorkbookCalcMode::Manual).unwrap();
+        let (model, state) = read_calc(&pkg.encode().unwrap(), Some(&BTreeSet::new())).unwrap();
+        assert!(!state.pending);
+        assert_eq!(model.get_formatted_cell_value(0, 1, 3).unwrap(), "\x01");
+        assert_eq!(model.get_formatted_cell_value(0, 1, 4).unwrap(), literal);
+        pkg.set_part("xl/sharedStrings.xml", br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><t>a_x0007_</t></r><r><t>b</t></r><rPh><t>ignored</t></rPh></si></sst>"#.to_vec()).unwrap();
+        assert_eq!(sheet::shared_string(&pkg, 0).unwrap(), "a\x07b");
+    }
 }

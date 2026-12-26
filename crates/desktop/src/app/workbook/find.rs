@@ -325,9 +325,13 @@ mod tests {
         find.find = "Sales".into();
         find.replace = "Revenue".into();
         find.look_in = FindLookIn::Values;
+        find.entire_cell = true;
         window.app.find_action(FindAction::ReplaceAll).unwrap();
         window.settle(&mut host);
         assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "1개 셀을 바꿨습니다");
+        let artifact = host.artifact(&id);
+        let designllm_contracts::ArtifactBody::Workbook(sheets) = artifact.body else { panic!("workbook") };
+        assert_eq!(sheets[0].cells["C1"].input, "=SUM(Table1[Revenue])");
     }
 
     #[test]
@@ -374,6 +378,11 @@ mod tests {
         find.look_in = FindLookIn::Values;
         window.app.find_action(FindAction::FindAll).unwrap();
         assert!(window.app.workbook_grids[&id].x5g.find.results.contains(&(1, 1)));
+        // Excel Replace searches the formula bar ("1234.5") for partial matches, while whole-cell Replace accepts displayed formatting.
+        window.app.find_action(FindAction::ReplaceAll).unwrap();
+        window.settle(&mut host);
+        assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "0개 셀을 바꿨습니다");
+        window.app.workbook_grids.get_mut(&id).unwrap().x5g.find.entire_cell = true;
         window.app.find_action(FindAction::ReplaceAll).unwrap();
         window.settle(&mut host);
         assert_eq!(window.app.workbook_grids[&id].x5g.find.message, "1개 셀을 바꿨습니다");

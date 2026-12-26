@@ -1,6 +1,7 @@
 use statrs::distribution::{Beta, Continuous, ContinuousCDF};
 
 use crate::expressions::types::CellReferenceIndex;
+use crate::functions::statistical::quantile::beta_point;
 use crate::{
     calc_result::CalcResult, expressions::parser::Node, expressions::token::Error, model::Model,
 };
@@ -13,15 +14,15 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let x = match self.get_number_no_bools(&args[0], cell) {
+        let x = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number_no_bools(&args[1], cell) {
+        let alpha = match self.get_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number_no_bools(&args[2], cell) {
+        let beta_param = match self.get_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
@@ -57,7 +58,7 @@ impl<'a> Model<'a> {
 
         // Optional A, B
         let a = if arg_count >= 5 {
-            match self.get_number_no_bools(&args[4], cell) {
+            match self.get_number(&args[4], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             }
@@ -66,7 +67,7 @@ impl<'a> Model<'a> {
         };
 
         let b = if arg_count >= 6 {
-            match self.get_number_no_bools(&args[5], cell) {
+            match self.get_number(&args[5], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             }
@@ -96,6 +97,9 @@ impl<'a> Model<'a> {
         let width = b - a;
         let t = (x - a) / width;
 
+        if !cumulative && ((alpha <= 1.0 && x == 0.0) || (beta_param <= 1.0 && x == 1.0)) {
+            return CalcResult::new_error(Error::NUM, cell, "Singular beta density".into());
+        }
         let dist = match Beta::new(alpha, beta_param) {
             Ok(d) => d,
             Err(_) => {
@@ -107,7 +111,14 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative {
+        let result = if alpha.max(beta_param) >= 100000.0 && t > 0.0 && t < 1.0 {
+            let (p, _, pdf) = super::quantile::large_beta(t, (b - x) / width, alpha, beta_param);
+            if cumulative {
+                p
+            } else {
+                pdf / width
+            }
+        } else if cumulative {
             dist.cdf(t)
         } else {
             // general-interval beta pdf: f_X(x) = f_T(t) / (B - A), t=(x-A)/(B-A)
@@ -131,21 +142,21 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        let p = match self.get_number_no_bools(&args[0], cell) {
+        let p = match self.get_number(&args[0], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let alpha = match self.get_number_no_bools(&args[1], cell) {
+        let alpha = match self.get_number(&args[1], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
-        let beta_param = match self.get_number_no_bools(&args[2], cell) {
+        let beta_param = match self.get_number(&args[2], cell) {
             Ok(f) => f,
             Err(e) => return e,
         };
 
         let a = if arg_count >= 4 {
-            match self.get_number_no_bools(&args[3], cell) {
+            match self.get_number(&args[3], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             }
@@ -154,7 +165,7 @@ impl<'a> Model<'a> {
         };
 
         let b = if arg_count >= 5 {
-            match self.get_number_no_bools(&args[4], cell) {
+            match self.get_number(&args[4], cell) {
                 Ok(f) => f,
                 Err(e) => return e,
             }
@@ -188,18 +199,7 @@ impl<'a> Model<'a> {
             );
         }
 
-        let dist = match Beta::new(alpha, beta_param) {
-            Ok(d) => d,
-            Err(_) => {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Invalid parameters for Beta distribution".to_string(),
-                )
-            }
-        };
-
-        let t = dist.inverse_cdf(p);
+        let t = beta_point(p, alpha, beta_param);
         if t.is_nan() || t.is_infinite() {
             return CalcResult::new_error(
                 Error::NUM,

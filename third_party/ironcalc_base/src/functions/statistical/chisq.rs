@@ -56,7 +56,18 @@ impl<'a> Model<'a> {
             }
         };
 
-        let result = if cumulative { dist.cdf(x) } else { dist.pdf(x) };
+        let result = if df >= 200000.0 {
+            let (p, _, pdf) = super::quantile::large_gamma(x / 2.0, df / 2.0);
+            if cumulative {
+                p
+            } else {
+                pdf / 2.0
+            }
+        } else if cumulative {
+            dist.cdf(x)
+        } else {
+            dist.pdf(x)
+        };
 
         if result.is_nan() || result.is_infinite() {
             return CalcResult::new_error(
@@ -121,7 +132,11 @@ impl<'a> Model<'a> {
 
         // Right-tail probability: P(X > x).
         // Use sf(x) directly for better numerical properties than 1 - cdf(x).
-        let result = dist.sf(x);
+        let result = if df >= 200000.0 {
+            super::quantile::large_gamma(x / 2.0, df / 2.0).1
+        } else {
+            dist.sf(x)
+        };
 
         if result.is_nan() || result.is_infinite() || result < 0.0 {
             return CalcResult::new_error(
@@ -179,7 +194,11 @@ impl<'a> Model<'a> {
             }
         };
 
-        let x = dist.inverse_cdf(p);
+        let x = if df >= 200000.0 && p > 0.0 && p < 1.0 {
+            2.0 * super::quantile::large_gamma_point(p, df / 2.0)
+        } else {
+            super::gamma::quantile(p, |x| dist.cdf(x), |x| dist.pdf(x))
+        };
 
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(
@@ -244,7 +263,11 @@ impl<'a> Model<'a> {
 
         // Right-tail inverse: p = P(X > x) = SF(x) = 1 - CDF(x)
         // So x = inverse_cdf(1 - p).
-        let x = dist.inverse_cdf(1.0 - p);
+        let x = if df >= 200000.0 && p > 0.0 && p < 1.0 {
+            2.0 * super::quantile::large_gamma_point(1.0 - p, df / 2.0)
+        } else {
+            super::gamma::quantile(1.0 - p, |x| dist.cdf(x), |x| dist.pdf(x))
+        };
 
         if x.is_nan() || x.is_infinite() || x < 0.0 {
             return CalcResult::new_error(

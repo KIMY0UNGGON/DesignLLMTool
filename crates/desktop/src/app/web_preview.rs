@@ -44,6 +44,14 @@ pub(super) fn discard_pending_play_files(action: &PendingAction) {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SourceView {
+    #[default]
+    Preview,
+    Source,
+    Split,
+}
+
 #[derive(Default)]
 pub(super) struct PreviewState {
     artifact: Option<String>,
@@ -51,6 +59,8 @@ pub(super) struct PreviewState {
     due: Option<Instant>,
     ticket: Option<u64>,
     loading: Option<String>,
+    deadline: Option<Instant>,
+    pub(super) source_view: SourceView,
     /// The revision of the frame being loaded, and the revision of the frame the host acknowledged last.
     loading_revision: u64,
     loaded_revision: u64,
@@ -299,6 +309,19 @@ impl DesktopApp {
         self.web_preview_state.parked = Some(parked);
     }
 
+    pub(super) fn refresh_web_board(&mut self) -> Result<(), String> {
+        if let Some(ticket) = self.web_preview_state.ticket.take() { self.pending.remove(&ticket); }
+        if self.web_preview_state.loading.is_some() {
+            self.stop_current_web_child().map_err(|e| e.to_string())?;
+            self.web_preview_state.has_loaded = false;
+            self.web_preview_state.responses = None;
+        }
+        self.web_preview_state.loading = None;
+        self.web_preview_state.deadline = None;
+        self.retry_web_board();
+        Ok(())
+    }
+
     fn retry_web_board(&mut self) {
         self.web_preview_state.failure = None;
         self.web_preview_state.due = Some(Instant::now());
@@ -358,6 +381,7 @@ impl DesktopApp {
             self.web_preview_child = Some(child);
         }
         self.send_web_board_frames();
+        self.web_preview_state.deadline = Some(Instant::now() + Duration::from_secs(20));
         self.web_preview_state.loading = Some(load.source_hash);
         self.web_preview_state.loading_revision = data.revision;
         self.web_preview_state.ticket = None;
@@ -386,6 +410,7 @@ impl DesktopApp {
             let _ = std::fs::remove_file(path);
             if self.web_preview_state.active() {
                 if let Some(ticket) = self.web_preview_state.ticket.take() { self.pending.remove(&ticket); }
+                self.web_preview_state.deadline = None;
                 self.web_preview_state.failure = Some("웹 화면이 닫혔습니다.");
                 self.web_preview_state.loading = None;
                 self.web_preview_state.responses = None;
@@ -436,6 +461,7 @@ impl DesktopApp {
                 if let Some(hash) = line.strip_prefix("loaded ") {
                     if state.loading.as_deref() == Some(hash) {
                         state.loading = None;
+                        state.deadline = None;
                         state.loaded_revision = state.loading_revision;
                         state.has_loaded = true;
                         state.shown = Some(hash.to_owned());
@@ -449,11 +475,17 @@ impl DesktopApp {
             self.web_page_message(&report);
         }
         let state = &mut self.web_preview_state;
+        if state.deadline.is_some_and(|at| Instant::now() >= at) && (state.loading.is_some() || state.ticket.is_some()) {
+            if let Some(ticket) = state.ticket.take() { self.pending.remove(&ticket); }
+            state.deadline = None;
+            state.failure = Some("웹 미리보기 시간이 초과되었습니다");
+        }
         if state.failure.is_some() || state.loading.is_some() || state.ticket.is_some()
             || !state.due.is_some_and(|at| Instant::now() >= at) { return; }
         state.due = None;
         let ticket = self.call("web.materialize", params, PendingAction::MaterializeWeb);
         self.web_preview_state.ticket = ticket;
+        self.web_preview_state.deadline = ticket.map(|_| Instant::now() + Duration::from_secs(20));
         if ticket.is_none() { self.web_preview_state.failure = Some("웹 화면을 불러오지 못했습니다."); }
     }
 
@@ -543,15 +575,25 @@ impl DesktopApp {
         // The floating side dock cuts the board (`visible_board`); the toolbar and the page both use what it leaves.
         let docks = self.floating_docks(ui.ctx());
         let visible = visible_board(board, &docks);
-        let view_width = self.view_group_rect.map_or(0.0, |rect| rect.width());
+        let view_width = self.view_group_rect.map_or(0.0, |r| r.width());
         let toolbar_width = self.web_preview_state.toolbar_width.unwrap_or(WEB_TOOLBAR_WIDTH_GUESS);
-        let layout = web_toolbar_layout(visible, toolbar_width, view_width);
+        let mut layout = web_toolbar_layout(visible, toolbar_width, view_width);
+        let compact = visible.width() < 590.0;
+        let mode = self.web_preview_state.source_view;
+        if mode != SourceView::Preview {
+            let mut editor = layout.page;
+            if mode == SourceView::Split {
+                editor.max.x = editor.center().x;
+                layout.page.min.x = editor.right();
+            }
+            self.draw_source_view(ui, editor, &palette);
+        }
         #[cfg(windows)]
-        { self.web_preview_state.board = Some(layout.page); self.web_preview_state.page_area = Some(layout.page); }
+        { self.web_preview_state.board = (mode != SourceView::Source).then_some(layout.page); self.web_preview_state.page_area = self.web_preview_state.board; }
         let reason = self.web_runtime_unavailable.clone();
         let runtime = reason.as_deref();
-        if let Some(message) = runtime.or(self.web_preview_state.failure) {
-            let rect = Rect::from_center_size(board.center(), Vec2::new(board.width(), 72.0));
+        if let Some(message) = runtime.or(self.web_preview_state.failure).filter(|_| mode != SourceView::Source) {
+            let rect = Rect::from_center_size(layout.page.center(), Vec2::new(layout.page.width(), 72.0));
             let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect));
             row.vertical_centered(|ui| {
                 ui.label(crate::i18n::tr(message));
@@ -562,7 +604,7 @@ impl DesktopApp {
                         }
                     }
                 } else if crate::widgets::labeled_button(ui, &palette, None, "다시 시도", false).clicked() {
-                    self.retry_web_board();
+                    self.invoke_ui("web.refresh", json!({}));
                 }
             });
         }
@@ -573,10 +615,35 @@ impl DesktopApp {
                 super::chrome::FloatPlace::TopLeft, super::chrome::Bar::View, |ui| {
                     // As high as the view pill, so the two pills match.
                     ui.set_min_height(crate::theme::VIEW_GROUP_HEIGHT - 2.0 * crate::theme::VIEW_GROUP_PADDING);
+                    let views = [(SourceView::Preview, "미리보기"), (SourceView::Source, "소스"), (SourceView::Split, "분할 보기")];
+                    let mut selected = mode;
+                    if compact {
+                        let label = crate::i18n::tr(views.iter().find(|v| v.0 == mode).unwrap().1);
+                        let combo = egui::ComboBox::from_id_salt("web-view").width(86.0)
+                            .selected_text(label.as_ref()).show_ui(ui, |ui| {
+                                for (view, label) in views { ui.selectable_value(&mut selected, view, crate::i18n::tr(label)); }
+                            });
+                        crate::widgets::accessible_name(&combo.response, &label);
+                    } else {
+                        for (view, label) in views { ui.selectable_value(&mut selected, view, crate::i18n::tr(label)); }
+                    }
+                    if mode != selected {
+                        if selected == SourceView::Source && editing { self.set_web_edit_mode(false); }
+                        self.web_preview_state.source_view = selected;
+                    }
+                    if mode == SourceView::Source { return; }
+                    let refresh = ui.add_enabled(runtime.is_none(), egui::Button::new(crate::i18n::tr("새로 고침")));
+                    if let Some(reason) = runtime { crate::widgets::disabled_reason(&refresh, &crate::i18n::tr(reason)); }
+                    if refresh.clicked() { self.invoke_ui("web.refresh", json!({})); }
+                    if self.web_preview_state.deadline.is_some() && self.web_preview_state.failure.is_none() { ui.spinner(); }
                     // Windows only: the page host is, and elsewhere the board only exports.
                     let label = if editing { "편집 끄기" } else { "편집 모드" };
-                    if cfg!(windows) && crate::widgets::labeled_button(ui, &palette, None, label, editing).clicked() {
-                        self.invoke_ui("web.edit_mode", json!({ "on": !editing }));
+                    if cfg!(windows) && runtime.is_none() {
+                        let toggle = crate::widgets::labeled_button(ui, &palette, None, label, editing);
+                        crate::widgets::toggle_state(&toggle, editing);
+                        if toggle.clicked() {
+                            self.invoke_ui("web.edit_mode", json!({ "on": !editing }));
+                        }
                     }
                     if crate::widgets::labeled_button(ui, &palette, None, "원본 요소 편집", false).clicked() {
                         self.left_tab_to(board::LeftTab::Layers);
@@ -666,5 +733,76 @@ fn read_preview_stderr(path: &Path) -> String {
     match read {
         Ok(_) => String::from_utf8_lossy(&tail).into_owned(),
         Err(_) => String::new(),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct SourceDraft {
+    pub hash: String,
+    pub text: String,
+    pub revision: u64,
+}
+
+impl DesktopApp {
+    fn draw_source_view(&mut self, ui: &mut Ui, bounds: Rect, palette: &crate::theme::Palette) {
+        let (Some(doc), Some(active)) = (self.web_document(), &self.active) else { return };
+        let path = self.open_web_path(doc).to_owned();
+        let Some(file) = doc.files.get(&path) else { return };
+        let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(bounds.shrink(8.0)).layout(egui::Layout::top_down(egui::Align::Min)));
+        panel.set_clip_rect(bounds);
+        let id = egui::Id::new(("web-source", &active.id, &path));
+        let key = (active.id.clone(), path.clone());
+        let mut draft = self.web_sources.get(&key).cloned().unwrap_or_else(|| SourceDraft {
+            hash: file.sha256.clone(), text: file.content.clone(), revision: active.revision,
+        });
+        let dirty = draft.text != file.content;
+        let stale = dirty && draft.hash != file.sha256;
+        let mut picked = None;
+        let mut apply = false;
+        let mut revert = false;
+        panel.horizontal_wrapped(|ui| {
+            for name in doc.files.keys() {
+                let changed = if name == &path { dirty } else { self.web_sources.contains_key(&(active.id.clone(), name.clone())) };
+                let issues = self.lint_warnings.iter().filter(|d| d.node_id.as_ref() == Some(name)).count();
+                let mut title = name.clone();
+                if changed { title.push_str(" *"); }
+                if issues > 0 { title.push_str(&format!(" ({issues})")); }
+                if ui.selectable_label(name == &path, title).clicked() { picked = Some(name.clone()); }
+            }
+        });
+        panel.horizontal(|ui| {
+            let save = ui.add_enabled(dirty && !stale, egui::Button::new(crate::i18n::tr("적용")));
+            let reset = ui.add_enabled(dirty, egui::Button::new(crate::i18n::tr("되돌리기")));
+            let unchanged = crate::i18n::tr("변경 사항이 없습니다");
+            let reason = if stale { crate::i18n::tr("원본 파일이 바뀌었습니다. 초안을 복사한 뒤 되돌리세요") } else { unchanged.clone() };
+            crate::widgets::disabled_reason(&save, &reason);
+            crate::widgets::disabled_reason(&reset, &unchanged);
+            apply = save.clicked();
+            revert = reset.clicked();
+        });
+        if stale { panel.colored_label(palette.danger, crate::i18n::tr("원본 파일이 바뀌었습니다. 초안을 복사한 뒤 되돌리세요")); }
+        egui::ScrollArea::vertical().id_salt(id.with("issues")).max_height(90.0).show(&mut panel, |ui| {
+            for issue in self.lint_warnings.iter().filter(|d| d.node_id.as_ref() == Some(&path)) {
+                let (label, color) = super::lint::appearance(issue, palette);
+                let message = super::selection::warning_text(issue, ArtifactKind::WebCode, self.artifact.as_ref());
+                ui.colored_label(color, format!("{label} · {}", crate::i18n::tr(&message)));
+            }
+        });
+        if !dirty || revert {
+            draft.hash.clone_from(&file.sha256);
+            draft.text.clone_from(&file.content);
+            draft.revision = active.revision;
+        }
+        egui::ScrollArea::both().id_salt(id.with("scroll")).show(&mut panel, |ui| {
+            let source = ui.add(egui::TextEdit::multiline(&mut draft.text).id(id.with("field")).code_editor().desired_width(f32::INFINITY).desired_rows(24));
+            crate::widgets::accessible_name(&source, &path);
+        });
+        let args = apply.then(|| json!({"path":path, "expected_hash":draft.hash, "content":draft.text}));
+        if draft.text != file.content { self.web_sources.insert(key, draft); } else { self.web_sources.remove(&key); }
+        if let Some(args) = args {
+            self.invoke_ui("web.replace_source", args);
+        } else if let Some(name) = picked {
+            self.invoke_ui("web.open_file", json!({"path":name}));
+        }
     }
 }

@@ -4,10 +4,7 @@ use crate::{
 };
 
 use super::{
-    binary_search::{
-        binary_search_descending_or_greater, binary_search_descending_or_smaller,
-        binary_search_or_greater, binary_search_or_smaller,
-    },
+    binary_search::{same_kind, typed_binary_index},
     util::{compare_values, from_wildcard_to_regex, result_matches_regex},
 };
 
@@ -66,6 +63,9 @@ fn linear_search(
                 };
 
                 let value = &array[index];
+                if !same_kind(value, lookup_value) {
+                    continue;
+                }
                 let c = compare_values(value, lookup_value);
                 if c == 0 {
                     return Some(index);
@@ -287,29 +287,13 @@ impl<'a> Model<'a> {
                             }
                             SearchMode::BinarySearchAscending
                             | SearchMode::BinarySearchDescending => {
-                                let index = if match_mode == MatchMode::ExactMatchLarger {
-                                    if search_mode == SearchMode::BinarySearchAscending {
-                                        binary_search_or_greater(
-                                            &lookup_value,
-                                            &self.prepare_array(&left, &right, is_row_vector),
-                                        )
-                                    } else {
-                                        binary_search_descending_or_greater(
-                                            &lookup_value,
-                                            &self.prepare_array(&left, &right, is_row_vector),
-                                        )
-                                    }
-                                } else if search_mode == SearchMode::BinarySearchAscending {
-                                    binary_search_or_smaller(
-                                        &lookup_value,
-                                        &self.prepare_array(&left, &right, is_row_vector),
-                                    )
-                                } else {
-                                    binary_search_descending_or_smaller(
-                                        &lookup_value,
-                                        &self.prepare_array(&left, &right, is_row_vector),
-                                    )
-                                };
+                                let array = self.prepare_array(&left, &right, is_row_vector);
+                                let index = typed_binary_index(
+                                    &lookup_value,
+                                    &array,
+                                    search_mode == SearchMode::BinarySearchAscending,
+                                    match_mode == MatchMode::ExactMatchLarger,
+                                );
                                 match index {
                                     None => if_not_found,
                                     Some(l) => {

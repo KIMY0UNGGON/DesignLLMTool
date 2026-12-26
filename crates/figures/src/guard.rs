@@ -200,6 +200,8 @@ pub(crate) fn effects_reason() -> String {
 }
 
 fn style(style: &Style, element: Element, element_id: &str, out: &mut Refusals) {
+    if style.char_rel_size_percent.is_some() { refuse(out, element_id, "char_rel_size_percent"); }
+    if style.char_offset_percent.is_some() { refuse(out, element_id, "char_offset_percent"); }
     for field in style.non_default_v12_fields() {
         if is_refused(field, element) {
             refuse(out, element_id, field.name());
@@ -210,6 +212,8 @@ fn style(style: &Style, element: Element, element_id: &str, out: &mut Refusals) 
 /// A style patch: every v1.2 field it sets that the element refuses, and every field it clears. `prefix` names a
 /// variant ("variant hover ").
 fn patch(patch: &StylePatch, element: Element, element_id: &str, prefix: &str, out: &mut Refusals) {
+    if patch.char_rel_size_percent.is_some() { refuse(out, element_id, format!("{prefix}char_rel_size_percent")); }
+    if patch.char_offset_percent.is_some() { refuse(out, element_id, format!("{prefix}char_offset_percent")); }
     for field in patch.set_fields() {
         if is_refused(field, element) {
             refuse(out, element_id, format!("{prefix}{}", field.name()));
@@ -532,7 +536,7 @@ fn operation(op: &Operation, out: &mut Refusals, kinds: &mut BTreeMap<String, El
         | Operation::InsertFlowBlock { .. }
         | Operation::RemovePage { .. }
         | Operation::DuplicatePage { .. }
-        | Operation::UpdateFields | Operation::SetStoryText { .. } | Operation::InsertSectionBreak { .. } | Operation::InsertFootnote { .. } | Operation::InsertEndnote { .. } | Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. } | Operation::SetParagraphStyle { .. } | Operation::SetTrackChanges { .. } | Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::CopyText { .. } | Operation::JoinList { .. } | Operation::ApplyListTemplate { .. } | Operation::ListIndent { .. } | Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. }
+        | Operation::UpdateFields | Operation::SetStoryText { .. } | Operation::InsertSectionBreak { .. } | Operation::InsertFootnote { .. } | Operation::InsertEndnote { .. } | Operation::InsertBookmark { .. } | Operation::InsertCrossReference { .. } | Operation::InsertCaption { .. } | Operation::InsertTextBox { .. } | Operation::SetWatermark { .. } | Operation::InsertShape { .. } | Operation::SetEndnotePosition { .. } | Operation::SetPageBorders { .. } | Operation::SetPageColor { .. } | Operation::SetParagraphStyle { .. } | Operation::SetTrackChanges { .. } | Operation::InsertComment { .. } | Operation::RemoveComment { .. } | Operation::ReplyComment { .. } | Operation::SetCommentDone { .. } | Operation::InsertTableOfContents { .. } | Operation::ResolveAllRevisions { .. } | Operation::ResolveRevision { .. } | Operation::SetBordersShading { .. } | Operation::InsertHyperlink { .. } | Operation::CopyText { .. } | Operation::JoinList { .. } | Operation::ApplyListTemplate { .. } | Operation::ListIndent { .. } | Operation::SplitParagraph { .. } | Operation::MergeParagraphs { .. }
         | Operation::ReorderPages { .. }
         | Operation::SetPageNotes { .. }
         | Operation::RemovePanel { .. }

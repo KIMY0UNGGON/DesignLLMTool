@@ -3,7 +3,7 @@
 
     python -I tests/hangul-oracle/hangul_axes2.py specs WORK
     (cargo) DLT_HANGUL_WORK=WORK cargo test -p designllm-hwpx --lib hangul_axes2_write_inputs -- --ignored
-    python -I tests/hangul-oracle/hangul_axes2.py measure WORK docs/office/hangul-axes2.jsonl [id-prefix]
+    python -I tests/hangul-oracle/hangul_axes2.py measure WORK docs/office/hangul-axes2.jsonl [id-prefix[,id-prefix...]]
 
 `specs` writes the meta line (character shapes, paragraph shapes, styles, numberings of every input) and one line per
 case. The Rust side (crates/formats/hwpx/src/hangul_axes2.rs) builds every input as plain HWPX XML from its spec,
@@ -865,7 +865,7 @@ def measure(work, out, prefix):
     lines = []
     try:
         for i, case in enumerate(specs, start=1):
-            if prefix and not case["id"].startswith(prefix):
+            if prefix and not case["id"].startswith(tuple(prefix.split(","))):
                 if case["id"] in old:
                     lines.append(json.dumps(old[case["id"]], ensure_ascii=False))
                 continue

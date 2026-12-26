@@ -6,7 +6,7 @@ use designllm_contracts::{Diagnostic, DltError, ErrorCode};
 
 /// The package is not a valid HWPX container. Open is refused.
 pub const PACKAGE_INVALID: &str = "HWPX_PACKAGE_INVALID";
-/// The `mimetype` entry is not first, not stored, or does not read `application/hwp+zip`.
+/// The `mimetype` entry is missing or does not read `application/hwp+zip`.
 pub const MIMETYPE_INVALID: &str = "HWPX_MIMETYPE_INVALID";
 /// Encrypted or digitally signed packages are preserved only by re-opening; they are not editable.
 pub const ENCRYPTED_OR_SIGNED: &str = "HWPX_ENCRYPTED_OR_SIGNED";

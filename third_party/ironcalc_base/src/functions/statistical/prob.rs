@@ -11,16 +11,27 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
 
-        // Collect x values
-        let x_vals = match self.collect_numeric_flat(&args[0], cell) {
+        let x_vals = match self.collect_prob_arg(&args[0], cell) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let prob_vals = match self.collect_prob_arg(&args[1], cell) {
             Ok(v) => v,
             Err(e) => return e,
         };
 
-        // Collect probability values
-        let prob_vals = match self.collect_numeric_flat(&args[1], cell) {
+        let lower = match self.get_number(&args[2], cell) {
             Ok(v) => v,
             Err(e) => return e,
+        };
+
+        let upper = if args.len() == 4 {
+            match self.get_number(&args[3], cell) {
+                Ok(v) => v,
+                Err(e) => return e,
+            }
+        } else {
+            lower
         };
 
         if x_vals.len() != prob_vals.len() {
@@ -55,20 +66,6 @@ impl<'a> Model<'a> {
             );
         }
 
-        let lower = match self.get_number(&args[2], cell) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-
-        let upper = if args.len() == 4 {
-            match self.get_number(&args[3], cell) {
-                Ok(v) => v,
-                Err(e) => return e,
-            }
-        } else {
-            lower
-        };
-
         if lower > upper {
             return CalcResult::Number(0.0);
         }
@@ -83,25 +80,57 @@ impl<'a> Model<'a> {
         CalcResult::Number(result)
     }
 
+    fn collect_prob_arg(
+        &mut self,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<f64>, CalcResult> {
+        let value = self.evaluate_node_in_context(arg, cell);
+        if matches!(
+            value,
+            CalcResult::String(_) | CalcResult::EmptyCell | CalcResult::EmptyArg
+        ) {
+            return Err(CalcResult::new_error(
+                Error::VALUE,
+                cell,
+                "PROB expects numeric arrays".to_string(),
+            ));
+        }
+        self.collect_numeric_flat_value(value, arg, cell)
+    }
+
     pub(crate) fn collect_numeric_flat(
         &mut self,
         arg: &Node,
         cell: CellReferenceIndex,
     ) -> Result<Vec<f64>, CalcResult> {
-        match self.evaluate_node_in_context(arg, cell) {
+        let value = self.evaluate_node_in_context(arg, cell);
+        self.collect_numeric_flat_value(value, arg, cell)
+    }
+
+    fn collect_numeric_flat_value(
+        &mut self,
+        value: CalcResult,
+        arg: &Node,
+        cell: CellReferenceIndex,
+    ) -> Result<Vec<f64>, CalcResult> {
+        match value {
             CalcResult::Range { left, right } => match self.values_from_range(left, right) {
                 Ok(v) => Ok(v.into_iter().flatten().collect()),
                 Err(e) => Err(e),
             },
             CalcResult::Array(arr) => match self.values_from_array(arr) {
                 Ok(v) => Ok(v.into_iter().flatten().collect()),
-                Err(e) => Err(CalcResult::new_error(
-                    Error::VALUE,
-                    cell,
-                    format!("{:?}", e),
-                )),
+                Err(e) => Err(CalcResult::new_error(e, cell, "Error in array".to_string())),
             },
             CalcResult::Number(n) => Ok(vec![n]),
+            CalcResult::String(value) if !matches!(arg, Node::ReferenceKind { .. }) => {
+                self.cast_number(&value).map(|n| vec![n]).ok_or_else(|| {
+                    CalcResult::new_error(Error::VALUE, cell, "Expected numeric value".to_string())
+                })
+            }
+            CalcResult::String(_) | CalcResult::EmptyCell | CalcResult::EmptyArg => Ok(vec![]),
+            error @ CalcResult::Error { .. } => Err(error),
             _ => Err(CalcResult::new_error(
                 Error::VALUE,
                 cell,

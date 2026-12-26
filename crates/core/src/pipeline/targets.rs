@@ -84,7 +84,7 @@ pub(crate) fn op_targets(op: &Operation) -> Vec<String> {
         SetFigureImageTransform { panel_id, .. } | SetFigureImageCalibration { panel_id, .. } => vec![panel_id.clone()],
         SetCommonLegend { .. } | SetFigureVisualReview { .. } => vec![],
         // The body fields of a DOCX document span the document: op_scope returns None, so no single id is addressed.
-        UpdateFields | SetTrackChanges { .. } | SetWatermark { .. } | SetEndnotePosition { .. } | SetPageBorders { .. } | SetPageColor { .. } | RemoveComment { .. } | ResolveAllRevisions { .. } => vec![],
+        UpdateFields | SetTrackChanges { .. } | SetWatermark { .. } | SetEndnotePosition { .. } | SetPageBorders { .. } | SetPageColor { .. } | RemoveComment { .. } | ReplyComment { .. } | SetCommentDone { .. } | ResolveAllRevisions { .. } | ResolveRevision { .. } => vec![],
         // A header or footer part is not an addressed node: the change names no node id.
         SetStoryText { .. } => vec![],
         // created when the id is new: an upsert (op_scope addresses an existing id and treats a new one as created).

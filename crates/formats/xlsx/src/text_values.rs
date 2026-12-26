@@ -28,7 +28,7 @@ pub(super) enum Stored {
 
 pub(super) const DATE: &str = "yyyy-mm-dd";
 pub(super) const DATE_TIME: &str = "yyyy-mm-dd h:mm";
-pub(super) const DAY_MONTH: &str = r#"mm"월" dd"일""#;
+pub(super) const DAY_MONTH: &str = r#"mm"월"\ dd"일""#;
 pub(super) const MONTH_YEAR: &str = "mmm-yy";
 pub(super) const TIME: &str = "h:mm";
 pub(super) const THOUSANDS: &str = "#,##0";
@@ -72,7 +72,7 @@ pub(super) fn entry_date(text: &str, year: i32) -> Option<Stored> {
             }
         }
         [_, _] => None,
-        [a, b, c] => three(a, b, c, sep, Some(Order::Mdy)),
+        [a, b, c] => three(a, b, c, sep, Some(Order::Mdy), false),
         _ => return None,
     };
     Some(match date {
@@ -136,7 +136,7 @@ fn dated(text: &str, order: Option<Order>, year: i32) -> Option<Stored> {
 fn date_only(text: &str, order: Option<Order>, year: i32) -> Option<(i64, i64, i64, &'static str)> {
     let (parts, sep) = tokens(text)?;
     match parts.as_slice() {
-        [a, b, c] => three(a, b, c, sep?, order),
+        [a, b, c] => three(a, b, c, sep?, order, true),
         [a, b] => two(a, b, sep?, order, year),
         [digits] => four(digits, order, year),
         _ => None,
@@ -161,7 +161,9 @@ fn tokens(text: &str) -> Option<(Vec<&str>, Option<char>)> {
     Some((parts, sep))
 }
 
-fn three(a: &str, b: &str, c: &str, sep: char, order: Option<Order>) -> Option<(i64, i64, i64, &'static str)> {
+/// Three date parts. `fallback` is the Text to Columns reading: a date the order does not fit reads as year-month-day. A typed
+/// entry does not fall back (`26/1/2` under MDY is text in Excel's entry).
+fn three(a: &str, b: &str, c: &str, sep: char, order: Option<Order>, fallback: bool) -> Option<(i64, i64, i64, &'static str)> {
     let (a_n, b_n, c_n) = (a.parse::<i64>().ok()?, b.parse::<i64>().ok()?, c.parse::<i64>().ok()?);
     if a.len() == 4 {
         // Year first. A dot is a separator only under YMD and YDM; a comma never is.
@@ -169,9 +171,10 @@ fn three(a: &str, b: &str, c: &str, sep: char, order: Option<Order>) -> Option<(
         if sep == ',' || (sep == '.' && !dot_ok) {
             return None;
         }
-        // Under YDM the second part is the day: 2026-12-04 is 2026-04-12.
+        // Under YDM the second part is the day: 2026-12-04 is 2026-04-12. When that reading is no date (2026/5/13 under YDM has
+        // month 13), Excel reads year-month-day.
         let (m, d) = if order == Some(Order::Ydm) { (c_n, b_n) } else { (b_n, c_n) };
-        return valid(a_n, m, d, DATE);
+        return valid(a_n, m, d, DATE).or_else(|| if fallback { valid(a_n, b_n, c_n, DATE) } else { None });
     }
     if c.len() == 4 {
         // Year last: month-day-year and day-month-year only, with any of the four separators.
@@ -201,7 +204,8 @@ fn three(a: &str, b: &str, c: &str, sep: char, order: Option<Order>) -> Option<(
     if let Some(found) = valid(y, m, d, DATE) {
         return Some(found);
     }
-    if plain_sep && matches!(order, Some(Order::Ydm | Order::Dym)) {
+    // A slash or dash date that the order does not fit reads as year-month-day (26/5/13 under MDY and MYD, 2026/5/13 under YDM).
+    if plain_sep && fallback {
         let (y, m, d) = reading(Order::Ymd);
         return valid(y, m, d, DATE);
     }
@@ -243,7 +247,8 @@ fn two(a: &str, b: &str, sep: char, order: Option<Order>, year: i32) -> Option<(
         Some(Order::Dmy | Order::Myd | Order::Dym) => (b_n, a_n),
         _ => (a_n, b_n),
     };
-    valid(i64::from(year), m, d, DAY_MONTH)
+    // When the day-first reading is no date (5/13 under DMY has month 13), a slash or dash reads as month and day.
+    valid(i64::from(year), m, d, DAY_MONTH).or_else(|| if matches!(sep, '/' | '-') { valid(i64::from(year), a_n, b_n, DAY_MONTH) } else { None })
 }
 
 /// Four digits with no separator, under a date order only: a month and day pair, or under the day-first orders a day and
@@ -416,6 +421,21 @@ mod tests {
         assert_eq!(under(Order::Ymd, "4/12/26"), date(on(2004, 12, 26), DATE));
         assert_eq!(under(Order::Myd, "4/12/26"), date(on(2012, 4, 26), DATE));
         assert_eq!(under(Order::Dym, "4/12/26"), date(on(2004, 12, 26), DATE));
+    }
+
+    /// Excel 16 (COM, ko-KR): a date that the chosen order does not fit reads as year-month-day (`2026/5/13` under YDM, `26/5/13`
+    /// under MDY and MYD), and a two-part `5/13` under the day-first orders reads as May 13 of the year (the measured year is 2026).
+    #[test]
+    fn a_date_the_order_does_not_fit_reads_as_year_month_day_or_month_and_day() {
+        assert_eq!(under(Order::Ydm, "2026/5/13"), date(on(2026, 5, 13), DATE));
+        assert_eq!(under(Order::Ydm, "2026-05-13"), date(on(2026, 5, 13), DATE));
+        assert_eq!(under(Order::Ydm, "2024/2/29"), date(on(2024, 2, 29), DATE));
+        assert_eq!(under(Order::Mdy, "26/5/13"), date(on(2026, 5, 13), DATE));
+        assert_eq!(under(Order::Myd, "26/5/13"), date(on(2026, 5, 13), DATE));
+        assert_eq!(under(Order::Dmy, "5/13"), date(on(2026, 5, 13), DAY_MONTH));
+        assert_eq!(under(Order::Dym, "5/13"), date(on(2026, 5, 13), DAY_MONTH));
+        assert_eq!(under(Order::Myd, "5/13"), date(on(2026, 5, 13), DAY_MONTH));
+        assert_eq!(under(Order::Mdy, "2026/5/13"), date(on(2026, 5, 13), DATE));
     }
 
     #[test]

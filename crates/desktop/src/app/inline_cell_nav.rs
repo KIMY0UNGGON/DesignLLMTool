@@ -105,6 +105,12 @@ pub(super) enum CellEditFollow {
     /// Its change was sent as request `ticket` against `revision`: once the reply is in, the caret goes to `target`, or back
     /// to `fallback` (where it was) when the change was not made.
     StoryApplied { artifact_id: String, ticket: u64, revision: u64, target: super::story_caret::StoryTarget, fallback: super::story_caret::StoryTarget },
+    /// A step of Review > 적용, 적용 안 함, 이전 or 다음 (record 493, `review_commands`).
+    Review { artifact_id: String, step: super::review_commands::ReviewStep },
+    /// Do what a Word or Hangul key stands for (`native_keys`).
+    Native { artifact_id: String, run: super::native_keys::NativeRun },
+    /// The key's changes were sent as `tickets`: once every reply is in, the edit the key ended opens again.
+    NativeApplied { artifact_id: String, tickets: Vec<u64>, run: super::native_keys::NativeRun },
 }
 
 /// Where a key moves the edit to.
@@ -657,7 +663,8 @@ impl DesktopApp {
             CellEditFollow::AwaitHit { artifact_id } | CellEditFollow::SelectTable { artifact_id, .. }
                 | CellEditFollow::Story { artifact_id, .. } | CellEditFollow::StoryEdit { artifact_id, .. }
                 | CellEditFollow::StoryExtend { artifact_id, .. }
-                | CellEditFollow::StoryApplied { artifact_id, .. } => (artifact_id, None),
+                | CellEditFollow::StoryApplied { artifact_id, .. } | CellEditFollow::Review { artifact_id, .. }
+                | CellEditFollow::Native { artifact_id, .. } | CellEditFollow::NativeApplied { artifact_id, .. } => (artifact_id, None),
         };
         let stale = now - follow.since > FOLLOW_EXPIRY
             || self.active.as_ref().is_none_or(|active| active.id != *artifact_id)
@@ -763,10 +770,40 @@ impl DesktopApp {
                     self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Story { artifact_id, target }, since: now, view: follow.view });
                 }
             }
+            CellEditFollow::Review { artifact_id, step } => match self.review_step(Some(ctx), step) {
+                Ok(Some((step, moved_on))) => {
+                    let since = if moved_on { now } else { follow.since };
+                    self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Review { artifact_id, step }, since, view: follow.view });
+                }
+                Ok(None) if self.inline_text_edit.is_some() || self.story_range.is_some() => self.release_held_keys(),
+                Ok(None) => self.drop_cell_follow(),
+                Err(message) => {
+                    self.drop_cell_follow();
+                    self.set_error(message);
+                }
+            },
+            CellEditFollow::Native { artifact_id, run } => {
+                if self.native_ready(&artifact_id) {
+                    self.start_native(ctx, run);
+                } else {
+                    self.cell_nav.follow = Some(Follow { kind: CellEditFollow::Native { artifact_id, run }, since: follow.since, view: follow.view });
+                }
+            }
+            CellEditFollow::NativeApplied { artifact_id, tickets, run } => {
+                if tickets.iter().any(|ticket| self.request_pending(*ticket)) {
+                    self.cell_nav.follow =
+                        Some(Follow { kind: CellEditFollow::NativeApplied { artifact_id, tickets, run }, since: follow.since, view: follow.view });
+                    return;
+                }
+                match self.native_applied(artifact_id, &run) {
+                    Some(kind) => self.cell_nav.follow = Some(Follow { kind, since: now, view: follow.view }),
+                    None => self.release_held_keys(),
+                }
+            }
         }
     }
 
-    fn release_held_keys(&mut self) {
+    pub(super) fn release_held_keys(&mut self) {
         let held = std::mem::take(&mut self.cell_nav.held);
         self.cell_nav.replay.extend(held);
         if std::mem::take(&mut self.cell_nav.overflowed) {

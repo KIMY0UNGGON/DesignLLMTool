@@ -21,6 +21,10 @@ mod layout;
 mod native;
 mod ops;
 #[cfg(test)]
+mod corpus_roundtrip;
+#[cfg(test)]
+mod kept_object_tests;
+#[cfg(test)]
 mod ppt_axes;
 #[cfg(test)]
 mod ppt_axes2;
@@ -55,6 +59,29 @@ pub use designllm_contracts::diag_codes::SLIDES_THEME_KEPT_AS_SET;
 pub struct SlidesEngine;
 
 impl SlidesEngine {
+    /// Text by slide, with shape text in tree order followed by visible native table cells in row order.
+    pub fn slide_texts(&self, artifact: &Artifact, ctx: &EngineContext<'_>) -> DltResult<Vec<Vec<String>>> {
+        fn collect(nodes: &[Node], out: &mut Vec<String>) {
+            for node in nodes {
+                if !node.text.is_empty() {
+                    out.push(node.text.clone());
+                }
+                collect(&node.children, out);
+            }
+        }
+        let state = state_of(artifact)?;
+        let package = base_package(artifact, ctx)?;
+        state.pages.iter().map(|page| {
+            let mut texts = Vec::new();
+            collect(&page.nodes, &mut texts);
+            let part = page_map(&state.mappings, &page.id)?.part;
+            if package.has_part(&part) {
+                native::table_texts(package.part(&part)?, &mut texts)?;
+            }
+            Ok(texts)
+        }).collect()
+    }
+
     fn validate_inner(&self, artifact: &Artifact, ctx: &EngineContext<'_>, include_quality: bool) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         let state = match state_of(artifact) {
@@ -83,11 +110,16 @@ impl SlidesEngine {
         if include_quality {
             // Pass resolved per-page master/layout/theme backgrounds so dark-ground slides compute CONTRAST_LOW accurately.
             let mut page_bgs = BTreeMap::new();
+            // Slides that hold an object the pages have no node for (a chart, table, group or SmartArt graphic of the file).
+            let mut with_kept_objects = BTreeSet::new();
             let theme_ground = state.theme.as_ref().and_then(|t| t.colors.get("lt1")).cloned();
             for page in &state.pages {
                 let mut bg = theme_ground.clone();
                 if let Some(value) = state.mappings.get(&page.id) {
                     if let Ok(map) = designllm_pptx::model::from_value::<designllm_pptx::model::PageMap>(&page.id, value) {
+                        if state.opaque.iter().any(|region| region.part == map.part && is_kept_object(&region.anchor)) {
+                            with_kept_objects.insert(page.id.clone());
+                        }
                         for item in map.display.iter().filter(|d| d.after.is_none()) {
                             let n = &item.node;
                             if n.kind == NodeKind::Rectangle
@@ -105,10 +137,18 @@ impl SlidesEngine {
                 }
             }
             // The design-quality warnings (`designllm-quality`, the rules Canvas pages get): non-blocking, on the deck's pages.
-            out.extend(designllm_quality::deck_quality_warnings_with_backgrounds(&state.pages, &page_bgs));
+            out.extend(designllm_quality::deck_quality_warnings_with_kept_objects(&state.pages, &page_bgs, &with_kept_objects));
         }
         out
     }
+}
+
+/// Whether the anchor of a preserved region names a whole object of the slide's shape tree that the reader does not model.
+fn is_kept_object(anchor: &str) -> bool {
+    // `p:grpSp#40[0]`: prefix, element name, id, index. The tree's own `p:grpSpPr[0]` is no object.
+    let name = |object: &str| object.split_once(':').map(|(_, rest)| rest.split(['#', '[']).next().unwrap_or_default().to_owned());
+    let object = anchor.split_once("p:spTree[0]/").map(|(_, object)| object).filter(|object| !object.contains('/'));
+    object.and_then(name).is_some_and(|name| ["graphicFrame", "grpSp", "AlternateContent", "cxnSp", "contentPart"].contains(&name.as_str()))
 }
 
 /// The engine-facing state of a slides artifact, read from its body and native source.
@@ -265,7 +305,7 @@ pub fn capability_report() -> designllm_contracts::CapabilityReport {
     put(Geometry, Supported, Supported, Supported, Supported, Supported, "position and size of text, shapes, pictures, and lines; rotation is kept but not rendered");
     put(PageSetup, Supported, Supported, Unsupported, Supported, Supported, "slide size is read and kept; changing it is not supported");
     put(ParagraphFormat, Supported, Supported, Supported, Supported, Supported, "alignment and space before and after; line spacing and indent are not supported");
-    put(Tables, Supported, Approximate, Supported, Supported, Supported, "Native DrawingML table cells support text edits and rectangular merge/split in the Office object editor");
+    put(Tables, Supported, Approximate, Supported, Supported, Supported, "Add a Group with table rows and Rectangle cells for a native table. Edit text, merges, rows, columns and sizes as Office objects");
     put(Images, Supported, Supported, Supported, Supported, Supported, "PNG, JPEG, GIF, and BMP pictures; crop is drawn from the source rectangle");
     put(Pages, Supported, Supported, Supported, Supported, Supported, "slide insertion, removal, and reordering");
     put(Notes, Supported, Unsupported, Supported, Supported, Supported, "speaker notes text; notes are not rendered on slides");
@@ -312,6 +352,7 @@ pub(crate) fn content_digest_of(state: &SlideState) -> DltResult<ContentDigest> 
     let mut regions: Vec<String> = state
         .opaque
         .iter()
+        .filter(|r| !r.anchor.ends_with("/groupGeometry"))
         .map(|r| format!("{}|{}|{}", r.part, r.anchor, r.sha256))
         .collect();
     regions.sort();
@@ -349,7 +390,7 @@ impl EngineAdapter for SlidesEngine {
 
     fn open(&self, input: &OpenInput, ctx: &EngineContext<'_>) -> DltResult<Artifact> {
         if input.kind != ArtifactKind::Slides {
-            return Err(DltError::new(ErrorCode::InvalidArgument, "the slides engine opens only .pptx files"));
+            return Err(DltError::new(ErrorCode::InvalidArgument, "the slides engine opens .pptx and .pptm files"));
         }
         let bytes = ctx.assets.read(&input.asset)?;
         artifact_from_package(input.asset.clone(), &bytes, &input.title, "imported", ctx)
@@ -412,7 +453,18 @@ impl EngineAdapter for SlidesEngine {
         let state = state_of(artifact)?;
         let mut out = Vec::with_capacity(node_ids.len());
         for id in node_ids {
-            let (page, node) = find_node(&state.pages, id)
+            let regular = find_node(&state.pages, id);
+            if let (None, Some((page, _))) = (regular, id.rsplit_once(":group:")) {
+                if let Some(item) = page_map(&state.mappings, page)?.display.into_iter().find(|d| d.node.id == *id) {
+                    out.push(json!({
+                        "id": id, "page_id": page, "kind": format!("{:?}", item.node.kind),
+                        "bounds": item.node.bounds, "text": item.node.text, "geometry": item.map.geometry,
+                        "rotation_millidegrees": item.node.ext.rotation_millidegrees, "flip_h": item.node.ext.flip_h, "flip_v": item.node.ext.flip_v,
+                    }));
+                    continue;
+                }
+            }
+            let (page, node) = regular
                 .ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("node {id} does not exist")))?;
             let map: ShapeMap = designllm_pptx::model::from_value(id, state.mappings.get(id).unwrap_or(&Value::Null))?;
             out.push(json!({
@@ -439,7 +491,7 @@ impl EngineAdapter for SlidesEngine {
         // Refused before any operation is applied. The current page nodes identify the only kind that carries line ends.
         guard::check_operations(operations, &state.pages)?;
         let package = base_package(artifact, ctx)?;
-        if operations.iter().any(|op| matches!(op,Operation::EditOfficeObject{..})) {
+        if operations.iter().any(native::is_native) {
             return native::prepare(artifact,state,package,operations,ctx);
         }
         let (next, changed, diagnostics) = ops::apply_all(state, operations, &package, ctx)?;
@@ -477,7 +529,7 @@ impl EngineAdapter for SlidesEngine {
         let bytes = package.encode()?;
         Ok(EncodedOutput {
             bytes,
-            mime: designllm_pptx::ns::PPTX_MIME.to_string(),
+            mime: designllm_pptx::presentation_mime(&package)?.to_owned(),
             editability: Editability::Objects,
             diagnostics,
         })
@@ -494,25 +546,27 @@ impl EngineAdapter for SlidesEngine {
             opaque: &state.opaque,
         };
         // Without theme edits every theme part keeps its original hash; with them, it may change only as the edit asks.
-        Ok(match &state.theme {
-            None => designllm_pptx::verify_bytes(&input, bytes),
-            Some(theme) => designllm_pptx::verify::verify_bytes_with_theme(&input, &base_package(artifact, ctx)?, Some(theme), bytes),
-        })
+        Ok(designllm_pptx::verify::verify_bytes_with_theme(&input, &base_package(artifact, ctx)?, state.theme.as_ref(), bytes))
     }
 
     fn export(&self, artifact: &Artifact, request: &ExportRequest, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
         let state = state_of(artifact)?;
         guard::check_pages(&state.pages)?;
-        match request.format.as_str() {
-            "pptx" => {
+        match request.format.trim().to_ascii_lowercase().as_str() {
+            format @ ("pptx" | "pptm") => {
                 // PPTX writes the whole deck. A slide selection is refused rather than ignored.
                 if request.page_indices.is_some() {
                     return Err(DltError::unsupported(
-                        "pptx export writes the whole deck; page_indices is not supported for pptx (omit it, or export the pages as pdf, png, or svg)",
+                        "PowerPoint export writes the whole deck; page_indices is not supported (omit it, or export the pages as pdf, png, or svg)",
                     ));
                 }
                 // The exported file is read back and checked, the same as a native save.
                 let encoded = self.encode_native(artifact, ctx)?;
+                let extension = designllm_pptx::ns::presentation_extension(&encoded.mime)
+                    .ok_or_else(|| DltError::invalid("unknown presentation content type"))?;
+                if format != extension {
+                    return Err(DltError::unsupported(format!("export this presentation as .{extension} to match its content type")));
+                }
                 let verification = self.verify_saved(artifact, &encoded.bytes, ctx)?;
                 let (blocking, findings): (Vec<Diagnostic>, Vec<Diagnostic>) =
                     verification.diagnostics.into_iter().partition(|d| d.blocking);
@@ -525,18 +579,18 @@ impl EngineAdapter for SlidesEngine {
                 diagnostics.extend(findings);
                 Ok(EncodedOutput { bytes: encoded.bytes, mime: encoded.mime, editability: encoded.editability, diagnostics })
             }
-            "png" | "svg" | "svg-outline" | "pdf" => {
+            format @ ("png" | "svg" | "svg-outline" | "pdf") => {
                 let mut selected = layout::select_pages(&state.pages, request.page_indices.as_deref())?;
-                let single_file = request.format != "pdf";
+                let single_file = format != "pdf";
                 if single_file && selected.len() != 1 {
                     return Err(DltError::invalid(format!(
                         "{} export is one file per page: select exactly one page, found {}",
-                        request.format,
+                        format,
                         selected.len()
                     )));
                 }
                 // PowerPoint leaves hidden slides out of a PDF. They are exported when they are asked for by index.
-                if request.format == "pdf" && request.page_indices.is_none() {
+                if format == "pdf" && request.page_indices.is_none() {
                     let mut visible = Vec::with_capacity(selected.len());
                     for index in selected {
                         if !page_map(&state.mappings, &state.pages[index].id)?.hidden {
@@ -551,10 +605,10 @@ impl EngineAdapter for SlidesEngine {
                     selected = visible;
                 }
                 let scene = native::layout(artifact,&state,ctx,Some(&selected))?;
-                ctx.renderer.encode(&scene, &request.format, &request.profile, ctx.assets)
+                ctx.renderer.encode(&scene, format, &request.profile, ctx.assets)
             }
             other => Err(DltError::unsupported(format!(
-                "slides cannot be exported as {other}; use pptx, pdf, png, or svg"
+                "slides cannot be exported as {other}; use pptx, pptm, pdf, png, or svg"
             ))),
         }
     }

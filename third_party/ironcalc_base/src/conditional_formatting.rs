@@ -67,7 +67,7 @@ fn interpolate_color(v: f64, thresholds: &[f64], colors: &[String]) -> String {
             let t = if span.abs() < f64::EPSILON {
                 0.0
             } else {
-                (v - thresholds[i]) / span
+                (i as f64 + (v - thresholds[i]) / span) - i as f64
             };
             return lerp_color(&colors[i], &colors[i + 1], t);
         }
@@ -78,15 +78,15 @@ fn interpolate_color(v: f64, thresholds: &[f64], colors: &[String]) -> String {
 fn lerp_color(c1: &str, c2: &str, t: f64) -> String {
     let (r1, g1, b1) = parse_hex_color(c1);
     let (r2, g2, b2) = parse_hex_color(c2);
-    let r = (r1 as f64 + (r2 as f64 - r1 as f64) * t).round() as u8;
-    let g = (g1 as f64 + (g2 as f64 - g1 as f64) * t).round() as u8;
-    let b = (b1 as f64 + (b2 as f64 - b1 as f64) * t).round() as u8;
+    let r = (r1 as f64 + ((r2 as f64 - r1 as f64) * t).trunc()) as u8;
+    let g = (g1 as f64 + ((g2 as f64 - g1 as f64) * t).trunc()) as u8;
+    let b = (b1 as f64 + ((b2 as f64 - b1 as f64) * t).trunc()) as u8;
     format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 fn parse_hex_color(s: &str) -> (u8, u8, u8) {
     let s = s.trim_start_matches('#');
-    if s.len() == 6 {
+    if s.len() == 6 && s.is_ascii() {
         let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(0);
         let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(0);
         let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(0);
@@ -123,9 +123,12 @@ fn parse_cf_date_bound(value: &str) -> Option<f64> {
 fn cell_value_key(v: &crate::cell::CellValue) -> Option<String> {
     use crate::cell::CellValue;
     match v {
-        CellValue::Number(n) => Some(format!("{n}")),
-        CellValue::String(s) => Some(s.to_lowercase()),
-        CellValue::Boolean(b) => Some(b.to_string()),
+        CellValue::Number(n) => Some(format!("n:{n}")),
+        CellValue::String(s) => Some(match parse_finite_number(s) {
+            Some(n) => format!("n:{n}"),
+            None => format!("s:{}", s.to_lowercase()),
+        }),
+        CellValue::Boolean(b) => Some(format!("b:{b}")),
         CellValue::None => None,
     }
 }
@@ -193,7 +196,7 @@ impl<'a> Model<'a> {
                 dxf_id,
                 stop_if_true,
             } => {
-                self.apply_cf_duplicate_values(sheet, *dxf_id, *stop_if_true, ranges);
+                self.apply_cf_frequency(sheet, *dxf_id, *stop_if_true, ranges, false);
             }
             CfRule::AboveAverage {
                 dxf_id,
@@ -268,7 +271,7 @@ impl<'a> Model<'a> {
                 dxf_id,
                 stop_if_true,
             } => {
-                self.apply_cf_unique_values(sheet, *dxf_id, *stop_if_true, ranges);
+                self.apply_cf_frequency(sheet, *dxf_id, *stop_if_true, ranges, true);
             }
             CfRule::TimePeriod {
                 time_period,
@@ -830,42 +833,37 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn apply_cf_unique_values(
+    fn apply_cf_frequency(
         &mut self,
         sheet: u32,
         dxf_id: u32,
         stop_if_true: bool,
         ranges: &[(i32, i32, i32, i32)],
+        unique: bool,
     ) {
-        let mut counts: HashMap<String, u32> = HashMap::new();
+        let mut counts = HashMap::new();
+        let mut cells = Vec::new();
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            *counts.entry(k).or_insert(0) += 1;
-                        }
+                    let Ok(v) = self.get_cell_value_by_index(sheet, row, col) else { continue };
+                    if let Some(key) = cell_value_key(&v) {
+                        *counts.entry(key.clone()).or_insert(0usize) += 1;
+                        cells.push((row, col, key));
                     }
                 }
             }
         }
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            if counts.get(&k).copied().unwrap_or(0) == 1 {
-                                self.update_cf_cache(
-                                    sheet,
-                                    row,
-                                    col,
-                                    CfCellResult::Dxf(dxf_id),
-                                    stop_if_true,
-                                );
-                            }
-                        }
-                    }
+        for (row, col, key) in cells {
+            let mut count = counts[&key];
+            if let Some(pattern) = key.strip_prefix("s:").filter(|s| s.contains(['*', '?', '~'])) {
+                if let Ok(re) = crate::functions::util::from_wildcard_to_regex(pattern, true) {
+                    count = counts.iter().filter(|(k, _)| k.strip_prefix("s:").is_some_and(|s| re.is_match(s)))
+                        .map(|(_, n)| n).sum();
                 }
+            }
+            if (unique && count == 1) || (!unique && count > 1) {
+                self.update_cf_cache(sheet, row, col, CfCellResult::Dxf(dxf_id), stop_if_true);
             }
         }
     }
@@ -906,24 +904,14 @@ impl<'a> Model<'a> {
             }
             PeriodType::Last7Days => (today_serial as f64 - 6.0, today_serial as f64),
             PeriodType::Next7Days => (today_serial as f64, today_serial as f64 + 6.0),
-            PeriodType::LastWeek => {
-                let dow = today.weekday().num_days_from_monday() as i64;
-                let this_mon = today - Duration::days(dow);
-                let last_mon = this_mon - Duration::days(7);
-                let last_sun = this_mon - Duration::days(1);
-                (serial_of(last_mon), serial_of(last_sun))
-            }
-            PeriodType::ThisWeek => {
-                let dow = today.weekday().num_days_from_monday() as i64;
-                let this_mon = today - Duration::days(dow);
-                let this_sun = this_mon + Duration::days(6);
-                (serial_of(this_mon), serial_of(this_sun))
-            }
-            PeriodType::NextWeek => {
-                let dow = today.weekday().num_days_from_monday() as i64;
-                let next_mon = today - Duration::days(dow) + Duration::days(7);
-                let next_sun = next_mon + Duration::days(6);
-                (serial_of(next_mon), serial_of(next_sun))
+            PeriodType::LastWeek | PeriodType::ThisWeek | PeriodType::NextWeek => {
+                let offset = match period {
+                    PeriodType::LastWeek => -7,
+                    PeriodType::NextWeek => 7,
+                    _ => 0,
+                };
+                let sunday = today_serial - i64::from(today.weekday().num_days_from_sunday()) + offset;
+                (sunday as f64, (sunday + 6) as f64)
             }
             PeriodType::LastMonth => {
                 let Some(this_month_start) =
@@ -1020,47 +1008,6 @@ impl<'a> Model<'a> {
         }
     }
 
-    fn apply_cf_duplicate_values(
-        &mut self,
-        sheet: u32,
-        dxf_id: u32,
-        stop_if_true: bool,
-        ranges: &[(i32, i32, i32, i32)],
-    ) {
-        let mut counts: HashMap<String, u32> = HashMap::new();
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        let key = cell_value_key(&v);
-                        if let Some(k) = key {
-                            *counts.entry(k).or_insert(0) += 1;
-                        }
-                    }
-                }
-            }
-        }
-        for &(r1, c1, r2, c2) in ranges {
-            for row in r1..=r2 {
-                for col in c1..=c2 {
-                    if let Ok(v) = self.get_cell_value_by_index(sheet, row, col) {
-                        if let Some(k) = cell_value_key(&v) {
-                            if counts.get(&k).copied().unwrap_or(0) > 1 {
-                                self.update_cf_cache(
-                                    sheet,
-                                    row,
-                                    col,
-                                    CfCellResult::Dxf(dxf_id),
-                                    stop_if_true,
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     fn apply_cf_blanks(
         &mut self,
         sheet: u32,
@@ -1072,10 +1019,11 @@ impl<'a> Model<'a> {
         for &(r1, c1, r2, c2) in ranges {
             for row in r1..=r2 {
                 for col in c1..=c2 {
-                    let is_blank = matches!(
-                        self.get_cell_value_by_index(sheet, row, col),
-                        Ok(CellValue::None)
-                    );
+                    let is_blank = match self.get_cell_value_by_index(sheet, row, col) {
+                        Ok(CellValue::None) => true,
+                        Ok(CellValue::String(s)) => s.trim_matches(' ').is_empty(),
+                        _ => false,
+                    };
                     if is_blank != invert {
                         self.update_cf_cache(
                             sheet,

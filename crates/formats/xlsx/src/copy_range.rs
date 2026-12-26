@@ -39,7 +39,7 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, from: &str, to: &str,
     let doc = sheet::document(bytes)?;
     let root = doc.root_element();
     if sheet::child(root, "sheetProtection").is_some() { return Err(DltError::unsupported("worksheet is protected")); }
-    if root.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "hyperlink" | "conditionalFormatting" | "tablePart")) {
+    if root.descendants().any(|n| n.is_element() && matches!(n.tag_name().name(), "hyperlink" | "conditionalFormatting")) {
         return Err(DltError::unsupported("copying or moving sheets with address-bound metadata is not supported"));
     }
     crate::metadata_guard::disjoint(pkg, part, &[source, target], mode.is_none())?;
@@ -48,6 +48,19 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, from: &str, to: &str,
     // formats keep refusing any merge.
     let plain = matches!(mode, None | Some(CopyMode::All));
     let overlap = |a: Bounds, b: Bounds| a.0.0 <= b.1.0 && a.1.0 >= b.0.0 && a.0.1 <= b.1.1 && a.1.1 >= b.0.1;
+    if let Some(tables) = sheet::child(root, "tableParts") {
+        let paths = table_create::sheet_tables(pkg, part)?;
+        if mode.is_none() || paths.len() != tables.children().filter(|n| n.has_tag_name((NS, "tablePart"))).count() {
+            return Err(DltError::unsupported("cannot move cells on a sheet with tables or unresolved table references"));
+        }
+        for path in paths {
+            let table = sheet::document(pkg.part(&path)?)?;
+            let bounds = sheet::bounds(table.root_element().attribute("ref").ok_or_else(|| invalid("missing table range"))?)?;
+            if overlap(source, bounds) || overlap(target, bounds) {
+                return Err(DltError::unsupported("copying cells inside a table is not supported"));
+            }
+        }
+    }
     let inside = |a: Bounds, b: Bounds| a.0.0 >= b.0.0 && a.1.0 <= b.1.0 && a.0.1 >= b.0.1 && a.1.1 <= b.1.1;
     let shift = (target.0.0 - source.0.0, target.0.1 - source.0.1);
     let mut removed: Vec<std::ops::Range<usize>> = Vec::new();

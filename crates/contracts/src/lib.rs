@@ -364,6 +364,11 @@ pub struct WorkbookPaneSelections {
     pub bottom_right: Option<String>,
 }
 
+/// The rows and columns one table cell is split into (`OfficeEdit::Split`), 1 to 63 each and not both 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SplitInto { pub rows: u32, pub columns: u32 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag="action", rename_all="snake_case", deny_unknown_fields)]
 pub enum OfficeEdit {
@@ -423,14 +428,18 @@ pub enum OfficeEdit {
     SetBorders { range: String, preset: BorderPreset, color: Option<String> },
     TableText { row: u32, column: u32, text: String },
     Merge { row: u32, column: u32, row_span: u32, column_span: u32 },
-    Split { row: u32, column: u32 },
+    /// Splits a merged cell back into the cells it covers. `into` (DOCX, HWPX and HWP tables) cuts an unmerged cell into rows and
+    /// columns.
+    Split { row: u32, column: u32, #[serde(default, skip_serializing_if = "Option::is_none")] into: Option<SplitInto> },
     ColumnWidth { column: u32, width: f64 },
     RowHeight { row: u32, height: f64 },
     /// Hides (`hidden`) or shows `count` rows from `row` (zero-based: row 0 is sheet row 1).
     SetRowsHidden { row: u32, count: u32, hidden: bool },
     /// Hides or shows `count` columns from `column` (zero-based: A is 0).
     SetColumnsHidden { column: u32, count: u32, hidden: bool },
-    InsertRows { row: u32, count: u32 },
+    /// Inserts `count` rows before row `row` (0-based; the row count appends) in the format of the row above. `above` (DOCX tables)
+    /// takes that of row `row`, as Word's Insert Above does.
+    InsertRows { row: u32, count: u32, #[serde(default, skip_serializing_if = "std::ops::Not::not")] above: bool },
     DeleteRows { row: u32, count: u32 },
     InsertColumns { column: u32, count: u32 },
     DeleteColumns { column: u32, count: u32 },
@@ -585,11 +594,21 @@ pub const WORKBOOK_NAMES_KEY: &str = "workbook_names";
 /// it does not (`Operation::SetTrackChanges`).
 pub const DOCX_TRACK_REVISIONS_KEY: &str = "docx.track_revisions";
 /// Key under `NativeSource::preserved` that lists the comments of a DOCX document in the order of their range starts:
-/// `[{id, author, initials, date, text, anchor}]`, `anchor` being the text the comment covers. Left out while there are none.
+/// `[{id, author, initials, date, text, anchor}]`, `anchor` being the text the comment covers. A reply also has `parent`, the id
+/// of the comment it answers, and a comment marked 완료 `done` true. Left out while there are none.
 pub const DOCX_COMMENTS_KEY: &str = "docx.comments";
 /// Key under `NativeSource::preserved` that is the number of tracked changes of a DOCX document (insertions, deletions,
 /// moves and formatting changes, each element once); left out while there are none.
 pub const DOCX_REVISION_COUNT_KEY: &str = "docx.revision_count";
+/// Key under `NativeSource::preserved` that lists the tracked changes of a DOCX document as Word counts them (neighbouring text
+/// of one author and one kind is one change), in document order: the body, then the headers, footers, footnotes, endnotes and
+/// comments. Each is `{id, kind, author, date, story, text}`: `id` is what `Operation::ResolveRevision` takes, `kind` is
+/// `insertion`, `deletion`, `format`, `paragraph_format`, `section_format`, `cell_insertion`, `cell_deletion`, `moved_from`,
+/// `moved_to`, `table_format`, `numbering` or `other`, `story` is `body`, `text_box`, `header`, `footer`, `footnote`, `endnote`
+/// or `comment`, and `text` is what the change covers, cut after 200 characters. A change that operation does not resolve has
+/// `refused`, the reason. A change of the body's own paragraphs has `start` and `end`, `[paragraph id, grapheme]` each (equal for
+/// a deletion, whose text the paragraph does not show). Left out while there are none.
+pub const DOCX_REVISIONS_KEY: &str = "docx.revisions";
 /// Key under `NativeSource::preserved` that maps each DOCX paragraph holding Word's own fields (`w:fldChar`) to the grapheme
 /// ranges `[[start, end], ...]` of their results, for the keys of the paragraph's edit (410b); left out while there are none.
 pub const DOCX_FIELDS_KEY: &str = "docx.fields";
@@ -607,6 +626,11 @@ pub const DOCX_TEXT_BOXES_KEY: &str = "docx.text_boxes";
 /// Key under `NativeSource::preserved` that is `true` while a DOCX document puts its endnotes at the end of each section (the
 /// settings' `w:endnotePr/w:pos w:val="sectEnd"`, 참조 > 각주 > 미주 위치, record 440). Left out at the end of the document.
 pub const DOCX_ENDNOTES_SECTION_END_KEY: &str = "docx.endnotes_section_end";
+
+/// Key under `NativeSource::preserved` that maps each floating table and picture of an HWPX document (글자처럼 취급 off) to where it
+/// stands, `[paragraph id, grapheme]`: the paragraph that holds it and the graphemes of its text before it. The object is a block
+/// after that paragraph, and joining the paragraph with the one after the object leaves it there. Left out while there are none.
+pub const HWPX_FLOATS_KEY: &str = "hwpx.floats";
 
 pub fn artifact_native_extension(kind: ArtifactKind) -> &'static str {
     match kind {
@@ -722,20 +746,25 @@ pub struct Artifact {
 /// - `DOCX_TRACK_REVISIONS_KEY`: whether the Word document tracks changes (검토 > 변경 내용 추적).
 /// - `DOCX_COMMENTS_KEY`: the Word document's comments (검토 > 메모); one small object per comment.
 /// - `DOCX_REVISION_COUNT_KEY`: how many tracked changes the Word document holds (검토 > 변경 내용 > 모두 적용/모두 거절).
+/// - `DOCX_REVISIONS_KEY`: the Word document's tracked changes (검토 > 변경 내용 > 적용/적용 안 함/이전/다음); one small object per change.
 /// - `DOCX_FIELDS_KEY`: where the results of Word's own fields are in each paragraph (Backspace and Delete at a field's edge).
 /// - `DOCX_BOOKMARKS_KEY`: the Word document's bookmarks (참조 > 상호 참조); one small object per bookmark.
 /// - `DOCX_TEXT_BOXES_KEY`: the text boxes whose text the window edits; one small object per box.
 /// - `DOCX_ENDNOTES_SECTION_END_KEY`: whether the endnotes go at the end of each section (참조 > 각주 > 미주 위치).
-pub const PUBLIC_NATIVE_KEYS: [&str; 9] = [
+/// - `HWPX_FLOATS_KEY`: where the floating tables and pictures of the HWPX document stand (keys and selections around them); one small
+///   entry per object.
+pub const PUBLIC_NATIVE_KEYS: [&str; 11] = [
     WORKBOOK_CALC_KEY,
     WORKBOOK_NAMES_KEY,
     DOCX_TRACK_REVISIONS_KEY,
     DOCX_COMMENTS_KEY,
     DOCX_REVISION_COUNT_KEY,
+    DOCX_REVISIONS_KEY,
     DOCX_FIELDS_KEY,
     DOCX_BOOKMARKS_KEY,
     DOCX_TEXT_BOXES_KEY,
     DOCX_ENDNOTES_SECTION_END_KEY,
+    HWPX_FLOATS_KEY,
 ];
 
 impl NativeSource {
@@ -1049,6 +1078,10 @@ pub struct Style {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub line_height_milli: Option<u32>,
     /// EMU added after every grapheme (as in CSS).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub letter_spacing: Option<i64>,
+    /// Horizontal glyph scale × 1000 (500..=2000).
+    #[serde(default, skip_serializing_if = "normal_char_scale")] pub char_scale_x_milli: Option<u32>,
+    #[serde(default, skip_serializing_if = "normal_rel_size")] pub char_rel_size_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "normal_offset")] pub char_offset_percent: Option<i8>,
     /// Inside the text box.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub vertical_align: Option<VerticalAlign>,
     /// 100..=900; when set it wins over `bold`.
@@ -1089,6 +1122,10 @@ pub struct TextShaping {
     /// EMU added after every character (DOCX `w:spacing`; negative narrows), as `Style::letter_spacing` adds it, which it stands in for
     /// when that is unset.
     #[serde(skip_serializing_if = "is_zero_i64")] pub spacing: i64,
+    /// HWP/HWPX 자간 by language class (Hangul, Latin, Hanja, Japanese, other, symbol, user; percent). Each grapheme gets its
+    /// class's percent of its own advance, after the advance is measured (docs/office/hangul-character-shape-model.md §자간).
+    /// It takes the place of `letter_spacing` for the graphemes of the run; `letter_spacing` stays the run's stored value.
+    #[serde(skip_serializing_if = "Option::is_none")] pub char_spacing_percent: Option<[i64; 7]>,
     /// Space between East Asian text (Hangul, Han, kana) and Latin letters next to it, either way (DOCX `w:autoSpaceDE`): after the
     /// left character, half the average character width of its font (docs/office/word-autospace-model.md §1).
     #[serde(skip_serializing_if = "bool_is_false")] pub east_asian_letter_spacing: bool,
@@ -1113,17 +1150,22 @@ impl Default for Style {
             font_family: "Pretendard".into(), east_asia_family: None, font_size: 12 * EMU_PER_PT, color: "#20252D".into(), fill: "#FFFFFF".into(), stroke: "#566479".into(), stroke_width: EMU_PER_PT, bold: false, italic: false, align: "left".into(),
             corner_radius: None, opacity_milli: None, shadows: Vec::new(), gradient: None, line_height_milli: None, letter_spacing: None, vertical_align: None,
             font_weight: None, stroke_dash: None, stroke_cap: None, stroke_join: None, underline: None, strikethrough: None, baseline: None, position: 0,
-            stroke_start: None, stroke_end: None, shaping: None,
+            stroke_start: None, stroke_end: None, shaping: None, char_scale_x_milli: None, char_rel_size_percent: None, char_offset_percent: None,
         }
     }
 }
+fn normal_rel_size(size: &Option<u8>) -> bool { matches!(size, None | Some(100)) }
+fn normal_offset(offset: &Option<i8>) -> bool { matches!(offset, None | Some(0)) }
+fn normal_char_scale(scale: &Option<u32>) -> bool { matches!(scale, None | Some(1000)) }
+
 impl Style {
-    /// The v1.2 fields that carry a value (engines that do not support them refuse these).
+    /// The v1.2 fields that carry a value. LetterSpacing covers Hangul metrics, as in StylePatch::set_fields.
     pub fn non_default_v12_fields(&self) -> BTreeSet<StyleField> {
         use StyleField as F;
         [
             (F::CornerRadius, self.corner_radius.is_some()), (F::Opacity, self.opacity_milli.is_some()), (F::Shadows, !self.shadows.is_empty()),
-            (F::Gradient, self.gradient.is_some()), (F::LineHeight, self.line_height_milli.is_some()), (F::LetterSpacing, self.letter_spacing.is_some()),
+            (F::Gradient, self.gradient.is_some()), (F::LineHeight, self.line_height_milli.is_some()), (F::LetterSpacing, self.letter_spacing.is_some() || !normal_char_scale(&self.char_scale_x_milli)
+                || !normal_rel_size(&self.char_rel_size_percent) || !normal_offset(&self.char_offset_percent)),
             (F::VerticalAlign, self.vertical_align.is_some()), (F::FontWeight, self.font_weight.is_some()), (F::StrokeDash, self.stroke_dash.is_some()),
             (F::StrokeCap, self.stroke_cap.is_some()), (F::StrokeJoin, self.stroke_join.is_some()), (F::Underline, self.underline.is_some()),
             (F::Strikethrough, self.strikethrough.is_some()), (F::StrokeStart, self.stroke_start.is_some()), (F::StrokeEnd, self.stroke_end.is_some()),
@@ -1179,6 +1221,12 @@ pub struct StylePatch {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub gradient: Option<Gradient>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub line_height_milli: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub letter_spacing: Option<i64>,
+    /// Hangul text ranges only. 500..=2000, 1000 resets horizontal scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub char_scale_x_milli: Option<u32>,
+    /// Hangul 10..=250%, reset 100.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub char_rel_size_percent: Option<u8>,
+    /// Hangul -100..=100%, positive down.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub char_offset_percent: Option<i8>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub vertical_align: Option<VerticalAlign>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub font_weight: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub stroke_dash: Option<StrokeDash>,
@@ -1213,6 +1261,9 @@ impl StylePatch {
         if let Some(v) = &self.gradient { style.gradient = Some(v.clone()); }
         if let Some(v) = self.line_height_milli { style.line_height_milli = Some(v); }
         if let Some(v) = self.letter_spacing { style.letter_spacing = Some(v); }
+        if let Some(v) = self.char_scale_x_milli { style.char_scale_x_milli = (v != 1000).then_some(v); }
+        if let Some(v) = self.char_rel_size_percent { style.char_rel_size_percent = (v != 100).then_some(v); }
+        if let Some(v) = self.char_offset_percent { style.char_offset_percent = (v != 0).then_some(v); }
         if let Some(v) = self.vertical_align { style.vertical_align = Some(v); }
         if let Some(v) = self.font_weight { style.font_weight = Some(v); }
         if let Some(v) = self.stroke_dash { style.stroke_dash = Some(v); }
@@ -1225,8 +1276,20 @@ impl StylePatch {
         if let Some(v) = self.baseline { style.baseline = Some(v); }
         if let Some(v) = &self.east_asia_family { style.east_asia_family = Some(v.clone()); }
     }
-    /// Fields the patch sets (non-null).
+    fn sets_hangul_metrics(&self) -> bool {
+        self.char_scale_x_milli.is_some() || self.char_rel_size_percent.is_some() || self.char_offset_percent.is_some()
+    }
+    pub fn changes_character_metrics(&self) -> bool {
+        self.sets_hangul_metrics() || self.letter_spacing.is_some() || self.clear.contains(&StyleField::LetterSpacing)
+    }
+    /// The closed v1.2 field set groups Hangul metrics under LetterSpacing.
+    /// Word and Slides refuse this group. Only Hangul range edits may set these values.
     pub fn set_fields(&self) -> BTreeSet<StyleField> {
+        let mut fields = self.explicit_fields();
+        if self.sets_hangul_metrics() { fields.insert(StyleField::LetterSpacing); }
+        fields
+    }
+    fn explicit_fields(&self) -> BTreeSet<StyleField> {
         use StyleField as F;
         [
             (F::FontFamily, self.font_family.is_some()), (F::FontSize, self.font_size.is_some()), (F::Color, self.color.is_some()), (F::Fill, self.fill.is_some()),
@@ -1245,10 +1308,32 @@ impl StylePatch {
     /// INVALID_ARGUMENT when a field is both set and cleared. The message names fields by their
     /// JSON key (`fill`, `opacity_milli`), the name a client sends back.
     pub fn check(&self) -> DltResult<()> {
-        let both: Vec<&str> = self.set_fields().intersection(&self.clear).map(|f| f.name()).collect();
+        let both: Vec<&str> = self.explicit_fields().intersection(&self.clear).map(|f| f.name()).collect();
         if both.is_empty() { Ok(()) } else { Err(DltError::invalid(format!("these style fields are both set and cleared: {}", both.join(", ")))) }
     }
 }
+// Only SetTextStyleRange can carry Hangul metrics. Reject it before node engines can
+// silently discard it, including inside a pasted node or component override.
+fn non_range_patch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StylePatch, D::Error> {
+    let patch = StylePatch::deserialize(d)?;
+    if patch.sets_hangul_metrics() {
+        return Err(serde::de::Error::custom("char_scale_x_milli, char_rel_size_percent and char_offset_percent require a Hangul text range"));
+    }
+    Ok(patch)
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct NodePatch(#[serde(deserialize_with = "non_range_patch")] StylePatch);
+
+fn variant_patches<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<String, StylePatch>, D::Error> {
+    Ok(BTreeMap::<String, NodePatch>::deserialize(d)?.into_iter().map(|(key, patch)| (key, patch.0)).collect())
+}
+
+fn override_patch<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<StylePatch>, D::Error> {
+    Ok(Option::<NodePatch>::deserialize(d)?.map(|p| p.0))
+}
+
 /// The fields of [`Style`] by name (`StylePatch::clear`, guards and diagnostics). Each wire name
 /// is exactly the Style/StylePatch key it stands for (`opacity_milli`, not `opacity`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1344,7 +1429,7 @@ pub struct Node {
     #[serde(default)] pub children: Vec<Node>,
     #[serde(default)] pub layout: Option<LayoutSpec>,
     #[serde(default)] pub interactions: Vec<Interaction>,
-    #[serde(default)] pub variants: BTreeMap<String, StylePatch>,
+    #[serde(default, deserialize_with = "variant_patches")] pub variants: BTreeMap<String, StylePatch>,
     /// v1.2 fields, flattened into the node object and omitted while unset (last, so v1.1 bytes stay).
     #[serde(flatten, default)] pub ext: NodeExt,
 }
@@ -1353,7 +1438,7 @@ pub struct Node {
 #[serde(deny_unknown_fields)]
 pub struct NodeOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")] pub style: Option<StylePatch>,
+    #[serde(default, deserialize_with = "override_patch", skip_serializing_if = "Option::is_none")] pub style: Option<StylePatch>,
     /// `Some(true)` when a repeat row's condition hides this node (D21). The copy is hidden when the source or this is.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub hidden: Option<bool>,
 }
@@ -1907,9 +1992,11 @@ pub struct PageSetup {
     /// The text columns of the section; one column when absent.
     #[serde(default, skip_serializing_if = "Columns::is_default")]
     pub columns: Columns,
+    #[serde(default, skip_serializing_if = "bool_is_false")] pub hide_first_header: bool,
+    #[serde(default, skip_serializing_if = "bool_is_false")] pub hide_first_footer: bool,
 }
 impl Default for PageSetup {
-    fn default() -> Self { Self { size: Size::a4(), margin_left: 20 * EMU_PER_MM, margin_top: 20 * EMU_PER_MM, margin_right: 20 * EMU_PER_MM, margin_bottom: 20 * EMU_PER_MM, section_break: SectionBreak::default(), columns: Columns::default() } }
+    fn default() -> Self { Self { size: Size::a4(), margin_left: 20 * EMU_PER_MM, margin_top: 20 * EMU_PER_MM, margin_right: 20 * EMU_PER_MM, margin_bottom: 20 * EMU_PER_MM, section_break: SectionBreak::default(), columns: Columns::default(), hide_first_header: false, hide_first_footer: false } }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TextRun { pub id: Id, pub text: String, #[serde(default)] pub style: Style, #[serde(default)] pub protected: bool }
@@ -1940,7 +2027,8 @@ pub struct ParagraphFormat {
     /// Right indent in EMU, from the text to the right margin. `0` is left out of JSON.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub right_indent: i64,
-    /// List membership (bullet or number). `None` is left out of JSON.
+    /// List membership (bullet or number). `None` is left out of JSON. An outline paragraph of HWPX or HWP has none: its number
+    /// comes from its style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list: Option<ParagraphList>,
 }
@@ -1962,7 +2050,8 @@ pub struct ParagraphList {
     pub kind: TextListKind,
     /// Nesting depth, counted from 0.
     pub level: u8,
-    /// Marker text (a bullet glyph or a number format). `None` = engine default.
+    /// Marker text (a bullet glyph or a number format). `None` = engine default. HWPX and HWP take one character for a
+    /// bullet and refuse a number format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
 }
@@ -2166,11 +2255,14 @@ pub struct ChangeSet {
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     EditOfficeObject { object_id: Id, edit: OfficeEdit },
+    /// Replaces the characters of the range. In HWPX and HWP the new text is shaped as Hangul's find and replace does: each new
+    /// character has the shape of the one it replaces, and any further ones that of the last. To type over a selection as Hangul
+    /// does, send two: an empty text for the range, then the new text at its start. Elsewhere all of it has the first one's shape.
     ReplaceText { range: TextRange, text: String },
     SetText { node_id: Id, text: String },
-    SetStyle { node_ids: Vec<Id>, patch: StylePatch },
+    SetStyle { node_ids: Vec<Id>, #[serde(deserialize_with = "non_range_patch")] patch: StylePatch },
     SetTextStyleRange { range: TextRange, patch: StylePatch },
-    SetNamedStyle { name: String, patch: StylePatch, clear_overrides: bool },
+    SetNamedStyle { name: String, #[serde(deserialize_with = "non_range_patch")] patch: StylePatch, clear_overrides: bool },
     SetGeometry { node_id: Id, bounds: Rect },
     AddNode { page_id: Id, parent_id: Option<Id>, node: Node },
     RemoveNode { node_id: Id },
@@ -2274,7 +2366,7 @@ pub enum Operation {
     SetInteraction { node_id: Id, interaction: Interaction },
     /// Replaces a node's complete ordered interaction list; an empty list clears all interactions.
     SetInteractions { node_id: Id, interactions: Vec<Interaction> },
-    SetVariantStyle { node_id: Id, variant: String, patch: StylePatch },
+    SetVariantStyle { node_id: Id, variant: String, #[serde(deserialize_with = "non_range_patch")] patch: StylePatch },
     ReplaceWebSource { path: String, expected_hash: String, content: String },
     MappedWebEdit { path: String, expected_hash: String, mapping_id: String, property: String, value: String },
     /// v1.2: page (artboard) size.
@@ -2452,10 +2544,12 @@ pub enum Operation {
         #[serde(default)]
         top: i64,
     },
-    /// Applies the paragraph style `style` (a `styleId` or a display name such as "heading 1") to a DOCX paragraph, as Word's
+    /// Applies the paragraph style `style` (a `styleId` or a display name such as "heading 1") to a paragraph. DOCX, as Word's
     /// Home > Styles gallery: the paragraph takes the style's formatting, its direct paragraph formatting (alignment,
     /// spacing, indents, page break before, list) goes, and the direct formatting of its characters stays. Refused for a
-    /// character, table or numbering style. DOCX only. Intent: design.
+    /// character, table or numbering style. HWPX and HWP, as Hangul's style list (`style` is the style's name, such as "개요 1", or its
+    /// English name): each paragraph and character value that equals the old style's becomes the new style's and any other stays; the
+    /// style the paragraph already has removes its direct formatting. Refused for a character style. Intent: design.
     SetParagraphStyle { paragraph_id: Id, style: String },
     /// Turns Word's Track Changes on or off for the DOCX document (`w:trackRevisions` in the settings part, made when the
     /// document has none), as Word's Review > Track Changes. While it is on, later text edits are written as tracked changes;
@@ -2472,7 +2566,7 @@ pub enum Operation {
         #[serde(default)]
         horizontal: bool,
     },
-    /// Word's Insert > Shapes for the gallery's rectangle, oval, line and arrow (record 470): a shape `width` x `height` EMU
+    /// Word's Insert > Shapes (record 470; HWPX takes rectangle, ellipse, line and arrow only): a shape `width` x `height` EMU
     /// anchored at `offset` of the paragraph `paragraph_id`, in front of the text, `left` EMU right of the column and `top` EMU
     /// below the top of the paragraph, as Word 16 writes it: a `wps:wsp` with Word's `wps:style` (theme accent 1) and its VML
     /// for older readers. A line runs from the top left to the bottom right of its box; an arrow is a line with an arrowhead at
@@ -2524,9 +2618,22 @@ pub enum Operation {
         initials: Option<String>,
     },
     /// Deletes the DOCX comment whose `w:id` is `comment_id`, as Word's Review > Delete: its range marks, its reference and its
-    /// entry leave, with the entries of the comment parts beside it. The document's comments are listed in the artifact's
-    /// native state under `docx.comments`. Alone in its change set. DOCX only. Intent: content.
+    /// entry leave, with the entries of the comment parts beside it. The replies to it leave too. The document's comments are
+    /// listed in the artifact's native state under `docx.comments`. Alone in its change set. DOCX only. Intent: content.
     RemoveComment { comment_id: String },
+    /// Adds a reply of `text` to the DOCX comment `comment_id`, last in its thread, with `author` and `initials` as
+    /// `insert_comment` takes them. Alone in its change set. DOCX only. Intent: content.
+    ReplyComment {
+        comment_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        author: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initials: Option<String>,
+    },
+    /// Marks the DOCX comment `comment_id` done (Word's 완료) or open again; its replies keep their own state. Alone in its
+    /// change set. DOCX only. Intent: content.
+    SetCommentDone { comment_id: String, done: bool },
     /// Inserts Word's References > Table of Contents > Automatic Table 1 before top-level block `index` (0-based) of section
     /// `section_id`: a "목차" heading (style "TOC Heading") and the field `TOC \o "1-3" \h \z \u` in a table-of-contents
     /// content control, whose entries are filled at once from the headings of levels 1 to 3 with their pages (styles "toc 1"
@@ -2540,8 +2647,23 @@ pub enum Operation {
     /// equations, a removed paragraph mark before a table or a section break) refuses the whole operation. Alone in its
     /// change set. DOCX only. Intent: content.
     ResolveAllRevisions { accept: bool },
+    /// Accepts (`accept` true) or rejects one tracked change of the DOCX document, as Word's Review > Accept / Reject. Give either
+    /// `revision_id`, an `id` of the list `docx.revisions` in the artifact's native state at the base revision, or `ranges`, selected
+    /// text of the body: the selected characters of an insertion or a formatting change; a deletion, a paragraph's formatting or
+    /// a table row whole. `ranges` select a paragraph mark by its paragraph's end and the next one's start; one empty range is a
+    /// caret and takes the change of the character after it. A move is resolved in both places. All else keeps its bytes. A
+    /// change with `refused` in the list is refused, or stays with a diagnostic when `ranges` touch others too. Alone in its
+    /// change set. DOCX only. Intent: content.
+    ResolveRevision {
+        accept: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ranges: Vec<TextRange>,
+    },
     /// Word's Home > Borders and Home > Shading (테두리 및 음영) on DOCX paragraphs or on characters of one paragraph, written
-    /// as Word 16 writes them (measured 2026-12-19). On whole paragraphs (`paragraph_ids`): `borders` gives sides of `w:pBdr`
+    /// as Word 16 writes them (measured 2026-12-19). `paragraph_ids` also takes table cell ids (all cells or all paragraphs): the
+    /// borders and the fill then go on those cells, in DOCX and HWPX. On whole paragraphs (`paragraph_ids`): `borders` gives sides of `w:pBdr`
     /// (single, 1/2 pt, automatic colour; 1 pt from the text above and below, 4 pt beside it) changed by `border_mode`, and
     /// `shading` a `w:shd` fill. On characters (`range`, not empty): any side gives the characters Word's box border
     /// (`w:bdr`), an empty `borders` takes it away, and `shading` fills the characters (`w:shd` in the run properties).
@@ -2575,7 +2697,7 @@ pub enum Operation {
     CopyText { source: TextRange, paragraph_id: Id, at: u32 },
     /// Word's format painter carrying a list item: paragraph `paragraph_id` becomes an item of the list of paragraph
     /// `list_of`, at its level, so it numbers on from it (the same `w:numId` and `w:ilvl`). Refused when `list_of` is not a
-    /// list item. DOCX only, from the desktop's painter. Intent: design.
+    /// list item. DOCX, from the desktop's painter, and HWPX and HWP. Intent: design.
     JoinList { paragraph_id: Id, list_of: Id },
     /// Home > 다단계 목록 on a DOCX paragraph. With `template` (Word's Korean gallery entries 1 to 4: "1 / 1.1", "1. / 1.1.",
     /// "１ / １-１", "１ / 가)"), the paragraph becomes the item at `level` (0 to 8) of a new list of that definition, or of the
@@ -2593,7 +2715,10 @@ pub enum Operation {
     /// stopping at the margin. `selection` holds the other paragraphs of a selection that starts at `paragraph_id`, in document
     /// order; Word's button then acts on the selection as a whole (record 384, measured): a selection that starts at a list's
     /// first item moves that list only, any other selection moves each of its list items a level (first items too) and leaves
-    /// its other paragraphs, and a selection without list items moves each paragraph's left indent. DOCX only. Intent: design.
+    /// its other paragraphs, and a selection without list items moves each paragraph's left indent. DOCX.
+    /// In HWPX and HWP it is Hangul's 한 수준 감소 (1) and 한 수준 증가 (-1) on each paragraph (record 484, measured): a number moves a
+    /// level between 0 and 6, an outline paragraph takes the next or previous outline style (above `개요 1` the default style),
+    /// a plain paragraph moved down becomes `개요 1`, and a bullet stays. Intent: design.
     ListIndent {
         paragraph_id: Id,
         step: i8,
@@ -2684,7 +2809,7 @@ impl Operation {
             | Self::SetDiagramProvenance { .. } | Self::SetCommonLegend { .. } | Self::SetFigureVisualReview { .. }
             | Self::SetNodePath { .. } | Self::SetGroupRepeat { .. } | Self::SetGroupCondition { .. } | Self::SetStoryText { .. }
             | Self::InsertSectionBreak { .. } | Self::InsertFootnote { .. } | Self::InsertEndnote { .. } | Self::InsertBookmark { .. } | Self::InsertCrossReference { .. } | Self::InsertCaption { .. } | Self::InsertTextBox { .. } | Self::SetWatermark { .. } | Self::InsertShape { .. } | Self::SetEndnotePosition { .. } | Self::SetPageBorders { .. } | Self::SetPageColor { .. } | Self::SetTrackChanges { .. } | Self::InsertComment { .. }
-            | Self::RemoveComment { .. } | Self::InsertTableOfContents { .. } | Self::ResolveAllRevisions { .. } | Self::InsertHyperlink { .. }
+            | Self::RemoveComment { .. } | Self::ReplyComment { .. } | Self::SetCommentDone { .. } | Self::InsertTableOfContents { .. } | Self::ResolveAllRevisions { .. } | Self::ResolveRevision { .. } | Self::InsertHyperlink { .. }
             | Self::CopyText { .. } => Intent::Content,
         }
     }
@@ -2701,6 +2826,24 @@ impl Operation {
 }
 
 impl OfficeEdit {
+    /// Refuses the table option that only DOCX tables have (`InsertRows::above`); the engines of the other formats call it before
+    /// they read the edit.
+    pub fn refuse_docx_options(&self) -> DltResult<()> {
+        match self {
+            OfficeEdit::InsertRows { above: true, .. } => Err(DltError::unsupported("insert_rows with above is for DOCX tables")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Refuses the table options that only the tables of text documents have: `InsertRows::above` (DOCX) and `Split::into` (DOCX,
+    /// HWPX and HWP). The slide and workbook engines call it before they read the edit.
+    pub fn refuse_document_options(&self) -> DltResult<()> {
+        match self {
+            OfficeEdit::Split { into: Some(_), .. } => Err(DltError::unsupported("split with into (cutting an unmerged cell) is for DOCX, HWPX and HWP tables")),
+            _ => self.refuse_docx_options(),
+        }
+    }
+
     /// The intents an edit needs besides its `Operation::intent`. Content: the edit writes cell contents (a table's header or totals
     /// row, its cells or name, a table created or filtered with a header row, and the data tools that write or remove cells). Design:
     /// the edit writes or clears cell formats in place, or moves rows in place (a sort, a move, a copy of formats, clearing everything,
@@ -3437,6 +3580,54 @@ mod tests {
         ext.flip_h = true;
         assert_eq!(ext.set_fields(), ["rotation_millidegrees", "flip_h", "flip_v"]);
     }
+    #[test] fn horizontal_scale_is_optional_and_omits_normal_width() {
+        let plain = serde_json::to_value(Style::default()).unwrap();
+        assert!(plain.get("char_scale_x_milli").is_none());
+        let mut style: Style = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(style.char_scale_x_milli, None);
+        style.char_scale_x_milli = Some(1000);
+        assert_eq!(serde_json::to_value(&style).unwrap(), plain);
+        style.char_scale_x_milli = Some(750);
+        assert_eq!(serde_json::from_value::<Style>(serde_json::to_value(&style).unwrap()).unwrap(), style);
+    }
+
+    #[test] fn hangul_horizontal_scale_roundtrips_and_resets_independently_of_spacing() {
+        let mut style = Style::default();
+        let mut patch = StylePatch { char_scale_x_milli: Some(800), clear: [StyleField::LetterSpacing].into(), ..Default::default() };
+        patch.check().unwrap();
+        for operation in [
+            Operation::SetStyle { node_ids: vec!["node".into()], patch: patch.clone() },
+            Operation::SetNamedStyle { name: "body".into(), patch: patch.clone(), clear_overrides: false },
+            Operation::SetVariantStyle { node_id: "node".into(), variant: "hover".into(), patch: patch.clone() },
+        ] {
+            let error = serde_json::from_value::<Operation>(serde_json::to_value(operation).unwrap()).unwrap_err();
+            assert!(error.to_string().contains("char_scale_x_milli"));
+        }
+        assert_eq!(serde_json::from_value::<StylePatch>(serde_json::to_value(&patch).unwrap()).unwrap(), patch);
+        patch.apply(&mut style);
+        assert_eq!(style.char_scale_x_milli, Some(800));
+        assert!(style.non_default_v12_fields().contains(&StyleField::LetterSpacing));
+        patch.char_scale_x_milli = Some(1000);
+        patch.apply(&mut style);
+        assert_eq!(style.char_scale_x_milli, None);
+        assert!(serde_json::to_value(StylePatch::default()).unwrap().get("char_scale_x_milli").is_none());
+    }
+
+    #[test] fn hangul_relative_size_offset_and_visibility_omit_defaults() {
+        let mut style = Style { char_rel_size_percent: Some(100), char_offset_percent: Some(0), ..Default::default() };
+        assert_eq!(serde_json::to_value(&style).unwrap(), serde_json::to_value(Style::default()).unwrap());
+        let page = serde_json::to_value(PageSetup::default()).unwrap();
+        assert!(page.get("hide_first_header").is_none() && page.get("hide_first_footer").is_none());
+        let mut patch = StylePatch { char_rel_size_percent: Some(70), char_offset_percent: Some(25), ..Default::default() };
+        patch.apply(&mut style);
+        assert_eq!((style.char_rel_size_percent, style.char_offset_percent), (Some(70), Some(25)));
+        assert!(style.non_default_v12_fields().contains(&StyleField::LetterSpacing));
+        patch.char_rel_size_percent = Some(100);
+        patch.char_offset_percent = Some(0);
+        patch.apply(&mut style);
+        assert_eq!(style, Style::default());
+    }
+
     #[test] fn baseline_is_a_v12_style_field_that_a_patch_sets_and_clears_but_not_both() {
         let patch = StylePatch { baseline: Some(TextBaseline::Superscript), ..StylePatch::default() };
         assert!(patch.set_fields().contains(&StyleField::Baseline));
@@ -3674,11 +3865,22 @@ pub enum WorkbookCfKind {
 }
 
 /// A threshold (`cfvo`). `kind` is `min`, `max`, `num`, `percent`, `percentile` or `formula`. `value` is the number or the
-/// formula text, and is empty for `min` and `max`.
+/// formula text, and is empty for `min` and `max`. `gte` true reaches the threshold at equality (`cfvo/@gte`, Excel's
+/// "greater than or equal"); false needs a value strictly above it (Excel's "greater than"), as in icon sets.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WorkbookCfPoint {
     pub kind: String,
     pub value: String,
+    #[serde(default = "gte_default", skip_serializing_if = "is_gte_default")]
+    pub gte: bool,
+}
+
+fn gte_default() -> bool {
+    true
+}
+
+fn is_gte_default(gte: &bool) -> bool {
+    *gte
 }
 
 /// The Excel 2010 options of a data bar (X5-C), written in the `x14:dataBar` entry. The defaults are Excel's: a gradient fill,
@@ -3757,6 +3959,20 @@ pub enum ShapeKind {
     Line,
     /// 화살표: a line with an arrowhead at its end (`a:tailEnd type="triangle"`).
     Arrow,
+    /// 둥근 사각형 (`roundRect`). This and the shapes after it are DOCX only.
+    RoundedRectangle,
+    /// 이등변 삼각형 (`triangle`).
+    Triangle,
+    /// 다이아몬드 (`diamond`).
+    Diamond,
+    /// 오른쪽 화살표, a block arrow (`rightArrow`).
+    RightArrow,
+    /// 왼쪽 화살표, a block arrow (`leftArrow`).
+    LeftArrow,
+    /// 사각형 말풍선 (`wedgeRectCallout`).
+    RectangleCallout,
+    /// 꼭짓점 5개 별 (`star5`).
+    Star5,
 }
 
 /// How text wraps around a floating text box (Word's Layout Options, record 438).
@@ -4185,6 +4401,44 @@ set_table_calculated_column: data | content data";
     }
 }
 
+#[cfg(test)]
+mod docx_table_option_tests {
+    use super::*;
+
+    /// The options of document tables are left out of the JSON when they are not used, so the edits of the other formats read and
+    /// write as before, and the engines without them refuse them by name: `above` is DOCX's, `into` is DOCX's, HWPX's and HWP's.
+    #[test]
+    fn the_document_table_options_are_optional_and_refused_elsewhere() {
+        for (json, hangul, others) in [
+            (r#"{"action":"insert_rows","row":1,"count":2}"#, None, None),
+            (r#"{"action":"insert_rows","row":1,"count":2,"above":true}"#, Some("above"), Some("above")),
+            (r#"{"action":"split","row":1,"column":0}"#, None, None),
+            (r#"{"action":"split","row":1,"column":0,"into":{"rows":1,"columns":2}}"#, None, Some("DOCX, HWPX and HWP")),
+        ] {
+            let edit: OfficeEdit = serde_json::from_str(json).expect(json);
+            assert_eq!(serde_json::to_string(&edit).unwrap(), json);
+            for (result, refused) in [(edit.refuse_docx_options(), hangul), (edit.refuse_document_options(), others)] {
+                match (result, refused) {
+                    (Ok(()), None) => {}
+                    (Err(error), Some(words)) => assert!(error.code == ErrorCode::UnsupportedOperation && error.message.contains(words), "{}", error.message),
+                    (result, _) => panic!("{json}: {result:?}"),
+                }
+            }
+        }
+    }
+
+    /// The names the DOCX engine's shape table is keyed by (`docx::shape` `PRESETS`).
+    #[test]
+    fn shape_kinds_have_their_wire_names() {
+        use ShapeKind::*;
+        let kinds = [Rectangle, Ellipse, Line, Arrow, RoundedRectangle, Triangle, Diamond, RightArrow, LeftArrow, RectangleCallout, Star5];
+        let names = kinds.map(|kind| serde_json::to_value(kind).unwrap().as_str().unwrap().to_owned());
+        assert_eq!(names, ["rectangle", "ellipse", "line", "arrow", "rounded_rectangle", "triangle", "diamond", "right_arrow", "left_arrow", "rectangle_callout", "star5"]);
+        for (name, kind) in names.iter().zip(kinds) {
+            assert_eq!(serde_json::from_value::<ShapeKind>(serde_json::json!(name)).unwrap(), kind);
+        }
+    }
+}
 #[cfg(test)]
 mod public_view_tests {
     use super::*;

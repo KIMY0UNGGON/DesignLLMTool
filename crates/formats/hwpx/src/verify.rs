@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::diag;
 use crate::doc::{self, Loaded, Region};
-use crate::header::{child_els, is_el, paragraph_font_size, NativeLine};
+use crate::header::{child_els, is_el, paragraph_font_size, restyled_attributes, NativeLine, PHeader, PParaPr, Restyle};
 use crate::ops::{all_blocks, new_host_line, paragraph_line, NativeLines};
 use crate::package::{self, Role, HEADER, PREVIEW_IMAGE, PREVIEW_TEXT};
 use crate::section::{cache_keys, PBlock, PImage, PSection, PTable};
@@ -40,11 +40,42 @@ fn strip_ids(value: &mut Value, canonical_single: bool) {
     }
 }
 
+/// Removes `letter_spacing` and the per-class percents that draw it from every style. A run's letter spacing (자간) follows its text's language class, so an edit
+/// that changes the class keeps the spacing of the shape the run had (the save keeps that shape), and a document opened
+/// before the model held spacing has none. Neither is a difference of the saved file.
+fn strip_letter_spacing(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.remove("letter_spacing");
+            if let Some(Value::Object(shaping)) = map.get_mut("shaping") {
+                if shaping.remove("char_spacing_percent").is_some() && shaping.is_empty() {
+                    map.remove("shaping");
+                }
+            }
+            map.values_mut().for_each(strip_letter_spacing);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_letter_spacing),
+        _ => {}
+    }
+}
+
 /// Semantic form of a document: every field except identifiers.
 fn normalize(doc: &FlowDocument, canonical_single: bool) -> Value {
     let mut value = serde_json::to_value(doc).unwrap_or(Value::Null);
     strip_ids(&mut value, canonical_single);
+    strip_letter_spacing(&mut value);
+    // The text columns are read from `hp:colPr`, a protected region, and a document opened before the model held them has none.
+    for section in value.get_mut("sections").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(Value::Object(setup)) = section.get_mut("setup") {
+            setup.remove("columns");
+        }
+    }
     value
+}
+
+/// Where two documents first differ, but for ids and text columns.
+pub(crate) fn flow_difference(a: &FlowDocument, b: &FlowDocument) -> Option<String> {
+    first_difference(&normalize(a, true), &normalize(b, true), "")
 }
 
 /// Path of the first difference between two normalized values, for diagnostics.
@@ -60,6 +91,11 @@ fn compare_value(a: &Value, b: &Value, path: &str, paragraph: bool) -> Option<St
         (Value::Object(x), Value::Object(y)) => {
             let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for k in keys {
+                // `check_glyph_pitches` compares the number and bullet of every paragraph with the shape the file gives it. A
+                // document opened before the model held them has none.
+                if k == "list" && path.ends_with("/format") {
+                    continue;
+                }
                 match (x.get(k), y.get(k)) {
                     (Some(p), Some(q)) => {
                         if paragraph && k == "runs" && same_visible_runs(p, q) {
@@ -158,9 +194,12 @@ fn expected_cache_removals(orig: &Loaded, target: &FlowDocument, lines: &NativeL
             let tid = block_id(tb);
             match osec.blocks.iter().position(|b| b.id() == tid) {
                 Some(oi) => {
-                    last_orig = Some(oi);
-                    let same = normalize_block(&osec.blocks[oi], tb) && !has_line_override(&osec.blocks[oi], lines);
+                    if osec.blocks[oi].float().is_none() {
+                        last_orig = Some(oi);
+                    }
+                    let same = normalize_block(&osec.blocks[oi], tb) && !edited_metrics(tb, lines) && !has_native_override(&osec.blocks[oi], lines);
                     if !same {
+                        let oi = osec.changed_from(oi);
                         first = Some(first.map_or(oi, |f| f.min(oi)));
                     }
                 }
@@ -174,6 +213,7 @@ fn expected_cache_removals(orig: &Loaded, target: &FlowDocument, lines: &NativeL
         let target_ids: HashSet<&str> = tsec.blocks.iter().map(block_id).collect();
         for (oi, block) in osec.blocks.iter().enumerate() {
             if !target_ids.contains(block.id()) {
+                let oi = osec.changed_from(oi);
                 first = Some(first.map_or(oi, |f| f.min(oi)));
             }
         }
@@ -189,10 +229,18 @@ fn expected_cache_removals(orig: &Loaded, target: &FlowDocument, lines: &NativeL
     out
 }
 
-fn has_line_override(block: &PBlock, lines: &NativeLines) -> bool {
+fn edited_metrics(block: &FlowBlock, lines: &NativeLines) -> bool {
     match block {
-        PBlock::Para(p) => lines.get(&p.id).is_some_and(|l| !l.approximated()),
-        PBlock::Table(t) => t.rows.iter().flatten().flat_map(|c| &c.blocks).any(|b| has_line_override(b, lines)),
+        FlowBlock::Paragraph(p) => p.runs.iter().any(|run| lines.chars.contains_key(&run.id)),
+        FlowBlock::Table(t) => t.rows.iter().flatten().flat_map(|c| &c.blocks).any(|b| edited_metrics(b, lines)),
+        _ => false,
+    }
+}
+
+fn has_native_override(block: &PBlock, lines: &NativeLines) -> bool {
+    match block {
+        PBlock::Para(p) => lines.resets.contains(&p.id) || lines.lists.heads.contains_key(&p.id) || lines.get(&p.id).is_some_and(|l| !l.approximated()),
+        PBlock::Table(t) => t.rows.iter().flatten().flat_map(|c| &c.blocks).any(|b| has_native_override(b, lines)),
         _ => false,
     }
 }
@@ -208,6 +256,7 @@ fn normalize_block(orig: &PBlock, target: &FlowBlock) -> bool {
 fn normalize_flow_block(block: &FlowBlock) -> Value {
     let mut v = serde_json::to_value(block).unwrap_or(Value::Null);
     strip_ids(&mut v, false);
+    strip_letter_spacing(&mut v);
     v
 }
 
@@ -265,24 +314,31 @@ fn target_picture_in_doc<'a>(doc: &'a FlowDocument, id: &str) -> Option<&'a Node
 struct Exemptions {
     hosts: Vec<String>,
     /// Paragraphs that a join removed (record 412), or that went with their only picture or table (record 451): their
-    /// anchors are exempt in the source only, as the paragraphs after one take its anchor (`removal_shifts`).
-    paragraphs: Vec<String>,
-    /// Cells that a merge or a row or column edit removed: their anchors are exempt in the source only.
-    cells: Vec<String>,
+    /// anchors, by section part, are exempt in the source only, as the paragraphs after one take its anchor (`removal_shifts`).
+    paragraphs: Vec<(String, String)>,
+    /// Cells that a merge or a row or column edit removed, and floating objects that the change removed (record 488): their
+    /// anchors, by section part, are exempt in the source only.
+    removed: Vec<(String, String)>,
     children: HashSet<(String, String)>,
 }
 
 impl Exemptions {
-    fn new(orig: &Loaded, target: &FlowDocument, figure_links: &[FigureLink]) -> Self {
+    fn new(orig: &Loaded, target: &FlowDocument, lines: &NativeLines, figure_links: &[FigureLink]) -> Self {
         let mut hosts = Vec::new();
         let mut paragraphs = Vec::new();
-        let mut cells = Vec::new();
+        let mut removed = Vec::new();
         for (osec, tsec) in orig.sections.iter().zip(&target.sections) {
             let target_ids: HashSet<&str> = tsec.blocks.iter().map(block_id).collect();
+            let gone = |block: &PBlock| block.float().is_some() && crate::hidden::gone(&lines.hidden, block.id());
+            crate::export::walk_blocks(&osec.blocks, &mut |block| {
+                if gone(block) {
+                    removed.push((osec.part.clone(), block.file_key().0.to_string()));
+                }
+            });
             for block in &osec.blocks {
                 if host_removed(block, &target_ids) {
-                    paragraphs.push(block.host_key().to_string());
-                } else if !target_ids.contains(block.id()) {
+                    paragraphs.push((osec.part.clone(), block.host_key().to_string()));
+                } else if !target_ids.contains(block.id()) && !gone(block) {
                     hosts.push(block.host_key().to_string());
                 }
                 // A table cell that the target no longer has was covered by a merge or removed by a row or column edit:
@@ -291,7 +347,7 @@ impl Exemptions {
                     (block, tsec.blocks.iter().find(|b| block_id(b) == block.id()))
                 {
                     let target_cells: HashSet<&str> = target_table.rows.iter().flatten().map(|c| c.id.as_str()).collect();
-                    cells.extend(table.rows.iter().flatten().filter(|c| !target_cells.contains(c.id.as_str())).map(|c| c.key.clone()));
+                    removed.extend(table.rows.iter().flatten().filter(|c| !target_cells.contains(c.id.as_str())).map(|c| (osec.part.clone(), c.key.clone())));
                 }
             }
         }
@@ -307,13 +363,17 @@ impl Exemptions {
                 }
             }
         }
-        Exemptions { hosts, paragraphs, cells, children }
+        Exemptions { hosts, paragraphs, removed, children }
     }
 
-    fn covers(&self, part: &str, anchor: &str) -> bool {
-        self.covers_out(part, anchor)
-            || self.cells.iter().any(|cell| anchor_matches_prefix(anchor, cell))
-            || self.paragraphs.iter().any(|paragraph| anchor_matches_prefix(anchor, paragraph))
+    /// `moved`: the anchor has a place of its own in the saved file, out of the paragraph that went.
+    fn covers(&self, part: &str, anchor: &str, moved: bool) -> bool {
+        self.covers_out(part, anchor) || self.covers_removed(part, anchor, moved)
+    }
+
+    fn covers_removed(&self, part: &str, anchor: &str, moved: bool) -> bool {
+        let under = |(p, key): &(String, String)| p == part && anchor_matches_prefix(anchor, key);
+        self.removed.iter().any(under) || (!moved && self.paragraphs.iter().any(under))
     }
 
     /// Covered in the saved document too. Removed cells are not: a moved cell can take the anchor of one that was removed.
@@ -411,7 +471,7 @@ fn section_head_relocations(orig_pkg: &Package, out_pkg: &Package, orig: &Loaded
         let Some(osec_first) = osec.blocks.first() else { continue };
         let Some(usec) = out.sections.iter().find(|s| s.part == osec.part) else { continue };
         let Some(out_first) = usec.blocks.first() else { continue };
-        if osec_first.id() == out_first.id() {
+        if osec_first.file_key() == out_first.file_key() {
             continue;
         }
         let (Ok(ob), Ok(ub)) = (orig_pkg.part(&osec.part), out_pkg.part(&osec.part)) else { continue };
@@ -436,14 +496,14 @@ fn section_head_relocations(orig_pkg: &Package, out_pkg: &Package, orig: &Loaded
         }
 
         // The new first paragraph: a retained paragraph gains the moved ctrl in front of its own ctrls.
-        if let Some(ob) = osec.blocks.iter().find(|b| b.id() == out_first.id()) {
+        if let Some(ob) = osec.blocks.iter().find(|b| b.file_key() == out_first.file_key()) {
             if let Some(oh) = xo.node(ob.host_key()) {
                 let after: Vec<String> = paragraph_ctrl_keys(&xu, up).into_iter().filter(|k| Some(k) != u_ctrl_key.as_ref()).collect();
                 pair_ctrl_shifts(&osec.part, &paragraph_ctrl_keys(&xo, oh), &after, &mut maps);
             }
         }
         // The original first paragraph, if it is retained: its moved ctrl left, so later ctrls shift back.
-        if let Some(ub) = usec.blocks.iter().find(|b| b.id() == osec_first.id()) {
+        if let Some(ub) = usec.blocks.iter().find(|b| b.file_key() == osec_first.file_key()) {
             if let Some(uh) = xu.node(ub.host_key()) {
                 let before: Vec<String> = paragraph_ctrl_keys(&xo, op).into_iter().filter(|k| Some(k) != o_ctrl_key.as_ref()).collect();
                 pair_ctrl_shifts(&osec.part, &before, &paragraph_ctrl_keys(&xu, uh), &mut maps);
@@ -465,32 +525,28 @@ fn pt_tables<'a>(blocks: &'a [PBlock], out: &mut Vec<&'a PTable>) {
     }
 }
 
-/// The flow table with `id`, including the tables in cells.
-fn flow_table<'a>(blocks: &'a [FlowBlock], id: &str) -> Option<&'a Table> {
-    blocks.iter().find_map(|block| match block {
-        FlowBlock::Table(t) if t.id == id => Some(t),
-        FlowBlock::Table(t) => t.rows.iter().flatten().find_map(|cell| flow_table(&cell.blocks, id)),
-        _ => None,
-    })
-}
-
 /// Anchor prefix mappings `(part, from, to)` for the table cells that a row or column edit moved. A cell keeps its id
 /// in the artifact, and the saved table holds it at the grid position the artifact gives it, so the source cell is
-/// paired with the saved cell at that position. Its element and regions keep their bytes under the new anchor.
-fn table_cell_relocations(orig: &Loaded, out: &Loaded, target: &FlowDocument) -> Vec<(String, String, String)> {
-    let mut saved: Vec<(&str, &PTable)> = Vec::new();
-    for section in &out.sections {
-        let mut tables = Vec::new();
-        pt_tables(&section.blocks, &mut tables);
-        saved.extend(tables.into_iter().map(|table| (section.part.as_str(), table)));
-    }
+/// paired with the saved cell at that position. Its element and regions keep their bytes under the new anchor. The target's
+/// and the saved section's tables pair in document order. `default` maps the anchors of what stayed in its place.
+fn table_cell_relocations(orig: &Loaded, out: &Loaded, target: &FlowDocument, default: impl Fn(&str, &str) -> String) -> Vec<(String, String, String)> {
     let mut maps = Vec::new();
-    for section in &orig.sections {
+    for ((section, saved), wanted) in orig.sections.iter().zip(&out.sections).zip(&target.sections) {
+        let (mut targets, mut read) = (Vec::new(), Vec::new());
+        flow_blocks_of(&wanted.blocks, &mut targets);
+        source_blocks(&saved.blocks, &mut read);
+        let pairs: HashMap<&str, (&Table, &PTable)> = targets
+            .into_iter()
+            .zip(read)
+            .filter_map(|pair| match pair {
+                (FlowBlock::Table(t), PBlock::Table(s)) => Some((t.id.as_str(), (t, s))),
+                _ => None,
+            })
+            .collect();
         let mut tables = Vec::new();
         pt_tables(&section.blocks, &mut tables);
         for table in tables {
-            let Some(artifact) = target.sections.iter().find_map(|s| flow_table(&s.blocks, &table.id)) else { continue };
-            let Some((_, saved_table)) = saved.iter().find(|entry| entry.1.id == table.id) else { continue };
+            let Some(&(artifact, saved_table)) = pairs.get(table.id.as_str()) else { continue };
             let spans: Vec<Vec<(u32, u32)>> =
                 artifact.rows.iter().map(|row| row.iter().map(|c| (c.column_span, c.row_span)).collect()).collect();
             let Ok(placed) = crate::table_edit::place(&spans, artifact.column_widths.len()) else { continue };
@@ -510,7 +566,7 @@ fn table_cell_relocations(orig: &Loaded, out: &Loaded, target: &FlowDocument) ->
             for cell in table.rows.iter().flatten() {
                 let Some(&pos) = at.get(cell.id.as_str()) else { continue };
                 let Some(moved) = saved_at.get(&pos) else { continue };
-                if moved.key != cell.key {
+                if moved.key != default(&section.part, &cell.key) {
                     maps.push((section.part.clone(), cell.key.clone(), moved.key.clone()));
                 }
             }
@@ -575,13 +631,14 @@ fn anchor_matches_prefix(anchor: &str, prefix: &str) -> bool {
     anchor == prefix || (anchor.starts_with(prefix) && anchor[prefix.len()..].starts_with('/'))
 }
 
+/// `anchor` under the mapping of the nearest element that holds it: an object inside a moved one can have a mapping of its own.
+fn mapped_anchor(maps: &[(String, String, String)], part: &str, anchor: &str) -> Option<String> {
+    let (_, from, to) = maps.iter().filter(|(p, from, _)| p == part && anchor_matches_prefix(anchor, from)).max_by_key(|(_, from, _)| from.len())?;
+    Some(format!("{to}{}", &anchor[from.len()..]))
+}
+
 fn remap_anchor(maps: &[(String, String, String)], part: &str, anchor: &str) -> String {
-    for (p, from, to) in maps {
-        if p == part && anchor_matches_prefix(anchor, from) {
-            return format!("{to}{}", &anchor[from.len()..]);
-        }
-    }
-    anchor.to_string()
+    mapped_anchor(maps, part, anchor).unwrap_or_else(|| anchor.to_string())
 }
 
 /// Flow blocks of `blocks` in document order, the blocks of table cells after their table (`source_blocks`' order).
@@ -596,19 +653,57 @@ fn flow_blocks_of<'a>(blocks: &'a [FlowBlock], out: &mut Vec<&'a FlowBlock>) {
     }
 }
 
+/// Anchor mappings `(part, from, to)` for the hidden items that `default`, which maps the anchors of what stayed in its
+/// paragraph, does not map to where the saved file has them; and the items that do not stand at their place in the text
+/// (`crate::hidden`). The target's and the saved section's blocks pair in document order, as in `check_glyph_pitches`.
+fn hidden_moves(
+    orig: &Loaded,
+    out: &Loaded,
+    target: &FlowDocument,
+    lines: &NativeLines,
+    default: impl Fn(&str, &str) -> String,
+) -> (Vec<(String, String, String)>, Vec<String>) {
+    let (mut maps, mut problems) = (Vec::new(), Vec::new());
+    for ((osec, usec), tsec) in orig.sections.iter().zip(&out.sections).zip(&target.sections) {
+        let placed = crate::hidden::placed(osec, &tsec.blocks, &lines.hidden);
+        if placed.is_empty() {
+            continue;
+        }
+        let (mut targets, mut saved) = (Vec::new(), Vec::new());
+        flow_blocks_of(&tsec.blocks, &mut targets);
+        source_blocks(&usec.blocks, &mut saved);
+        for (tb, sb) in targets.into_iter().zip(saved) {
+            let (FlowBlock::Paragraph(tp), PBlock::Para(sp)) = (tb, sb) else { continue };
+            let wanted: Vec<_> = placed.get(&tp.id).into_iter().flatten().filter(|p| !p.item.head).collect();
+            let found: Vec<_> = crate::hidden::items(sp).filter(|h| !h.head).collect();
+            let (at, saved_at): (Vec<u32>, Vec<u32>) = (wanted.iter().map(|p| p.at).collect(), found.iter().map(|h| h.at).collect());
+            if at != saved_at {
+                problems.push(format!("{}: notes, fields and other hidden items stand at {saved_at:?} in the text, expected {at:?}", tp.id));
+                continue;
+            }
+            for (a, b) in wanted.iter().zip(found) {
+                if default(&osec.part, &a.item.key) != b.key {
+                    maps.push((osec.part.clone(), a.item.key.clone(), b.key.clone()));
+                }
+            }
+        }
+    }
+    (maps, problems)
+}
+
 /// Anchor mappings `(part, from, to)` for the tabs, line breaks and inline objects that Enter moved to another paragraph
-/// (record 412), and for their hidden items. The target's and the saved section's blocks pair in document order, as in
-/// `check_glyph_pitches`; an object is known by its run id, which names the file paragraph that had it.
-fn moved_atom_maps(orig: &Loaded, out: &Loaded, target: &FlowDocument) -> Vec<(String, String, String)> {
+/// (record 412), or that `default` does not map to where the saved file has them: one after a removed object of the same name. The target's and the saved section's blocks pair in document order, as in `check_glyph_pitches`; an object is
+/// known by its run id, which names the file paragraph that had it.
+fn moved_atom_maps(orig: &Loaded, out: &Loaded, target: &FlowDocument, default: impl Fn(&str, &str) -> String) -> Vec<(String, String, String)> {
     let mut maps = Vec::new();
     for ((osec, usec), tsec) in orig.sections.iter().zip(&out.sections).zip(&target.sections) {
         let mut file = Vec::new();
         source_blocks(&osec.blocks, &mut file);
-        let mut owners: HashMap<String, (&str, &crate::section::PAtom)> = HashMap::new();
+        let mut owners: HashMap<String, &crate::section::PAtom> = HashMap::new();
         for block in file {
             let PBlock::Para(p) = block else { continue };
             for (index, atom) in p.runs.iter().enumerate().filter(|(_, run)| run.protected).map(|(index, _)| index).zip(&p.atoms) {
-                owners.insert(crate::section::flow_run_id(&p.id, index), (p.id.as_str(), atom));
+                owners.insert(crate::section::flow_run_id(&p.id, index), atom);
             }
         }
         if owners.is_empty() {
@@ -620,13 +715,9 @@ fn moved_atom_maps(orig: &Loaded, out: &Loaded, target: &FlowDocument) -> Vec<(S
         for (tb, sb) in targets.into_iter().zip(saved) {
             let (FlowBlock::Paragraph(tp), PBlock::Para(sp)) = (tb, sb) else { continue };
             for (run, atom) in tp.runs.iter().filter(|run| run.protected).zip(&sp.atoms) {
-                let Some((owner, from)) = owners.get(&run.id) else { continue };
-                if *owner == tp.id {
-                    continue;
-                }
-                maps.push((osec.part.clone(), from.key.clone(), atom.key.clone()));
-                for (a, b) in from.hidden_after.iter().zip(&atom.hidden_after) {
-                    maps.push((osec.part.clone(), a.key.clone(), b.key.clone()));
+                let Some(from) = owners.get(&run.id) else { continue };
+                if default(&osec.part, &from.key) != atom.key {
+                    maps.push((osec.part.clone(), from.key.clone(), atom.key.clone()));
                 }
             }
         }
@@ -671,11 +762,11 @@ fn header_xml(pkg: &Package) -> Option<Xml<'_>> {
 }
 
 /// Attributes of a paragraph shape that the model carries: alignment, paragraph spacing and indent, line pitch,
-/// and the shape's page break.
+/// and the shape's page break. Numbering and margins are compared on their own (`lists::Head`).
 fn modeled_shape_attribute(element: &str, attribute: &str) -> bool {
     matches!(
         (element, attribute),
-        ("align", "horizontal") | ("prev" | "next" | "intent", "value") | ("lineSpacing", "type" | "value") | ("breakSetting", "pageBreakBefore")
+        ("align", "horizontal") | ("prev" | "next" | "intent" | "left" | "right", "value") | ("heading", "type" | "idRef" | "level") | ("lineSpacing", "type" | "value") | ("breakSetting", "pageBreakBefore")
     )
 }
 
@@ -716,6 +807,32 @@ fn canonical_shape(header: &Xml<'_>, key: &str, masked: bool) -> Option<String> 
     let mut out = String::new();
     canonical_element(node, masked, &mut out);
     Some(out)
+}
+
+fn saved_shape_edited(p: &designllm_contracts::Paragraph, format: &designllm_contracts::ParagraphFormat) -> bool {
+    !format_eq(&p.format, format)
+}
+
+/// What the saved shape of a paragraph with a new style holds against the style's rule for each attribute
+/// (`header::restyled_attributes`): the new style's value, or the source shape's direct one. The attributes the model
+/// carries are left out when the paragraph's format was `edited` too.
+fn restyled_shape_problem(header: &PHeader, restyle: Restyle<'_>, own: &PParaPr, saved: &PParaPr, edited: bool) -> Option<String> {
+    let (from, to) = (header.para_pr(restyle.from.para_pr)?, header.para_pr(restyle.to.para_pr)?);
+    let direct = if restyle.reset { Vec::new() } else { restyled_attributes(&own.elements, &from.elements, &to.elements) };
+    if saved.elements.len() != to.elements.len() {
+        return Some("paragraph shape has not the elements of its new style".into());
+    }
+    for (wanted, found) in to.elements.iter().zip(&saved.elements) {
+        let mut attrs = wanted.attrs.clone();
+        attrs.extend(direct.iter().filter(|(e, _, _)| e.key == wanted.key).map(|(_, name, value)| (name.clone(), value.clone())));
+        let kept = |list: &BTreeMap<String, String>| -> BTreeMap<String, String> {
+            list.iter().filter(|(name, _)| !(edited && modeled_shape_attribute(&wanted.name, name))).map(|(a, b)| (a.clone(), b.clone())).collect()
+        };
+        if wanted.name != found.name || wanted.branch != found.branch || kept(&attrs) != kept(&found.attrs) {
+            return Some(format!("paragraph shape hh:{} differs from the one its new style gives it", wanted.name));
+        }
+    }
+    None
 }
 
 fn check_native_line(id: &str, saved: &NativeLine, wanted: &NativeLine, branches_ok: bool, problems: &mut Vec<String>) {
@@ -768,12 +885,47 @@ fn check_glyph_pitches(orig_pkg: &Package, out_pkg: &Package, orig: &Loaded, out
             continue;
         };
         let id = &tp.id;
-        let Some(saved_shape) = out.header.para_pr(sp.para_pr) else { continue };
         let source = sources.get(id.as_str()).copied().and_then(|b| match b {
             PBlock::Para(p) => orig.header.para_pr(p.para_pr).map(|s| (p, s)),
             _ => None,
         });
-        let wanted = match paragraph_line(tp, source.map(|(p, s)| (&p.format, &s.line)), lines) {
+        let restyle = source.and_then(|(p, _)| orig.header.restyle(p.style_ref.as_deref(), tp.style_ref.as_deref(), lines.resets.contains(id.as_str())));
+        // Adjacent identical runs may have merged. Compare every edited character against the saved native slots.
+        if edited_metrics(tb, lines) {
+            let expected = tp.runs.iter().flat_map(|r| std::iter::repeat_n(lines.chars.get(&r.id), r.text.len()));
+            let written = sp.runs.iter().zip(&sp.run_cps).flat_map(|(r, cp)| std::iter::repeat_n(out.header.char_pr(*cp), r.text.len()));
+            if expected.zip(written).any(|(edit, shape)| edit.is_some_and(|e| shape.is_none_or(|s| {
+                let m = e.metrics;
+                let base = e.source.filter(|_| restyle.is_none()).and_then(|id| orig.header.char_pr(id));
+                let differs = |saved, edit: Option<i64>, old| edit.map(|v| [v; 7]).or(old).is_some_and(|want| saved != want);
+                differs(s.shape.ratio, m.ratio, base.map(|b| b.shape.ratio)) || differs(s.spacings, m.spacing, base.map(|b| b.spacings))
+                    || differs(s.shape.size, m.rel_size, base.map(|b| b.shape.size)) || differs(s.shape.offset, m.offset, base.map(|b| b.shape.offset))
+            }))) {
+                problems.push(format!("{id} saved character spacing or width, relative size or offset differs from the requested range"));
+            }
+        }
+        let Some(saved_shape) = out.header.para_pr(sp.para_pr) else { continue };
+        let (head, saved_head) = (crate::lists::head_of(&orig.header, source.map(|(p, _)| p), tp, lines), crate::lists::Head::of(saved_shape));
+        if head != saved_head {
+            problems.push(format!("{id} numbering {saved_head:?} differs from expected {head:?}"));
+        }
+        let restyled = match restyle.zip(source).map(|(r, (p, s))| {
+            let base = r.para(s).map_err(diag::malformed)?.0;
+            let format = crate::writer::restyled_format(p, &base, r, &tp.runs)?;
+            Ok::<_, designllm_contracts::DltError>((base, format, crate::writer::restyled_base_size(p, r)?))
+        }).transpose() {
+            Ok(restyled) => restyled,
+            Err(error) => {
+                problems.push(format!("{id} style: {}", error.message));
+                continue;
+            }
+        };
+        let before = match (&restyled, source) {
+            (Some((base, format, _)), _) => Some((format, base)),
+            (None, Some((p, s))) => Some((&p.format, s)),
+            (None, None) => None,
+        };
+        let wanted = match paragraph_line(tp, before.map(|(f, s)| (f, &s.line)), lines) {
             Ok(line) => line,
             Err(error) => {
                 problems.push(format!("{id} line spacing: {error}"));
@@ -781,24 +933,31 @@ fn check_glyph_pitches(orig_pkg: &Package, out_pkg: &Package, orig: &Loaded, out
             }
         };
         let mut unchanged = false;
-        let base = match source {
-            Some((op, shape)) => {
+        let base = match source.zip(before) {
+            Some(((op, own), (format, shape))) if restyle.is_some() => {
+                unchanged = !lines.contains_key(id) && wanted == shape.line && designllm_flow::line_spacing::same_line_spacing(&tp.format, format);
+                if let Some(problem) = restyled_shape_problem(&orig.header, restyle.expect("checked"), own, saved_shape, saved_shape_edited(tp, format) || !unchanged || lines.lists.heads.contains_key(id)) {
+                    problems.push(format!("{id} {problem}"));
+                }
+                restyled.as_ref().and_then(|r| r.2).or_else(|| op.orig_cps.first().and_then(|cp| orig.header.char_pr(*cp)).map(|c| c.style.font_size))
+            }
+            Some(((op, shape), _)) => {
                 unchanged = !lines.contains_key(id) && wanted == shape.line && designllm_flow::line_spacing::same_line_spacing(&tp.format, &op.format);
-                let masked = !format_eq(&tp.format, &op.format) || !unchanged;
+                let masked = !format_eq(&tp.format, &op.format) || !unchanged || lines.lists.heads.contains_key(id);
                 let source_form = orig_header.as_ref().and_then(|h| canonical_shape(h, &shape.key, masked));
                 let saved_form = out_header.as_ref().and_then(|h| canonical_shape(h, &saved_shape.key, masked));
                 if source_form.is_none() || source_form != saved_form {
                     problems.push(format!("{id} paragraph shape differs from the source in content the model does not carry"));
                 }
-                op.orig_cps.first().and_then(|cp| orig.header.char_pr(*cp))
+                op.orig_cps.first().and_then(|cp| orig.header.char_pr(*cp)).map(|c| c.style.font_size)
             }
-            None => orig.header.char_prs.first(),
+            None => orig.header.char_prs.first().map(|c| c.style.font_size),
         };
         check_native_line(id, &saved_shape.line, &wanted, unchanged || saved_shape.uniform_line, &mut problems);
         let size = match (source, tp.runs.as_slice()) {
             // A new empty paragraph's one run is its base shape, as the reader takes it (Enter at the end, record 412).
             (None, [run]) if run.text.is_empty() => run.style.font_size,
-            _ => paragraph_font_size(&tp.runs, base.map(|c| c.style.font_size)),
+            _ => paragraph_font_size(&tp.runs, base),
         };
         let expected = wanted.pitch(size).0;
         if unchanged {
@@ -830,17 +989,25 @@ pub fn verify(
         report.diagnostics.push(Diagnostic { code: code.to_string(), message, node_id: None, blocking: true, params: Default::default() });
     };
 
-    if let Err(e) = package::check_mimetype(output) {
-        blocking(&mut report, diag::VERIFY_REPARSE, e.message);
-        return report;
+    // The entry is copied from the source, so it is stored and first in the output when it is in the source.
+    if package::check_mimetype(original).is_ok() {
+        if let Err(e) = package::check_mimetype(output) {
+            blocking(&mut report, diag::VERIFY_REPARSE, e.message);
+            return report;
+        }
     }
     let (orig_pkg, orig) = match doc::load_bytes(original, assets) {
-        Ok(v) => v,
+        Ok((package, mut loaded)) => {
+            crate::native::rename(&mut loaded, &lines.aliases);
+            (package, loaded)
+        }
         Err(e) => {
             blocking(&mut report, diag::VERIFY_REPARSE, format!("source cannot be read: {}", e.message));
             return report;
         }
     };
+    let target = &*lines.with_source_metrics(target, &orig);
+    let target = &*crate::floats::settled(&orig.sections, target, &lines.hidden);
     let (out_pkg, mut out) = match doc::load_bytes(output, assets) {
         Ok(v) => v,
         Err(e) => {
@@ -890,24 +1057,26 @@ pub fn verify(
     for problem in head_problems {
         blocking(&mut report, diag::VERIFY_REGION_MISSING, problem);
     }
-    let exempt = Exemptions::new(&orig, target, figure_links);
-    let cell_maps = table_cell_relocations(&orig, &out, target);
+    let exempt = Exemptions::new(&orig, target, lines, figure_links);
     let shifts = removal_shifts(&orig, target);
     // An object that Enter moved is found under its new paragraph; the file's anchors move there, else they shift.
-    let moves = moved_atom_maps(&orig, &out, target);
+    // Those mappings, and those of moved cells, lead from the file's anchor to the saved one itself, so a moved section head does not
+    // change it again.
+    let stay = |part: &str, anchor: &str| remap_anchor(&shifts, part, &remap_anchor(&relocations, part, anchor));
+    let (mut moves, hidden_problems) = hidden_moves(&orig, &out, target, lines, stay);
+    for problem in hidden_problems {
+        blocking(&mut report, diag::VERIFY_REGION_MISSING, problem);
+    }
+    moves.extend(moved_atom_maps(&orig, &out, target, stay));
+    moves.extend(table_cell_relocations(&orig, &out, target, stay));
     let follow = |part: &str, anchor: &str| -> String {
-        let moved = remap_anchor(&moves, part, anchor);
-        if moved != anchor { moved } else { remap_anchor(&shifts, part, anchor) }
+        mapped_anchor(&moves, part, anchor).unwrap_or_else(|| stay(part, anchor))
     };
     let orig_regions: BTreeMap<(String, String), String> = region_map(&orig.regions)
         .into_iter()
+        .filter(|((part, anchor), _)| !exempt.covers(part, &remap_anchor(&relocations, part, anchor), mapped_anchor(&moves, part, anchor).is_some()))
         .map(|((part, anchor), sha)| {
-            let mapped = remap_anchor(&relocations, &part, &anchor);
-            ((part, mapped), sha)
-        })
-        .filter(|((part, anchor), _)| !exempt.covers(part, anchor))
-        .map(|((part, anchor), sha)| {
-            let moved = remap_anchor(&cell_maps, &part, &follow(&part, &anchor));
+            let moved = follow(&part, &anchor);
             ((part, moved), sha)
         })
         .collect();
@@ -947,12 +1116,9 @@ pub fn verify(
         let (Ok(xo), Ok(xu)) = (Xml::parse(before), Xml::parse(after)) else { continue };
         let inv_before: BTreeMap<String, BTreeSet<String>> = foreign_inventory(&xo)
             .into_iter()
-            .filter(|(anchor, _)| {
-                !exempt.cells.iter().chain(&exempt.paragraphs).any(|removed| anchor_matches_prefix(anchor, removed))
-            })
+            .filter(|(anchor, _)| !exempt.covers_removed(name, anchor, mapped_anchor(&moves, name, anchor).is_some()))
             .map(|(anchor, entries)| {
-                let moved = follow(name, &remap_anchor(&relocations, name, &anchor));
-                (remap_anchor(&cell_maps, name, &moved), entries)
+                (follow(name, &anchor), entries)
             })
             .collect();
         let inv_after = foreign_inventory(&xu);
@@ -962,7 +1128,7 @@ pub fn verify(
                 .keys()
                 .filter(|a| {
                     xo.node(a.as_str()).is_some()
-                        || relocations.iter().chain(cell_maps.iter()).chain(shifts.iter()).chain(moves.iter()).any(|(p, _, to)| p == name && anchor_matches_prefix(a, to))
+                        || relocations.iter().chain(shifts.iter()).chain(moves.iter()).any(|(p, _, to)| p == name && anchor_matches_prefix(a, to))
                 })
                 .cloned(),
         );
@@ -1079,7 +1245,8 @@ pub fn verify(
 
     // Derived preview parts: regenerated or removed only when the content changed.
     let changed = first_difference(&normalize(&orig.flow, false), &normalize(target, false), "").is_some()
-        || orig.sections.iter().flat_map(|s| &s.blocks).any(|b| has_line_override(b, lines));
+        || target.sections.iter().flat_map(|s| &s.blocks).any(|b| edited_metrics(b, lines))
+        || orig.sections.iter().flat_map(|s| &s.blocks).any(|b| has_native_override(b, lines));
     let expected_text = preview_text(target, &carriers);
     if changed {
         if out_pkg.has_part(PREVIEW_IMAGE) {
@@ -1205,11 +1372,11 @@ mod tests {
 
     #[test]
     fn exemptions_cover_only_the_anchor_and_its_descendants() {
-        let exempt = Exemptions { hosts: vec!["hs:sec#0/hp:p[id=5]#1".into()], paragraphs: Vec::new(), cells: Vec::new(), children: HashSet::new() };
-        assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1"));
-        assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1/hp:pic[id=9]#0/hc:img#0"));
-        assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#10"));
-        assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1x"));
+        let exempt = Exemptions { hosts: vec!["hs:sec#0/hp:p[id=5]#1".into()], paragraphs: Vec::new(), removed: Vec::new(), children: HashSet::new() };
+        assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1", false));
+        assert!(exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1/hp:pic[id=9]#0/hc:img#0", false));
+        assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#10", false));
+        assert!(!exempt.covers("Contents/section0.xml", "hs:sec#0/hp:p[id=5]#1x", false));
     }
 
     use designllm_contracts::{sha256, AssetRef, AssetStore, DltError, DltResult, ErrorCode, Operation, StylePatch, TextRange};

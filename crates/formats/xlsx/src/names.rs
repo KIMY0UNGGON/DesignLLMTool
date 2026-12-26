@@ -500,6 +500,68 @@ fn expand_name(names: &[DefinedName], index: usize, sheets: &[String]) -> String
     expand(index, names, &targets, &mut stack, &mut budget)
 }
 
+/// A relative defined name starts at A1. Unlike copying a cell, its coordinates wrap at both sheet edges.
+fn wrapped_formula(body: &str, row: i32, column: i32) -> Option<String> {
+    use ironcalc::base::expressions::{lexer::util::get_tokens, token::TokenType, types::ParsedReference};
+    let mut wrapped = false;
+    let mut address = |p: ParsedReference| {
+        let r = p.row + if p.absolute_row { 0 } else { row - 1 };
+        let c = p.column + if p.absolute_column { 0 } else { column - 1 };
+        wrapped |= r > 1_048_576 || c > 16_384;
+        let r = (r - 1).rem_euclid(1_048_576) + 1;
+        let c = (c - 1).rem_euclid(16_384) + 1;
+        format!("{}{r}", crate::sqref::column_letters(c))
+    };
+    let mut chars: Vec<_> = body.chars().collect();
+    for token in get_tokens(body).into_iter().rev() {
+        let (sheet, reference) = match token.token {
+            TokenType::Reference { sheet, row, column, absolute_row, absolute_column } =>
+                (sheet, address(ParsedReference { row, column, absolute_row, absolute_column })),
+            TokenType::Range { sheet, left, right } => (sheet, format!("{}:{}", address(left), address(right))),
+            _ => continue,
+        };
+        let prefix = sheet.map(|name| format!("{}!", crate::tabs::quoted(&name))).unwrap_or_default();
+        let range = token.start as usize..token.end as usize;
+        chars.get(range.clone())?;
+        chars.splice(range, prefix.chars().chain(reference.chars()));
+    }
+    wrapped.then(|| chars.into_iter().collect())
+}
+
+pub(super) fn reads_name(formula: &str) -> bool {
+    pieces(formula).iter().any(|p| matches!(p, Piece::Name { .. }))
+}
+
+/// Adjust only the calculation copy. A qualified name must exist in the named sheet's scope.
+pub(super) fn cell_formula(formula: &str, sheet: usize, row: i32, column: i32, sheets: &[String], names: &[DefinedName]) -> Option<String> {
+    if names.is_empty() || formula.contains('[') { return None; }
+    let mut out = String::new();
+    let mut changed = false;
+    for piece in pieces(formula) {
+        match piece {
+            Piece::Text(text) => out.push_str(&text),
+            Piece::Name { sheet: qualifier, name, raw } => {
+                let scope = match &qualifier {
+                    Some(q) => sheets.iter().position(|s| s.eq_ignore_ascii_case(q))?,
+                    None => sheet,
+                };
+                let local = names.iter().find(|n| n.scope == Some(scope as u32) && n.name.eq_ignore_ascii_case(&name));
+                let global = names.iter().find(|n| n.scope.is_none() && n.name.eq_ignore_ascii_case(&name));
+                if qualifier.is_some() && local.is_none() && global.is_some() {
+                    out.push_str("#NAME?");
+                    changed = true;
+                } else if let Some(body) = local.or(global).and_then(|n| wrapped_formula(&n.refers_to, row, column)) {
+                    out.push_str(&format!("({body})"));
+                    changed = true;
+                } else {
+                    out.push_str(&raw);
+                }
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 /// Defined names that can introduce a special call into a cell's calculation formula.
 pub(crate) struct SpecialNames {
     lookup: std::collections::HashMap<(Option<u32>, String), usize>,
@@ -539,7 +601,8 @@ impl SpecialNames {
                         None => Some(sheet),
                     };
                     let upper = name.to_ascii_uppercase();
-                    let found = scope.and_then(|scope| self.lookup.get(&(Some(scope), upper.clone())).or_else(|| self.lookup.get(&(None, upper))).copied());
+                    let found = scope.and_then(|scope| self.lookup.get(&(Some(scope), upper.clone()))
+                        .or_else(|| if qualifier.is_none() { self.lookup.get(&(None, upper)) } else { None }).copied());
                     if let Some(expanded) = found.and_then(|index| self.expanded[index].as_ref()) {
                         output.push('(');
                         output.push_str(&crate::refshift::translate(expanded, i64::from(row - 1), i64::from(column - 1))?);
@@ -633,14 +696,19 @@ fn targets(names: &[DefinedName], sheets: &[String]) -> Vec<Vec<Option<usize>>> 
 /// unqualified reference that reads a local name is written with that name's sheet, so `Local_Total*2` on the workbook reads
 /// `Sheet2!Local_Total*2` (measured: `testdata/07_local_name_binding_truth.json`). Excel saves that form as well (measured with a
 /// copy of `testdata/06_sheet_scoped_names.xlsx`); the saved package keeps the stored text, since both forms bind to the same value.
-/// `None` when no name changes.
-pub(crate) fn bind_for_calculation(prepared: &[u8]) -> DltResult<Option<Vec<u8>>> {
-    let mut package = Package::open(prepared)?;
-    let rows = list(&package)?;
-    let sheets = sheet_names(&package)?;
-    let bound = bound_formulas(&rows, &sheets);
+/// Returns whether the calculation copy changed.
+pub(crate) fn bind_for_calculation(package: &mut Package, tables: &[crate::table_refs::TableInfo]) -> DltResult<bool> {
+    let rows = list(package)?;
+    let sheets = sheet_names(package)?;
+    let mut bound = bound_formulas(&rows, &sheets);
+    for (name, formula) in rows.iter().zip(&mut bound) {
+        let text = formula.as_deref().unwrap_or(&name.refers_to);
+        if let Some(expanded) = crate::table_refs::for_calculation(text, tables, "", 0, 0) {
+            *formula = Some(expanded);
+        }
+    }
     if bound.iter().all(Option::is_none) {
-        return Ok(None);
+        return Ok(false);
     }
     let edited = {
         let bytes = package.part(BOOK)?;
@@ -660,7 +728,7 @@ pub(crate) fn bind_for_calculation(prepared: &[u8]) -> DltResult<Option<Vec<u8>>
         xml::apply_checked(bytes, edits)?
     };
     package.set_part(BOOK, edited)?;
-    Ok(Some(package.encode()?))
+    Ok(true)
 }
 
 /// The sheet names in workbook order: the index of a sheet is the `localSheetId` of its local names.
@@ -681,6 +749,11 @@ fn bound_formulas(names: &[DefinedName], sheets: &[String]) -> Vec<Option<String
         .iter()
         .enumerate()
         .map(|(owner, name)| {
+            if name.refers_to.strip_suffix("!#REF!").is_some_and(|prefix| sheets.iter().any(|sheet| {
+                prefix.eq_ignore_ascii_case(sheet) || prefix.eq_ignore_ascii_case(&crate::tabs::quoted(sheet))
+            })) {
+                return Some("#REF!".into());
+            }
             let mut changed = false;
             let mut text = String::new();
             for (position, piece) in pieces(&name.refers_to).into_iter().enumerate() {
@@ -1073,6 +1146,19 @@ mod tests {
         )
         .unwrap();
         pkg
+    }
+
+    #[test]
+    fn a_named_array_in_a_scalar_cell_uses_its_top_left_value() {
+        let mut pkg = workbook();
+        add(&mut pkg, "Global4", None, "{1,2,3;4,5,6}", false, None).unwrap();
+        let part = "xl/worksheets/sheet1.xml";
+        let xml = std::str::from_utf8(pkg.part(part).unwrap()).unwrap().replace("Sales*2", "Global4");
+        pkg.set_part(part, xml.into_bytes()).unwrap();
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "1");
+        assert_eq!(model.get_formatted_cell_value(0, 1, 3).unwrap(), "");
+        assert_eq!(ironcalc::base::number_format::format_number(1.0, "GENERAL", "en").text, "1");
     }
 
     #[test]

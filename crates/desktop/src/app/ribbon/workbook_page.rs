@@ -182,7 +182,7 @@ impl DesktopApp {
                 if small_button(ui, "eye", "인쇄 미리 보기", false).clicked() {
                     self.invoke_ui("workbook.page_preview", json!({}));
                 }
-                if small_button(ui, "layout-grid", "페이지 나누기 미리 보기", break_preview).clicked() {
+                if super::widgets::button(ui, "layout-grid", "페이지 나누기 미리 보기", Some(break_preview), false).clicked() {
                     self.invoke_ui("workbook.page_break_preview", json!({"on": !break_preview}));
                 }
             });

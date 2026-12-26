@@ -83,6 +83,8 @@ pub struct ShapeSpans {
     pub off: Option<Range<usize>>,
     pub ext: Option<Range<usize>>,
     pub sp_pr: Option<Range<usize>>,
+    /// The `p:ph` element of a placeholder.
+    pub ph: Option<Range<usize>>,
     /// Direct fill element of `spPr` (`noFill`, `solidFill`, ...).
     pub fill: Option<Range<usize>>,
     /// `a:ln` of `spPr`.
@@ -253,8 +255,10 @@ fn region_hash_without_ranges(xml: &[u8], range: &Range<usize>, cuts: &[Range<us
     let mut kept = Vec::with_capacity(range.len());
     let mut at = range.start;
     for cut in cuts {
-        kept.extend_from_slice(&xml[at..cut.start]);
-        at = cut.end;
+        if at < cut.start {
+            kept.extend_from_slice(&xml[at..cut.start]);
+        }
+        at = at.max(cut.end);
     }
     kept.extend_from_slice(&xml[at..range.end]);
     designllm_contracts::sha256(&kept)
@@ -288,6 +292,29 @@ impl PartCtx<'_> {
         let range = span(node, self.offset);
         let sha256 = region_hash_without_attribute(self.xml, &range, attribute);
         self.regions.push(OpaqueRegion { part: self.part.to_string(), anchor: anchor.to_string(), sha256 });
+    }
+
+    // Inherited normAutofit may expand a self-closing bodyPr. Keep unknown attributes and child XML
+    // under preservation while the model verifies the anchor, mode and both scale attributes.
+    fn push_shrink_body(&mut self, anchor: String, body: XNode<'_, '_>) {
+        let mut kept = Vec::new();
+        let mut keep = |r: Range<usize>| kept.extend_from_slice(&self.xml[r.start + self.offset..r.end + self.offset]);
+        for attr in body.attributes().filter(|a| a.namespace().is_some() || a.name() != "anchor") {
+            keep(attr.range());
+        }
+        for item in body.children() {
+            if is_el(item, NS_A, "normAutofit") {
+                for attr in item.attributes().filter(|a| a.namespace().is_some() || !matches!(a.name(), "fontScale" | "lnSpcReduction")) {
+                    keep(attr.range());
+                }
+                for extra in item.children() {
+                    keep(extra.range());
+                }
+            } else {
+                keep(item.range());
+            }
+        }
+        self.regions.push(OpaqueRegion { part: self.part.to_string(), anchor, sha256: designllm_contracts::sha256(&kept) });
     }
 
     pub fn push_region(&mut self, anchor: &str, node: XNode<'_, '_>) {
@@ -555,7 +582,7 @@ fn read_slide(
         }
     }
 
-    // Every cNvPr in the slide must be unique, modelled or not, because new shapes take the next free id.
+    // Embedded OLE preview pictures are not shapes in the slide tree. PowerPoint repeats id 0 on them.
     let mut all_ids = BTreeSet::new();
     let mut max_shape_id = 0u32;
     for node in sp_tree.descendants().filter(|n| is_el(*n, NS_P, "cNvPr")) {
@@ -563,6 +590,9 @@ fn read_slide(
             .attribute("id")
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| malformed(format!("{part}: cNvPr without a numeric id")))?;
+        if id == 0 && node.ancestors().nth(3).is_some_and(|n| is_el(n, NS_P, "oleObj")) {
+            continue;
+        }
         if !all_ids.insert(id) {
             return Err(malformed(format!("{part}: duplicate shape id {id}")));
         }
@@ -655,10 +685,19 @@ fn read_slide(
             }
             None => {
                 let anchor = format!("{tree_anchor}/{}", anchors.segment(&tree_anchor, &shape_key(node)));
-                sc.part.push_region(&anchor, node);
-                // A group and a non-straight connector stay opaque, and are drawn from their preserved XML.
                 if is_el(node, NS_P, "grpSp") {
+                    // Save verification covers every byte. Content-only comparison excludes geometry.
+                    sc.part.push_region(&format!("{anchor}/groupGeometry"), node);
+                    let cuts: Vec<_> = node.descendants().filter(|n| is_el(*n, NS_A, "xfrm")
+                        && n.parent_element().is_some_and(|p| is_el(p, NS_P, "grpSpPr") || is_el(p, NS_P, "spPr")))
+                        .map(|n| span(n, offset)).collect();
+                    sc.part.push_region_without(&anchor, node, &cuts);
+                    if let Some(handle) = group_handle(node, &page_id, last_node.clone(), &anchor) {
+                        display.push(handle);
+                    }
                     group_items(env, &page_id, part, xml, offset, rels, node, Xf::IDENTITY, last_node.clone(), "group", 0, &mut graphics_notes, &mut display);
+                } else {
+                    sc.part.push_region(&anchor, node);
                 }
                 if is_el(node, NS_P, "cxnSp") {
                     display.extend(elbow_connector_item(env, &page_id, "connector", node, Xf::IDENTITY, last_node.clone()));
@@ -803,7 +842,7 @@ fn read_notes(env: &Env<'_>, rels: &[Relationship], slide_part: &str, diagnostic
 }
 
 /// Preservation regions for relationships the writer does not manage. Each region hashes the canonical relationship.
-fn rel_regions(rels_part: &str, rels: &[Relationship]) -> Vec<OpaqueRegion> {
+pub(crate) fn rel_regions(rels_part: &str, rels: &[Relationship]) -> Vec<OpaqueRegion> {
     rels.iter()
         .filter(|r| !ns::is_managed_rel_type(&r.rel_type))
         .map(|r| OpaqueRegion {
@@ -1087,6 +1126,19 @@ fn body_map_inherited(candidates: &[Option<XNode<'_, '_>>], notes: &mut Vec<Stri
         _ => "t".into(),
     };
     map.wrap_square = bodies.iter().find_map(|b| b.attribute("wrap")).map_or(true, |wrap| wrap != "none");
+    // An explicit mode also overrides any scale inherited from the layout or master.
+    for &body in &bodies {
+        if let Some(auto) = child(body, NS_A, "normAutofit") {
+            map.shrink_fit = true;
+            map.font_scale = auto.attribute("fontScale").and_then(|v| v.parse::<u32>().ok()).unwrap_or(100_000).min(100_000);
+            map.line_reduction = auto.attribute("lnSpcReduction").and_then(|v| v.parse::<u32>().ok()).unwrap_or(0).min(100_000);
+            break;
+        }
+        map.shape_fit = child(body, NS_A, "spAutoFit").is_some();
+        if map.shape_fit || child(body, NS_A, "noAutofit").is_some() {
+            break;
+        }
+    }
     if bodies.iter().find_map(|b| b.attribute("vert")).is_some_and(|v| v != "horz") {
         notes.push("vertical_text_not_rendered".into());
     }
@@ -1131,9 +1183,10 @@ fn read_sp(sc: &mut SlideCtx<'_, '_>, sp: XNode<'_, '_>, tree_anchor: &str, anch
         return Ok(None);
     };
     let shape_anchor = format!("{tree_anchor}/{}", anchors.segment(tree_anchor, &format!("p:sp#{id}")));
-    let placeholder = child(nv, NS_P, "nvPr")
-        .and_then(|nvpr| child(nvpr, NS_P, "ph"))
-        .map(|ph| ph.attribute("type").unwrap_or("obj").to_string());
+    let ph_element = child(nv, NS_P, "nvPr").and_then(|nvpr| child(nvpr, NS_P, "ph"));
+    let placeholder = ph_element.map(|ph| ph.attribute("type").unwrap_or("obj").to_string());
+    let placeholder_idx = ph_element.map(|ph| attr_i64(ph, "idx").and_then(|v| u32::try_from(v).ok()).unwrap_or(0));
+    let placeholder_sz = ph_element.and_then(|ph| ph.attribute("sz")).map(str::to_string);
     let text_box = child(nv, NS_P, "cNvSpPr").and_then(|c| bool_attr(c, "txBox")).unwrap_or(false);
     let mut notes: Vec<String> = Vec::new();
     let rotation = attr_i64(xfrm, "rot").unwrap_or(0);
@@ -1168,7 +1221,7 @@ fn read_sp(sc: &mut SlideCtx<'_, '_>, sp: XNode<'_, '_>, tree_anchor: &str, anch
 
     let tx = child(sp, NS_P, "txBody");
     let body_pr = tx.and_then(|t| child(t, NS_A, "bodyPr"));
-    let body = body_map_inherited(&[body_pr, layout_sp.and_then(body_pr_of), master_sp.and_then(body_pr_of)], &mut notes);
+    let mut body = body_map_inherited(&[body_pr, layout_sp.and_then(body_pr_of), master_sp.and_then(body_pr_of)], &mut notes);
     let levels = TextLevels {
         shape: tx.and_then(|t| child(t, NS_A, "lstStyle")).map(|l| read_levels(l, NS_A, "lvl", "defRPr")).unwrap_or_default(),
         master: inherited_levels(
@@ -1237,13 +1290,19 @@ fn read_sp(sc: &mut SlideCtx<'_, '_>, sp: XNode<'_, '_>, tree_anchor: &str, anch
     if custom_head_end_size || custom_tail_end_size {
         notes.push("line_end_marker_size_preview_approximate".into());
     }
-    let default_run = run_style_for(None, 0, &levels, env, &mut Vec::new());
+    let first_para = tx.and_then(|t| child(t, NS_A, "p"));
+    let level = first_para.and_then(|p| child(p, NS_A, "pPr")).and_then(|p| attr_i64(p, "lvl")).unwrap_or(0).clamp(0, 8) as usize;
+    let end_run = first_para.and_then(|p| child(p, NS_A, "endParaRPr"));
+    let empty_style = run_style_for(end_run, level, &levels, env, &mut Vec::new());
+    if body.shape_fit && end_run.is_some() {
+        body.end_font_size = Some(empty_style.font_size);
+    }
     let first_style = rich
         .paragraphs
         .iter()
         .flat_map(|p| p.units.iter())
         .find_map(|u| u.style().cloned())
-        .unwrap_or(default_run);
+        .unwrap_or(empty_style);
     let mut node_style = Style {
         font_family: first_style.font_family,
         font_size: first_style.font_size,
@@ -1299,7 +1358,9 @@ fn read_sp(sc: &mut SlideCtx<'_, '_>, sp: XNode<'_, '_>, tree_anchor: &str, anch
             for inner in elements(node) {
                 if is_el(inner, NS_A, "bodyPr") || is_el(inner, NS_A, "lstStyle") {
                     let anchor = format!("{base}/{}", local.segment(&base, &pxml::default_key(inner)));
-                    if is_el(inner, NS_A, "bodyPr") {
+                    if is_el(inner, NS_A, "bodyPr") && body.shrink_fit {
+                        sc.part.push_shrink_body(anchor, inner);
+                    } else if is_el(inner, NS_A, "bodyPr") {
                         // The anchor is modelled in `BodyMap`, so a vertical alignment change is not an unmodelled change.
                         sc.part.push_region_without_attribute(&anchor, inner, "anchor");
                     } else {
@@ -1323,6 +1384,7 @@ fn read_sp(sc: &mut SlideCtx<'_, '_>, sp: XNode<'_, '_>, tree_anchor: &str, anch
         off: own_off.map(|n| span(n, offset_of(sc))),
         ext: own_ext.map(|n| span(n, offset_of(sc))),
         sp_pr: Some(span(sp_pr, offset_of(sc))),
+        ph: ph_element.map(|ph| span(ph, offset_of(sc))),
         fill: fill_span,
         ln: ln.map(|n| span(n, offset_of(sc))),
         tx_body: tx.map(|n| span(n, offset_of(sc))),
@@ -1350,6 +1412,8 @@ fn read_sp(sc: &mut SlideCtx<'_, '_>, sp: XNode<'_, '_>, tree_anchor: &str, anch
         custom_head_end_size,
         custom_tail_end_size,
         placeholder,
+        placeholder_idx,
+        placeholder_sz,
         render_notes: notes,
         anchor: shape_anchor,
     };
@@ -1448,6 +1512,8 @@ fn display_map(anchor: &str, geometry: &str, adjust: Vec<(String, i64)>) -> Shap
         custom_head_end_size: false,
         custom_tail_end_size: false,
         placeholder: None,
+        placeholder_idx: None,
+        placeholder_sz: None,
         render_notes: Vec::new(),
         anchor: anchor.to_string(),
     }
@@ -1524,54 +1590,104 @@ fn part_graphics(
     items
 }
 
-/// An affine map from one coordinate space to its parent: `x' = sx * x + tx`, `y' = sy * y + ty`. Nested groups compose it.
+/// Group transforms map centres by an affine matrix. PowerPoint reports the unrotated extent
+/// and the child's own flip flags separately from its resulting slide angle.
 #[derive(Debug, Clone, Copy)]
 struct Xf {
-    sx: f64,
-    sy: f64,
-    tx: f64,
-    ty: f64,
+    xx: f64, xy: f64, tx: f64,
+    yx: f64, yy: f64, ty: f64,
+    sx: f64, sy: f64,
+    rotation: i64,
+    flip_h: bool, flip_v: bool,
 }
 
 impl Xf {
-    const IDENTITY: Xf = Xf { sx: 1.0, sy: 1.0, tx: 0.0, ty: 0.0 };
+    const IDENTITY: Xf = Xf {
+        xx: 1.0, xy: 0.0, tx: 0.0, yx: 0.0, yy: 1.0, ty: 0.0,
+        sx: 1.0, sy: 1.0, rotation: 0, flip_h: false, flip_v: false,
+    };
 
-    /// `self` applied after `inner`: the map from `inner`'s source space to `self`'s target space.
-    fn after(self, inner: Xf) -> Xf {
-        Xf { sx: self.sx * inner.sx, sy: self.sy * inner.sy, tx: self.sx * inner.tx + self.tx, ty: self.sy * inner.ty + self.ty }
+    fn angle(self, rotation: i64) -> i64 {
+        let inner = rotation.rem_euclid(21_600_000);
+        (self.rotation + if self.flip_h != self.flip_v { -inner } else { inner }).rem_euclid(21_600_000)
     }
 
-    /// The rectangle with its origin and extent mapped by this transform.
-    fn rect(self, r: Rect) -> Rect {
-        Rect {
-            x: (self.sx * r.x as f64 + self.tx).round() as i64,
-            y: (self.sy * r.y as f64 + self.ty).round() as i64,
-            width: (self.sx * r.width as f64).round() as i64,
-            height: (self.sy * r.height as f64).round() as i64,
+    fn after(self, inner: Xf) -> Xf {
+        Xf {
+            xx: self.xx * inner.xx + self.xy * inner.yx,
+            xy: self.xx * inner.xy + self.xy * inner.yy,
+            tx: self.xx * inner.tx + self.xy * inner.ty + self.tx,
+            yx: self.yx * inner.xx + self.yy * inner.yx,
+            yy: self.yx * inner.xy + self.yy * inner.yy,
+            ty: self.yx * inner.tx + self.yy * inner.ty + self.ty,
+            sx: self.sx * inner.sx, sy: self.sy * inner.sy,
+            rotation: self.angle(inner.rotation),
+            flip_h: self.flip_h ^ inner.flip_h, flip_v: self.flip_v ^ inner.flip_v,
         }
+    }
+
+    fn rect(self, r: Rect) -> Rect {
+        let x = r.x as f64 + r.width as f64 / 2.0;
+        let y = r.y as f64 + r.height as f64 / 2.0;
+        let width = self.sx * r.width as f64;
+        let height = self.sy * r.height as f64;
+        Rect {
+            x: (self.xx * x + self.xy * y + self.tx - width / 2.0).round() as i64,
+            y: (self.yx * x + self.yy * y + self.ty - height / 2.0).round() as i64,
+            width: width.round() as i64,
+            height: height.round() as i64,
+        }
+    }
+
+    fn place(self, node: &mut Node, map: &mut ShapeMap) {
+        node.bounds = self.rect(node.bounds);
+        map.rotation = self.angle(map.rotation);
+        node.ext.rotation_millidegrees = rotation_millidegrees(map.rotation);
+        map.flip_h ^= self.flip_h;
+        map.flip_v ^= self.flip_v;
     }
 }
 
-/// The child-space to parent-space transform of a group shape, from `p:grpSpPr/a:xfrm`: the group's offset and extent
-/// against the child offset and child extent its children are laid out in. A rotated or flipped group is placed without
-/// its turn or mirror, and `notes` records that. `None` when the transform is incomplete.
-fn group_transform(group: XNode<'_, '_>, notes: &mut Vec<String>) -> Option<Xf> {
+pub(crate) fn frame(xfrm: XNode<'_, '_>, off: &str, ext: &str) -> Option<Rect> {
+    let off = child(xfrm, NS_A, off)?;
+    let ext = child(xfrm, NS_A, ext)?;
+    Some(Rect {
+        x: attr_i64(off, "x")?, y: attr_i64(off, "y")?,
+        width: attr_i64(ext, "cx")?, height: attr_i64(ext, "cy")?,
+    })
+}
+
+fn group_handle(group: XNode<'_, '_>, page: &str, after: Option<String>, anchor: &str) -> Option<DisplayItem> {
+    let nv = child(child(group, NS_P, "nvGrpSpPr")?, NS_P, "cNvPr")?;
+    let xfrm = child(child(group, NS_P, "grpSpPr")?, NS_A, "xfrm")?;
+    let mut map = display_map(anchor, "group", vec![]);
+    map.cnvpr_id = nv.attribute("id")?.parse().ok()?;
+    map.rotation = attr_i64(xfrm, "rot").unwrap_or(0);
+    map.flip_h = bool_attr(xfrm, "flipH").unwrap_or(false);
+    map.flip_v = bool_attr(xfrm, "flipV").unwrap_or(false);
+    let ext = NodeExt { rotation_millidegrees: rotation_millidegrees(map.rotation), flip_h: map.flip_h, flip_v: map.flip_v, ..Default::default() };
+    let node = display_node(format!("{page}:group:{}", map.cnvpr_id), NodeKind::Group, frame(xfrm, "off", "ext")?, String::new(), Style::default(), ext);
+    Some(DisplayItem { after, node, map })
+}
+
+fn group_transform(group: XNode<'_, '_>) -> Option<Xf> {
     let Some(xfrm) = child(group, NS_P, "grpSpPr").and_then(|p| child(p, NS_A, "xfrm")) else { return Some(Xf::IDENTITY) };
-    if attr_i64(xfrm, "rot").unwrap_or(0) != 0 {
-        notes.push("group_rotation_not_applied".into());
-    }
-    if bool_attr(xfrm, "flipH").unwrap_or(false) || bool_attr(xfrm, "flipV").unwrap_or(false) {
-        notes.push("group_flip_not_applied".into());
-    }
-    let (off, ext) = (child(xfrm, NS_A, "off")?, child(xfrm, NS_A, "ext")?);
-    let (ch_off, ch_ext) = (child(xfrm, NS_A, "chOff")?, child(xfrm, NS_A, "chExt")?);
-    let (x, y) = (attr_i64(off, "x")?, attr_i64(off, "y")?);
-    let (cx, cy) = (attr_i64(ext, "cx")?, attr_i64(ext, "cy")?);
-    let (ch_x, ch_y) = (attr_i64(ch_off, "x")?, attr_i64(ch_off, "y")?);
-    let (ch_cx, ch_cy) = (attr_i64(ch_ext, "cx")?, attr_i64(ch_ext, "cy")?);
+    let rotation = attr_i64(xfrm, "rot").unwrap_or(0).rem_euclid(21_600_000);
+    let flip_h = bool_attr(xfrm, "flipH").unwrap_or(false);
+    let flip_v = bool_attr(xfrm, "flipV").unwrap_or(false);
+    let Rect { x, y, width: cx, height: cy } = frame(xfrm, "off", "ext")?;
+    let Rect { x: ch_x, y: ch_y, width: ch_cx, height: ch_cy } = frame(xfrm, "chOff", "chExt")?;
     let sx = if ch_cx != 0 { cx as f64 / ch_cx as f64 } else { 1.0 };
     let sy = if ch_cy != 0 { cy as f64 / ch_cy as f64 } else { 1.0 };
-    Some(Xf { sx, sy, tx: x as f64 - ch_x as f64 * sx, ty: y as f64 - ch_y as f64 * sy })
+    let (sin, cos) = (rotation as f64 / 60_000.0).to_radians().sin_cos();
+    let dx = if flip_h { -sx } else { sx };
+    let dy = if flip_v { -sy } else { sy };
+    let (xx, xy, yx, yy) = (cos * dx, -sin * dy, sin * dx, cos * dy);
+    let u = ch_x as f64 + ch_cx as f64 / 2.0;
+    let v = ch_y as f64 + ch_cy as f64 / 2.0;
+    let tx = x as f64 + cx as f64 / 2.0 - xx * u - xy * v;
+    let ty = y as f64 + cy as f64 / 2.0 - yx * u - yy * v;
+    Some(Xf { xx, xy, tx, yx, yy, ty, sx, sy, rotation, flip_h, flip_v })
 }
 
 /// Group shapes nested deeper than this are not drawn. Real decks nest a handful of levels; the limit keeps a crafted
@@ -1603,7 +1719,7 @@ fn group_items(
         notes.push("group_nesting_too_deep".into());
         return;
     }
-    let Some(own) = group_transform(group, notes) else { return };
+    let Some(own) = group_transform(group) else { return };
     let inner = parent.after(own);
     let mut scratch = PartCtx { part, xml, offset, regions: Vec::new(), diagnostics: Vec::new() };
     let mut sc = SlideCtx { env, part: &mut scratch, rels, page_id: page_id.to_string(), inherit: Inherit::default() };
@@ -1624,9 +1740,9 @@ fn group_items(
             None
         };
         match read {
-            Some(shape) => {
+            Some(mut shape) => {
                 let mut item = shape.node;
-                item.bounds = inner.rect(item.bounds);
+                inner.place(&mut item, &mut shape.map);
                 item.id = format!("{page_id}:{origin}:{}", shape.map.cnvpr_id);
                 out.push(DisplayItem { after: after.clone(), node: item, map: shape.map });
             }
@@ -1674,11 +1790,12 @@ fn elbow_connector_item(
     let flip_h = bool_attr(xfrm, "flipH").unwrap_or(false);
     let flip_v = bool_attr(xfrm, "flipV").unwrap_or(false);
     let ext_fields = NodeExt { rotation_millidegrees: rotation_millidegrees(rotation), flip_h, flip_v, ..NodeExt::default() };
-    let node = display_node(format!("{page_id}:{origin}:{id}"), NodeKind::Rectangle, xf.rect(raw), String::new(), style, ext_fields);
+    let mut node = display_node(format!("{page_id}:{origin}:{id}"), NodeKind::Rectangle, raw, String::new(), style, ext_fields);
     let mut map = display_map(&format!("{origin}/p:cxnSp[{id}]"), prst, preset_adjust(sp_pr));
     map.flip_h = flip_h;
     map.flip_v = flip_v;
     map.rotation = rotation;
+    xf.place(&mut node, &mut map);
     map.render_notes = notes;
     Some(DisplayItem { after, node, map })
 }
@@ -1903,6 +2020,8 @@ fn read_pic(sc: &mut SlideCtx<'_, '_>, pic: XNode<'_, '_>, tree_anchor: &str, an
         custom_head_end_size: false,
         custom_tail_end_size: false,
         placeholder: None,
+        placeholder_idx: None,
+        placeholder_sz: None,
         render_notes: notes,
         anchor: shape_anchor,
     };
@@ -2006,6 +2125,8 @@ fn read_cxn(sc: &mut SlideCtx<'_, '_>, cxn: XNode<'_, '_>, tree_anchor: &str, an
         custom_head_end_size,
         custom_tail_end_size,
         placeholder: None,
+        placeholder_idx: None,
+        placeholder_sz: None,
         render_notes: notes,
         anchor: shape_anchor,
     };
@@ -2082,7 +2203,7 @@ fn read_paragraph(p: XNode<'_, '_>, part: &PartCtx<'_>, levels: &TextLevels, env
         }
         if is_el(node, NS_A, "r") {
             let rpr = child(node, NS_A, "rPr");
-            let style = run_style_for(rpr, level, levels, env, notes);
+            let (style, link) = run_style_and_link(rpr, level, levels, env, notes);
             let text = child(node, NS_A, "t").map(direct_text).unwrap_or_default();
             let rpr_span = rpr.map(|r| span(r, offset));
             for ch in text.chars() {
@@ -2095,7 +2216,7 @@ fn read_paragraph(p: XNode<'_, '_>, part: &PartCtx<'_>, levels: &TextLevels, env
                     units.push(Unit::Break);
                     unit_spans.push(UnitSpans { kind: UnitKind::RawBreak, element: span(node, offset), rpr: rpr_span.clone() });
                 } else {
-                    units.push(Unit::Char { ch, style: style.clone() });
+                    units.push(Unit::Char { ch, style: style.clone(), link: link.clone() });
                     unit_spans.push(UnitSpans { kind: UnitKind::Char, element: span(node, offset), rpr: rpr_span.clone() });
                 }
             }
@@ -2216,6 +2337,10 @@ fn set_bullet_details(props: &mut ParaProps, ppr: Option<XNode<'_, '_>>, level: 
 /// Run style for a run with `rpr`. Missing values come from the shape list level, the master layer, the
 /// presentation defaults, and then the built-in defaults (18 pt, theme minor font, black).
 fn run_style_for(rpr: Option<XNode<'_, '_>>, level: usize, levels: &TextLevels, env: &Env<'_>, notes: &mut Vec<String>) -> Style {
+    run_style_and_link(rpr, level, levels, env, notes).0
+}
+
+fn run_style_and_link(rpr: Option<XNode<'_, '_>>, level: usize, levels: &TextLevels, env: &Env<'_>, notes: &mut Vec<String>) -> (Style, Option<Box<crate::model::LinkStyle>>) {
     let size = rpr
         .and_then(|r| attr_i64(r, "sz"))
         .or(levels.shape[level].size)
@@ -2230,7 +2355,7 @@ fn run_style_for(rpr: Option<XNode<'_, '_>>, level: usize, levels: &TextLevels, 
         .and_then(|r| child(r, NS_A, "solidFill"))
         .and_then(|f| f.children().find(|c| c.is_element()))
         .and_then(parse_color_element);
-    let color_spec = if link_colour { Some(crate::theme::ColorSpec { base: crate::theme::ColorBase::Scheme("hlink".into()), modifiers: Vec::new() }) } else { explicit }
+    let color_spec = explicit
         .or_else(|| levels.shape[level].color.clone())
         .or_else(|| levels.style_font.clone())
         .or_else(|| levels.master[level].color.clone())
@@ -2260,10 +2385,25 @@ fn run_style_for(rpr: Option<XNode<'_, '_>>, level: usize, levels: &TextLevels, 
         .or(env.defaults.presentation[level].italic)
         .unwrap_or(false);
     let mut style = crate::theme::run_style(font_from_theme(&typeface, env.theme), size * 127, color, bold, italic, "left");
+    let ea = rpr.and_then(|r| child(r, NS_A, "ea")).and_then(|e| e.attribute("typeface"));
+    // The writer emits both faces for a single-font run. None already uses the Latin face.
+    style.east_asia_family = crate::theme::east_asia_face(ea, env.theme).filter(|f| *f != style.font_family);
     // A decoration is read only when the run states it, so a run without `u` or `strike` keeps `None`.
-    style.underline = rpr.and_then(|r| r.attribute("u")).map(|u| u != "none").or(link.map(|_| true));
+    style.underline = rpr.and_then(|r| r.attribute("u")).map(|u| u != "none");
     style.strikethrough = rpr.and_then(|r| r.attribute("strike")).map(|s| s != "noStrike");
-    style
+    let base = link.map(|element| {
+        let plain = crate::model::LinkStyle {
+            id: element.attribute((NS_R, "id")).unwrap_or_default().into(),
+            color: style.color.clone(), underline: style.underline,
+        };
+        if link_colour {
+            let spec = ColorSpec { base: crate::theme::ColorBase::Scheme("hlink".into()), modifiers: Vec::new() };
+            style.color = resolve_hex(env, &spec, None, notes).unwrap_or_else(|| "#000000".into());
+        }
+        style.underline.get_or_insert(true);
+        Box::new(plain)
+    });
+    (style, base)
 }
 
 /// Dash of an `a:ln`. The model has three dash kinds: the dot kinds read as dotted, every other dash kind as dashed.
@@ -2561,7 +2701,8 @@ fn line_end_of(ln: Option<XNode<'_, '_>>, element: &str, endpoint: &str, notes: 
     let custom_size = ["w", "len"].into_iter().any(|name| marker.attribute(name).is_some_and(|value| value != "med"));
     match marker.attribute("type").unwrap_or("none") {
         "none" => (None, false, false, false),
-        "open" => (Some(LineEnd::Open), false, true, custom_size),
+        // `open` is not an ST_LineEndType value. Files the product wrote with it are read as the open arrowhead.
+        "arrow" | "open" => (Some(LineEnd::Open), false, true, custom_size),
         "triangle" => (Some(LineEnd::Filled), false, true, custom_size),
         _ => {
             notes.push(format!("line_end_marker_{endpoint}_type_not_mapped_preserved_preview_approximate"));
@@ -2781,6 +2922,23 @@ mod placeholder_inheritance_tests {
     }
 
     #[test]
+    fn a_local_fit_mode_replaces_the_inherited_scale() {
+        use roxmltree::Document;
+        let master = format!(r#"<a:bodyPr {NS_DECL}><a:normAutofit fontScale="62500" lnSpcReduction="20000"/></a:bodyPr>"#);
+        let master = Document::parse(&master).unwrap();
+        for (tag, shrink, grow, scale) in [
+            ("", true, false, 62500), ("<a:normAutofit/>", true, false, 100000),
+            ("<a:noAutofit/>", false, false, 100000), ("<a:spAutoFit/>", false, true, 100000),
+        ] {
+            let own = format!(r#"<a:bodyPr {NS_DECL}>{tag}</a:bodyPr>"#);
+            let own = Document::parse(&own).unwrap();
+            let map = body_map_inherited(&[Some(own.root_element()), Some(master.root_element())], &mut vec![]);
+            assert_eq!((map.shrink_fit, map.shape_fit, map.font_scale), (shrink, grow, scale));
+            assert_eq!(map.line_reduction, if tag.is_empty() { 20000 } else { 0 });
+        }
+    }
+
+    #[test]
     fn body_properties_fall_back_to_the_master_attribute_by_attribute() {
         let own_xml = format!(r#"<a:bodyPr {NS_DECL} lIns="0"/>"#);
         let master_xml = format!(r#"<a:bodyPr {NS_DECL} anchor="ctr" lIns="91440" wrap="square"/>"#);
@@ -2912,31 +3070,28 @@ mod group_tests {
     #[test]
     fn a_group_maps_its_children_from_the_child_extent_to_the_extent() {
         let d = parsed(group((1000, 2000), (2000, 1000), (0, 0), (1000, 500)));
-        let mut notes = Vec::new();
-        let xf = group_transform(d.root_element(), &mut notes).expect("the transform");
+        let xf = group_transform(d.root_element()).expect("the transform");
         assert_eq!(xf.rect(Rect { x: 100, y: 50, width: 200, height: 100 }), Rect { x: 1200, y: 2100, width: 400, height: 200 });
-        assert!(notes.is_empty());
     }
 
     #[test]
     fn nested_groups_compose_their_transforms_with_the_outer_one_applied_last() {
         let outer = parsed(group((0, 0), (2000, 2000), (0, 0), (1000, 1000)));
         let inner = parsed(group((100, 100), (500, 500), (0, 0), (500, 500)));
-        let mut notes = Vec::new();
-        let o = group_transform(outer.root_element(), &mut notes).expect("the outer transform");
-        let i = group_transform(inner.root_element(), &mut notes).expect("the inner transform");
+        let o = group_transform(outer.root_element()).expect("the outer transform");
+        let i = group_transform(inner.root_element()).expect("the inner transform");
         // The inner group maps 10 to 110, then the outer group doubles it to 220.
         assert_eq!(o.after(i).rect(Rect { x: 10, y: 10, width: 20, height: 20 }), Rect { x: 220, y: 220, width: 40, height: 40 });
     }
 
     #[test]
-    fn a_rotated_or_flipped_group_is_placed_without_its_turn_and_the_notes_say_so() {
+    fn a_group_reflects_centres_before_rotation_and_reverses_inner_turns() {
         let d = parsed(format!(
             r#"<p:grpSp xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:grpSpPr><a:xfrm rot="5400000" flipH="1"><a:off x="0" y="0"/><a:ext cx="100" cy="100"/><a:chOff x="0" y="0"/><a:chExt cx="100" cy="100"/></a:xfrm></p:grpSpPr></p:grpSp>"#
         ));
-        let mut notes = Vec::new();
-        assert!(group_transform(d.root_element(), &mut notes).is_some());
-        assert_eq!(notes, vec!["group_rotation_not_applied".to_string(), "group_flip_not_applied".to_string()]);
+        let xf = group_transform(d.root_element()).unwrap();
+        assert_eq!(xf.rect(Rect { x: 0, y: 10, width: 20, height: 10 }), Rect { x: 75, y: 85, width: 20, height: 10 });
+        assert_eq!(xf.angle(30 * 60_000), 60 * 60_000);
     }
 }
 
@@ -3019,7 +3174,7 @@ mod background_and_style_tests {
 
     /// The style of one run whose `a:rPr` is `rpr`, read against a theme whose hyperlink colour is `#0563C1`.
     fn run_style_of(rpr: String) -> Style {
-        let mut theme = Theme::default();
+        let mut theme = Theme { minor_hang: "맑은 고딕".into(), ..Theme::default() };
         theme.colors.insert("hlink".to_string(), "0563C1".to_string());
         let package = Package::new();
         let color_map = ColorMap::default();
@@ -3035,6 +3190,33 @@ mod background_and_style_tests {
         let doc = parsed(rpr);
         let mut notes = Vec::new();
         run_style_for(Some(doc.root_element()), 0, &TextLevels::default(), &env, &mut notes)
+    }
+
+    #[test]
+    fn an_arrow_end_reads_as_the_open_arrowhead_and_the_legacy_open_value_too() {
+        for (value, expected) in [
+            ("arrow", Some(designllm_contracts::LineEnd::Open)),
+            ("open", Some(designllm_contracts::LineEnd::Open)),
+            ("triangle", Some(designllm_contracts::LineEnd::Filled)),
+        ] {
+            let xml = format!(r#"<a:ln xmlns:a="{NS_A}"><a:tailEnd type="{value}"/></a:ln>"#);
+            let doc = roxmltree::Document::parse(&xml).unwrap();
+            let (end, unmapped, has_end, _) = super::line_end_of(Some(doc.root_element()), "tailEnd", "tail", &mut Vec::new());
+            assert_eq!(end, expected, "{value}");
+            assert!(!unmapped && has_end, "{value}");
+        }
+    }
+
+    #[test]
+    fn direct_east_asian_face_overrides_the_theme_and_equal_faces_round_trip() {
+        for lang in [r#" lang="ko-KR""#, r#" lang="en-US""#, ""] {
+            for (face, expected) in [("Batang", Some("Batang")), ("Pretendard", None)] {
+                let style = run_style_of(format!(
+                    r#"<a:rPr xmlns:a="{NS_A}"{lang}><a:latin typeface="Pretendard"/><a:ea typeface="{face}"/></a:rPr>"#
+                ));
+                assert_eq!(style.east_asia_family.as_deref(), expected);
+            }
+        }
     }
 
     #[test]
@@ -3072,6 +3254,16 @@ mod background_and_style_tests {
             assert_eq!(node.style.shadows.len(), 1);
             assert_eq!(node.kind, NodeKind::Rectangle);
         }
+    }
+
+    #[test]
+    fn only_embedded_ole_previews_can_reuse_zero() {
+        let preview = r#"<p:oleObj><p:pic><p:nvPicPr><p:cNvPr id="0"/></p:nvPicPr></p:pic></p:oleObj>"#;
+        let package = deck_with_slide("", &preview.repeat(2), &[LAYOUT], None);
+        first_page(&package);
+        let picture = r#"<p:pic><p:nvPicPr><p:cNvPr id="0"/></p:nvPicPr></p:pic>"#;
+        let package = deck_with_slide("", &picture.repeat(2), &[LAYOUT], None);
+        assert!(read_presentation(&package, &asset_put).err().unwrap().message.contains("duplicate shape id"));
     }
 
     #[test]

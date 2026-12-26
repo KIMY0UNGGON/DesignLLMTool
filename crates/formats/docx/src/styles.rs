@@ -274,8 +274,8 @@ fn border_layout_width(val: Option<&str>, width: i64) -> i64 {
 /// drawn with no line (`nil` or `none`) is None: it overrides the line the table style gives that edge.
 pub type TableBorderEdges = BTreeMap<String, Option<BorderLine>>;
 
-/// The edges of the `w:tblBorders` of a `w:tblPr`. `start` and `end` are read as `left` and `right`. An edge with no usable
-/// colour or width is left out, so the layer below it shows.
+/// The edges of the `w:tblBorders` of a `w:tblPr`. `start` and `end` are read as `left` and `right`. Word uses automatic
+/// colour when it is absent, so the line still counts towards row height (word-nts-composite-model.md).
 pub fn table_border_edges(tbl_pr: Option<Node<'_, '_>>) -> TableBorderEdges {
     border_edges(tbl_pr, "tblBorders")
 }
@@ -306,7 +306,7 @@ pub fn border_edges(parent: Option<Node<'_, '_>>, tag: &str) -> TableBorderEdges
             edges.insert(name.to_string(), None);
             continue;
         }
-        let color = w_attr(edge, "color").and_then(units::color_model);
+        let color = units::color_model(w_attr(edge, "color").unwrap_or("auto"));
         let size = w_attr(edge, "sz").and_then(units::parse_int);
         if let (Some(color), Some(size)) = (color, size) {
             // `w:sz` is in eighths of a point.
@@ -1061,6 +1061,23 @@ impl StyleTable {
         Style { font_family, east_asia_family, font_size, color, bold, italic, baseline, position, underline, strikethrough, fill, shaping, ..Style::default() }
     }
 
+    /// Layout-only properties. Changing the stored ASCII slot would also change the XML on edit.
+    pub(crate) fn apply_run_metrics(&self, run: &mut designllm_contracts::TextRun, pstyle: Option<&str>, rstyle: Option<&str>, direct: &RunProps, table: Option<&CellStyle<'_>>) {
+        let para = self.paragraph_chain_start(pstyle);
+        run.style.char_scale_x_milli = direct.scale_x
+            .or_else(|| self.chain_run(rstyle, |r| r.scale_x))
+            .or_else(|| self.chain_run(para, |r| r.scale_x))
+            .or_else(|| table_run(table, |r| r.scale_x))
+            .or(self.defaults_rpr.scale_x)
+            .filter(|&scale| scale != 1000);
+        // Spaces and ASCII punctuation around Korean quotes do not select the ASCII face.
+        if run.text.contains(['“', '”', '‘', '’']) && run.text.chars().any(east_asian_char)
+            && !run.text.chars().any(|c| c.is_ascii_alphanumeric())
+        {
+            run.style.font_family = self.run_style_from_chain(para, rstyle, direct, table, true).font_family;
+        }
+    }
+
     /// Whether a run with paragraph style `pstyle`, character style `rstyle` and direct props `direct` is hidden (`w:vanish`), in a
     /// table cell of the table style `table`: the first of its own value, the character style chain, the paragraph style chain, the
     /// table style and the document defaults that sets it, as the run's other properties are resolved.
@@ -1073,6 +1090,19 @@ impl StyleTable {
             .or_else(|| table_run(table, |r| r.vanish))
             .or(self.defaults_rpr.vanish)
             .unwrap_or(false)
+    }
+
+    /// Keep the source multiple in 240ths until layout. The editable percentage alone loses precision.
+    pub(crate) fn para_line_spacing(&self, pstyle: Option<&str>, direct: &ParaProps, table: Option<&CellStyle<'_>>) -> (i64, bool) {
+        let para = self.paragraph_chain_start(pstyle);
+        // The rule belongs to the value: the first source that sets `line_spacing` also sets `line_at_least`.
+        direct
+            .line_spacing
+            .map(|v| (v, direct.line_at_least))
+            .or_else(|| self.chain_para(para, |p| p.line_spacing.map(|v| (v, p.line_at_least))))
+            .or_else(|| table_para(table, |p| p.line_spacing.map(|v| (v, p.line_at_least))))
+            .or(self.defaults_ppr.line_spacing.map(|v| (v, self.defaults_ppr.line_at_least)))
+            .unwrap_or((0, false))
     }
 
     /// Effective paragraph format of a paragraph with style `pstyle` and direct props.
@@ -1104,14 +1134,7 @@ impl StyleTable {
             .or_else(|| table_para(table, |p| p.space_after))
             .or(self.defaults_ppr.space_after)
             .unwrap_or(0);
-        // The rule belongs to the value: the first source that sets `line_spacing` also sets `line_at_least`.
-        let (line_spacing, at_least) = direct
-            .line_spacing
-            .map(|v| (v, direct.line_at_least))
-            .or_else(|| self.chain_para(para, |p| p.line_spacing.map(|v| (v, p.line_at_least))))
-            .or_else(|| table_para(table, |p| p.line_spacing.map(|v| (v, p.line_at_least))))
-            .or(self.defaults_ppr.line_spacing.map(|v| (v, self.defaults_ppr.line_at_least)))
-            .unwrap_or((0, false));
+        let (line_spacing, at_least) = self.para_line_spacing(pstyle, direct, table);
         let indent = direct
             .indent
             .or_else(|| self.chain_para(para, |p| p.indent))
@@ -1261,6 +1284,10 @@ impl StyleTable {
     pub fn para_distribute(&self, pstyle: Option<&str>, direct: &ParaProps) -> bool {
         let para = self.paragraph_chain_start(pstyle);
         direct.distribute.or_else(|| self.chain_para(para, |p| p.distribute)).or(self.defaults_ppr.distribute).unwrap_or(false)
+    }
+
+    pub(crate) fn para_has_borders(&self, pstyle: Option<&str>) -> bool {
+        self.defaults_ppr.has_borders || self.chain_para(self.paragraph_chain_start(pstyle), |p| p.has_borders.then_some(())).is_some()
     }
 
     /// Whether a paragraph with style `pstyle` and direct props keeps with the next paragraph (`w:keepNext`): its own value, else the style
@@ -2995,6 +3022,6 @@ pub(crate) mod ts8 {
 
 /// Hangul, kana, CJK ideographs and CJK or fullwidth punctuation: the characters Word draws from the East Asian font (the
 /// ranges of `designllm_render`'s `balance_neighbor`, which this crate does not depend on outside tests).
-fn east_asian_char(c: char) -> bool {
+pub(crate) fn east_asian_char(c: char) -> bool {
     matches!(c as u32, 0x1100..=0x11FF | 0x3000..=0x30FF | 0x3130..=0x318F | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
 }

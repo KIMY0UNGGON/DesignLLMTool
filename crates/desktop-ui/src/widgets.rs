@@ -3,6 +3,7 @@
 //! (rules L2 and L4) and always carry a tooltip with their name and shortcut.
 
 use std::ops::RangeInclusive;
+use egui::accesskit::{HasPopup, Role};
 
 use egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Response, Sense, Stroke,
@@ -37,6 +38,68 @@ fn text_width(ui: &Ui, text: &str, font: FontId, color: Color32) -> f32 {
     ui.painter().layout_no_wrap(text.to_owned(), font, color).size().x
 }
 
+pub fn focus_ring(ui: &Ui, response: &Response, palette: &Palette) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(response.rect, theme::RADIUS_CONTROL, Stroke::new(2.0, palette.accent), StrokeKind::Inside);
+    }
+}
+
+/// Use the full displayed name, including the original spelling of user data.
+pub fn control_info(response: &Response, label: &str, role: Role, selected: Option<bool>) {
+    let kind = match role {
+        Role::RadioButton => egui::WidgetType::RadioButton,
+        Role::CheckBox => egui::WidgetType::Checkbox,
+        Role::ComboBox => egui::WidgetType::ComboBox,
+        _ => egui::WidgetType::Button,
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(kind, response.enabled(), label));
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        node.set_role(role);
+        if let Some(on) = selected {
+            // egui maps WidgetInfo::selected to Toggled, but UIA tabs require Selected.
+            if matches!(role, Role::Tab | Role::TreeItem | Role::ListBoxOption) {
+                node.set_selected(on);
+            } else {
+                node.set_toggled(on.into());
+            }
+        }
+    });
+    if !response.enabled() {
+        disabled_reason(response, &tr("현재 사용할 수 없습니다"));
+    }
+}
+
+pub fn button_info(response: &Response, label: &str) {
+    control_info(response, label, Role::Button, None);
+}
+
+pub fn disabled_reason(response: &Response, reason: &str) {
+    if !response.enabled() {
+        response.ctx.accesskit_node_builder(response.id, |node| {
+            node.set_disabled();
+            node.clear_actions();
+            node.set_description(reason);
+        });
+    }
+}
+
+pub fn accessible_name(response: &Response, label: &str) {
+    if !label.is_empty() {
+        response.ctx.accesskit_node_builder(response.id, |node| node.set_label(label));
+    }
+}
+
+pub fn toggle_state(response: &Response, on: bool) {
+    response.ctx.accesskit_node_builder(response.id, |node| node.set_toggled(on.into()));
+}
+
+/// Toggle buttons must expose the off state too. Plain commands keep UIA Invoke.
+pub fn icon_toggle(ui: &mut Ui, palette: &Palette, icon: &str, tooltip: &str, on: bool) -> Response {
+    let response = icon_button(ui, palette, icon, tooltip, on);
+    toggle_state(&response, on);
+    response
+}
+
 /// A 32 px icon button with a 24 px icon. `active` shows the accent (an open panel, a chosen tool).
 pub fn icon_button(ui: &mut Ui, palette: &Palette, icon: &str, tooltip: &str, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON), Sense::click());
@@ -50,6 +113,8 @@ pub fn icon_button(ui: &mut Ui, palette: &Palette, icon: &str, tooltip: &str, ac
     let color = if active { palette.accent } else { palette.ink_2 };
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(theme::ICON_IN_BUTTON));
     icons::paint(ui, icon_rect, icon, color);
+    focus_ring(ui, &response, palette);
+    control_info(&response, &tr(tooltip), Role::Button, active.then_some(true));
     crate::ui_record::note(ui, tooltip, &response);
     response.on_hover_text(tr(tooltip))
 }
@@ -57,12 +122,14 @@ pub fn icon_button(ui: &mut Ui, palette: &Palette, icon: &str, tooltip: &str, ac
 /// A 16 px icon and a label (tokens `component.label-button`: no fill and no border, `surface-2` on
 /// hover or while its menu is open). `primary` is the one main action of a group (accent fill).
 pub fn labeled_button(ui: &mut Ui, palette: &Palette, icon: Option<&str>, label: &str, primary: bool) -> Response {
-    labeled_button_with(ui, palette, icon, label, primary, false, false)
+    labeled_button_shown(ui, palette, icon, label, primary, false, false, true)
 }
 
 /// `labeled_button` with the open state (its menu is showing) and an unsaved-changes dot after the label.
 pub fn labeled_button_with(ui: &mut Ui, palette: &Palette, icon: Option<&str>, label: &str, primary: bool, open: bool, dot: bool) -> Response {
-    labeled_button_shown(ui, palette, icon, label, primary, open, dot, true)
+    let response = labeled_button_shown(ui, palette, icon, label, primary, open, dot, true);
+    if icon != Some("save") { toggle_state(&response, open); }
+    response
 }
 
 /// A `labeled_button` whose label is the person's own text (a figure's title): shown as written.
@@ -117,6 +184,8 @@ fn labeled_button_shown(ui: &mut Ui, palette: &Palette, icon: Option<&str>, labe
         ui.painter().circle_filled(Pos2::new(x + label_width + 4.0 + 3.0, rect.center().y), 3.0, palette.accent);
     }
     ui.set_opacity(opacity);
+    focus_ring(ui, &response, palette);
+    button_info(&response, &shown);
     crate::ui_record::note(ui, label, &response);
     response
 }
@@ -142,17 +211,23 @@ pub fn zoom_button(ui: &mut Ui, palette: &Palette, value: &str, open: bool) -> R
     ui.painter().text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, value, font, palette.ink);
     let chevron = Rect::from_min_size(Pos2::new(rect.right() - 4.0 - theme::ICON_SMALL, rect.center().y - 8.0), Vec2::splat(theme::ICON_SMALL));
     icons::paint(ui, chevron, "chev-down", palette.ink_3);
+    button_info(&response, &format!("{} {value}", tr("확대/축소")));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_has_popup(HasPopup::Menu));
+    focus_ring(ui, &response, palette);
     crate::ui_record::note(ui, value, &response);
     response
 }
 
-/// The 14 × 32 chevron half of a split tool button (tokens `component.split-button`).
+/// The 28 × 32 chevron half of a split tool button (tokens `component.split-button`).
 pub fn split_chevron(ui: &mut Ui, palette: &Palette, tooltip: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(theme::SPLIT_CHEVRON_WIDTH, theme::ICON_BUTTON), Sense::click());
     if response.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_MINI), palette.surface_2);
     }
     icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(theme::ICON_SMALL)), "chev-down", palette.ink_3);
+    focus_ring(ui, &response, palette);
+    button_info(&response, &format!("{} {}", tr(tooltip), tr("메뉴")));
+    ui.ctx().accesskit_node_builder(response.id, |node| node.set_has_popup(HasPopup::Menu));
     crate::ui_record::note(ui, tooltip, &response);
     response.on_hover_text(tr(tooltip))
 }
@@ -171,6 +246,8 @@ pub fn mini_button(ui: &mut Ui, palette: &Palette, icon: &str, tooltip: &str) ->
         ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_MINI), palette.surface_2);
     }
     icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(theme::ICON_SMALL)), icon, palette.ink_2);
+    focus_ring(ui, &response, palette);
+    button_info(&response, &tr(tooltip));
     crate::ui_record::note(ui, tooltip, &response);
     response.on_hover_text(tr(tooltip))
 }
@@ -209,6 +286,8 @@ pub fn tab_badged(ui: &mut Ui, palette: &Palette, label: &str, on: bool, dot: Op
         ui.painter().rect_filled(pill, CornerRadius::same(7), palette.accent);
         ui.painter().text(pill.center(), Align2::CENTER_CENTER, &badge_text, badge_font, palette.on_accent);
     }
+    control_info(&response, &shown, Role::Tab, Some(on));
+    focus_ring(ui, &response, palette);
     crate::ui_record::note(ui, record, &response);
     response
 }
@@ -232,6 +311,8 @@ fn text_button_shown(ui: &mut Ui, palette: &Palette, label: &str, color: Color32
         ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, &shown, font, color);
+    button_info(&response, &shown);
+    focus_ring(ui, &response, palette);
     crate::ui_record::note(ui, label, &response);
     response
 }
@@ -271,6 +352,10 @@ fn menu_row(ui: &mut Ui, palette: &Palette, icon: Option<&str>, label: &str, sho
     let lines = shown.contains('\n').then(|| ui.painter().layout_no_wrap(shown.to_string(), theme::font(theme::Type::Body), ink));
     let height = lines.as_ref().map_or(theme::MENU_ITEM_HEIGHT, |galley| (galley.size().y + 12.0).max(theme::MENU_ITEM_HEIGHT));
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), Sense::click());
+    control_info(&response, &shown, Role::MenuItem, checked.then_some(true));
+    if !shortcut.is_empty() && response.enabled() {
+        ui.ctx().accesskit_node_builder(response.id, |node| node.set_description(tr(shortcut).as_ref()));
+    }
     let corner = CornerRadius::same(theme::RADIUS_MENU_ITEM);
     if checked {
         ui.painter().rect_filled(rect, corner, palette.accent_soft);
@@ -301,13 +386,14 @@ fn menu_row(ui: &mut Ui, palette: &Palette, icon: Option<&str>, label: &str, sho
             Align2::RIGHT_CENTER,
             tr(shortcut),
             theme::font(right),
-            palette.ink_3,
+            if checked { palette.ink } else { palette.ink_3 },
         );
     }
     if checked {
         let check = Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.center().y - 8.0), Vec2::splat(theme::ICON_SMALL));
         icons::paint(ui, check, "check", palette.accent);
     }
+    focus_ring(ui, &response, palette);
     crate::ui_record::note(ui, label, &response);
     response
 }
@@ -323,12 +409,13 @@ pub fn segmented(ui: &mut Ui, palette: &Palette, labels: &[&str], selected: usiz
         .map(|label| text_width(ui, label, font.clone(), palette.ink) + 20.0)
         .collect();
     let total: f32 = widths.iter().sum::<f32>() + 4.0;
-    let (track, _) = ui.allocate_exact_size(egui::vec2(total, 28.0), Sense::hover());
+    let (track, track_response) = ui.allocate_exact_size(egui::vec2(total, 28.0), Sense::hover());
     ui.painter().rect_filled(track, CornerRadius::same(theme::RADIUS_CHIP), palette.surface_2);
     let mut x = track.left() + 2.0;
     for (index, (label, width)) in labels.iter().zip(widths).enumerate() {
         let rect = Rect::from_min_size(Pos2::new(x, track.top() + 2.0), egui::vec2(width, 24.0));
-        let response = ui.interact(rect, ui.id().with(("segment", index)), Sense::click());
+        let response = ui.interact(rect, track_response.id.with(index), Sense::click());
+        control_info(&response, label, Role::RadioButton, Some(index == selected));
         let ink = if index == selected {
             ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface);
             ui.painter().rect_stroke(
@@ -342,6 +429,7 @@ pub fn segmented(ui: &mut Ui, palette: &Palette, labels: &[&str], selected: usiz
             palette.ink_2
         };
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, *label, font.clone(), ink);
+        focus_ring(ui, &response, palette);
         if response.clicked() {
             clicked = Some(index);
         }
@@ -355,13 +443,14 @@ pub fn segmented(ui: &mut Ui, palette: &Palette, labels: &[&str], selected: usiz
 pub fn segmented_fill(ui: &mut Ui, palette: &Palette, labels: &[&str], selected: usize, width: f32) -> Option<usize> {
     let mut clicked = None;
     let font = theme::font(theme::Type::Caption);
-    let (track, _) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::hover());
+    let (track, track_response) = ui.allocate_exact_size(egui::vec2(width, 32.0), Sense::hover());
     ui.painter().rect_filled(track, CornerRadius::same(theme::RADIUS_CHIP), palette.surface_2);
     let count = labels.len().max(1) as f32;
     let part = (track.width() - 4.0 - 2.0 * (count - 1.0)) / count;
     for (index, label) in labels.iter().enumerate() {
         let rect = Rect::from_min_size(Pos2::new(track.left() + 2.0 + index as f32 * (part + 2.0), track.top() + 2.0), egui::vec2(part, 28.0));
-        let response = ui.interact(rect, ui.id().with(("segment-fill", *label, index)), Sense::click());
+        let response = ui.interact(rect, track_response.id.with(index), Sense::click());
+        control_info(&response, &tr(label), Role::RadioButton, Some(index == selected));
         let on = index == selected;
         if on {
             let corner = CornerRadius::same(theme::RADIUS_CONTROL);
@@ -374,6 +463,7 @@ pub fn segmented_fill(ui: &mut Ui, palette: &Palette, labels: &[&str], selected:
             ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_3);
         }
         ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr(label), font.clone(), if on { palette.ink } else { palette.ink_2 });
+        focus_ring(ui, &response, palette);
         if response.clicked() {
             clicked = Some(index);
         }
@@ -413,7 +503,7 @@ pub fn loss_list(ui: &mut Ui, palette: &Palette, losses: &[designllm_contracts::
     }
     let width = ui.available_width();
     let height = 12.0 + rows.len() as f32 * 24.0 + rows.len().saturating_sub(1) as f32 * 2.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
+    let (rect, list) = ui.allocate_exact_size(egui::vec2(width, height), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CHIP), palette.warn_soft);
     for (index, (code, count)) in rows.iter().enumerate() {
         let message = losses.iter().find(|loss| loss.code == *code).map(|loss| loss.message.clone()).unwrap_or_default();
@@ -421,6 +511,8 @@ pub fn loss_list(ui: &mut Ui, palette: &Palette, losses: &[designllm_contracts::
         let row = Rect::from_min_size(Pos2::new(rect.left() + 10.0, top), egui::vec2(width - 20.0, 24.0));
         icons::paint(ui, Rect::from_min_size(Pos2::new(row.left(), row.center().y - 8.0), Vec2::splat(16.0)), "state-warn", palette.warn);
         let text = if *count > 1 { format!("{message} ({count})") } else { message };
+        ui.interact(row, list.id.with(index), Sense::hover())
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, tr(&text)));
         let shown = truncate_to_width(ui, &tr(&text), row.width() - 24.0, palette.ink);
         ui.painter().text(Pos2::new(row.left() + 24.0, row.center().y), Align2::LEFT_CENTER, shown, theme::font(theme::Type::Caption), palette.ink);
     }
@@ -442,6 +534,8 @@ pub fn wide_primary(ui: &mut Ui, palette: &Palette, icon: Option<&str>, label: &
         x += icon_width;
     }
     ui.painter().text(Pos2::new(x, rect.center().y), Align2::LEFT_CENTER, &shown, font, ink);
+    button_info(&response, &shown);
+    focus_ring(ui, &response, palette);
     crate::ui_record::note(ui, label, &response);
     response
 }
@@ -497,6 +591,8 @@ fn dropdown_shown(ui: &mut Ui, palette: &Palette, value: &str, icon: Option<&str
         ink,
     );
     ui.set_opacity(opacity);
+    control_info(&response, &full, Role::ComboBox, None);
+    focus_ring(ui, &response, palette);
     crate::ui_record::note(ui, value, &response);
     if several { response.on_hover_text(full.into_owned()) } else { response }
 }
@@ -547,6 +643,7 @@ pub fn text_field(ui: &mut Ui, palette: &Palette, text: &mut String, hint: &str,
             .font(house_font(ui, theme::Type::Body))
             .margin(egui::Margin::symmetric(8, 4)),
     );
+    accessible_name(&response, &tr(hint));
     crate::ui_record::note(ui, hint, &response);
     response
 }
@@ -630,6 +727,7 @@ pub fn edit_line(ui: &mut Ui, palette: &Palette, text: &mut String, field: Field
             None => ui.add(edit.desired_width(field.width)),
         })
         .inner;
+    accessible_name(&response, &tr(field.record.unwrap_or(field.hint)));
     if let Some(label) = field.record {
         crate::ui_record::note(ui, label, &response);
     }
@@ -657,6 +755,7 @@ pub fn edit_area(ui: &mut Ui, palette: &Palette, text: &mut String, field: Field
         edit = edit.frame(false);
     }
     let response = ui.add_enabled_ui(field.enabled, |ui| ui.add(edit)).inner;
+    accessible_name(&response, &tr(field.record.unwrap_or(field.hint)));
     if let Some(label) = field.record {
         crate::ui_record::note(ui, label, &response);
     }
@@ -746,7 +845,7 @@ fn step_button(ui: &mut Ui, palette: &Palette, id: egui::Id, plus: bool, tooltip
     }
     ui.set_opacity(opacity);
     let enabled = ui.is_enabled();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    button_info(&response, &tr(tooltip));
     crate::ui_record::note(ui, tooltip, &response);
     if enabled { response.on_hover_text(tr(tooltip)) } else { response.on_disabled_hover_text(tr(tooltip)) }
 }
@@ -761,8 +860,7 @@ pub fn compact_button(ui: &mut Ui, palette: &Palette, label: &str) -> Response {
     let ink = paint_compact_frame(ui, palette, rect, &response);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, &shown, font, ink);
     ui.set_opacity(opacity);
-    let enabled = ui.is_enabled();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    button_info(&response, &shown);
     crate::ui_record::note(ui, label, &response);
     response
 }
@@ -908,9 +1006,13 @@ pub fn progress_rail(ui: &mut Ui, palette: &Palette, stages: [Stage; 3], color: 
 
 /// A tinted explanation box for a notice: one message and up to two buttons. Returns the index of the button clicked.
 pub fn callout(ui: &mut Ui, palette: &Palette, text: &str, buttons: &[&str], warning: bool) -> Option<usize> {
+    tinted_callout(ui, palette, text, buttons, if warning { palette.warn_soft } else { palette.danger_soft })
+}
+
+pub fn tinted_callout(ui: &mut Ui, palette: &Palette, text: &str, buttons: &[&str], fill: Color32) -> Option<usize> {
     let mut clicked = None;
     egui::Frame::new()
-        .fill(if warning { palette.warn_soft } else { palette.danger_soft })
+        .fill(fill)
         .corner_radius(CornerRadius::same(theme::RADIUS_CHIP))
         .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -1091,6 +1193,11 @@ fn dialog_with_footer<B, R>(
     let spacing = ctx.style().spacing.item_spacing.y;
     let body_room = (room - 2.0 * (DIALOG_PADDING + 1.0 + spacing) - title_room - footer_room).max(theme::CONTROL_HEIGHT);
     let body = move |ui: &mut Ui| {
+        ctx.accesskit_node_builder(ui.unique_id(), |node| {
+            node.set_role(if matches!(place, DialogPlace::BoardTop(_)) { Role::Status } else { Role::Dialog });
+            if !title.is_empty() { node.set_label(tr(title).as_ref()); }
+            if place == DialogPlace::Modal { node.set_modal(); }
+        });
         // The frame is `width` wide: the contents, the padding and the 1 px border on each side.
         ui.set_width(width - 2.0 * (DIALOG_PADDING + 1.0));
         // An area offers its contents the size it had last frame: without this the body could not grow past it (a form whose
@@ -1323,7 +1430,7 @@ fn dialog_button_shape(ui: &mut Ui, palette: &Palette, label: &str, kind: Dialog
                 StrokeKind::Outside,
             );
         }
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        button_info(&response, &tr(label));
         response
     })
 }
@@ -1463,8 +1570,7 @@ fn checkbox_shown(ui: &mut Ui, palette: &Palette, checked: &mut bool, label: &st
         ui.painter().rect_stroke(square.expand(2.0), CornerRadius::same(theme::RADIUS_SMALL + 2), Stroke::new(2.0, palette.accent), StrokeKind::Outside);
     }
     ui.set_opacity(opacity);
-    let state = *checked;
-    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, state, record));
+    control_info(&response, &tr(record), Role::CheckBox, Some(*checked));
     crate::ui_record::note(ui, record, &response);
     response
 }
@@ -1549,9 +1655,9 @@ pub fn table_cell(ui: &mut Ui, palette: &Palette, value: &str, color: Color32, e
     }
     if editable {
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-        let shown = value.to_owned();
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, shown.as_str()));
-        crate::ui_record::note(ui, &format!("r{}c{}: {value}", at.0, at.1), &response);
+        let name = format!("r{}c{}: {value}", at.0, at.1);
+        button_info(&response, &name);
+        crate::ui_record::note(ui, &name, &response);
         return response;
     }
     response

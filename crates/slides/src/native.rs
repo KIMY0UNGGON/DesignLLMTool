@@ -68,14 +68,17 @@ fn grid<'a>(table: El<'a>) -> DltResult<Vec<Vec<El<'a>>>> {
     }
     Ok(rows)
 }
+fn cell_text(tc: El) -> String {
+    child(tc, NS_A, "txBody")
+        .map(|body| children(body, NS_A, "p").map(para_text).collect::<Vec<_>>().join("\n"))
+        .unwrap_or_default()
+}
 fn table_model(tbl: El) -> DltResult<OfficeObjectBody> {
     let rows = grid(tbl)?;
     let mut cells = vec![];
     for (r, row) in rows.iter().enumerate() {
         for (c, tc) in row.iter().enumerate().filter(|(_, tc)| !covered(**tc)) {
-            let text = child(*tc, NS_A, "txBody")
-                .map(|body| children(body, NS_A, "p").map(para_text).collect::<Vec<_>>().join("\n"))
-                .unwrap_or_default();
+            let text = cell_text(*tc);
             cells.push(OfficeCell {
                 row: r as u32,
                 column: c as u32,
@@ -86,6 +89,37 @@ fn table_model(tbl: El) -> DltResult<OfficeObjectBody> {
         }
     }
     Ok(OfficeObjectBody::Table { rows: rows.len() as u32, columns: rows[0].len() as u32, cells, merge: true })
+}
+
+pub(super) fn table_texts(bytes: &[u8], out: &mut Vec<String>) -> DltResult<()> {
+    let slide = doc(bytes)?;
+    for table in frames(&slide).filter_map(|(frame, _)| frame_body(frame)).filter(|n| n.has_tag_name((NS_A, "tbl"))) {
+        // PowerPoint's Cell(r,c) returns the anchor's text at each coordinate in a merge.
+        let mut above: Vec<Option<usize>> = Vec::new();
+        let mut remaining = designllm_package::Limits::default().max_entry_bytes;
+        for row in grid(table)? {
+            above.resize(row.len(), None);
+            for (col, tc) in row.into_iter().enumerate() {
+                let index = if matches!(tc.attribute("vMerge"), Some("1" | "true")) {
+                    above[col]
+                } else if covered(tc) {
+                    col.checked_sub(1).and_then(|left| above[left])
+                } else {
+                    None
+                };
+                let text = match index {
+                    Some(i) => out[i].clone(),
+                    None if covered(tc) => return Err(unsupported("table cell has no merge anchor")),
+                    None => cell_text(tc),
+                };
+                remaining = remaining.checked_sub(text.len() as u64).ok_or_else(|| unsupported("table text exceeds the part limit"))?;
+                above[col] = Some(out.len());
+                out.push(text);
+            }
+        }
+    }
+    out.retain(|text| !text.is_empty());
+    Ok(())
 }
 
 struct Point<'a> {
@@ -245,13 +279,113 @@ fn replace_para(bytes: &[u8], p: El, new: &str) -> DltResult<Vec<Splice>> {
     }
     Ok(edits)
 }
+fn table_grid_edit(bytes: &[u8], tbl: El, cells: &[Vec<El>], edit: &OfficeEdit) -> DltResult<Vec<u8>> {
+    use designllm_contracts::EMU_PER_PT;
+    let (rows, index, count, insert, size) = match *edit {
+        OfficeEdit::RowHeight { row, height } => (true, row, 1, false, Some(height)),
+        OfficeEdit::ColumnWidth { column, width } => (false, column, 1, false, Some(width)),
+        OfficeEdit::InsertRows { row, count, .. } => (true, row, count, true, None),
+        OfficeEdit::InsertColumns { column, count } => (false, column, count, true, None),
+        OfficeEdit::DeleteRows { row, count } => (true, row, count, false, None),
+        OfficeEdit::DeleteColumns { column, count } => (false, column, count, false, None),
+        _ => return Err(unsupported("expected a table edit")),
+    };
+    let (index, count) = (index as usize, count as usize);
+    let grid = child(tbl, NS_A, "tblGrid").unwrap();
+    let (parent, track, dim, span) = if rows { (tbl, "tr", "h", "rowSpan") } else { (grid, "gridCol", "w", "gridSpan") };
+    let tracks: Vec<_> = children(parent, NS_A, track).collect();
+    let n = tracks.len();
+    if count == 0 || index > n || (!insert && count > n - index) {
+        return Err(invalid("table edit outside grid"));
+    }
+    if let Some(points) = size {
+        let emu = (points * EMU_PER_PT as f64).round();
+        if !(1.0..=f64::from(u32::MAX)).contains(&emu) {
+            return Err(invalid("table dimension must be positive and finite in points"));
+        }
+        return xml::apply_checked(bytes, vec![xml::set_attribute(bytes, &tracks[index].range(), dim, &(emu as u32).to_string())?]);
+    }
+    if !insert && count == n {
+        return Err(invalid("cannot delete the last row or column"));
+    }
+    let other = if rows { cells[0].len() } else { cells.len() };
+    if insert && (n + count).saturating_mul(other) > 100_000 {
+        return Err(invalid("too many table cells"));
+    }
+    let mut edits = vec![];
+    let mut blanks = vec![String::new(); other];
+    for (r, row) in cells.iter().enumerate() {
+        for (c, &tc) in row.iter().enumerate() {
+            let (at, cross) = if rows { (r, c) } else { (c, r) };
+            let len = val(tc, span) as usize;
+            if len <= 1 { continue; }
+            if len > n - at { return Err(invalid("invalid merged cell extent")); }
+            if !insert && (index..index + count).contains(&at) && at + len > index + count {
+                return Err(unsupported("split the merged cell before deleting its anchor"));
+            }
+            if at < index && index < at + len {
+                let new = if insert {
+                    let (flag, other_flag, other_span) = if rows { ("vMerge", "hMerge", "gridSpan") } else { ("hMerge", "vMerge", "rowSpan") };
+                    let merged = u8::from(matches!(tc.attribute(other_flag), Some("1" | "true")));
+                    blanks[cross] = format!(r#" {flag}="1" {other_flag}="{merged}" {other_span}="{}""#, val(tc, other_span));
+                    len + count
+                } else {
+                    len - count.min(at + len - index)
+                };
+                edits.push(xml::set_attribute(bytes, &tc.range(), span, &new.to_string())?);
+            }
+        }
+    }
+    if insert {
+        let reference = if rows { index.saturating_sub(1) } else { index.min(n - 1) };
+        let length = val(tracks[reference], dim);
+        if !rows {
+            // Insert before a column of the same width, then fit all columns back into the original width.
+            let mut weights: Vec<_> = tracks.iter().map(|t| val(*t, "w")).collect();
+            let total = weights.iter().map(|&w| i64::from(w)).sum();
+            weights.splice(index..index, std::iter::repeat_n(length, count));
+            let mut widths = designllm_pptx::writer::table_widths(total, &weights)?;
+            let mut added = String::new();
+            for w in widths.drain(index..index + count) {
+                added.push_str(&format!(r#"<gridCol xmlns="{NS_A}" w="{w}"/>"#));
+            }
+            for (track, w) in tracks.iter().zip(widths) {
+                edits.push(xml::set_attribute(bytes, &track.range(), "w", &w.to_string())?);
+            }
+            edits.push(xml::insert_at(insert_position(&tracks, index), &added));
+        }
+        let blank = |attr: &str| format!(r#"<tc xmlns="{NS_A}"{attr}><txBody><bodyPr/><lstStyle/><p/></txBody><tcPr/></tc>"#);
+        if rows {
+            let body: String = blanks.iter().map(|a| blank(a)).collect();
+            let tr = format!(r#"<tr xmlns="{NS_A}" h="{length}">{body}</tr>"#);
+            edits.push(xml::insert_at(insert_position(&tracks, index), &tr.repeat(count)));
+        } else {
+            for (row, attr) in cells.iter().zip(blanks) {
+                edits.push(xml::insert_at(insert_position(row, index), &blank(&attr).repeat(count)));
+            }
+        }
+    } else {
+        edits.extend(tracks[index..index + count].iter().map(|t| xml::remove_element(&t.range())));
+        if !rows {
+            for row in cells {
+                edits.extend(row[index..index + count].iter().map(|tc| xml::remove_element(&tc.range())));
+            }
+        }
+    }
+    xml::apply_checked(bytes, edits)
+}
+
+fn insert_position(elements: &[El], index: usize) -> usize {
+    elements.get(index).map_or_else(|| elements.last().unwrap().range().end, |e| e.range().start)
+}
+
 fn table_edit(bytes: &[u8], tbl: El, edit: &OfficeEdit) -> DltResult<Vec<u8>> {
     let cells = grid(tbl)?;
     let (r, c) = match edit {
         OfficeEdit::TableText { row, column, .. }
         | OfficeEdit::Merge { row, column, .. }
-        | OfficeEdit::Split { row, column } => (*row as usize, *column as usize),
-        _ => return Err(unsupported("expected a table edit")),
+        | OfficeEdit::Split { row, column, .. } => (*row as usize, *column as usize),
+        _ => return table_grid_edit(bytes, tbl, &cells, edit),
     };
     let tc = *cells.get(r).and_then(|row| row.get(c)).ok_or_else(|| unsupported("cell is outside table"))?;
     if covered(tc) {
@@ -435,6 +569,107 @@ fn edit_one(state: &SlideState, pkg: &mut Package, id: &str, edit: &OfficeEdit) 
         Err(unsupported("unsupported native slide edit"))
     }
 }
+fn group_target(op: &Operation) -> Option<(&str, &str)> {
+    let id = match op {
+        Operation::SetGeometry { node_id, .. } | Operation::SetNodeTransform { node_id, .. }
+        | Operation::RemoveNode { node_id } => node_id,
+        _ => return None,
+    };
+    let (page, _) = id.rsplit_once(":group:")?;
+    Some((page, id))
+}
+
+pub(super) fn is_native(op: &Operation) -> bool {
+    matches!(op, Operation::EditOfficeObject { .. })
+        || matches!(op, Operation::AddNode { parent_id: None, node, .. } if node.ext.table.is_some())
+        || group_target(op).is_some()
+}
+
+// A new slide has no source part yet. Materialize just that page alongside the existing sources,
+// keeping pending model edits (and caller IDs) separate from the native package.
+fn ensure_part(state: &SlideState, pkg: &mut Package, page: &str, map: &mut PageMap, ctx: &EngineContext<'_>) -> DltResult<()> {
+    if map.origin == designllm_pptx::ORIGIN_SOURCE {
+        return Ok(());
+    }
+    let mut base = designllm_pptx::open_deck(pkg, &|bytes, mime| ctx.assets.put(bytes, mime))?;
+    let mut target = state.pages.iter().find(|p| p.id == page).ok_or_else(|| invalid("slide no longer exists"))?.clone();
+    let mut nodes = vec![];
+    for node in target.nodes {
+        let shape = shape_map(&state.mappings, &node.id)?;
+        if shape.origin == designllm_pptx::ORIGIN_SOURCE {
+            base.mappings.insert(node.id.clone(), state.mappings[&node.id].clone());
+            nodes.push(node);
+        }
+    }
+    target.nodes = nodes;
+    base.pages.push(target);
+    base.mappings.insert(page.into(), designllm_pptx::model::to_value(map)?);
+    *pkg = designllm_pptx::write_deck_reporting(pkg, &base.pages, &base.mappings, &state.page_layouts, ctx.assets)?.0;
+    map.origin = designllm_pptx::ORIGIN_SOURCE.into();
+    map.copy_of = None;
+    Ok(())
+}
+
+fn add_table(state: &mut SlideState, pkg: &mut Package, page: &str, node: &Node, ctx: &EngineContext<'_>) -> DltResult<String> {
+    if node.id.is_empty() || ids_in_use(&state.pages).contains(&node.id)
+        || list(state, pkg)?.iter().any(|obj| obj.name == node.id || obj.id == node.id)
+    {
+        return Err(invalid("table ID must be nonempty and unique"));
+    }
+    if !state.pages.iter().any(|p| p.id == page) {
+        return Err(invalid("slide no longer exists"));
+    }
+    let mut map = page_map(&state.mappings, page)?;
+    ensure_part(state, pkg, page, &mut map, ctx)?;
+    let num = map.max_shape_id.max(1).checked_add(1).ok_or_else(|| invalid("no free shape ID"))?;
+    let updated = designllm_pptx::writer::insert_table(pkg.part(&map.part)?, num, node)?;
+    pkg.set_part(&map.part, updated)?;
+    map.max_shape_id = num;
+    state.mappings.insert(page.into(), designllm_pptx::model::to_value(&map)?);
+    let id = format!("{page}:{num}");
+    let table = node.ext.table.as_ref().unwrap();
+    for (r, row) in table.rows.iter().enumerate() {
+        for (c, key) in row.cell_ids.iter().enumerate() {
+            if let Some(span) = table.cell_spans.get(key) {
+                edit_one(state, pkg, &id, &OfficeEdit::Merge {
+                    row: r as u32, column: c as u32, row_span: span.row_span, column_span: span.column_span,
+                })?;
+            }
+        }
+    }
+    Ok(id)
+}
+
+fn refresh_groups(state: &mut SlideState, reopened: &designllm_pptx::OpenedDeck, pages: BTreeSet<Id>) -> DltResult<()> {
+    for page_id in pages {
+        let mut map = page_map(&state.mappings, &page_id)?;
+        let fresh = page_map(&reopened.mappings, &page_id)?;
+        let page = state.pages.iter_mut().find(|p| p.id == page_id).ok_or_else(|| invalid("slide no longer exists"))?;
+        let source = reopened.pages.iter().find(|p| p.id == page_id).ok_or_else(|| invalid("missing group slide"))?;
+        // Removing the penultimate member promotes the survivor to a regular slide shape.
+        let prefix = format!("{page_id}:group:");
+        let members: BTreeMap<_, _> = map.display.iter().filter(|d| d.node.id.starts_with(&prefix))
+            .map(|d| (d.map.cnvpr_id, &d.after)).collect();
+        for node in &source.nodes {
+            let shape = shape_map(&reopened.mappings, &node.id)?;
+            let Some(after) = members.get(&shape.cnvpr_id) else { continue };
+            if state.mappings.contains_key(&node.id) {
+                return Err(invalid("the ungrouped shape's ID is already in use"));
+            }
+            let at = page.nodes.iter().position(|n| Some(&n.id) == after.as_ref()).map_or(0, |i| i + 1);
+            state.mappings.insert(node.id.clone(), reopened.mappings[&node.id].clone());
+            page.nodes.insert(at, node.clone());
+            state.opaque.extend(reopened.opaque.iter().filter(|r| r.part == map.part && r.anchor.starts_with(&shape.anchor)).cloned());
+        }
+        map.display = fresh.display;
+        let group = |r: &OpaqueRegion| r.part == map.part && r.anchor.contains("/p:grpSp#");
+        state.opaque.retain(|r| !group(r));
+        state.opaque.extend(reopened.opaque.iter().filter(|r| group(r)).cloned());
+        state.mappings.insert(page_id, designllm_pptx::model::to_value(&map)?);
+    }
+    Ok(())
+}
+
 pub(super) fn prepare(
     artifact: &Artifact,
     mut state: SlideState,
@@ -444,15 +679,52 @@ pub(super) fn prepare(
 ) -> DltResult<PreparedChange> {
     let mut ids = BTreeSet::new();
     let mut diagnostics = vec![];
-    for group in ops.chunk_by(|a, b| {
-        matches!(a, Operation::EditOfficeObject { .. }) == matches!(b, Operation::EditOfficeObject { .. })
-    }) {
-        if matches!(group[0], Operation::EditOfficeObject { .. }) {
+    let mut added = BTreeMap::new();
+    let mut latest = None;
+    for group in ops.chunk_by(|a, b| is_native(a) == is_native(b)) {
+        if is_native(&group[0]) {
+            latest = None;
+            let mut group_pages = BTreeSet::new();
             for op in group {
-                if let Operation::EditOfficeObject { object_id, edit } = op {
-                    edit_one(&state, &mut pkg, object_id, edit)?;
-                    ids.insert(object_id.clone());
+                match op {
+                    Operation::AddNode { page_id, node, .. } => {
+                        let id = add_table(&mut state, &mut pkg, page_id, node, ctx)?;
+                        added.insert(node.id.clone(), id.clone());
+                        ids.insert(id);
+                    }
+                    Operation::EditOfficeObject { object_id, edit } => {
+                        edit.refuse_document_options()?;
+                        let id = added.get(object_id).unwrap_or(object_id);
+                        edit_one(&state, &mut pkg, id, edit)?;
+                        ids.insert(id.clone());
+                    }
+                    _ => {
+                        let (page, id) = group_target(op).unwrap();
+                        if find_node(&state.pages, id).is_some() {
+                            let (next, changed, notes) = ops::apply_all(state, std::slice::from_ref(op), &pkg, ctx)?;
+                            state = next;
+                            ids.extend(changed);
+                            diagnostics.extend(notes);
+                            continue;
+                        }
+                        let map = page_map(&state.mappings, page)?;
+                        let item = map.display.iter().find(|d| d.node.id == id).ok_or_else(|| invalid("unknown group or member"))?;
+                        if map.origin != designllm_pptx::ORIGIN_SOURCE || state.pages.iter().any(|p| {
+                            state.mappings.get(&p.id).and_then(|m| m["copy_of"].as_str()) == Some(map.part.as_str())
+                        }) {
+                            return Err(unsupported("save and reopen the duplicated slide before editing its groups"));
+                        }
+                        let updated = designllm_pptx::writer::edit_group(pkg.part(&map.part)?, item.map.cnvpr_id, op)?;
+                        pkg.set_part(&map.part, updated)?;
+                        group_pages.insert(page.to_owned());
+                        ids.insert(id.to_owned());
+                    }
                 }
+            }
+            if !group_pages.is_empty() {
+                let reopened = designllm_pptx::open_deck(&pkg, &|bytes, mime| ctx.assets.put(bytes, mime))?;
+                refresh_groups(&mut state, &reopened, group_pages)?;
+                latest = Some(reopened);
             }
         } else {
             let (next, changed, notes) = ops::apply_all(state, group, &pkg, ctx)?;
@@ -461,18 +733,29 @@ pub(super) fn prepare(
             diagnostics.extend(notes);
         }
     }
-    let reopened = designllm_pptx::open_deck(&pkg, &|bytes, mime| ctx.assets.put(bytes, mime))?;
+    let reopened = match latest {
+        Some(reopened) => reopened,
+        None => designllm_pptx::open_deck(&pkg, &|bytes, mime| ctx.assets.put(bytes, mime))?,
+    };
     let hashes: BTreeMap<_, _> = reopened.opaque.iter().map(|r| ((&r.part, &r.anchor), &r.sha256)).collect();
     for r in &mut state.opaque {
         if let Some(h) = hashes.get(&(&r.part, &r.anchor)) {
             r.sha256 = (*h).clone();
         }
     }
+    if !added.is_empty() {
+        let parts = state.pages.iter().map(|p| page_map(&state.mappings, &p.id).map(|m| m.part)).collect::<DltResult<BTreeSet<_>>>()?;
+        let existing: BTreeSet<_> = state.opaque.iter().map(|r| (r.part.clone(), r.anchor.clone())).collect();
+        state.opaque.extend(reopened.opaque.into_iter().filter(|r| {
+            r.anchor.contains("graphicFrame") && !existing.contains(&(r.part.clone(), r.anchor.clone()))
+                && parts.contains(&r.part)
+        }));
+    }
     state.manifest = reopened.manifest;
     guard::check_pages(&state.pages)?;
     let mut next = with_state(artifact, &state);
     let native = next.native.as_mut().ok_or_else(|| unsupported("missing native presentation"))?;
-    native.asset = ctx.assets.put(&pkg.encode()?, designllm_pptx::ns::PPTX_MIME)?;
+    native.asset = ctx.assets.put(&pkg.encode()?, designllm_pptx::presentation_mime(&pkg)?)?;
     native.preservation.parts = state.manifest.parts;
     Ok(PreparedChange { artifact: next, changed_ids: ids.into_iter().collect(), diagnostics })
 }

@@ -430,7 +430,7 @@ mod workbook_edit_target_tests {
     #[test]
     fn only_the_edits_that_move_cells_take_the_whole_workbook() {
         let moving = [
-            sheet_edit(OfficeEdit::InsertRows { row: 0, count: 1 }),
+            sheet_edit(OfficeEdit::InsertRows { row: 0, count: 1, above: false }),
             sheet_edit(OfficeEdit::DeleteRows { row: 0, count: 1 }),
             sheet_edit(OfficeEdit::InsertColumns { column: 0, count: 1 }),
             sheet_edit(OfficeEdit::DeleteColumns { column: 0, count: 1 }),

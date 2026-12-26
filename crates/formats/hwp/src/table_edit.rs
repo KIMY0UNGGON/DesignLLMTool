@@ -2,9 +2,10 @@ use super::*;
 use inspect::{RecNode, Record};
 use rhwp::model::{control::Control, table::Table};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Cursor, Write},
 };
+use table_grid::Source;
 use unicode_segmentation::UnicodeSegmentation;
 
 fn bad(msg: impl Into<String>) -> DltError {
@@ -64,6 +65,9 @@ pub(super) fn end(node: &RecNode) -> usize {
 
 /// The records of section stream `path` of `file`.
 pub(super) fn section<'a>(file: &'a inspect::Hwp5, path: &str) -> DltResult<&'a [Record]> {
+    if path.starts_with("/BodyText/") && file.records.contains_key(&path.replacen("/BodyText/", "/ViewText/", 1)) {
+        return Err(bad("A direct record edit cannot address the flattened copy of a tracked section"));
+    }
     file.records.get(path).map(Vec::as_slice).ok_or_else(|| bad(format!("missing section {path}")))
 }
 pub(super) struct CellRecords<'a> {
@@ -141,10 +145,8 @@ pub(super) fn apply(
     }
     if let OfficeEdit::TableText { row, column, text } = edit {
         let t = table(&session.core, s, p, c)?;
-        let ci = t
-            .cells
-            .iter()
-            .position(|v| u32::from(v.row) == *row && u32::from(v.col) == *column)
+        let ci = table_structure::grid_of(t)?
+            .original_at(*row as usize, *column as usize)
             .ok_or_else(|| bad("unknown cell"))?;
         let cell = &t.cells[ci];
         let lines: Vec<_> = text.split('\n').collect();
@@ -178,7 +180,7 @@ pub(super) fn apply(
     }
     let (row, col, merge) = match edit {
         OfficeEdit::Merge { row, column, row_span, column_span } => (*row, *column, Some((*row_span, *column_span))),
-        OfficeEdit::Split { row, column } => (*row, *column, None),
+        OfficeEdit::Split { row, column, .. } => (*row, *column, None),
         _ => return Err(DltError::unsupported("expected HWP table edit")),
     };
     let cv = |n: u32| u16::try_from(n).map_err(|_| bad("table coordinate out of bounds"));
@@ -188,6 +190,56 @@ pub(super) fn apply(
     };
     let source = engine.encode_native(a, ctx)?.bytes;
     finish(engine, a, id, ids, (s, p, c), merge_cells(source, (s, p, c), (cv(row)?, cv(col)?), merge)?, ctx)
+}
+
+/// Sets the vertical alignment of the text of table cells: of a cell, or of every cell of a table. Bits 21 and 22 of the attributes in
+/// the list header of a cell hold it; nothing else of the file changes.
+pub(super) fn align(engine: &HwpEngine, a: &Artifact, node_ids: &[Id], align: VerticalAlign, ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
+    let code: u32 = match align {
+        VerticalAlign::Top => 0,
+        VerticalAlign::Middle => 1,
+        VerticalAlign::Bottom => 2,
+    };
+    let (mut next, mut changed, mut diagnostics) = (a.clone(), BTreeSet::new(), Vec::new());
+    for id in node_ids {
+        let session = engine.session(&next, ctx)?;
+        let place = session.ids.loc(id).map(|loc| (loc.kind, loc.path.clone()));
+        let (loc, only) = match place {
+            Some((project::LocKind::Table, path)) if path.len() == 3 => ((path[0], path[1], path[2]), None),
+            Some((project::LocKind::Cell, path)) if path.len() == 4 => ((path[0], path[1], path[2]), Some(path[3])),
+            _ => return Err(DltError::unsupported(format!("vertical_align is for the cells of a top-level table in HWP, and {id} is none"))),
+        };
+        let (s, p, c) = loc;
+        if session.state.read_only.is_some() || session.state.protected_paragraphs.contains(&format!("{s}.{p}")) {
+            return Err(DltError::unsupported("protected HWP table"));
+        }
+        let table_id = session.ids.id_at(project::LocKind::Table, &[s, p, c]).cloned().ok_or_else(|| bad("missing table ID"))?;
+        let source = engine.encode_native(&next, ctx)?.bytes;
+        let original = inspect::open(&source).map_err(bad)?;
+        let core = edit::open_core(&source)?;
+        let cells = &table(&core, s, p, c)?.cells;
+        let path = format!("/BodyText/Section{s}");
+        let records = section(&original, &path)?;
+        let tree = inspect::build_tree(records).map_err(bad)?;
+        let (_, headers) = groups(records, control(records, &tree, p, c)?)?;
+        let mut result = records.to_vec();
+        for (_, cell) in cells.iter().enumerate().filter(|(i, _)| only.is_none_or(|only| only == *i)) {
+            let header = headers.get(&(cell.row, cell.col)).ok_or_else(|| bad("missing original cell"))?;
+            let bytes = &mut result[header.header.index].payload[2..6];
+            let attributes = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            bytes.copy_from_slice(&(attributes & !(3 << 21) | code << 21).to_le_bytes());
+        }
+        let cell_ids = (0..cells.len()).map(|i| (i, i)).collect();
+        let para_ids = cells.iter().enumerate().flat_map(|(i, cell)| (0..cell.paragraphs.len()).map(move |j| ((i, j), (i, j)))).collect();
+        let bytes = commit_section(source, &path, records, &result, original.header.compressed(), &core)?;
+        let core = edit::open_core(&bytes)?;
+        let done = finish(engine, &next, &table_id, session.ids, loc, Rewrite { bytes, core, original, cell_ids, para_ids }, ctx)?;
+        next = done.artifact;
+        changed.extend(done.changed_ids);
+        changed.insert(id.clone());
+        diagnostics.extend(done.diagnostics);
+    }
+    Ok(PreparedChange { artifact: next, changed_ids: changed.into_iter().collect(), diagnostics })
 }
 
 /// A table edit written into the file: the bytes with the rewritten section stream, the edited model, the original
@@ -201,31 +253,43 @@ pub(super) struct Rewrite {
     pub(super) para_ids: BTreeMap<(usize, usize), (usize, usize)>,
 }
 
-/// Merges the `merge` = (rows, columns) cells from (`r`, `k`), or splits the merged cell at (`r`, `k`) when `merge` is
+/// Merges the area `merge` = (rows, columns) from (`r`, `k`) by Hangul's rule (`table_grid`), or splits the merged cell at (`r`, `k`) when `merge` is
 /// `None`, in the table at `loc` of the HWP file `source`. Only the table control is written back: cells keep their
-/// original records, with rhwp's addresses, spans and sizes.
+/// original records, with the new addresses, spans and sizes.
 pub(super) fn merge_cells(source: Vec<u8>, (s, p, c): (usize, usize, usize), (r, k): (u16, u16), merge: Option<(u16, u16)>) -> DltResult<Rewrite> {
     let original = inspect::open(&source).map_err(bad)?;
     let mut core = edit::open_core(&source)?;
     let old = table(&core, s, p, c)?.clone();
-    let anchor =
-        old.cells.iter().position(|v| (v.row, v.col) == (r, k)).ok_or_else(|| bad("select the top-left cell"))?;
-    let (h, w) = merge.unwrap_or((old.cells[anchor].row_span, old.cells[anchor].col_span));
-    let er = r.checked_add(h).filter(|&end| h > 0 && end <= old.row_count).ok_or_else(|| bad("invalid merge rows"))?;
-    let ec =
-        k.checked_add(w).filter(|&end| w > 0 && end <= old.col_count).ok_or_else(|| bad("invalid merge columns"))?;
-    if u32::from(h) * u32::from(w) > 65_536 {
-        return Err(DltError::unsupported("table edit exceeds 65,536 cells"));
-    }
-    if h == 1 && w == 1 {
-        return Err(bad("select a merged cell or a rectangle of at least two cells"));
-    }
-    if merge.is_some() {
-        core.merge_table_cells_native(s, p, c, r, k, er - 1, ec - 1)
-    } else {
-        core.split_table_cell_native(s, p, c, r, k)
-    }
-    .map_err(|e| bad(e.to_string()))?;
+    let old_index: BTreeMap<_, _> = old.cells.iter().enumerate().map(|(i, v)| ((v.row, v.col), i)).collect();
+    // The merge, and for each cell of the new table the cell it was.
+    let (merged, sources) = match merge {
+        Some((h, w)) => {
+            let mut grid = table_structure::grid_of(&old)?;
+            let merged = grid.merge((r.into(), k.into()), (h.into(), w.into())).map_err(DltError::unsupported)?;
+            if !old.zones.is_empty() && (grid.row_heights.len(), grid.column_widths.len()) != (old.row_count.into(), old.col_count.into()) {
+                return Err(DltError::unsupported("the merge removes a line of a table with cell zones"));
+            }
+            // rhwp moves the paragraphs into the merged cell; the grid gives the cells.
+            let at = |v: usize| u16::try_from(v).map_err(|_| bad("table coordinate out of bounds"));
+            let ((r0, c0), (rows, columns)) = (merged.at, merged.lines);
+            let first = (at(r0)?, at(c0)?);
+            core.merge_table_cells_native(s, p, c, first.0, first.1, at(r0 + rows - 1)?, at(c0 + columns - 1)?).map_err(|e| bad(e.to_string()))?;
+            let cell = table(&core, s, p, c)?.cells.iter().find(|v| (v.row, v.col) == first).ok_or_else(|| bad("the merged cell is missing"))?;
+            let paragraphs = cell.paragraphs.clone();
+            table_structure::lay_out(&mut core, (s, p, c), &old, &grid, Some((merged.anchor, paragraphs)))?;
+            let sources = grid.cells.iter().map(|cell| match cell.source { Source::Kept(i) => Some(i), Source::Copied(_) => None }).collect();
+            (Some(merged), sources)
+        }
+        None => {
+            let anchor = old_index.get(&(r, k)).ok_or_else(|| bad("select the top-left cell"))?;
+            if old.cells[*anchor].row_span == 1 && old.cells[*anchor].col_span == 1 {
+                return Err(bad("select a merged cell or a rectangle of at least two cells"));
+            }
+            core.split_table_cell_native(s, p, c, r, k).map_err(|e| bad(e.to_string()))?;
+            let sources: Vec<Option<usize>> = table(&core, s, p, c)?.cells.iter().map(|v| old_index.get(&(v.row, v.col)).copied()).collect();
+            (None, sources)
+        }
+    };
     let new = table(&core, s, p, c)?;
     let serialized = rhwp::serializer::serialize_hwp_with_report(core.document()).map_err(|e| bad(e.to_string()))?;
     let generated = inspect::open(&serialized.into_bytes()).map_err(bad)?;
@@ -239,33 +303,30 @@ pub(super) fn merge_cells(source: Vec<u8>, (s, p, c): (usize, usize, usize), (r,
     let (otab, olds) = groups(sr, oc)?;
     let (ntab, news) = groups(dst, nc)?;
     let mut result = sr[..otab + 1].to_vec();
-    // Keep unknown table properties and zone descriptions. Only the per-row physical cell counts change.
-    let lengths = 18..18 + 2 * usize::from(old.row_count);
-    let counts = dst[ntab].payload.get(lengths.clone()).ok_or_else(|| bad("invalid table row counts"))?;
-    result[otab].payload.get_mut(lengths).ok_or_else(|| bad("short original table record"))?.copy_from_slice(counts);
-    let old_index: BTreeMap<_, _> = old.cells.iter().enumerate().map(|(i, v)| ((v.row, v.col), i)).collect();
+    // Keep unknown table properties and zone descriptions. Only the numbers of rows and columns and the per-row physical
+    // cell counts change.
+    let counts = dst[ntab].payload.get(18..18 + 2 * usize::from(new.row_count)).ok_or_else(|| bad("invalid table row counts"))?;
+    let record = &mut result[otab].payload;
+    if record.len() < 18 + 2 * usize::from(old.row_count) {
+        return Err(bad("short original table record"));
+    }
+    record[4..8].copy_from_slice(&dst[ntab].payload[4..8]);
+    record.splice(18..18 + 2 * usize::from(old.row_count), counts.iter().copied());
     let mut cell_ids = BTreeMap::new();
     let mut para_ids = BTreeMap::new();
     for (ni, cell) in new.cells.iter().enumerate() {
         let pos = (cell.row, cell.col);
         let generated = news.get(&pos).ok_or_else(|| bad("missing generated cell"))?;
-        let previous = olds.get(&pos);
+        let source = sources.get(ni).copied().flatten();
+        let previous = source.and_then(|i| olds.get(&(old.cells[i].row, old.cells[i].col)));
         result.push(cell_header(sr, dst, previous, generated)?);
-        let mut owners = vec![];
-        if let Some(i) = old_index.get(&pos) {
-            cell_ids.insert(*i, ni);
-            owners.push(*i);
+        let mut owners: Vec<usize> = source.into_iter().collect();
+        if let Some(i) = source {
+            cell_ids.insert(i, ni);
         }
-        if merge.is_some() && pos == (r, k) {
-            for (i, v) in old.cells.iter().enumerate() {
-                if i != anchor
-                    && (r..er).contains(&v.row)
-                    && (k..ec).contains(&v.col)
-                    && !matches!(v.paragraphs.as_slice(),[p] if p.text.is_empty()&&p.controls.is_empty())
-                {
-                    owners.push(i);
-                }
-            }
+        if let Some(merged) = merged.as_ref().filter(|merged| source == Some(merged.anchor)) {
+            let filled = |i: &usize| !matches!(old.cells[*i].paragraphs.as_slice(), [p] if p.text.is_empty() && p.controls.is_empty());
+            owners.extend(merged.covered.iter().copied().filter(filled));
         }
         let mut source_paras = Vec::new();
         for oi in owners {
@@ -385,6 +446,10 @@ pub(super) fn finish(engine: &HwpEngine, a: &Artifact, id: &str, mut ids: IdMap,
         false
     });
     ids.rebuild();
+    finish_records(engine, a, vec![id.into()], ids, (bytes, &core, &original), ctx)
+}
+
+pub(super) fn finish_records(engine: &HwpEngine, a: &Artifact, mut targets: Vec<Id>, ids: IdMap, (bytes, core, original): (Vec<u8>, &Core, &inspect::Hwp5), ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
     let mut cfb = cfb::CompoundFile::open(Cursor::new(bytes))?;
     let projection = project::project(core.document(), Some(&ids), false, Assets::Store(ctx.assets))?;
     if cfb.is_stream("/PrvText") {
@@ -393,7 +458,7 @@ pub(super) fn finish(engine: &HwpEngine, a: &Artifact, id: &str, mut ids: IdMap,
     }
     let mut diagnostics = Vec::new();
     if cfb.is_stream("/PrvImage") {
-        if let Some(image) = engine.preview_image(&projection.document, &original, ctx, &mut diagnostics)? {
+        if let Some(image) = engine.preview_image(&projection.document, original, ctx, &mut diagnostics)? {
             cfb.create_stream("/PrvImage")?.write_all(&image)?;
         } else {
             cfb.remove_stream("/PrvImage")?;
@@ -409,7 +474,7 @@ pub(super) fn finish(engine: &HwpEngine, a: &Artifact, id: &str, mut ids: IdMap,
     next.body = ArtifactBody::Flow(projection.document);
     next.native.as_mut().ok_or_else(|| bad("the rebuilt HWP artifact has no native source"))?.mappings = projection.ids.to_mappings();
     let mut changed = changed_between(flow(a)?, flow(&next)?);
-    changed.push(id.into());
+    changed.append(&mut targets);
     changed.sort();
     changed.dedup();
     Ok(PreparedChange { artifact: next, changed_ids: changed, diagnostics })

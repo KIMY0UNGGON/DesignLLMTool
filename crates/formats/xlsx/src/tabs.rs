@@ -133,7 +133,8 @@ fn reference_end(formula: &str, start: usize) -> usize {
 }
 
 // Scan formula tokens so string literals and external workbook references are preserved.
-fn rewrite_formula(formula: &str, old: &str, new: Option<&str>, sheets: &[(String, bool)]) -> String {
+fn rewrite_formula(formula: &str, old: &str, new: Option<&str>, sheets: &[(String, bool)], moved_to: Option<usize>) -> (String, bool) {
+    let mut deleted_from_span = false;
     let mut out = String::new();
     let mut i = 0;
     while i < formula.len() {
@@ -175,11 +176,27 @@ fn rewrite_formula(formula: &str, old: &str, new: Option<&str>, sheets: &[(Strin
             }
             if formula[end..].starts_with('!') && names.len() <= 2 && !names.iter().any(|n| n.contains(['[', ']'])) {
                 let matches: Vec<_> = names.iter().map(|n| n.to_lowercase() == old.to_lowercase()).collect();
+                let position = |name: &str| sheets.iter().position(|s| s.0.to_lowercase() == name.to_lowercase());
+                if new.is_none() && moved_to.is_none() && names.len() == 2 {
+                    if let (Some(a), Some(b), Some(i)) = (position(&names[0]), position(&names[1]), position(old)) {
+                        deleted_from_span |= (a.min(b)..=a.max(b)).contains(&i);
+                    }
+                }
                 if new.is_none() && matches.iter().any(|m| *m) {
-                    if names.len() == 1 {
+                    if names.len() == 1 && moved_to.is_none() {
                         out.push_str("#REF!"); i = reference_end(formula, end + 1); continue;
                     }
-                    let position = |name: &str| sheets.iter().position(|s| s.0.to_lowercase() == name.to_lowercase());
+                    if let Some(to) = moved_to {
+                        // Crossing the opposite endpoint drops the moved sheet from this span only.
+                        let other_end = usize::from(matches[0]);
+                        let crossed = names.len() == 2 && position(&names[1 - other_end]).zip(position(&names[other_end]))
+                            .is_some_and(|(from, other)| (from < other && to >= other) || (from > other && to <= other));
+                        if !crossed {
+                            out.push_str(&formula[i..=end]);
+                            i = end + 1;
+                            continue;
+                        }
+                    }
                     if let (Some(a), Some(b)) = (position(&names[0]), position(&names[1])) {
                         if a == b { out.push_str("#REF!"); i = reference_end(formula, end + 1); continue; }
                         if a.abs_diff(b) == 1 {
@@ -207,9 +224,25 @@ fn rewrite_formula(formula: &str, old: &str, new: Option<&str>, sheets: &[(Strin
             i = end;
         } else { out.push(ch); i += ch.len_utf8(); }
     }
-    out
+    (out, deleted_from_span)
 }
-fn rewrite_references(pkg: &mut Package, old: &str, new: Option<&str>) -> DltResult<()> {
+
+// Excel keeps a single placeholder for a deleted value series. Category and scatter X caches disappear.
+fn deleted_chart_cache(formula: Node, edits: &mut Vec<Splice>) {
+    let Some(reference) = formula.parent_element() else { return };
+    let role = reference.parent_element().map(|n| n.tag_name().name());
+    for cache in reference.children().filter(|n| matches!(n.tag_name().name(), "numCache" | "strCache" | "multiLvlStrCache")) {
+        const CHART: &str = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+        let replacement = match (role, cache.tag_name().name()) {
+            (Some("val" | "yVal"), "numCache") => format!(r#"<numCache xmlns="{CHART}"><formatCode>General</formatCode><ptCount val="1"/><pt idx="0"><v>1</v></pt></numCache>"#),
+            (Some("tx"), "strCache") => format!(r#"<strCache xmlns="{CHART}"><ptCount val="1"/><pt idx="0"><v>#REF!</v></pt></strCache>"#),
+            _ => String::new(),
+        };
+        edits.push(xml::replace_element(&cache.range(), &replacement));
+    }
+}
+
+fn rewrite_references(pkg: &mut Package, old: &str, new: Option<&str>, moved_to: Option<usize>, ambiguous: bool) -> DltResult<()> {
     let sheets = book_sheets(pkg)?;
     let mut paths = sheet::parts(pkg)?;
     paths.push(BOOK.into());
@@ -221,8 +254,20 @@ fn rewrite_references(pkg: &mut Package, old: &str, new: Option<&str>) -> DltRes
         let mut edits = Vec::new();
         for n in doc.descendants().filter(|n| matches!(n.tag_name().name(), "f" | "formula" | "formula1" | "formula2") || n.has_tag_name((NS, "definedName"))) {
             if let Some(text) = n.text() {
-                let updated = rewrite_formula(text, old, new, &sheets);
-                if updated != text { edits.push(xml::set_text(bytes, &n.range(), &updated)?); }
+                let (updated, lost_sheet) = rewrite_formula(text, old, new, &sheets, moved_to);
+                if lost_sheet && n.has_tag_name((NS, "f")) {
+                    // A deleted interior sheet changes the value even when neither endpoint changed.
+                    if let Some(value) = n.parent_element().and_then(|cell| sheet::child(cell, "v")) {
+                        edits.push(xml::remove_element(&value.range()));
+                    }
+                }
+                if updated != text {
+                    if ambiguous { return Err(DltError::unsupported("adjacent worksheet swap changes a 3-D reference; specify the sheet being moved")); }
+                    edits.push(xml::set_text(bytes, &n.range(), &updated)?);
+                    if path.starts_with("xl/charts/") && new.is_none() && moved_to.is_none() && updated.contains("#REF!") {
+                        deleted_chart_cache(n, &mut edits);
+                    }
+                }
             }
         }
         if let Some(new) = new {
@@ -239,7 +284,7 @@ pub(super) fn rename(pkg: &mut Package, id: &str, name: &str) -> DltResult<()> {
     let sheets = book_sheets(pkg)?;
     let i = index(id, sheets.len())?;
     validate_name(name, &sheets, Some(i))?;
-    rewrite_references(pkg, &sheets[i].0, Some(name))?;
+    rewrite_references(pkg, &sheets[i].0, Some(name), None, false)?;
     let bytes = pkg.part(BOOK)?;
     let doc = sheet::document(bytes)?;
     let tab = sheet::child(doc.root_element(), "sheets")
@@ -266,11 +311,30 @@ pub(super) fn insert(pkg: &mut Package, at: usize, name: &str) -> DltResult<()> 
     apply_order(pkg, &order)
 }
 
-pub(super) fn reorder(pkg: &mut Package, ids: &[String]) -> DltResult<()> {
+pub(super) fn reorder(pkg: &mut Package, ids: &[String], moved_sheet: Option<usize>) -> DltResult<()> {
     let sheets = book_sheets(pkg)?;
     let order: Vec<_> = ids.iter().map(|id| index(id, sheets.len())).collect::<DltResult<_>>()?;
     if order.len() != sheets.len() || order.iter().copied().collect::<BTreeSet<_>>().len() != sheets.len() {
         return Err(invalid("page_ids must list each worksheet exactly once"));
+    }
+    // ReorderPages supplies only the final permutation. An adjacent swap has two possible movers.
+    let mut changed = order.iter().enumerate().filter_map(|(i, &old)| (old != i).then_some(i));
+    if let (Some(first), Some(last)) = (changed.next(), changed.next_back()) {
+        if last == first + 1 {
+            // Either mover crosses exactly the same pair of endpoints. Without direction, only a no-op rewrite is safe.
+            let from = moved_sheet.unwrap_or(first);
+            let to = if from == first { last } else { first };
+            rewrite_references(pkg, &sheets[from].0, None, Some(to), moved_sheet.is_none())?;
+        } else {
+            let moved = if order[first] == last && order[first + 1..=last].iter().copied().eq(first..last) {
+                Some((last, first))
+            } else if order[last] == first && order[first..last].iter().copied().eq(first + 1..=last) {
+                Some((first, last))
+            } else { None };
+            if let Some((from, to)) = moved {
+                rewrite_references(pkg, &sheets[from].0, None, Some(to), false)?;
+            }
+        }
     }
     apply_order(pkg, &order)
 }
@@ -291,7 +355,7 @@ pub(super) fn remove(pkg: &mut Package, id: &str) -> DltResult<()> {
         .nth(i)
         .ok_or_else(|| invalid("unknown worksheet"))?;
     let rel_id = tab.attribute((REL, "id")).ok_or_else(|| invalid("missing sheet relationship"))?.to_string();
-    rewrite_references(pkg, &sheets[i].0, None)?;
+    rewrite_references(pkg, &sheets[i].0, None, None, false)?;
     let order: Vec<_> = (0..sheets.len()).filter(|n| *n != i).collect();
     apply_order(pkg, &order)?;
     let rel_path = opc::rels_part_for(BOOK);
@@ -441,9 +505,9 @@ mod tests {
     fn rewrites_quoted_and_three_dimensional_references_without_touching_external_or_strings() {
         let sheets = [("Start".into(), true), ("Data".into(), true), ("End".into(), true)];
         let source = "SUM(Start:Data!A1,'Data:End'!B2,Data!C3,\"Data!A1\",'[book.xlsx]Data'!D4,[book.xlsx]Data!E5)";
-        let renamed = rewrite_formula(source, "Data", Some("Q1 sales"), &sheets);
+        let renamed = rewrite_formula(source, "Data", Some("Q1 sales"), &sheets, None).0;
         assert_eq!(renamed, "SUM('Start:Q1 sales'!A1,'Q1 sales:End'!B2,'Q1 sales'!C3,\"Data!A1\",'[book.xlsx]Data'!D4,[book.xlsx]Data!E5)");
-        let removed = rewrite_formula(source, "Data", None, &sheets);
+        let removed = rewrite_formula(source, "Data", None, &sheets, None).0;
         assert_eq!(removed, "SUM(Start!A1,End!B2,#REF!,\"Data!A1\",'[book.xlsx]Data'!D4,[book.xlsx]Data!E5)");
         assert_eq!(quoted("A1"), "'A1'");
         assert_eq!(quoted("R1C1"), "'R1C1'");
@@ -455,10 +519,10 @@ mod tests {
     #[test]
     fn sheet_span_rename_quotes_cell_like_names_and_preserves_cell_ranges() {
         let sheets = [("First".into(), true), ("S3".into(), true)];
-        assert_eq!(rewrite_formula("SUM('First:S3'!A1)", "First", Some("S1"), &sheets), "SUM('S1:S3'!A1)");
+        assert_eq!(rewrite_formula("SUM('First:S3'!A1)", "First", Some("S1"), &sheets, None).0, "SUM('S1:S3'!A1)");
         let sheets = [("S1".into(), true), ("S3".into(), true)];
-        assert_eq!(rewrite_formula("SUM(S1:'S3'!A1)", "S1", None, &sheets), "SUM(S1:'S3'!A1)");
-        assert_eq!(rewrite_formula("SUM(S1:'S3'!A1)", "S3", None, &sheets), "SUM(S1:#REF!)");
+        assert_eq!(rewrite_formula("SUM(S1:'S3'!A1)", "S1", None, &sheets, None).0, "SUM(S1:'S3'!A1)");
+        assert_eq!(rewrite_formula("SUM(S1:'S3'!A1)", "S3", None, &sheets, None).0, "SUM(S1:#REF!)");
     }
 
     #[test]
@@ -474,7 +538,25 @@ mod tests {
             ("SUM(Keep:Gone!A1)", "SUM(Keep!A1)"),
             ("SUM(Gone:Gone!A1)", "SUM(#REF!)"),
         ] {
-            assert_eq!(rewrite_formula(input, "Gone", None, &sheets), expected);
+            assert_eq!(rewrite_formula(input, "Gone", None, &sheets, None).0, expected);
         }
     }
+
+    #[test]
+    fn deleting_a_chart_source_clears_categories_and_scatter_x_but_preserves_unrelated_caches() {
+        let mut pkg = Package::open(&blank().unwrap()).unwrap();
+        insert(&mut pkg, 1, "Lost").unwrap();
+        let part = "xl/charts/chart1.xml";
+        pkg.set_part(part, br#"<chart xmlns="http://schemas.openxmlformats.org/drawingml/2006/chart">
+            <cat><strRef><f>Lost!$A$1</f><strCache><pt idx="0"><v>old</v></pt></strCache></strRef></cat>
+            <xVal><numRef><f>Lost!B1</f><numCache><pt idx="0"><v>25</v></pt></numCache></numRef></xVal>
+            <yVal><numRef><f>Sheet1!C1</f><numCache><pt idx="0"><v>17</v></pt></numCache></numRef></yVal>
+            </chart>"#.to_vec()).unwrap();
+        remove(&mut pkg, "2").unwrap();
+        let xml = std::str::from_utf8(pkg.part(part).unwrap()).unwrap();
+        assert_eq!(xml.matches("<f>#REF!</f>").count(), 2);
+        assert!(!xml.contains("strCache") && !xml.contains(">25<"));
+        assert!(xml.contains("Sheet1!C1") && xml.contains(">17<"));
+    }
+
 }

@@ -13,6 +13,7 @@ pub enum Token {
     Color(i32),              // [Red] or [Color 23]
     Condition(Compare, f64), // [<=100] (Comparator, number)
     Currency(char),          // [$€] ($ currency symbol)
+    Fraction(String),        // /?? or /16 after a numerator
     Literal(char), // €, $, (, ), /, :, +, -, ^, ', {, }, <, =, !, ~, > and space or escaped \X
     Spacer(char),  // *X
     Ghost(char),   // _X
@@ -50,7 +51,10 @@ pub enum Token {
     ElapsedHourPadded,   // [hh]
     ElapsedMinutePadded, // [mm]
     ElapsedSecondPadded, // [ss]
-    AMPM,                // AM/PM (or A/P)
+    AMPM,
+    ShortAmPm,
+    KoreanDay(bool),
+    Locale(String),
     ILLEGAL,
     EOF,
 }
@@ -58,6 +62,7 @@ pub enum Token {
 #[derive(PartialEq, Eq, Debug)]
 pub enum Compare {
     Equal,
+    NotEqual,
     LessThan,
     GreaterThan,
     LessOrEqualThan,
@@ -70,7 +75,8 @@ impl Token {
     }
 
     pub fn is_date(&self) -> bool {
-        self == &Token::Day
+        matches!(self, Token::KoreanDay(_))
+            || self == &Token::Day
             || self == &Token::DayPadded
             || self == &Token::DayNameShort
             || self == &Token::DayName
@@ -204,6 +210,9 @@ impl Lexer {
                 if let Some('=') = self.peek_char() {
                     self.read_next_char();
                     cmp = Compare::LessOrEqualThan;
+                } else if self.peek_char() == Some('>') {
+                    self.read_next_char();
+                    cmp = Compare::NotEqual;
                 } else {
                     cmp = Compare::LessThan;
                 }
@@ -237,6 +246,30 @@ impl Lexer {
             return Some((cmp, value));
         }
         None
+    }
+
+    fn currency_or_locale(&mut self) -> Token {
+        let start = self.position;
+        while let Some(c) = self.read_next_char() {
+            if c == ']' {
+                let tag: String = self.chars[start..self.position - 1].iter().collect();
+                if let Some(locale) = tag.strip_prefix('-') {
+                    return Token::Locale(locale.to_owned());
+                }
+                // The workbook adapter can quote or escape the symbol inside the tag.
+                let symbol = tag.split('-').next().unwrap_or_default();
+                let symbol = symbol.strip_prefix('\\').or_else(|| {
+                    symbol.strip_prefix('"')?.strip_suffix('"')
+                }).unwrap_or(symbol);
+                let mut chars = symbol.chars();
+                return match (chars.next(), chars.next()) {
+                    (Some(ch), None) => Token::Currency(ch),
+                    (Some(_), _) => Token::Text(symbol.to_owned()),
+                    _ => Token::ILLEGAL,
+                };
+            }
+        }
+        Token::ILLEGAL
     }
 
     // Consume elapsed time like [h], [hh], [m], [mm], [s], [ss]
@@ -330,7 +363,18 @@ impl Lexer {
         let ch = self.read_next_char();
         match ch {
             Some(x) => match x {
-                '$' | '€' | '(' | ')' | '/' | ':' | '+' | '-' | '^' | '\'' | '{' | '}' | '<'
+                '/' if matches!(self.peek_char(), Some('#' | '?' | '0'..='9')) => {
+                    let start = self.position;
+                    let fixed = matches!(self.peek_char(), Some('1'..='9'));
+                    while let Some(c) = self.peek_char() {
+                        if !(if fixed { c.is_ascii_digit() } else { matches!(c, '#' | '?' | '0') }) {
+                            break;
+                        }
+                        self.position += 1;
+                    }
+                    Token::Fraction(self.chars[start..self.position].iter().collect())
+                }
+                '$' | '€' | '₩' | '(' | ')' | '/' | ':' | '+' | '-' | '^' | '\'' | '{' | '}' | '<'
                 | '=' | '!' | '~' | '>' | ' ' => Token::Literal(x),
                 '?' => Token::QuestionMark,
                 ';' => Token::Separator,
@@ -351,32 +395,8 @@ impl Lexer {
                                 Token::ILLEGAL
                             }
                         } else if c == '$' {
-                            // currency: [$<symbol>] or [$<symbol>-<locale>]
-                            // IronCalc ignores the currency/locale modifiers for now
-                            // They are of two types:
-                            //  * BCP-47 locale tag (like [$€-fr-FR])
-                            //  * hex LCID (old format)
-                            //      Like [$$-409] (=1033 for en-US) or
-                            //           [$$-40C] (=1036 for fr-FR)
                             self.read_next_char();
-                            if let Some(currency) = self.read_next_char() {
-                                // ignore the locale part for now, just check if it ends with ']'
-                                if Some('-') == self.peek_char() {
-                                    self.read_next_char();
-
-                                    while let Some(c) = self.peek_char() {
-                                        if c == ']' {
-                                            break;
-                                        }
-                                        self.read_next_char();
-                                    }
-                                }
-                                if self.read_next_char() == Some(']') {
-                                    return Token::Currency(currency);
-                                }
-                            }
-                            self.set_error("Failed to parse currency");
-                            Token::ILLEGAL
+                            self.currency_or_locale()
                         } else {
                             // try bracketed (elapsed) time
                             if let Some(token) = self.consume_elapsed_time() {
@@ -426,7 +446,8 @@ impl Lexer {
                         Token::ILLEGAL
                     }
                 }
-                'E' => {
+                'e' | 'E' if !matches!(self.peek_char(), Some('+' | '-')) => Token::Year,
+                'e' | 'E' => {
                     if let Some(s) = self.read_next_char() {
                         if s == '+' {
                             Token::Scientific
@@ -531,6 +552,25 @@ impl Lexer {
                         Token::ILLEGAL
                     }
                 }
+                '년' | '월' | '일' | '시' | '분' | '초' => Token::Literal(x),
+                'A' | 'a' if self.peek_char() == Some('/') => {
+                    self.read_next_char();
+                    match self.read_next_char() {
+                        Some('p' | 'P') => Token::ShortAmPm,
+                        _ => Token::ILLEGAL,
+                    }
+                }
+                'a' | 'A' if matches!(self.peek_char(), Some('a' | 'A')) => {
+                    let mut n = 1;
+                    while matches!(self.peek_char(), Some('a' | 'A')) {
+                        self.read_next_char();
+                        n += 1;
+                    }
+                    match n {
+                        3 | 4 => Token::KoreanDay(n == 4),
+                        _ => Token::ILLEGAL,
+                    }
+                }
                 'A' | 'a' => {
                     if let Some('M') | Some('m') = self.peek_char() {
                         self.read_next_char();
@@ -561,7 +601,7 @@ impl Lexer {
                 'g' | 'G' => {
                     for c in "eneral".chars() {
                         let cc = self.read_next_char();
-                        if Some(c) != cc {
+                        if cc.is_none_or(|ch| !ch.eq_ignore_ascii_case(&c)) {
                             self.set_error(&format!("Unexpected character: {x}"));
                             return Token::ILLEGAL;
                         }

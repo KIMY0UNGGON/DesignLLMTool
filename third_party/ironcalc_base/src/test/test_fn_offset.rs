@@ -51,3 +51,13 @@ fn fn_rows_of_at_offset() {
 
     assert_eq!(model._get_text("D2"), *"1");
 }
+
+#[test]
+fn offset_propagates_dimension_errors_before_reference_bounds() {
+    let mut model = new_empty_model();
+    model._set("A1", "=OFFSET(XFD1,1,1,#DIV/0!)");
+    model._set("A2", "=OFFSET(A1,-1,0,#N/A)");
+    model.evaluate();
+    assert_eq!(model._get_text("A1"), "#DIV/0!");
+    assert_eq!(model._get_text("A2"), "#N/A");
+}

@@ -152,6 +152,9 @@ pub(super) fn diagnostic_words(code: &str) -> Option<Words> {
         "WEB_NAME_CLASH" => Refusal("디자인 시스템이 바꿀 수 없는 프로젝트 파일과 이름이 같습니다. 이름을 바꾸거나 먼저 지워 주세요"),
         "WEB_HTML_UNSUPPORTED" => Refusal("이 HTML 구조는 지원하지 않아 처리하지 않았습니다"),
         "WEB_INLINE_UNSAFE" => Refusal("닫는 태그가 들어 있는 파일은 HTML 안에 포함할 수 없습니다"),
+        "WEB_INLINE_ASSET" => Refusal("참조한 로컬 자원 파일을 한 HTML 파일에 포함할 수 없습니다. ZIP으로 내보내세요"),
+        "WEB_INLINE_CSP" => Refusal("페이지의 보안 정책이 인라인 스크립트나 스타일을 막아 한 HTML 파일로 내보낼 수 없습니다. ZIP으로 내보내세요"),
+        "WEB_INLINE_ORDER" => Refusal("스크립트 실행 순서를 한 HTML 파일에서 유지할 수 없습니다. ZIP으로 내보내세요"),
         "WEB_BINARY_RESOURCE" => Refusal("웹 소스 프로젝트는 이진 파일을 지원하지 않습니다"),
         "WEB_FORMAT" => Refusal("지원하지 않는 웹 소스 형식입니다. ZIP 폴더, HTML 파일, DesignLLM 프로젝트만 열 수 있습니다"),
         "WEB_ENCODING" => Refusal("HTML 입력은 UTF-8이어야 합니다"),
@@ -220,6 +223,7 @@ pub(super) fn diagnostic_words(code: &str) -> Option<Words> {
         "WEB_MISSING_RESOURCE" => Warning("참조한 로컬 자원 파일이 없습니다. 결과를 확인해 주세요."),
         "WEB_HTML_UNSCANNED" => Warning("시작 HTML의 자원 참조를 검사하지 못했습니다. 결과를 확인해 주세요."),
         "WEB_INLINED" => Warning("로컬 파일을 HTML 안에 포함했습니다."),
+        "WEB_INLINE_IMPORT" => Warning("모듈이 다른 파일을 상대 경로로 불러와 한 HTML 파일로는 실행되지 않습니다. ZIP으로 내보내세요."),
         "WEB_NO_SCENE" => Warning("웹 소스 프로젝트는 장면이 아니라 보드에서 확인합니다."),
         "WEB_DESIGN_SYSTEM_ID" => Warning("디자인 시스템 연결에 작업물이 지정되어 있지 않습니다."),
         "WEB_DESIGN_SYSTEM_SELF" => Warning("디자인 시스템 연결이 이 작업물 자신을 가리킵니다."),
@@ -455,7 +459,8 @@ mod tests {
             "WEB_ATTR_FORBIDDEN", "WEB_URL_SCHEME", "WEB_STYLE_SYNTAX", "WEB_ATTR_NO_VALUE",
             "WEB_TOKEN_ID", "WEB_TOKEN_FONT", "WEB_ENTRY_MISSING", "WEB_ENTRY_PATH", "WEB_ENTRY_TYPE", "WEB_NO_ENTRY",
             "WEB_HEAD_AMBIGUOUS", "WEB_HEAD_MISSING", "WEB_LINK_PRESENT", "WEB_LINK_COUNT", "WEB_TOKEN_DRIFT",
-            "WEB_GENERATED_MISSING", "WEB_NAME_CLASH", "WEB_HTML_UNSUPPORTED", "WEB_INLINE_UNSAFE", "WEB_BINARY_RESOURCE",
+            "WEB_GENERATED_MISSING", "WEB_NAME_CLASH", "WEB_HTML_UNSUPPORTED", "WEB_INLINE_UNSAFE",
+            "WEB_INLINE_ASSET", "WEB_INLINE_CSP", "WEB_INLINE_ORDER", "WEB_BINARY_RESOURCE",
             "WEB_FORMAT", "WEB_ENCODING", "WEB_BOM", "WEB_DIRECT_FORMATTING", "WEB_PATH", "WEB_TOO_MANY_FILES",
             "WEB_HASH_STALE", "WEB_FILE_TOO_LARGE", "WEB_TOTAL_TOO_LARGE", "WEB_NO_CHANGE", "WEB_PROPERTY",
             "WEB_MAPPING_NOT_FOUND", "WEB_MAPPING_AMBIGUOUS", "WEB_MAPPING_KEY", "WEB_ATTR_MISSING", "WEB_MAP_VOID",
@@ -464,7 +469,7 @@ mod tests {
             "WEB_STRUCTURE", "WEB_NO_SIBLING",
         ];
         const INFORMATIONAL: &[&str] = &[
-            "WEB_EXTERNAL_RESOURCE", "WEB_MISSING_RESOURCE", "WEB_HTML_UNSCANNED", "WEB_INLINED", "WEB_NO_SCENE",
+            "WEB_EXTERNAL_RESOURCE", "WEB_MISSING_RESOURCE", "WEB_HTML_UNSCANNED", "WEB_INLINED", "WEB_INLINE_IMPORT", "WEB_NO_SCENE",
             "WEB_DESIGN_SYSTEM_ID", "WEB_DESIGN_SYSTEM_SELF", "WEB_DESIGN_SYSTEM_PUBLISHER",
         ];
         const GENERIC: &str = "일부 요소를 완전히 표현하지 못했습니다. 결과를 확인해 주세요.";

@@ -58,6 +58,7 @@ enum Valign {
 
 /// Where the rows and columns of a tile sit on the page, in points with the scale applied.
 pub struct TileBox {
+    repeat_cols: usize,
     /// (column, left, right), ascending by column.
     cols: Vec<(u32, f64, f64)>,
     /// (row, top, bottom), ascending by row.
@@ -80,7 +81,7 @@ impl TileBox {
             rows.push((r, y, y + h));
             y += h;
         }
-        TileBox { cols, rows }
+        TileBox { cols, rows, repeat_cols: tile.repeat_cols }
     }
 
     fn col(&self, c: u32) -> Option<(f64, f64)> {
@@ -123,7 +124,7 @@ pub struct Painter<'g, 's> {
     pub gridlines: bool,
     /// Left edge of every column in points at the scale: `left[c]` is the sheet x of column `c`.
     left: Vec<f64>,
-    /// Left-aligned text that runs past the inner edge of its own cell, by (row, column).
+    /// Text that runs past the inner edge of its own cell, by (row, column).
     spills: HashMap<(u32, u32), Spill>,
     /// Vertical gridlines that overflowing text covers, by (row, column): the gridline on the right of that column. Excel does
     /// not print them under the text.
@@ -134,15 +135,9 @@ pub struct Painter<'g, 's> {
 /// cuts it at the edges of each printed page, so the text continues on the next page of its row (X5-E, H05).
 #[derive(Debug, Clone, Copy)]
 struct Spill {
-    /// Column of the text's cell.
-    col: u32,
-    /// Last column the text reaches (its own column when it does not leave the cell).
+    first: u32,
     last: u32,
-    /// Sheet x where the text starts: the cell's left edge plus its inset (the indent is added when the text is placed).
     start: f64,
-    /// Sheet x where the text is cut: the right edge of the last blank cell it reaches, or the left edge of the cell that stops it.
-    right: f64,
-    /// Sheet x where the text ends: its start, indent and width.
     end: f64,
 }
 
@@ -182,10 +177,8 @@ impl<'g, 's> Painter<'g, 's> {
     fn covered_gridlines(&self) -> HashSet<(u32, u32)> {
         let mut out = HashSet::new();
         for (&(r, _), s) in &self.spills {
-            for k in s.col..=s.last {
-                if self.left.get(k as usize + 1).is_some_and(|&edge| edge < s.end) {
-                    out.insert((r, k));
-                }
+            for k in s.first..s.last {
+                out.insert((r, k));
             }
         }
         out
@@ -194,7 +187,7 @@ impl<'g, 's> Painter<'g, 's> {
 
 impl Painter<'_, '_> {
     /// Paints one tile. `turned` receives the node transforms of rotated text (page EMU bounds, clockwise rotation).
-    pub fn paint(&self, tb: &TileBox, out: &mut Vec<Primitive>, turned: &mut Vec<NodeTransform>) -> DltResult<()> {
+    pub fn paint(&self, tb: &TileBox, out: &mut Vec<Primitive>, turned: &mut Vec<NodeTransform>, clips: &mut Vec<designllm_contracts::NodeClip>) -> DltResult<()> {
         self.fills(tb, out);
         if self.gridlines {
             self.grid_lines(tb, out);
@@ -202,6 +195,18 @@ impl Painter<'_, '_> {
         self.borders(tb, out);
         self.texts(tb, out, turned)?;
         self.continuations(tb, out)?;
+        if let (Some(first), Some(last)) = (tb.cols.get(tb.repeat_cols), tb.cols.last()) {
+            for (&(r, c), s) in &self.spills {
+                if s.first > last.0 || s.last < first.0 { continue; }
+                let Some((t, b)) = tb.row(r) else { continue };
+                let left = self.to_page(tb, self.left[s.first as usize]).max(first.1);
+                let right = self.to_page(tb, self.left[s.last as usize + 1]).min(last.2);
+                if self.to_page(tb, s.start) < left || self.to_page(tb, s.end) > right {
+                    clips.push(designllm_contracts::NodeClip { node_id: self.node(r, c, "text"), rect: rect_emu((left, t, right, b)) });
+                }
+            }
+            clips.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        }
         if self.gridlines {
             self.frame(tb, out);
         }
@@ -228,25 +233,23 @@ impl Painter<'_, '_> {
 
     /// Page x of a sheet x, in the frame of the tile.
     fn to_page(&self, tb: &TileBox, sheet_x: f64) -> f64 {
-        let (first, origin, _) = tb.cols[0];
+        let (first, origin, _) = tb.cols[tb.repeat_cols];
         origin + sheet_x - self.left[first as usize]
     }
 
-    /// The overflowing texts of the print rows: left-aligned, unwrapped, unrotated and unmerged text wider than the inner width of
-    /// its cell. Each runs over the blank cells to its right until it is covered or a filled cell stops it.
+    /// Place the complete run once, then walk in either direction until a non-empty neighbour or a print edge.
     fn measure_spills(&self) -> HashMap<(u32, u32), Spill> {
         let grid = self.grid;
         let print = grid.print;
-        let last_col = grid.col_pt.len() as u32 - 1;
         let mut out = HashMap::new();
         for (&(r, c), cell) in &grid.cells {
-            if !(print.r0..=print.r1).contains(&r) || !(print.c0..=print.c1).contains(&c) || cell.display.is_empty() {
+            if !(print.r0..=print.r1).contains(&r) || !(print.c0..=print.c1).contains(&c) || hidden_by_format(cell) || grid.col_pt[c as usize] == 0.0 {
                 continue;
             }
             let numeric = is_numeric(cell);
             if numeric
                 || cell.wrap
-                || halign(cell, numeric) != Halign::Left
+                || matches!(cell.value_kind.as_deref(), Some("boolean" | "error"))
                 || rotation_degrees(cell.text_rotation).is_some()
                 || grid.merge_at(r, c).is_some()
                 || grid.is_covered(r, c)
@@ -259,32 +262,32 @@ impl Painter<'_, '_> {
             let indent = f64::from(cell.indent) * INDENT_PT * self.scale;
             let Ok(shaped) = shape(self.renderer, &cell.display, &style) else { continue };
             let width = shaped.size.width as f64 / EMU_PT;
-            let start = self.left[c as usize] + inset;
-            let end = start + indent + width;
-            if end <= self.left[c as usize + 1] - inset {
-                continue;
+            let align = halign(cell, false);
+            let left = self.left[c as usize] + inset + if align == Halign::Left { indent } else { 0.0 };
+            let right = self.left[c as usize + 1] - inset - if align == Halign::Right { indent } else { 0.0 };
+            if width <= right - left { continue; }
+            let start = place(align, left, right, width) + if align == Halign::Center {
+                placement::CENTRE_SHIFT_PX * placement::DEVICE_PT * self.scale
+            } else { 0.0 };
+            let end = start + width;
+            let (mut first, mut last) = (c, c);
+            while first > print.c0 && start < self.left[first as usize] && grid.is_blank(r, first - 1) {
+                first -= 1;
             }
-            let mut right = self.left[c as usize + 1];
-            let mut last = c;
-            let mut col = c + 1;
-            while end > right && col <= last_col && grid.is_blank(r, col) {
-                right = self.left[col as usize + 1];
-                last = col;
-                col += 1;
+            while last < print.c1 && end > self.left[last as usize + 1] && grid.is_blank(r, last + 1) {
+                last += 1;
             }
-            out.insert((r, c), Spill { col: c, last, start, right, end });
+            out.insert((r, c), Spill { first, last, start, end });
         }
         out
     }
 
-    /// Overflowing text that starts in a column left of the tile and reaches into it, drawn at its sheet position. The part outside
-    /// the tile is cut by `masks`.
     fn continuations(&self, tb: &TileBox, out: &mut Vec<Primitive>) -> DltResult<()> {
-        let Some(&(first, _, _)) = tb.cols.first() else { return Ok(()) };
+        let (Some(&(first, _, _)), Some(&(last, _, _))) = (tb.cols.get(tb.repeat_cols), tb.cols.last()) else { return Ok(()) };
         let mut found: Vec<(u32, u32)> = self
             .spills
             .iter()
-            .filter(|(&(r, _), s)| s.col < first && s.last >= first && tb.row(r).is_some())
+            .filter(|(&(r, c), s)| tb.col(c).is_none() && s.first <= last && s.last >= first && tb.row(r).is_some())
             .map(|(&key, _)| key)
             .collect();
         found.sort_unstable();
@@ -320,9 +323,10 @@ impl Painter<'_, '_> {
                 if self.grid.is_covered(r, c) {
                     continue;
                 }
-                let Some(cell) = self.grid.cell(r, c) else { continue };
+                let cell = self.grid.cell(r, c);
                 let over = self.grid.cf.get(&(r, c));
-                let own = cell.fill.as_deref().filter(|f| !f.is_empty()).or(self.grid.tables.at(r, c).fill);
+                if cell.is_none() && over.is_none() { continue; }
+                let own = cell.and_then(|cell| cell.fill.as_deref().filter(|f| !f.is_empty()).or(self.grid.tables.at(r, c).fill));
                 let Some((l, t, right, b)) = self.area(tb, r, c) else { continue };
                 if let Some(fill) = over.and_then(|o| o.fill.as_deref().or(o.scale_fill.as_deref())).or(own) {
                     out.push(rect_shape(self.node(r, c, "fill"), (l, t, right, b), fill));
@@ -348,7 +352,7 @@ impl Painter<'_, '_> {
             if let Primitive::Shape { style, .. } = &mut prim {
                 if bar.gradient {
                     style.gradient = Some(Gradient {
-                        angle_millideg: 90_000,
+                        angle_millideg: if self.grid.cf[&(r, c)].bar_reversed { 270_000 } else { 90_000 },
                         stops: vec![
                             GradientStop { pos_milli: 0, color: bar.color.clone() },
                             GradientStop { pos_milli: 1000, color: tint_towards_white(&bar.color, 0.86) },
@@ -361,7 +365,17 @@ impl Painter<'_, '_> {
         }
         if let Some((position, color)) = &bar.axis {
             let x = l + k + available * position.clamp(0.0, 1.0);
-            out.push(line_shape(self.node(r, c, "databar-axis"), (x, t + k), (x, b - 1.8 * k), k, color, None));
+            // Excel PDF dashes share a page origin and continue up to the lower grid band.
+            let (step, dash) = (3.84 * k, 2.76 * k);
+            let start = (t / step).floor() * step;
+            for i in 0..(((b - start) / step).ceil() as usize).min(512) {
+                let y = start + i as f64 * step;
+                let lo = y.max(t + GRID_ORIGIN_PT * k);
+                let hi = (y + dash).min(b + 0.36 * k);
+                if lo < hi {
+                    out.push(line_shape(self.node(r, c, "databar-axis"), (x, lo), (x, hi), k, color, None));
+                }
+            }
         }
     }
 
@@ -471,7 +485,7 @@ impl Painter<'_, '_> {
                     continue;
                 }
                 let Some(cell) = self.grid.cell(r, c) else { continue };
-                if cell.display.is_empty() {
+                if hidden_by_format(cell) {
                     continue;
                 }
                 // An icon or data bar with "show value" off hides the cell's value.
@@ -507,28 +521,6 @@ impl Painter<'_, '_> {
             strikethrough: match over.and_then(|o| o.strikethrough) { Some(v) => v.then_some(true), None => cell.strikethrough.then_some(true) },
             ..Style::default()
         }
-    }
-
-    fn spill_right(&self, tb: &TileBox, r: u32, c: u32, edge: f64) -> f64 {
-        let mut right = edge;
-        for &(c2, _, r2) in tb.cols.iter().filter(|e| e.0 > c) {
-            if !self.grid.is_blank(r, c2) {
-                break;
-            }
-            right = r2;
-        }
-        right
-    }
-
-    fn spill_left(&self, tb: &TileBox, r: u32, c: u32, edge: f64) -> f64 {
-        let mut left = edge;
-        for &(c2, l2, _) in tb.cols.iter().rev().filter(|e| e.0 < c) {
-            if !self.grid.is_blank(r, c2) {
-                break;
-            }
-            left = l2;
-        }
-        left
     }
 
     fn text_in_cell(&self, tb: &TileBox, r: u32, c: u32, cell: &WorkbookCell, out: &mut Vec<Primitive>, turned: &mut Vec<NodeTransform>) -> DltResult<()> {
@@ -623,50 +615,34 @@ impl Painter<'_, '_> {
             return Ok(());
         }
 
-        // A numeric cell never spills. Left-aligned text runs over the blank cells it reaches on the sheet (`measure_spills`); the
-        // page edge cuts it. Right-aligned and centred text spills into blank neighbours of the same tile.
-        let spill = self.spills.get(&(r, c)).copied().filter(|_| !merged && !numeric && allow_spill && halign == Halign::Left);
-        let (mut lo, mut hi) = if let Some(s) = spill {
-            (self.to_page(tb, s.start), self.to_page(tb, s.right))
-        } else if merged || numeric || !allow_spill {
-            (l + pad_x, rr - pad_x)
-        } else {
-            let left_edge = self.spill_left(tb, r, c, l);
-            match halign {
-                Halign::Left => (l + pad_x, rr - pad_x),
-                Halign::Right => (left_edge + pad_x, rr - pad_x),
-                Halign::Center => {
-                    let right_edge = self.spill_right(tb, r, c, rr);
-                    let e = (right_edge - rr).min(l - left_edge);
-                    (l - e + pad_x, rr + e - pad_x)
-                }
-            }
-        };
-        lo += indent_l;
-        hi -= indent_r;
+        let (lo, hi) = (l + pad_x + indent_l, rr - pad_x - indent_r);
         let avail = emu((hi - lo).max(0.0));
-        let (shown, shaped) = if numeric {
-            let full = shape(self.renderer, text, &style)?;
-            if full.size.width <= avail {
-                (text.to_string(), full)
-            } else {
-                // Excel fills a number that does not fit with number signs.
-                let mark = shape(self.renderer, "#", &style)?.size.width.max(1);
-                let count = (avail / mark).max(1) as usize;
-                let hashes = "#".repeat(count);
-                let shaped = shape(self.renderer, &hashes, &style)?;
-                (hashes, shaped)
-            }
+        let spill = self.spills.get(&(r, c)).filter(|_| !merged && allow_spill && !tb.cols[..tb.repeat_cols].iter().any(|col| col.0 == c));
+        let (shown, shaped, x) = if let Some(s) = spill {
+            let x = self.to_page(tb, s.start);
+            let first = &tb.cols[tb.repeat_cols];
+            let last = tb.cols.last().unwrap();
+            let left = self.to_page(tb, self.left[s.first as usize]).max(first.1);
+            let right = self.to_page(tb, self.left[s.last as usize + 1]).min(last.2);
+            let cut_left = emu((left - x).max(0.0));
+            let cut_right = emu((right - x).min(s.end - s.start).max(0.0));
+            let (shown, shaped, offset) = visible_run(self.renderer, text, &style, cut_left, cut_right,
+                s.first < first.0, s.last > last.0)?;
+            (shown, shaped, x + offset as f64 / EMU_PT)
         } else {
-            fit_prefix(self.renderer, text, &style, avail)?
+            let (shown, shaped) = if numeric {
+                fit_number(self.renderer, cell, &style, avail)?
+            } else {
+                fit_prefix(self.renderer, text, &style, avail)?
+            };
+            let width = shaped.size.width as f64 / EMU_PT;
+            let x = place(halign, lo, hi, width) + if halign == Halign::Center { centre_shift } else { 0.0 };
+            (shown, shaped, x)
         };
-        if shown.is_empty() {
-            return Ok(());
-        }
+        if shown.is_empty() { return Ok(()); }
         let w = shaped.size.width as f64 / EMU_PT;
         let h = shaped.size.height as f64 / EMU_PT;
         let base = shaped.baseline as f64 / EMU_PT;
-        let x = place(halign, lo, hi, w) + if halign == Halign::Center { centre_shift } else { 0.0 };
         let baseline = match valign {
             Valign::Top => t + face.top_baseline_pt(),
             Valign::Middle => t + face.centre_offset_pt(b - t),
@@ -868,6 +844,87 @@ pub(crate) fn shape(renderer: &dyn RenderProvider, text: &str, style: &Style) ->
     Ok(shaped)
 }
 
+/// Formatted display is authoritative. Also protect older snapshots that retained raw text for empty sections.
+pub(crate) fn hidden_by_format(cell: &WorkbookCell) -> bool {
+    if cell.display.is_empty() { return true; }
+    let code = &cell.number_format;
+    if !code.contains(';') || cell.value_kind.as_deref() == Some("error") { return false; }
+    let mut quoted = false;
+    let mut chars = code.char_indices();
+    let mut boundaries = [0; 3];
+    let mut n = 0;
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '[' if !quoted => {
+                if code[at + 1..].starts_with(['<', '>', '=']) { return false; }
+                for (_, inner) in chars.by_ref() {
+                    if inner == ']' { break; }
+                }
+            }
+            '\\' | '_' | '*' if !quoted => { chars.next(); }
+            ';' if !quoted && n < 3 => { boundaries[n] = at; n += 1; }
+            _ => {}
+        }
+    }
+    let section = match cell.numeric_value {
+        Some(v) if v < 0.0 && n >= 1 => 1,
+        Some(0.0) if n >= 2 => 2,
+        Some(_) => 0,
+        None if n == 3 => 3,
+        None => return false,
+    };
+    let from = if section == 0 { 0 } else { boundaries[section - 1] + 1 };
+    let to = if section == n { code.len() } else { boundaries[section] };
+    matches!(&code[from..to], "" | "\"\"")
+}
+
+/// Keep intersecting glyphs at a page break. At an occupied neighbour, round the cut to the nearest glyph edge.
+fn visible_run(renderer: &dyn RenderProvider, text: &str, style: &Style, left: i64, right: i64, prev: bool, next: bool) -> DltResult<(String, ShapedText, i64)> {
+    let full = shape(renderer, text, style)?;
+    if left == 0 && right >= full.size.width { return Ok((text.to_owned(), full, 0)); }
+    let mut edges: Vec<usize> = text.grapheme_indices(true).map(|(i, _)| i).collect();
+    edges.push(text.len());
+    let len = edges.len() - 1;
+    let at = |i: usize| {
+        if i == len { return full.size.width; }
+        full.glyphs.get(full.glyphs.partition_point(|g| (g.grapheme_start as usize) < i))
+            .map_or_else(|| full.size.width * i as i64 / len.max(1) as i64, |g| g.position.x)
+    };
+    let first = (0..len).find(|&i| if prev { at(i + 1) > left } else { at(i) >= left }).unwrap_or(len);
+    let last = (first..len).find(|&i| {
+        if next {
+            at(i) >= right
+        } else if full.glyphs.is_empty() {
+            // Without glyph positions only include complete advances.
+            at(i + 1) > right
+        } else {
+            (at(i) + at(i + 1)) / 2 > right
+        }
+    }).unwrap_or(len);
+    let shown = &text[edges[first]..edges[last]];
+    Ok((shown.to_owned(), shape(renderer, shown, style)?, at(first)))
+}
+
+fn fit_number(renderer: &dyn RenderProvider, cell: &WorkbookCell, style: &Style, width: i64) -> DltResult<(String, ShapedText)> {
+    let full = shape(renderer, &cell.display, style)?;
+    if full.size.width <= width { return Ok((cell.display.clone(), full)); }
+    if let Some(value) = cell.numeric_value.filter(|v| v.is_finite() && (cell.number_format.is_empty() || cell.number_format.eq_ignore_ascii_case("general"))) {
+        for digits in (0..=14).rev() {
+            let sci = format!("{value:.digits$E}");
+            let Some((mantissa, exp)) = sci.split_once('E') else { continue };
+            let mantissa = if digits == 0 { mantissa } else { mantissa.trim_end_matches('0').trim_end_matches('.') };
+            let candidate = format!("{mantissa}E{:+03}", exp.parse::<i32>().unwrap_or_default());
+            let shaped = shape(renderer, &candidate, style)?;
+            if shaped.size.width <= width { return Ok((candidate, shaped)); }
+        }
+    }
+    let mark = shape(renderer, "#", style)?.size.width.max(1);
+    let hashes = "#".repeat((width / mark).clamp(1, 32767) as usize);
+    let shaped = shape(renderer, &hashes, style)?;
+    Ok((hashes, shaped))
+}
+
 /// The longest run of leading graphemes of `text` whose shaped width is at most `max` EMU, with its shaping.
 pub fn fit_prefix(renderer: &dyn RenderProvider, text: &str, style: &Style, max: i64) -> DltResult<(String, ShapedText)> {
     let full = shape(renderer, text, style)?;
@@ -893,7 +950,7 @@ pub fn fit_prefix(renderer: &dyn RenderProvider, text: &str, style: &Style, max:
 
 /// Word wrap of `text` to `max` EMU, filling each line greedily (Excel 16). Explicit line breaks are kept. A line takes text up
 /// to the last break opportunity that still fits. Breaks come after a space, and between two Hangul syllables: ko-KR text
-/// splits as `있었습니` and `다.`, and `진` and `행될`. A run with no fitting opportunity breaks after its first grapheme.
+/// splits as `있었습니` and `다.`, and `진` and `행될`. A long word takes as many whole graphemes as fit.
 /// Wrapping stops after `max_lines` lines (the ones a cell shows), so a long text in a short cell is not wrapped to its end.
 pub fn wrap_lines(renderer: &dyn RenderProvider, text: &str, style: &Style, max: i64, max_lines: usize) -> DltResult<Vec<String>> {
     let mut lines = Vec::new();
@@ -921,7 +978,14 @@ pub fn wrap_lines(renderer: &dyn RenderProvider, text: &str, style: &Style, max:
                     break;
                 }
             }
-            let end = end.unwrap_or_else(|| start + paragraph[start..].graphemes(true).next().map_or(1, str::len));
+            let end = match end {
+                Some(at) => at,
+                None => {
+                    let rest = &paragraph[start..];
+                    let (prefix, _) = fit_prefix(renderer, rest, style, max)?;
+                    start + prefix.len().max(rest.graphemes(true).next().map_or(1, str::len))
+                }
+            };
             lines.push(paragraph[start..end].trim_end().to_string());
             start = end;
             while paragraph[start..].starts_with(' ') {

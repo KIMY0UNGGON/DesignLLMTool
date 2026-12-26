@@ -77,6 +77,9 @@ impl DesktopApp {
     }
 
     pub(super) fn design_theme_section(&mut self, ui: &mut Ui, palette: &theme::Palette, first: &mut bool) {
+        if self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Canvas | ArtifactKind::Slides | ArtifactKind::WebCode)) {
+            self.design_assistance(ui);
+        }
         if !self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Canvas | ArtifactKind::Slides)) { return; }
         section_head(ui, palette, first, "디자인 테마", None);
         let mut refresh = false;
@@ -195,4 +198,142 @@ mod tests {
         let result = mcp.call("design_themes_search", json!({"query": "calm", "limit": 20}));
         assert_eq!(result["entries"][0]["id"], "persisted");
     }
+}
+
+fn waiver_args(artifact: &str, issue: &designllm_contracts::Diagnostic, why: &str) -> Option<Value> {
+    let reason = why.trim();
+    if issue.blocking || issue.code == designllm_bridge::review_gate::REVIEW_USER_ONLY || issue.code == "UNUSED_WAIVER"
+        || crate::strings::lint_label(&issue.code).is_none() || !reason.chars().any(char::is_alphanumeric) {
+        return None;
+    }
+    Some(json!({"action":"add","artifact_id":artifact,"rule_code":issue.code,"target_id":issue.node_id.as_ref()?,"reason":reason}))
+}
+
+// The waiver registry and its cross-process lock belong to the workspace MCP bridge, not the host RPC.
+fn record_waiver(workspace: &std::path::Path, args: Value) -> std::io::Result<bool> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(designllm_runtimes::job::CREATE_NO_WINDOW);
+    }
+    let mut child = command.args(["--mcp", "--background", "--workspace"]).arg(workspace)
+        .env("DESIGNLLM_NO_UPDATE_CHECK", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut pipe = child.stdin.take().expect("piped input");
+    for request in [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"Desktop","version":env!("CARGO_PKG_VERSION")}}}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"design_quality_waive","arguments":args}}),
+    ] {
+        writeln!(pipe, "{request}")?;
+    }
+    drop(pipe);
+    let out = child.wait_with_output()?;
+    Ok(out.status.success() && String::from_utf8_lossy(&out.stdout).lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|reply| reply["id"] == 2 && reply["result"]["isError"] != true && reply["result"]["structuredContent"]["action"] == "add"))
+}
+
+impl DesktopApp {
+    fn design_assistance(&mut self, ui: &mut Ui) {
+        use designllm_bridge::{directions::DesignMode, palette::{Request, Scheme}};
+        let Some(active) = self.active.as_ref() else { return };
+        let key = egui::Id::new(("design-assistance", &active.id));
+        let tr = crate::i18n::tr_exact;
+        ui.push_id(key, |ui| ui.collapsing(tr("디자인 도우미"), |ui| {
+            let mut mode = ui.data(|d| d.get_temp::<DesignMode>(key)).unwrap_or(DesignMode::Operate);
+            ui.horizontal_wrapped(|ui| {
+                for (item, label) in [(DesignMode::Persuade, "설득"), (DesignMode::Operate, "조작"), (DesignMode::Read, "읽기"), (DesignMode::Experience, "경험")] {
+                    ui.selectable_value(&mut mode, item, tr(label));
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(key, mode));
+            let opts = key.with("palette");
+            let (mut scheme, mut seed, mut dark) = ui.data(|d| d.get_temp::<(Scheme, String, bool)>(opts))
+                .unwrap_or((Scheme::Analogous, String::new(), ui.visuals().dark_mode));
+            let scheme_name = |item: Scheme| tr(match item {
+                Scheme::Monochromatic => "단색", Scheme::Analogous => "유사색", Scheme::Complementary => "보색",
+                Scheme::SplitComplementary => "분할 보색", Scheme::Triadic => "삼색", Scheme::NeutralAccent => "중립색과 강조색",
+            });
+            egui::ComboBox::from_id_salt("harmony").selected_text(scheme_name(scheme)).show_ui(ui, |ui| {
+                for item in Scheme::ALL { ui.selectable_value(&mut scheme, item, scheme_name(item)); }
+            });
+            ui.horizontal(|ui| {
+                let field = ui.add(egui::TextEdit::singleline(&mut seed).hint_text("#RRGGBB").desired_width(88.0));
+                widgets::accessible_name(&field, "#RRGGBB");
+                ui.checkbox(&mut dark, tr("어두운 배경"));
+            });
+            let request = Request { seed_color: (!seed.is_empty()).then_some(seed.as_str()), scheme: Some(scheme.as_str()), polarity: Some(if dark { "dark" } else { "light" }) };
+            match request.palettes(mode, &active.title, &[]) {
+                Ok(choices) => for choice in choices {
+                    let c = choice.colors;
+                    ui.horizontal(|ui| {
+                        for hex in [c.ground, c.surface, c.ink, c.accent, c.secondary] {
+                            if let Some(color) = widgets::parse_color(&hex) {
+                                let b = ui.add(egui::Button::new("").fill(color).min_size(Vec2::splat(28.0))).on_hover_text(&hex);
+                                widgets::accessible_name(&b, &hex);
+                                if b.clicked() { ui.ctx().copy_text(hex); }
+                            }
+                        }
+                    });
+                },
+                Err(_) => { ui.colored_label(ui.visuals().error_fg_color, tr("색상은 #RRGGBB 형식으로 입력하세요")); }
+            }
+            ui.data_mut(|d| d.insert_temp(opts, (scheme, seed, dark)));
+            for issue in &self.lint_warnings {
+                let Some(target) = issue.node_id.as_deref() else { continue };
+                let target_name = self.artifact.as_ref().and_then(|artifact| {
+                    let pages = match &artifact.body {
+                        designllm_contracts::ArtifactBody::Canvas(doc) => &doc.pages,
+                        designllm_contracts::ArtifactBody::Slides(doc) => &doc.pages,
+                        _ => return None,
+                    };
+                    pages.iter().position(|p| p.id == target).map(|i| crate::i18n::page_label(i + 1))
+                        .or_else(|| super::doc_tree::find_node(artifact, target).map(super::sidebar::node_label))
+                }).unwrap_or_else(|| target.to_owned());
+                let message = super::selection::warning_text(issue, active.kind, self.artifact.as_ref());
+                ui.push_id((&issue.code, target), |ui| {
+                    let issue_row = ui.collapsing(format!("{target_name} · {}", crate::i18n::tr(&message)), |ui| {
+                        let id = ui.id().with(("reason", active.revision));
+                        let mut why = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default();
+                        let field = ui.add(egui::TextEdit::singleline(&mut why).hint_text(tr("예외 사유")));
+                        widgets::accessible_name(&field, tr("예외 사유"));
+                        let args = waiver_args(&active.id, issue, &why);
+                        let root = self.settings_path.as_ref().and_then(|path| path.parent()?.parent());
+                        let enabled = args.is_some() && root.is_some() && self.waiver_pending.is_none() && self.run_context.is_none();
+                        let apply = ui.add_enabled(enabled, egui::Button::new(tr("품질 예외 등록")));
+                        crate::ui_record::note_human_only(ui, "품질 예외 등록", &apply);
+                        if !enabled {
+                            widgets::disabled_reason(&apply, tr(if why.trim().is_empty() { "예외 사유를 입력하세요" } else { "현재 사용할 수 없습니다" }));
+                        }
+                        if apply.clicked() {
+                            if let (Some(args), Some(root)) = (args, root) {
+                                let root = root.to_owned();
+                                let (tx, rx) = std::sync::mpsc::channel();
+                                let ctx = ui.ctx().clone();
+                                std::thread::spawn(move || {
+                                    let _ = tx.send(record_waiver(&root, args).unwrap_or(false));
+                                    ctx.request_repaint();
+                                });
+                                self.waiver_pending = Some(rx);
+                            }
+                        }
+                        ui.data_mut(|d| d.insert_temp(id, why));
+                    });
+                    widgets::toggle_state(&issue_row.header_response, issue_row.body_response.is_some());
+                });
+            }
+        }));
+    }
+}
+
+#[test]
+fn quality_exceptions_require_a_target_and_reason_and_never_approve_reviews() {
+    let mut d: designllm_contracts::Diagnostic = serde_json::from_value(json!({"code":"PAGE_EMPTY","node_id":"p","message":"m","blocking":false})).unwrap();
+    assert!(waiver_args("a", &d, "   ").is_none());
+    assert_eq!(waiver_args("a", &d, "Blank divider").unwrap()["target_id"], "p");
+    d.code = designllm_bridge::review_gate::REVIEW_USER_ONLY.into();
+    assert!(waiver_args("a", &d, "reason").is_none());
 }

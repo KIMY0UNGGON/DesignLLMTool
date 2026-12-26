@@ -37,7 +37,7 @@ pub(crate) fn apply_all(
     let mut changed = BTreeSet::new();
     let mut diagnostics = Vec::new();
     for operation in operations {
-        apply_one(&mut state, operation, package, ctx.assets, &mut changed, &mut diagnostics)?;
+        apply_one(&mut state, operation, package, ctx.assets, ctx.renderer, &mut changed, &mut diagnostics)?;
     }
     check_model(&state)?;
     Ok((state, changed.into_iter().collect(), diagnostics))
@@ -48,6 +48,7 @@ fn apply_one(
     operation: &Operation,
     package: &Package,
     assets: &dyn AssetStore,
+    renderer: &dyn designllm_contracts::RenderProvider,
     changed: &mut BTreeSet<Id>,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> DltResult<()> {
@@ -60,6 +61,7 @@ fn apply_one(
             let mut rich = RichText::from_parts(&node.text, &map.paragraphs)?;
             rich.set_text_with_fallback(text, &node.style)?;
             store(node, &mut map, &rich);
+            crate::layout::fit_edited_text(node, &mut map.body, &rich, renderer)?;
             state.mappings.insert(node_id.clone(), to_value(&map)?);
             changed.insert(node_id.clone());
         }
@@ -73,6 +75,7 @@ fn apply_one(
             let (start, end) = flat_of(&rich, paragraph, range)?;
             rich.replace(start, end, text, None)?;
             store(node, &mut map, &rich);
+            crate::layout::fit_edited_text(node, &mut map.body, &rich, renderer)?;
             state.mappings.insert(node_id.clone(), to_value(&map)?);
             changed.insert(node_id);
         }
@@ -314,9 +317,14 @@ fn apply_one(
             reorder_pages(state, page_ids, changed)?;
         }
         Operation::SetPageLayout { page_id, layout } => {
-            page_index(state, page_id)?;
+            let index = page_index(state, page_id)?;
             if !state.base_layouts.iter().any(|known| &known.part == layout) {
                 return Err(invalid(format!("layout {layout} is not a slide layout of this deck")));
+            }
+            if let Some(from) = state.page_layouts.get(page_id).cloned() {
+                if &from != layout {
+                    change_layout_placeholders(state, index, layout, package, changed)?;
+                }
             }
             state.page_layouts.insert(page_id.clone(), layout.clone());
             changed.insert(page_id.clone());
@@ -325,7 +333,7 @@ fn apply_one(
             let index = page_index(state, page_id)?;
             let text = normalize_notes(notes)?;
             let mut map = page_map(&state.mappings, page_id)?;
-            if map.notes_part.is_none() && !text.is_empty() {
+            if map.notes_part.is_none() {
                 let allocation = designllm_pptx::allocate_page(package, &state.mappings, true)?;
                 map.notes_part = allocation.notes_part;
                 state.mappings.insert(page_id.clone(), to_value(&map)?);
@@ -453,7 +461,7 @@ fn run_layout(paragraphs: &Value) -> Vec<usize> {
 /// The shape's text fields from its first run, as the reader sets them.
 fn follow_first_run(node: &mut Node, map: &ShapeMap) {
     let first = map.paragraphs.iter().flat_map(|paragraph| &paragraph.segments).find_map(|segment| match segment {
-        SegmentMap::Run { chars, style } if *chars > 0 => Some(style),
+        SegmentMap::Run { chars, style, .. } if *chars > 0 => Some(style),
         SegmentMap::Atom { style, .. } => Some(style),
         _ => None,
     });
@@ -785,6 +793,138 @@ fn normalize_notes(text: &str) -> DltResult<String> {
 
 /// Adds a node to a page at the top of the z-order and creates its mapping record.
 #[allow(clippy::too_many_arguments)]
+/// Moves a page's placeholders to the layout it changes to, by PowerPoint's rule (`designllm_pptx::layout_plan`). The
+/// other nodes keep their order, and the placeholders take the place of the first one. Every node that changes, is
+/// added or is removed is reported in `changed`, so that undo restores it.
+fn change_layout_placeholders(
+    state: &mut SlideState,
+    index: usize,
+    layout: &str,
+    package: &Package,
+    changed: &mut BTreeSet<Id>,
+) -> DltResult<()> {
+    let target = designllm_pptx::layout_placeholders(package, layout)?;
+    let page_id = state.pages[index].id.clone();
+    let width = state.pages[index].size.width;
+    let nodes = std::mem::take(&mut state.pages[index].nodes);
+    let mut maps: Vec<Option<ShapeMap>> = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        maps.push(match state.mappings.get(&node.id) {
+            Some(value) => Some(designllm_pptx::model::from_value::<ShapeMap>(&node.id, value)?),
+            None => None,
+        });
+    }
+    let placeholder_at: Vec<usize> = (0..nodes.len())
+        .filter(|&i| maps[i].as_ref().is_some_and(|m| m.placeholder.is_some()))
+        .collect();
+    let plan = {
+        let sources: Vec<designllm_pptx::SourcePlaceholder<'_>> = placeholder_at
+            .iter()
+            .map(|&i| designllm_pptx::SourcePlaceholder {
+                ty: maps[i].as_ref().and_then(|m| m.placeholder.as_deref()).unwrap_or("obj"),
+                filled: !nodes[i].text.is_empty(),
+            })
+            .collect();
+        designllm_pptx::plan_layout_change(&sources, &target)
+    };
+
+    let mut slot_nodes: Vec<Option<Node>> = nodes.into_iter().map(Some).collect();
+    let mut page = page_map(&state.mappings, &page_id)?;
+    let mut ordered: Vec<Node> = Vec::new();
+    for slot in &plan.slots {
+        match slot {
+            designllm_pptx::Slot::Matched { source, target: t } => {
+                let i = placeholder_at[*source];
+                let (mut node, mut map) = (slot_nodes[i].take().expect("slot node"), maps[i].take().expect("slot map"));
+                let layout_ph = &target[*t];
+                map.placeholder = Some(layout_ph.ty.clone());
+                map.placeholder_idx = Some(layout_ph.idx);
+                map.placeholder_sz = layout_ph.sz.clone();
+                if let Some(bounds) = layout_ph.bounds {
+                    node.bounds = bounds;
+                }
+                state.mappings.insert(node.id.clone(), to_value(&map)?);
+                changed.insert(node.id.clone());
+                ordered.push(node);
+            }
+            designllm_pptx::Slot::Orphan { source } => {
+                let i = placeholder_at[*source];
+                let (mut node, mut map) = (slot_nodes[i].take().expect("slot node"), maps[i].take().expect("slot map"));
+                map.placeholder_idx = Some(designllm_pptx::ORPHAN_IDX);
+                node.bounds = designllm_pptx::orphan_bounds(node.bounds, width);
+                state.mappings.insert(node.id.clone(), to_value(&map)?);
+                changed.insert(node.id.clone());
+                ordered.push(node);
+            }
+            designllm_pptx::Slot::Unchanged { source } => {
+                let i = placeholder_at[*source];
+                ordered.push(slot_nodes[i].take().expect("slot node"));
+            }
+            designllm_pptx::Slot::Added { target: t } => {
+                let layout_ph = &target[*t];
+                page.max_shape_id = page.max_shape_id.max(1) + 1;
+                let cnvpr = page.max_shape_id;
+                let id = format!("{page_id}:{cnvpr}");
+                if ids_in_use(&state.pages).contains(&id) {
+                    return Err(DltError::new(ErrorCode::AlreadyExists, format!("id {id} is already in use")));
+                }
+                // An empty placeholder: no fill and no outline, the text of the layout's own style.
+                let mut style = Style::default();
+                style.fill = "none".into();
+                style.stroke = "none".into();
+                style.stroke_width = 0;
+                let node = Node {
+                    id: id.clone(),
+                    kind: NodeKind::Text,
+                    bounds: layout_ph.bounds.unwrap_or_default(),
+                    text: String::new(),
+                    style,
+                    asset: None,
+                    children: Vec::new(),
+                    layout: None,
+                    interactions: Vec::new(),
+                    variants: BTreeMap::new(),
+                    ext: Default::default(),
+                };
+                let mut map = designllm_pptx::new_shape_map("shape", cnvpr, "rect", false, &RichText::default(), BodyMap::default());
+                map.has_text_body = true;
+                map.placeholder = Some(layout_ph.ty.clone());
+                map.placeholder_idx = Some(layout_ph.idx);
+                map.placeholder_sz = layout_ph.sz.clone();
+                state.mappings.insert(id.clone(), to_value(&map)?);
+                changed.insert(id);
+                ordered.push(node);
+            }
+        }
+    }
+    // A placeholder that takes nothing and holds no text is removed.
+    for source in &plan.removed {
+        let i = placeholder_at[*source];
+        if let Some(node) = slot_nodes[i].take() {
+            state.mappings.remove(&node.id);
+            changed.insert(node.id);
+        }
+    }
+    state.mappings.insert(page_id.clone(), to_value(&page)?);
+    changed.insert(page_id.clone());
+
+    let mut out = Vec::with_capacity(slot_nodes.len() + ordered.len());
+    let first = placeholder_at.first().copied();
+    if first.is_none() {
+        out.append(&mut ordered);
+    }
+    for (i, slot) in slot_nodes.iter_mut().enumerate() {
+        if Some(i) == first {
+            out.append(&mut ordered);
+        }
+        if let Some(node) = slot.take() {
+            out.push(node);
+        }
+    }
+    state.pages[index].nodes = out;
+    Ok(())
+}
+
 fn add_node(
     state: &mut SlideState,
     page_id: &str,
@@ -843,7 +983,12 @@ fn add_node(
             // A shadow belongs to the shape, not to its text: the text runs take the style without it.
             let shadows = std::mem::take(&mut style.shadows);
             let props = ParaProps { align: node.style.align.clone(), ..ParaProps::default() };
-            let rich = RichText::from_plain(&node.text, &designllm_pptx::text::canonical_run_style(style.clone()), &props)?;
+            // PPTX stores vertical alignment on the body and decorations exclusively on the runs.
+            let mut run = designllm_pptx::text::canonical_run_style(style.clone());
+            run.vertical_align = None;
+            style.underline = None;
+            style.strikethrough = None;
+            let rich = RichText::from_plain(&node.text, &run, &props)?;
             style.shadows = shadows.iter().map(designllm_pptx::editable::canonical_shadow).collect();
             let mut map = designllm_pptx::new_shape_map(
                 "shape",
@@ -853,6 +998,9 @@ fn add_node(
                 &rich,
                 BodyMap::default(),
             );
+            if let Some(align) = style.vertical_align {
+                map.body.anchor = anchor_of(align).to_string();
+            }
             map.has_text_body = true;
             stored.style = style;
             stored.asset = None;
@@ -1069,7 +1217,8 @@ fn remove_page(state: &mut SlideState, page_id: &str, package: &Package, changed
     state.figure_links.retain(|link| !removed.nodes.iter().any(|node| node.id == link.target_node_id));
     state.mappings.remove(page_id);
     state.page_layouts.remove(page_id);
-    state.opaque.retain(|r| r.part != record.part && Some(&r.part) != record.notes_part.as_ref());
+    let rels = opc::rels_part_for(&record.part);
+    state.opaque.retain(|r| r.part != record.part && r.part != rels && Some(&r.part) != record.notes_part.as_ref());
     changed.insert(page_id.to_string());
     Ok(())
 }
@@ -1138,10 +1287,16 @@ fn insert_part_copy(
     let display = record
         .display
         .iter()
-        .map(|item| DisplayItem {
-            after: item.after.as_ref().map(|after| node_ids.iter().find(|(source, _)| source == after).map_or_else(|| after.clone(), |(_, copy)| copy.clone())),
-            node: item.node.clone(),
-            map: item.map.clone(),
+        .map(|item| {
+            let mut node = item.node.clone();
+            if let Some((_, id)) = node.id.rsplit_once(":group:") {
+                node.id = format!("{}:group:{id}", page.id);
+            }
+            DisplayItem {
+                after: item.after.as_ref().map(|after| node_ids.iter().find(|(source, _)| source == after).map_or_else(|| after.clone(), |(_, copy)| copy.clone())),
+                node,
+                map: item.map.clone(),
+            }
         })
         .collect();
     let copy_record = PageMap {

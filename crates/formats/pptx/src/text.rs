@@ -15,7 +15,7 @@ pub const ATOM_CHAR: char = '\u{FFFC}';
 /// One logical character of a paragraph.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Unit {
-    Char { ch: char, style: Style },
+    Char { ch: char, style: Style, link: Option<Box<crate::model::LinkStyle>> },
     Break,
     Atom { element: String, display: String, style: Style },
 }
@@ -216,7 +216,7 @@ impl RichText {
                 props: props.clone(),
                 units: line
                     .chars()
-                    .map(|ch| if ch == BREAK_CHAR { Unit::Break } else { Unit::Char { ch, style: canonical_run_style(style.clone()) } })
+                    .map(|ch| if ch == BREAK_CHAR { Unit::Break } else { Unit::Char { ch, style: canonical_run_style(style.clone()), link: None } })
                     .collect(),
             })
             .collect();
@@ -245,13 +245,13 @@ impl RichText {
             let mut units = Vec::new();
             for segment in &map.segments {
                 match segment {
-                    SegmentMap::Run { chars: count, style } => {
+                    SegmentMap::Run { chars: count, style, link } => {
                         for _ in 0..*count {
                             let ch = chars.next().ok_or_else(|| malformed("run longer than its paragraph text"))?;
                             if ch == BREAK_CHAR || ch == ATOM_CHAR {
                                 return Err(malformed("run contains a protected character"));
                             }
-                            units.push(Unit::Char { ch, style: style.clone() });
+                            units.push(Unit::Char { ch, style: style.clone(), link: link.clone() });
                         }
                     }
                     SegmentMap::Break => {
@@ -327,17 +327,24 @@ impl RichText {
         // A replacement takes the style of the first replaced character. An insertion takes the style of the
         // character before it, or of the character after it at the start of a paragraph.
         let char_style = |item: Option<&Flat>| match item {
-            Some(Flat::Unit(Unit::Char { style, .. })) => Some(style.clone()),
+            Some(Flat::Unit(Unit::Char { style, link, .. })) => Some((style.clone(), link.clone())),
             _ => None,
         };
-        let style = if start < end {
+        let (style, mut link) = if start < end {
             char_style(flat.get(start))
         } else {
             char_style(start.checked_sub(1).and_then(|i| flat.get(i))).or_else(|| char_style(flat.get(end)))
         }
-        .or(insert_style)
-        .map(canonical_run_style)
-        .unwrap_or_else(|| canonical_run_style(Style::default()));
+        .unwrap_or_else(|| (insert_style.unwrap_or_default(), None));
+        let mut style = canonical_run_style(style);
+        // The end of a link is a typing boundary, including replacement of the whole last link.
+        if let Some(source) = &link {
+            let continues = matches!(flat.get(end), Some(Flat::Unit(Unit::Char { link: Some(next), .. })) if next.id == source.id);
+            if !continues && start > 0 && matches!(flat[start - 1], Flat::Unit(_)) {
+                source.restore(&mut style);
+                link = None;
+            }
+        }
 
         let normalized = insert.replace("\r\n", "\n").replace('\r', "\n");
         let mut items = Vec::with_capacity(normalized.len());
@@ -351,7 +358,7 @@ impl RichText {
                 c if (c as u32) < 0x20 && c != '\t' => {
                     return Err(DltError::invalid(format!("control character U+{:04X} cannot be stored in text", c as u32)));
                 }
-                c => items.push(Flat::Unit(Unit::Char { ch: c, style: style.clone() })),
+                c => items.push(Flat::Unit(Unit::Char { ch: c, style: style.clone(), link: link.clone() })),
             }
         }
         flat.splice(start..end, items);
@@ -384,36 +391,27 @@ impl RichText {
             para.props = src.props.clone();
             let old = &src.units;
             let mapping = crate::writer::match_units(old, &para.units);
-            let mut styles: Vec<Option<Style>> = mapping
-                .iter()
-                .copied()
-                .map(|matched| match matched.and_then(|j| old.get(j)) {
-                    Some(Unit::Char { style, .. }) => Some(style.clone()),
-                    _ => None,
-                })
-                .collect();
-            let mut nearest: Option<Style> = None;
-            for slot in styles.iter_mut() {
-                match slot {
-                    Some(style) => nearest = Some(style.clone()),
-                    None => *slot = nearest.clone(),
-                }
+            let mut sources: Vec<_> = mapping.iter().map(|j| j.and_then(|j| old.get(j)).filter(|u| matches!(u, Unit::Char { .. }))).collect();
+            let mut nearest = None;
+            for slot in &mut sources {
+                nearest = slot.or(nearest);
+                *slot = nearest;
             }
-            let mut nearest: Option<Style> = None;
-            for slot in styles.iter_mut().rev() {
-                match slot {
-                    Some(style) => nearest = Some(style.clone()),
-                    None => *slot = nearest.clone(),
-                }
+            let mut nearest = old.iter().find(|u| matches!(u, Unit::Char { .. }));
+            for slot in sources.iter_mut().rev() {
+                nearest = slot.or(nearest);
+                *slot = nearest;
             }
-            let first = old.iter().find_map(|unit| match unit {
-                Unit::Char { style, .. } => Some(style.clone()),
-                _ => None,
-            });
-            for (unit, chosen) in para.units.iter_mut().zip(styles) {
-                if let Unit::Char { style: target, .. } = unit {
-                    if let Some(chosen) = chosen.or_else(|| first.clone()) {
-                        *target = chosen;
+            let last_match = mapping.iter().rposition(Option::is_some);
+            for (i, (unit, chosen)) in para.units.iter_mut().zip(sources).enumerate() {
+                if let (Unit::Char { style, link, .. }, Some(Unit::Char { style: original, link: old_link, .. })) = (unit, chosen) {
+                    style.clone_from(original);
+                    link.clone_from(old_link);
+                    if let Some(before) = &link {
+                        if last_match.is_some_and(|last| i > last) {
+                            before.restore(style);
+                            *link = None;
+                        }
                     }
                 }
             }
@@ -432,9 +430,15 @@ impl RichText {
             return Err(DltError::unsupported("style of an inline field cannot be changed"));
         }
         for item in &mut flat[start..end] {
-            if let Flat::Unit(Unit::Char { style, .. }) = item {
+            if let Flat::Unit(Unit::Char { style, link, .. }) = item {
+                let underline = style.underline;
                 patch.apply(style);
                 *style = canonical_run_style(style.clone());
+                if let Some(link) = link {
+                    if style.underline != underline {
+                        link.underline = style.underline;
+                    }
+                }
             }
         }
         let head_props = self.paragraphs.first().map(|p| p.props.clone()).unwrap_or_default();
@@ -510,14 +514,14 @@ fn map_of(para: &Para) -> ParagraphMap {
     let mut segments: Vec<SegmentMap> = Vec::new();
     for unit in &para.units {
         match unit {
-            Unit::Char { style, .. } => {
-                if let Some(SegmentMap::Run { chars, style: last }) = segments.last_mut() {
-                    if last == style {
+            Unit::Char { style, link, .. } => {
+                if let Some(SegmentMap::Run { chars, style: last, link: last_link }) = segments.last_mut() {
+                    if last == style && last_link == link {
                         *chars += 1;
                         continue;
                     }
                 }
-                segments.push(SegmentMap::Run { chars: 1, style: style.clone() });
+                segments.push(SegmentMap::Run { chars: 1, style: style.clone(), link: link.clone() });
             }
             Unit::Break => segments.push(SegmentMap::Break),
             Unit::Atom { element, display, style } => segments.push(SegmentMap::Atom {
@@ -600,10 +604,10 @@ mod tests {
             space_after: 0,
             line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
             segments: vec![
-                SegmentMap::Run { chars: 2, style: plain_style() },
+                SegmentMap::Run { chars: 2, style: plain_style(), link: None },
                 SegmentMap::Break,
                 SegmentMap::Atom { element: "fld".into(), display: "3".into(), style: plain_style() },
-                SegmentMap::Run { chars: 1, style: bold_style() },
+                SegmentMap::Run { chars: 1, style: bold_style(), link: None },
             ],
         }];
         let text = format!("ab{BREAK_CHAR}{ATOM_CHAR}c");
@@ -621,7 +625,7 @@ mod tests {
             space_before: 0,
             space_after: 0,
             line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
-            segments: vec![SegmentMap::Run { chars: 5, style: plain_style() }],
+            segments: vec![SegmentMap::Run { chars: 5, style: plain_style(), link: None }],
         }];
         assert_eq!(RichText::from_parts("abc", &maps).unwrap_err().code, ErrorCode::IntegrityError);
         assert!(RichText::from_parts("a\nb", &maps).is_err());
@@ -636,7 +640,7 @@ mod tests {
                 space_before: 0,
                 space_after: 0,
                 line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
-                segments: vec![SegmentMap::Run { chars: 1, style: plain_style() }, SegmentMap::Run { chars: 1, style: bold_style() }],
+                segments: vec![SegmentMap::Run { chars: 1, style: plain_style(), link: None }, SegmentMap::Run { chars: 1, style: bold_style(), link: None }],
             }],
         )
         .unwrap();
@@ -656,9 +660,9 @@ mod tests {
                 space_after: 0,
                 line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
                 segments: vec![
-                    SegmentMap::Run { chars: 1, style: plain_style() },
+                    SegmentMap::Run { chars: 1, style: plain_style(), link: None },
                     SegmentMap::Atom { element: "fld".into(), display: "1".into(), style: plain_style() },
-                    SegmentMap::Run { chars: 1, style: plain_style() },
+                    SegmentMap::Run { chars: 1, style: plain_style(), link: None },
                 ],
             }],
         )
@@ -678,7 +682,7 @@ mod tests {
                 space_before: 0,
                 space_after: 0,
                 line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
-                segments: vec![SegmentMap::Run { chars: 2, style: plain_style() }],
+                segments: vec![SegmentMap::Run { chars: 2, style: plain_style(), link: None }],
             }],
         )
         .unwrap();
@@ -700,7 +704,7 @@ mod tests {
                 space_before: 0,
                 space_after: 0,
                 line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None,
-                segments: vec![SegmentMap::Run { chars: 4, style: plain_style() }],
+                segments: vec![SegmentMap::Run { chars: 4, style: plain_style(), link: None }],
             }],
         )
         .unwrap();
@@ -716,8 +720,8 @@ mod tests {
         let rich = RichText::from_parts(
             "x\ne\u{0301}yz",
             &[
-                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None, segments: vec![SegmentMap::Run { chars: 1, style: plain_style() }] },
-                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None, segments: vec![SegmentMap::Run { chars: 4, style: plain_style() }] },
+                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None, segments: vec![SegmentMap::Run { chars: 1, style: plain_style(), link: None }] },
+                ParagraphMap { align: "left".into(), space_before: 0, space_after: 0, line_spacing_pct: 100, line_spacing_pts: 0, space_before_pct: 0, space_after_pct: 0, left_indent: 0, indent: 0, right_indent: 0, list: None, bullet_color: None, bullet_font: None, bullet_size_pct: None, start_at: None, segments: vec![SegmentMap::Run { chars: 4, style: plain_style(), link: None }] },
             ],
         )
         .unwrap();
@@ -731,7 +735,7 @@ mod tests {
     fn set_text_keeps_the_underline_of_the_paragraph_whose_text_it_replaces() {
         let plain = Style::default();
         let underlined = Style { underline: Some(true), ..Style::default() };
-        let run = |text: &str, style: &Style| text.chars().map(|ch| Unit::Char { ch, style: style.clone() }).collect::<Vec<Unit>>();
+        let run = |text: &str, style: &Style| text.chars().map(|ch| Unit::Char { ch, style: style.clone(), link: None }).collect::<Vec<Unit>>();
         let mut rich = RichText {
             paragraphs: vec![
                 Para { props: ParaProps::default(), units: run("Area", &plain) },
@@ -757,7 +761,7 @@ mod tests {
     fn set_text_gives_each_paragraph_the_props_and_style_of_the_paragraph_it_aligns_with() {
         let black = Style { color: "#000000".into(), ..Style::default() };
         let red = Style { color: "#C00000".into(), ..Style::default() };
-        let run = |text: &str, style: &Style| text.chars().map(|ch| Unit::Char { ch, style: style.clone() }).collect::<Vec<Unit>>();
+        let run = |text: &str, style: &Style| text.chars().map(|ch| Unit::Char { ch, style: style.clone(), link: None }).collect::<Vec<Unit>>();
         let centred = ParaProps { align: "center".into(), ..ParaProps::default() };
         let mut rich = RichText {
             paragraphs: vec![

@@ -923,7 +923,9 @@ impl DesktopApp {
             let response = row(ui, palette, Some("자르기"), |ui| {
                 let button = ui.add_enabled_ui(available, |ui| widgets::labeled_button(ui, palette, None, "원본 픽셀 범위 편집", false)).inner;
                 let response = if available { button } else {
-                    button.on_disabled_hover_text(crate::i18n::tr("잠금, 다른 작업의 예약, 선택 또는 이미지 원본을 확인한 뒤 시작할 수 있습니다"))
+                    let reason = crate::i18n::tr("잠금, 다른 작업의 예약, 선택 또는 이미지 원본을 확인한 뒤 시작할 수 있습니다");
+                    widgets::disabled_reason(&button, &reason);
+                    button.on_disabled_hover_text(reason)
                 };
                 response.clicked()
             });
@@ -1243,9 +1245,12 @@ fn valid_hex_colour(value: &str) -> bool {
     value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn token_text_field(ui: &mut Ui, palette: &theme::Palette, id: Id, width: f32, value: &mut String, hint: &str, enabled: bool) {
-    let hint = if value.is_empty() { hint } else { "" };
-    let _ = widgets::edit_line(ui, palette, value, widgets::Field { hint, width: width.max(40.0), id: Some(id), enabled, ..Default::default() });
+fn token_text_field(ui: &mut Ui, palette: &theme::Palette, id: Id, label: &str, value: &mut String, hint: &str, enabled: bool) {
+    row(ui, palette, Some(label), |ui| {
+        let width = ui.available_width().max(40.0);
+        let hint = if value.is_empty() { hint } else { "" };
+        widgets::edit_line(ui, palette, value, widgets::Field { record: Some(label), hint, width, id: Some(id), enabled, ..Default::default() });
+    });
 }
 
 fn panel_bind_target(state: &TokenPanelState) -> Option<BindTarget> {
@@ -1503,14 +1508,8 @@ fn draw_local_token_section(
     let selected_definition = state.selected_token.as_deref().and_then(|id| document.tokens.get(id));
     let editing_existing = selected_definition.is_some();
     let form_id = |field: &str| Id::new(("canvas-token", artifact_id, field));
-    row(ui, palette, Some("ID"), |ui| {
-        let width = ui.available_width();
-        token_text_field(ui, palette, form_id("id"), width, &mut state.token_id, "brand.ink", !editing_existing && !stale)
-    });
-    row(ui, palette, Some("이름"), |ui| {
-        let width = ui.available_width();
-        token_text_field(ui, palette, form_id("name"), width, &mut state.name, "브랜드 색", !stale)
-    });
+    token_text_field(ui, palette, form_id("id"), "ID", &mut state.token_id, "brand.ink", !editing_existing && !stale);
+    token_text_field(ui, palette, form_id("name"), "이름", &mut state.name, "브랜드 색", !stale);
     if let Some(kind) = row(ui, palette, Some("종류"), |ui| {
         ui.add_enabled_ui(!editing_existing && !stale, |ui| menu_field(ui, palette, TOKEN_KINDS, &state.kind)).inner
     }) {
@@ -1518,16 +1517,8 @@ fn draw_local_token_section(
     }
     let unit = if matches!(state.kind.as_str(), "font_size" | "spacing" | "radius") { " px" } else { "" };
     let value_hint = if state.kind == "color" { "#20252D" } else { "값" };
-    let light_label = format!("라이트{unit}");
-    row(ui, palette, Some(&light_label), |ui| {
-        let width = ui.available_width();
-        token_text_field(ui, palette, form_id("light"), width, &mut state.light, value_hint, !stale)
-    });
-    let dark_label = format!("다크{unit}");
-    row(ui, palette, Some(&dark_label), |ui| {
-        let width = ui.available_width();
-        token_text_field(ui, palette, form_id("dark"), width, &mut state.dark, value_hint, !stale)
-    });
+    token_text_field(ui, palette, form_id("light"), &format!("라이트{unit}"), &mut state.light, value_hint, !stale);
+    token_text_field(ui, palette, form_id("dark"), &format!("다크{unit}"), &mut state.dark, value_hint, !stale);
 
     let values = token_values(state);
     let token_id_conflict = !editing_existing && document.tokens.contains_key(&state.token_id);
@@ -2056,7 +2047,9 @@ impl DesktopApp {
                 let enabled = editable && self.canvas_image_replacement_available(&node.id);
                 let response = ui.add_enabled_ui(enabled, |ui| widgets::labeled_button(ui, palette, None, "이미지 교체", true)).inner;
                 let response = if enabled { response } else {
-                    response.on_disabled_hover_text(crate::i18n::tr("잠긴 이미지, 컴포넌트 원본·인스턴스와 그림 연결 이미지는 이 경로로 교체할 수 없습니다"))
+                    let reason = crate::i18n::tr("잠긴 이미지, 컴포넌트 원본·인스턴스와 그림 연결 이미지는 이 경로로 교체할 수 없습니다");
+                    widgets::disabled_reason(&response, &reason);
+                    response.on_disabled_hover_text(reason)
                 };
                 response.clicked()
             }) {
@@ -2119,6 +2112,7 @@ impl DesktopApp {
                             let (new, rect) = colour_field_at(ui, palette, id("fill"), width, value.as_deref());
                             let sample = Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.center().y - 8.0), Vec2::splat(16.0));
                             let swatch = ui.interact(sample.expand(4.0), id("fill-swatch"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            widgets::button_info(&swatch, &format!("{} {}", crate::i18n::tr("채우기"), value.as_deref().unwrap_or_default()));
                             (new, rect, swatch)
                         }
                     };
@@ -2705,6 +2699,8 @@ impl DesktopApp {
                 ui.painter().rect_filled(rect, corner, palette.surface_2);
             }
             icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), "padding-sides", if open { palette.accent } else { palette.ink_2 });
+            widgets::control_info(&response, &crate::i18n::tr("네 면 따로"), egui::accesskit::Role::Button, Some(open));
+            widgets::focus_ring(ui, &response, palette);
             (new_h, new_v, response.on_hover_text(crate::i18n::tr("네 면 따로")).clicked())
         });
         if toggled {
@@ -2962,6 +2958,8 @@ impl DesktopApp {
                 if !resizable {
                     return choice;
                 }
+                widgets::control_info(&response, &format!("{} {measure}", crate::i18n::tr(&ratio)), egui::accesskit::Role::ComboBox, None);
+                widgets::focus_ring(ui, &response, palette);
                 icons::paint(ui, Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.center().y - 8.0), Vec2::splat(16.0)), "chev-down", palette.ink_3);
                 egui::Popup::from_toggle_button_response(&response)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -3006,16 +3004,16 @@ impl DesktopApp {
                 _ => None,
             })
             .unwrap_or_default();
-        if let Some(new) = row(ui, palette, Some("너비"), |ui| {
-            let room = ui.available_width();
-            field(ui, palette, page_field_id(&page_key, "w"), room, "", Some(width), unit.label(), unit.decimals(), true)
-        }) {
+        let dimension = |ui: &mut Ui, axis, label, value| row(ui, palette, Some(label), |ui| {
+            let id = page_field_id(&page_key, axis);
+            let changed = field(ui, palette, id, ui.available_width(), "", Some(value), unit.label(), unit.decimals(), true);
+            ui.ctx().accesskit_node_builder(id, |node| node.set_label(crate::i18n::tr(label).as_ref()));
+            changed
+        });
+        if let Some(new) = dimension(ui, "w", "너비", width) {
             self.invoke_ui("props.page_size", json!({ "width": new, "height": height }));
         }
-        if let Some(new) = row(ui, palette, Some("높이"), |ui| {
-            let room = ui.available_width();
-            field(ui, palette, page_field_id(&page_key, "h"), room, "", Some(height), unit.label(), unit.decimals(), true)
-        }) {
+        if let Some(new) = dimension(ui, "h", "높이", height) {
             self.invoke_ui("props.page_size", json!({ "width": width, "height": new }));
         }
         if kind == ArtifactKind::Canvas {
@@ -3052,6 +3050,8 @@ impl DesktopApp {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr("내보내기"), theme::display_font(true, 13.0), palette.ink);
         icons::paint(ui, Rect::from_min_size(Pos2::new(rect.right() - 16.0, rect.center().y - 8.0), Vec2::splat(16.0)), "chev-right", palette.ink_3);
+        widgets::button_info(&response, &crate::i18n::tr("내보내기"));
+        widgets::focus_ring(ui, &response, palette);
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             if scope == "selection" {
                 self.open_selection_export();
@@ -3169,6 +3169,8 @@ impl DesktopApp {
         let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), section_height(ui)), Sense::click());
         ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr("쪽"), theme::display_font(true, 13.0), palette.ink);
         icons::paint(ui, Rect::from_min_size(Pos2::new(rect.right() - 16.0, rect.center().y - 8.0), Vec2::splat(16.0)), if open { "chev-down" } else { "chev-right" }, palette.ink_3);
+        widgets::control_info(&response, &crate::i18n::tr("쪽"), egui::accesskit::Role::Button, Some(open));
+        widgets::focus_ring(ui, &response, palette);
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             open = !open;
             ui.data_mut(|data| data.insert_temp(open_id, open));
@@ -3257,10 +3259,10 @@ impl DesktopApp {
         let mut actions: Vec<(&str, serde_json::Value)> = Vec::new();
         section_head(ui, palette, first, "안내선", None);
         row(ui, palette, None, |ui| {
-            if widgets::icon_button(ui, palette, "layout-grid", &super::chrome::tooltip_for("view.toggle_guides"), view.guides_visible).clicked() {
+            if widgets::icon_toggle(ui, palette, "layout-grid", &super::chrome::tooltip_for("view.toggle_guides"), view.guides_visible).clicked() {
                 actions.push(("view.toggle_guides", json!({})));
             }
-            if widgets::icon_button(ui, palette, "align-h-center", &super::chrome::tooltip_for("view.toggle_snap"), view.snap_guides).clicked() {
+            if widgets::icon_toggle(ui, palette, "align-h-center", &super::chrome::tooltip_for("view.toggle_snap"), view.snap_guides).clicked() {
                 actions.push(("view.toggle_snap", json!({})));
             }
             if stored.is_some() && editable && commands_available("canvas.guides.clear") {
@@ -3337,21 +3339,26 @@ impl DesktopApp {
     /// Canvas page notes and Slides speaker notes use the same stored field and edit command.
     fn notes_section(&mut self, ui: &mut Ui, palette: &theme::Palette, page_index: u32, first: &mut bool) {
         let notes = match self.artifact.as_ref().map(|artifact| &artifact.body) {
-            Some(ArtifactBody::Canvas(document)) => document.pages.get(page_index as usize).map(|page| page.notes.clone()),
-            Some(ArtifactBody::Slides(document)) => document.pages.get(page_index as usize).map(|page| page.notes.clone()),
+            Some(ArtifactBody::Canvas(document)) => document.pages.get(page_index as usize).map(|page| (page.id.clone(), page.notes.clone())),
+            Some(ArtifactBody::Slides(document)) => document.pages.get(page_index as usize).map(|page| (page.id.clone(), page.notes.clone())),
             _ => None,
         };
-        let Some(notes) = notes else {
+        let Some((page_id, notes)) = notes else {
             return;
         };
         let editable = feature_editable(self.feature_support(Feature::Notes));
         section_head(ui, palette, first, "노트", None);
-        let id = Id::new(("slide-notes", page_index));
-        let draft_id = id.with("draft");
-        let mut draft = ui.data(|data| data.get_temp::<String>(draft_id)).unwrap_or_else(|| notes.clone());
+        let Some(artifact) = self.artifact.as_ref() else { return };
+        let key = (artifact.id.clone(), page_id);
+        let id = Id::new(("slide-notes", &key));
+        let held = self.page_note_drafts.get(&key);
+        let mut draft = held.map_or_else(|| notes.clone(), |note| note.text.clone());
+        let editable = editable && held.is_none_or(|note| note.ticket.is_none());
+        let revision = held.map_or(artifact.revision, |note| note.revision);
         let width = ui.available_width();
         let response = widgets::edit_area(ui, palette, &mut draft, widgets::Field {
             width,
+            record: Some("노트"),
             rows: 4,
             min_height: 96.0,
             id: Some(id),
@@ -3359,14 +3366,14 @@ impl DesktopApp {
             margin: Some(egui::Margin::symmetric(8, 6)),
             ..Default::default()
         });
-        if response.has_focus() {
-            ui.data_mut(|data| data.insert_temp(draft_id, draft.clone()));
-        } else {
-            ui.data_mut(|data| data.remove::<String>(draft_id));
+        if response.changed() {
+            if draft == notes {
+                self.page_note_drafts.remove(&key);
+            } else {
+                self.page_note_drafts.insert(key, super::drafts::PageNote { text: draft, revision, ticket: None });
+            }
         }
-        if response.lost_focus() && draft != notes {
-            self.invoke_ui("page.notes", json!({ "notes": draft, "page_index": page_index }));
-        }
+        if response.lost_focus() { self.commit_page_notes(None); }
         ui.add_space(8.0);
     }
 }
@@ -4115,6 +4122,8 @@ pub(super) fn section_head(ui: &mut Ui, palette: &theme::Palette, first: &mut bo
     }
     icons::paint(ui, Rect::from_min_size(Pos2::new(button.left() + 4.0, button.center().y - 8.0), Vec2::splat(16.0)), icon, palette.ink_2);
     ui.painter().text(Pos2::new(button.left() + 24.0, button.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink_2);
+    widgets::button_info(&response, &crate::i18n::tr(label));
+    widgets::focus_ring(ui, &response, palette);
     response.clicked()
 }
 
@@ -4166,6 +4175,7 @@ fn field_with_hint(ui: &mut Ui, palette: &theme::Palette, id: Id, width: f32, pr
     let response = widgets::edit_line(ui, palette, &mut draft, widgets::Field { hint, width: width.max(40.0), id: Some(id), enabled, margin: Some(margin), ..Default::default() });
     if matches!(prefix, "폭" | "열") {
         crate::ui_record::note(ui, prefix, &response);
+        widgets::accessible_name(&response, &crate::i18n::tr(prefix));
     }
     let rect = response.rect;
     if !prefix.is_empty() {
@@ -4263,13 +4273,18 @@ fn colour_field_at(ui: &mut Ui, palette: &theme::Palette, id: Id, width: f32, va
         ui.painter().rect_filled(sample, CornerRadius::same(theme::RADIUS_SMALL), colour);
         ui.painter().rect_stroke(sample, CornerRadius::same(theme::RADIUS_SMALL), Stroke::new(1.0, palette.swatch_ring), StrokeKind::Inside);
     }
-    if response.has_focus() {
+    let cancelled = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let invalid = !cancelled && !draft.is_empty() && widgets::parse_hex(&draft).is_none();
+    if response.has_focus() || invalid {
         ui.data_mut(|data| data.insert_temp(draft_id, draft.clone()));
     } else {
         ui.data_mut(|data| data.remove::<String>(draft_id));
     }
+    if invalid {
+        ui.colored_label(palette.danger, crate::i18n::tr("색상은 #RRGGBB 형식으로 입력하세요"));
+    }
     let rect = response.rect;
-    if !response.lost_focus() || widgets::parse_hex(&draft).is_none() {
+    if cancelled || !response.lost_focus() || widgets::parse_hex(&draft).is_none() {
         return (None, rect);
     }
     let new = widgets::normalise_hex(&draft);
@@ -4615,6 +4630,8 @@ fn gradient_field(ui: &mut Ui, palette: &theme::Palette, width: f32, gradient: &
         x += width;
     }
     let angle = format!("{}°", widgets::format_number(f64::from(gradient.angle_millideg) / 1000.0, 0));
+    widgets::button_info(&response, &format!("{from} → {to} {angle}"));
+    widgets::focus_ring(ui, &response, palette);
     ui.painter().text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(&angle), theme::display_font(false, 12.0), palette.ink_3);
     (rect, response.on_hover_cursor(egui::CursorIcon::PointingHand))
 }
@@ -4736,6 +4753,8 @@ fn seg(ui: &mut Ui, palette: &theme::Palette, items: &[(&str, &str)], on: &[bool
             ui.painter().rect_filled(rect, corner, palette.surface_3);
         }
         paint_icon_label(ui, rect, icon, label, ink);
+        widgets::control_info(&response, &crate::i18n::tr(label), egui::accesskit::Role::Button, Some(active));
+        widgets::focus_ring(ui, &response, palette);
         if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             clicked = Some(index);
         }
@@ -4769,6 +4788,8 @@ fn acts(ui: &mut Ui, palette: &theme::Palette, items: &[(&str, &str)]) -> Option
             ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
         }
         paint_icon_label(ui, rect, icon, label, palette.ink_2);
+        widgets::button_info(&response, &crate::i18n::tr(label));
+        widgets::focus_ring(ui, &response, palette);
         if response.clicked() {
             clicked = Some(index);
         }
@@ -4783,6 +4804,8 @@ fn remove_button(ui: &mut Ui, palette: &theme::Palette, hint: &str) -> bool {
         ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
     }
     icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), "minus", palette.ink_2);
+    widgets::button_info(&response, &crate::i18n::tr(hint));
+    widgets::focus_ring(ui, &response, palette);
     response.on_hover_text(crate::i18n::tr(&hint)).clicked()
 }
 
@@ -4823,6 +4846,8 @@ fn shadow_field(ui: &mut Ui, palette: &theme::Palette, id: Id, width: f32, shado
     let (x, y, blur) = (shadow.x as f64 / EMU_PER_PX, shadow.y as f64 / EMU_PER_PX, shadow.blur as f64 / EMU_PER_PX);
     let summary = format!("{}, {} · {}", widgets::format_number(x, 0), widgets::format_number(y, 0), widgets::format_number(blur, 0));
     ui.painter().text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&summary), theme::display_font(false, 13.0), palette.ink);
+    widgets::button_info(&response, &format!("{} {summary}", crate::i18n::tr("그림자")));
+    widgets::focus_ring(ui, &response, palette);
     let mut changed = None;
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

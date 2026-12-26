@@ -28,6 +28,7 @@ mod transform;
 pub mod v12;
 mod preset;
 pub use preset::preset_shape;
+pub use shape::hwp_character_class;
 
 use designllm_contracts::*;
 use std::collections::HashMap;
@@ -68,7 +69,7 @@ pub fn bundled_font_directory() -> DltResult<PathBuf> {
             DltError::new(ErrorCode::NotFound, "Bundled fonts are missing: assets/fonts/Pretendard-Regular.ttf and Pretendard-Bold.ttf")
         })
 }
-pub use shape::mul_div_round;
+pub use shape::{mul_div_round, scale_advances};
 pub use shape::balance_neighbor;
 
 /// Formats accepted by [`RenderProvider::encode`].
@@ -81,8 +82,10 @@ pub struct RendererOptions {
 }
 impl Default for RendererOptions { fn default() -> Self { Self { system_fonts: true } } }
 
-/// Shaping inputs: text, family, east-asia family, size, weight, italic, letter spacing, line height.
-type ShapeKey = (String, String, Option<String>, i64, u16, bool, Option<i64>, Option<u32>, Option<TextShaping>);
+/// Shaping inputs: text, family, east-asia family, size, weight, italic, spacing, line height, OpenType settings, horizontal scale.
+type ShapeKey = (String, String, Option<String>, i64, u16, bool, Option<i64>, Option<u32>, Option<TextShaping>, u32);
+
+fn char_scale_x(style: &Style) -> f64 { f64::from(style.char_scale_x_milli.unwrap_or(1000)) / 1000.0 }
 const SHAPE_CACHE_LIMIT: usize = 50_000;
 
 pub(crate) fn requested_font_weight(style: &Style) -> u16 {
@@ -187,7 +190,8 @@ fn scene_diags(scene: &RenderScene) -> encode::Diags {
 
 impl RenderProvider for Renderer {
     fn shape_text(&self, text: &str, style: &Style) -> DltResult<ShapedText> {
-        v12::validate_font_weight(style)?;
+        v12::validate_font(style)?;
+        let scale = style.char_scale_x_milli.unwrap_or(1000);
         let key: ShapeKey = (
             text.to_string(),
             style.font_family.clone(),
@@ -198,9 +202,11 @@ impl RenderProvider for Renderer {
             style.letter_spacing,
             style.line_height_milli,
             style.shaping,
+            scale,
         );
         if let Some(hit) = self.cache.lock().ok().and_then(|c| c.get(&key).cloned()) { return Ok(hit); }
-        let shaped = shape::shape(&self.book, text, style)?;
+        let mut shaped = shape::shape(&self.book, text, style)?;
+        if scale != 1000 { scale_advances(&mut shaped, |_| scale); }
         if let Ok(mut cache) = self.cache.lock() {
             if cache.len() >= SHAPE_CACHE_LIMIT { cache.clear(); }
             cache.insert(key, shaped.clone());
@@ -347,6 +353,64 @@ mod turn_tests {
         Renderer::bundled_only(&fonts).expect("bundled fonts")
     }
 
+    #[test]
+    fn horizontal_scale_changes_ink_and_advances_once_about_each_pen() {
+        let renderer = renderer();
+        let origin = designllm_contracts::Point { x: EMU_PER_INCH, y: 2 * EMU_PER_INCH };
+        let plain = Style { font_size: 60 * EMU_PER_PT, ..Style::default() };
+        let normal = renderer.shape_text("가가", &plain).unwrap();
+        let mut page = scene(None);
+        let profile = RenderProfile::default();
+        let ink = [1000, 500, 1500].map(|milli| {
+            let style = Style { char_scale_x_milli: Some(milli), ..plain.clone() };
+            let shaped = renderer.shape_text("가가", &style).unwrap();
+            let sx = f64::from(milli) / 1000.0;
+            let scaled = |x| crate::mul_div_round(x, milli.into(), 1000);
+            let step = scaled(normal.caret_x[1]);
+            assert_eq!(shaped.caret_x, [0, step, step + scaled(normal.caret_x[2] - normal.caret_x[1])]);
+            assert_eq!((shaped.glyphs[1].position.x, shaped.glyphs[1].advance_x), (step, scaled(normal.glyphs[1].advance_x)));
+            assert_eq!(shaped.size.height, normal.size.height);
+            page.pages[0].primitives = vec![crate::text_primitive("n", origin, "가가", &style, shaped)];
+            let encode = |format| renderer.encode(&page, format, &profile, &NoAssets).unwrap().bytes;
+            let pdf = lopdf::Document::load_mem(&encode("pdf")).unwrap();
+            let stream = pdf.get_page_content(pdf.get_pages()[&1]);
+            let content = lopdf::content::Content::decode(&stream).unwrap();
+            let matrices: Vec<_> = content.operations.iter().filter(|op| op.operator == "Tm").map(|op| &op.operands).collect();
+            assert_eq!(matrices.len(), 2);
+            for (i, tm) in matrices.iter().enumerate() {
+                assert_eq!((tm[0].as_float().unwrap(), tm[3].as_float().unwrap()), (sx as f32, 1.0));
+                assert!((tm[4].as_float().unwrap() - (origin.x + i as i64 * step) as f32 / EMU_PER_PT as f32).abs() < 0.001);
+            }
+            let svg = String::from_utf8(encode("svg")).unwrap();
+            assert_eq!(svg.contains(&format!("scale({sx} 1)")), milli != 1000);
+            let outline = String::from_utf8(encode("svg-outline")).unwrap();
+            let matrices: Vec<_> = outline.split("transform=\"matrix(").skip(1).map(|m| {
+                m.split_once(')').unwrap().0.split_whitespace().map(|n| n.parse::<f64>().unwrap()).collect::<Vec<_>>()
+            }).collect();
+            assert_eq!(matrices.len(), 2);
+            assert!((matrices[0][0] / -matrices[0][3] - sx).abs() < 1e-8);
+            assert_eq!(matrices[1][4], (origin.x + step) as f64);
+            let (w, _, pixels) = decode_image(&encode("png")).unwrap();
+            let mut bounds = [i64::MAX, i64::MAX, 0, 0];
+            for (i, _) in pixels.chunks_exact(4).enumerate().filter(|(_, px)| px[0] < 128) {
+                let (x, y) = ((i % w as usize) as i64, (i / w as usize) as i64);
+                bounds = [bounds[0].min(x), bounds[1].min(y), bounds[2].max(x), bounds[3].max(y)];
+            }
+            assert!(bounds[0] >= 144 && bounds[2] > bounds[0]);
+            (bounds[2] - bounds[0] + 1, bounds[3] - bounds[1] + 1)
+        });
+        eprintln!("가가 ink (width, height) at 100%, 50%, 150%: {ink:?}");
+        for (i, factor) in [(1, 1), (2, 3)] {
+            assert!((2 * ink[i].0 - ink[0].0 * factor).abs() <= 3 && ink[i].1 == ink[0].1);
+        }
+        for scale in [499, 2001] {
+            let style = Style { char_scale_x_milli: Some(scale), ..plain.clone() };
+            assert!(renderer.shape_text("가", &style).is_err());
+            page.pages[0].primitives = vec![crate::text_primitive("n", origin, "가가", &style, normal.clone())];
+            assert!(renderer.encode(&page, "png", &profile, &NoAssets).is_err());
+        }
+    }
+
     /// A format's own shaping (`Style::shaping`, DOCX) leaves out OpenType kerning and the default ligatures and contextual
     /// alternates: Pretendard has GPOS kerning and no legacy `kern` table, so its pairs then take their plain advances, kerned or
     /// not (each glyph's width rounds to whole EMU, hence one EMU a glyph).
@@ -398,6 +462,45 @@ mod turn_tests {
         assert_eq!(of("★"), ["Segoe UI Symbol", "Segoe UI Emoji"]);
         assert_eq!(of("✓"), ["Segoe UI Symbol", "Segoe UI Emoji"]);
         assert_eq!(of("☎"), ["Segoe UI Emoji", "Segoe UI Symbol"], "an emoji character");
+        for g in ["①", "⑳", "⓪", "⓫", "⓴", "⓿", "❶", "❿"] {
+            assert_eq!(of(g), ["Cambria Math"], "{g}");
+        }
+        for g in ["⑴", "⒈", "⒜", "⒵", "ⓐ", "ⓩ"] {
+            assert_eq!(of(g), ["MS Gothic"], "{g}");
+        }
+        assert_eq!(of("Ⓜ"), ["Segoe UI Emoji", "Segoe UI Symbol"], "an emoji character");
+        for g in ["➀", "➊", "➓"] {
+            assert_eq!(of(g), ["Segoe UI Symbol", "Segoe UI Emoji"], "{g}");
+        }
+    }
+
+    /// Enclosed numbers and letters of a DOCX run whose font lacks them (record 313, Word 16, Times New Roman 10 pt): ① in Cambria
+    /// Math on a line of 11.6 to 11.8 pt, ⑴ and ⓐ in MS Gothic on its East Asian line of 13.0 to 13.1 pt. Other formats' runs keep
+    /// the renderer's fallbacks. Needs the three fonts.
+    #[test]
+    fn word_runs_draw_enclosed_numbers_in_words_fonts() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = Renderer::new(&fonts).unwrap();
+        let shape = |text: &str, family: &str, word_fonts: bool| {
+            let shaping = word_fonts.then(|| TextShaping { word_fonts, ..TextShaping::default() });
+            renderer.shape_text(text, &Style { font_family: family.into(), font_size: 10 * EMU_PER_PT, shaping, ..Style::default() }).unwrap()
+        };
+        let faces = |shaped: &designllm_contracts::ShapedText| shaped.fonts_used.iter().map(|f| f.family.clone()).collect::<Vec<_>>();
+        if ["Times New Roman", "Cambria Math", "MS Gothic"].iter().any(|family| faces(&shape("A", family, false)) != [*family]) {
+            eprintln!("Times New Roman, Cambria Math or MS Gothic is not installed: skipped");
+            return;
+        }
+        for (text, family, low, high) in [("①", "Cambria Math", 11.6, 11.8), ("⑴", "MS Gothic", 12.95, 13.1), ("ⓐ", "MS Gothic", 12.95, 13.1)] {
+            let word = shape(text, "Times New Roman", true);
+            assert_eq!(faces(&word), [family], "{text}");
+            assert!(word.missing_glyphs.is_empty(), "{text}");
+            let line = word.east_asian_line as f64 / EMU_PER_PT as f64;
+            assert!((low..=high).contains(&line), "{text}: line {line:.2} pt, Word {low} to {high} pt");
+            assert_ne!(faces(&shape(text, "Times New Roman", false)), [family], "{text}: the renderer's own fallback");
+        }
+        // Text of a run naming Cambria Math has the same line, not its Windows height (55.80 pt).
+        let named = shape("T001", "Cambria Math", true).east_asian_line as f64 / EMU_PER_PT as f64;
+        assert!((11.6..=11.8).contains(&named), "Cambria Math text: line {named:.2} pt, Word 11.78 pt");
     }
 
     /// A DOCX run (`TextShaping::word_fonts`) of a font that is not installed is drawn in Cambria, its Hangul in Batang, and a font
@@ -444,6 +547,29 @@ mod turn_tests {
         assert_eq!(shape("가나", "Times New Roman", Some("Pretendard")), (line, depth), "the East Asian face drawing Hangul");
         let own = renderer.shape_text("Line", &Style { font_family: "Pretendard".into(), font_size: size, ..Style::default() }).unwrap();
         assert!(own.size.height < line, "the renderer's own line is unchanged: {} EMU", own.size.height);
+    }
+
+    /// HWP/HWPX 자간 (docs/office/hangul-character-shape-model.md §자간): each grapheme takes its class's percent of its own
+    /// advance, in the advance of the grapheme after it. With -50 for Hangul and +50 for Latin, the gap after `가` is -50% of
+    /// `가`'s advance and the gap after `i` is +50% of `i`'s advance, and the run's stored `letter_spacing` does not change that.
+    #[test]
+    fn character_spacing_is_a_percent_of_each_graphemes_own_advance() {
+        let renderer = renderer();
+        let size = 10 * EMU_PER_PT;
+        let shaped = |text: &str, percents: Option<[i64; 7]>| {
+            let shaping = percents.map(|p| TextShaping { char_spacing_percent: Some(p), ..TextShaping::default() });
+            renderer.shape_text(text, &Style { font_size: size, shaping, ..Style::default() }).unwrap()
+        };
+        let plain_ga = shaped("가", None).caret_x[1];
+        let plain_i = shaped("i", None).caret_x[1];
+        let spaced = shaped("가i", Some([-50, 50, 0, 0, 0, 0, 0]));
+        let near = |a: i64, b: i64| (a - b).abs() <= 3;
+        assert!(near(spaced.caret_x[1] - plain_ga, -plain_ga / 2), "가: {} of {plain_ga}", spaced.caret_x[1] - plain_ga);
+        let i_gap = spaced.caret_x[2] - spaced.caret_x[1];
+        assert!(near(i_gap - plain_i, plain_i / 2), "i: {} of {plain_i}", i_gap - plain_i);
+        let blank = shaped("가 ", Some([-50, 50, 0, 0, 0, 0, 0]));
+        let plain_space = shaped(" ", None).caret_x[1];
+        assert!(near(blank.caret_x[2] - blank.caret_x[1], plain_space + plain_space / 2), "a blank takes the Latin percent: {}", blank.caret_x[2] - blank.caret_x[1]);
     }
 
     /// Word's East Asian-Latin space (docs/office/word-autospace-model.md §4.1-§4.2): after the left grapheme of a Hangul-letter or

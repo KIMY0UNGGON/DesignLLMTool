@@ -1,51 +1,6 @@
 # Known differences of tests/excel_print_axes.rs from Excel (docs/office/excel-print.jsonl) and invariant breaks, one key per line.
 # The default test fails when a key is missing from this list or listed but no longer found. Bugs: docs/office/excel-print-axes.md.
 # Without Malgun Gothic the `pdf` lines are neither computed nor checked. Rewrite with DLT_WRITE_KNOWN=1 after review.
-chart chart/bar2/manual/add_series Data 0 axis 1 fmt
-chart chart/bar2/manual/add_series Data 0 axis 1 linked
-chart chart/bar2/manual/add_series Data 0 axis 1 major
-chart chart/bar2/manual/add_series Data 0 axis 1 max
-chart chart/bar2/manual/add_series Data 0 axis 1 min
-chart chart/bar2/manual/change_type Data 0 axis 1 fmt
-chart chart/bar2/manual/change_type Data 0 axis 1 linked
-chart chart/bar2/manual/change_type Data 0 axis 1 major
-chart chart/bar2/manual/change_type Data 0 axis 1 max
-chart chart/bar2/manual/change_type Data 0 axis 1 min
-chart chart/bar2/manual/edit_title Data 0 axis 1 fmt
-chart chart/bar2/manual/edit_title Data 0 axis 1 linked
-chart chart/bar2/manual/edit_title Data 0 axis 1 major
-chart chart/bar2/manual/edit_title Data 0 axis 1 max
-chart chart/bar2/manual/edit_title Data 0 axis 1 min
-chart chart/col1/manual/add_series Data 0 axis 1 fmt
-chart chart/col1/manual/add_series Data 0 axis 1 linked
-chart chart/col1/manual/add_series Data 0 axis 1 major
-chart chart/col1/manual/add_series Data 0 axis 1 max
-chart chart/col1/manual/add_series Data 0 axis 1 min
-chart chart/col1/manual/change_type Data 0 axis 1 fmt
-chart chart/col1/manual/change_type Data 0 axis 1 linked
-chart chart/col1/manual/change_type Data 0 axis 1 major
-chart chart/col1/manual/change_type Data 0 axis 1 max
-chart chart/col1/manual/change_type Data 0 axis 1 min
-chart chart/col1/manual/edit_title Data 0 axis 1 fmt
-chart chart/col1/manual/edit_title Data 0 axis 1 linked
-chart chart/col1/manual/edit_title Data 0 axis 1 major
-chart chart/col1/manual/edit_title Data 0 axis 1 max
-chart chart/col1/manual/edit_title Data 0 axis 1 min
-chart chart/col2/manual/add_series Data 0 axis 1 fmt
-chart chart/col2/manual/add_series Data 0 axis 1 linked
-chart chart/col2/manual/add_series Data 0 axis 1 major
-chart chart/col2/manual/add_series Data 0 axis 1 max
-chart chart/col2/manual/add_series Data 0 axis 1 min
-chart chart/col2/manual/change_type Data 0 axis 1 fmt
-chart chart/col2/manual/change_type Data 0 axis 1 linked
-chart chart/col2/manual/change_type Data 0 axis 1 major
-chart chart/col2/manual/change_type Data 0 axis 1 max
-chart chart/col2/manual/change_type Data 0 axis 1 min
-chart chart/col2/manual/edit_title Data 0 axis 1 fmt
-chart chart/col2/manual/edit_title Data 0 axis 1 linked
-chart chart/col2/manual/edit_title Data 0 axis 1 major
-chart chart/col2/manual/edit_title Data 0 axis 1 max
-chart chart/col2/manual/edit_title Data 0 axis 1 min
 chart chart/col2_secondary/auto/extend_cols refused
 chart chart/col2_secondary/auto/extend_rows refused
 chart chart/col2_secondary/auto/shrink_cols refused
@@ -57,38 +12,6 @@ chart chart/col2_secondary/manual/extend_cols refused
 chart chart/col2_secondary/manual/extend_rows refused
 chart chart/col2_secondary/manual/shrink_cols refused
 chart chart/col2_secondary/manual/shrink_rows refused
-chart chart/col3/manual/add_series Data 0 axis 1 fmt
-chart chart/col3/manual/add_series Data 0 axis 1 linked
-chart chart/col3/manual/add_series Data 0 axis 1 major
-chart chart/col3/manual/add_series Data 0 axis 1 max
-chart chart/col3/manual/add_series Data 0 axis 1 min
-chart chart/col3/manual/change_type Data 0 axis 1 fmt
-chart chart/col3/manual/change_type Data 0 axis 1 linked
-chart chart/col3/manual/change_type Data 0 axis 1 major
-chart chart/col3/manual/change_type Data 0 axis 1 max
-chart chart/col3/manual/change_type Data 0 axis 1 min
-chart chart/col3/manual/edit_title Data 0 axis 1 fmt
-chart chart/col3/manual/edit_title Data 0 axis 1 linked
-chart chart/col3/manual/edit_title Data 0 axis 1 major
-chart chart/col3/manual/edit_title Data 0 axis 1 max
-chart chart/col3/manual/edit_title Data 0 axis 1 min
-chart chart/combo2/auto/extend_cols Data 0 series 2 group
-chart chart/combo2/manual/add_series Data 0 axis 1 fmt
-chart chart/combo2/manual/add_series Data 0 axis 1 linked
-chart chart/combo2/manual/add_series Data 0 axis 1 major
-chart chart/combo2/manual/add_series Data 0 axis 1 max
-chart chart/combo2/manual/add_series Data 0 axis 1 min
-chart chart/combo2/manual/change_type Data 0 axis 1 fmt
-chart chart/combo2/manual/change_type Data 0 axis 1 linked
-chart chart/combo2/manual/change_type Data 0 axis 1 major
-chart chart/combo2/manual/change_type Data 0 axis 1 max
-chart chart/combo2/manual/change_type Data 0 axis 1 min
-chart chart/combo2/manual/edit_title Data 0 axis 1 fmt
-chart chart/combo2/manual/edit_title Data 0 axis 1 linked
-chart chart/combo2/manual/edit_title Data 0 axis 1 major
-chart chart/combo2/manual/edit_title Data 0 axis 1 max
-chart chart/combo2/manual/edit_title Data 0 axis 1 min
-chart chart/combo2/manual/extend_cols Data 0 series 2 group
 chart chart/combo2_secondary/auto/extend_cols refused
 chart chart/combo2_secondary/auto/extend_rows refused
 chart chart/combo2_secondary/auto/shrink_cols refused
@@ -100,207 +23,24 @@ chart chart/combo2_secondary/manual/extend_cols refused
 chart chart/combo2_secondary/manual/extend_rows refused
 chart chart/combo2_secondary/manual/shrink_cols refused
 chart chart/combo2_secondary/manual/shrink_rows refused
-chart chart/combo3/auto/extend_cols Data 0 series 3 group
-chart chart/combo3/manual/add_series Data 0 axis 1 fmt
-chart chart/combo3/manual/add_series Data 0 axis 1 linked
-chart chart/combo3/manual/add_series Data 0 axis 1 major
-chart chart/combo3/manual/add_series Data 0 axis 1 max
-chart chart/combo3/manual/add_series Data 0 axis 1 min
-chart chart/combo3/manual/change_type Data 0 axis 1 fmt
-chart chart/combo3/manual/change_type Data 0 axis 1 linked
-chart chart/combo3/manual/change_type Data 0 axis 1 major
-chart chart/combo3/manual/change_type Data 0 axis 1 max
-chart chart/combo3/manual/change_type Data 0 axis 1 min
-chart chart/combo3/manual/edit_title Data 0 axis 1 fmt
-chart chart/combo3/manual/edit_title Data 0 axis 1 linked
-chart chart/combo3/manual/edit_title Data 0 axis 1 major
-chart chart/combo3/manual/edit_title Data 0 axis 1 max
-chart chart/combo3/manual/edit_title Data 0 axis 1 min
-chart chart/combo3/manual/extend_cols Data 0 series 3 group
-chart chart/insert/area Data 0 auto_title_deleted
-chart chart/insert/area Data 0 title
-chart chart/insert/bar_clustered Data 0 auto_title_deleted
-chart chart/insert/bar_clustered Data 0 title
-chart chart/insert/column_clustered Data 0 auto_title_deleted
-chart chart/insert/column_clustered Data 0 title
-chart chart/insert/line Data 0 auto_title_deleted
-chart chart/insert/line Data 0 title
-chart chart/insert/pie Data 0 auto_title_deleted
-chart chart/insert/pie Data 0 legend
-chart chart/insert/pie Data 0 title
-chart chart/insert/scatter Data 0 auto_title_deleted
-chart chart/insert/scatter Data 0 title
-chart chart/line2/manual/add_series Data 0 axis 1 fmt
-chart chart/line2/manual/add_series Data 0 axis 1 linked
-chart chart/line2/manual/add_series Data 0 axis 1 major
-chart chart/line2/manual/add_series Data 0 axis 1 max
-chart chart/line2/manual/add_series Data 0 axis 1 min
-chart chart/line2/manual/change_type Data 0 axis 1 fmt
-chart chart/line2/manual/change_type Data 0 axis 1 linked
-chart chart/line2/manual/change_type Data 0 axis 1 major
-chart chart/line2/manual/change_type Data 0 axis 1 max
-chart chart/line2/manual/change_type Data 0 axis 1 min
-chart chart/line2/manual/edit_title Data 0 axis 1 fmt
-chart chart/line2/manual/edit_title Data 0 axis 1 linked
-chart chart/line2/manual/edit_title Data 0 axis 1 major
-chart chart/line2/manual/edit_title Data 0 axis 1 max
-chart chart/line2/manual/edit_title Data 0 axis 1 min
-chart chart/other/col2/auto/cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/col2/auto/cells/delete_source Report 0 series 0 val_cache
-chart chart/other/col2/auto/cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/col2/auto/cells/delete_source Report 0 series 1 val_cache
 chart chart/other/col2/auto/cells/set_data refused
-chart chart/other/col2/auto/no_cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/col2/auto/no_cells/delete_source Report 0 series 0 val_cache
-chart chart/other/col2/auto/no_cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/col2/auto/no_cells/delete_source Report 0 series 1 val_cache
-chart chart/other/col2/manual/cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/col2/manual/cells/delete_source Report 0 series 0 val_cache
-chart chart/other/col2/manual/cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/col2/manual/cells/delete_source Report 0 series 1 val_cache
 chart chart/other/col2/manual/cells/set_data refused
-chart chart/other/combo2_secondary/auto/cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/combo2_secondary/auto/cells/delete_source Report 0 series 0 val_cache
-chart chart/other/combo2_secondary/auto/cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/combo2_secondary/auto/cells/delete_source Report 0 series 1 val_cache
 chart chart/other/combo2_secondary/auto/cells/set_data refused
-chart chart/other/combo2_secondary/auto/no_cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/combo2_secondary/auto/no_cells/delete_source Report 0 series 0 val_cache
-chart chart/other/combo2_secondary/auto/no_cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/combo2_secondary/auto/no_cells/delete_source Report 0 series 1 val_cache
-chart chart/other/combo2_secondary/manual/cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/combo2_secondary/manual/cells/delete_source Report 0 series 0 val_cache
-chart chart/other/combo2_secondary/manual/cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/combo2_secondary/manual/cells/delete_source Report 0 series 1 val_cache
 chart chart/other/combo2_secondary/manual/cells/set_data refused
-chart chart/other/line2/auto/cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/line2/auto/cells/delete_source Report 0 series 0 val_cache
-chart chart/other/line2/auto/cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/line2/auto/cells/delete_source Report 0 series 1 val_cache
 chart chart/other/line2/auto/cells/set_data refused
-chart chart/other/line2/auto/no_cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/line2/auto/no_cells/delete_source Report 0 series 0 val_cache
-chart chart/other/line2/auto/no_cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/line2/auto/no_cells/delete_source Report 0 series 1 val_cache
-chart chart/other/line2/manual/cells/delete_source Report 0 series 0 cat_cache
-chart chart/other/line2/manual/cells/delete_source Report 0 series 0 val_cache
-chart chart/other/line2/manual/cells/delete_source Report 0 series 1 cat_cache
-chart chart/other/line2/manual/cells/delete_source Report 0 series 1 val_cache
 chart chart/other/line2/manual/cells/set_data refused
-chart chart/other/scatter2/auto/cells/delete_source Report 0 series 0 x_cache
-chart chart/other/scatter2/auto/cells/delete_source Report 0 series 0 y_cache
-chart chart/other/scatter2/auto/cells/delete_source Report 0 series 1 x_cache
-chart chart/other/scatter2/auto/cells/delete_source Report 0 series 1 y_cache
 chart chart/other/scatter2/auto/cells/set_data refused
-chart chart/other/scatter2/auto/no_cells/delete_source Report 0 series 0 x_cache
-chart chart/other/scatter2/auto/no_cells/delete_source Report 0 series 0 y_cache
-chart chart/other/scatter2/auto/no_cells/delete_source Report 0 series 1 x_cache
-chart chart/other/scatter2/auto/no_cells/delete_source Report 0 series 1 y_cache
-chart chart/other/scatter2/manual/cells/delete_source Report 0 series 0 x_cache
-chart chart/other/scatter2/manual/cells/delete_source Report 0 series 0 y_cache
-chart chart/other/scatter2/manual/cells/delete_source Report 0 series 1 x_cache
-chart chart/other/scatter2/manual/cells/delete_source Report 0 series 1 y_cache
 chart chart/other/scatter2/manual/cells/set_data refused
-chart chart/pie1/auto/add_series Data 0 series count
-chart chart/pie1/auto/extend_cols Data 0 series count
-chart chart/scatter2/manual/add_series Data 0 axis 1 fmt
-chart chart/scatter2/manual/add_series Data 0 axis 1 linked
-chart chart/scatter2/manual/add_series Data 0 axis 1 major
-chart chart/scatter2/manual/add_series Data 0 axis 1 max
-chart chart/scatter2/manual/add_series Data 0 axis 1 min
-chart chart/scatter2/manual/change_type Data 0 axis 1 fmt
-chart chart/scatter2/manual/change_type Data 0 axis 1 linked
-chart chart/scatter2/manual/change_type Data 0 axis 1 major
-chart chart/scatter2/manual/change_type Data 0 axis 1 max
-chart chart/scatter2/manual/change_type Data 0 axis 1 min
-chart chart/scatter2/manual/change_type Data 0 series 0 cat
-chart chart/scatter2/manual/change_type Data 0 series 0 cat_cache
-chart chart/scatter2/manual/change_type Data 0 series 1 cat
-chart chart/scatter2/manual/change_type Data 0 series 1 cat_cache
-chart chart/scatter2/manual/edit_title Data 0 axis 1 fmt
-chart chart/scatter2/manual/edit_title Data 0 axis 1 linked
-chart chart/scatter2/manual/edit_title Data 0 axis 1 major
-chart chart/scatter2/manual/edit_title Data 0 axis 1 max
-chart chart/scatter2/manual/edit_title Data 0 axis 1 min
-pdf chart/bar2/manual/add_series page 1 text
-pdf chart/bar2/manual/change_type page 1 text
-pdf chart/bar2/manual/edit_title page 1 text
-pdf chart/col1/manual/add_series page 1 text
-pdf chart/col1/manual/change_type page 1 text
-pdf chart/col1/manual/edit_title page 1 text
-pdf chart/col2/manual/add_series page 1 text
-pdf chart/col2/manual/change_type page 1 text
-pdf chart/col2/manual/edit_title page 1 text
-pdf chart/col2_secondary/auto/touch page 1 text
-pdf chart/col2_secondary/manual/touch page 1 text
-pdf chart/col3/manual/add_series page 1 text
-pdf chart/col3/manual/change_type page 1 text
-pdf chart/col3/manual/edit_title page 1 text
-pdf chart/combo2/manual/add_series page 1 text
-pdf chart/combo2/manual/change_type page 1 text
-pdf chart/combo2/manual/edit_title page 1 text
-pdf chart/combo2_secondary/auto/touch page 1 text
-pdf chart/combo2_secondary/manual/touch page 1 text
-pdf chart/combo3/manual/add_series page 1 text
-pdf chart/combo3/manual/change_type page 1 text
-pdf chart/combo3/manual/edit_title page 1 text
-pdf chart/insert/area page 1 text
-pdf chart/insert/bar_clustered page 1 text
-pdf chart/insert/column_clustered page 1 text
-pdf chart/insert/line page 1 text
-pdf chart/insert/pie page 1 text
-pdf chart/insert/scatter page 1 text
-pdf chart/line2/manual/add_series page 1 text
-pdf chart/line2/manual/change_type page 1 text
-pdf chart/line2/manual/edit_title page 1 text
 pdf chart/other/col2/auto/cells/delete_source page 1 text
 pdf chart/other/col2/auto/no_cells/delete_source page 1 text
-pdf chart/other/col2/manual/cells/delete_source page 1 text
 pdf chart/other/combo2_secondary/auto/cells/delete_source page 1 text
-pdf chart/other/combo2_secondary/auto/cells/touch page 2 text
 pdf chart/other/combo2_secondary/auto/no_cells/delete_source page 1 text
-pdf chart/other/combo2_secondary/auto/no_cells/touch page 2 text
-pdf chart/other/combo2_secondary/manual/cells/delete_source page 1 text
-pdf chart/other/combo2_secondary/manual/cells/touch page 2 text
 pdf chart/other/line2/auto/cells/delete_source page 1 text
 pdf chart/other/line2/auto/no_cells/delete_source page 1 text
-pdf chart/other/line2/manual/cells/delete_source page 1 text
 pdf chart/other/scatter2/auto/cells/delete_source page 1 text
 pdf chart/other/scatter2/auto/no_cells/delete_source page 1 text
 pdf chart/other/scatter2/manual/cells/delete_source page 1 text
-pdf chart/scatter2/manual/add_series page 1 text
-pdf chart/scatter2/manual/change_type page 1 text
-pdf chart/scatter2/manual/edit_title page 1 text
-pdf print/breaks/both/fit1x0 page 1 markers
-pdf print/breaks/both/fit1x0 page 2 markers
-pdf print/breaks/both/fit1x0 pages
-pdf print/breaks/colE/fit1x0 page 1 markers
-pdf print/breaks/colE/fit1x0 page 2 markers
-pdf print/formats/fit1x1_area page 1 text
-pdf print/formats/plain page 1 text
-pdf print/formats/title_row page 1 text
-pdf print/formats/title_row page 2 text
-pdf print/objects/across_page page 1 text
-pdf print/objects/across_page page 2 markers
-pdf print/objects/across_page page 2 text
-pdf print/objects/beyond_cells page 3 markers
-pdf print/objects/chart/hidden page 1 text
-pdf print/objects/chart/off page 1 text
-pdf print/objects/mixed page 1 images
-pdf print/objects/mixed page 1 text
 pdf print/objects/only_objects page 1 text
-pdf print/objects/picture/hidden page 1 images
-pdf print/objects/picture/off page 1 images
-pdf print/objects/shape/hidden page 1 text
-pdf print/objects/shape/off page 1 text
-pdf print/objects/textbox/hidden page 1 text
-pdf print/objects/textbox/off page 1 text
-pdf print/overflow/colbreak_E page 1 text
-pdf print/overflow/colbreak_E page 2 text
-pdf print/overflow/fit1x0 page 1 text
-pdf print/overflow/landscape page 1 text
-pdf print/overflow/zoom100 page 1 text
-pdf print/overflow/zoom100 page 2 text
 pdf print/page/Letter/landscape/fit1x0 page 1 markers
 pdf print/page/Letter/landscape/fit1x0 page 1 size
 pdf print/page/Letter/landscape/fit1x0 page 2 markers

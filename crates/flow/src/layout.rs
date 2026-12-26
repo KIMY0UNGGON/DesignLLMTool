@@ -29,7 +29,8 @@
 //!   grapheme_rects (one per logical grapheme, line-box height).
 //! - Empty lines get a zero-width region with an empty range; paragraph/table blocks and cells
 //!   get regions without logical_range; images and opaque blocks get node regions.
-use crate::linebreak::{break_between, closing_mark, east_asian, is_space, word_break_between, EastAsianLang, WordBreaks as EastAsianBreaks};
+use crate::character_spacing::{spacing_part, CharShape};
+use crate::linebreak::{break_between, closing_mark, east_asian, hangul_break_between, is_space, word_break_between, EastAsianLang, WordBreaks as EastAsianBreaks};
 use crate::text::{is_forced_break, LogicalParagraph};
 use crate::text_links::TextLinkSpan;
 use crate::frames::Frames;
@@ -39,9 +40,15 @@ use designllm_render::mul_div_round;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Range;
+use std::rc::Rc;
 use unicode_segmentation::UnicodeSegmentation;
 
+mod hangul_columns;
+mod hangul_floats;
 mod wrap;
+use crate::drawings::HangulDrawing;
+pub use hangul_columns::{ColumnZone, ColumnsEnd, NotePlace, PageStarts, SectionColumns, ZoneDirection, ZoneKind, ZoneLine};
+pub use hangul_floats::{HangulAlign, HangulAxis, HangulFloat, HangulFrom, HangulSplit, HangulWrap};
 pub use wrap::{float_frame, FloatAxis, FloatWrap, WrapMode, WrapSides};
 
 pub const LAYOUT_ENGINE: &str = "designllm-flow";
@@ -53,6 +60,8 @@ const MARKER_SPACE_PER_MILLE: i64 = 278;
 /// Table cell padding (left/right 0.075 inch, top/bottom 0.5 mm).
 pub const CELL_PADDING_X: i64 = 68_580;
 pub const CELL_PADDING_Y: i64 = 18_000;
+/// The cell margins of a table without a frame of its own: top, right, bottom, left.
+pub const CELL_PADDING: [i64; 4] = [CELL_PADDING_Y, CELL_PADDING_X, CELL_PADDING_Y, CELL_PADDING_X];
 const MAX_NESTING: usize = 16;
 
 /// Lay out every section into pages (see module docs for the interpretation of the model).
@@ -63,7 +72,7 @@ pub fn layout_flow(document: &FlowDocument, context: &EngineContext<'_>) -> DltR
 /// [`layout_flow`] with the hyperlinks of text ranges (see `text_links`). A span with an empty range or with a URL that
 /// `check_interaction_url` refuses gives no link region.
 pub fn layout_flow_with_links(document: &FlowDocument, links: &[TextLinkSpan], context: &EngineContext<'_>) -> DltResult<RenderScene> {
-    layout_flow_folding(document, links, Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default(), context).map(|(scene, _)| scene)
+    layout_flow_folding(document, links, Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default(), context).map(|(scene, _)| scene)
 }
 
 /// The interval of the default tab stops (EMU) of [`LayoutOptions::default_tab_stop`]: the given value when it is positive, else
@@ -244,6 +253,8 @@ pub struct LayoutOptions<'a> {
     /// natural height, its text centred in them; a multiple is at least that many pitches, an at-least line at least its value, and
     /// an exact line keeps its value. A line with a picture keeps its rule. A paragraph missing from the map takes no grid.
     pub line_grid: Option<&'a BTreeMap<Id, i64>>,
+    /// DOCX automatic text line spacing in 240ths, before rounding to an editable percentage.
+    pub line_units: Option<&'a BTreeMap<Id, i64>>,
     /// DOCX ([`LayoutModel::Word`]) in compatibility mode 15: a justified line squeezes its spaces to hold one more word (Word 16,
     /// docs/office/word-justify-model.md §3). The word comes onto the line when the line, at its natural width, overflows by no more
     /// than a quarter of the line's spaces before it (the spaces after the line's last tab) and by no more than 0.34 of the word and
@@ -290,6 +301,8 @@ pub struct LayoutOptions<'a> {
     /// The height in EMU of the separator above the notes of a page whose first note continues from the previous page (Word's
     /// continuation separator). It replaces `note_separator` on such a page.
     pub note_continuation: i64,
+    /// HWP and HWPX: what Hangul's rules need beside `hangul_lines` ([`HangulLayout`]).
+    pub hangul: Option<&'a HangulLayout>,
     /// HWP and DOCX: the frame of each table by its id ([`TableInsets`]). A table missing from the map keeps the default cell
     /// inset and no outer margin.
     pub table_insets: Option<&'a BTreeMap<Id, TableInsets>>,
@@ -369,13 +382,13 @@ pub struct HiddenText {
     pub deleted_marks: BTreeSet<Id>,
 }
 
-/// The frame of one table in a Hangul document ([`LayoutOptions::table_insets`]): the inset of its cell text and its outer
-/// margin, in EMU. The left and top margins move the table; the top and bottom margins add space above and below it.
+/// The frame of one table in a Hangul document ([`LayoutOptions::table_insets`]): the margins of the cells that have none of
+/// their own (top, right, bottom, left) and its outer margin, in EMU. The left and top margins move the table; the top and bottom margins add space above and below it.
 /// A DOCX table uses `outside_left` alone: the x of its column grid from the left edge of the text area (Word's indent, half
 /// its left border, or less its first cell's left margin, word-layout-model.md §4.6); it may be negative.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TableInsets {
-    pub cell_padding_x: i64,
+    pub cell_padding: [i64; 4],
     pub outside_left: i64,
     pub outside_top: i64,
     pub outside_bottom: i64,
@@ -394,6 +407,8 @@ pub struct TableRowFlags {
     pub heights: Vec<Option<RowHeight>>,
     pub borders: Option<TableBorders>,
     pub lines: Vec<i64>,
+    /// DOCX cells (row, grid column) whose empty end mark takes no height.
+    pub hide_marks: BTreeSet<(usize, usize)>,
 }
 
 /// How a row height value applies (`w:trHeight/@w:hRule`; a missing rule is `AtLeast`).
@@ -433,6 +448,92 @@ pub struct NoteSlice {
     pub end: usize,
     /// Whether the lines continue a note from the previous page (see [`LayoutOptions::note_continuation`]).
     pub continued: bool,
+    /// Hangul: the left edge on the page and the width of the column the lines stand in; `None` for the whole text area
+    /// ([`HangulLayout::note_places`]).
+    pub column: Option<(i64, i64)>,
+}
+
+/// The settings of a Hangul document that its layout needs ([`LayoutOptions::hangul`]).
+#[derive(Debug, Clone, Default)]
+pub struct HangulLayout {
+    /// The spacing of the note area of each section by section id, in place of [`LayoutOptions::note_separator`] and
+    /// [`LayoutOptions::note_continuation`]. With `hangul_lines` a reference never moves for its note: what does not fit under it goes
+    /// to the next page.
+    pub note_spacing: BTreeMap<Id, NoteSpacing>,
+    /// The paragraphs whose Korean text breaks at spaces only (`breakNonLatinWord="BREAK_WORD"`, 어절). The others break between any two
+    /// syllables ([`hangul_break_between`]).
+    pub keep_words: BTreeSet<Id>,
+    /// The least height of each row of a table by table id, the cell margins in it (docs/office/hangul-table-model.md). A row
+    /// with more text is taller.
+    pub row_heights: BTreeMap<Id, Vec<i64>>,
+    /// The tables treated as a character (글자처럼 취급). Hangul never splits one: it moves whole to the next page, and one taller
+    /// than the page runs over its bottom.
+    pub whole_tables: BTreeSet<Id>,
+    /// The line of each table and picture that is treated as a character and is alone in its paragraph, by object id.
+    pub object_lines: BTreeMap<Id, ObjectLine>,
+    /// The paragraphs that hold one object and no text but blanks. The model keeps such a paragraph beside its object, for its page
+    /// break or its blanks; the line is the object's, so the paragraph takes none while it has no text.
+    pub object_hosts: BTreeSet<Id>,
+    /// HWPX: the floating tables and pictures by block id ([`HangulFloat`], docs/office/hangul-floating-objects-model.md). Each is a
+    /// block beside its host paragraph, and is placed with the line that holds it.
+    pub floats: BTreeMap<Id, HangulFloat>,
+    /// The drawing objects (docs/office/hangul-drawing-objects-model.md), which are no blocks of the document: one that is treated as a
+    /// character by the id of its protected run, whose box it takes, and a floating one by its id in `floats`.
+    pub drawings: BTreeMap<Id, HangulDrawing>,
+    /// The right margin (EMU) of each paragraph that has one, by id: every line ends that much before the right of its column, cell or
+    /// note, or past it when the margin is negative (docs/office/hangul-columns-margin-model.md). It is no
+    /// [`ParagraphFormat::right_indent`]: the HWP and HWPX writers cannot store that value and refuse a document that has it.
+    pub right_indents: BTreeMap<Id, i64>,
+    /// The column definitions by section id; a section without an entry has one column (docs/office/hangul-columns-margin-model.md).
+    pub columns: BTreeMap<Id, SectionColumns>,
+    /// 장평, 상대 크기 and 글자 위치 of the text runs, by run id; a run without an entry has none (character_spacing.rs).
+    pub char_shapes: BTreeMap<Id, CharShape>,
+    /// The blocks with a column break before them (단 나누기).
+    pub column_breaks: BTreeSet<Id>,
+    /// Where the footnotes of each section stand in columns, by section id.
+    pub note_places: BTreeMap<Id, NotePlace>,
+    /// The page numbers, for the columns that change sides with them.
+    pub page_starts: PageStarts,
+}
+
+/// The line of an object that is alone in its paragraph (EMU, docs/office/hangul-table-model.md). The line is as high as the object
+/// with its outer margins.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObjectLine {
+    /// The spacing below the line. A page end and the end of a table cell do not count it.
+    pub spacing: i64,
+    /// The spacing of the paragraph above and below.
+    pub before: i64,
+    pub after: i64,
+    /// The outer margins of a picture above and below. Those of a table are in its [`TableInsets`].
+    pub margin_top: i64,
+    pub margin_bottom: i64,
+}
+
+impl ObjectLine {
+    /// The spacing below a line of `font_size` with a line spacing of `percent`: the object's own height does not scale it.
+    pub fn percent_spacing(font_size: i64, percent: i64) -> i64 {
+        mul_div_round(font_size, (percent - 100).max(0), 100)
+    }
+}
+
+/// The spacing of a Hangul section's note area (EMU, docs/office/hangul-page-stories-model.md): `separator` above the first note,
+/// also when that note goes on from the page before, and `between` two notes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoteSpacing {
+    pub separator: i64,
+    pub between: i64,
+}
+
+/// What the layout knows of each page beside what it draws, in page order (see [`layout_flow_pages`]).
+#[derive(Debug, Clone, Default)]
+pub struct LaidPages {
+    /// The note lines of each page.
+    pub notes: Vec<Vec<NoteSlice>>,
+    /// The bottom (EMU) of the lowest body text of each page, without the spacing below its last line; 0 on a page without body.
+    pub text_bottoms: Vec<i64>,
+    /// Hangul: where the sections with columns end, by section id.
+    pub column_ends: BTreeMap<Id, ColumnsEnd>,
 }
 
 /// One line of a block list laid out alone (see [`lines_of`]).
@@ -460,14 +561,18 @@ pub struct LaidLine {
 /// without runs ([`LayoutOptions::mark_styles`]), the left indents ([`LayoutOptions::left_indents`]) and the list markers with their
 /// layout ([`LayoutOptions::list_markers`], [`LayoutOptions::list_layouts`]) and the document grid ([`LayoutOptions::line_grid`]); the
 /// lines follow Word's spacing whatever its
-/// `model` says.
+/// `model` says. With [`LayoutOptions::hangul_lines`] they follow Hangul's: the spacings between two paragraphs add up, and a line's box
+/// ends at the bottom of its text.
 pub fn lines_of(blocks: &[FlowBlock], width: i64, options: &LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<Vec<LaidLine>> {
     Ok(lines_and_diagnostics_of(blocks, width, options, context)?.0)
 }
 
 /// [`lines_of`] with the diagnostics of the layout (such as `DOC_CONTENT_CLIPPED` for a note's exact row that hides its text).
 pub fn lines_and_diagnostics_of(blocks: &[FlowBlock], width: i64, options: &LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<(Vec<LaidLine>, Vec<Diagnostic>)> {
-    let mut layouter = Layouter::blank(context.renderer, LayoutModel::Word);
+    let mut layouter = Layouter::blank(context.renderer, if options.hangul_lines { LayoutModel::Legacy } else { LayoutModel::Word });
+    layouter.hangul_lines = options.hangul_lines;
+    layouter.hangul = options.hangul.cloned().unwrap_or_default();
+    layouter.frames = options.frames.cloned().unwrap_or_default();
     if let Some(table_rows) = options.table_rows {
         layouter.table_rows = table_rows.clone();
     }
@@ -481,7 +586,7 @@ pub fn lines_and_diagnostics_of(blocks: &[FlowBlock], width: i64, options: &Layo
         layouter.left_indents = left_indents.clone();
     }
     if let Some(list_markers) = options.list_markers {
-        layouter.list_markers = list_markers.clone();
+        layouter.list_markers = drawn_markers(list_markers);
     }
     if let Some(list_layouts) = options.list_layouts {
         layouter.list_layouts = list_layouts.clone();
@@ -493,6 +598,7 @@ pub fn lines_and_diagnostics_of(blocks: &[FlowBlock], width: i64, options: &Layo
     if let Some(line_grid) = options.line_grid {
         layouter.line_grid = line_grid.clone();
     }
+    layouter.line_units = options.line_units.cloned().unwrap_or_default();
     layouter.squeeze = options.justify_squeeze;
     layouter.distributed = options.distributed.cloned().unwrap_or_default();
     layouter.char_cells = options.char_cells.cloned().unwrap_or_default();
@@ -507,13 +613,14 @@ pub fn lines_and_diagnostics_of(blocks: &[FlowBlock], width: i64, options: &Layo
     let blocks = layouter.joined_blocks(blocks);
     for block in blocks.iter() {
         for unit in layouter.block_units(block, width, None)? {
-            let gap = if lines.is_empty() { unit.gap_before } else { pending.max(unit.gap_before) };
+            let gap = if lines.is_empty() { unit.gap_before } else if options.hangul_lines { pending + unit.gap_before } else { pending.max(unit.gap_before) };
             let top = bottom + gap;
             bottom = top + unit.height;
             pending = unit.gap_after;
             let (ink_top, ink_bottom) = unit.regions.iter().map(|r| (r.bounds.y, r.bounds.y + r.bounds.height)).fold(None, |extent: Option<(i64, i64)>, (t, b)| {
                 Some(extent.map_or((t, b), |(t0, b0)| (t0.min(t), b0.max(b))))
             }).unwrap_or((0, unit.height));
+            let (ink_top, ink_bottom) = if options.hangul_lines { (0, unit.height - unit.fit_slack) } else { (ink_top, ink_bottom) };
             lines.push(LaidLine { top, box_top: top + ink_top, box_bottom: top + ink_bottom, primitives: unit.items, clips: unit.clips });
         }
     }
@@ -523,7 +630,7 @@ pub fn lines_and_diagnostics_of(blocks: &[FlowBlock], width: i64, options: &Layo
 /// The room lines `first..end` of a note take on a page: from the top of line `first` to the bottom of the lowest line box among them, so
 /// the leading above the text counts, as it did when a whole note was measured from its top. `lines` holds the top and the bottom of
 /// the box of each line. Zero when `end` is not after `first`.
-fn note_extent(lines: &[(i64, i64)], first: usize, end: usize) -> i64 {
+pub(crate) fn note_extent(lines: &[(i64, i64)], first: usize, end: usize) -> i64 {
     if end <= first || end > lines.len() {
         return 0;
     }
@@ -554,6 +661,11 @@ pub fn layout_flow_with_options(document: &FlowDocument, links: &[TextLinkSpan],
 
 /// [`layout_flow_with_options`] that also returns the note lines of each page, in page order (see [`NoteSlice`]).
 pub fn layout_flow_with_notes(document: &FlowDocument, links: &[TextLinkSpan], options: LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<(RenderScene, Vec<Vec<NoteSlice>>)> {
+    layout_flow_pages(document, links, options, context).map(|(scene, pages)| (scene, pages.notes))
+}
+
+/// [`layout_flow_with_options`] that also returns the note lines and the text bottom of each page.
+pub fn layout_flow_pages(document: &FlowDocument, links: &[TextLinkSpan], options: LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<(RenderScene, LaidPages)> {
     let folding = options.page_break_carriers.map_or(Folding::Off, Folding::Listed);
     let no_indents = BTreeMap::new();
     let no_pictures = BTreeMap::new();
@@ -567,6 +679,7 @@ pub fn layout_flow_with_notes(document: &FlowDocument, links: &[TextLinkSpan], o
     let no_tops = BTreeMap::new();
     let no_bottoms = BTreeMap::new();
     let no_notes = BTreeMap::new();
+    let no_hangul = HangulLayout::default();
     let no_widows = BTreeSet::new();
     let no_distributed = BTreeSet::new();
     let no_cells = BTreeMap::new();
@@ -577,23 +690,23 @@ pub fn layout_flow_with_notes(document: &FlowDocument, links: &[TextLinkSpan], o
     let no_hidden = HiddenText::default();
     let no_frames = Frames::default();
     let edges = wrap::EdgeFrames { sections: options.edge_frames.cloned().unwrap_or_default(), min_side: options.edge_frame_side, body: options.body_frames.cloned().unwrap_or_default() };
-    layout_flow_folding(document, links, folding, options.left_indents.unwrap_or(&no_indents), options.inline_pictures.unwrap_or(&no_pictures), options.zero_advance.unwrap_or(&no_anchors), options.list_markers.unwrap_or(&no_markers), options.list_layouts.unwrap_or(&no_list_layouts), options.hangul_lines, options.model, options.table_insets.unwrap_or(&no_insets), options.table_rows.unwrap_or(&no_rows), options.first_page_tops.unwrap_or(&no_tops), options.first_page_bottoms.unwrap_or(&no_bottoms), options.note_lines.unwrap_or(&no_notes), options.note_separator, options.note_continuation, options.widow_control.unwrap_or(&no_widows), options.keep_next.unwrap_or(&no_keeps), options.floats.unwrap_or(&[]), options.mark_styles.unwrap_or(&no_marks), options.hidden.unwrap_or(&no_hidden), tab_interval(options.default_tab_stop), options.tab_sets.unwrap_or(&no_tab_sets), options.line_grid.unwrap_or(&no_line_grid), options.justify_squeeze, options.distributed.unwrap_or(&no_distributed), options.char_cells.unwrap_or(&no_cells), options.word_breaks.unwrap_or(&no_breaks), options.east_asian_langs.unwrap_or(&no_langs), options.no_column_balance, options.balance_keeps_widows, options.frames.unwrap_or(&no_frames), &edges, context)
+    layout_flow_folding(document, links, folding, options.left_indents.unwrap_or(&no_indents), options.inline_pictures.unwrap_or(&no_pictures), options.zero_advance.unwrap_or(&no_anchors), options.list_markers.unwrap_or(&no_markers), options.list_layouts.unwrap_or(&no_list_layouts), options.hangul_lines, options.model, options.table_insets.unwrap_or(&no_insets), options.table_rows.unwrap_or(&no_rows), options.first_page_tops.unwrap_or(&no_tops), options.first_page_bottoms.unwrap_or(&no_bottoms), options.note_lines.unwrap_or(&no_notes), options.note_separator, options.note_continuation, options.hangul.unwrap_or(&no_hangul), options.widow_control.unwrap_or(&no_widows), options.keep_next.unwrap_or(&no_keeps), options.floats.unwrap_or(&[]), options.mark_styles.unwrap_or(&no_marks), options.hidden.unwrap_or(&no_hidden), tab_interval(options.default_tab_stop), options.tab_sets.unwrap_or(&no_tab_sets), options.line_grid.unwrap_or(&no_line_grid), options.line_units.unwrap_or(&no_line_grid), options.justify_squeeze, options.distributed.unwrap_or(&no_distributed), options.char_cells.unwrap_or(&no_cells), options.word_breaks.unwrap_or(&no_breaks), options.east_asian_langs.unwrap_or(&no_langs), options.no_column_balance, options.balance_keeps_widows, options.frames.unwrap_or(&no_frames), &edges, context)
 }
 
 /// HWPX: [`layout_flow_with_links`] where the page-break carriers in `folded` take no line
 /// ([`LayoutOptions::page_break_carriers`]).
 pub fn layout_flow_with_carriers(document: &FlowDocument, links: &[TextLinkSpan], folded: &HashSet<&str>, context: &EngineContext<'_>) -> DltResult<RenderScene> {
-    layout_flow_folding(document, links, Folding::Listed(folded), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default(), context).map(|(scene, _)| scene)
+    layout_flow_folding(document, links, Folding::Listed(folded), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default(), context).map(|(scene, _)| scene)
 }
 
-fn layout_flow_folding(document: &FlowDocument, links: &[TextLinkSpan], folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames, context: &EngineContext<'_>) -> DltResult<(RenderScene, Vec<Vec<NoteSlice>>)> {
+fn layout_flow_folding(document: &FlowDocument, links: &[TextLinkSpan], folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, hangul: &HangulLayout, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, line_units: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames, context: &EngineContext<'_>) -> DltResult<(RenderScene, LaidPages)> {
     // Contract v1.2 content is refused, not laid out without it (P0).
     crate::guard::refuse_v12("Flow layouts", crate::guard::document_v12_except_run_decorations(document).into_iter().map(|f| (None, f)).collect())?;
     let mut text_links: BTreeMap<Id, Vec<TextLinkSpan>> = BTreeMap::new();
     for span in links.iter().filter(|s| s.start < s.end && check_interaction_url(&s.url).is_ok()) {
         text_links.entry(span.paragraph_id.clone()).or_default().push(span.clone());
     }
-    layout_document_tabbed(document, context.renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, widow_control, keep_next, floats, mark_styles, hidden, tab_stop, tab_sets, line_grid, squeeze, distributed, char_cells, word_breaks, east_asian_langs, no_column_balance, balance_keeps_widows, frames, edges)
+    layout_document_tabbed(document, context.renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, hangul, widow_control, keep_next, floats, mark_styles, hidden, tab_stop, tab_sets, line_grid, line_units, squeeze, distributed, char_cells, word_breaks, east_asian_langs, no_column_balance, balance_keeps_widows, frames, edges)
 }
 
 /// The layout of `document` after its v1.2 content has been refused (see [`layout_flow`]). The tests use it; the
@@ -613,7 +726,7 @@ fn layout_document_with(document: &FlowDocument, renderer: &dyn RenderProvider, 
 /// The default tab stops take [`DEFAULT_TAB_STOP`] (see [`layout_document_tabbed`]).
 #[cfg(test)]
 fn layout_document_lines(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText) -> DltResult<(RenderScene, Vec<Vec<NoteSlice>>)> {
-    layout_document_tabbed(document, renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, widow_control, keep_next, floats, mark_styles, hidden, DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default())
+    layout_document_tabbed(document, renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, &HangulLayout::default(), widow_control, keep_next, floats, mark_styles, hidden, DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).map(|(scene, pages)| (scene, pages.notes))
 }
 
 /// The layout of `document` with the readings of [`LayoutOptions`], its default tab stops every `tab_stop` EMU
@@ -621,15 +734,16 @@ fn layout_document_lines(document: &FlowDocument, renderer: &dyn RenderProvider,
 /// The floating objects ([`LayoutOptions::floats`]) take one pass each: an object relative to the page or margin is shown on the page
 /// its anchor landed on in the pass before (`hints`), and when an anchor lands on another page the next pass shows the object there.
 /// The last pass is the layout.
-fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames) -> DltResult<(RenderScene, Vec<Vec<NoteSlice>>)> {
+fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, hangul: &HangulLayout, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, line_units: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames) -> DltResult<(RenderScene, LaidPages)> {
     let mut link_targets = BTreeMap::new();
     for section in &document.sections { open_url_targets(&section.blocks, &mut link_targets)?; }
     let mut hints: Vec<Option<usize>> = vec![None; floats.len()];
     // The objects of the pass before: the text frames of the body keep the size it gave them (`wrap::Floats::with_body`).
     let mut previous = Vec::new();
+    let mut hangul_hints: BTreeMap<Id, usize> = BTreeMap::new();
     let mut pass = 0;
     loop {
-        let (scene, slices, anchored, objects) = layout_pass(document, renderer, &link_targets, &text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, widow_control, keep_next, floats, mark_styles, hidden, tab_stop, tab_sets, line_grid, squeeze, distributed, char_cells, word_breaks, east_asian_langs, no_column_balance, balance_keeps_widows, frames, edges, &hints, &previous)?;
+        let (scene, laid, anchored, objects, found) = layout_pass(document, renderer, &link_targets, &text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, hangul, widow_control, keep_next, floats, mark_styles, hidden, tab_stop, tab_sets, line_grid, line_units, squeeze, distributed, char_cells, word_breaks, east_asian_langs, no_column_balance, balance_keeps_widows, frames, edges, &hints, &previous, &hangul_hints)?;
         pass += 1;
         let mut changed = false;
         hints.resize(objects.len(), None);
@@ -641,8 +755,14 @@ fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider
                 }
             }
         }
+        for (id, page) in found {
+            if hangul_hints.get(&id).is_none_or(|&hint| page > hint) {
+                hangul_hints.insert(id, page);
+                changed = true;
+            }
+        }
         if !changed || pass == MAX_FLOAT_PASSES {
-            return Ok((scene, slices));
+            return Ok((scene, laid));
         }
         previous = objects;
     }
@@ -651,16 +771,17 @@ fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider
 /// The most passes a layout runs to settle the pages of the floating objects (see `layout_document_lines`).
 const MAX_FLOAT_PASSES: usize = 6;
 
-/// The result of one pass: the scene, the note slices of each page, the page each floating object's anchor landed on, and the
-/// objects as the pass left them (the text frames of the body with their sizes).
-type PassResult = (RenderScene, Vec<Vec<NoteSlice>>, Vec<Option<usize>>, Vec<FloatWrap>);
+/// The result of one pass: the scene, the note slices and text bottom of each page, the page each floating object's anchor landed on, and the
+/// objects as the pass left them (the text frames of the body with their sizes); and the page of the anchor of each object of a Hangul
+/// document relative to the page or the paper.
+type PassResult = (RenderScene, LaidPages, Vec<Option<usize>>, Vec<FloatWrap>, BTreeMap<Id, usize>);
 
 /// One pass of [`layout_document_lines`]: the layout with the objects shown on the pages `hints` give, the note lines of each page, and
 /// the page each object's anchor landed on.
 #[allow(clippy::too_many_arguments)]
-fn layout_pass(document: &FlowDocument, renderer: &dyn RenderProvider, link_targets: &BTreeMap<Id, String>, text_links: &BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames, hints: &[Option<usize>], previous: &[FloatWrap]) -> DltResult<PassResult> {
+fn layout_pass(document: &FlowDocument, renderer: &dyn RenderProvider, link_targets: &BTreeMap<Id, String>, text_links: &BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, hangul: &HangulLayout, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, line_units: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames, hints: &[Option<usize>], previous: &[FloatWrap], hangul_hints: &BTreeMap<Id, usize>) -> DltResult<PassResult> {
     let note_spans = note_lines.iter().map(|(run, lines)| (run.clone(), lines.iter().map(|line| (line.top, line.box_bottom)).collect())).collect();
-    let mut l = Layouter { renderer, pages: Vec::new(), diagnostics: Vec::new(), seen: BTreeSet::new(), sections: Vec::new(), depth: 0, links: Vec::new(), link_targets: link_targets.clone(), text_links: text_links.clone(), folding, left_indents: left_indents.clone(), inline_pictures: inline_pictures.clone(), zero_advance: zero_advance.clone(), list_markers: list_markers.clone(), list_layouts: list_layouts.clone(), hangul_lines, model, table_insets: table_insets.clone(), table_rows: table_rows.clone(), columns: Vec::new(), last_cursor: None, continuous_top: None, first_page_tops: first_page_tops.clone(), first_page_bottoms: first_page_bottoms.clone(), note_lines: note_spans, note_separator, note_continuation, page_notes: 0, page_has_notes: false, notes_split: false, first_page: None, carried: VecDeque::new(), note_slices: Vec::new(), carry_placed: false, frame: None, widow_control: widow_control.clone(), keep_next: keep_next.clone(), floats: wrap::Floats::new(floats, hints.to_vec()).with_edges(edges).with_body(&edges.body, previous), mark_styles: mark_styles.clone(), hidden: hidden.clone(), keep_hidden_line: false, cell_end_after_table: false, joins: BTreeMap::new(), tab_stop, tab_sets: tab_sets.clone(), line_grid: line_grid.clone(), squeeze, distributed: distributed.clone(), char_cells: char_cells.clone(), word_breaks: word_breaks.clone(), east_asian_langs: east_asian_langs.clone(), no_column_balance, balance_keeps_widows, frames: frames.clone(), balance: None, deepest: None, balance_overrun: false };
+    let mut l = Layouter { renderer, pages: Vec::new(), diagnostics: Vec::new(), seen: BTreeSet::new(), sections: Vec::new(), depth: 0, links: Vec::new(), link_targets: link_targets.clone(), text_links: text_links.clone(), folding, left_indents: left_indents.clone(), inline_pictures: inline_pictures.clone(), zero_advance: zero_advance.clone(), list_markers: drawn_markers(list_markers), list_layouts: list_layouts.clone(), hangul_lines, model, table_insets: table_insets.clone(), table_rows: table_rows.clone(), columns: Vec::new(), last_cursor: None, continuous_top: None, first_page_tops: first_page_tops.clone(), first_page_bottoms: first_page_bottoms.clone(), note_lines: note_spans, note_separator, note_continuation, note_between: 0, hangul: hangul.clone(), hangul_floats: hangul_floats::HangulFloats::new(document.sections.iter().map(|section| section.blocks.as_slice()), hangul, hangul_hints), page_notes: 0, page_has_notes: false, notes_split: false, first_page: None, carried: VecDeque::new(), note_slices: Vec::new(), text_bottoms: Vec::new(), carry_placed: false, frame: None, widow_control: widow_control.clone(), keep_next: keep_next.clone(), floats: wrap::Floats::new(floats, hints.to_vec()).with_edges(edges).with_body(&edges.body, previous), mark_styles: mark_styles.clone(), hidden: hidden.clone(), keep_hidden_line: false, collapse_cell_end: false, joins: BTreeMap::new(), tab_stop, tab_sets: tab_sets.clone(), line_grid: line_grid.clone(), line_units: line_units.clone(), squeeze, distributed: distributed.clone(), char_cells: char_cells.clone(), word_breaks: word_breaks.clone(), east_asian_langs: east_asian_langs.clone(), no_column_balance, balance_keeps_widows, frames: frames.clone(), balance: None, deepest: None, balance_overrun: false, zone: Default::default(), column_ends: BTreeMap::new() };
     if document.sections.is_empty() {
         l.diag("empty_document", "The document has no sections; one blank page is shown", None, false);
         let setup = PageSetup::default();
@@ -671,10 +792,16 @@ fn layout_pass(document: &FlowDocument, renderer: &dyn RenderProvider, link_targ
         l.section(section, next_continuous)?;
     }
     l.flush_carried();
-    let slices = std::mem::take(&mut l.note_slices);
+    l.merge_hangul_layers();
+    l.turn_pictures();
+    if let Some(error) = l.hangul_floats.error.take() {
+        return Err(error);
+    }
+    let laid = LaidPages { notes: std::mem::take(&mut l.note_slices), text_bottoms: std::mem::take(&mut l.text_bottoms), column_ends: std::mem::take(&mut l.column_ends) };
     let anchored = l.floats.anchored.clone();
     let objects = l.floats.objects.clone();
-    Ok((l.finish(), slices, anchored, objects))
+    let found = std::mem::take(&mut l.hangul_floats.found);
+    Ok((l.finish(), laid, anchored, objects, found))
 }
 
 /// The number of page breaks of a paragraph that holds nothing else: each form feed (U+000C) is one. The flow layout breaks the
@@ -701,6 +828,14 @@ pub fn is_page_break_carrier(blocks: &[FlowBlock], index: usize) -> bool {
         && matches!(blocks.get(index + 1), Some(FlowBlock::Table(_) | FlowBlock::Image(_)))
 }
 
+/// Whether the paragraph `blocks[index]` has no text but blanks and stands right before or after a table or an image
+/// ([`HangulLayout::object_hosts`]).
+fn is_beside_its_object(blocks: &[FlowBlock], index: usize) -> bool {
+    let object = |index: Option<usize>| matches!(index.and_then(|index| blocks.get(index)), Some(FlowBlock::Table(_) | FlowBlock::Image(_)));
+    matches!(blocks.get(index), Some(FlowBlock::Paragraph(p)) if p.runs.iter().all(|run| !run.protected && run.text.chars().all(|c| c == ' ')))
+        && (object(index.checked_add(1)) || object(index.checked_sub(1)))
+}
+
 /// Fingerprint of the font faces actually referenced by glyphs in the pages.
 pub fn scene_font_fingerprint(pages: &[RenderPage]) -> String {
     let mut faces = BTreeSet::new();
@@ -723,11 +858,14 @@ pub fn face_identity(face: &FontFaceRef) -> String {
 #[derive(Default, Clone)]
 struct Unit {
     height: i64,
-    /// Hangul line model: the spacing below the text of a line, which a table cell does not count after its last line.
+    /// Hangul cells omit both line and paragraph spacing below their last line.
     trailing: i64,
     /// DOCX: the extra leading of a multiple line spacing, which lies below the text. The page fit does not count it after
-    /// the last line of a page (Word fits a line whose extra space falls past the bottom margin).
+    /// the last line of a page (Word fits a line whose extra space falls past the bottom margin). Hangul does the same with the
+    /// spacing below the text of any line.
     fit_slack: i64,
+    /// Hangul: the height of the text of a line from its top, which a floating object moves; 0 in a unit that is no line.
+    glyphs: i64,
     gap_before: i64,
     gap_after: i64,
     /// A table row that continues a table: the border line Word draws above it when it starts a page or column (see
@@ -772,6 +910,8 @@ struct Unit {
     /// DOCX: rows tied by a vertical merge, laid out as one unit (`table_pieces`): where Word may break the page between them.
     /// `place` cuts the unit there when it does not fit (`cut_unit`).
     merge_cuts: Option<Box<MergeCuts>>,
+    /// The unit's top is settled beside the floating objects of a Hangul document (`hangul_floats`).
+    settled: bool,
 }
 
 /// DOCX: the row boundaries of a unit of rows tied by a vertical merge (`w:vMerge`). Word breaks the page between them as between
@@ -1258,6 +1398,12 @@ impl RowSplit {
     }
 }
 
+/// A table cell on the column grid: its first row and column, its spans, and the cell.
+struct Placed<'t> { row: usize, col: usize, rs: usize, cs: usize, cell: &'t TableCell }
+
+/// The column widths of a table and its cells on them ([`Layouter::table_grid`]).
+struct TableGrid<'t> { cols: Vec<i64>, placed: Vec<Placed<'t>> }
+
 /// What a block is for the page placement: a unit, or a tall table row that is split where it is placed.
 enum Piece { Unit(Unit), Row(RowSplit) }
 
@@ -1283,21 +1429,26 @@ struct Column { height: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, 
 /// which paints nothing). `clips` are the clips of its content's
 /// nodes (its own, `clip_cell`, and those of the tables nested in it).
 #[derive(Clone)]
-struct CellLayout { id: Id, bounds: Rect, content_end: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, text_lines: Vec<i64>, text_links: Vec<TextLink>, clips: Vec<NodeClip>, pad_top: i64, fill: Option<String> }
+struct CellLayout {
+    id: Id, bounds: Rect, content_end: i64, items: Vec<Primitive>, regions: Vec<SourceRegion>, text_lines: Vec<i64>,
+    text_links: Vec<TextLink>, clips: Vec<NodeClip>, pad_top: i64, fill: Option<String>,
+    // DOCX split rows keep the spacing of each paragraph with its last line (word-nts-composite-model.md).
+    after: BTreeMap<Id, i64>, align: u8,
+}
 
 /// The space inside one cell on each side, in EMU.
 #[derive(Clone, Copy)]
 struct CellInsets { top: i64, bottom: i64, left: i64, right: i64 }
 
-/// A cell's own padding where it has one (DOCX cell margins), else the table default: `default_x` on the sides, `CELL_PADDING_Y`
-/// on top and bottom. `rule` is the width of the table border: half of it lies above the content and half below.
-fn cell_insets(cell: &TableCell, default_x: i64, rule: i64) -> CellInsets {
+/// A cell's own padding where it has one (DOCX and Hangul cell margins), else the table's (`TableInsets::cell_padding`). `rule` is
+/// the width of the table border: half of it lies above the content and half below.
+fn cell_insets(cell: &TableCell, [top, right, bottom, left]: [i64; 4], rule: i64) -> CellInsets {
     let padding = &cell.padding;
     CellInsets {
-        top: padding.top.unwrap_or(CELL_PADDING_Y) + rule / 2,
-        bottom: padding.bottom.unwrap_or(CELL_PADDING_Y) + rule - rule / 2,
-        left: padding.left.unwrap_or(default_x),
-        right: padding.right.unwrap_or(default_x),
+        top: padding.top.unwrap_or(top) + rule / 2,
+        bottom: padding.bottom.unwrap_or(bottom) + rule - rule / 2,
+        left: padding.left.unwrap_or(left),
+        right: padding.right.unwrap_or(right),
     }
 }
 
@@ -1614,8 +1765,8 @@ fn word_row_breaks(cells: &[CellLayout], height: i64, first_room: i64, body: i64
     if height <= first_room || cells.iter().flat_map(|c| &c.items).any(|p| !is_line_text(p)) {
         return None;
     }
-    // A row whose at-least height does not fit below its top moves whole, whatever its lines (§4.37, `n8_min60`).
-    if may_move && word.least > 0 && word.top_in + word.least + word.bottom_in + word.below_outer > first_room {
+    // The minimum must end strictly above the page bottom (word-nts-composite-model.md, 652 vs 653 twips).
+    if may_move && word.least > 0 && word.top_in + word.least + word.bottom_in + word.below_outer >= first_room {
         return None;
     }
     let mut lines = Vec::with_capacity(cells.len());
@@ -1625,7 +1776,15 @@ fn word_row_breaks(cells: &[CellLayout], height: i64, first_room: i64, body: i64
         if cell_lines.iter().any(|&(top, bottom)| top < cell.pad_top || bottom > cell.content_end) {
             return None;
         }
-        paragraphs.push(line_paragraphs(cell, &cell_lines));
+        let ids = line_paragraphs(cell, &cell_lines);
+        // Only the previous paragraph's space after belongs to this fragment. Space before follows the next line.
+        for (i, pair) in ids.windows(2).enumerate() {
+            if pair[0] == pair[1] { continue; }
+            if let Some(after) = pair[0].and_then(|id| cell.after.get(id)) {
+                cell_lines[i].1 = (cell_lines[i].1 + after).min(cell_lines[i + 1].0);
+            }
+        }
+        paragraphs.push(ids);
         // The cell's last line fits only with the space after its paragraph (§4.34, ROWEND): Word makes no fragment that holds
         // nothing but that space. A row whose lines fit but whose space after does not moves whole (`a8_h82`–`h88`, `l2`); at the
         // page top the last lines go to the next page with it (`top_l46`: lines 45–46 under widow control).
@@ -1761,12 +1920,6 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
             None => 2 * inset + span(page),
         })
         .collect();
-    // How far a line of the row moves into the fragment that holds it: the first DOCX fragment keeps the row's coordinates.
-    let offset = |ranges: &[(i64, i64)], page: usize| match word {
-        Some(_) if page == 0 => 0,
-        Some(word) => word.top_in - ranges[page].0,
-        None => inset - ranges[page].0,
-    };
     let mut units: Vec<Unit> = heights
         .iter()
         .enumerate()
@@ -1782,6 +1935,15 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
     }
     let mut clipped = vec![false; count];
     for (cell, ranges) in cells.into_iter().zip(parts) {
+        // Only the first DOCX fragment aligns its lines in the room left by the minimum. Continuations start at the top.
+        let offset = |page: usize| match word {
+            Some(word) if page == 0 => {
+                let room = (first_top + word.top_in + word.least - ranges[0].1).max(0);
+                match cell.align { 1 => room / 2, 2 => room, _ => 0 }
+            }
+            Some(word) => word.top_in - ranges[page].0,
+            None => inset - ranges[page].0,
+        };
         let mut item_parts: Vec<Vec<Primitive>> = (0..ranges.len()).map(|_| Vec::new()).collect();
         // Every item of a split row is text (`table_row_breaks`), so each one pairs with its line top.
         for (mut item, line_top) in cell.items.into_iter().zip(cell.text_lines) {
@@ -1789,7 +1951,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
                 continue;
             }
             let page = span_of(ranges, line_top);
-            translate_all(std::slice::from_mut(&mut item), &mut [], &mut [], &mut [], 0, offset(ranges, page));
+            translate_all(std::slice::from_mut(&mut item), &mut [], &mut [], &mut [], 0, offset(page));
             if let Primitive::Text { bounds, .. } = &item {
                 if bounds.y < 0 || bounds.y.saturating_add(bounds.height) > heights[page] {
                     clipped[page] = true;
@@ -1802,7 +1964,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
         for clip in &cell.clips {
             for (page, items) in item_parts.iter().enumerate() {
                 let mut moved = clip.clone();
-                move_rect(&mut moved.rect, 0, offset(ranges, page));
+                move_rect(&mut moved.rect, 0, offset(page));
                 if items.iter().any(|item| primitive_node(item) == &moved.node_id && !rect_within(primitive_box(item), moved.rect)) {
                     clip_parts[page].push(moved);
                 }
@@ -1817,7 +1979,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
                 }
                 let page = span_of(ranges, region.bounds.y);
                 let mut region = region;
-                translate_all(&mut [], std::slice::from_mut(&mut region), &mut [], &mut [], 0, offset(ranges, page));
+                translate_all(&mut [], std::slice::from_mut(&mut region), &mut [], &mut [], 0, offset(page));
                 region_parts[page].push(region);
             } else {
                 if region.node_id == cell.id {
@@ -1829,7 +1991,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
                     if bottom <= top {
                         continue;
                     }
-                    let dy = offset(ranges, page);
+                    let dy = offset(page);
                     let grapheme_rects = region.grapheme_rects.iter().filter_map(|rect| {
                         let grapheme_top = rect.y.max(start);
                         let grapheme_bottom = (rect.y + rect.height).min(end);
@@ -1852,7 +2014,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
                 continue;
             }
             let page = span_of(ranges, link.bounds.y);
-            translate_all(&mut [], &mut [], std::slice::from_mut(&mut link), &mut [], 0, offset(ranges, page));
+            translate_all(&mut [], &mut [], std::slice::from_mut(&mut link), &mut [], 0, offset(page));
             link_parts[page].push(link);
         }
 
@@ -1949,6 +2111,7 @@ struct Mark {
     clips: usize,
     slices: usize,
     last_slice: usize,
+    text_bottom: i64,
     links: usize,
     diagnostics: usize,
     seen: BTreeSet<(String, Option<Id>, String)>,
@@ -2055,6 +2218,8 @@ struct Layouter<'r> {
     carried: VecDeque<(Id, usize)>,
     /// The note lines of each page, in page order (see [`NoteSlice`]).
     note_slices: Vec<Vec<NoteSlice>>,
+    /// The text bottom of each page ([`LaidPages::text_bottoms`]).
+    text_bottoms: Vec<i64>,
     /// Whether a note of the current page is continued on the next one. Then a reference laid out after it moves to the next page
     /// with its note, so that the notes of a page keep the order of their references.
     notes_split: bool,
@@ -2066,6 +2231,16 @@ struct Layouter<'r> {
     note_separator: i64,
     /// The separator above the notes of a page that continues a note ([`LayoutOptions::note_continuation`]).
     note_continuation: i64,
+    /// The space between two notes of a page ([`NoteSpacing::between`]).
+    note_between: i64,
+    /// [`LayoutOptions::hangul`].
+    hangul: HangulLayout,
+    /// The floating objects of a Hangul document ([`HangulLayout::floats`]).
+    hangul_floats: hangul_floats::HangulFloats,
+    /// The columns of a Hangul section ([`HangulLayout::columns`]).
+    zone: hangul_columns::ZoneState,
+    /// [`LaidPages::column_ends`].
+    column_ends: BTreeMap<Id, ColumnsEnd>,
     /// The room the notes placed on the current page take at its bottom, its separator included.
     page_notes: i64,
     /// Whether a note is placed on the current page yet (its separator is counted with the first one).
@@ -2086,6 +2261,7 @@ struct Layouter<'r> {
     tab_sets: BTreeMap<Id, TabSet>,
     /// The line pitch of the document grid of each paragraph that takes one ([`LayoutOptions::line_grid`]).
     line_grid: BTreeMap<Id, i64>,
+    line_units: BTreeMap<Id, i64>,
     /// Whether a justified line may be squeezed to hold one more word ([`LayoutOptions::justify_squeeze`]).
     squeeze: bool,
     /// The paragraphs Word distributes ([`LayoutOptions::distributed`]).
@@ -2101,9 +2277,8 @@ struct Layouter<'r> {
     /// Set while the last block of a table cell is laid out: a hidden paragraph there keeps the line of its mark (see
     /// [`Layouter::collapses`]).
     keep_hidden_line: bool,
-    /// Set while the last block of a table cell is laid out when it is a paragraph that shows nothing right after a table (DOCX):
-    /// it takes no room (see [`Layouter::collapses`]).
-    cell_end_after_table: bool,
+    /// An empty DOCX cell end after a nested table or with hideMark keeps a caret but takes no room.
+    collapse_cell_end: bool,
     /// The paragraphs joined through hidden marks ([`HiddenText`], [`Layouter::joined_blocks`]), by the id of the first one.
     joins: BTreeMap<Id, Join>,
 }
@@ -2215,7 +2390,11 @@ fn balance_run_boundary_spaces(p: &Paragraph, runs: &mut [RunShape], mut full: i
             j += 1;
         }
         let opens = start == 0 || is_forced_break(&seq[start - 1].2);
-        let touches = (start > 0 && designllm_render::balance_neighbor(&seq[start - 1].2)) || (j < seq.len() && designllm_render::balance_neighbor(&seq[j].2));
+        let neighbor = |i: usize| {
+            let (run, _, text) = &seq[i];
+            designllm_render::balance_neighbor(text) || (p.runs[*run].protected && text.starts_with(|c: char| c.is_ascii_digit()))
+        };
+        let touches = (start > 0 && neighbor(start - 1)) || (j < seq.len() && neighbor(j));
         if !(touches || opens || j - start > 1) {
             continue;
         }
@@ -2253,6 +2432,13 @@ fn balanced_space_width(drawn: &Style, full: &mut impl FnMut(&Style) -> DltResul
         shaping.east_asian_digit_spacing = false;
     }
     Ok(full(&plain)? / 2 + 2 * spacing)
+}
+
+/// The list markers as they are drawn. A marker takes the style of its paragraph's first run, and that run being superscript or
+/// subscript says nothing of the marker: it stands on the line baseline at its full size. A scene has no superscript text (runs are
+/// resolved by [`baseline_draw`]), so the renderer refuses the whole page of a marker that keeps the value.
+fn drawn_markers(markers: &BTreeMap<Id, ListMarker>) -> BTreeMap<Id, ListMarker> {
+    markers.iter().map(|(id, m)| (id.clone(), ListMarker { style: Style { baseline: None, ..m.style.clone() }, ..m.clone() })).collect()
 }
 
 /// The style a run is drawn with, and the height its glyphs are raised above the line baseline (EMU, negative lowers).
@@ -2330,8 +2516,9 @@ fn word_script_draw(style: &Style, full: &ShapedText, at: impl Fn(i64) -> Option
 /// A run shaped for its paragraph. `hidden` ([`LayoutOptions::hidden`]): the run takes no width and is not drawn. `drawn`: the
 /// style its glyphs are drawn with ([`Layouter::draw_style`]). `line_box`: a DOCX superscript or subscript run's font at its own
 /// size, the box it takes in its line ([`word_script_draw`]). `face_raise`: the East Asian face of such a run and the raise of the
-/// glyphs drawn in it, when it is not the run's raise (word-vertalign-model.md U4).
-struct RunShape { display: String, placeholder: bool, shaped: ShapedText, bounds: Vec<usize>, picture: Option<InlinePicture>, zero_advance: bool, raise: i64, hidden: bool, drawn: Style, line_box: Option<ShapedText>, face_raise: Option<(String, i64)>, balanced: Vec<i64> }
+/// glyphs drawn in it, when it is not the run's raise (word-vertalign-model.md U4). `char_shape` ([`HangulLayout::char_shapes`]);
+/// `lower`: how far its 글자 위치 puts the glyphs below the base line, which moves no line.
+struct RunShape { display: String, placeholder: bool, shaped: ShapedText, bounds: Vec<usize>, picture: Option<InlinePicture>, drawing: Option<Rc<HangulDrawing>>, zero_advance: bool, raise: i64, hidden: bool, drawn: Style, line_box: Option<ShapedText>, face_raise: Option<(String, i64)>, balanced: Vec<i64>, char_shape: CharShape, lower: i64 }
 
 impl RunShape {
     /// The metrics the run takes in its line and the raise of that box (EMU): [`RunShape::line_box`] moved by `w:position` (Word
@@ -2343,6 +2530,12 @@ impl RunShape {
             None => (&self.shaped, self.raise),
         }
     }
+}
+
+/// Hangul measures each advance and the space below a line in 1/1800 inch steps (4 HWPUNIT).
+fn hangul_step(length: i64) -> i64 {
+    const STEP: i64 = 4 * EMU_PER_HWPUNIT;
+    (length + STEP / 2) / STEP * STEP
 }
 
 /// Hangul line metrics ([`LayoutOptions::hangul_lines`]): the ascent and descent of a line from its runs. A run is as tall as
@@ -2617,6 +2810,9 @@ impl<'r> Layouter<'r> {
             first_page_bottoms: BTreeMap::new(),
             note_lines: BTreeMap::new(),
             note_separator: 0,
+            note_between: 0,
+            hangul: HangulLayout::default(),
+            hangul_floats: hangul_floats::HangulFloats::default(),
             note_continuation: 0,
             page_notes: 0,
             page_has_notes: false,
@@ -2624,6 +2820,7 @@ impl<'r> Layouter<'r> {
             first_page: None,
             carried: VecDeque::new(),
             note_slices: Vec::new(),
+            text_bottoms: Vec::new(),
             carry_placed: false,
             frame: None,
             widow_control: BTreeSet::new(),
@@ -2633,6 +2830,7 @@ impl<'r> Layouter<'r> {
             tab_stop: DEFAULT_TAB_STOP,
             tab_sets: BTreeMap::new(),
             line_grid: BTreeMap::new(),
+            line_units: BTreeMap::new(),
             squeeze: false,
             distributed: BTreeSet::new(),
             char_cells: BTreeMap::new(),
@@ -2643,10 +2841,10 @@ impl<'r> Layouter<'r> {
             frames: Frames::default(),
             balance: None,
             deepest: None,
-            balance_overrun: false,
+            balance_overrun: false, zone: Default::default(), column_ends: BTreeMap::new(),
             hidden: HiddenText::default(),
             keep_hidden_line: false,
-            cell_end_after_table: false,
+            collapse_cell_end: false,
             joins: BTreeMap::new(),
         }
     }
@@ -2703,11 +2901,13 @@ impl<'r> Layouter<'r> {
         let local = self.pages.iter().filter(|p| p.id.starts_with(&format!("{section_id}/page/"))).count();
         self.pages.push(RenderPage { id: format!("{section_id}/page/{local}"), page_index: index, size, primitives: vec![], source_map: vec![], node_transforms: Vec::new(), node_clips: Vec::new() });
         self.note_slices.push(Vec::new());
+        self.text_bottoms.push(0);
         self.page_notes = 0;
         self.page_has_notes = false;
         self.notes_split = false;
         self.carry_placed = false;
         self.float_page_started(section_id, local == 0);
+        self.hangul_page_started();
     }
 
     fn finish(self) -> RenderScene {
@@ -2788,6 +2988,9 @@ impl<'r> Layouter<'r> {
         };
         let content = Rect { x: setup.margin_left, y: setup.margin_top, width: setup.size.width - setup.margin_left - setup.margin_right, height: setup.size.height - setup.margin_top - setup.margin_bottom };
         self.frame = Some((section.id.to_string(), setup.size, content));
+        if let Some(spacing) = self.hangul.note_spacing.get(&section.id) {
+            (self.note_separator, self.note_continuation, self.note_between) = (spacing.separator, spacing.separator, spacing.between);
+        }
         self.float_section_started(setup.size, [setup.margin_left, setup.margin_top, setup.margin_right, setup.margin_bottom]);
         self.columns = column_grid(content.width, &setup.columns);
         // A continuous section starts on the page where the previous section stopped; any other section starts a new page.
@@ -2814,6 +3017,7 @@ impl<'r> Layouter<'r> {
                 Some((self.pages.len() - 1, Rect { y: top, height: setup.size.height - top - bottom, ..content }))
             }
         };
+        self.open_hangul_section(&section.id);
         let mut extents = Extents::default();
         self.deepest = None;
         // DOCX: the paragraphs joined through hidden marks are one block (see `joined_blocks`).
@@ -2821,10 +3025,14 @@ impl<'r> Layouter<'r> {
         // Word balances the columns of the section's last page when a continuous section follows (`balance_columns`).
         let balances = next_continuous && self.word() && !self.no_column_balance && self.columns.len() > 1;
         let mut marks = Vec::new();
-        self.section_blocks(&blocks, 0, next_continuous, &mut cursor, content, &section.id, setup.size, &mut extents, balances.then_some(&mut marks))?;
+        match self.hangul.columns.get(&section.id).cloned().filter(|_| self.hangul_lines) {
+            Some(columns) => self.hangul_zones(&blocks, &columns, &mut cursor, content, &section.id, setup.size, &mut extents)?,
+            None => self.section_blocks(&blocks, 0, next_continuous, &mut cursor, content, &section.id, setup.size, &mut extents, balances.then_some(&mut marks))?,
+        }
         if balances {
             self.balance_columns(&blocks, &marks, next_continuous, &mut cursor, content, &section.id, setup.size, &mut extents)?;
         }
+        self.finish_hangul_section(&section.id, setup.size, &mut extents);
         // Word: the next section starts below the lowest column of the page this one ends on, after that column's space after.
         if let Some((page, y, gap)) = self.deepest.filter(|_| self.word() && self.columns.len() > 1) {
             if page + 1 == self.pages.len() && y > cursor.y {
@@ -2876,16 +3084,23 @@ impl<'r> Layouter<'r> {
                     continue;
                 }
             }
+            // HWPX: a floating object is placed with the line that holds it (`hangul_floats`).
+            if self.hangul_floats.holds(block) {
+                continue;
+            }
+            if self.hangul_lines && block_index > 0 && self.breaks_column(block) {
+                self.hangul_column_break(cursor, content, section_id, size);
+            }
             if let Some(breaks) = page_break_count(block) {
                 self.place_page_breaks(block, breaks, cursor, content, section_id, size, extents)?;
                 continue;
             }
             let starts_page = matches!(block, FlowBlock::Paragraph(p) if p.format.page_break_before);
-            let carrier = is_page_break_carrier(&blocks, block_index)
-                && match (self.folding, block) {
-                    (Folding::Listed(ids), FlowBlock::Paragraph(p)) => ids.contains(p.id.as_str()),
-                    _ => false,
-                };
+            let carrier = match (self.folding, block) {
+                (_, FlowBlock::Paragraph(p)) if self.hangul.object_hosts.contains(&p.id) => is_beside_its_object(&blocks, block_index),
+                (Folding::Listed(ids), FlowBlock::Paragraph(p)) => ids.contains(p.id.as_str()) && is_page_break_carrier(&blocks, block_index),
+                _ => false,
+            };
             let vanishing = next_continuous && block_index + 1 == blocks.len() && is_empty_paragraph(block);
             // A hidden paragraph takes no room and leaves the spacing around it as it was (see `place_hidden`).
             let hidden = matches!(block, FlowBlock::Paragraph(p) if self.collapses(p));
@@ -2902,6 +3117,13 @@ impl<'r> Layouter<'r> {
                 self.keep_move(cursor, content, section_id, size);
             }
             if let FlowBlock::Paragraph(p) = block {
+                if !carrier && self.hangul_walks(p) {
+                    if starts_page {
+                        self.break_page(cursor, content, section_id, size);
+                    }
+                    self.place_hangul_paragraph(p, cursor, content, section_id, size, extents)?;
+                    continue;
+                }
                 if !vanishing && !carrier && self.wraps_paragraphs() {
                     if starts_page {
                         self.break_page(cursor, content, section_id, size);
@@ -2947,7 +3169,8 @@ impl<'r> Layouter<'r> {
     #[allow(clippy::too_many_arguments)]
     fn balance_columns(&mut self, blocks: &[FlowBlock], marks: &[Mark], next_continuous: bool, cursor: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) -> DltResult<()> {
         let page = self.pages.len() - 1;
-        if marks.is_empty() || self.page_has_notes || self.page_notes > 0 || !self.carried.is_empty() {
+        // Hangul balances a page with notes under all its columns (`hangul_zones`).
+        if marks.is_empty() || !self.hangul_lines && (self.page_has_notes || self.page_notes > 0) || !self.carried.is_empty() {
             return Ok(());
         }
         let restart = marks.iter().rposition(|mark| mark.pages <= page).unwrap_or(0);
@@ -2956,6 +3179,7 @@ impl<'r> Layouter<'r> {
         let trial = |l: &mut Self, bottom: i64, cursor: &mut Cursor, extents: &mut Extents| -> DltResult<bool> {
             l.rewind(&marks[restart], cursor);
             extents.forget_from(page);
+            l.zone_rewound(page);
             l.balance = Some((page, bottom));
             l.balance_overrun = false;
             let laid = l.section_blocks(blocks, restart, next_continuous, cursor, content, section_id, size, extents, None);
@@ -2975,7 +3199,10 @@ impl<'r> Layouter<'r> {
     /// The rectangle of text column `column` in the page content area `page`. A section with one column has the whole area.
     fn column_rect(&self, page: Rect, column: usize) -> Rect {
         match self.columns.get(column) {
-            Some(&(x, width)) => Rect { x: page.x + x, y: page.y, width, height: page.height },
+            Some(&(x, width)) => {
+                let x = if self.columns_from_right() { page.width - x - width } else { x };
+                Rect { x: page.x + x, y: page.y, width, height: page.height }
+            }
             None => page,
         }
     }
@@ -3084,6 +3311,7 @@ impl<'r> Layouter<'r> {
             let column = cur.column + 1;
             let area = self.column_rect(self.current_content(content), column);
             *cur = Cursor { y: self.column_top(column, area), pending_gap: 0, has_content: false, after_break: true, column, alone_page: None };
+            self.column_started();
         } else {
             let rect = self.current_content(content);
             self.force_break(cur, rect, section_id, size);
@@ -3106,6 +3334,8 @@ impl<'r> Layouter<'r> {
     fn place_carrier(&mut self, mut unit: Unit, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
         unit.height = 0;
         unit.gap_before = 0;
+        // The spacing of the host is on the object's line (`HangulLayout::object_lines`).
+        unit.gap_after = 0;
         for region in &mut unit.regions { region.bounds.height = 0; }
         let has_content = cur.has_content;
         self.place(unit, cur, content, section_id, size, extents);
@@ -3142,13 +3372,25 @@ impl<'r> Layouter<'r> {
         }
     }
 
+    /// Whether `block` has a column break before it ([`HangulLayout::column_breaks`]).
+    fn breaks_column(&self, block: &FlowBlock) -> bool {
+        !self.hangul.column_breaks.is_empty() && !matches!(block, FlowBlock::Paragraph(p) if p.format.page_break_before) && self.hangul.column_breaks.contains(crate::tree::block_id(block))
+    }
+
+    /// The space above a unit that starts a page or a column after a break or an overflow. Word drops the space before; Hangul keeps it
+    /// (docs/office/hangul-columns-margin-model.md, `col/break/space-before`, `z2/auto-space-before`).
+    fn space_at_top(&self, unit: &Unit) -> i64 {
+        if self.hangul_lines { unit.gap_before } else { 0 }
+    }
+
     fn place(&mut self, mut unit: Unit, cur: &mut Cursor, page_content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
+        self.settle_hangul_unit(&mut unit, cur, page_content, section_id, size);
         // DOCX rows tied by a vertical merge that do not fit below the cursor: the rows that fit stay, the rest go on (`cut_unit`).
         if let Some(cuts) = unit.merge_cuts.as_ref().filter(|_| !unit.page_alone) {
             let content = self.column_rect(self.current_content(page_content), cur.column);
-            let gap = if cur.has_content { cur.pending_gap.max(unit.gap_before) } else if cur.after_break { 0 } else { unit.gap_before };
+            let gap = if cur.has_content { cur.pending_gap.max(unit.gap_before) } else if cur.after_break { self.space_at_top(&unit) } else { unit.gap_before };
             let top = (cur.y + gap).max(unit.min_top);
-            let bottom = content.y + content.height - self.page_notes;
+            let bottom = content.y + content.height - self.notes_in(cur.column);
             if top + unit.height > bottom {
                 // The row that straddles the page bottom: Word splits it by its lines when it may split (§4.36).
                 let index = cuts.cuts.iter().filter(|&&cut| top + cut <= bottom).count();
@@ -3194,7 +3436,7 @@ impl<'r> Layouter<'r> {
             self.force_break(cur, rect, section_id, size);
         }
         let mut content = self.column_rect(self.current_content(page_content), cur.column);
-        self.ensure_carried(content.y + content.height);
+        self.ensure_carried(content.y + content.height, cur.column);
         if unit.page_alone {
             cur.alone_page = Some(self.pages.len() - 1);
         }
@@ -3202,7 +3444,7 @@ impl<'r> Layouter<'r> {
         let gap = if cur.has_content {
             if self.word() { cur.pending_gap.max(unit.gap_before) } else { cur.pending_gap + unit.gap_before }
         } else if cur.after_break {
-            0
+            self.space_at_top(&unit)
         } else {
             unit.gap_before
         };
@@ -3214,14 +3456,15 @@ impl<'r> Layouter<'r> {
         let mut broke = false;
         // A header block with its rows does not fit below the cursor: it moves to the next page (unless it is already at its top).
         let keeps_away = unit.keep_with_next > 0 && cur.has_content && top > content.y && top + unit.height + unit.keep_with_next > content.y + content.height;
-        let fits = !(keeps_away || unit.break_before && cur.has_content) && self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack + self.note_tail(&unit, &refs) <= content.y + content.height - self.page_notes - need);
+        let fits = !(keeps_away || unit.break_before && cur.has_content) && self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack + self.note_tail(&unit, &refs) <= content.y + content.height - self.notes_in(cur.column) - need);
         if !fits {
             // The first unit of a section already starts a fresh page: a leading space that does not fit
             // is dropped there instead of placing the unit off the page without a diagnostic.
             if cur.has_content {
                 // The next text column of the page, else the next page.
-                if cur.column + 1 < self.column_count() {
-                    cur.column += 1;
+                if let Some(column) = self.next_column(cur) {
+                    cur.column = column;
+                    self.column_started();
                 } else {
                     self.new_page(section_id, size);
                     cur.column = 0;
@@ -3230,19 +3473,20 @@ impl<'r> Layouter<'r> {
                 starts_page = true;
                 broke = true;
                 content = self.column_rect(self.current_content(page_content), cur.column);
-                self.ensure_carried(content.y + content.height);
+                self.ensure_carried(content.y + content.height, cur.column);
                 // A later column of a continuous section starts at the height its text starts at (see `column_top`). A unit that
                 // does not fit below that height moves to the next page, which reserves its own carried notes. A moved unit takes
                 // no `min_top`: the object that lifted it was placed on the column it left.
-                natural = self.column_top(cur.column, content);
+                let start = self.column_top(cur.column, content);
+                natural = start + self.space_at_top(&unit);
                 top = natural;
-                let fits_here = self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack + self.note_tail(&unit, &refs) <= content.y + content.height - self.page_notes - need);
-                if top > content.y && !fits_here {
+                let fits_here = self.note_need(&refs).is_some_and(|need| top + unit.height - unit.fit_slack + self.note_tail(&unit, &refs) <= content.y + content.height - self.notes_in(cur.column) - need);
+                if start > content.y && !fits_here {
                     self.new_page(section_id, size);
                     cur.column = 0;
                     content = self.column_rect(self.current_content(page_content), cur.column);
-                    self.ensure_carried(content.y + content.height);
-                    natural = content.y;
+                    self.ensure_carried(content.y + content.height, cur.column);
+                    natural = content.y + self.space_at_top(&unit);
                     top = natural;
                 }
             } else {
@@ -3315,7 +3559,10 @@ impl<'r> Layouter<'r> {
         page.node_clips.append(&mut unit.clips);
         for id in &unit.blocks { extents.add(page_index, id, Rect { x: content.x, y: top, width: content.width, height: unit.height }); }
         let tail = self.note_tail(&unit, &refs);
-        self.reserve_notes(&refs, top + unit.height - unit.fit_slack + tail, content.y + content.height);
+        let above = self.text_above_notes(top + unit.height - unit.fit_slack + tail, cur.column, content);
+        self.reserve_notes(&refs, above, content.y + content.height, cur.column);
+        self.text_bottoms[page_index] = self.text_bottoms[page_index].max(top + unit.height - unit.fit_slack);
+        self.zone_unit_placed(cur.column, top + unit.height - unit.fit_slack);
         cur.y = top + unit.height;
         cur.pending_gap = unit.gap_after;
         cur.has_content = true;
@@ -3486,6 +3733,7 @@ impl<'r> Layouter<'r> {
             clips,
             slices: self.note_slices.len(),
             last_slice: self.note_slices.last().map_or(0, Vec::len),
+            text_bottom: self.text_bottoms.last().copied().unwrap_or(0),
             links: self.links.len(),
             diagnostics: self.diagnostics.len(),
             seen: self.seen.clone(),
@@ -3511,6 +3759,10 @@ impl<'r> Layouter<'r> {
         self.note_slices.truncate(mark.slices);
         if let Some(slice) = self.note_slices.last_mut() {
             slice.truncate(mark.last_slice);
+        }
+        self.text_bottoms.truncate(mark.pages);
+        if let Some(bottom) = self.text_bottoms.last_mut() {
+            *bottom = mark.text_bottom;
         }
         self.links.truncate(mark.links);
         self.diagnostics.truncate(mark.diagnostics);
@@ -3546,9 +3798,13 @@ impl<'r> Layouter<'r> {
     /// The room a unit with the footnote references `refs` needs at the bottom of the current page: the separator while the page has
     /// no notes, every note but the last one in full, and the first line of the last one. Only the last note of a unit can be
     /// continued, so the notes of the unit keep their order (see `reserve_notes`). `None` when a note of the page is continued on the
-    /// next page: the references laid out after it move to that page with their notes.
+    /// next page: the references laid out after it move to that page with their notes. Hangul leaves a reference where its line fits:
+    /// it needs no room, and the note goes on, or goes whole, to the next page (docs/office/hangul-page-stories-model.md).
     fn note_need(&self, refs: &[Id]) -> Option<i64> {
         let Some((last, before)) = refs.split_last() else { return Some(0) };
+        if self.hangul_lines {
+            return Some(0);
+        }
         if self.notes_split {
             return None;
         }
@@ -3562,10 +3818,11 @@ impl<'r> Layouter<'r> {
     /// Reserves at the bottom of the current page the lines of the notes of `refs`, the references of a unit that ends at `bottom`, in
     /// the order of the references: each note takes the lines that fit above `limit`. A note that is not complete here is continued on
     /// the next page (`carried`), and so are the notes after it, whole, and the page is then split (`notes_split`).
-    fn reserve_notes(&mut self, refs: &[Id], bottom: i64, limit: i64) {
+    fn reserve_notes(&mut self, refs: &[Id], bottom: i64, limit: i64, column: usize) {
         if refs.is_empty() {
             return;
         }
+        let column = self.frame.as_ref().and_then(|frame| self.note_column(frame.2, column));
         let mut room = limit - bottom - self.page_notes;
         if !self.page_has_notes {
             room -= self.note_separator;
@@ -3573,12 +3830,13 @@ impl<'r> Layouter<'r> {
         let (mut taken, mut slices) = (0, Vec::new());
         for run in refs {
             let lines = self.note_lines.get(run).cloned().unwrap_or_default();
-            let end = if self.notes_split { 0 } else { note_fill(&lines, 0, room) };
-            let extent = note_extent(&lines, 0, end);
+            let between = if self.page_has_notes || !slices.is_empty() { self.note_between } else { 0 };
+            let end = if self.notes_split { 0 } else { note_fill(&lines, 0, room - between) };
+            let extent = if end > 0 { between + note_extent(&lines, 0, end) } else { 0 };
             room -= extent;
             taken += extent;
             if end > 0 {
-                slices.push(NoteSlice { run: run.clone(), first: 0, end, continued: false });
+                slices.push(NoteSlice { run: run.clone(), first: 0, end, continued: false, column });
             }
             if end < lines.len() {
                 self.notes_split = true;
@@ -3605,20 +3863,21 @@ impl<'r> Layouter<'r> {
 
     /// Reserves the lines carried over from the previous page at the bottom of the current page, once for each page, before its first
     /// unit is placed (see `place_carried`).
-    fn ensure_carried(&mut self, limit: i64) {
+    fn ensure_carried(&mut self, limit: i64, column: usize) {
         if !self.carry_placed {
             self.carry_placed = true;
-            self.place_carried(limit);
+            self.place_carried(limit, column);
         }
     }
 
     /// Reserves at the bottom of the current page the note lines carried over from the previous page, in the order of the notes, under
     /// the separator. At least one line goes on the page even when it does not fit, so that the carried notes always move on. What
     /// does not fit stays carried, and then the page is split (`notes_split`).
-    fn place_carried(&mut self, limit: i64) {
+    fn place_carried(&mut self, limit: i64, column: usize) {
         if self.carried.is_empty() {
             return;
         }
+        let column = self.frame.as_ref().and_then(|frame| self.note_column(frame.2, column));
         let mut room = limit - self.page_notes;
         if !self.page_has_notes {
             room -= self.note_continuation;
@@ -3627,16 +3886,17 @@ impl<'r> Layouter<'r> {
         let mut slices = Vec::new();
         while let Some((run, first)) = self.carried.front().cloned() {
             let lines = self.note_lines.get(&run).cloned().unwrap_or_default();
-            let mut end = note_fill(&lines, first, room);
+            let between = if self.page_has_notes || !slices.is_empty() { self.note_between } else { 0 };
+            let mut end = note_fill(&lines, first, room - between);
             if end == first && placed == 0 && first < lines.len() {
                 end = first + 1;
             }
-            let extent = note_extent(&lines, first, end);
+            let extent = if end > first { between + note_extent(&lines, first, end) } else { 0 };
             room -= extent;
             taken += extent;
             placed += end - first;
             if end > first {
-                slices.push(NoteSlice { run: run.clone(), first, end, continued: true });
+                slices.push(NoteSlice { run: run.clone(), first, end, continued: true, column });
             }
             if end < lines.len() {
                 if let Some(front) = self.carried.front_mut() {
@@ -3668,7 +3928,7 @@ impl<'r> Layouter<'r> {
             if self.carry_placed {
                 self.new_page(&section_id, size);
             }
-            self.ensure_carried(limit);
+            self.ensure_carried(limit, 0);
         }
     }
 
@@ -3775,28 +4035,38 @@ impl<'r> Layouter<'r> {
             FlowBlock::Paragraph(p) => self.paragraph_units(p, width),
             FlowBlock::Table(t) => self.table_units(t, width, max_height),
             FlowBlock::Image(node) => Ok(vec![self.image_unit(node, width, max_height)]),
+            FlowBlock::Opaque { id, .. } if self.hangul.drawings.contains_key(id) => {
+                let drawing = self.hangul.drawings[id].clone();
+                let bounds = Rect { x: 0, y: 0, width: drawing.width, height: drawing.height };
+                let regions = vec![SourceRegion { node_id: id.clone(), bounds, logical_range: None, grapheme_rects: vec![] }];
+                Ok(vec![Unit { height: drawing.height, items: drawing.primitives, clips: drawing.clips, regions, ..Default::default() }])
+            }
             FlowBlock::Opaque { id, label } => Ok(vec![self.opaque_unit(id, label, width)?]),
         }
     }
 
-    fn column(&mut self, blocks: &[FlowBlock], width: i64, max_height: Option<i64>) -> DltResult<Column> {
+    fn column(&mut self, blocks: &[FlowBlock], width: i64, max_height: Option<i64>, hide_mark: bool) -> DltResult<Column> {
         // DOCX: the paragraphs of a cell joined through hidden marks are one block (see `joined_blocks`).
         let blocks = self.joined_blocks(blocks);
         let blocks: &[FlowBlock] = &blocks;
+        if blocks.iter().any(|block| self.hangul_floats.holds(block)) {
+            return self.hangul_column(blocks, width);
+        }
         let mut units: Vec<(Unit, Option<&Node>)> = Vec::new();
         for (index, block) in blocks.iter().enumerate() {
             // The last paragraph of a cell keeps the line of its mark even when it is hidden (see `collapses`).
             let kept = std::mem::replace(&mut self.keep_hidden_line, index + 1 == blocks.len());
             // Word 16 (record 379, docs/office/word-layout-model.md §4.24): a cell's last paragraph right after a table that shows
             // nothing (no text, not a space, no list marker) takes no room, its spacing and mark too; the row ends at the table.
-            let after_table = self.word() && index + 1 == blocks.len() && index > 0 && matches!(blocks[index - 1], FlowBlock::Table(_)) && self.shows_nothing(block);
-            let kept_end = std::mem::replace(&mut self.cell_end_after_table, after_table);
+            let after_table = index > 0 && matches!(blocks[index - 1], FlowBlock::Table(_));
+            let collapse = self.word() && index + 1 == blocks.len() && (hide_mark || after_table) && self.shows_nothing(block);
+            let kept_end = std::mem::replace(&mut self.collapse_cell_end, collapse);
             let laid = match block {
                 FlowBlock::Image(node) => Ok((vec![self.image_unit(node, width, None)], Some(node))),
                 _ => self.block_units(block, width, max_height).map(|units| (units, None)),
             };
             self.keep_hidden_line = kept;
-            self.cell_end_after_table = kept_end;
+            self.collapse_cell_end = kept_end;
             let (block_units, image) = laid?;
             units.extend(block_units.into_iter().map(|unit| (unit, image)));
         }
@@ -3867,17 +4137,33 @@ impl<'r> Layouter<'r> {
         for run in &p.runs {
             let placeholder = run.protected && (run.text.is_empty() || run.text == "\u{FFFC}");
             let display = if placeholder { String::new() } else { run.text.clone() };
-            let (drawn, raise, line_box) = self.draw_style(&run.style, &display)?;
+            let (mut drawn, raise, line_box) = self.draw_style(&run.style, &display)?;
             let face_raise = self.east_asian_face_raise(&run.style, raise)?;
-            let shaped = self.shape(&display, &drawn, &run.id)?;
+            let mut char_shape = self.hangul.char_shapes.get(&run.id).copied().filter(|_| self.hangul_lines).unwrap_or_default();
+            // Hangul scales advances (including spaces) here, so the renderer must shape at natural width.
+            if self.hangul_lines {
+                // No automatic OpenType kerning. An explicit useKerning uses the font's kern table.
+                drawn.shaping.get_or_insert_default();
+                if let Some(scale) = drawn.char_scale_x_milli.take() {
+                    char_shape.ratio = [i64::from(scale) / 10; 7];
+                }
+                if let Some(size) = drawn.char_rel_size_percent.take() { char_shape.size = [i64::from(size); 7]; }
+                if let Some(offset) = drawn.char_offset_percent.take() { char_shape.offset = [i64::from(offset); 7]; }
+            }
+            drawn.font_size = char_shape.drawn_size(drawn.font_size, &display);
+            let mut shaped = self.shape(&display, &drawn, &run.id)?;
             let bounds = grapheme_bounds(&display);
+            let graphemes: Vec<&str> = bounds.windows(2).map(|b| &display[b[0]..b[1]]).collect();
+            char_shape.scale(&mut shaped, &graphemes);
+            let lower = char_shape.lower(run.style.font_size, &display);
             let picture = if placeholder { self.inline_pictures.get(&run.id).cloned() } else { None };
-            if placeholder && picture.is_none() {
+            let drawing = if placeholder { self.hangul.drawings.get(&run.id).cloned().map(Rc::new) } else { None };
+            if placeholder && picture.is_none() && drawing.as_ref().is_none_or(|drawing| drawing.placeholder) {
                 self.diag("inline_object_placeholder", "An inline object is shown as a placeholder box", Some(run.id.clone()), true);
             }
             let zero_advance = placeholder && self.zero_advance.contains(&run.id);
             let hidden = self.hidden.runs.contains(&run.id);
-            runs.push(RunShape { display, placeholder, shaped, bounds, picture, zero_advance, raise, hidden, drawn, line_box, face_raise, balanced: Vec::new() });
+            runs.push(RunShape { display, placeholder, shaped, bounds, picture, drawing, zero_advance, raise, hidden, drawn, line_box, face_raise, balanced: Vec::new(), char_shape, lower });
         }
         if self.word() {
             self.kern_run_boundaries(p, &mut runs)?;
@@ -4021,7 +4307,7 @@ impl<'r> Layouter<'r> {
         }
         // DOCX borders and shading ([`LayoutOptions::frames`]): the room of the top and bottom borders, and the frame's part on each line.
         if let Some(frame) = self.frames.paragraphs.get(&p.id).filter(|_| !collapsed) {
-            let (left, right) = (self.line_left_of(&p.format, 1, &p.id), width - self.right_indent_of(&p.format));
+            let (left, right) = (self.line_left_of(&p.format, 1, &p.id), width - self.right_indent_of(&p.format, &p.id));
             let count = units.len();
             for (k, unit) in units.iter_mut().enumerate() {
                 let (first, last) = (k == 0, k + 1 == count);
@@ -4038,10 +4324,10 @@ impl<'r> Layouter<'r> {
 
     /// Whether paragraph `p` takes no room (DOCX): its mark is hidden ([`HiddenText`]), it shows no run, and it is not the last
     /// paragraph of a table cell, which keeps the line of its mark (Word 16, docs/office/word-layout-model.md §4.12); or it is the
-    /// last paragraph of a cell, right after a table, and shows nothing (§4.24, [`Layouter::cell_end_after_table`]).
+    /// last paragraph of a cell and shows nothing after a table or with w:hideMark (§4.24, #335).
     fn collapses(&self, p: &Paragraph) -> bool {
         let mark_hidden = self.hidden.marks.contains(&p.id) || self.hidden.deleted_marks.contains(&p.id);
-        self.word() && (self.cell_end_after_table || (!self.keep_hidden_line && mark_hidden && p.runs.iter().all(|run| self.hidden.runs.contains(&run.id))))
+        self.word() && (self.collapse_cell_end || (!self.keep_hidden_line && mark_hidden && p.runs.iter().all(|run| self.hidden.runs.contains(&run.id))))
     }
 
     /// Whether `block` is a paragraph that shows nothing: no text (a space is text), no object, no list marker.
@@ -4131,7 +4417,7 @@ impl<'r> Layouter<'r> {
                 return text;
             }
         }
-        line_left(format, line_no, self.left_indents.get(pid).copied(), self.signed_indents())
+        line_left(format, line_no, self.left_indents.get(pid).copied(), self.signed_indents() || self.hangul_lines)
     }
 
     /// The x of the list marker of paragraph `pid` from the left of the text area, the start of the first line's text after it, and
@@ -4181,14 +4467,18 @@ impl<'r> Layouter<'r> {
 
     /// Whether indents keep their sign (DOCX, [`LayoutModel::Word`]): a negative left indent starts the line left of the margin and a
     /// negative right indent ends it right of the margin, widening the line, and a list marker's number position is not clamped
-    /// either (Word 16, docs/office/word-layout-model.md §4.6, §4.11). HWP and HWPX lines stay inside the margins.
+    /// either (Word 16, docs/office/word-layout-model.md §4.6, §4.11). The left and right margins of a Hangul paragraph keep theirs too
+    /// ([`HangulLayout::right_indents`]); its list markers do not.
     fn signed_indents(&self) -> bool {
         self.word()
     }
 
-    /// The right indent that narrows each line of a paragraph: as written for DOCX ([`Self::signed_indents`]), at least 0
-    /// otherwise.
-    fn right_indent_of(&self, format: &ParagraphFormat) -> i64 {
+    /// The right indent that narrows each line of paragraph `pid`: as written for DOCX ([`Self::signed_indents`]) and in
+    /// [`HangulLayout::right_indents`], at least 0 otherwise.
+    fn right_indent_of(&self, format: &ParagraphFormat, pid: &str) -> i64 {
+        if let Some(&right) = self.hangul.right_indents.get(pid).filter(|_| self.hangul_lines) {
+            return right;
+        }
         if self.signed_indents() { format.right_indent } else { format.right_indent.max(0) }
     }
 
@@ -4211,7 +4501,9 @@ impl<'r> Layouter<'r> {
     }
 
     fn advance(&self, clusters: &[Cluster], k: usize, pen: i64, line: &TabLine<'_>) -> i64 {
-        self.advance_and_leader(clusters, k, pen, line).0
+        // Round for line fitting only. Alignment and carets need the actual scaled glyph advances.
+        let width = self.advance_and_leader(clusters, k, pen, line).0;
+        if self.hangul_lines && clusters[k].kind == Kind::Text { hangul_step(width) } else { width }
     }
 
     /// [`Self::advance`] with the leader of the tab's stop ([`TabLeader::None`] for every other cluster and a default stop).
@@ -4296,12 +4588,13 @@ impl<'r> Layouter<'r> {
         let cell = self.cell_of(pid, width);
         let left = self.line_left_of(format, line_no, pid);
         let left = cell.map_or(left, |cell| snap_up(left, cell));
-        let avail = (width - left - self.right_indent_of(format)).max(1);
+        let avail = (width - left - self.right_indent_of(format, pid)).max(1);
         let tabs = TabLine { pid, format, line_no, area: width, cell };
         // The opportunities of `break_line`.
         let breaks = self.word_breaks.get(pid).filter(|_| self.word());
+        let keep_words = self.hangul.keep_words.contains(pid);
         let lang = |k: usize| langs.get(k).copied().unwrap_or_default();
-        let between = |k: usize| breaks.map_or_else(|| break_between(&clusters[k - 1].text, &clusters[k].text), |breaks| word_break_between(&clusters[k - 1].text, &clusters[k].text, breaks, (lang(k - 1), lang(k))));
+        let between = |k: usize| breaks.map_or_else(|| if self.hangul_lines { hangul_break_between(&clusters[k - 1].text, &clusters[k].text, keep_words) } else { break_between(&clusters[k - 1].text, &clusters[k].text) }, |breaks| word_break_between(&clusters[k - 1].text, &clusters[k].text, breaks, (lang(k - 1), lang(k))));
         let mut end = start;
         while end < n && clusters[end].kind != Kind::Break {
             end += 1;
@@ -4313,9 +4606,10 @@ impl<'r> Layouter<'r> {
     }
 
     /// DOCX outside a snap-to-characters grid (`cell`): the East Asian-Latin space after cluster `k`, which takes no room when the
-    /// line ends after it (Word 16, word-justify-model.md §3.8). Zero otherwise.
+    /// line ends after it (Word 16, word-justify-model.md §3.8). Hangul: its 자간 (hangul-character-shape-model.md §오른쪽 맞춤과 줄 끝).
+    /// Zero otherwise.
     fn end_gap(&self, clusters: &[Cluster], k: usize, cell: Option<i64>) -> i64 {
-        if self.word() && cell.is_none() { clusters[k].gap } else { 0 }
+        if (self.word() || self.hangul_lines) && cell.is_none() { clusters[k].gap } else { 0 }
     }
 
     fn break_lines(&mut self, clusters: &[Cluster], format: &ParagraphFormat, width: i64, pid: &str, langs: &[EastAsianLang]) -> Vec<Line> {
@@ -4350,7 +4644,7 @@ impl<'r> Layouter<'r> {
         let left = self.line_left_of(format, line_no, pid);
         let left = cell.map_or(left, |cell| snap_up(left, cell));
         // The right indent narrows every line of the paragraph, as Word places its text (a negative one widens it, DOCX).
-        let mut avail = (width - left - self.right_indent_of(format)).max(1);
+        let mut avail = (width - left - self.right_indent_of(format, pid)).max(1);
         let cell = self.cell_of(pid, width);
         let tabs = TabLine { pid, format, line_no, area: width, cell };
         let mut x = 0i64;
@@ -4361,8 +4655,9 @@ impl<'r> Layouter<'r> {
         // DOCX: a line may break before a tab, and not between a tab and the text after it (word-tab-model.md §4.3).
         // DOCX: Word's breaks for the document's East Asian language, `w:wordWrap` and `w:kinsoku` (word-kinsoku-model.md).
         let breaks = self.word_breaks.get(pid).filter(|_| self.word());
+        let keep_words = self.hangul.keep_words.contains(pid);
         let lang = |k: usize| langs.get(k).copied().unwrap_or_default();
-        let between = |k: usize| breaks.map_or_else(|| break_between(&clusters[k - 1].text, &clusters[k].text), |breaks| word_break_between(&clusters[k - 1].text, &clusters[k].text, breaks, (lang(k - 1), lang(k))));
+        let between = |k: usize| breaks.map_or_else(|| if self.hangul_lines { hangul_break_between(&clusters[k - 1].text, &clusters[k].text, keep_words) } else { break_between(&clusters[k - 1].text, &clusters[k].text) }, |breaks| word_break_between(&clusters[k - 1].text, &clusters[k].text, breaks, (lang(k - 1), lang(k))));
         let opportunity = |k: usize| k < n && (between(k) || (self.word() && clusters[k].kind == Kind::Tab));
         // DOCX in compatibility mode 15 (`LayoutOptions::justify_squeeze`): a justified line squeezes its spaces after its last tab, then
         // its East Asian-Latin spaces, to hold one more word. `spaces` is their width so far, `shrink` that of those a balanced width did
@@ -4499,7 +4794,7 @@ impl<'r> Layouter<'r> {
         let cell = self.cell_of(&p.id, width);
         let left = self.line_left_of(&p.format, line_no, &p.id);
         let left = cell.map_or(left, |cell| snap_up(left, cell));
-        let avail = (width - left - self.right_indent_of(&p.format)).max(1);
+        let avail = (width - left - self.right_indent_of(&p.format, &p.id)).max(1);
         let slice = &clusters[line.start..line.end];
         // Line metrics from the runs on the line, or the insertion run for an empty line.
         // DOCX: a tab takes no part in its line's height, so a run of tabs alone does not size the line (Word 16, word-tab-model.md
@@ -4518,15 +4813,16 @@ impl<'r> Layouter<'r> {
         } else { None };
         if let Some(r) = anchor_run { metric_runs.push(r); }
         // A line of a join (`joined_blocks`) takes the line spacing of the paragraph of its last character (Word 16, §4.12, 9th JOIN).
-        let spacing = match self.join_of(p).filter(|join| !join.deleted) {
+        let (spacing_id, format) = match self.join_of(p).filter(|join| !join.deleted) {
             Some(join) => {
                 let last_char = slice.iter().rev().find(|c| !matches!(c.kind, Kind::Space | Kind::Break)).or(slice.last()).map(|c| c.run).or(anchor_run);
-                let format = last_char.map_or(&join.members[join.members.len() - 1].format, |run| &join.member_of_run(run).format);
-                (format.line_spacing, format.line_spacing_percent, format.line_rule)
+                let member = last_char.map_or(&join.members[join.members.len() - 1], |run| join.member_of_run(run));
+                (&member.id, &member.format)
             }
-            None => (p.format.line_spacing, p.format.line_spacing_percent, p.format.line_rule),
+            None => (&p.id, &p.format),
         };
-        let (line_spacing, line_spacing_percent, line_rule) = spacing;
+        let (line_spacing, line_spacing_percent, line_rule) = (format.line_spacing, format.line_spacing_percent, format.line_rule);
+        let line_units = self.line_units.get(spacing_id).copied();
         // DOCX (Word 16, docs/office/word-layout-model.md §4.12): the last line of a paragraph that shows nothing but tabs, floating
         // anchors and hidden runs (the empty line after a line break too) is a line of the paragraph's mark; spaces too
         // (word-balance-model.md §6 U2: a paragraph of one 20 pt space has its 12 pt mark's line). A hidden run takes no height in any
@@ -4591,6 +4887,13 @@ impl<'r> Layouter<'r> {
             (asc, desc) = hangul_metrics(p, &metric_runs, runs);
             gap = 0;
         }
+        // Hangul: a line is as high as its highest drawing object when that is higher than its text, 85 percent of it above the base
+        // line; the spacing below is that of the text (docs/office/hangul-drawing-objects-model.md §4.2).
+        let drawing_height = metric_runs.iter().filter_map(|&r| runs[r].drawing.as_ref()).map(|drawing| drawing.height).max();
+        if let Some(height) = drawing_height.filter(|height| *height > asc + desc) {
+            asc = height * 85 / 100;
+            desc = height - asc;
+        }
         let has_picture = metric_runs.iter().any(|&r| runs[r].picture.is_some());
         let text_asc = asc;
         // The part of the line's pictures below the baseline (an equation's depth); the line keeps the larger of it and the
@@ -4608,6 +4911,9 @@ impl<'r> Layouter<'r> {
             (_, Some(percent), _) if line_spacing == 0 => crate::line_spacing::percent_line_pitch(crate::line_spacing::percent_base_size(p), i64::from(percent)),
             _ => line_spacing,
         };
+        // Hangul keeps the space below a line in steps of 1/1800 inch (4 HWPUNIT; docs/office/hangul-page-stories-model.md).
+        let text_size = crate::line_spacing::percent_base_size(p);
+        let pitch = if self.hangul_lines && line_spacing_percent.is_some() && pitch > text_size { text_size + hangul_step(pitch - text_size) } else { pitch };
         // DOCX line sides (Word 16, docs/office/word-layout-model.md §4.1, §4.5, word-vertalign-model.md §요약 7): a run lies above
         // the baseline by its height less the font's OS/2 usWinDescent `d` and below it by `d`, the box moved up by `w:position`
         // (down for a negative value). The line is the larger side of its runs, none below 0. A superscript or subscript run is the
@@ -4713,7 +5019,7 @@ impl<'r> Layouter<'r> {
             }
         } else if let Some((above, below)) = word_sides {
             let natural = above + below;
-            if pitch > 0 {
+            if pitch > 0 || line_units.is_some() {
                 if line_rule == Some(LineRule::AtLeast) {
                     // At least the natural height; the extra space lies above the baseline.
                     let h = pitch.max(natural);
@@ -4724,7 +5030,11 @@ impl<'r> Layouter<'r> {
                     // `w:position` (word-ealine-model.md §9: a Latin-only line of a paragraph with Hangul or a larger run on
                     // another line is a multiple of its own Latin line).
                     let single = descent_runs.iter().map(|&(height, d, _)| height - d).max().unwrap_or(0) + descent_runs.iter().map(|&(_, d, _)| d).max().unwrap_or(0);
-                    (crate::line_spacing::percent_line_pitch(single, i64::from(percent)), above)
+                    let height = match line_units {
+                        Some(units) => designllm_render::mul_div_round(single, units, 240),
+                        None => crate::line_spacing::percent_line_pitch(single, i64::from(percent)),
+                    };
+                    (height, above)
                 } else {
                     // An exact line puts the baseline at 0.8 of its pitch.
                     (pitch, pitch * 4 / 5)
@@ -4737,13 +5047,16 @@ impl<'r> Layouter<'r> {
             // DOCX at-least spacing (`LineRule::AtLeast`): a line is never shorter than its natural single-line height (Word).
             let at_least = self.word() && line_rule == Some(LineRule::AtLeast);
             let h = if has_picture { pitch.max(asc + desc) } else if at_least { pitch.max(asc + desc + gap) } else { pitch };
+            let h = if drawing_height.is_some() { asc + desc + (pitch - text_size).max(0) } else { h };
             (h, if self.hangul_lines { asc } else if self.word() && !has_picture && line_spacing_percent.is_some() { gap / 2 + asc } else { (h - (asc + desc)) / 2 + asc })
         } else {
             (asc + desc + gap, if self.hangul_lines { asc } else { gap / 2 + asc })
         };
         // An empty line keeps its spacing below: the cell rule drops only the spacing after a line with text.
         let below_text = if self.hangul_lines && !has_picture && !slice.is_empty() { (height - (asc + desc)).max(0) } else { 0 };
-        let fit_slack = if self.word() && !has_picture && line_spacing_percent.is_some() { (height - (asc + desc + gap)).max(0) } else { 0 };
+        // Hangul: the spacing below the last line of a page may reach over the page's end; only its text must fit
+        // (docs/office/hangul-page-stories-model.md).
+        let fit_slack = if self.hangul_lines { below_text } else if self.word() && !has_picture && line_spacing_percent.is_some() { (height - (asc + desc + gap)).max(0) } else { 0 };
         // DOCX text highlight (Word 16, 10th HIL, word-layout-model.md §4.15): the whole line of an exact spacing, else the line's glyph
         // box, from its highest run with its raise down to its lowest; the extra space of a multiple or an at-least line is not in it.
         let highlight_band = if !self.word() {
@@ -4800,6 +5113,14 @@ impl<'r> Layouter<'r> {
         }.max(0);
         if cell.is_some() {
             // A line of a snap-to-characters grid keeps to the left, unstretched, whatever its alignment (word-snapchars-model.md §3.4).
+        } else if self.hangul_lines && avail > content && trailing > 1 && matches!(p.format.align.as_str(), "distribute" | "distribute_space") {
+            // Hangul 11 spreads even the last line. Leading and trailing blanks stay outside the distribution.
+            let from = slice[..trailing].iter().rposition(|c| c.kind == Kind::Tab).map_or(0, |tab| tab + 1);
+            let first = (from..trailing).find(|&k| slice[k].kind != Kind::Space).unwrap_or(trailing);
+            let targets: Vec<_> = (first..trailing - 1)
+                .filter(|&k| p.format.align == "distribute" || slice[k].kind == Kind::Space)
+                .map(|k| (k, 1)).collect();
+            share_out(&mut widths, &targets, avail - content);
         } else if self.word() && self.squeeze && matches!(p.format.align.as_str(), "justify" | "distribute") && content > avail {
             // A squeezed line (`squeezed_word`): its spaces after its last tab give up the overflow, each the same share of its width, up
             // to a quarter; its East Asian-Latin spaces there give up the rest, each in proportion to what it can give ([`gap_give`]). A
@@ -4844,7 +5165,9 @@ impl<'r> Layouter<'r> {
             // (Word 16, docs/office/word-tab-model.md §4.7, `justify/tab_mid`).
             let last_tab = if self.word() { slice[..trailing].iter().rposition(|c| c.kind == Kind::Tab) } else { None };
             let from = last_tab.map_or(0, |tab| tab + 1);
-            let spaces: Vec<usize> = (from..trailing).filter(|&k| slice[k].kind == Kind::Space).collect();
+            // Word leaves leading blanks at their natural width, including a balanced space before a label.
+            let first = if self.word() { (from..trailing).find(|&k| slice[k].kind != Kind::Space).unwrap_or(trailing) } else { from };
+            let spaces: Vec<usize> = (first..trailing).filter(|&k| slice[k].kind == Kind::Space).collect();
             // DOCX: the East Asian-Latin spaces there stretch too, not the one at the end of the line (word-justify-model.md §3.6).
             let gaps: Vec<(usize, i64)> = if self.word() { (from..trailing - 1).filter(|&k| slice[k].gap > 0).map(|k| (k, slice[k].gap)).collect() } else { Vec::new() };
             // DOCX: nor is a line without spaces and East Asian-Latin spaces (word-distribute-model.md §3.2, `long/ko_nosp` both).
@@ -4892,10 +5215,12 @@ impl<'r> Layouter<'r> {
         // A form feed on the line ends its page after the line (see `place`).
         let page_break_after = line.forced && slice.last().is_some_and(|c| c.kind == Kind::Break && c.text == "\u{000C}");
         let column_break_after = line.forced && slice.last().is_some_and(|c| c.kind == Kind::Break && c.text == "\u{000E}");
-        let mut unit = Unit { height, trailing: below_text, fit_slack, page_break_after, column_break_after, ..Default::default() };
-        // Text primitives: consecutive pieces of the same run.
+        let glyphs = if self.hangul_lines { (asc + desc).min(height) } else { 0 };
+        let trailing = below_text + if self.hangul_lines && last { p.format.space_after } else { 0 };
+        let mut unit = Unit { height, trailing, fit_slack, glyphs, page_break_after, column_break_after, ..Default::default() };
+        // Text primitives: consecutive pieces of the same run and horizontal scale. Source regions stay per run.
         let mut group: Vec<(PieceX, i64, i64)> = Vec::new();
-        let mut group_run: Option<usize> = None;
+        let mut group_run = None;
         for (k, c) in slice.iter().enumerate() {
             let mut px = xs[k] + leads[k];
             let last_piece = c.pieces.len().saturating_sub(1);
@@ -4903,20 +5228,25 @@ impl<'r> Layouter<'r> {
                 let natural = piece.x1 - piece.x0;
                 // An atom in a snap-to-characters grid keeps its own width at the start of its cells.
                 let w = if c.kind == Kind::Atom && cell.is_some() { c.width.min(widths[k]) } else if c.kind == Kind::Tab || c.kind == Kind::Atom { widths[k] } else if pi == last_piece { xs[k] + widths[k] - px } else { natural };
-                if group_run != Some(piece.run) || c.kind == Kind::Atom {
-                    if let Some(r) = group_run.take() { self.emit_group(p, &runs[r], r, &group, (baseline, highlight_band, text_end), &mut unit.items); }
+                let rs = &runs[piece.run];
+                let scale = if rs.char_shape.ratio == [100; 7] { rs.drawn.char_scale_x_milli } else {
+                    let milli = rs.char_shape.scale_x(&rs.display[piece.bytes.clone()]);
+                    (milli != 1000).then_some(milli)
+                };
+                if group_run != Some((piece.run, scale)) || c.kind == Kind::Atom {
+                    if let Some(key) = group_run.take() { self.emit_group(p, &runs[key.0], key, &group, (baseline, highlight_band, text_end), &mut unit.items); }
                     group.clear();
-                    group_run = Some(piece.run);
+                    group_run = Some((piece.run, scale));
                 }
                 group.push((piece.clone(), px, px + w));
                 px += w;
             }
             if c.kind == Kind::Atom {
-                if let Some(r) = group_run.take() { self.emit_group(p, &runs[r], r, &group, (baseline, highlight_band, text_end), &mut unit.items); }
+                if let Some(key) = group_run.take() { self.emit_group(p, &runs[key.0], key, &group, (baseline, highlight_band, text_end), &mut unit.items); }
                 group.clear();
             }
         }
-        if let Some(r) = group_run.take() { self.emit_group(p, &runs[r], r, &group, (baseline, highlight_band, text_end), &mut unit.items); }
+        if let Some(key) = group_run { self.emit_group(p, &runs[key.0], key, &group, (baseline, highlight_band, text_end), &mut unit.items); }
         // DOCX tab leaders, in the tab run's font (word-tab-model.md §4.4).
         for (k, c) in slice.iter().enumerate() {
             if leaders[k] == TabLeader::None || widths[k] <= 0 || runs[c.run].hidden { continue; }
@@ -5019,7 +5349,7 @@ impl<'r> Layouter<'r> {
     /// The text primitive of the pieces `group` of run `run_index` on a line with `baseline`, after its highlight rectangle when the
     /// run has one and the line a highlight band (`highlight_band` of `line_unit`, top and bottom in the line). The rectangle ends at
     /// `text_end`, where the line's trailing spaces start.
-    fn emit_group(&mut self, p: &Paragraph, rs: &RunShape, run_index: usize, group: &[(PieceX, i64, i64)], (baseline, band, text_end): (i64, Option<(i64, i64)>, i64), out: &mut Vec<Primitive>) {
+    fn emit_group(&mut self, p: &Paragraph, rs: &RunShape, (run_index, char_scale_x_milli): (usize, Option<u32>), group: &[(PieceX, i64, i64)], (baseline, band, text_end): (i64, Option<(i64, i64)>, i64), out: &mut Vec<Primitive>) {
         // A hidden run is not drawn ([`HiddenText`]).
         if group.is_empty() || rs.hidden { return; }
         let run = &p.runs[run_index];
@@ -5031,6 +5361,15 @@ impl<'r> Layouter<'r> {
                 let [left, _, right, bottom] = picture.effect;
                 let bounds = Rect { x: x0 + left, y: baseline - bottom - picture.height, width: (x1 - x0 - left - right).max(1), height };
                 out.push(Primitive::Image { node_id: run.id.clone(), bounds, asset: picture.asset.clone(), fit: None, image_crop_pixel_rect: None, style: None });
+                return;
+            }
+            if let Some(drawing) = &rs.drawing {
+                // The object's base line is at 85 percent of its height, as a character's is.
+                let top = baseline - drawing.height * 85 / 100;
+                out.extend(drawing.primitives.iter().cloned().map(|mut primitive| {
+                    crate::page_stories::shift(&mut primitive, x0, top);
+                    primitive
+                }));
                 return;
             }
             // Drawn as the superscript or subscript text of the run would be: reduced size, raised or lowered, no baseline.
@@ -5080,9 +5419,11 @@ impl<'r> Layouter<'r> {
         };
         let mut glyphs = Vec::new();
         let mut keys = BTreeSet::new();
-        for g in &shaped.glyphs {
+        // A mixed-script run can alternate scale every character. Skip glyphs before this piece.
+        let first = shaped.glyphs.partition_point(|g| rs.bounds.get(g.grapheme_start as usize).is_some_and(|&b| b < b_start));
+        for g in &shaped.glyphs[first..] {
             let Some(&gb) = rs.bounds.get(g.grapheme_start as usize) else { continue };
-            if gb < b_start || gb >= b_end { continue; }
+            if gb >= b_end { break; }
             let Some((piece, lx0, _)) = group.iter().find(|(pc, _, _)| gb >= pc.bytes.start && gb < pc.bytes.end) else { continue };
             let gx = lx0 + (g.position.x - piece.x0) - origin_x;
             let end_byte = rs.bounds.get(g.grapheme_end as usize).copied().unwrap_or(rs.display.len());
@@ -5103,28 +5444,22 @@ impl<'r> Layouter<'r> {
             baseline: shaped.baseline, ascent: shaped.ascent, descent: shaped.descent, line_gap: shaped.line_gap, cap_height: shaped.cap_height,
             glyphs, caret_x, grapheme_rects, fonts_used, missing_glyphs,
         };
-        let raised = baseline - rs.raise;
+        let raised = baseline - rs.raise + rs.lower;
         out.push(Primitive::Text {
             node_id: run.id.clone(),
             bounds: Rect { x: origin_x, y: raised - shaped.ascent, width, height: shaped.ascent + shaped.descent },
             origin: Point { x: origin_x, y: raised },
             text: text.to_string(),
-            style: rs.drawn.clone(),
+            style: Style { char_scale_x_milli, ..rs.drawn.clone() },
             shaped: sub,
         });
     }
 
     // ------------------------------------------------------------------ tables
 
-    fn table_pieces(&mut self, t: &Table, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece>> {
-        let pad_x = self.table_insets.get(&t.id).map_or(CELL_PADDING_X, |frame| frame.cell_padding_x);
-        let frame = self.table_insets.get(&t.id).copied().unwrap_or_default();
-        if self.depth >= MAX_NESTING { return Err(DltError::unsupported(format!("Tables nested deeper than {MAX_NESTING} levels are not supported"))); }
+    /// The cells of table `t` on its column grid. A table without column widths shares `width` between its columns.
+    fn table_grid<'t>(&mut self, t: &'t Table, width: i64) -> DltResult<TableGrid<'t>> {
         let nrows = t.rows.len();
-        if nrows == 0 {
-            self.diag("empty_table", "A table without rows is not shown", Some(t.id.clone()), false);
-            return Ok(vec![]);
-        }
         const MAX_TABLE_COLS: usize = 1_024;
         const MAX_TABLE_ROWS: usize = 100_000;
         if nrows > MAX_TABLE_ROWS {
@@ -5144,7 +5479,6 @@ impl<'r> Layouter<'r> {
             problem = true;
         }
         let mut occupied = vec![vec![false; cols.len()]; nrows];
-        struct Placed<'t> { row: usize, col: usize, rs: usize, cs: usize, cell: &'t TableCell }
         let mut placed: Vec<Placed> = Vec::new();
         for (r, row) in t.rows.iter().enumerate() {
             let mut c = 0usize;
@@ -5173,6 +5507,19 @@ impl<'r> Layouter<'r> {
         if problem {
             self.diag("table_grid_mismatch", "Table cells do not match the column grid; extra grid columns were added for display", Some(t.id.clone()), false);
         }
+        Ok(TableGrid { cols, placed })
+    }
+
+    fn table_pieces(&mut self, t: &Table, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece>> {
+        let table_padding = self.table_insets.get(&t.id).map_or(CELL_PADDING, |frame| frame.cell_padding);
+        let frame = self.table_insets.get(&t.id).copied().unwrap_or_default();
+        if self.depth >= MAX_NESTING { return Err(DltError::unsupported(format!("Tables nested deeper than {MAX_NESTING} levels are not supported"))); }
+        let nrows = t.rows.len();
+        if nrows == 0 {
+            self.diag("empty_table", "A table without rows is not shown", Some(t.id.clone()), false);
+            return Ok(vec![]);
+        }
+        let TableGrid { cols, placed } = self.table_grid(t, width)?;
         let mut col_x = vec![0i64; cols.len() + 1];
         col_x[0] = frame.outside_left;
         for (i, w) in cols.iter().enumerate() { col_x[i + 1] = col_x[i] + w; }
@@ -5183,9 +5530,10 @@ impl<'r> Layouter<'r> {
         if reach > width {
             self.overflow("table_overflow", "The table is wider than the text area", Some(t.id.clone()), false, "width", reach, width);
         }
-        // A table whose cells carry their own padding (DOCX cell margins) adds its border width (`rule`) to each row.
+        // A table whose cells carry their own padding (DOCX cell margins) adds its border width (`rule`) to each row. Hangul's
+        // rows do not grow by the borders (docs/office/hangul-table-model.md).
         let own_padding = t.rows.iter().flatten().any(|cell| !cell.padding.is_empty());
-        let rule = if own_padding { painted_stroke(&t.style) } else { 0 };
+        let rule = if own_padding && !self.hangul_lines { painted_stroke(&t.style) } else { 0 };
         // DOCX row properties: the header rows (repeated after each page break inside the table), the cantSplit rows, the row
         // heights and the horizontal border widths.
         let flags = self.table_rows.get(&t.id).cloned().unwrap_or_default();
@@ -5227,9 +5575,9 @@ impl<'r> Layouter<'r> {
         let insets_of = |pc: &Placed<'_>| if word_rows {
             let top = row_top_pad[pc.row].unwrap_or(CELL_PADDING_Y);
             let bottom = row_bottom_pad[pc.row + pc.rs - 1].unwrap_or(CELL_PADDING_Y);
-            word_cell_insets(pc.cell, pad_x, top, bottom, line_above(pc.row), line_above(pc.row + pc.rs))
+            word_cell_insets(pc.cell, table_padding[3], top, bottom, line_above(pc.row), line_above(pc.row + pc.rs))
         } else {
-            cell_insets(pc.cell, pad_x, rule)
+            cell_insets(pc.cell, table_padding, rule)
         };
         // Word draws the top line above each piece of a table and the bottom line below the last piece. A row takes the part of
         // each line on its side of its edges (`word_cell_insets`); the outer part of the top and bottom lines lies outside the rows,
@@ -5242,17 +5590,22 @@ impl<'r> Layouter<'r> {
             let insets = insets_of(pc);
             let inner = (col_x[pc.col + pc.cs] - col_x[pc.col] - insets.left - insets.right).max(1);
             let cell_max_height = max_height.map(|height| height.saturating_sub(insets.top + insets.bottom).max(1));
-            let column = self.column(&pc.cell.blocks, inner, cell_max_height);
+            let hide_mark = word_rows && flags.hide_marks.contains(&(pc.row, pc.col));
+            let column = self.column(&pc.cell.blocks, inner, cell_max_height, hide_mark);
             match column { Ok(mut c) => { c.height -= c.trailing; contents.push(c) } Err(e) => { self.depth -= 1; return Err(e); } }
         }
         self.depth -= 1;
         // A row that no cell starts in (every cell continues from above) has the minimum height of the default padding. A table
         // whose cells carry their own padding (DOCX cell margins) has no such minimum.
-        let empty_row = if own_padding { 1 } else { 2 * CELL_PADDING_Y + 1 };
+        let empty_row = if own_padding { 1 } else { table_padding[0] + table_padding[2] + 1 };
         let mut row_h = vec![empty_row; nrows];
         for (pc, content) in placed.iter().zip(&contents) {
             let insets = insets_of(pc);
             if pc.rs == 1 { row_h[pc.row] = row_h[pc.row].max(content.height + insets.top + insets.bottom); }
+        }
+        // Hangul: a row is at least as tall as its cells say, their margins in it.
+        if let Some(least) = self.hangul.row_heights.get(&t.id).filter(|least| least.len() == nrows) {
+            for (height, least) in row_h.iter_mut().zip(least) { *height = (*height).max(*least); }
         }
         // DOCX row heights (`w:trHeight`). The rectangle of row `r` runs from the middle of the line above it to the middle of the
         // line below it, so a row of Word's extent `S` is `S + up(line below) - up(line above)` tall, `up(x) = x - x / 2`.
@@ -5298,8 +5651,9 @@ impl<'r> Layouter<'r> {
         let mut header_pieces: Option<usize> = None;
         let mut r = 0;
         let mut contents: Vec<Option<Column>> = contents.into_iter().map(Some).collect();
+        let whole_table = self.hangul.whole_tables.contains(&t.id);
         while r < nrows {
-            let mut end = r + 1;
+            let mut end = if whole_table { nrows } else { r + 1 };
             loop {
                 let reach = placed.iter().filter(|pc| pc.row >= r && pc.row < end).map(|pc| pc.row + pc.rs).max().unwrap_or(end);
                 if reach > end { end = reach; } else { break; }
@@ -5323,17 +5677,24 @@ impl<'r> Layouter<'r> {
                     id: pc.cell.id.clone(), bounds: rect, content_end: rect.y + insets.top, items: vec![],
                     regions: vec![SourceRegion { node_id: pc.cell.id.clone(), bounds: rect, logical_range: None, grapheme_rects: vec![] }],
                     text_lines: vec![], text_links: vec![], clips: vec![], pad_top: insets.top, fill,
+                    align: match pc.cell.vertical_align.as_deref() { Some("center") => 1, Some("bottom") => 2, _ => 0 },
+                    after: if word_rows && end == r + 1 {
+                        pc.cell.blocks.windows(2).filter_map(|pair| match &pair[0] {
+                            FlowBlock::Paragraph(p) if p.format.space_after > 0 => Some((p.id.clone(), p.format.space_after)),
+                            _ => None,
+                        }).collect()
+                    } else { BTreeMap::new() },
                 };
                 let mut align = (0, 0u8, insets.bottom, insets.top);
                 if let Some(mut content) = contents[k].take() {
                     // The content starts at the top inset, or centred or at the bottom of the room the insets leave in the row.
                     let room = (rect.height - insets.top - insets.bottom - content.height).max(0);
-                    let offset = match pc.cell.vertical_align.as_deref() {
-                        Some("center") => room / 2,
-                        Some("bottom") => room,
+                    let offset = match cell.align {
+                        1 => room / 2,
+                        2 => room,
                         _ => 0,
                     };
-                    align = (offset, match pc.cell.vertical_align.as_deref() { Some("center") => 1, Some("bottom") => 2, _ => 0 }, insets.bottom, insets.top);
+                    align = (offset, cell.align, insets.bottom, insets.top);
                     let top = rect.y + insets.top + offset;
                     cell.content_end += offset + content.height;
                     translate_all(&mut content.items, &mut content.regions, &mut content.text_links, &mut content.clips, rect.x + insets.left, top);
@@ -5358,7 +5719,7 @@ impl<'r> Layouter<'r> {
             }
             // A row taller than the page is split where it is placed (`place_row`); any other row is one unit.
             let cant_split = flags.cant_split.get(r).copied().unwrap_or(false);
-            if end == r + 1 {
+            if end == r + 1 && !whole_table {
                 if let Some(max_height) = max_height {
                     // DOCX rows split across pages unless they are cantSplit (Word); other formats keep a row whole unless it is taller than a page.
                     // Word never splits an exact DOCX row (§4.2 page boundary): it moves whole to the next page, and one taller than the
@@ -5369,8 +5730,8 @@ impl<'r> Layouter<'r> {
                     let moves = cant_split || set_by_value[r] || r < flags.header;
                     if !whole && (height > max_height || (self.word() && !moves)) {
                         // The piece's padding on each side: the row's own cell padding, half of the top and bottom insets (DOCX
-                        // cells have their own padding, so the default `CELL_PADDING_Y` is not added there). HWP and HWPX keep the default.
-                        let inset = if own_padding {
+                        // cells have their own padding, so the default `CELL_PADDING_Y` is not added there), and so do Hangul's.
+                        let inset = if own_padding || self.hangul_lines {
                             placed.iter().filter(|pc| pc.row == r).map(|pc| {
                                 let insets = insets_of(pc);
                                 (insets.top + insets.bottom + 1) / 2
@@ -5428,6 +5789,13 @@ impl<'r> Layouter<'r> {
             Some(Piece::Row(row)) => row.ends_table = true,
             None => {}
         }
+        if let Some(line) = self.hangul.object_lines.get(&t.id) {
+            if let Some(Piece::Unit(unit)) = pieces.first_mut() { unit.gap_before += line.before; }
+            if let Some(Piece::Unit(unit)) = pieces.last_mut() {
+                unit.trailing = line.spacing;
+                unit.gap_after += line.spacing + line.after;
+            }
+        }
         Ok(pieces)
     }
 
@@ -5464,8 +5832,9 @@ impl<'r> Layouter<'r> {
             }
         }
         let x = match node.style.align.as_str() { "center" => (width - w) / 2, "right" => width - w, _ => 0 }.max(0);
-        let bounds = Rect { x, y: 0, width: w, height: h };
-        let mut unit = Unit { height: h, ..Default::default() };
+        let line = self.hangul.object_lines.get(&node.id).copied().unwrap_or_default();
+        let bounds = Rect { x, y: line.margin_top, width: w, height: h };
+        let mut unit = Unit { height: line.margin_top + h + line.margin_bottom, trailing: line.spacing, gap_before: line.before, gap_after: line.spacing + line.after, ..Default::default() };
         match (&node.asset, valid) {
             (Some(asset), true) => unit.items.push(Primitive::Image { node_id: node.id.clone(), bounds, asset: asset.clone(), fit: None, image_crop_pixel_rect: None, style: None }),
             _ => {
@@ -5542,6 +5911,7 @@ fn build_clusters(lp: &LogicalParagraph, p: &Paragraph, runs: &[RunShape], hangu
             let rs = &runs[r];
             let width = match (&rs.picture, rs.placeholder) {
                 (Some(picture), _) => picture.advance().max(1),
+                (None, true) if rs.drawing.is_some() => rs.drawing.as_ref().map_or(0, |drawing| drawing.width),
                 (None, true) if rs.zero_advance => 0,
                 (None, true) => p.runs[r].style.font_size.max(1),
                 (None, false) => rs.shaped.size.width,
@@ -5556,10 +5926,12 @@ fn build_clusters(lp: &LogicalParagraph, p: &Paragraph, runs: &[RunShape], hangu
         let width = match kind {
             Kind::Break | Kind::Tab => 0,
             // Hangul: a space is half the font size wide, whatever the font's own space is.
-            Kind::Space if hangul => p.runs.get(g.pieces[0].run).map_or(0, |run| run.style.font_size / 2),
+            Kind::Space if hangul => p.runs.get(g.pieces[0].run).map_or(0, |run| runs[g.pieces[0].run].char_shape.space_width(&run.style)),
             _ => pieces.iter().map(|pc| pc.x1 - pc.x0).sum(),
         };
-        let gap = if kind == Kind::Text { pieces.iter().map(|pc| east_asian_gap(&runs[pc.run], &pc.bytes)).sum() } else { 0 };
+        let gap = if kind == Kind::Text && hangul {
+            pieces.iter().map(|pc| spacing_part(&runs[pc.run].drawn, &text, pc.x1 - pc.x0)).sum()
+        } else if kind == Kind::Text { pieces.iter().map(|pc| east_asian_gap(&runs[pc.run], &pc.bytes)).sum() } else { 0 };
         let balanced = pieces.iter().map(|pc| balanced_gain(&runs[pc.run], &pc.bytes)).sum();
         Cluster { index: index as u32, kind, width, gap, run: g.pieces[0].run, pieces, text, balanced }
     }).collect()
@@ -5578,8 +5950,9 @@ fn cluster_advance(c: &Cluster, x: i64, tab_stop: i64) -> i64 {
 /// Start of a line from the left margin. With the paragraph's left indent `base` (`None` when the file gives none), the
 /// first line starts at `base` plus `indent` and the following lines at `base`, as Word places them. Without `base` the
 /// model's `indent` alone: a first-line indent starts the first line and a hanging indent the following lines.
-/// `signed` (DOCX, [`Layouter::signed_indents`]) keeps a start left of the margin: Word 16 never clamps a negative indent
-/// (docs/office/word-layout-model.md §4.6, `ind/*`). Otherwise (HWP, HWPX) a line starts at the margin at the least.
+/// `signed` (DOCX, [`Layouter::signed_indents`], and the Hangul line model) keeps a start left of the margin: Word 16 never clamps a
+/// negative indent (docs/office/word-layout-model.md §4.6, `ind/*`), nor does Hangul (docs/office/hangul-columns-margin-model.md,
+/// `rm/left-neg1000`). Otherwise a line starts at the margin at the least.
 fn line_left(format: &ParagraphFormat, line_no: usize, base: Option<i64>, signed: bool) -> i64 {
     match (base, line_no) {
         (Some(base), 0) if signed => base + format.indent,
@@ -5718,6 +6091,33 @@ mod link_tests {
 
     fn document(blocks: Vec<FlowBlock>) -> FlowDocument {
         FlowDocument { sections: vec![Section { id: "s1".into(), setup: PageSetup::default(), blocks }], styles: Default::default() }
+    }
+
+    #[test]
+    fn hangul_distributes_glyphs_and_carets_on_the_last_line() {
+        let renderer = renderer();
+        let ctx = EngineContext { renderer: &renderer, assets: &Assets::default() };
+        let width = 42520 * EMU_PER_HWPUNIT;
+        let line = |align: &str, text: &str| {
+            let mut run = TextRun::new("r", text);
+            run.style.font_size = 10 * EMU_PER_PT;
+            let format = ParagraphFormat { align: align.into(), ..Default::default() };
+            let block = FlowBlock::Paragraph(Paragraph { id: "p".into(), runs: vec![run], style_ref: None, format });
+            let options = LayoutOptions { hangul_lines: true, ..Default::default() };
+            let mut lines = lines_of(&[block], width, &options, &ctx).unwrap();
+            let Primitive::Text { shaped, .. } = lines.pop().unwrap().primitives.remove(0) else { panic!() };
+            shaped
+        };
+        let plain = line("left", "가나다라");
+        let spread = line("distribute", "가나다라");
+        assert_eq!(spread.size.width, width);
+        for (k, glyph) in spread.glyphs.iter().enumerate() {
+            let extra = (width - plain.size.width) * k as i64 / 3;
+            assert!((glyph.position.x - plain.glyphs[k].position.x - extra).abs() <= 1);
+            assert_eq!(spread.caret_x[k], glyph.position.x);
+        }
+        assert_eq!(line("distribute_space", "가나다라").caret_x, plain.caret_x);
+        assert_eq!(line("distribute", "가").caret_x, line("left", "가").caret_x);
     }
 
     #[test]
@@ -6122,6 +6522,31 @@ mod link_tests {
         assert!(without.pages[0].primitives.iter().all(|p| !matches!(p, Primitive::Text { node_id, .. } if node_id.as_str().ends_with("#marker"))), "no marker without one");
     }
 
+    /// A numbered paragraph that starts with a superscript or subscript run: the marker built from that run's style stands on the
+    /// baseline at its full size, and the page is drawn (the renderer refuses a page with a superscript primitive).
+    #[test]
+    fn a_marker_does_not_take_the_superscript_of_the_first_run() {
+        use designllm_contracts::TextBaseline::{Subscript, Superscript};
+        let renderer = renderer();
+        for baseline in [Superscript, Subscript] {
+            let raised = Style { baseline: Some(baseline), ..Style::default() };
+            let block = FlowBlock::Paragraph(Paragraph {
+                id: "p1".into(),
+                runs: vec![TextRun { style: raised.clone(), ..TextRun::new("p1-a", "2") }, TextRun::new("p1-b", " is a note number")],
+                style_ref: None,
+                format: ParagraphFormat::default(),
+            });
+            let markers = BTreeMap::from([("p1".to_string(), ListMarker { text: "1.".into(), style: raised, line_font: None })]);
+            let scene = layout_document_with(&document(vec![block]), &renderer, BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &markers).unwrap();
+            let texts = |id: &str| scene.pages[0].primitives.iter().find_map(|p| match p {
+                Primitive::Text { node_id, origin, style, .. } if node_id.as_str() == id => Some((origin.y, style.font_size, style.baseline)),
+                _ => None,
+            }).expect("drawn");
+            assert_eq!(texts("p1#marker"), texts("p1-b"), "{baseline:?}: the marker is drawn like the plain text of its line");
+            renderer.encode(&scene, "png", &designllm_contracts::RenderProfile::default(), &Assets::default()).unwrap_or_else(|e| panic!("{baseline:?}: the page is drawn: {}", e.message));
+        }
+    }
+
     /// DOCX ([`LayoutModel::Word`], docs/office/word-layout-model.md §4.11): the marker of a list paragraph `p1` with the left indent `left`
     /// and the first-line indent `indent` laid out with `layout`. Returns the x of the marker and of the first line's text from the
     /// margin, and the x of the second line's text.
@@ -6142,7 +6567,7 @@ mod link_tests {
         let markers = BTreeMap::from([("p1".to_string(), ListMarker { text: "1.".into(), style, line_font: None })]);
         let layouts = BTreeMap::from([("p1".to_string(), layout)]);
         let no_marks = BTreeMap::new();
-        let scene = layout_document_tabbed(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &markers, &layouts, false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &no_marks, &HiddenText::default(), tab_stop, &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).unwrap().0;
+        let scene = layout_document_tabbed(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &markers, &layouts, false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &no_marks, &HiddenText::default(), tab_stop, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).unwrap().0;
         let margin = PageSetup::default().margin_left;
         let xs = |id: &str| -> Vec<i64> {
             scene.pages[0].primitives.iter().filter_map(|p| match p {
@@ -6228,7 +6653,7 @@ mod link_tests {
                 format: ParagraphFormat { left_indent: -72 * pt, ..ParagraphFormat::default() },
             });
             let indents = BTreeMap::from([("p1".to_string(), -72 * pt)]);
-            let scene = layout_document_tabbed(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), interval, &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).unwrap().0;
+            let scene = layout_document_tabbed(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), interval, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).unwrap().0;
             let margin = PageSetup::default().margin_left;
             let x_of = |id: &str| scene.pages[0].primitives.iter().find_map(|p| match p {
                 Primitive::Text { node_id, origin, .. } if node_id.as_str() == id => Some(origin.x - margin),

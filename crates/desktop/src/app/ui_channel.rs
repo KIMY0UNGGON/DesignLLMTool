@@ -234,6 +234,7 @@ impl DesktopApp {
             Some(CommandScope::Slides) => editor && kind == Some(ArtifactKind::Slides),
             Some(CommandScope::Flow) => editor && matches!(kind, Some(ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)),
             Some(CommandScope::Docx) => editor && kind == Some(ArtifactKind::Docx),
+            Some(CommandScope::Hangul) => editor && matches!(kind, Some(ArtifactKind::Hwp | ArtifactKind::Hwpx)),
             Some(CommandScope::Figure) => editor && kind == Some(ArtifactKind::Figure),
             Some(CommandScope::Workbook) => editor && kind.is_some_and(ArtifactKind::is_workbook),
             Some(CommandScope::DesignSystemLink) => editor && matches!(kind, Some(ArtifactKind::Canvas | ArtifactKind::WebCode | ArtifactKind::Docx | ArtifactKind::Hwpx)),
@@ -243,11 +244,10 @@ impl DesktopApp {
         if !in_scope && !direct_gui_figure_openers { return false; }
         let canvas_editor = self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Canvas);
         let web_editor = self.screen_is_editor() && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::WebCode);
+        if web_editor && id.starts_with("view.zoom_") { return false; }
         let flow_editor = self.screen_is_editor()
             && self.active.as_ref().is_some_and(|active| matches!(active.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp));
-        let table_context_current = self.canvas_table_context_current();
-        let table_writeable = table_context_current && self.feature_write_supported(Feature::Tables);
-        let table_editable = table_context_current && self.feature_edit_supported(Feature::Tables);
+        let table_editable = canvas_editor && self.canvas_table_context_current() && self.feature_edit_supported(Feature::Tables);
         let selected_table = table_editable && self.selected_canvas_table_node().is_some();
         match id {
             // The ribbon is drawn only over an open work (`draw_frame`); without one its buttons would open nothing.
@@ -265,17 +265,29 @@ impl DesktopApp {
             // engine's answer. The selection does not enable these commands, so the published registry does not follow it.
             "repeat.create" | "repeat.bind" | "repeat.clear" | "repeat.condition_set" | "repeat.condition_clear" => canvas_editor,
             "add.table" => flow_editor,
+            // Copy, cut and paste of Word, HWP and HWPX text (`flow_editor` is those three kinds in the editor).
+            "doc.copy" | "doc.cut" | "doc.paste" => flow_editor,
             // Word's breaks, notes, fields, headers and theme fonts: the DOCX engine's operations (other flow engines refuse them).
-            "add.page_break" | "doc.section_break" | "doc.footnote" | "doc.endnote" | "doc.bookmark" | "doc.cross_reference" | "doc.caption" | "doc.text_box" | "doc.watermark" | "doc.shape" | "doc.endnote_position" | "doc.page_borders" | "doc.page_color" | "doc.update_fields" | "doc.header_footer" | "doc.theme_fonts"
-            | "doc.paragraph_style" | "doc.track_changes" | "doc.copy" | "doc.cut" | "doc.paste" | "doc.comment" | "doc.comment_delete"
-            | "doc.toc" | "doc.revisions" | "doc.borders" | "doc.shading" | "doc.hyperlink" | "doc.change_case" | "doc.format_painter" | "doc.list_template" | "doc.list_indent" => {
+            // The paragraph style command is the Hangul tab's too (`flow_editor`); the engines apply a named paragraph style (record 483).
+            "doc.paragraph_style" => flow_editor,
+            // The list indent is the Hangul tab's too: `ListIndent` moves a number's level in HWP and HWPX (record 484).
+            "doc.list_indent" => flow_editor,
+            // 모양 복사 is Hangul's name for the format painter: the operations it sends are ones HWP and HWPX take.
+            "doc.format_painter" => flow_editor,
+            "doc.picture_size" => flow_editor,
+            "doc.section_break" => flow_editor,
+            "doc.footnote" | "doc.endnote" | "doc.bookmark" | "doc.hyperlink" | "doc.header_footer" | "doc.shape"
+            | "doc.text_box" | "doc.table.cell_borders" | "doc.table.cell_shading" | "doc.borders" | "doc.shading" => flow_editor,
+            "add.page_break" | "doc.cross_reference" | "doc.caption" | "doc.watermark" | "doc.endnote_position" | "doc.page_borders" | "doc.page_color" | "doc.update_fields" | "doc.theme_fonts"
+            | "doc.track_changes" | "doc.comment" | "doc.comment_delete" | "doc.comment_reply" | "doc.comment_done"
+            | "doc.toc" | "doc.revisions" | "doc.revision" | "doc.revision_previous" | "doc.revision_next" | "doc.change_case" | "doc.list_template" => {
                 flow_editor && self.active.as_ref().is_some_and(|active| active.kind == ArtifactKind::Docx)
             }
             // The popover is drawn for these kinds only (`replace_popover`), so a request elsewhere would wait unseen.
             "edit.find" | "edit.replace" => {
                 self.active.as_ref().is_some_and(|active| matches!(active.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Slides))
             }
-            "canvas.table.add" => canvas_editor && table_writeable,
+            "canvas.table.add" => self.table_insert_page().is_some() && self.feature_write_supported(Feature::Tables),
             "canvas.table.add_row" | "canvas.table.remove_row" | "canvas.table.add_column" | "canvas.table.remove_column" | "canvas.table.set_header" | "canvas.table.set_column_widths" => {
                 canvas_editor && table_editable && selected_table
             }
@@ -774,11 +786,13 @@ impl DesktopApp {
     fn ui_run_uses_context_selection(&self, run: &UiRun) -> bool {
         let has_arg = |key: &str| run.args.get(key).and_then(Value::as_str).is_some();
         match run.command_id.as_str() {
-            "text.replace" | "text.style_range" | "doc.paragraph_format" | "doc.section_break" | "doc.footnote" | "doc.endnote" | "doc.bookmark" | "doc.cross_reference" | "doc.caption" | "doc.text_box" | "doc.header_footer"
+            "text.replace" | "text.style_range" | "doc.paragraph_format" | "doc.section_break" | "doc.column_break" | "doc.footnote" | "doc.endnote" | "doc.bookmark" | "doc.cross_reference" | "doc.caption" | "doc.shape" | "doc.text_box" | "doc.header_footer"
             | "doc.paragraph_style" | "doc.copy" | "doc.cut" | "doc.paste" | "doc.comment" | "doc.toc" | "doc.borders" | "doc.shading"
             | "doc.hyperlink" | "doc.change_case" | "doc.list_template" | "doc.list_indent" => {
                 !has_arg("paragraph_id")
             }
+            "doc.revision" => !has_arg("revision_id"),
+            "doc.revision_previous" | "doc.revision_next" => true,
             "canvas.token.bind" | "canvas.token.unbind" | "canvas.image.replace" | "file.export_selection" => true,
             "doc.page_setup" => {
                 let section_id = run.args.get("section_id").and_then(Value::as_str);
@@ -1156,6 +1170,7 @@ mod tests {
                     Some(super::CommandScope::Slides) => kind == ArtifactKind::Slides,
                     Some(super::CommandScope::Flow) => matches!(kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp),
                     Some(super::CommandScope::Docx) => kind == ArtifactKind::Docx,
+                    Some(super::CommandScope::Hangul) => matches!(kind, ArtifactKind::Hwp | ArtifactKind::Hwpx),
                     Some(super::CommandScope::Figure) => kind == ArtifactKind::Figure,
                     _ => true,
                 };

@@ -1,0 +1,16 @@
+{
+  "designllm-post-edit-check": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file|replace_file_content|multi_replace_file_content|Write|Edit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File .agents/hooks/post-edit-check.ps1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

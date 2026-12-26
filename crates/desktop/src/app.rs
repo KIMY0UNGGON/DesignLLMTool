@@ -37,6 +37,7 @@ mod board;
 mod board_memos;
 mod canvas_find;
 #[cfg(test)] mod canvas_find_tests;
+#[cfg(test)] mod accesskit_tests;
 #[cfg(test)] mod i18n_tests;
 #[cfg(test)] mod kind_controls_tests;
 #[cfg(test)] mod series_colour_tests;
@@ -57,6 +58,8 @@ mod print_preview;
 #[cfg(test)] mod workbook_cf_tests;
 mod page_guides;
 mod format_marks;
+mod review_commands;
+#[cfg(test)] mod review_commands_tests;
 mod ruler;
 mod story;
 mod story_caret;
@@ -138,6 +141,8 @@ mod image_edit;
 mod inline_cell_nav;
 mod inline_text;
 #[cfg(test)] mod inline_text_session_tests;
+mod native_keys;
+#[cfg(test)] mod native_keys_tests;
 mod nudge_keys;
 mod jobs;
 mod messages;
@@ -149,6 +154,9 @@ mod save_export;
 mod smoke;
 mod state;
 mod table_merge;
+mod docx_table;
+#[cfg(test)]
+mod docx_table_tests;
 mod view_fetch;
 mod web_preview;
 mod web_mapping;
@@ -332,6 +340,12 @@ pub struct DesktopApp {
     doc_clipboard: Option<kind_commands::DocClip>,
     /// 서식 복사 in a DOCX document while it is armed (`doc_painter`).
     doc_painter: Option<doc_painter::DocPainter>,
+    /// The Word and Hangul keys: the chord that waits, and the copied format (`native_keys`).
+    native_keys: native_keys::NativeKeys,
+    /// The Hangul Home tab's control that a key asked to open (`ribbon::RibbonFocus`), until the tab draws it.
+    ribbon_focus: Option<ribbon::RibbonFocus>,
+    office_dialog_owner: Option<(String, u64, serde_json::Value)>,
+    office_dialog_ticket: Option<u64>,
     /// 모두 선택 waits for an open paragraph edit to end (record 384, `story::resume_select_all`).
     select_all_pending: bool,
     /// The selected paragraphs the board shades (`story::draw_story_selection`).
@@ -342,6 +356,8 @@ pub struct DesktopApp {
     story_reveal: bool,
     /// A selection across a Word document's paragraphs (record 387, `story_range`).
     story_range: Option<story_range::StoryRange>,
+    /// The tracked change the Review tab selected last (record 493, `review_commands`).
+    reviewed: Option<review_commands::Reviewed>,
     /// A drag over a Word document's text: where it began, until the button is released (`story_range::drive_story_drag`).
     story_drag: Option<story_range::StoryPoint>,
     /// Where the primary button went down, while it is down (a drag out of a Word paragraph's edit, record 387).
@@ -355,6 +371,7 @@ pub struct DesktopApp {
     /// with a `node_id`, from change results and validation. Replaced as a whole on each report; the selection
     /// overlay shows those of the one selected node.
     lint_warnings: Vec<designllm_contracts::Diagnostic>,
+    lint_request: Option<(u64, u64)>,
     /// User edits refused by a reservation; each retains its own original ChangeSet context.
     held_edits: Vec<HeldEdit>,
     close_confirmation_open: bool,
@@ -396,6 +413,7 @@ pub struct DesktopApp {
     token_panel: properties::TokenPanelState,
     design_themes: Vec<designllm_contracts::design_themes::DesignThemeEntry>,
     design_theme_query: String,
+    waiver_pending: Option<Receiver<bool>>,
     geometry_mm: [f64; 4],
     paragraph_align: String,
     paragraph_space_before_pt: f32,
@@ -416,11 +434,15 @@ pub struct DesktopApp {
     figure_ai_request: Option<FigureAiRequest>,
     /// A document the window was asked to switch to while figure work is held; it waits for the answer (`figure_close`).
     pending_switch: Option<ArtifactSummary>,
+    file_leave: Option<close_guard::FileLeave>,
+    page_note_drafts: BTreeMap<(String, String), drafts::PageNote>,
+    save_after_notes: Option<(String, Value)>,
     ai_runtime: String,
     ai_model: String,
     ai_effort: String,
     /// The UI language the window draws in (`i18n`), kept in the GUI settings.
     language: crate::i18n::Language,
+    theme_preference: &'static str,
     /// The output profile and DPI chosen per Figure, as kept in the GUI settings (`settings::FigureOutput`).
     figure_outputs: std::collections::BTreeMap<String, settings::FigureOutput>,
     /// The dock tab last picked per side and artifact kind (`left.canvas` → `ai`, `right.slides` → `properties`), as kept in
@@ -506,6 +528,7 @@ pub struct DesktopApp {
     parent_hwnd: Option<isize>,
     web_preview_child: Option<Child>,
     web_preview_state: web_preview::PreviewState,
+    web_sources: BTreeMap<(String, String), web_preview::SourceDraft>,
     #[cfg(test)]
     fake_preview_command: Option<Command>,
     smoke_output: Option<PathBuf>,
@@ -621,17 +644,23 @@ impl DesktopApp {
             flow_styles: None,
             doc_clipboard: None,
             doc_painter: None,
+            native_keys: Default::default(),
+            ribbon_focus: None,
+            office_dialog_owner: None,
+            office_dialog_ticket: None,
             select_all_pending: false,
             story_shade: None,
             story_goal_x: None,
             story_reveal: false,
             story_range: None,
+            reviewed: None,
             story_drag: None,
             story_press: None,
             story_clip: None,
             doc_clipboard_out: None,
             refusal_fixes: Vec::new(),
             lint_warnings: Vec::new(),
+            lint_request: None,
             held_edits: Vec::new(),
             close_confirmation_open: false,
             permit_close_once: false,
@@ -669,6 +698,7 @@ impl DesktopApp {
             token_panel: properties::TokenPanelState::default(),
             design_themes: Vec::new(),
             design_theme_query: String::new(),
+            waiver_pending: None,
             geometry_mm: [0.0; 4],
             paragraph_align: "left".into(),
             paragraph_space_before_pt: 0.0,
@@ -683,10 +713,14 @@ impl DesktopApp {
             figure_ai_attachments: None,
             figure_ai_request: None,
             pending_switch: None,
+            file_leave: None,
+            page_note_drafts: BTreeMap::new(),
+            save_after_notes: None,
             ai_runtime: "claude".into(),
             ai_model: String::new(),
             ai_effort: "high".into(),
             language: crate::i18n::Language::Korean,
+            theme_preference: "light",
             figure_outputs: Default::default(),
             dock_tabs: Default::default(),
             settings_changes: Default::default(),
@@ -743,6 +777,7 @@ impl DesktopApp {
             parent_hwnd: None,
             web_preview_child: None,
             web_preview_state: Default::default(),
+            web_sources: BTreeMap::new(),
             #[cfg(test)]
             fake_preview_command: None,
             smoke_output,
@@ -977,7 +1012,10 @@ impl eframe::App for DesktopApp {
             return;
         }
         // Keys typed while a table cell's edit hands over to what follows it are held for that (inline_cell_nav.rs).
+        self.restore_shifted_clipboard_keys(ctx, input);
         self.route_cell_follow_input(input);
+        // The keys of a Word or Hangul document, before the editor and the registry's shortcuts (native_keys.rs).
+        self.take_native_keys(ctx, input);
         if self.inline_text_edit.is_some() {
             let cell_readiness = self.inline_text_edit.as_ref().filter(|session| session.reservation_node_ids.len() > 1)
                 .map(|session| (session.id, self.inline_table_cell_readiness(session)));
@@ -1091,6 +1129,7 @@ impl eframe::App for DesktopApp {
 
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         if self.exit_ctx.is_none() {
+            if std::env::var("DESIGNLLM_SMOKE_THEME").as_deref() != Ok("dark") { self.apply_theme(ctx); }
             self.exit_ctx = Some(ctx.clone());
             self.rpc.set_waker(ctx);
         }
@@ -1101,6 +1140,18 @@ impl eframe::App for DesktopApp {
         // A UI-test window times its frames (68f, perf.rs).
         let frame_started = self.ui_test.is_some().then(Instant::now);
         self.process_replies(ctx);
+        self.resume_note_save();
+        if let Some(result) = self.waiver_pending.as_ref().map(|rx| rx.try_recv()) {
+            if !matches!(result, Err(mpsc::TryRecvError::Empty)) {
+                self.waiver_pending = None;
+                if result == Ok(true) {
+                    self.notices.info(crate::i18n::tr("품질 예외를 등록했습니다").into_owned(), Instant::now());
+                    self.request_lint();
+                } else {
+                    self.set_error("품질 예외를 등록하지 못했습니다".into());
+                }
+            }
+        }
         self.tick_live_view(ctx);
         self.resume_deferred_agent_revision();
         let replies_took = frame_started.map(|at| at.elapsed());
@@ -1158,6 +1209,7 @@ impl eframe::App for DesktopApp {
         self.draw_page_section_mutation(ctx);
         self.draw_export_loss_dialog(ctx);
         self.draw_figure_form(ctx);
+        self.draw_file_leave(ctx);
         self.draw_held_edit_close_dialog(ctx);
         self.draw_figure_switch_dialog(ctx);
         self.draw_draft_recovery(ctx);

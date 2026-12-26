@@ -265,6 +265,8 @@ fn compute_accrint(
             };
             let denominator = if basis == 0 {
                 acc_date_diff_360_us(period_start, period_end, true)
+            } else if basis == 2 {
+                360.0 / freq
             } else if basis == 3 {
                 365.0 / freq
             } else {
@@ -309,32 +311,32 @@ impl<'a> Model<'a> {
         if !(6..=8).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let issue_serial = match self.get_number(&args[0], cell) {
-            Ok(c) => c.floor() as i64,
+        let issue_serial = match self.get_number_no_bools(&args[0], cell) {
+            Ok(c) => (c.floor() as i64).saturating_add(self.financial_date_offset()),
             Err(s) => return s,
         };
-        let first_interest_serial = match self.get_number(&args[1], cell) {
-            Ok(c) => c.floor() as i64,
+        let first_interest_serial = match self.get_number_no_bools(&args[1], cell) {
+            Ok(c) => (c.floor() as i64).saturating_add(self.financial_date_offset()),
             Err(s) => return s,
         };
-        let settlement_serial = match self.get_number(&args[2], cell) {
-            Ok(c) => c.floor() as i64,
+        let settlement_serial = match self.get_number_no_bools(&args[2], cell) {
+            Ok(c) => (c.floor() as i64).saturating_add(self.financial_date_offset()),
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[3], cell) {
+        let rate = match self.get_number_no_bools(&args[3], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let par = match self.get_number(&args[4], cell) {
+        let par = match self.get_number_no_bools(&args[4], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let frequency = match self.get_number(&args[5], cell) {
+        let frequency = match self.get_number_no_bools(&args[5], cell) {
             Ok(f) => f.floor() as i32,
             Err(s) => return s,
         };
         let basis = if arg_count > 6 {
-            match self.get_number(&args[6], cell) {
+            match self.get_number_no_bools(&args[6], cell) {
                 Ok(f) => f.floor() as i32,
                 Err(s) => return s,
             }
@@ -369,7 +371,7 @@ impl<'a> Model<'a> {
                 "basis must be between 0 and 4".to_string(),
             );
         }
-        if issue_serial >= settlement_serial {
+        if issue_serial <= 0 || first_interest_serial <= 0 || issue_serial >= settlement_serial {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -390,6 +392,17 @@ impl<'a> Model<'a> {
             Err(e) => return CalcResult::new_error(Error::NUM, cell, e),
         };
 
+        if issue_serial < 60
+            && acc_find_pcd_ncd(
+                first_interest,
+                issue,
+                -12 / frequency,
+                acc_is_last_day(first_interest),
+            )
+            .is_ok_and(|(prev, _)| prev.year() < 1900)
+        {
+            return CalcResult::Number(0.0);
+        }
         match compute_accrint(
             issue,
             first_interest,

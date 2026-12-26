@@ -3,10 +3,11 @@
 //!
 //! - Open keeps the original bytes as the immutable asset and projects the document into the
 //!   shared FlowDocument (layout/render through designllm-flow and designllm-render).
-//! - Edits become a replayable log of native commands (native.preserved["hwp"]). Every candidate
+//! - Text and formatting edits become a replayable log of native commands (native.preserved["hwp"]). Every candidate
 //!   is replayed, serialized and checked before commit: rhwp content-loss report must be empty,
 //!   unrelated records must be byte-identical (layout caches excepted), and an independent parse
 //!   of the output must equal rhwp's model. Anything else is rejected (UNSAFE_ROUNDTRIP).
+//! - Table and authoring operations can patch a verified record stream directly. The reopened file becomes the new source.
 //! - Saving an unedited document returns the original bytes.
 //! - Figure links (docs/FIGURE_LINKS.md): a png render is written as an ordinary HWP picture
 //!   (BinData item + picture records). Inserted images are inline pictures in their own paragraph;
@@ -18,8 +19,19 @@ pub mod inspect;
 mod bin_data;
 mod compressed;
 mod lists;
+mod restyle;
 mod object_keep;
+mod summary;
+mod review;
+mod stories;
+mod columns;
+mod char_shapes;
+mod drawings;
 mod table_edit;
+mod author;
+#[cfg(test)]
+mod author_tests;
+pub mod table_grid;
 mod table_structure;
 pub mod convert;
 pub mod project;
@@ -27,7 +39,27 @@ pub mod view;
 #[cfg(test)]
 mod hangul_axes;
 #[cfg(test)]
+mod shape_tests;
+#[cfg(test)]
 mod paragraph_keys_tests;
+#[cfg(test)]
+mod kept_records_tests;
+#[cfg(test)]
+mod note_place_tests;
+#[cfg(test)]
+mod table_cells_tests;
+#[cfg(test)]
+mod columns_margin_tests;
+#[cfg(test)]
+mod character_shape_tests;
+#[cfg(test)]
+mod drawing_tests;
+#[cfg(test)]
+mod many_pictures_tests;
+#[cfg(test)]
+mod refused_saves_tests;
+#[cfg(test)]
+mod corpus_roundtrip;
 
 use designllm_contracts::*;
 use edit::{Core, NativeEdit};
@@ -45,6 +77,10 @@ pub const MIME_HWP: &str = "application/x-hwp";
 /// Persisted feature of an edit history that holds a named style change (NativeEdit::NamedStyleChar): an older build
 /// cannot replay it and refuses the snapshot before reading it (R09).
 pub const FEATURE_NAMED_STYLES: &str = "hwp.named_styles.v1";
+/// The same for a history that sets a number, bullet or level (NativeEdit::ListHead).
+pub const FEATURE_LISTS: &str = "hwp.lists.v1";
+/// The same for a history that gives a paragraph a style (NativeEdit::ParagraphStyle).
+pub const FEATURE_PARAGRAPH_STYLES: &str = "hwp.paragraph_styles.v1";
 const STATE_KEY: &str = "hwp";
 /// rhwp's blank HWP 5 template (MIT), used for new documents.
 const BLANK_TEMPLATE: &[u8] = include_bytes!("../assets/blank2010.hwp");
@@ -67,8 +103,10 @@ struct HwpState {
 /// validate() calls do not replay the same edits again.
 #[derive(Default)]
 pub struct HwpEngine {
+    // Move the most recently opened editor into the first change instead of paginating it twice.
+    opened: std::sync::Mutex<Option<(String, Core)>>,
     verified: std::sync::Mutex<std::collections::VecDeque<String>>,
-    models: std::sync::Mutex<std::collections::VecDeque<(String, rhwp::model::document::Document, guard::Plan, std::sync::Arc<inspect::Hwp5>)>>,
+    models: std::sync::Mutex<std::collections::VecDeque<(String, Snapshot)>>,
 }
 
 const MODEL_CACHE: usize = 4;
@@ -91,6 +129,13 @@ fn state_key(artifact: &Artifact, state: &HwpState) -> String {
 {}", serde_json::to_string(&state.edits).unwrap_or_default()).as_bytes())
 }
 
+#[derive(Clone)]
+struct Snapshot {
+    doc: rhwp::model::document::Document,
+    plan: guard::Plan,
+    original: std::sync::Arc<inspect::Hwp5>,
+}
+
 struct Session {
     core: Core,
     plan: guard::Plan,
@@ -110,27 +155,45 @@ fn state_of(artifact: &Artifact) -> DltResult<HwpState> {
     }
 }
 
-/// The frame of each table under the paragraph `p` at `path`, at the path the projection gives it: the paragraph path and
-/// the control index. The cells below follow the projection's walk, cell by cell and paragraph by paragraph.
-fn table_frames(p: &rhwp::model::paragraph::Paragraph, path: &[usize], out: &mut Vec<(Vec<usize>, designllm_flow::TableInsets)>) {
-    for (k, control) in p.controls.iter().enumerate() {
-        let rhwp::model::control::Control::Table(t) = control else { continue };
-        let mut cpath = path.to_vec();
-        cpath.push(k);
-        let frame = designllm_flow::TableInsets {
-            cell_padding_x: project::hu(i64::from(t.padding.left)),
-            outside_left: project::hu(i64::from(t.outer_margin_left)),
-            outside_top: project::hu(i64::from(t.outer_margin_top)),
-            outside_bottom: project::hu(i64::from(t.outer_margin_bottom)),
-        };
-        out.push((cpath.clone(), frame));
-        for (ci, cell) in t.cells.iter().enumerate() {
-            let mut cell_path = cpath.clone();
-            cell_path.push(ci);
-            for (pk, cp) in cell.paragraphs.iter().enumerate() {
-                let mut ppath = cell_path.clone();
-                ppath.push(pk);
-                table_frames(cp, &ppath, out);
+/// The tables and pictures of `paragraphs` (at `path`) as the layout draws them: the frames of the tables, and in `hangul` their row
+/// heights, which tables stay whole, the lines of the objects that are alone in their paragraph, and the paragraphs that hold them.
+pub(crate) fn object_sides(doc: &rhwp::model::document::Document, paragraphs: &[rhwp::model::paragraph::Paragraph], path: &[usize], ids: &IdMap, insets: &mut BTreeMap<Id, designllm_flow::TableInsets>, hangul: &mut designllm_flow::HangulLayout) {
+    use rhwp::model::control::Control;
+    for (index, p) in paragraphs.iter().enumerate() {
+        let path = [path, &[index]].concat();
+        let objects = p.controls.iter().filter(|c| matches!(project::role(c), project::Role::Block)).count();
+        let alone = !p.controls.iter().any(|c| matches!(project::role(c), project::Role::Atom)) && (p.text.is_empty() || objects == 1 && p.text.chars().all(|c| c == ' '));
+        for (k, control) in p.controls.iter().enumerate() {
+            let cpath = [&path[..], &[k]].concat();
+            let inline = match control { Control::Picture(picture) => picture.common.treat_as_char, Control::Table(t) => t.common.treat_as_char, _ => false };
+            let line = |margins: (i16, i16)| (alone && inline).then(|| project::object_line(doc, p, k, margins)).flatten();
+            if alone && inline {
+                if let Some(id) = ids.id_at(LocKind::Paragraph, &path) { hangul.object_hosts.insert(id.clone()); }
+            }
+            match control {
+                Control::Picture(picture) => {
+                    let Some(id) = ids.id_at(LocKind::Image, &cpath) else { continue };
+                    let margin = &picture.common.margin;
+                    if let Some(line) = line((margin.top, margin.bottom)) { hangul.object_lines.insert(id.clone(), line); }
+                }
+                Control::Table(t) => {
+                    if let Some(id) = ids.id_at(LocKind::Table, &cpath) {
+                        insets.insert(id.clone(), designllm_flow::TableInsets {
+                            cell_padding: [t.padding.top, t.padding.right, t.padding.bottom, t.padding.left].map(|side| project::hu(i64::from(side))),
+                            outside_left: project::hu(i64::from(t.outer_margin_left)),
+                            outside_top: project::hu(i64::from(t.outer_margin_top)),
+                            outside_bottom: project::hu(i64::from(t.outer_margin_bottom)),
+                        });
+                        let cells: Vec<(usize, usize, i64)> = t.cells.iter().map(|c| (usize::from(c.row), usize::from(c.row_span.max(1)), i64::from(c.height))).collect();
+                        hangul.row_heights.insert(id.clone(), table_grid::line_sizes(usize::from(t.row_count), &cells).into_iter().map(|height| project::hu(height.unwrap_or(0))).collect());
+                        if inline { hangul.whole_tables.insert(id.clone()); }
+                        if let Some(line) = line((0, 0)) { hangul.object_lines.insert(id.clone(), line); }
+                    }
+                    for (ci, cell) in t.cells.iter().enumerate() {
+                        object_sides(doc, &cell.paragraphs, &[&cpath[..], &[ci]].concat(), ids, insets, hangul);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -200,22 +263,25 @@ fn capability_report(read_only: bool) -> CapabilityReport {
     let e = |s: Support| if read_only { PreserveOnly } else { s };
     let mut c = BTreeMap::new();
     c.insert(Feature::Text, support(Supported, Approximate, e(Supported), Supported, Supported, "Body and one-level table cell text; no edits next to embedded objects or field markers; tabs/line breaks not inserted"));
-    c.insert(Feature::TextStyle, support(Supported, Approximate, e(Supported), Supported, Supported, "font family (same face in all language slots), size, color, bold, italic"));
-    c.insert(Feature::ParagraphFormat, support(Supported, Approximate, e(Supported), Supported, Supported, "alignment, spacing before/after, first-line indent, fixed line spacing; left/right paragraph margins preserved but not shown"));
-    c.insert(Feature::PageSetup, support(Supported, Approximate, e(Supported), Supported, Supported, "paper size and margins (header/footer/gutter areas kept)"));
-    c.insert(Feature::Tables, support(Supported, Approximate, e(Approximate), Supported, Supported, "cell text, column widths, insertion, merge and split of native HWP table cells"));
-    c.insert(Feature::Images, support(Supported, Approximate, e(Approximate), Supported, Supported, "PNG/JPEG/BMP/GIF insertion as an inline picture in its own paragraph; removal of pictures that stand alone in a paragraph; floating positions shown in text order"));
+    c.insert(Feature::TextStyle, support(Supported, Approximate, e(Supported), Supported, Supported, "font family (same face in all language slots), size, color, bold, italic, underline (solid, below the text), strikethrough (solid), superscript and subscript; text ranges support character spacing (-50 to 50%), width (50 to 200%), relative size (10 to 250%) and offset (-100 to 100%) across seven language slots; the line shape and colour of an existing underline or strikethrough are kept but drawn as a solid line"));
+    c.insert(Feature::ParagraphFormat, support(Supported, Approximate, e(Supported), Supported, Supported, "alignment including distribute, left and right paragraph margins, spacing before/after, first-line indent, fixed line spacing, native paragraph borders and shading (not drawn in preview); lists: numbers in Hangul's default format and one-character bullets, numbers at levels 0 to 6 (list_indent, join_list); number formats, picture bullets and a restarted number cannot be set, and picture bullets are not drawn"));
+    c.insert(Feature::PageSetup, support(Supported, Approximate, e(Supported), Supported, Supported, "section breaks between distinct paragraph hosts, paper size, margins, first-page header/footer visibility and opening text columns (equal or explicit widths and separator)"));
+    c.insert(Feature::Tables, support(Supported, Approximate, e(Approximate), Supported, Supported, "cell text, column widths, insertion, removal of a single table alone or anchored in text, merge and split of native HWP table cells, split of an unmerged cell into rows and columns, row height, and vertical alignment of cells; cell borders and solid shading, with uniform table borders in preview"));
+    c.insert(Feature::Interactions, support(Supported, Approximate, e(Approximate), Supported, Supported, "external hyperlinks on plain text, point and range bookmarks with unique names. No link tooltip"));
+    c.insert(Feature::Notes, support(Supported, Approximate, e(Approximate), Supported, Supported, "insert footnotes and endnotes, edit existing plain note paragraphs with automatic numbers, default and even headers and footers with page and total-page fields. Distinct first-page text requires a paragraph starting on page 2"));
+    c.insert(Feature::Geometry, support(Approximate, Approximate, e(Approximate), Supported, Supported, "resize upright embedded body pictures without moving them; rectangles, ellipses, lines, arrows and inline or floating text boxes"));
+    c.insert(Feature::Images, support(Supported, Approximate, e(Approximate), Supported, Supported, "PNG/JPEG/BMP/GIF insertion as an inline picture in its own paragraph; removal of a single picture alone or anchored in text; floating positions shown in text order"));
     c.insert(Feature::FigureLinks, support(Supported, Supported, e(Supported), Supported, Supported, "png renders are saved as ordinary HWP pictures (BinData + picture records); the link is kept in the workspace, not in the file; the picture keeps its anchor and width and takes the render's aspect ratio; pictures in tables, headers or groups, rotated or flipped pictures and pictures with image effects are refused"));
-    c.insert(Feature::NamedStyles, support(Approximate, Approximate, e(Approximate), Supported, Supported, "Named paragraph styles support registered fonts, size, colour, bold and italic. In body text and table cells, runs of that style switch to its new character shape if they used its previous shape ID, including direct formatting that reused that ID. Other runs keep their shape. The whole edit is refused for a following run in a header, footer, footnote, endnote, text box or drawing text, caption, memo, master page or character overlap, or if the document contains an unknown control. Character styles and clear_overrides are unsupported. Runs show effective styles."));
+    c.insert(Feature::NamedStyles, support(Approximate, Approximate, e(Approximate), Supported, Supported, "Named paragraph styles support registered fonts, size, colour, bold, italic, underline, strikethrough, superscript and subscript. In body text and table cells, runs of that style switch to its new character shape if they used its previous shape ID, including direct formatting that reused that ID. Other runs keep their shape. The whole edit is refused for a following run in a header, footer, footnote, endnote, text box or drawing text, caption, memo, master page or character overlap, or if the document contains an unknown control. Character styles and clear_overrides are unsupported. Runs show effective styles. set_paragraph_style and style_ref on a new paragraph apply a paragraph style by name as Hangul does."));
     c.insert(Feature::NativeRoundtrip, support(Supported, Supported, e(Supported), Supported, Supported, "native HWP 5 save; unedited documents keep original bytes; edits verified by an independent record parser"));
-    c.insert(Feature::RenderPdf, support(Supported, Approximate, Unsupported, Supported, Supported, "approximate layout; headers/footers, notes and drawing objects are not drawn"));
+    c.insert(Feature::RenderPdf, support(Supported, Approximate, Unsupported, Supported, Supported, "approximate layout including headers, footers, page numbers, notes, drawings and text boxes"));
     c.insert(Feature::RenderPng, support(Supported, Approximate, Unsupported, Supported, Supported, "own layout"));
     c.insert(Feature::RenderSvg, support(Supported, Approximate, Unsupported, Supported, Supported, "own layout"));
     c.insert(Feature::HitTest, support(Supported, Supported, Unsupported, Supported, Supported, "source map of the own layout"));
     c.insert(Feature::TextSelection, support(Supported, Supported, Unsupported, Supported, Supported, "grapheme ranges; inline objects count as one U+FFFC grapheme"));
     c.insert(Feature::Pages, support(Supported, Approximate, Unsupported, Supported, Supported, "pagination is computed by the own layout"));
     // Contract v1.2 (P0): refused at every entry point; nothing of it is read from or written to HWP.
-    c.insert(Feature::Effects, support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "contract v1.2 corner radius, opacity, shadows, gradients and the new text and stroke fields are not supported for HWP; styles carrying them are refused, except underline and strikethrough of text runs, which are read, drawn and kept on save (setting them is refused)"));
+    c.insert(Feature::Effects, support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "contract v1.2 corner radius, opacity, shadows, gradients and the new text and stroke fields are not supported for HWP; styles carrying them are refused, except underline, strikethrough, superscript and subscript of text (see text_style)"));
     c.insert(Feature::VectorPaths, support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "contract v1.2 vector paths and icons are not supported for HWP; path nodes are refused"));
     c.insert(Feature::GridLayout, support(Unsupported, Unsupported, Unsupported, Unsupported, Unsupported, "contract v1.2 grid layout and the new layout fields do not apply to HWP flow documents and are refused"));
     c
@@ -225,14 +291,11 @@ fn manifest(h: &inspect::Hwp5) -> PreservationManifest {
     let mut parts = BTreeMap::new();
     for (path, s) in &h.streams {
         let payload = s.decoded.as_ref().unwrap_or(&s.raw);
-        let immutable = !(path == "/DocInfo" || path.starts_with("/BodyText/") || path == "/PrvText" || path == "/PrvImage");
+        let immutable = !(path == "/DocInfo" || path.starts_with("/BodyText/") || path == "/PrvText" || path == "/PrvImage"
+            || (path.starts_with("/ViewText/Section") && h.records.contains_key(path)));
         parts.insert(path.clone(), PartFingerprint { sha256: sha256(payload), content_type: None, immutable });
     }
     PreservationManifest { parts, opaque_regions: vec![] }
-}
-
-fn paragraph_path_key(loc: &project::NodeLoc) -> Option<String> {
-    (loc.path.len() >= 2).then(|| format!("{}.{}", loc.path[0], loc.path[1]))
 }
 
 /// Paragraph-level agreement of rhwp and the independent parser on open.
@@ -310,12 +373,13 @@ impl HwpEngine {
         if let Some(reason) = &read_only { diags.push(diag("hwp_read_only", format!("Editing is disabled: {reason}"), false)); }
         if !protected.is_empty() { diags.push(diag("hwp_paragraphs_protected", format!("{} paragraph(s) read differently by the two parsers are preserved but not editable", protected.len()), false)); }
         let proj = project::project(core.document(), None, true, Assets::Store(ctx.assets))?;
-        diags.extend(proj.diagnostics);
+        diags.extend(proj.diagnostics.into_iter().filter(|d| !stories::DRAWN_NOW.contains(&d.code.as_str())));
         let state = HwpState { format: "hwp5".into(), version: h.header.version_string(), edits: vec![], protected_paragraphs: protected, read_only: read_only.clone() };
         let mut artifact = Artifact::new(ArtifactKind::Hwp, title, ENGINE_ID, ArtifactBody::Flow(proj.document));
         artifact.origin = origin.into();
         let mut preserved = BTreeMap::new();
         preserved.insert(STATE_KEY.to_string(), serde_json::to_value(&state).map_err(|e| DltError::new(ErrorCode::Internal, e.to_string()))?);
+        if let Ok(mut opened) = self.opened.lock() { *opened = Some((asset.sha256.clone(), core)); }
         artifact.native = Some(NativeSource { asset, mappings: proj.ids.to_mappings(), preserved, preservation: manifest(&h) });
         artifact.capabilities = capability_report(read_only.is_some());
         artifact.diagnostics = diags;
@@ -323,6 +387,11 @@ impl HwpEngine {
     }
 
     fn session(&self, artifact: &Artifact, ctx: &EngineContext<'_>) -> DltResult<Session> { self.session_with(artifact, ctx, false) }
+
+    fn cached(&self, artifact: &Artifact, state: &HwpState) -> Option<Snapshot> {
+        let key = state_key(artifact, state);
+        self.models.lock().ok()?.iter().find(|e| e.0 == key).map(|e| e.1.clone())
+    }
 
     /// Native model for the artifact state. With `use_cache`, a state verified earlier in this
     /// process is restored from its edited Document instead of replaying the whole log.
@@ -332,16 +401,15 @@ impl HwpEngine {
         let (bytes, original) = self.checked_source(artifact, ctx)?;
         let original = std::sync::Arc::new(original);
         if use_cache && !state.edits.is_empty() {
-            let key = state_key(artifact, &state);
-            let hit = self.models.lock().ok().and_then(|m| m.iter().find(|e| e.0 == key).map(|e| (e.1.clone(), e.2.clone())));
-            if let Some((doc, plan)) = hit {
+            if let Some(Snapshot { doc, plan, .. }) = self.cached(artifact, &state) {
                 let mut core = Core::new_empty();
                 core.set_document(doc);
                 let ids = IdMap::from_mappings(&native.mappings)?;
                 return Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state, pictures: Default::default() });
             }
         }
-        let mut core = edit::open_core(&bytes)?;
+        let opened = self.opened.lock().ok().and_then(|mut slot| slot.take_if(|(hash, _)| use_cache && state.edits.is_empty() && hash == &native.asset.sha256));
+        let mut core = match opened { Some((_, core)) => core, None => edit::open_core(&bytes)? };
         let mut plan = guard::Plan::identity(&original);
         // Mappings describe the current state; replay only rebuilds the native model and plan.
         let ids = IdMap::from_mappings(&native.mappings)?;
@@ -349,50 +417,69 @@ impl HwpEngine {
         Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state, pictures: Default::default() })
     }
 
-    /// Serialize the session's model and verify it against the original.
-    fn serialize_checked(&self, s: &mut Session, ctx: &EngineContext<'_>, previews: bool) -> DltResult<(Vec<u8>, guard::GuardReport, Vec<Diagnostic>)> {
+    // Saving only reads the verified model and adds previews to its private copy. A full editor
+    // would replay the operations and lay out every page again, both at save and at verification.
+    fn snapshot(&self, artifact: &Artifact, state: &HwpState, ctx: &EngineContext<'_>) -> DltResult<Snapshot> {
+        if let Some(snapshot) = self.cached(artifact, state) { return Ok(snapshot); }
+        let mut s = self.session(artifact, ctx)?;
+        Ok(Snapshot { doc: std::mem::take(s.core.document_mut()), plan: s.plan, original: s.original })
+    }
+
+    fn serialize_checked(&self, document: &mut rhwp::model::document::Document, plan: &mut guard::Plan, original: &inspect::Hwp5,
+                         ctx: &EngineContext<'_>, preview: Option<&FlowDocument>) -> DltResult<(Vec<u8>, guard::GuardReport, Vec<Diagnostic>)> {
         let mut diags = Vec::new();
-        if previews {
-            let text = preview_text(&s.body);
-            let image = self.preview_image(&s.body, &s.original, ctx, &mut diags)?;
-            let doc = s.core.document_mut();
-            let old_image = doc.preview.as_ref().and_then(|p| p.image.clone());
-            doc.preview = Some(rhwp::model::document::Preview {
+        if let Some(body) = preview {
+            let text = preview_text(body);
+            let image = self.preview_image(body, original, ctx, &mut diags)?;
+            let had_image = document.preview.as_ref().is_some_and(|p| p.image.is_some());
+            document.preview = Some(rhwp::model::document::Preview {
                 text: Some(text),
-                image: match image { Some(data) => Some(rhwp::model::document::PreviewImage { format: rhwp::model::document::PreviewImageFormat::Png, data }), None => { if old_image.is_some() { diags.push(diag("hwp_preview_image_removed", "The stale preview thumbnail was removed", false)); } None } },
+                image: match image { Some(data) => Some(rhwp::model::document::PreviewImage { format: rhwp::model::document::PreviewImageFormat::Png, data }), None => { if had_image { diags.push(diag("hwp_preview_image_removed", "The stale preview thumbnail was removed", false)); } None } },
             });
             diags.push(diag("hwp_preview_regenerated", "Preview text and thumbnail were regenerated from the edited content", false));
         }
         // Images that edits added and that no picture shows any more are not written.
-        let unused = edit::unused_added_bin_data(s.core.document(), s.plan.original_bin_data);
+        let unused = edit::unused_added_bin_data(document, plan.original_bin_data);
         let pruned;
         let doc = if unused > 0 {
-            let mut d = s.core.document().clone();
-            edit::prune_added_bin_data(&mut d, s.plan.original_bin_data);
+            let mut d = document.clone();
+            edit::prune_added_bin_data(&mut d, plan.original_bin_data);
             diags.push(diag("hwp_unused_image_dropped", format!("{unused} image(s) added by earlier edits and no longer shown are not written"), false));
             pruned = d;
             &pruned
-        } else { s.core.document() };
+        } else { &*document };
         let serialized = rhwp::serializer::serialize_hwp_with_report(doc).map_err(|e| DltError::new(ErrorCode::UnsafeRoundtrip, format!("HWP serialization failed: {e}")))?;
         if !serialized.content_loss().is_empty() {
             diags.push(diag("hwp_content_loss", format!("The HWP writer reported content loss: {}", serialized.content_loss().to_json()), true));
         }
-        let bytes = object_keep::keep_objects(serialized.into_bytes(), &s.original, &s.plan)?;
+        let bytes = keep_field_marks(serialized.into_bytes(), original)?;
+        let bytes = object_keep::keep_objects(bytes, original, plan)?;
+        let bytes = if plan.summary.is_empty() { bytes } else {
+            let mut cfb = cfb::CompoundFile::open(std::io::Cursor::new(bytes))?;
+            std::io::Write::write_all(&mut cfb.create_stream(summary::PATH)?, &summary::updated(original, &plan.summary)?)?;
+            cfb.flush()?;
+            cfb.into_inner().into_inner()
+        };
         let bytes = compressed::add_trailers(bytes).map_err(|e| DltError::new(ErrorCode::UnsafeRoundtrip, format!("HWP stream trailers could not be written: {e}")))?;
+        let bytes = review::write(bytes, original, plan)?;
         let out = match inspect::open(&bytes) {
             Ok(h) => h,
             Err(e) => { diags.push(diag("hwp_output_unreadable", format!("Saved HWP cannot be re-read: {e}"), true)); return Err(unsafe_roundtrip(diags)); }
         };
-        edit::expect_named_style_paragraphs(&mut s.plan, s.core.document());
-        let report = guard::check(&s.original, &out, &s.plan);
+        edit::expect_named_style_paragraphs(plan, document);
+        let report = guard::check(original, &out, plan);
         diags.extend(report.diagnostics.iter().cloned());
-        for (at, pp) in &s.plan.pictures { diags.extend(picture_problems(&out, *at, pp, ctx.assets)); }
+        if let Some(problem) = view::caption_problem(original, &out, plan) { diags.push(diag("hwp_caption_changed", problem, true)); }
+        for (at, pp) in &plan.pictures { diags.extend(picture_problems(&out, *at, pp, ctx.assets)); }
         match view::inspect_view(&out) {
             Ok(iv) => {
-                let rv = view::rhwp_view(s.core.document());
-                if let Some(d) = view::first_difference(&rv, &iv) { diags.push(diag("hwp_writer_mismatch", format!("Saved records differ from the edited model: {d}"), true)); }
-                match edit::open_core(&bytes) {
-                    Ok(again) => { if let Some(d) = view::first_difference(&view::rhwp_view(again.document()), &iv) { diags.push(diag("hwp_reparse_mismatch", format!("Reopened HWP differs: {d}"), true)); } }
+                // The guard compared the records of the untouched paragraphs with the original. The two parsers may read such a
+                // paragraph differently (`protected_paragraphs`), so only the others are compared here.
+                let compared = |si, j| plan.untouched(si, j).is_none();
+                let rv = view::rhwp_view(document);
+                if let Some(d) = view::difference_where(&rv, &iv, compared) { diags.push(diag("hwp_writer_mismatch", format!("Saved records differ from the edited model: {d}"), true)); }
+                match edit::read_back(&bytes, &out) {
+                    Ok(again) => { if let Some(d) = view::difference_where(&view::rhwp_view(&again), &iv, compared) { diags.push(diag("hwp_reparse_mismatch", format!("Reopened HWP differs: {d}"), true)); } }
                     Err(e) => diags.push(diag("hwp_reparse_failed", format!("Saved HWP cannot be reopened: {}", e.message), true)),
                 }
             }
@@ -404,9 +491,22 @@ impl HwpEngine {
 
     fn preview_image(&self, body: &FlowDocument, original: &inspect::Hwp5, ctx: &EngineContext<'_>, diags: &mut Vec<Diagnostic>) -> DltResult<Option<Vec<u8>>> {
         let width_px = original.streams.get("/PrvImage").and_then(|p| designllm_render::image_pixel_size(&p.raw)).map(|x| x.0).unwrap_or(724);
-        let scene = match designllm_flow::layout_flow(body, ctx) {
-            Ok(scene) => scene,
-            Err(_) => return Ok(None),
+        // The legacy single-column layout fills pages in order. Stop as soon as page one
+        // has overflowed, retaining the full layout for continuous sections and column balancing.
+        let mut count = 64;
+        let scene = loop {
+            if let [s] = body.sections.as_slice() {
+                if s.setup.columns.count <= 1 && s.blocks.len() > count {
+                    let section = Section { id: s.id.clone(), setup: s.setup.clone(), blocks: s.blocks[..count].to_vec() };
+                    let prefix = FlowDocument { sections: vec![section], styles: body.styles.clone() };
+                    let Ok(scene) = designllm_flow::layout_flow(&prefix, ctx) else { return Ok(None) };
+                    if scene.pages.len() > 1 { break scene; }
+                    count *= 2;
+                    continue;
+                }
+            }
+            let Ok(scene) = designllm_flow::layout_flow(body, ctx) else { return Ok(None) };
+            break scene;
         };
         // Links are not drawn in a PNG, so the thumbnail takes the page only.
         let Some(page) = scene.pages.first().cloned() else { return Ok(None) };
@@ -418,16 +518,16 @@ impl HwpEngine {
         }
     }
 
-    fn check_editable(&self, state: &HwpState, ids: &IdMap, op: &Operation) -> DltResult<()> {
+    fn check_editable(&self, state: &HwpState, ids: &IdMap, op: &Operation, plan: Option<&guard::Plan>) -> DltResult<()> {
         if let Some(reason) = &state.read_only { return Err(DltError::unsupported(format!("This HWP document is read-only here: {reason}"))); }
         let mut targets: Vec<&str> = Vec::new();
         match op {
             Operation::ReplaceText { range, .. } | Operation::SetTextStyleRange { range, .. } => targets.push(&range.paragraph_id),
-            Operation::SetParagraphFormat { paragraph_id, .. } | Operation::SplitParagraph { paragraph_id, .. } => targets.push(paragraph_id),
+            Operation::SetParagraphFormat { paragraph_id, .. } | Operation::SetParagraphStyle { paragraph_id, .. } | Operation::SplitParagraph { paragraph_id, .. } => targets.push(paragraph_id),
             Operation::MergeParagraphs { paragraph_id, next_id } => targets.extend([paragraph_id.as_str(), next_id.as_str()]),
             Operation::SetStyle { node_ids, .. } => targets.extend(node_ids.iter().map(|s| s.rsplit_once(".r").map(|x| x.0).unwrap_or(s))),
             Operation::SetNodeList { node_id, .. } | Operation::SetInteractions { node_id, .. } => targets.push(node_id),
-            Operation::RemoveNode { node_id } | Operation::SetTableDimensions { table_id: node_id, .. } => targets.push(node_id),
+            Operation::SetGeometry { node_id, .. } | Operation::RemoveNode { node_id } | Operation::SetTableDimensions { table_id: node_id, .. } => targets.push(node_id),
             Operation::UpdateFigureLink { link } => targets.push(&link.target_node_id),
             // A named style change can reach any paragraph of the document, including one the parsers read differently.
             Operation::SetNamedStyle { .. } if !state.protected_paragraphs.is_empty() => {
@@ -436,8 +536,11 @@ impl HwpEngine {
             _ => {}
         }
         for t in targets {
-            if let Some(key) = ids.loc(t).and_then(paragraph_path_key) {
-                if state.protected_paragraphs.contains(&key) { return Err(DltError::unsupported(format!("{t} is read differently by the HWP parsers and is preserved but not editable"))); }
+            if let Some([s, p, ..]) = ids.loc(t).map(|l| l.path.as_slice()) {
+                let origin = match plan { Some(plan) => plan.origin.get(*s).and_then(|v| v.get(*p)).copied().flatten(), None => Some(*p) };
+                if origin.is_some_and(|i| state.protected_paragraphs.contains(&format!("{s}.{i}"))) {
+                    return Err(DltError::unsupported(format!("{t} is read differently by the HWP parsers and is preserved but not editable")));
+                }
             }
         }
         Ok(())
@@ -481,6 +584,99 @@ fn link_diagnostics(doc: &FlowDocument, links: &[FigureLink]) -> Vec<Diagnostic>
 
 /// Saved picture of `plan` at (section, paragraph, control) against the image it must show:
 /// payload bytes, crop and extent over the whole image, fresh geometry, inline placement.
+/// A field of a paragraph: the CTRL_HEADER record, the PARA_TEXT record, and where the 12 bytes after the begin and the end
+/// character (its marks) are in it.
+struct FieldMarks { para: usize, header: usize, text: usize, begin: usize, end: Option<usize> }
+
+impl FieldMarks {
+    // rhwp collapses an empty prompt to zero length and can coalesce the style reset
+    // on its end mark. Only a trailing click-here field has no following text to restyle.
+    fn prompt_end(&self, recs: &[inspect::Record]) -> Option<(usize, u32)> {
+        let at = self.end?;
+        if !recs[self.header].payload.starts_with(b"klc%") || recs[self.text].payload.len() != at + 16 { return None; }
+        let level = recs[self.para].level;
+        let runs = (self.para + 1..self.header).find(|&i| recs[i].level == level + 1 && recs[i].tag == inspect::TAG_PARA_CHAR_SHAPE)?;
+        Some((runs, (at / 2 - 1) as u32))
+    }
+}
+
+fn field_marks(recs: &[inspect::Record]) -> Vec<FieldMarks> {
+    let mut out = Vec::new();
+    for (i, para) in recs.iter().enumerate().filter(|(_, r)| r.tag == inspect::TAG_PARA_HEADER) {
+        let own = || (i + 1..recs.len()).take_while(|k| recs[*k].level > para.level).filter(|k| recs[*k].level == para.level + 1);
+        let Some(text) = own().find(|k| recs[*k].tag == inspect::TAG_PARA_TEXT) else { continue };
+        let payload = &recs[text].payload;
+        let (mut at, mut controls, mut fields, mut open) = (0, 0, Vec::new(), Vec::new());
+        while let Some(code) = payload.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]])) {
+            let one = code >= 32 || inspect::is_single_unit(code);
+            if !one && at + 16 > payload.len() { break; }
+            if code == 3 { open.push(fields.len()); fields.push((controls, at + 2, None)); }
+            if code == 4 { if let Some(field) = open.pop() { let field: &mut (usize, usize, Option<usize>) = &mut fields[field]; field.2 = Some(at + 2); } }
+            if inspect::is_extended(code) { controls += 1; }
+            at += if one { 2 } else { 16 };
+        }
+        if fields.is_empty() { continue; }
+        let headers: Vec<usize> = own().filter(|k| recs[*k].tag == inspect::TAG_CTRL_HEADER).collect();
+        if headers.len() != controls { continue; }
+        out.extend(fields.into_iter().map(|(control, begin, end)| FieldMarks { para: i, header: headers[control], text, begin, end }));
+    }
+    out
+}
+
+/// Some fields have one kind in their CTRL_HEADER and another in PARA_TEXT: a revision mark is `%unk` and `%%*c`. rhwp keeps
+/// the first and writes it in both places. This writes the original marks back to the fields whose CTRL_HEADER is unchanged.
+fn keep_field_marks(saved: Vec<u8>, original: &inspect::Hwp5) -> DltResult<Vec<u8>> {
+    type Marks = [u8; 12];
+    let mark = |recs: &[inspect::Record], text: usize, at: usize| -> Marks { recs[text].payload[at..at + 12].try_into().unwrap() };
+    // None: two fields have the same CTRL_HEADER and different marks.
+    type Original = (Marks, Option<Marks>, Option<u32>);
+    let mut originals: BTreeMap<&[u8], Option<Original>> = BTreeMap::new();
+    for recs in original.records.values() {
+        for f in field_marks(recs) {
+            let (header, begin) = (recs[f.header].payload.as_slice(), mark(recs, f.text, f.begin));
+            if header.get(..4) == Some(&begin[..4]) && !matches!(header.get(..4), Some(b"klc%" | b"rms%")) { continue; }
+            let reset = f.prompt_end(recs).and_then(|(i, at)| guard::runs(&recs[i].payload).last().filter(|r| r.0 == at).map(|r| r.1));
+            let marks = Some((begin, f.end.map(|at| mark(recs, f.text, at)), reset));
+            originals.entry(header).and_modify(|known| if *known != marks { *known = None; }).or_insert(marks);
+        }
+    }
+    if originals.is_empty() { return Ok(saved); }
+    let Ok(mut out) = inspect::open(&saved) else { return Ok(saved) };
+    let mut changed = Vec::new();
+    for path in out.section_paths() {
+        let Some(recs) = out.records.get_mut(&path) else { continue };
+        let mut any = false;
+        for f in field_marks(recs) {
+            let Some(Some((begin, end, reset))) = originals.get(recs[f.header].payload.as_slice()) else { continue };
+            if let (Some(shape), Some((i, at))) = (reset, f.prompt_end(recs)) {
+                let runs = &mut recs[i].payload;
+                if guard::runs(runs).last().is_some_and(|r| r.0 < at) {
+                    runs.extend(at.to_le_bytes());
+                    runs.extend(shape.to_le_bytes());
+                    let count = u16::try_from(runs.len() / 8).map_err(|_| DltError::invalid("too many HWP character shapes"))?;
+                    recs[f.para].payload.get_mut(12..14).ok_or_else(|| DltError::invalid("short HWP paragraph header"))?.copy_from_slice(&count.to_le_bytes());
+                    any = true;
+                }
+            }
+            for (at, bytes) in [(Some(f.begin), Some(begin)), (f.end, end.as_ref())] {
+                let (Some(at), Some(bytes)) = (at, bytes) else { continue };
+                let written = &mut recs[f.text].payload[at..at + 12];
+                any |= *written != *bytes;
+                written.copy_from_slice(bytes);
+            }
+        }
+        if any { changed.push(path); }
+    }
+    if changed.is_empty() { return Ok(saved); }
+    let mut package = cfb::CompoundFile::open(std::io::Cursor::new(saved))?;
+    for path in changed {
+        let section = table_edit::encode(&out.records[&path], out.header.compressed())?;
+        std::io::Write::write_all(&mut package.create_stream(&path)?, &section)?;
+    }
+    package.flush()?;
+    Ok(package.into_inner().into_inner())
+}
+
 fn picture_problems(out: &inspect::Hwp5, at: (usize, usize, usize), plan: &guard::PicturePlan, assets: &dyn AssetStore) -> Vec<Diagnostic> {
     let (s, p, c) = at;
     let fail = |code: &str, message: String| vec![diag(code, format!("Section {s} paragraph {p} control {c}: {message}"), true)];
@@ -513,6 +709,17 @@ fn shift_ids_for(ids: &mut IdMap, e: &NativeEdit, before: &[usize], core: &Core)
             ids.shift_paragraphs(*section, 0, delta, None);
         }
         NativeEdit::DeleteParagraph { section, para } => ids.shift_paragraphs(*section, *para + 1, -1, Some(*para)),
+        NativeEdit::SplitTable { section, para } => {
+            for loc in ids.by_id.values_mut() {
+                if loc.path.len() > 2 && loc.path.starts_with(&[*section, *para]) {
+                    loc.path[1] += 1;
+                    loc.path[2] = 0;
+                } else if loc.path.len() >= 2 && loc.path[0] == *section && loc.path[1] > *para {
+                    loc.path[1] += 1;
+                }
+            }
+            ids.rebuild();
+        }
         NativeEdit::SplitParagraph { at, .. } => match at.cell {
             None => ids.shift_paragraphs(at.section, at.para + 1, 1, None),
             Some([c, cell, cp]) => ids.shift_cell_paragraphs([at.section, at.para, c, cell], cp + 1, 1, None),
@@ -584,7 +791,7 @@ impl EngineAdapter for HwpEngine {
     }
 
     fn supported_persisted_features(&self) -> std::collections::BTreeSet<String> {
-        std::collections::BTreeSet::from([FEATURE_NAMED_STYLES.to_string()])
+        std::collections::BTreeSet::from([FEATURE_NAMED_STYLES.to_string(), FEATURE_PARAGRAPH_STYLES.to_string(), FEATURE_LISTS.to_string()])
     }
 
     fn persisted_features(&self, artifact: &Artifact) -> DltResult<std::collections::BTreeSet<String>> {
@@ -598,8 +805,16 @@ impl EngineAdapter for HwpEngine {
         let mut keys = std::collections::BTreeSet::new();
         if let Ok(state) = state_of(artifact) {
             if state.edits.iter().any(|e| matches!(e, NativeEdit::NamedStyleChar { .. })) { keys.insert(FEATURE_NAMED_STYLES.to_string()); }
+            if state.edits.iter().any(|e| matches!(e, NativeEdit::ParagraphStyle { .. })) { keys.insert(FEATURE_PARAGRAPH_STYLES.to_string()); }
+            if state.edits.iter().any(|e| matches!(e, NativeEdit::ListHead { .. })) { keys.insert(FEATURE_LISTS.to_string()); }
         }
         Ok(keys)
+    }
+
+    /// `flow.styles`: the paragraph styles of the document (see `project::paragraph_styles`).
+    fn flow_styles(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Vec<designllm_contracts::FlowStyleInfo>> {
+        let session = self.session(artifact, context)?;
+        Ok(project::paragraph_styles(session.core.document()))
     }
 
     fn inspect(&self, artifact: &Artifact, node_ids: &[Id]) -> DltResult<Value> {
@@ -638,10 +853,23 @@ impl EngineAdapter for HwpEngine {
     fn office_objects(&self, artifact:&Artifact, ctx:&EngineContext<'_>)->DltResult<Vec<OfficeObject>> {table_edit::list(self,artifact,ctx)}
 
     fn prepare_change(&self, artifact: &Artifact, operations: &[Operation], context: &EngineContext<'_>) -> DltResult<PreparedChange> {
-        if operations.iter().any(|op|matches!(op,Operation::EditOfficeObject{..})){
+        // Only the alignment of table cells: with another field the patch is refused as a whole below.
+        let alignment=|op:&Operation|match op {
+            Operation::SetStyle{patch,..} if patch.set_fields().len()==1&&patch.clear.is_empty()=>patch.vertical_align,
+            _=>None,
+        };
+        if let [Operation::SetStyle{node_ids,..}]=operations {
+            if let Some(align)=alignment(&operations[0]) {return table_edit::align(self,artifact,node_ids,align,context);}
+        }
+        if let [op] = operations {
+            if author::handles(op, flow(artifact)?) { return author::apply(self, artifact, op, context); }
+        }
+        let body = flow(artifact)?;
+        if operations.iter().any(|op|matches!(op,Operation::EditOfficeObject{..})||alignment(op).is_some()||author::handles(op, body)){
             let mut next=artifact.clone();let mut changed=BTreeSet::new();let mut diagnostics=vec![];
             for op in operations {
                 let result=if let Operation::EditOfficeObject{object_id,edit}=op {
+                    edit.refuse_docx_options()?;
                     table_edit::apply(self,&next,object_id,edit,context)?
                 }else{self.prepare_change(&next,std::slice::from_ref(op),context)?};
                 changed.extend(result.changed_ids);diagnostics.extend(result.diagnostics);next=result.artifact;
@@ -649,7 +877,7 @@ impl EngineAdapter for HwpEngine {
             return Ok(PreparedChange{artifact:next,changed_ids:changed.into_iter().collect(),diagnostics});
         }
         // Contract v1.2 content is refused by name before anything is read or changed (P0, R09).
-        designllm_flow::guard::refuse_v12_operations("HWP documents", operations)?;
+        designllm_flow::guard::refuse_v12_operations_with("HWP documents", operations, edit::SUPPORT)?;
         match self.prepare_inner(artifact, operations, context, true) {
             Err(e) if e.code == ErrorCode::UnsafeRoundtrip => self.prepare_inner(artifact, operations, context, false),
             other => other,
@@ -696,27 +924,37 @@ impl HwpEngine {
         let mut s = self.session_with(artifact, context, use_cache)?;
         let mut diags = Vec::new();
         let mut changed: Vec<Id> = Vec::new();
-        let old_body = s.body.clone();
+        let old_body = flow(artifact)?;
         let mut links = artifact.figure_links.clone();
         // The diagnostics of the last projection, when an operation projected the document again.
         let mut projected: Option<Vec<Diagnostic>> = None;
         for (k, op) in operations.iter().enumerate() {
-            self.check_editable(&s.state, &s.ids, op)?;
+            self.check_editable(&s.state, &s.ids, op, Some(&s.plan))?;
             let tr = edit::translate(op, &s.body, &s.ids, &mut s.core, context.assets).map_err(|mut e| { e.message = format!("operation {k}: {}", e.message); e })?;
             if let Operation::UpdateFigureLink { link } = op {
                 links.retain(|l| l.target_node_id != link.target_node_id);
                 links.push(link.clone());
                 if !changed.contains(&link.target_node_id) { changed.push(link.target_node_id.clone()); }
             }
+            // InsertFlowBlock creates the empty paragraph and then fills it. Paginate once.
+            let insert_text = matches!(tr.edits.as_slice(), [NativeEdit::InsertParagraph { .. } | NativeEdit::InsertLeadingParagraph { .. }, NativeEdit::Text { .. }]);
+            if insert_text { s.core.begin_batch_native().map_err(|e| DltError::invalid(e.to_string()))?; }
+            let mut before = view::rhwp_view(s.core.document());
             for e in &tr.edits {
+                if let NativeEdit::SplitTable { section, para } = e {
+                    if s.plan.origin[*section][*para].is_some_and(|i| s.state.protected_paragraphs.contains(&format!("{section}.{i}"))) {
+                        return Err(DltError::unsupported("The anchored table belongs to a protected HWP paragraph"));
+                    }
+                }
                 let counts: Vec<usize> = s.core.document().sections.iter().map(|x| x.paragraphs.len()).collect();
-                let before = view::rhwp_view(s.core.document());
                 edit::apply_native(&mut s.core, e, context.assets, &mut s.plan)?;
                 shift_ids_for(&mut s.ids, e, &counts, &s.core);
                 let after = view::rhwp_view(s.core.document());
                 edit::check_intent(e, &before, &after, s.core.document(), &s.plan)?;
+                before = after;
                 s.state.edits.push(e.clone());
             }
+            if insert_text { s.core.end_batch_native().map_err(|e| DltError::invalid(e.to_string()))?; }
             for (id, loc) in tr.new_ids { changed.push(id.clone()); s.ids.insert(id, loc); }
             // The section of an inserted block changes its block list (`changed_between` keys a section by its setup only).
             if let Operation::InsertFlowBlock { section_id, .. } = op { if !changed.contains(section_id) { changed.push(section_id.clone()); } }
@@ -736,16 +974,19 @@ impl HwpEngine {
             keep
         });
         links.sort_by(|a, b| a.target_node_id.cmp(&b.target_node_id));
-        let (_bytes, report, mut check_diags) = self.serialize_checked(&mut s, context, false)?;
+        let (_bytes, report, mut check_diags) = self.serialize_checked(s.core.document_mut(), &mut s.plan, &s.original, context, None)?;
         check_diags.retain(|d| d.code != "hwp_preview_regenerated");
         diags.extend(check_diags);
         diags.push(Diagnostic { code: "hwp_save_verified".into(), message: format!("Candidate HWP verified: {} parts, {} paragraph regions compared", report.checked_parts, report.checked_regions), node_id: None, blocking: false, params: Default::default() });
-        for id in changed_between(&old_body, &s.body) { if !changed.contains(&id) { changed.push(id); } }
+        for id in changed_between(old_body, &s.body) { if !changed.contains(&id) { changed.push(id); } }
         let mut next = artifact.clone();
         next.body = ArtifactBody::Flow(s.body);
         next.figure_links = links;
         let native = next.native.as_mut().ok_or_else(|| DltError::new(ErrorCode::Internal, "native source vanished"))?;
         native.mappings = s.ids.to_mappings();
+        if !s.plan.summary.is_empty() {
+            if let Some(part) = native.preservation.parts.get_mut(summary::PATH) { part.immutable = false; }
+        }
         native.preserved.insert(STATE_KEY.into(), serde_json::to_value(&s.state).map_err(|e| DltError::new(ErrorCode::Internal, e.to_string()))?);
         // Without case: an artifact stored before the code was upper case carries `native_unit_rounding`.
         let rounding = |code: &str| code.get(..diag_codes::NATIVE_UNIT_ROUNDING.len()).is_some_and(|head| head.eq_ignore_ascii_case(diag_codes::NATIVE_UNIT_ROUNDING));
@@ -763,7 +1004,7 @@ impl HwpEngine {
             // Save verification reads these from the current model, including any later cell edits.
             s.plan.expected_runs.clear();
             s.plan.expected_cells.clear();
-            m.push_back((key, s.core.document().clone(), s.plan, s.original));
+            m.push_back((key, Snapshot { doc: std::mem::take(s.core.document_mut()), plan: s.plan, original: s.original }));
             while m.len() > MODEL_CACHE { m.pop_front(); }
         }
         Ok(PreparedChange { artifact: next, changed_ids: changed, diagnostics: diags })
@@ -779,7 +1020,7 @@ impl HwpEngine {
         }
         match state_of(artifact) {
             Ok(state) if !state.edits.is_empty() && self.is_verified(&state_key(artifact, &state)) => out.push(diag("hwp_save_verified", "This edit state was verified when it was prepared", false)),
-            Ok(state) if !state.edits.is_empty() => match self.session(artifact, context).and_then(|mut s| self.serialize_checked(&mut s, context, false)) {
+            Ok(state) if !state.edits.is_empty() => match self.session(artifact, context).and_then(|mut s| self.serialize_checked(s.core.document_mut(), &mut s.plan, &s.original, context, None)) {
                 Ok((_, report, _)) => { self.remember(state_key(artifact, &state)); out.push(diag("hwp_save_verified", format!("{} parts and {} paragraph regions verified", report.checked_parts, report.checked_regions), false)) }
                 Err(e) => { out.extend(e.diagnostics.clone()); if !out.iter().any(|d| d.blocking) { out.push(diag("hwp_save_unverified", e.message, true)); } }
             },
@@ -790,7 +1031,7 @@ impl HwpEngine {
     }
 
     /// The hyperlinks of the body paragraphs (see [`paragraph_link_spans`]). The native document is read with the edits
-    /// of the artifact applied, so that its paragraphs are the ones the flow holds. Paragraphs of table cells are not read.
+    /// of the artifact applied, including paragraphs in table cells.
     fn text_link_spans(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Vec<designllm_flow::TextLinkSpan>> {
         let session = self.session(artifact, context)?;
         let document = session.core.document();
@@ -799,53 +1040,55 @@ impl HwpEngine {
         let mut spans = Vec::new();
         for p in paragraphs {
             let Some(loc) = session.ids.loc(&p.id) else { continue };
-            let [section, index] = loc.path[..] else { continue };
+            let Some((&section, path)) = loc.path.split_first() else { continue };
             if !matches!(loc.kind, LocKind::Paragraph) {
                 continue;
             }
-            let Some(native) = document.sections.get(section).and_then(|s| s.paragraphs.get(index)) else { continue };
+            let Some(native) = document.sections.get(section).and_then(|s| stories::paragraph_in(&s.paragraphs, path)) else { continue };
             spans.extend(paragraph_link_spans(p, native));
         }
         Ok(spans)
     }
 
-    /// The numbering and bullet markers of the body paragraphs (`designllm_flow::LayoutOptions::list_markers`), by the flow
+    /// The numbering and bullet markers of the paragraphs, table cells included (`designllm_flow::LayoutOptions::list_markers`), by the flow
     /// paragraph id. Read from the native document, so an edit that changes a number changes its marker.
-    fn layout_side(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<(BTreeMap<Id, designllm_flow::ListMarker>, BTreeMap<Id, designllm_flow::TableInsets>, BTreeMap<Id, i64>)> {
-        let session = self.session(artifact, context)?;
+    fn layout_side(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<(BTreeMap<Id, designllm_flow::ListMarker>, BTreeMap<Id, designllm_flow::TableInsets>, BTreeMap<Id, i64>, designllm_flow::HangulLayout, designllm_flow::page_stories::PageStories, FlowDocument)> {
+        let mut session = self.session(artifact, context)?;
         let document = session.core.document();
-        let mut paragraphs = Vec::new();
-        designllm_flow::tree::for_each_paragraph(&session.body, |p| paragraphs.push(p));
         let mut items = Vec::new();
-        for p in paragraphs {
-            let Some(loc) = session.ids.loc(&p.id) else { continue };
-            let [section, index] = loc.path[..] else { continue };
-            if !matches!(loc.kind, LocKind::Paragraph) { continue; }
-            let Some(native) = document.sections.get(section).and_then(|s| s.paragraphs.get(index)) else { continue };
+        let mut keep_words = BTreeSet::new();
+        let mut char_shapes = BTreeMap::new();
+        designllm_flow::tree::for_each_paragraph_mut(&mut session.body, |p| {
+            let Some(loc) = session.ids.loc(&p.id) else { return };
+            if !matches!(loc.kind, LocKind::Paragraph) { return; }
+            let native = loc.path.split_first().and_then(|(&section, path)| stories::paragraph_in(&document.sections.get(section)?.paragraphs, path));
+            if native.is_some_and(|native| stories::keeps_words(document, native)) { keep_words.insert(p.id.clone()); }
+            let (Some(native), Some(&section)) = (native, loc.path.first()) else { return };
+            char_shapes::lay(document, p, native, &mut char_shapes);
             items.push((p.id.clone(), section, native));
+        });
+        let mut insets = BTreeMap::new();
+        let mut hangul = designllm_flow::HangulLayout { keep_words, char_shapes, ..Default::default() };
+        for (index, section) in document.sections.iter().enumerate() {
+            object_sides(document, &section.paragraphs, &[index], &session.ids, &mut insets, &mut hangul);
+            drawings::lay(document, &section.paragraphs, &[index], &session.ids, &session.pictures, context, &mut hangul)?;
         }
-        let mut frames = Vec::new();
-        for (si, section) in document.sections.iter().enumerate() {
-            for (pi, p) in section.paragraphs.iter().enumerate() { table_frames(p, &[si, pi], &mut frames); }
-        }
-        let insets = frames.into_iter().filter_map(|(path, frame)| session.ids.id_at(LocKind::Table, &path).map(|id| (id.clone(), frame))).collect();
+        columns::lay(document, &session.body, &session.ids, &mut hangul);
         // The left margin of each paragraph (왼쪽 여백). The flow applies the first line's indent on top of it.
-        let lefts = items.iter().filter_map(|(id, _, native)| {
-            let ps = document.doc_info.para_shapes.get(native.para_shape_id as usize)?;
-            (ps.margin_left != 0).then(|| (id.clone(), project::hu(i64::from(ps.margin_left))))
-        }).collect();
-        Ok((lists::markers(document, &items), insets, lefts))
+        hangul.right_indents = items.iter().filter_map(|(id, _, native)| stories::right_indent(document, native).map(|right| (id.clone(), right))).collect();
+        let lefts = items.iter().filter_map(|(id, _, native)| stories::left_indent(document, native).map(|left| (id.clone(), left))).collect();
+        Ok((lists::markers(document, &items), insets, lefts, hangul, stories::read(document, &session.body, &session.ids, context.assets)?, session.body))
     }
 
     fn layout_inner(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<RenderScene> {
         self.validate_read_source(artifact, context)?;
         let links = self.text_link_spans(artifact, context)?;
-        let (markers, insets, lefts) = self.layout_side(artifact, context)?;
-        let options = designllm_flow::LayoutOptions { list_markers: Some(&markers), hangul_lines: true, table_insets: Some(&insets), left_indents: Some(&lefts), ..Default::default() };
-        let mut scene = designllm_flow::layout_flow_with_options(flow(artifact)?, &links, options, context)?;
+        let (markers, insets, lefts, hangul, stories, body) = self.layout_side(artifact, context)?;
+        let options = designllm_flow::LayoutOptions { list_markers: Some(&markers), hangul_lines: true, table_insets: Some(&insets), left_indents: Some(&lefts), hangul: Some(&hangul), ..Default::default() };
+        let mut scene = designllm_flow::page_stories::layout_with_stories(&body, &links, options, &stories, context)?;
         let mut seen: BTreeSet<(String, Option<String>, String)> = scene.diagnostics.iter().map(|d| (d.code.clone(), d.node_id.clone(), d.message.clone())).collect();
         for d in &artifact.diagnostics {
-            if (d.code.starts_with("hwp_") || is_unrendered_loss(&d.code)) && seen.insert((d.code.clone(), d.node_id.clone(), d.message.clone())) { scene.diagnostics.push(d.clone()); }
+            if (d.code.starts_with("hwp_") || is_unrendered_loss(&d.code)) && !stories::DRAWN_NOW.contains(&d.code.as_str()) && seen.insert((d.code.clone(), d.node_id.clone(), d.message.clone())) { scene.diagnostics.push(d.clone()); }
         }
         scene.metadata.insert("source_format".into(), json!("hwp5"));
         Ok(scene)
@@ -860,8 +1103,9 @@ impl HwpEngine {
             let bytes = self.source_bytes(artifact, context)?;
             return Ok(EncodedOutput { bytes, mime: MIME_HWP.into(), editability: Editability::NativeData, diagnostics: vec![diag("hwp_original_bytes", "No edits: the original file bytes are written unchanged", false)] });
         }
-        let mut s = self.session(artifact, context)?;
-        match self.serialize_checked(&mut s, context, true) {
+        self.source_bytes(artifact, context)?;
+        let mut s = self.snapshot(artifact, &state, context)?;
+        match self.serialize_checked(&mut s.doc, &mut s.plan, &s.original, context, Some(flow(artifact)?)) {
             Ok((bytes, _, diags)) => Ok(EncodedOutput { bytes, mime: MIME_HWP.into(), editability: Editability::NativeData, diagnostics: diags }),
             Err(e) => Ok(EncodedOutput { bytes: vec![], mime: MIME_HWP.into(), editability: Editability::NativeData, diagnostics: if e.diagnostics.is_empty() { vec![diag("hwp_save_failed", e.message, true)] } else { e.diagnostics } }),
         }
@@ -901,19 +1145,22 @@ impl HwpEngine {
             let diagnostics = if state.edits.is_empty() || cancelled { vec![] } else { vec![diag("hwp_edits_missing", format!("The file is the unedited original but the document has {} native edits", state.edits.len()), true)] };
             return Ok(PreservationVerification { checked_parts: h.streams.len() as u32, checked_regions: paragraphs as u32, diagnostics });
         }
-        let mut s = self.session(artifact, context)?;
+        let mut s = self.snapshot(artifact, &state, context)?;
+        let native = artifact.native.as_ref().ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "HWP artifact has no native source"))?;
+        let ids = IdMap::from_mappings(&native.mappings)?;
         let mut diagnostics = Vec::new();
         let out = match inspect::open(bytes) {
             Ok(h) => h,
             Err(e) => return Ok(PreservationVerification { checked_parts: 0, checked_regions: 0, diagnostics: vec![diag("hwp_output_unreadable", format!("Saved HWP cannot be read: {e}"), true)] }),
         };
-        edit::expect_named_style_paragraphs(&mut s.plan, s.core.document());
+        edit::expect_named_style_paragraphs(&mut s.plan, &s.doc);
         let report = guard::check(&s.original, &out, &s.plan);
         diagnostics.extend(report.diagnostics);
+        if let Some(problem) = view::caption_problem(&s.original, &out, &s.plan) { diagnostics.push(diag("hwp_caption_changed", problem, true)); }
         for (at, pp) in &s.plan.pictures { diagnostics.extend(picture_problems(&out, *at, pp, context.assets)); }
         // Every linked picture of the saved file holds exactly the linked render.
         for l in &artifact.figure_links {
-            let path = s.ids.loc(&l.target_node_id).map(|x| x.path.clone()).unwrap_or_default();
+            let path = ids.loc(&l.target_node_id).map(|x| x.path.clone()).unwrap_or_default();
             let problem = match path.as_slice() {
                 [sec, para, ctl] => match out.picture_at(*sec, *para, *ctl) {
                     Ok(rec) => match (out.bin_data_payload(rec.bin_id), context.assets.lookup(&l.render_hash).and_then(|a| context.assets.read(&a))) {
@@ -929,17 +1176,21 @@ impl HwpEngine {
         }
         match view::inspect_view(&out) {
             Ok(iv) => {
-                if let Some(d) = view::first_difference(&view::rhwp_view(s.core.document()), &iv) { diagnostics.push(diag("hwp_saved_content_mismatch", format!("Saved content differs from the document: {d}"), true)); }
-                match edit::open_core(bytes) {
+                let compared = |si, j| s.plan.untouched(si, j).is_none();
+                if let Some(d) = view::difference_where(&view::rhwp_view(&s.doc), &iv, compared) { diagnostics.push(diag("hwp_saved_content_mismatch", format!("Saved content differs from the document: {d}"), true)); }
+                match edit::read_back(bytes, &out) {
                     Ok(again) => {
-                        if let Some(d) = view::first_difference(&view::rhwp_view(again.document()), &iv) { diagnostics.push(diag("hwp_reparse_mismatch", format!("Reopened HWP differs: {d}"), true)); }
-                        match project::project(again.document(), None, true, Assets::HashOnly) {
+                        if let Some(d) = view::difference_where(&view::rhwp_view(&again), &iv, compared) { diagnostics.push(diag("hwp_reparse_mismatch", format!("Reopened HWP differs: {d}"), true)); }
+                        match project::project(&again, None, true, Assets::HashOnly) {
                             Ok(p) => {
-                                let want = designllm_flow::content_digest(flow(artifact)?)?;
-                                let got = designllm_flow::content_digest(&p.document)?;
-                                if want.data != got.data { diagnostics.push(diag("hwp_saved_data_mismatch", "Saved data digest differs", true)); }
-                                // The flow digest ignores node ids, so the reopened file (fresh path ids) must match exactly.
-                                if want.content != got.content { diagnostics.push(diag("hwp_saved_content_digest_mismatch", "Saved content (text, objects, table structure, images, order) differs from the document", true)); }
+                                // Compare the exact ID-free inputs to the flow digest, one block at a time.
+                                // This also checks section boundaries without allocating two entire JSON documents.
+                                let want = &flow(artifact)?.sections;
+                                let got = &p.document.sections;
+                                if want.len() != got.len() || want.iter().zip(got).any(|(a, b)| {
+                                    a.blocks.len() != b.blocks.len() || a.blocks.iter().zip(&b.blocks)
+                                        .any(|(x, y)| designllm_flow::block_value(x) != designllm_flow::block_value(y))
+                                }) { diagnostics.push(diag("hwp_saved_content_digest_mismatch", "Saved content (text, objects, table structure, images, order) differs from the document", true)); }
                                 let strip = |d: &FlowDocument| -> Vec<String> { let mut v = Vec::new(); designllm_flow::tree::for_each_paragraph(d, |p| v.push(designllm_flow::logical_text(p))); v };
                                 if strip(&p.document) != strip(flow(artifact)?) { diagnostics.push(diag("hwp_saved_text_mismatch", "Saved paragraph text differs from the document", true)); }
                                 if image_hashes(&p.document) != image_hashes(flow(artifact)?) { diagnostics.push(diag("hwp_saved_images_mismatch", "Saved pictures (order or image bytes) differ from the document", true)); }

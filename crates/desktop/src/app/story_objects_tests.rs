@@ -349,7 +349,7 @@ fn flow_text(host: &mut Host, id: &str, paragraph_id: &str) -> String {
 }
 
 /// The package saved now: its bytes.
-fn saved_package(window: &mut super::test_support::Window, host: &mut Host, id: &str) -> Vec<u8> {
+pub(super) fn saved_package(window: &mut super::test_support::Window, host: &mut Host, id: &str) -> Vec<u8> {
     window.app.finish_inline_text_edit();
     press(window, host, Vec::new());
     let path = std::env::temp_dir().join(format!("designllm-cut-{}.docx", designllm_contracts::new_id()));

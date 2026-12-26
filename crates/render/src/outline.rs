@@ -11,7 +11,7 @@ pub(crate) fn glyph_outlines(book: &FontBook, shaped: &ShapedText, style: &Style
     for glyph in &shaped.glyphs {
         let face = book.face_by_key(&glyph.font_key)?;
         let scale = style.font_size as f64 / f64::from(face.units_per_em.max(1));
-        let mut sink = Sink { out: &mut out, scale, x: glyph.position.x as f64, y: glyph.position.y as f64, last: (0.0, 0.0) };
+        let mut sink = Sink { out: &mut out, scale, scale_x: scale * crate::char_scale_x(style), x: glyph.position.x as f64, y: glyph.position.y as f64, last: (0.0, 0.0) };
         face.ttf.outline_glyph(GlyphId(glyph.glyph_id as u16), &mut sink);
     }
     Some(out)
@@ -21,6 +21,7 @@ pub(crate) fn glyph_outlines(book: &FontBook, shaped: &ShapedText, style: &Style
 struct Sink<'a> {
     out: &'a mut Vec<PathCommand>,
     scale: f64,
+    scale_x: f64,
     x: f64,
     y: f64,
     /// The current point, font units.
@@ -28,7 +29,7 @@ struct Sink<'a> {
 }
 
 impl Sink<'_> {
-    fn at(&self, x: f32, y: f32) -> (i64, i64) { ((self.x + f64::from(x) * self.scale).round() as i64, (self.y - f64::from(y) * self.scale).round() as i64) }
+    fn at(&self, x: f32, y: f32) -> (i64, i64) { ((self.x + f64::from(x) * self.scale_x).round() as i64, (self.y - f64::from(y) * self.scale).round() as i64) }
 }
 
 impl ttf_parser::OutlineBuilder for Sink<'_> {

@@ -418,6 +418,8 @@ pub(super) struct Window {
     /// The RPC worker's own preview path (68i, pixels.rs) for `render.get` and preview reads, and whether the host is one without
     /// `render.pixels` (`open_with_pixel_previews`).
     pixel_previews: Option<(crate::pixels::Previews, bool)>,
+    /// The window's width in points (1280 unless a test sets another).
+    pub(super) width: f32,
 }
 
 impl Window {
@@ -459,6 +461,7 @@ impl Window {
             shapes: Vec::new(),
             copied: None,
             pixel_previews,
+            width: 1280.0,
         };
         window.settle(host);
         let list = host.call("workspace.list", json!({})).expect("the work list");
@@ -570,7 +573,7 @@ impl Window {
     /// One frame as `frame_with`, but what it sends stays unanswered until a later frame settles: a slow host.
     pub(super) fn frame_unanswered(&mut self, pixels_per_point: f32, events: Vec<Event>, modifiers: Modifiers) {
         self.clock += 0.05;
-        let mut input = screen(pixels_per_point, 1280.0, 800.0);
+        let mut input = screen(pixels_per_point, self.width, 800.0);
         input.time = Some(self.clock);
         input.modifiers = modifiers;
         input.events = events;
@@ -588,6 +591,28 @@ impl Window {
             self.copied = Some(text);
         }
         self.shapes = output.shapes;
+    }
+
+    /// One frame as `App::update` takes it: the input hook, the registry's shortcuts, then the frame (`frame` leaves the
+    /// shortcuts out).
+    pub(super) fn update(&mut self, host: &mut Host, events: Vec<Event>, modifiers: Modifiers) {
+        self.clock += 0.05;
+        let mut input = screen(1.0, self.width, 800.0);
+        input.time = Some(self.clock);
+        input.modifiers = modifiers;
+        input.events = events;
+        eframe::App::raw_input_hook(&mut self.app, &self.ctx, &mut input);
+        let output = self.ctx.run(input, |ctx| {
+            self.app.handle_shortcuts(ctx);
+            self.app.draw_frame(ctx);
+        });
+        self.shapes = output.shapes;
+        self.settle(host);
+    }
+
+    /// The frame clock moves on by `seconds`.
+    pub(super) fn wait(&mut self, seconds: f64) {
+        self.clock += seconds;
     }
 
     /// Three frames with no input: the board learns its rectangle, then draws page 0 with its texture and transform.

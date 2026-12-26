@@ -369,8 +369,25 @@ impl DesktopApp {
             "doc.paragraph_format" => self.paragraph_format(args),
             "doc.page_setup" => self.page_setup(args),
             "doc.named_style" => self.named_style(args),
+            "doc.table.insert_rows_above"
+            | "doc.table.insert_rows_below"
+            | "doc.table.insert_columns_left"
+            | "doc.table.insert_columns_right"
+            | "doc.table.delete_rows"
+            | "doc.table.delete_columns"
+            | "doc.table.delete_table"
+            | "doc.table.merge_cells"
+            | "doc.table.split_cell"
+            | "doc.table.unmerge_cell"
+            | "doc.table.row_height"
+            | "doc.table.align_cells"
+            | "doc.table.cell_borders"
+            | "doc.table.cell_shading" => self.word_table_command(spec.id, args),
+            "doc.page_break" => self.hangul_page_break(args),
+            "doc.picture_size" => self.picture_size(args),
             "doc.table_columns" => self.table_columns(args),
             "doc.section_break" => self.section_break(args),
+            "doc.column_break" => self.column_break(args),
             "doc.footnote" => self.note(args, false),
             "doc.endnote" => self.note(args, true),
             "doc.update_fields" => self.kind_change(vec![Operation::UpdateFields]),
@@ -406,11 +423,19 @@ impl DesktopApp {
                 Some(id) => self.kind_change(vec![Operation::RemoveComment { comment_id: id.to_owned() }]),
                 None => Err("지울 메모를 고르세요".into()),
             },
+            "doc.comment_reply" => self.doc_comment_reply(args),
+            "doc.comment_done" => self.doc_comment_done(args),
             "doc.toc" => self.doc_toc(args),
             "doc.revisions" => match flag(args, "accept") {
                 Some(accept) => self.kind_change(vec![Operation::ResolveAllRevisions { accept }]),
                 None => Err("모두 적용할지 모두 거절할지 고르세요".into()),
             },
+            "doc.revision" => match flag(args, "accept") {
+                Some(accept) => self.resolve_revision(accept, text(args, "revision_id").map(str::to_owned)),
+                None => Err("적용할지 적용하지 않을지 고르세요".into()),
+            },
+            "doc.revision_previous" => self.move_to_revision(false),
+            "doc.revision_next" => self.move_to_revision(true),
             "doc.borders" => self.doc_borders(args),
             "doc.shading" => self.doc_shading(args),
             "doc.hyperlink" => self.doc_hyperlink(args),
@@ -1064,10 +1089,42 @@ impl DesktopApp {
                 StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline,
             ]);
         }
-        if patch == StylePatch::default() {
+        let ratio = args.get("char_ratio").and_then(Value::as_u64);
+        let spacing = args.get("letter_spacing_percent").and_then(Value::as_i64);
+        let rel_size = args.get("char_rel_size").and_then(Value::as_u64);
+        let offset = args.get("char_offset").and_then(Value::as_i64);
+        if (ratio.is_some() || spacing.is_some() || rel_size.is_some() || offset.is_some()) && !self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Hwp | ArtifactKind::Hwpx)) {
+            return Err("장평, 자간, 상대 크기, 글자 위치는 한글 문서에서만 바꿀 수 있습니다".into());
+        }
+        patch.char_scale_x_milli = ratio.map(|v| v as u32 * 10);
+        patch.char_rel_size_percent = rel_size.map(|v| v as u8);
+        patch.char_offset_percent = offset.map(|v| v as i8);
+        if patch == StylePatch::default() && spacing.is_none() {
             return Err("바꿀 모양을 고르세요".into());
         }
-        self.kind_change(ranges.into_iter().map(|range| Operation::SetTextStyleRange { range, patch: patch.clone() }).collect())
+        let mut operations = Vec::new();
+        for range in ranges {
+            let Some(percent) = spacing else {
+                operations.push(Operation::SetTextStyleRange { range, patch: patch.clone() });
+                continue;
+            };
+            // The ribbon specifies a percent, while each range operation takes one EMU distance.
+            let paragraph = self.doc_paragraph(&range)?;
+            let logical = designllm_flow::LogicalParagraph::new(paragraph);
+            logical.text_spans(range.start, range.end).map_err(|e| e.message)?;
+            let size = |g: &designllm_flow::LogicalGrapheme| patch.font_size.unwrap_or(paragraph.runs[g.pieces[0].run].style.font_size);
+            let mut start = range.start;
+            for group in logical.graphemes[start as usize..range.end as usize].chunk_by(|a, b| size(a) == size(b)) {
+                let end = start + group.len() as u32;
+                let spacing = size(&group[0]) * percent / 100;
+                operations.push(Operation::SetTextStyleRange {
+                    range: TextRange { start, end, ..range.clone() },
+                    patch: StylePatch { letter_spacing: Some(spacing), ..patch.clone() },
+                });
+                start = end;
+            }
+        }
+        self.kind_change(operations)
     }
 
     fn canvas_text_list(&mut self, args: &Value) -> Result<(), String> {
@@ -1124,7 +1181,8 @@ impl DesktopApp {
     fn paragraph_format(&mut self, args: &Value) -> Result<(), String> {
         let story = self.story_targets(args);
         let paragraphs = if story.is_empty() {
-            vec![self.target_paragraph(args)?]
+            // A paragraph in a table cell too.
+            vec![self.target_paragraph(args).or_else(|_| self.target_paragraph_anywhere(args))?]
         } else {
             let document = self.flow()?;
             story.iter().filter_map(|id| designllm_flow::tree::find_paragraph(document, id).cloned()).collect()
@@ -1161,7 +1219,8 @@ fn changed_format(format: &designllm_contracts::ParagraphFormat, args: &Value, d
         // A multiple of the natural line height (`line_spacing_percent`, 1..=1000, checked by the schema): the engine derives the pitch.
         if let Some(value) = number(args, "line_spacing_percent") {
             format.line_spacing = 0;
-            format.line_spacing_percent = Some(value.round() as u32);
+            // The DOCX engine reads 100 % back as single (0), so 100 % is sent as that: it refuses a change it cannot read back.
+            format.line_spacing_percent = Some(value.round() as u32).filter(|percent| !(docx && *percent == 100));
         }
         // The left indent in points. Lists take their indent from the engine when this is absent. DOCX keeps a negative one, as
         // Word does (the line starts left of the margin); HWPX and HWP stop at the margin.
@@ -1189,20 +1248,32 @@ impl DesktopApp {
 
     /// The section of the selected paragraph (else the first) with its paper, orientation or margins changed (mm).
     fn page_setup(&mut self, args: &Value) -> Result<(), String> {
+        let kind = self.active.as_ref().map(|item| item.kind);
+        let hangul = matches!(kind, Some(ArtifactKind::Hwp | ArtifactKind::Hwpx));
+        if hangul && args.get("section_start").is_some() {
+            return Err("한글 문서에서는 구역 시작 위치를 바꿀 수 없습니다".into());
+        }
         let document = self.flow()?;
-        let selected = self.target_paragraph(args).ok().map(|paragraph| paragraph.id);
+        // A caret in a table cell names the section that holds the table.
+        let selected = self.target_paragraph(args).or_else(|_| self.target_paragraph_anywhere(args)).ok().map(|paragraph| paragraph.id);
         let section = text(args, "section_id")
             .and_then(|id| document.sections.iter().find(|section| section.id == id))
             .or_else(|| {
                 selected.as_deref().and_then(|id| {
                     document.sections.iter().find(|section| {
-                        section.blocks.iter().any(|block| matches!(block, FlowBlock::Paragraph(paragraph) if paragraph.id == id))
+                        section.blocks.iter().any(|block| super::doc_tree::find_paragraph_in_flow(block, id).is_some())
                     })
                 })
             })
             .or_else(|| document.sections.first())
             .ok_or("쪽 설정을 찾지 못했습니다")?;
         let mut setup: PageSetup = section.setup.clone();
+        for (key, field) in [("hide_first_header", &mut setup.hide_first_header), ("hide_first_footer", &mut setup.hide_first_footer)] {
+            if let Some(hide) = flag(args, key) {
+                if !hangul { return Err("첫 쪽 감추기는 한글 문서에서만 사용할 수 있습니다".into()); }
+                *field = hide;
+            }
+        }
         let section_id = section.id.clone();
         match text(args, "paper") {
             Some("a4") => setup.size = designllm_contracts::Size::a4(),
@@ -1228,7 +1299,7 @@ impl DesktopApp {
                 *field = mm(value.max(0.0));
             }
         }
-        // Equal-width text columns (Layout > Columns), with Word's default 12.7 mm (0.5 in) between them.
+        // Equal-width text columns (Layout > Columns), with Word's default 12.7 mm (0.5 in) between them, or Hangul's 8 mm.
         // One column is the default (no columns written).
         if let Some(count) = number(args, "columns") {
             let count = count.round().clamp(1.0, 13.0) as u32;
@@ -1238,7 +1309,7 @@ impl DesktopApp {
             } else {
                 designllm_contracts::Columns {
                     count,
-                    spacing: if spacing > 0 { spacing } else { mm(12.7) },
+                    spacing: if spacing > 0 { spacing } else { mm(if hangul { 8.0 } else { 12.7 }) },
                     equal_width: true,
                     widths: Vec::new(),
                     spacings: Vec::new(),
@@ -1253,7 +1324,7 @@ impl DesktopApp {
     }
 
     /// The section and the top-level block that hold the paragraph of the arguments (else the selected one, else the first).
-    fn caret_block(&self, args: &Value) -> Result<(usize, usize, designllm_contracts::Paragraph), String> {
+    pub(super) fn caret_block(&self, args: &Value) -> Result<(usize, usize, designllm_contracts::Paragraph), String> {
         let paragraph = self.target_paragraph_anywhere(args)?;
         let document = self.flow()?;
         for (section_index, section) in document.sections.iter().enumerate() {
@@ -1266,12 +1337,23 @@ impl DesktopApp {
         Err("문단을 고르세요".into())
     }
 
-    /// The paragraph of the arguments, else the selected one, else the first, in any section or table cell.
+    /// Where a command puts what it inserts: the paragraph of the arguments or the selection (`target_paragraph_anywhere`), at
+    /// `offset`, else at the end of the selection, else at the end of the paragraph.
+    fn insertion_point(&self, args: &Value) -> Result<(String, u32), String> {
+        let paragraph = self.target_paragraph_anywhere(args)?;
+        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
+        let selected_end = self.insertion_range().filter(|range| range.paragraph_id == paragraph.id).map(|range| range.end);
+        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        Ok((paragraph.id, offset))
+    }
+
+    /// The paragraph of the arguments, else the selected one (the last of a selection over several), else the first, in any
+    /// section or table cell.
     fn target_paragraph_anywhere(&self, args: &Value) -> Result<designllm_contracts::Paragraph, String> {
         let document = self.flow()?;
         let wanted = text(args, "paragraph_id")
             .map(str::to_owned)
-            .or_else(|| self.context.as_ref().and_then(|context| context.selection.text_range.as_ref().map(|range| range.paragraph_id.clone())));
+            .or_else(|| self.insertion_range().map(|range| range.paragraph_id));
         let blocks = || document.sections.iter().flat_map(|section| &section.blocks);
         let found = match wanted {
             Some(id) => blocks().find_map(|block| super::doc_tree::find_paragraph_in_flow(block, &id)),
@@ -1289,22 +1371,34 @@ impl DesktopApp {
     /// paragraph is added first, as each section keeps at least one block.
     fn section_break(&mut self, args: &Value) -> Result<(), String> {
         let start = section_start(text(args, "start").unwrap_or("next_page"))?;
+        let hangul = self.active.as_ref().is_some_and(|active| super::story::hangul_kind(active.kind));
+        if hangul && start != designllm_contracts::SectionBreak::NextPage {
+            return Err("한글 문서는 다음 쪽에서 새 구역을 시작합니다".into());
+        }
         let (section_index, block_index, _) = self.caret_block(args)?;
         let document = self.flow()?;
         let section = &document.sections[section_index];
+        if hangul && (!matches!(section.blocks[block_index], FlowBlock::Paragraph(_))
+            || (text(args, "paragraph_id").is_none() && self.context.as_ref().is_none_or(|c| c.selection.text_range.is_none()))) {
+            return Err("구역을 나눌 본문 문단에 커서를 놓으세요".into());
+        }
         let section_id = section.id.clone();
-        let kept = section.setup.clone();
         let index = (block_index + 1) as u32;
-        let mut operations = vec![Operation::SetPageSetup {
-            section_id: section_id.clone(),
-            setup: PageSetup { section_break: start, ..kept.clone() },
-        }];
+        let mut operations = Vec::new();
+        if !hangul {
+            operations.push(Operation::SetPageSetup {
+                section_id: section_id.clone(),
+                setup: PageSetup { section_break: start, ..section.setup.clone() },
+            });
+        }
         if block_index + 1 >= section.blocks.len() {
             let paragraph = designllm_contracts::Paragraph { id: new_id(), runs: Vec::new(), style_ref: None, format: Default::default() };
             operations.push(Operation::InsertFlowBlock { section_id: section_id.clone(), index, block: FlowBlock::Paragraph(paragraph) });
         }
         operations.push(Operation::InsertSectionBreak { section_id: section_id.clone(), index });
-        operations.push(Operation::SetPageSetup { section_id, setup: kept });
+        if !hangul {
+            operations.push(Operation::SetPageSetup { section_id, setup: section.setup.clone() });
+        }
         self.kind_change(operations)
     }
 
@@ -1315,16 +1409,7 @@ impl DesktopApp {
         if note.is_empty() {
             return Err(if endnote { "미주 내용을 적으세요" } else { "각주 내용을 적으세요" }.into());
         }
-        let paragraph = self.target_paragraph_anywhere(args)?;
-        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
-        let selected_end = self
-            .context
-            .as_ref()
-            .and_then(|context| context.selection.text_range.as_ref())
-            .filter(|range| range.paragraph_id == paragraph.id)
-            .map(|range| range.end);
-        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
-        let paragraph_id = paragraph.id;
+        let (paragraph_id, offset) = self.insertion_point(args)?;
         self.kind_change(vec![if endnote {
             Operation::InsertEndnote { paragraph_id, offset, text: note }
         } else {
@@ -1350,16 +1435,8 @@ impl DesktopApp {
             return Err("책갈피를 고르세요".into());
         }
         let hyperlink = args.get("hyperlink").and_then(Value::as_bool).unwrap_or(true);
-        let paragraph = self.target_paragraph_anywhere(args)?;
-        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
-        let selected_end = self
-            .context
-            .as_ref()
-            .and_then(|context| context.selection.text_range.as_ref())
-            .filter(|range| range.paragraph_id == paragraph.id)
-            .map(|range| range.end);
-        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
-        self.kind_change(vec![Operation::InsertCrossReference { paragraph_id: paragraph.id, offset, bookmark, hyperlink }])
+        let (paragraph_id, offset) = self.insertion_point(args)?;
+        self.kind_change(vec![Operation::InsertCrossReference { paragraph_id, offset, bookmark, hyperlink }])
     }
 
     /// Word's Insert > Text Box: a box of `width` x `height` pt (default 144 x 36) holding `text` at `offset` (else at the end
@@ -1370,15 +1447,7 @@ impl DesktopApp {
         if text.trim().is_empty() {
             return Err("상자에 넣을 글을 적으세요".into());
         }
-        let paragraph = self.target_paragraph_anywhere(args)?;
-        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
-        let selected_end = self
-            .context
-            .as_ref()
-            .and_then(|context| context.selection.text_range.as_ref())
-            .filter(|range| range.paragraph_id == paragraph.id)
-            .map(|range| range.end);
-        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        let (paragraph_id, offset) = self.insertion_point(args)?;
         let emu = |key: &str, default: f64| (number(args, key).unwrap_or(default) * 12_700.0).round() as i64;
         let (width, height) = (emu("width", 144.0), emu("height", 36.0));
         let wrap = match self::text(args, "wrap").unwrap_or("inline") {
@@ -1390,32 +1459,31 @@ impl DesktopApp {
             other => return Err(format!("텍스트 줄 바꿈 '{other}'은 없습니다")),
         };
         let (left, top) = if wrap.is_some() { (emu("left", 0.0), emu("top", 0.0)) } else { (0, 0) };
-        self.kind_change(vec![Operation::InsertTextBox { paragraph_id: paragraph.id, offset, text, width, height, wrap, left, top }])
+        self.kind_change(vec![Operation::InsertTextBox { paragraph_id, offset, text, width, height, wrap, left, top }])
     }
 
-    /// Word's Insert > Shapes (record 470): a rectangle, oval, line or arrow in front of the text, anchored at the caret (the
+    /// Word's Layout > Breaks > Column at the caret (the end of a selection): the character U+000E, at which the DOCX engine splits
+    /// the paragraph.
+    fn column_break(&mut self, args: &Value) -> Result<(), String> {
+        let (paragraph_id, at) = self.insertion_point(args)?;
+        self.kind_change(vec![Operation::ReplaceText { range: TextRange { paragraph_id, start: at, end: at }, text: "\u{000E}".into() }])
+    }
+
+    /// Word's Insert > Shapes (record 470): a shape in front of the text, anchored at the caret (the
     /// selection's end) of the paragraph, `width` x `height` pt (144 x 72 unless given; a line may be 0 high), `left` and `top`
     /// pt from the column and the paragraph.
     fn shape(&mut self, args: &Value) -> Result<(), String> {
-        let shape = match text(args, "shape").unwrap_or("rectangle") {
-            "rectangle" => designllm_contracts::ShapeKind::Rectangle,
-            "ellipse" => designllm_contracts::ShapeKind::Ellipse,
-            "line" => designllm_contracts::ShapeKind::Line,
-            "arrow" => designllm_contracts::ShapeKind::Arrow,
-            other => return Err(format!("도형 '{other}'은 없습니다")),
-        };
-        let paragraph = self.target_paragraph_anywhere(args)?;
-        let length = designllm_flow::LogicalParagraph::new(&paragraph).graphemes.len() as u32;
-        let selected_end = self
-            .context
-            .as_ref()
-            .and_then(|context| context.selection.text_range.as_ref())
-            .filter(|range| range.paragraph_id == paragraph.id)
-            .map(|range| range.end);
-        let offset = number(args, "offset").map(|value| value.max(0.0) as u32).or(selected_end).unwrap_or(length).min(length);
+        use designllm_contracts::ShapeKind;
+        let name = text(args, "shape").unwrap_or("rectangle");
+        let shape: ShapeKind = serde_json::from_value(Value::from(name)).map_err(|_| format!("도형 '{name}'은 없습니다"))?;
+        let hangul = self.active.as_ref().is_some_and(|active| matches!(active.kind, ArtifactKind::Hwpx | ArtifactKind::Hwp));
+        if hangul && !matches!(shape, ShapeKind::Rectangle | ShapeKind::Ellipse | ShapeKind::Line | ShapeKind::Arrow) {
+            return Err("한글 문서에는 사각형, 타원, 선, 화살표만 넣을 수 있습니다".into());
+        }
+        let (paragraph_id, offset) = self.insertion_point(args)?;
         let emu = |key: &str, default: f64| (number(args, key).unwrap_or(default) * 12_700.0).round() as i64;
         let (width, height, left, top) = (emu("width", 144.0), emu("height", 72.0), emu("left", 0.0), emu("top", 0.0));
-        self.kind_change(vec![Operation::InsertShape { paragraph_id: paragraph.id, offset, shape, width, height, left, top }])
+        self.kind_change(vec![Operation::InsertShape { paragraph_id, offset, shape, width, height, left, top }])
     }
 
     /// Word's References > Insert Caption: `label n title` below (or above) the selected picture or the table holding the
@@ -1450,7 +1518,7 @@ impl DesktopApp {
                 return Ok((picture, 0, false));
             }
         }
-        let Some(range) = selection.and_then(|selection| selection.text_range.clone()) else {
+        let Some(range) = self.insertion_range() else {
             let paragraph = self.target_paragraph_anywhere(args)?;
             return Ok((paragraph.id, 0, false));
         };
@@ -1493,6 +1561,20 @@ impl DesktopApp {
             range.end = end as u32;
         }
         self.kind_change(vec![Operation::InsertComment { range, text: note, author: None, initials: None }])
+    }
+
+    /// Word's Review > 회신: a reply to the comment `comment_id`, last in its thread.
+    fn doc_comment_reply(&mut self, args: &Value) -> Result<(), String> {
+        let id = text(args, "comment_id").map(str::trim).filter(|id| !id.is_empty()).ok_or("회신할 메모를 고르세요")?;
+        let reply = text(args, "text").map(str::trim).filter(|text| !text.is_empty()).ok_or("회신 내용을 적으세요")?;
+        self.kind_change(vec![Operation::ReplyComment { comment_id: id.to_owned(), text: reply.to_owned(), author: None, initials: None }])
+    }
+
+    /// Word's Review > 완료: marks the comment `comment_id` done, or opens it again.
+    fn doc_comment_done(&mut self, args: &Value) -> Result<(), String> {
+        let id = text(args, "comment_id").map(str::trim).filter(|id| !id.is_empty()).ok_or("완료로 표시할 메모를 고르세요")?;
+        let done = flag(args, "done").ok_or("완료로 표시할지 다시 열지 고르세요")?;
+        self.kind_change(vec![Operation::SetCommentDone { comment_id: id.to_owned(), done }])
     }
 
     /// The paragraph of `range` in the open document.
@@ -1566,6 +1648,9 @@ impl DesktopApp {
     fn doc_hyperlink(&mut self, args: &Value) -> Result<(), String> {
         let url = text(args, "url").map(str::trim).filter(|url| !url.is_empty()).ok_or("링크 주소를 적으세요")?.to_owned();
         let tooltip = text(args, "tooltip").map(str::trim).filter(|tip| !tip.is_empty()).map(str::to_owned);
+        if tooltip.is_some() && self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Hwp | ArtifactKind::Hwpx)) {
+            return Err("한글 문서에서는 링크 화면 설명을 지원하지 않습니다".into());
+        }
         let range = self.text_range(args)?;
         let range = self.doc_word_range(range)?.ok_or("링크를 걸 글자를 먼저 고르세요")?;
         self.kind_change(vec![Operation::InsertHyperlink { range, url, tooltip }])
@@ -1734,10 +1819,21 @@ impl DesktopApp {
         }
         let mut operations = vec![Operation::ReplaceText { range: range.clone(), text: text.clone() }];
         let keep = flag(args, "text_only") != Some(true);
+        // The HWP and HWPX engines set and clear underline, strikethrough and the super- and subscript (record 482), so a paste
+        // carries them. They refuse a highlight (fill) and its clear, so a paste there drops the fill (record 480).
+        let hangul = self.active.as_ref().is_some_and(|active| matches!(active.kind, designllm_contracts::ArtifactKind::Hwp | designllm_contracts::ArtifactKind::Hwpx));
         if let Some(clip) = own.filter(|clip| keep && clip.artifact_id == artifact_id) {
             let mut at = range.start;
             for (length, style) in &clip.pieces {
                 let patch = source_formatting(style);
+                let patch = if hangul {
+                    let mut patch = patch;
+                    patch.fill = None;
+                    patch.clear = patch.clear.into_iter().filter(|field| *field == designllm_contracts::StyleField::Baseline).collect();
+                    patch
+                } else {
+                    patch
+                };
                 operations.push(Operation::SetTextStyleRange {
                     range: TextRange { paragraph_id: range.paragraph_id.clone(), start: at, end: at + length },
                     patch,
@@ -1756,16 +1852,24 @@ impl DesktopApp {
             Some("footer") => designllm_contracts::StoryPart::Footer,
             _ => return Err("머리글 또는 바닥글을 고르세요".into()),
         };
+        let kind = match text(args, "pages").unwrap_or("default") {
+            "default" => designllm_contracts::StoryKind::Default,
+            "odd" if self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Hwp | ArtifactKind::Hwpx)) => designllm_contracts::StoryKind::Default,
+            "even" => designllm_contracts::StoryKind::Even,
+            "first" => designllm_contracts::StoryKind::First,
+            _ => return Err("머리글과 바닥글을 넣을 쪽을 선택하세요".into()),
+        };
         let (section, _, _) = self.caret_block(args)?;
         let value = text(args, "text").unwrap_or_default().to_owned();
+        if value.contains(['\n', '\r']) { return Err("머리글과 바닥글에는 한 문단만 입력하세요".into()); }
         let fields = flag(args, "fields").unwrap_or(false);
         self.kind_change(vec![Operation::SetStoryText {
             section: section as u32,
-            kind: designllm_contracts::StoryKind::Default,
+            kind,
             part,
             paragraph: 0,
             text: value,
-            unlink: false,
+            unlink: flag(args, "unlink").unwrap_or(false),
             fields,
         }])
     }
@@ -1913,17 +2017,77 @@ impl DesktopApp {
         self.kind_change(operations)
     }
 
+    /// The body paragraph and the offset where 쪽 나누기 splits: the arguments, else the caret (the end of a selection in one
+    /// paragraph). `None` in a table cell, where the HWP and HWPX engines have no page break.
+    pub(super) fn hangul_break_target(&self, args: &Value) -> Option<(designllm_contracts::Paragraph, u32)> {
+        let caret = self.context.as_ref().and_then(|context| context.selection.text_range.as_ref());
+        let id = text(args, "paragraph_id").or_else(|| caret.map(|range| range.paragraph_id.as_str()))?;
+        let offset = args.get("offset").and_then(Value::as_u64).and_then(|at| u32::try_from(at).ok());
+        let offset = offset.or_else(|| caret.filter(|range| range.paragraph_id == id).map(|range| range.end))?;
+        let mut blocks = self.flow().ok()?.sections.iter().flat_map(|section| &section.blocks);
+        blocks.find_map(|block| match block {
+            FlowBlock::Paragraph(paragraph) if paragraph.id == id => Some((paragraph.clone(), offset)),
+            _ => None,
+        })
+    }
+
+    /// Hangul's 쪽 나누기: the paragraph is split at the caret, as Enter splits it, and the new paragraph starts a page. The
+    /// caret goes to its start. (Word's break is a form feed in a paragraph of its own, `add_page_break`.)
+    fn hangul_page_break(&mut self, args: &Value) -> Result<(), String> {
+        let (paragraph, offset) = self.hangul_break_target(args).ok_or("쪽을 나눌 본문 문단에 커서를 놓으세요")?;
+        let new_paragraph_id = new_id();
+        let mut format = paragraph.format;
+        format.page_break_before = true;
+        let operations = vec![
+            Operation::SplitParagraph { paragraph_id: paragraph.id, offset, new_paragraph_id: new_paragraph_id.clone() },
+            Operation::SetParagraphFormat { paragraph_id: new_paragraph_id.clone(), format },
+        ];
+        let intents = intents_of(&operations);
+        self.apply_operations_for(operations, intents, super::state::PendingAction::ApplyWithCaret { paragraph_id: new_paragraph_id });
+        Ok(())
+    }
+
+    /// The picture 그림 크기 acts on, with its size (EMU): the one named, else the one selected.
+    pub(super) fn flow_picture(&self, image_id: Option<&str>) -> Option<(String, i64, i64)> {
+        fn find(blocks: &[FlowBlock], id: &str, in_cells: bool) -> Option<(i64, i64)> {
+            blocks.iter().find_map(|block| match block {
+                FlowBlock::Image(image) if image.id == id => Some((image.bounds.width, image.bounds.height)),
+                FlowBlock::Table(table) if in_cells => table.rows.iter().flatten().find_map(|cell| find(&cell.blocks, id, true)),
+                _ => None,
+            })
+        }
+        let id = image_id.map(str::to_owned).or_else(|| self.selection_anchor())?;
+        let in_cells = self.active.as_ref()?.kind != ArtifactKind::Hwp;
+        let (width, height) = self.flow().ok()?.sections.iter().find_map(|section| find(&section.blocks, &id, in_cells))?;
+        Some((id, width, height))
+    }
+
+    /// Both Hangul engines keep the picture's position when changing its size in millimetres.
+    fn picture_size(&mut self, args: &Value) -> Result<(), String> {
+        let (node_id, _, _) = self.flow_picture(text(args, "image_id")).ok_or("크기를 바꿀 그림을 고르세요")?;
+        let (Some(width), Some(height)) = (number(args, "width"), number(args, "height")) else {
+            return Err("그림의 너비와 높이를 적으세요".into());
+        };
+        self.kind_change(vec![Operation::SetGeometry { node_id, bounds: designllm_contracts::Rect { x: 0, y: 0, width: mm(width), height: mm(height) } }])
+    }
+
+    pub(super) fn table_insert_page(&self) -> Option<&designllm_contracts::Page> {
+        let (active, artifact, context) = (self.active.as_ref()?, self.artifact.as_ref()?, self.context.as_ref()?);
+        if active.kind != artifact.kind || active.id != artifact.id || artifact.id != context.artifact_id
+            || active.revision != artifact.revision || artifact.revision != context.revision
+            || context.visible_page != self.view_ref().page_index {
+            return None;
+        }
+        let index = context.visible_page as usize;
+        match (&artifact.body, active.kind) {
+            (ArtifactBody::Canvas(doc), ArtifactKind::Canvas) => doc.pages.get(index),
+            (ArtifactBody::Slides(doc), ArtifactKind::Slides) => doc.pages.get(index),
+            _ => None,
+        }
+    }
+
     pub(super) fn canvas_table_context_current(&self) -> bool {
-        let (Some(active), Some(artifact), Some(context)) = (&self.active, &self.artifact, &self.context) else { return false };
-        let ArtifactBody::Canvas(document) = &artifact.body else { return false };
-        active.kind == ArtifactKind::Canvas
-            && artifact.kind == ArtifactKind::Canvas
-            && active.id == artifact.id
-            && artifact.id == context.artifact_id
-            && active.revision == artifact.revision
-            && artifact.revision == context.revision
-            && context.visible_page == self.view_ref().page_index
-            && document.pages.get(context.visible_page as usize).is_some()
+        self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Canvas) && self.table_insert_page().is_some()
     }
 
     fn ensure_canvas_table_context_current(&self) -> Result<(), String> {
@@ -1932,14 +2096,6 @@ impl DesktopApp {
         } else {
             Err("작업물 상태가 바뀌었습니다. 다시 불러온 뒤 시도하세요".into())
         }
-    }
-
-    fn ensure_canvas_table_write_supported(&self) -> Result<(), String> {
-        self.ensure_canvas_table_context_current()?;
-        if !self.feature_write_supported(Feature::Tables) {
-            return Err("현재 작업물은 표를 추가할 수 없습니다".into());
-        }
-        Ok(())
     }
 
     pub(super) fn ensure_canvas_table_edit_supported(&self) -> Result<(), String> {
@@ -1951,7 +2107,10 @@ impl DesktopApp {
     }
 
     fn add_canvas_table(&mut self, args: &Value) -> Result<(), String> {
-        self.ensure_canvas_table_write_supported()?;
+        self.table_insert_page().ok_or("작업물 상태가 바뀌었습니다. 다시 불러온 뒤 시도하세요")?;
+        if !self.feature_write_supported(Feature::Tables) {
+            return Err("현재 작업물은 표를 추가할 수 없습니다".into());
+        }
         let rows = table_index(args, "rows", CANVAS_TABLE_DEFAULT_ROWS, MAX_CANVAS_TABLE_CELLS)?;
         let columns = table_index(args, "columns", 2, designllm_contracts::MAX_GRID_COLUMNS as usize)?;
         if rows == 0 || columns == 0 || rows.checked_mul(columns).is_none_or(|count| count > MAX_CANVAS_TABLE_CELLS) {
@@ -1960,13 +2119,9 @@ impl DesktopApp {
         // A table with `at` is centred on it, on that page, which becomes the current one (68g toolbox); without it, the top
         // centre of the current page.
         let at = self.take_add_at(args)?;
-        let (page_id, page_size) = {
-            let Some(ArtifactBody::Canvas(document)) = self.artifact.as_ref().map(|artifact| &artifact.body) else {
-                return Err("캔버스 작업물이 열려 있지 않습니다".into());
-            };
-            let page = document.pages.get(self.view_ref().page_index as usize).ok_or("표를 넣을 페이지를 고르세요")?;
-            (page.id.clone(), page.size)
-        };
+        let page = self.table_insert_page().ok_or("표를 넣을 페이지를 고르세요")?;
+        let (page_id, page_size) = (page.id.clone(), page.size);
+        let slides = self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Slides);
         let (width, height) = canvas_table_size(page_size, rows);
         let bounds = match at {
             Some(at) => Rect { x: at.center.0 - width / 2, y: at.center.1 - height / 2, width, height },
@@ -1978,24 +2133,34 @@ impl DesktopApp {
             },
         };
         let (expected_selection, expected_page, expected_selection_generation) = self.selection_commit_guard()?;
-        let table_id = new_id();
+        // PowerPoint also uses this ID as the visible object name.
+        let table_id = if slides { format!("{} {:.8}", crate::i18n::tr("표"), new_id()) } else { new_id() };
         let mut table_rows = Vec::with_capacity(rows);
         let mut children = Vec::with_capacity(rows * columns);
         for row_index in 0..rows {
             let row_id = new_id();
             let mut cell_ids = Vec::with_capacity(columns);
-            for _ in 0..columns {
+            for column in 0..columns {
                 let id = new_id();
                 let header = row_index == 0;
-                let style = Style {
-                    font_size: 14 * EMU_PER_PT,
-                    fill: if header { "#F3F4F6" } else { "#FFFFFF" }.into(),
-                    stroke: "#CBD5E1".into(),
-                    stroke_width: designllm_contracts::EMU_PER_CSS_PX,
-                    bold: header,
-                    ..Style::default()
+                // Let the native PowerPoint table style supply header contrast, banding and rules.
+                let style = if slides {
+                    Style { font_size: 18 * EMU_PER_PT, ..Style::default() }
+                } else {
+                    Style {
+                        font_size: 14 * EMU_PER_PT,
+                        fill: if header { "#F3F4F6" } else { "#FFFFFF" }.into(),
+                        stroke: "#CBD5E1".into(),
+                        stroke_width: designllm_contracts::EMU_PER_CSS_PX,
+                        bold: header,
+                        ..Style::default()
+                    }
                 };
-                children.push(canvas_table_cell(id.clone(), style));
+                let mut cell = canvas_table_cell(id.clone(), style);
+                if slides && header {
+                    cell.text = format!("{}{}", crate::i18n::tr("열 "), column + 1);
+                }
+                children.push(cell);
                 cell_ids.push(id);
             }
             table_rows.push(CanvasTableRow { id: row_id, cell_ids });
@@ -2006,10 +2171,19 @@ impl DesktopApp {
             children,
             layout: Some(LayoutSpec { mode: "grid".into(), height_mode: "hug".into(), grid_columns: Some(columns as u32), gap: 0, row_gap: Some(0), ..LayoutSpec::default() }),
             interactions: vec![], variants: Default::default(),
-            ext: NodeExt { name: Some("표".into()), table: Some(CanvasTable { rows: table_rows, header_row_id, column_widths: None, cell_spans: Default::default() }), ..NodeExt::default() },
+            ext: NodeExt { name: (!slides).then(|| "표".into()), table: Some(CanvasTable { rows: table_rows, header_row_id, column_widths: None, cell_spans: Default::default() }), ..NodeExt::default() },
         };
         let operations = vec![Operation::AddNode { page_id, parent_id: None, node }];
         let allowed_intents = intents_of(&operations);
+        if slides {
+            let action = if self.user_chooses_selection() {
+                PendingAction::ApplySlideTable { expected_page, expected_selection_generation }
+            } else {
+                PendingAction::Apply
+            };
+            self.apply_operations_for(operations, allowed_intents, action);
+            return Ok(());
+        }
         self.enqueue_selecting_commit(
             operations,
             allowed_intents,

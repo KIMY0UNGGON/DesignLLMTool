@@ -6,8 +6,7 @@
 //! workbook is never read.
 //!
 //! Supported: clustered and stacked bar and column charts (`c:barDir` `col` or `bar`), line charts with standard grouping,
-//! and pie and doughnut charts. Any other chart (scatter, area, bubble, radar, 3D, stock, combined, percent-stacked, log axis)
-//! is not parsed: [`parse`] returns `None`.
+//! area, scatter, pie and doughnut charts, and column/line/area combinations with one or two axis pairs.
 //! Colours resolve through the theme's colour scheme with `lumMod`, `lumOff`, `tint` and `shade` (the shared DrawingML rule,
 //! `contracts::color::apply_drawingml_transforms`). Text sizes and colours come from the
 //! `txPr` of each element (title, axes, legend, data labels). Data labels show the value for clustered and stacked bars, lines
@@ -17,6 +16,7 @@
 
 use std::collections::BTreeMap;
 
+pub mod workbook;
 pub mod write;
 pub use write::{ChartCache, SeriesCache};
 
@@ -168,6 +168,8 @@ pub struct CategoryAxis {
 /// A chart read from its part: the kind, the categories, the series, and the layout options.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chart {
+    /// Plot groups bound to the other axis pair. They share the frame, title, legend and plot rectangle.
+    pub secondary: Option<Box<Chart>>,
     pub kind: Kind,
     pub categories: Vec<String>,
     pub series: Vec<Series>,
@@ -217,6 +219,10 @@ struct RawSeries<'a, 'i> {
 /// The spec of a chart the workbook edits (X5-F): its type, its sheet ranges, titles, legend and data labels. A combined chart
 /// gives its other series their own type (X10). None when a series has no sheet range (literal values).
 pub fn spec_of(chart: &Chart) -> Option<WorkbookChartSpec> {
+    // WorkbookChartSpec cannot express two axis pairs. Rewriting it would silently collapse the scales.
+    if chart.secondary.is_some() {
+        return None;
+    }
     let chart_type = match chart.kind {
         Kind::Bar { horizontal: false, stacked: false } => WorkbookChartType::ColumnClustered,
         Kind::Bar { horizontal: false, stacked: true } => WorkbookChartType::ColumnStacked,
@@ -279,16 +285,20 @@ pub fn parse(chart_xml: &[u8], theme_xml: Option<&[u8]>) -> Option<Chart> {
     if !is_ns(space, NS_C, "chartSpace") {
         return None;
     }
+    parse_layer(space, theme_xml, false)
+}
+
+fn parse_layer(space: Node<'_, '_>, theme_xml: Option<&[u8]>, other: bool) -> Option<Chart> {
     let scheme = Scheme::parse(theme_xml);
     let chart_node = kid(space, NS_C, "chart")?;
     let plot = kid(chart_node, NS_C, "plotArea")?;
     let mut groups: Vec<(Node<'_, '_>, Drawn)> = Vec::new();
-    let mut cat_axis = None;
+    let mut cat_axes = Vec::new();
     let mut val_axes: Vec<Node<'_, '_>> = Vec::new();
     for child in elements(plot) {
         match child.tag_name().name() {
             "layout" | "spPr" | "extLst" => {}
-            "catAx" if cat_axis.is_none() => cat_axis = Some(child),
+            "catAx" | "dateAx" => cat_axes.push(child),
             "valAx" => val_axes.push(child),
             "barChart" => groups.push((child, Drawn::Bar)),
             "lineChart" => groups.push((child, Drawn::Line)),
@@ -298,7 +308,25 @@ pub fn parse(chart_xml: &[u8], theme_xml: Option<&[u8]>) -> Option<Chart> {
             _ => return None,
         }
     }
-    // A second group of one kind would need a secondary axis, which this module does not draw.
+    let dual = val_axes.len() == 2 && !groups.iter().any(|(_, kind)| matches!(kind, Drawn::Pie | Drawn::Scatter));
+    let mut cat_axis = cat_axes.first().copied();
+    let mut secondary = None;
+    if dual {
+        // Excel can put the secondary value axis before its category axis. Bind by id, never by XML order.
+        let right = val_axes.iter().position(|a| matches!(val(kid(*a, NS_C, "axPos")), Some("r" | "t"))).unwrap_or(1);
+        let axis = val_axes[if other { right } else { 1 - right }];
+        let id = val(kid(axis, NS_C, "axId"))?;
+        groups.retain(|(g, _)| kids(*g, NS_C, "axId").iter().any(|n| val(Some(*n)) == Some(id)));
+        val_axes = vec![axis];
+        let cross = val(kid(axis, NS_C, "crossAx"));
+        cat_axis = cat_axes.into_iter().find(|a| {
+            cross.is_some() && val(kid(*a, NS_C, "axId")) == cross || val(kid(*a, NS_C, "crossAx")) == Some(id)
+        });
+        if !other {
+            secondary = Some(Box::new(parse_layer(space, theme_xml, true)?));
+        }
+    }
+    // Repeated groups on a single axis pair are ambiguous.
     for (i, (_, drawn)) in groups.iter().enumerate() {
         if groups[..i].iter().any(|(_, earlier)| earlier == drawn) {
             return None;
@@ -379,7 +407,7 @@ pub fn parse(chart_xml: &[u8], theme_xml: Option<&[u8]>) -> Option<Chart> {
     };
     let category_axis = match cat_axis {
         Some(axis) => category_axis_of(axis, &scheme),
-        None => CategoryAxis { reversed: false, deleted: pie_like || scatter, line: None, title: None, title_style: None, title_rotation: None },
+        None => CategoryAxis { reversed: false, deleted: pie_like || scatter || other, line: None, title: None, title_style: None, title_rotation: None },
     };
     let axis_text = text_style(
         axis_text_node.or_else(|| cat_axis.and_then(|a| kid(a, NS_C, "txPr"))),
@@ -410,9 +438,6 @@ pub fn parse(chart_xml: &[u8], theme_xml: Option<&[u8]>) -> Option<Chart> {
         }
     }
     sers.sort_by_key(|(ser, _, _)| int_of(kid(*ser, NS_C, "order"), 0));
-    if pie_like {
-        sers.truncate(1);
-    }
     let vary = flag(kid(first, NS_C, "varyColors"), pie_like);
     let vary = vary && (pie_like || sers.len() == 1);
     let doughnut = matches!(kind, Kind::Doughnut { .. });
@@ -555,6 +580,7 @@ pub fn parse(chart_xml: &[u8], theme_xml: Option<&[u8]>) -> Option<Chart> {
     let gap_width = int_of(kid(anchor, NS_C, "gapWidth"), 150).clamp(0, 500);
     let overlap = int_of(kid(anchor, NS_C, "overlap"), if stacked { 100 } else { 0 }).clamp(-100, 100);
     Some(Chart {
+        secondary,
         kind,
         categories,
         series,
@@ -1245,7 +1271,10 @@ fn paint_parts(chart: &Chart, bounds: Rect, node_id: &Id, renderer: &dyn RenderP
         area = legend(&mut painter, chart, position, style, area)?;
     }
     if axis_titles {
-        area = draw_axis_titles(&mut painter, chart, area)?;
+        area = draw_axis_titles(&mut painter, chart, area, false)?;
+        if let Some(second) = &chart.secondary {
+            area = draw_axis_titles(&mut painter, second, area, true)?;
+        }
     }
     match chart.kind {
         Kind::Pie | Kind::Doughnut { .. } => pie(&mut painter, chart, area)?,
@@ -1270,7 +1299,7 @@ fn title_draw<'c>(text: Option<&'c String>, style: Option<&TextStyle>, rotation:
 
 /// The axis titles of a chart with axes (X10): the title of the horizontal axis below the plot, the title of the vertical axis at
 /// its left, as Excel places them. Returns the area left for the plot and its labels.
-fn draw_axis_titles(painter: &mut Painter<'_>, chart: &Chart, mut area: Rect) -> DltResult<Rect> {
+fn draw_axis_titles(painter: &mut Painter<'_>, chart: &Chart, mut area: Rect, other: bool) -> DltResult<Rect> {
     let category = &chart.category_axis;
     let value = &chart.value_axis;
     let (bottom, left) = match chart.kind {
@@ -1294,8 +1323,10 @@ fn draw_axis_titles(painter: &mut Painter<'_>, chart: &Chart, mut area: Rect) ->
     if let Some(title) = bottom {
         let measure = painter.measure(title.text, &title.style)?;
         let height = measure.ascent + measure.descent;
-        painter.text(title.text, &title.style, area.x + area.width / 2, area.y + area.height - measure.descent, Anchor::Centre)?;
-        area = Rect { height: (area.height - height - AXIS_GAP).max(0), ..area };
+        let baseline = if other { area.y + measure.ascent } else { area.y + area.height - measure.descent };
+        painter.text(title.text, &title.style, area.x + area.width / 2, baseline, Anchor::Centre)?;
+        if other { area.y += height + AXIS_GAP; }
+        area.height = (area.height - height - AXIS_GAP).max(0);
     }
     if let Some(title) = left {
         let measure = painter.measure(title.text, &title.style)?;
@@ -1306,22 +1337,22 @@ fn draw_axis_titles(painter: &mut Painter<'_>, chart: &Chart, mut area: Rect) ->
             Some(rot) if rot > 0 => 90_000,
             _ => -90_000,
         };
+        let width = if turn == 0 { measure.width } else { height };
+        let x = if other { area.x + area.width - width } else { area.x };
         if turn == 0 {
-            painter.text(title.text, &title.style, area.x, middle + (measure.ascent - measure.descent) / 2, Anchor::Left)?;
-            let used = measure.width + AXIS_GAP;
-            area = Rect { x: area.x + used, width: (area.width - used).max(0), ..area };
+            painter.text(title.text, &title.style, x, middle + (measure.ascent - measure.descent) / 2, Anchor::Left)?;
         } else {
             // The line is laid out centred on the point the turned title is centred on, then turned about that centre.
-            let centre_x = area.x + height / 2;
+            let centre_x = x + height / 2;
             painter.text(title.text, &title.style, centre_x, middle - height / 2 + measure.ascent, Anchor::Centre)?;
             let id = format!("{}-axis-title-{}", painter.node, painter.turns.len());
             if let Some(Primitive::Text { node_id, bounds, .. }) = painter.out.last_mut() {
                 *node_id = id.clone();
                 painter.turns.push(NodeTransform { node_id: id, bounds: *bounds, rotation_millidegrees: turn, flip_h: false, flip_v: false });
             }
-            let used = height + AXIS_GAP;
-            area = Rect { x: area.x + used, width: (area.width - used).max(0), ..area };
         }
+        if !other { area.x += width + AXIS_GAP; }
+        area.width = (area.width - width - AXIS_GAP).max(0);
     }
     Ok(area)
 }
@@ -1487,6 +1518,7 @@ fn legend_entries(chart: &Chart) -> Vec<(String, String, Option<i64>)> {
         _ => chart
             .series
             .iter()
+            .chain(chart.secondary.iter().flat_map(|c| &c.series))
             .map(|s| match (&s.line, s.drawn) {
                 (line, Drawn::Line | Drawn::Scatter) => match line {
                     Some((colour, width)) => (s.name.clone(), colour.clone(), Some(*width)),
@@ -1641,7 +1673,19 @@ fn tick_room(painter: &Painter<'_>, chart: &Chart, format: &str, (lo, hi): (f64,
     }
 }
 
-fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<()> {
+struct CartesianAxes {
+    scale: Scale,
+    tick_values: Vec<f64>,
+    tick_labels: Vec<String>,
+    tick_metrics: Vec<Measure>,
+    category_metrics: Vec<Measure>,
+    left: i64,
+    bottom: i64,
+    top: i64,
+    right: i64,
+}
+
+fn measure_axes(painter: &Painter<'_>, chart: &Chart, area: Rect) -> DltResult<CartesianAxes> {
     let count = chart.categories.len();
     let horizontal = matches!(chart.kind, Kind::Bar { horizontal: true, .. });
     let (lo, hi) = extent(chart);
@@ -1663,17 +1707,45 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
     let category_shown = !chart.category_axis.deleted;
     let widest_tick = tick_metrics.iter().map(|m| m.width).max().unwrap_or(0);
     let widest_category = category_metrics.iter().map(|m| m.width).max().unwrap_or(0);
-    let plot = if horizontal {
-        let left = if category_shown { widest_category + AXIS_GAP } else { 0 };
-        let bottom = if value_shown { line_height + AXIS_GAP } else { 0 };
-        let right = if value_shown { tick_metrics.last().map_or(0, |m| m.width / 2) } else { 0 };
-        Rect { x: area.x + left, y: area.y, width: (area.width - left - right).max(1), height: (area.height - bottom).max(1) }
+    let (left, bottom, top, right) = if horizontal {
+        (if category_shown { widest_category + AXIS_GAP } else { 0 },
+         if value_shown { line_height + AXIS_GAP } else { 0 }, 0,
+         if value_shown { tick_metrics.last().map_or(0, |m| m.width / 2) } else { 0 })
     } else {
-        let left = if value_shown { widest_tick + AXIS_GAP } else { 0 };
-        let bottom = if category_shown { line_height + AXIS_GAP } else { 0 };
-        let top = if value_shown { line_height / 2 } else { 0 };
-        Rect { x: area.x + left, y: area.y + top, width: (area.width - left).max(1), height: (area.height - bottom - top).max(1) }
+        (if value_shown { widest_tick + AXIS_GAP } else { 0 },
+         if category_shown { line_height + AXIS_GAP } else { 0 },
+         if value_shown { line_height / 2 } else { 0 }, 0)
     };
+    Ok(CartesianAxes { scale, tick_values, tick_labels, tick_metrics, category_metrics, left, bottom, top, right })
+}
+
+fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<()> {
+    let first = measure_axes(painter, chart, area)?;
+    let second = chart.secondary.as_deref().map(|c| measure_axes(painter, c, area)).transpose()?;
+    let top = first.top + second.as_ref().map_or(0, |a| a.bottom);
+    let right = first.right + second.as_ref().map_or(0, |a| a.left);
+    let plot = Rect {
+        x: area.x + first.left, y: area.y + top,
+        width: (area.width - first.left - right).max(1),
+        height: (area.height - first.bottom - top).max(1),
+    };
+    draw_layer(painter, chart, plot, first, false)?;
+    if let (Some(chart), Some(axes)) = (&chart.secondary, second) {
+        draw_layer(painter, chart, plot, axes, true)?;
+    }
+    Ok(())
+}
+
+fn draw_layer(painter: &mut Painter<'_>, chart: &Chart, plot: Rect, axes: CartesianAxes, other: bool) -> DltResult<()> {
+    let CartesianAxes { scale, tick_values, tick_labels, tick_metrics, category_metrics, .. } = axes;
+    let horizontal = matches!(chart.kind, Kind::Bar { horizontal: true, .. });
+    let value_shown = !chart.value_axis.deleted;
+    let category_shown = !chart.category_axis.deleted;
+    let edge_x = if other { plot.x + plot.width } else { plot.x };
+    let edge_y = if other { plot.y } else { plot.y + plot.height };
+    let side = if other { Anchor::Left } else { Anchor::Right };
+    let label_x = edge_x + if other { AXIS_GAP } else { -AXIS_GAP };
+    let label_y = |m: Measure| edge_y + if other { -AXIS_GAP - m.descent } else { AXIS_GAP + m.ascent };
     let geometry = Geometry {
         plot,
         horizontal,
@@ -1682,7 +1754,7 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
         reversed_value: chart.value_axis.reversed,
         reversed_category: chart.category_axis.reversed,
         mid_category: chart.mid_category,
-        count,
+        count: chart.categories.len(),
     };
 
     if let Some((colour, width)) = &chart.value_axis.gridlines {
@@ -1695,9 +1767,9 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
             }
         }
     }
-    if let Some((colour, width)) = &chart.category_axis.line {
+    if let Some((colour, width)) = chart.category_axis.line.as_ref().filter(|_| category_shown) {
         let (low, high) = geometry.value_range();
-        let zero = geometry.value_at(0.0).clamp(low, high);
+        let zero = if other { if horizontal { edge_x } else { edge_y } } else { geometry.value_at(0.0).clamp(low, high) };
         if horizontal {
             painter.line(Point { x: zero, y: plot.y }, Point { x: zero, y: plot.y + plot.height }, colour, *width);
         } else {
@@ -1707,9 +1779,9 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
     // The value axis line (X10), where the category axis starts: the left edge of columns, the bottom edge of bars.
     if let Some((colour, width)) = chart.value_axis.line.as_ref().filter(|_| value_shown) {
         if horizontal {
-            painter.line(Point { x: plot.x, y: plot.y + plot.height }, Point { x: plot.x + plot.width, y: plot.y + plot.height }, colour, *width);
+            painter.line(Point { x: plot.x, y: edge_y }, Point { x: plot.x + plot.width, y: edge_y }, colour, *width);
         } else {
-            painter.line(Point { x: plot.x, y: plot.y }, Point { x: plot.x, y: plot.y + plot.height }, colour, *width);
+            painter.line(Point { x: edge_x, y: plot.y }, Point { x: edge_x, y: plot.y + plot.height }, colour, *width);
         }
     }
 
@@ -1731,10 +1803,10 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
             let metric = tick_metrics[index];
             if horizontal {
                 let x = geometry.value_at(*value);
-                painter.text(label, &chart.axis_text, x, plot.y + plot.height + AXIS_GAP + metric.ascent, Anchor::Centre)?;
+                painter.text(label, &chart.axis_text, x, label_y(metric), Anchor::Centre)?;
             } else {
                 let y = geometry.value_at(*value);
-                painter.text(label, &chart.axis_text, plot.x - AXIS_GAP, y + (metric.ascent - metric.descent) / 2, Anchor::Right)?;
+                painter.text(label, &chart.axis_text, label_x, y + (metric.ascent - metric.descent) / 2, side)?;
             }
         }
     }
@@ -1743,9 +1815,9 @@ fn cartesian(painter: &mut Painter<'_>, chart: &Chart, area: Rect) -> DltResult<
             let metric = category_metrics[index];
             let centre = geometry.category_centre(index);
             if horizontal {
-                painter.text(name, &chart.axis_text, plot.x - AXIS_GAP, centre + (metric.ascent - metric.descent) / 2, Anchor::Right)?;
+                painter.text(name, &chart.axis_text, label_x, centre + (metric.ascent - metric.descent) / 2, side)?;
             } else {
-                painter.text(name, &chart.axis_text, centre, plot.y + plot.height + AXIS_GAP + metric.ascent, Anchor::Centre)?;
+                painter.text(name, &chart.axis_text, centre, label_y(metric), Anchor::Centre)?;
             }
         }
     }
@@ -2288,7 +2360,9 @@ mod tests {
         );
         let chart = parse(space(&pie).as_bytes(), None).expect("a pie chart is drawn");
         assert_eq!(chart.kind, Kind::Pie);
-        assert_eq!(chart.series.len(), 1, "a pie shows its first series only");
+        // Every series is read (Excel keeps them); the pie draws the first only (`pie`, `chart.series.first()`).
+        assert_eq!(chart.series.len(), 2, "every series of a pie is read");
+        assert_eq!(chart.series[1].name, "Ignored");
         assert_eq!(chart.categories, ["Apples", "Pears", "Plums"]);
         assert_eq!(chart.series[0].values, vec![Some(50.0), Some(30.0), Some(20.0)]);
         assert_eq!(chart.first_slice_angle, 90);
@@ -2477,7 +2551,7 @@ mod kind_tests {
     }
 
     #[test]
-    fn two_groups_of_one_kind_need_a_secondary_axis_and_are_not_drawn() {
+    fn repeated_groups_on_the_same_axis_pair_are_rejected() {
         let bars = format!(
             r#"<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>{}<c:axId val="1"/><c:axId val="2"/></c:barChart>"#,
             ser(0, &[Some("1")], "Sheet1!$B$2")

@@ -263,6 +263,67 @@ fn remove_slide(out: &mut Package, ct: &mut ContentTypes, pres_rels: &mut Vec<Re
     Ok(())
 }
 
+const REL_VIDEO: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
+const REL_AUDIO: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/audio";
+const REL_MEDIA: &str = "http://schemas.microsoft.com/office/2007/relationships/media";
+
+/// Relationship types whose target a copy of a slide gets its own copy of. Pictures and media stay shared.
+pub(crate) fn is_owned_rel_type(rel_type: &str) -> bool {
+    !(rel_type == ns::REL_IMAGE
+        || ns::is_managed_rel_type(rel_type)
+        || rel_type == REL_VIDEO
+        || rel_type == REL_AUDIO
+        || rel_type == REL_MEDIA)
+}
+
+/// Copies `part` under a free name, with its content type and relationships, and recursively the owned parts those
+/// relationships point at. `copies` maps each original part to its copy, so two relationships that point at one part
+/// get one copy between them.
+fn clone_owned_part(
+    out: &mut Package,
+    ct: &mut ContentTypes,
+    base: &Package,
+    part: &str,
+    copies: &mut BTreeMap<String, String>,
+) -> DltResult<String> {
+    if let Some(copy) = copies.get(part) {
+        return Ok(copy.clone());
+    }
+    let copy = free_copy_name(out, base, part);
+    copies.insert(part.to_string(), copy.clone());
+    out.set_part(&copy, base.part(part)?.to_vec())?;
+    if let Some(content_type) = ct.content_type_for(part).map(str::to_string) {
+        ct.set_override(&copy, &content_type);
+    }
+    let part_rels = opc::rels_part_for(part);
+    if base.has_part(&part_rels) {
+        let mut rels = opc::parse_rels(base.part(&part_rels)?)?;
+        for rel in rels.iter_mut() {
+            if rel.external || !is_owned_rel_type(&rel.rel_type) {
+                continue;
+            }
+            let target = opc::resolve_target(part, &rel.target)?;
+            let child = clone_owned_part(out, ct, base, &target, copies)?;
+            rel.target = relative(&copy, &child);
+        }
+        out.set_part(&opc::rels_part_for(&copy), opc::rels_to_xml(&rels))?;
+    }
+    Ok(copy)
+}
+
+/// A new part name beside `part` that neither package has: `ppt/comments/comment1.xml` gives `ppt/comments/comment2.xml`.
+fn free_copy_name(out: &Package, base: &Package, part: &str) -> String {
+    let (stem, extension) = match part.rfind('.') {
+        Some(dot) => (&part[..dot], &part[dot..]),
+        None => (part, ""),
+    };
+    let stem = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    (1..)
+        .map(|n| format!("{stem}{n}{extension}"))
+        .find(|name| !out.has_part(name) && !base.has_part(name))
+        .expect("an unbounded count finds a free name")
+}
+
 /// Refuses removing a slide that something kept still points at: a custom show of the presentation (`p:custShowLst`)
 /// or a relationship of another part, such as a hyperlink jump from another slide. Both are preserved as they are, so
 /// the removal would leave them dangling and the package check would refuse every later save. Run on the written
@@ -413,6 +474,21 @@ fn write_page(
         Some(s) => s.relationships.clone(),
         None => Vec::new(),
     };
+    // A copy owns the parts its original points at (comments, tags, charts, diagrams, and the rest), and the parts those
+    // point at in turn (a chart's embedded workbook and style parts). A part that two parts share makes PowerPoint refuse
+    // the file or lets an edit of one copy change the other (bugs/slides-duplicate-shared-comments.md), so each copy gets
+    // its own part. Pictures and media stay shared: they are content that several slides may point at.
+    if let Some(original) = source.filter(|_| fresh) {
+        let mut copies = BTreeMap::new();
+        for rel in rels.iter_mut() {
+            if rel.external || !is_owned_rel_type(&rel.rel_type) {
+                continue;
+            }
+            let part = opc::resolve_target(&original.map.part, &rel.target)?;
+            let copy = clone_owned_part(out, ct, input.base, &part, &mut copies)?;
+            rel.target = relative(&map.part, &copy);
+        }
+    }
     match (source, layout) {
         (None, Some(layout)) => rels.push(Relationship {
             id: "rId1".into(),
@@ -665,12 +741,28 @@ fn diff_shape(
     let parsed = Parsed::new(xml)?;
     let mut splices = Vec::new();
     if node.bounds != source.node.bounds {
-        let off = source.spans.off.clone().ok_or_else(|| malformed("shape has no offset element"))?;
-        let ext = source.spans.ext.clone().ok_or_else(|| malformed("shape has no extent element"))?;
-        splices.push(pxml::set_attribute(xml, &off, "x", &node.bounds.x.to_string())?);
-        splices.push(pxml::set_attribute(xml, &off, "y", &node.bounds.y.to_string())?);
-        splices.push(pxml::set_attribute(xml, &ext, "cx", &node.bounds.width.to_string())?);
-        splices.push(pxml::set_attribute(xml, &ext, "cy", &node.bounds.height.to_string())?);
+        match (source.spans.off.clone(), source.spans.ext.clone()) {
+            (Some(off), Some(ext)) => {
+                splices.push(pxml::set_attribute(xml, &off, "x", &node.bounds.x.to_string())?);
+                splices.push(pxml::set_attribute(xml, &off, "y", &node.bounds.y.to_string())?);
+                splices.push(pxml::set_attribute(xml, &ext, "cx", &node.bounds.width.to_string())?);
+                splices.push(pxml::set_attribute(xml, &ext, "cy", &node.bounds.height.to_string())?);
+            }
+            // A placeholder that inherits its position from the layout gets an xfrm of its own.
+            _ => {
+                let sp_pr = source.spans.sp_pr.clone().ok_or_else(|| malformed("shape has no spPr"))?;
+                splices.push(own_xfrm_splice(xml, &sp_pr, &xfrm_xml(&node.bounds, false, false, None))?);
+            }
+        }
+    }
+    // A placeholder's kind, index and size follow the layout it is on (`layout_plan`). A mapping without an index
+    // predates the element and is left as the source has it.
+    let placeholder_changed = node_map.placeholder != source.map.placeholder
+        || (node_map.placeholder_idx.is_some()
+            && (node_map.placeholder_idx != source.map.placeholder_idx || node_map.placeholder_sz != source.map.placeholder_sz));
+    if placeholder_changed {
+        let ph = source.spans.ph.clone().ok_or_else(|| malformed("placeholder has no ph element"))?;
+        splices.push(pxml::replace_element(&ph, &ph_element_xml(node_map)));
     }
     if node_map.rotation != source.map.rotation || node_map.flip_h != source.map.flip_h || node_map.flip_v != source.map.flip_v {
         let xfrm = source.spans.xfrm.clone().ok_or_else(|| malformed("shape has no xfrm element"))?;
@@ -723,7 +815,38 @@ fn diff_shape(
             }
         }
     }
-    if node.style.vertical_align != source.node.style.vertical_align {
+    let mut anchor_changed = node.style.vertical_align != source.node.style.vertical_align;
+    let fit = &node_map.body;
+    if fit.shrink_fit && (fit.font_scale, fit.line_reduction) != (source.map.body.font_scale, source.map.body.line_reduction) {
+        let tx = source.spans.tx_body.as_ref().ok_or_else(|| malformed("missing text body for autofit"))?;
+        let body = child(parsed.at(tx.start)?, NS_A, "bodyPr").ok_or_else(|| malformed("missing bodyPr for autofit"))?;
+        let scale = (fit.font_scale != 100_000).then(|| fit.font_scale.to_string());
+        let reduction = (fit.line_reduction != 0).then(|| fit.line_reduction.to_string());
+        let attrs = [("fontScale", scale), ("lnSpcReduction", reduction)];
+        if let Some(auto) = child(body, NS_A, "normAutofit") {
+            for (name, value) in attrs {
+                splices.extend(flag_attribute_splices(xml, &parsed.span(auto), name, value.as_deref())?);
+            }
+        } else {
+            let mut fragment = String::from("<a:normAutofit");
+            for (name, value) in attrs {
+                if let Some(value) = value {
+                    fragment.push_str(&format!(" {name}=\"{value}\""));
+                }
+            }
+            fragment.push_str("/>");
+            let mut insert = child_splice(&parsed, &body, "normAutofit", &fragment, &["scene3d", "sp3d", "flatTx", "extLst"])?;
+            // Expanding <bodyPr/> replaces the whole element, including any alignment change.
+            if anchor_changed && !insert.range.is_empty() {
+                let bytes = &insert.replacement;
+                let set = pxml::set_attribute(bytes, &(0..bytes.len()), "anchor", anchor_value(&node.style))?;
+                insert.replacement = pxml::apply(bytes, vec![set])?;
+                anchor_changed = false;
+            }
+            splices.push(insert);
+        }
+    }
+    if anchor_changed {
         splices.extend(anchor_splices(&parsed, source, &node.style)?);
     }
     if node.style.shadows != source.node.style.shadows {
@@ -850,12 +973,15 @@ fn anchor_splices(parsed: &Parsed<'_>, source: &ReadShape, style: &Style) -> Dlt
     let tx_node = parsed.at(tx.start)?;
     let body = child(tx_node, NS_A, "bodyPr")
         .ok_or_else(|| DltError::unsupported("this text body has no bodyPr to hold a vertical alignment"))?;
-    let value = match style.vertical_align {
+    Ok(vec![pxml::set_attribute(parsed.xml(), &parsed.span(body), "anchor", anchor_value(style))?])
+}
+
+fn anchor_value(style: &Style) -> &'static str {
+    match style.vertical_align {
         Some(VerticalAlign::Middle) => "ctr",
         Some(VerticalAlign::Bottom) => "b",
         Some(VerticalAlign::Top) | None => "t",
-    };
-    Ok(vec![pxml::set_attribute(parsed.xml(), &parsed.span(body), "anchor", value)?])
+    }
 }
 
 /// The fill element of an outline: `noFill` for no stroke, otherwise a solid fill of the colour.
@@ -887,13 +1013,12 @@ fn line_end_splices(
     let existing = elements(ln)
         .into_iter()
         .find(|child| child.tag_name().namespace() == Some(NS_A) && child.tag_name().name() == element_name);
-    let type_name = |value: LineEnd| match value { LineEnd::Open => "open", LineEnd::Filled => "triangle" };
     match new_value {
         Some(value) => {
             if let Some(marker) = existing {
-                Ok(vec![pxml::set_attribute(parsed.xml(), &parsed.span(marker), "type", type_name(value))?])
+                Ok(vec![pxml::set_attribute(parsed.xml(), &parsed.span(marker), "type", crate::v12::line_end_type(value))?])
             } else {
-                let fragment = format!("<a:{element_name} type=\"{}\"/>", type_name(value));
+                let fragment = format!("<a:{element_name} type=\"{}\"/>", crate::v12::line_end_type(value));
                 match pxml::content_range(parsed.xml(), line)? {
                     Some(content) => {
                         let ext = child(ln, NS_A, "extLst").map(|node| parsed.span(node).start);
@@ -922,7 +1047,20 @@ fn shape_text_splices(
     target_rich: &RichText,
 ) -> DltResult<Vec<Splice>> {
     match &source.spans.tx_body {
-        Some(_) => text_body_splices(xml, decls, &source.spans, source_rich, target_rich),
+        Some(_) => {
+            let mut edits = text_body_splices(xml, decls, &source.spans, source_rich, target_rich)?;
+            if source.map.body.shape_fit && source.map.body.end_font_size.is_none()
+                && target_rich.paragraphs.len() == 1 && target_rich.paragraphs[0].units.is_empty()
+            {
+                if let Some(edit) = edits.first_mut() {
+                    let mark = generated_rpr(&source.node.style)?.replace("a:rPr", "a:endParaRPr");
+                    let len = edit.replacement.len();
+                    let put = pxml::insert_child(&edit.replacement, &(0..len), None, &mark)?;
+                    edit.replacement = pxml::apply(&edit.replacement, vec![put])?;
+                }
+            }
+            Ok(edits)
+        }
         None => {
             if target_rich.paragraphs.is_empty() {
                 return Ok(vec![]);
@@ -967,7 +1105,12 @@ fn text_body_splices(xml: &[u8], decls: &str, spans: &ShapeSpans, source: &RichT
         .ok_or_else(|| DltError::unsupported("a text body without paragraphs cannot gain paragraphs in this release"))?;
     let last = spans.paragraphs.last().expect("a first paragraph implies a last one");
     let mut body = String::new();
+    let mut previous: Option<usize> = None;
     for (tgt_para, pair) in target.paragraphs.iter().zip(match_paragraphs(&source.paragraphs, &target.paragraphs)) {
+        // A paragraph without a source of its own takes the paragraph before it as its template, as PowerPoint's Enter
+        // does. A split tail keeps the run formats of the text it came from (bugs/slides-edit-freezes-inherited-format.md).
+        let pair = pair.or(previous);
+        previous = pair;
         match pair.and_then(|index| source.paragraphs.get(index).zip(spans.paragraphs.get(index))) {
             Some((src_para, para_spans)) if src_para == tgt_para => body.push_str(&slice_str(xml, &para_spans.element)?),
             src => body.push_str(&paragraph_xml(xml, decls, src, tgt_para)?),
@@ -987,6 +1130,9 @@ fn paragraph_xml(xml: &[u8], decls: &str, src: Option<(&Para, &ParaSpans)>, targ
                 patch_ppr(&slice_str(xml, &range)?, decls, &src_para.props, &target.props)?
             }
         }
+        // A source paragraph without `a:pPr` with unchanged properties gets none: its formats are inherited, and writing
+        // the interpreted values would freeze them on the slide (bugs/slides-edit-freezes-inherited-format.md).
+        None if src.is_some_and(|(src_para, _)| src_para.props == target.props) => String::new(),
         None => generated_ppr(&target.props)?,
     };
     out.push_str(&ppr);
@@ -996,8 +1142,13 @@ fn paragraph_xml(xml: &[u8], decls: &str, src: Option<(&Para, &ParaSpans)>, targ
     let mapping = match_units(src_units, &target.units);
     // Units share a run only when they have the same style and the same source run properties, so a
     // hyperlink, underline or baseline of one source run is not carried onto a neighbour.
-    let template_keys: Vec<Option<Range<usize>>> =
-        (0..target.units.len()).map(|i| template_rpr(src_units, src_spans, &mapping, i)).collect();
+    let mut template_keys: Vec<Option<(Range<usize>, bool)>> = Vec::with_capacity(target.units.len());
+    for i in 0..target.units.len() {
+        template_keys.push(match template_rpr(src_units, src_spans, &mapping, i) {
+            Some(rpr) => Some((rpr, leaves_hyperlink(xml, src_units, src_spans, &mapping, i)?)),
+            None => None,
+        });
+    }
 
     let mut index = 0usize;
     while index < target.units.len() {
@@ -1007,14 +1158,15 @@ fn paragraph_xml(xml: &[u8], decls: &str, src: Option<(&Para, &ParaSpans)>, targ
                 let mut end = index;
                 while end < target.units.len() {
                     match &target.units[end] {
-                        Unit::Char { ch, style: s } if s == style && template_keys[end] == template_keys[index] => {
+                        Unit::Char { ch, style: s, .. } if s == style && template_keys[end] == template_keys[index] => {
                             text.push(*ch);
                             end += 1;
                         }
                         _ => break,
                     }
                 }
-                let rpr = run_rpr(xml, decls, src_units, src_spans, &mapping, index, style)?;
+                let unlinked = template_keys[index].as_ref().is_some_and(|key| key.1);
+                let rpr = run_rpr(xml, decls, src_units, src_spans, &mapping, index, style, unlinked)?;
                 out.push_str("<a:r>");
                 out.push_str(&rpr);
                 out.push_str("<a:t>");
@@ -1117,17 +1269,60 @@ fn run_rpr(
     mapping: &[Option<usize>],
     index: usize,
     style: &Style,
+    unlinked: bool,
 ) -> DltResult<String> {
     if let Some(si) = template_unit(src_units, src_spans, mapping, index) {
         if let Some(rpr) = &src_spans[si].rpr {
-            let source_style = src_units[si].style().cloned().unwrap_or_default();
-            if &source_style == style {
-                return slice_str(xml, rpr);
+            let mut source_style = src_units[si].style().cloned().unwrap_or_default();
+            if let (true, Unit::Char { link: Some(link), .. }) = (unlinked, &src_units[si]) {
+                link.restore(&mut source_style);
             }
-            return patch_rpr(&slice_str(xml, rpr)?, decls, &source_style, style);
+            let text = if &source_style == style {
+                slice_str(xml, rpr)?
+            } else {
+                patch_rpr(&slice_str(xml, rpr)?, decls, &source_style, style)?
+            };
+            return if unlinked { without_hyperlink(&text, decls) } else { Ok(text) };
+        }
+        if src_units[si].style() == Some(style) {
+            return Ok(String::new());
         }
     }
     generated_rpr(style)
+}
+
+/// Whether target unit `index` is written outside the hyperlink of its template run. A unit that is inserted or replaced
+/// at the end of a link's kept text is outside it (bugs/slides-hyperlink-extends.md). A unit between two units of one
+/// link stays in it, a unit with no kept link text before it stays in it, and a matched unit keeps its own run.
+fn leaves_hyperlink(xml: &[u8], src_units: &[Unit], src_spans: &[UnitSpans], mapping: &[Option<usize>], index: usize) -> DltResult<bool> {
+    if mapping[index].is_some() {
+        return Ok(false);
+    }
+    let Some(si) = template_unit(src_units, src_spans, mapping, index) else { return Ok(false) };
+    let Some(rpr) = src_spans[si].rpr.clone() else { return Ok(false) };
+    if !slice_str(xml, &rpr)?.contains("hlinkClick") {
+        return Ok(false);
+    }
+    // A complete replacement at the end of a mixed paragraph also loses the link.
+    let before = mapping[..index].iter().rev().flatten().next();
+    let after = mapping[index..].iter().flatten().next().and_then(|&next| src_spans[next].rpr.clone());
+    Ok(before.is_some_and(|&prev| after.is_none() || (src_spans[prev].rpr.as_ref() == Some(&rpr) && after.as_ref() != Some(&rpr))))
+}
+
+/// `a:rPr` bytes without the hyperlink elements (`a:hlinkClick`, `a:hlinkMouseOver`). Everything else stays as it is.
+fn without_hyperlink(rpr: &str, decls: &str) -> DltResult<String> {
+    let bytes = xmlx::patch_fragment(rpr.as_bytes(), decls, |wrapper, fragment| {
+        let parsed = Parsed::new(wrapper)?;
+        let element = parsed.at(fragment.start)?;
+        let mut splices = Vec::new();
+        for name in ["hlinkClick", "hlinkMouseOver"] {
+            if let Some(node) = child(element, NS_A, name) {
+                splices.push(pxml::replace_element(&parsed.span(node), ""));
+            }
+        }
+        Ok(splices)
+    })?;
+    String::from_utf8(bytes).map_err(|_| malformed("run properties are not UTF-8 after removing the hyperlink"))
 }
 
 /// Source character whose run properties format target unit `index`. A matched unit gives its own run. An
@@ -1135,9 +1330,16 @@ fn run_rpr(
 /// else of the nearest matched unit after it, else the first source character that has run properties.
 fn template_unit(src_units: &[Unit], src_spans: &[UnitSpans], mapping: &[Option<usize>], index: usize) -> Option<usize> {
     let is_run = |si: &usize| matches!(src_units.get(*si), Some(Unit::Char { .. })) && src_spans[*si].rpr.is_some();
-    mapping[index]
-        .into_iter()
-        .chain(mapping[..index].iter().rev().flatten().copied())
+    // A replaced trailing link supplies its own run properties, not the preceding run's underline.
+    if let Some(si) = mapping[index] {
+        return Some(si);
+    }
+    if let Some(&prev) = mapping[..index].iter().rev().flatten().next() {
+        if matches!(src_units.get(prev + 1), Some(Unit::Char { link: Some(_), .. })) && mapping[index..].iter().all(Option::is_none) {
+            return Some(prev + 1);
+        }
+    }
+    mapping[..index].iter().rev().flatten().copied()
         .chain(mapping[index..].iter().flatten().copied())
         .chain(0..src_units.len())
         .find(is_run)
@@ -1189,6 +1391,7 @@ fn spacing_xml(name: &str, emu: i64, pct: u32) -> DltResult<String> {
 /// New `a:rPr` from a style.
 pub(crate) fn generated_rpr(style: &Style) -> DltResult<String> {
     let font = pxml::escape_attr(&style.font_family)?;
+    let ea = pxml::escape_attr(style.east_asia_family.as_ref().unwrap_or(&style.font_family))?;
     let decoration = format!(
         "{}{}",
         match style.underline {
@@ -1203,7 +1406,7 @@ pub(crate) fn generated_rpr(style: &Style) -> DltResult<String> {
         }
     );
     Ok(format!(
-        "<a:rPr lang=\"en-US\" sz=\"{}\" b=\"{}\" i=\"{}\"{decoration} dirty=\"0\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:latin typeface=\"{font}\"/><a:ea typeface=\"{font}\"/></a:rPr>",
+        "<a:rPr lang=\"en-US\" sz=\"{}\" b=\"{}\" i=\"{}\"{decoration} dirty=\"0\"><a:solidFill><a:srgbClr val=\"{}\"/></a:solidFill><a:latin typeface=\"{font}\"/><a:ea typeface=\"{ea}\"/></a:rPr>",
         centipoints(style.font_size)?,
         u8::from(style.bold),
         u8::from(style.italic),
@@ -1248,7 +1451,8 @@ fn patch_rpr(rpr: &str, decls: &str, from: &Style, to: &Style) -> DltResult<Stri
         bytes = xmlx::patch_fragment(&bytes, decls, |wrapper, fragment| {
             let parsed = Parsed::new(wrapper)?;
             let element = parsed.at(fragment.start)?;
-            Ok(vec![typeface_splice(wrapper, &element, "ea", &to.font_family, &RPR_EA_SUCCESSORS)?])
+            let ea = to.east_asia_family.as_ref().unwrap_or(&to.font_family);
+            Ok(vec![typeface_splice(wrapper, &element, "ea", ea, &RPR_EA_SUCCESSORS)?])
         })?;
     }
     // Exact `Option` comparison: an unset flag is an absent attribute, which reads back as `None`.
@@ -1272,6 +1476,120 @@ fn turn_splices(xml: &[u8], xfrm: &Range<usize>, rotation: i64, flip_h: bool, fl
     splices.extend(flag_attribute_splices(xml, xfrm, "flipH", flip_h.then_some("1"))?);
     splices.extend(flag_attribute_splices(xml, xfrm, "flipV", flip_v.then_some("1"))?);
     Ok(splices)
+}
+
+/// Edit the preserved group in place. A member in an untransformed group has slide coordinates.
+pub fn edit_group(xml: &[u8], id: u32, operation: &designllm_contracts::Operation) -> DltResult<Vec<u8>> {
+    use crate::reader::frame;
+    use crate::xmlx::{attr_i64, bool_attr, is_el};
+    use designllm_contracts::Operation;
+
+    let parsed = Parsed::new(xml)?;
+    let tree = child(parsed.root(), NS_P, "cSld").and_then(|s| child(s, NS_P, "spTree")).ok_or_else(|| malformed("missing spTree"))?;
+    let (group, target) = children(tree, NS_P, "grpSp").into_iter().find_map(|g| {
+        std::iter::once(g).chain(elements(g)).find(|s| shape_id(*s) == Some(id)).map(|s| (g, s))
+    }).ok_or_else(|| DltError::unsupported("select a top-level group or its immediate member"))?;
+    let group_xf = child(group, NS_P, "grpSpPr").and_then(|p| child(p, NS_A, "xfrm")).ok_or_else(|| malformed("missing group transform"))?;
+    let member = target != group;
+    if member && (attr_i64(group_xf, "rot").unwrap_or(0) != 0
+        || ["flipH", "flipV"].iter().any(|key| bool_attr(group_xf, key) == Some(true))
+        || frame(group_xf, "off", "ext") != frame(group_xf, "chOff", "chExt"))
+    {
+        return Err(DltError::unsupported("member editing requires an untransformed group"));
+    }
+    let members: Vec<_> = elements(group).into_iter()
+        .filter(|n| !is_el(*n, NS_P, "nvGrpSpPr") && !is_el(*n, NS_P, "grpSpPr")).collect();
+    let deleting = matches!(operation, Operation::RemoveNode { .. });
+    if deleting {
+        if !member || members.len() < 2 || members.iter().any(|n| !is_el(*n, NS_P, "sp")) {
+            return Err(DltError::unsupported("only a shape in a plain group can be removed"));
+        }
+        let dissolving = members.len() == 2;
+        let group_id = shape_id(group);
+        if parsed.doc.descendants().any(|n| {
+            let key = if is_el(n, NS_A, "stCxn") || is_el(n, NS_A, "endCxn") { "id" } else { "spid" };
+            n.attribute(key).and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|v| v == id || (dissolving && Some(v) == group_id))
+        }) {
+            return Err(DltError::unsupported("a connector or animation references the shape or its group"));
+        }
+        if dissolving {
+            let props = group_xf.parent_element().unwrap();
+            let nv = child(group, NS_P, "nvGrpSpPr").ok_or_else(|| malformed("missing group metadata"))?;
+            let has_metadata = nv.descendants().filter(|n| n.is_element()).any(|n| match n.tag_name().name() {
+                "nvGrpSpPr" | "cNvGrpSpPr" | "nvPr" | "extLst" => n.attributes().len() != 0,
+                "cNvPr" => n.attributes().any(|a| !matches!(a.name(), "id" | "name")),
+                "ext" => n.attribute("uri") != Some("{FF2B5EF4-FFF2-40B4-BE49-F238E27FC236}"),
+                "creationId" => n.tag_name().namespace() != Some("http://schemas.microsoft.com/office/drawing/2014/main"),
+                _ => true,
+            });
+            if has_metadata || elements(props).len() != 1 || group.descendants().any(|n| n.attributes().any(|a| a.namespace() == Some(NS_R))) {
+                return Err(DltError::unsupported("cannot dissolve a group with extra metadata, effects or relationships"));
+            }
+            let survivor = members.iter().find(|n| **n != target).unwrap();
+            let replacement = xml[parsed.span(*survivor)].to_vec();
+            return pxml::apply_checked(xml, vec![Splice { range: parsed.span(group), replacement }]);
+        }
+    }
+    let mut changes = Vec::new();
+    let write_frame = |changes: &mut Vec<Splice>, xf, off: &str, ext: &str, b: Rect| -> DltResult<()> {
+        let off = parsed.span(child(xf, NS_A, off).ok_or_else(|| malformed("missing offset"))?);
+        let ext = parsed.span(child(xf, NS_A, ext).ok_or_else(|| malformed("missing extent"))?);
+        for (tag, name, value) in [(&off, "x", b.x), (&off, "y", b.y), (&ext, "cx", b.width), (&ext, "cy", b.height)] {
+            changes.push(pxml::set_attribute(xml, tag, name, &value.to_string())?);
+        }
+        Ok(())
+    };
+    let mut edges = (i64::MAX, i64::MAX, i64::MIN, i64::MIN);
+    for shape in if member { members } else { vec![group] } {
+        if shape == target && deleting {
+            changes.push(pxml::remove_element(&parsed.span(shape)));
+            continue;
+        }
+        let xf = if member {
+            child(shape, NS_P, "spPr").and_then(|p| child(p, NS_A, "xfrm"))
+                .ok_or_else(|| DltError::unsupported("group members must have explicit geometry"))?
+        } else { group_xf };
+        let mut b = frame(xf, "off", "ext").ok_or_else(|| malformed("incomplete group geometry"))?;
+        let mut angle = attr_i64(xf, "rot").unwrap_or(0);
+        if shape == target {
+            match operation {
+                Operation::SetGeometry { bounds, .. } => {
+                    if bounds.width <= 0 || bounds.height <= 0 {
+                        return Err(DltError::invalid("a grouped shape needs a positive width and height"));
+                    }
+                    b = *bounds;
+                    write_frame(&mut changes, xf, "off", "ext", b)?;
+                }
+                Operation::SetNodeTransform { rotation_millidegrees, flip_h, flip_v, .. } => {
+                    angle = i64::from(rotation_millidegrees.unwrap_or(0)) * 60;
+                    if !(0..21_600_000).contains(&angle) {
+                        return Err(DltError::invalid("rotation must be 0 to 359.999 degrees"));
+                    }
+                    changes.extend(turn_splices(xml, &parsed.span(xf), angle, *flip_h, *flip_v)?);
+                }
+                _ => return Err(DltError::unsupported("unsupported group operation")),
+            }
+        }
+        // PowerPoint switches the extents at 45 and 135 degrees, modulo a half-turn.
+        if (2_700_000..8_100_000).contains(&angle.rem_euclid(10_800_000)) {
+            let delta = b.width.saturating_sub(b.height) / 2;
+            b.x = b.x.saturating_add(delta);
+            b.y = b.y.saturating_sub(delta);
+            std::mem::swap(&mut b.width, &mut b.height);
+        }
+        edges.0 = edges.0.min(b.x);
+        edges.1 = edges.1.min(b.y);
+        edges.2 = edges.2.max(b.x.saturating_add(b.width));
+        edges.3 = edges.3.max(b.y.saturating_add(b.height));
+    }
+    if member {
+        let (x, y, right, bottom) = edges;
+        let bounds = Rect { x, y, width: right.saturating_sub(x), height: bottom.saturating_sub(y) };
+        write_frame(&mut changes, group_xf, "off", "ext", bounds)?;
+        write_frame(&mut changes, group_xf, "chOff", "chExt", bounds)?;
+    }
+    pxml::apply_checked(xml, changes)
 }
 
 /// The `p:cNvPr/@id` of a shape element of `spTree`. The other children (the tree's own properties) have none.
@@ -1592,6 +1910,128 @@ fn referenced_ids(xml: &[u8]) -> DltResult<BTreeSet<String>> {
 
 pub(crate) use designllm_package::opc::{next_rel_id, relative_target as relative};
 
+/// Grid edges are rounded cumulatively so the last edge ends exactly at the requested width.
+pub fn table_widths(total: i64, weights: &[u32]) -> DltResult<Vec<i64>> {
+    let sum: i128 = weights.iter().map(|w| i128::from(*w)).sum();
+    if sum == 0 || total <= 0 {
+        return Err(DltError::invalid("empty table width"));
+    }
+    let (mut weight, mut prev) = (0_i128, 0);
+    weights.iter().map(|w| {
+        weight += i128::from(*w);
+        let edge = ((i128::from(total) * weight + sum / 2) / sum) as i64;
+        let width = edge - prev;
+        prev = edge;
+        if width <= 0 { return Err(DltError::invalid("each table column needs a positive width")); }
+        Ok(width)
+    }).collect()
+}
+
+fn table_cell(cell: &Node, header: bool) -> DltResult<String> {
+    if cell.kind != NodeKind::Rectangle || !cell.children.is_empty() || cell.asset.is_some()
+        || !cell.interactions.is_empty() || !cell.variants.is_empty() || !cell.ext.set_fields().is_empty()
+    {
+        return Err(DltError::invalid("table cells must be plain rectangle children"));
+    }
+    crate::guard::check_style(&cell.style, "in a slide table", Some(&cell.id))?;
+    if cell.style.stroke_dash.is_some() || !matches!(cell.style.align.as_str(), "left" | "center" | "right")
+        || !(100 * 127..=400_000 * 127).contains(&cell.style.font_size)
+    {
+        return Err(DltError::unsupported("unsupported table cell border, alignment or font size"));
+    }
+    let mut style = cell.style.clone();
+    let default = Style::default();
+    let mut props = String::new();
+    if style.stroke != default.stroke || style.stroke_width != default.stroke_width {
+        let width = crate::v12::checked_line_width(style.stroke_width, &cell.id)?;
+        let fill = fill_fragment(&style.stroke)?;
+        for edge in ["lnL", "lnR", "lnT", "lnB"] {
+            props.push_str(&format!(r#"<a:{edge} w="{width}">{fill}</a:{edge}>"#));
+        }
+    }
+    if style.fill != default.fill {
+        props.push_str(&fill_fragment(&style.fill)?);
+    }
+    if header && style.color == default.color {
+        style.color = "#FFFFFF".into();
+        style.bold = true;
+    }
+    let anchor = match style.vertical_align {
+        Some(VerticalAlign::Bottom) => "b",
+        Some(VerticalAlign::Top) => "t",
+        _ => "ctr",
+    };
+    let align = align_attr(&style.align);
+    let run = generated_rpr(&style)?;
+    let mut body = String::new();
+    for line in cell.text.split('\n') {
+        let text = pxml::escape_text(line)?;
+        body.push_str(&format!(r#"<a:p><a:pPr algn="{align}"/><a:r>{run}<a:t>{text}</a:t></a:r></a:p>"#));
+    }
+    Ok(format!(r#"<a:tc><a:txBody><a:bodyPr/><a:lstStyle/>{body}</a:txBody><a:tcPr anchor="{anchor}">{props}</a:tcPr></a:tc>"#))
+}
+
+/// Adds a native table to the slide part. The built-in Medium Style 2 supplies banding and the 1 pt grid and 3 pt header rule.
+/// The caller applies initial spans through the same edit path as subsequent merges.
+pub fn insert_table(slide: &[u8], id: u32, node: &Node) -> DltResult<Vec<u8>> {
+    let table = node.ext.table.as_ref().ok_or_else(|| DltError::invalid("missing table grid"))?;
+    if node.kind != NodeKind::Group || node.ext.set_fields() != ["table"] || !node.text.is_empty()
+        || !node.interactions.is_empty() || !node.variants.is_empty() || node.asset.is_some() || node.style != Style::default()
+    {
+        return Err(DltError::invalid("a slide table needs a plain group with cell formatting on its rectangles"));
+    }
+    let rows = table.rows.len();
+    let cols = table.rows.first().map_or(0, |row| row.cell_ids.len());
+    let Rect { x, y, width, height } = node.bounds;
+    if node.layout.as_ref().is_some_and(|l| l.mode != "grid" || l.grid_columns != Some(cols as u32)
+        || l.gap != 0 || l.row_gap.unwrap_or(0) != 0 || !l.breakpoints.is_empty())
+    {
+        return Err(DltError::unsupported("a table needs a fixed grid without gaps"));
+    }
+    if rows == 0 || cols == 0 || !node.bounds.size().valid() || height < rows as i64
+        || x.unsigned_abs() > editable::MAX_COORDINATE as u64 || y.unsigned_abs() > editable::MAX_COORDINATE as u64
+        || rows.checked_mul(cols) != Some(node.children.len())
+        || table.header_row_id.as_ref().is_some_and(|h| h != &table.rows[0].id)
+        || table.column_widths.as_ref().is_some_and(|w| w.len() != cols)
+    {
+        return Err(DltError::invalid("invalid table bounds, header or grid"));
+    }
+    let mut ids = BTreeSet::new();
+    let mut row_ids = BTreeSet::new();
+    let weights = table.column_widths.clone().unwrap_or_else(|| vec![1; cols]);
+    let mut grid = String::new();
+    for width in table_widths(width, &weights)? {
+        grid.push_str(&format!(r#"<a:gridCol w="{width}"/>"#));
+    }
+    let mut body = String::new();
+    let first = table.header_row_id.is_some();
+    for (i, row) in table.rows.iter().enumerate() {
+        if row.cell_ids.len() != cols || row.id.is_empty() || !row_ids.insert(&row.id) {
+            return Err(DltError::invalid("each table row needs a unique ID and one cell per column"));
+        }
+        let h = height / rows as i64 + i64::from((i as i64) < height % rows as i64);
+        body.push_str(&format!(r#"<a:tr h="{h}">"#));
+        for (j, key) in row.cell_ids.iter().enumerate() {
+            let cell = &node.children[i * cols + j];
+            if key.is_empty() || key != &cell.id || !ids.insert(key) {
+                return Err(DltError::invalid("table cell IDs must be unique and match the children in row order"));
+            }
+            body.push_str(&table_cell(cell, first && i == 0)?);
+        }
+        body.push_str("</a:tr>");
+    }
+    if table.cell_spans.keys().any(|key| !ids.contains(key)) {
+        return Err(DltError::invalid("unknown table span anchor"));
+    }
+    let name = pxml::escape_attr(&node.id)?;
+    let first = u8::from(first);
+    let frame = format!(r#"<p:graphicFrame xmlns:p="{NS_P}" xmlns:a="{NS_A}"><p:nvGraphicFramePr><p:cNvPr id="{id}" name="{name}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="{x}" y="{y}"/><a:ext cx="{width}" cy="{height}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="{first}" bandRow="1"><a:tableStyleId>{{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}}</a:tableStyleId></a:tblPr><a:tblGrid>{grid}</a:tblGrid>{body}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#);
+    let parsed = Parsed::new(slide)?;
+    let tree = child(parsed.root(), NS_P, "cSld").and_then(|n| child(n, NS_P, "spTree")).ok_or_else(|| malformed("missing slide tree"))?;
+    let before = child(tree, NS_P, "extLst").map(|n| parsed.span(n).start);
+    pxml::apply_checked(slide, vec![pxml::insert_child(slide, &parsed.span(tree), before, &frame)?])
+}
+
 /// A new slide with an empty shape tree. Shapes are appended to it.
 fn new_slide_skeleton() -> Vec<u8> {
     format!(
@@ -1600,12 +2040,19 @@ fn new_slide_skeleton() -> Vec<u8> {
     .into_bytes()
 }
 
-/// Notes slide with a slide-image placeholder and a body placeholder that holds `text`.
+/// The slide number of a notes page (`idx` 5, as PowerPoint writes it). The field shows the number of the slide when PowerPoint
+/// draws the page; its cached text is the field's placeholder glyph.
+const SLIDE_NUMBER_PLACEHOLDER: &str = r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="Slide Number Placeholder 3"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldNum" sz="quarter" idx="5"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:fld id="{B2C4D6E8-0A1B-4C2D-8E3F-5A6B7C8D9E0F}" type="slidenum"><a:rPr lang="en-US"/><a:t>‹#›</a:t></a:fld><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#;
+
+/// The same placeholder on the notes master, with the position of the default notes page.
+const SLIDE_NUMBER_MASTER: &str = r#"<p:sp><p:nvSpPr><p:cNvPr id="4" name="Slide Number Placeholder 3"/><p:cNvSpPr><a:spLocks noGrp="1"/></p:cNvSpPr><p:nvPr><p:ph type="sldNum" sz="quarter" idx="5"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x="3884613" y="8685213"/><a:ext cx="2971800" cy="458787"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr vert="horz" lIns="91440" tIns="45720" rIns="91440" bIns="45720" rtlCol="0" anchor="b"/><a:lstStyle><a:lvl1pPr algn="r"><a:defRPr sz="1200"/></a:lvl1pPr></a:lstStyle><a:p><a:fld id="{C3D5E7F9-1B2C-4D3E-9F40-6A7B8C9D0E1F}" type="slidenum"><a:rPr lang="en-US"/><a:t>‹#›</a:t></a:fld><a:endParaRPr lang="en-US"/></a:p></p:txBody></p:sp>"#;
+
+/// Notes slide with a slide-image placeholder, a body placeholder that holds `text`, and a slide number placeholder.
 fn new_notes_xml(text: &str) -> DltResult<Vec<u8>> {
     let rich = notes_rich(text, None, &[]);
     let body = paragraphs_xml(&rich)?;
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:notes xmlns:a=\"{NS_A}\" xmlns:r=\"{NS_R}\" xmlns:p=\"{NS_P}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{body}</p:txBody></p:sp></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:notes xmlns:a=\"{NS_A}\" xmlns:r=\"{NS_R}\" xmlns:p=\"{NS_P}\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\"/></p:nvPr></p:nvSpPr><p:spPr/></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" idx=\"1\"/></p:nvPr></p:nvSpPr><p:spPr/><p:txBody><a:bodyPr/><a:lstStyle/>{body}</p:txBody></p:sp>{SLIDE_NUMBER_PLACEHOLDER}</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>"
     )
     .into_bytes())
 }
@@ -1636,7 +2083,7 @@ fn notes_rich(text: &str, template: Option<Style>, source_paragraphs: &[Para]) -
             let props = source_paragraphs.get(index).map(|p| p.props.clone()).unwrap_or_default();
             let units = line
                 .chars()
-                .map(|ch| if ch == BREAK_CHAR { Unit::Break } else { Unit::Char { ch, style: style.clone() } })
+                .map(|ch| if ch == BREAK_CHAR { Unit::Break } else { Unit::Char { ch, style: style.clone(), link: None } })
                 .collect();
             Para { props, units }
         })
@@ -1655,7 +2102,7 @@ fn paragraphs_xml(rich: &RichText) -> DltResult<String> {
 
 fn notes_master_xml() -> Vec<u8> {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:notesMaster xmlns:a=\"{NS_A}\" xmlns:r=\"{NS_R}\" xmlns:p=\"{NS_P}\"><p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\" idx=\"2\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"1143000\"/><a:ext cx=\"5486400\" cy=\"3086100\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln w=\"12700\"><a:solidFill><a:prstClr val=\"black\"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" sz=\"quarter\" idx=\"3\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"4400550\"/><a:ext cx=\"5486400\" cy=\"3600450\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr vert=\"horz\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" rtlCol=\"0\"/><a:lstStyle/><a:p><a:pPr lvl=\"0\"/><a:r><a:rPr lang=\"en-US\"/><a:t>Click to edit Master text styles</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:notesStyle><a:lvl1pPr marL=\"0\" algn=\"l\" defTabSz=\"914400\" rtl=\"0\" eaLnBrk=\"1\" latinLnBrk=\"0\" hangingPunct=\"1\"><a:defRPr sz=\"1200\" kern=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/><a:ea typeface=\"+mn-ea\"/><a:cs typeface=\"+mn-cs\"/></a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<p:notesMaster xmlns:a=\"{NS_A}\" xmlns:r=\"{NS_R}\" xmlns:p=\"{NS_P}\"><p:cSld><p:bg><p:bgRef idx=\"1001\"><a:schemeClr val=\"bg1\"/></p:bgRef></p:bg><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/><a:chOff x=\"0\" y=\"0\"/><a:chExt cx=\"0\" cy=\"0\"/></a:xfrm></p:grpSpPr><p:sp><p:nvSpPr><p:cNvPr id=\"2\" name=\"Slide Image Placeholder 1\"/><p:cNvSpPr><a:spLocks noGrp=\"1\" noRot=\"1\" noChangeAspect=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"sldImg\" idx=\"2\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"1143000\"/><a:ext cx=\"5486400\" cy=\"3086100\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/><a:ln w=\"12700\"><a:solidFill><a:prstClr val=\"black\"/></a:solidFill></a:ln></p:spPr></p:sp><p:sp><p:nvSpPr><p:cNvPr id=\"3\" name=\"Notes Placeholder 2\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph type=\"body\" sz=\"quarter\" idx=\"3\"/></p:nvPr></p:nvSpPr><p:spPr><a:xfrm><a:off x=\"685800\" y=\"4400550\"/><a:ext cx=\"5486400\" cy=\"3600450\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr><p:txBody><a:bodyPr vert=\"horz\" lIns=\"91440\" tIns=\"45720\" rIns=\"91440\" bIns=\"45720\" rtlCol=\"0\"/><a:lstStyle/><a:p><a:pPr lvl=\"0\"/><a:r><a:rPr lang=\"en-US\"/><a:t>Click to edit Master text styles</a:t></a:r></a:p></p:txBody></p:sp>{SLIDE_NUMBER_MASTER}</p:spTree></p:cSld><p:clrMap bg1=\"lt1\" tx1=\"dk1\" bg2=\"lt2\" tx2=\"dk2\" accent1=\"accent1\" accent2=\"accent2\" accent3=\"accent3\" accent4=\"accent4\" accent5=\"accent5\" accent6=\"accent6\" hlink=\"hlink\" folHlink=\"folHlink\"/><p:notesStyle><a:lvl1pPr marL=\"0\" algn=\"l\" defTabSz=\"914400\" rtl=\"0\" eaLnBrk=\"1\" latinLnBrk=\"0\" hangingPunct=\"1\"><a:defRPr sz=\"1200\" kern=\"1200\"><a:solidFill><a:schemeClr val=\"tx1\"/></a:solidFill><a:latin typeface=\"+mn-lt\"/><a:ea typeface=\"+mn-ea\"/><a:cs typeface=\"+mn-cs\"/></a:defRPr></a:lvl1pPr></p:notesStyle></p:notesMaster>"
     )
     .into_bytes()
 }
@@ -1668,6 +2115,35 @@ fn new_shape_fill(node: &Node, losses: &mut Vec<Diagnostic>) -> DltResult<String
     fill_fragment(&node.style.fill)
 }
 
+/// `p:ph` as PowerPoint writes it: `type` is left out for `obj`; `sz` and a nonzero `idx` are written when set.
+fn ph_element_xml(map: &ShapeMap) -> String {
+    let ty = map.placeholder.as_deref().unwrap_or("obj");
+    let mut out = String::from("<p:ph");
+    if ty != "obj" {
+        out.push_str(&format!(" type=\"{ty}\""));
+    }
+    if let Some(sz) = &map.placeholder_sz {
+        out.push_str(&format!(" sz=\"{sz}\""));
+    }
+    if let Some(idx) = map.placeholder_idx.filter(|idx| *idx != 0) {
+        out.push_str(&format!(" idx=\"{idx}\""));
+    }
+    out.push_str("/>");
+    out
+}
+
+/// Puts `xfrm` first in a shape's `p:spPr`, which has none of its own.
+fn own_xfrm_splice(xml: &[u8], sp_pr: &Range<usize>, xfrm: &str) -> DltResult<Splice> {
+    let text = std::str::from_utf8(&xml[sp_pr.clone()]).map_err(|_| malformed("spPr is not UTF-8"))?;
+    if let Some(open) = text.strip_suffix("/>") {
+        let name = text.trim_start_matches('<').split(|c: char| c.is_whitespace() || c == '/' || c == '>').next().unwrap_or("p:spPr");
+        return Ok(Splice { range: sp_pr.clone(), replacement: format!("{open}>{xfrm}</{name}>").into_bytes() });
+    }
+    let end = text.find('>').ok_or_else(|| malformed("spPr has no end of its start tag"))?;
+    let at = sp_pr.start + end + 1;
+    Ok(Splice { range: at..at, replacement: xfrm.as_bytes().to_vec() })
+}
+
 /// Shape XML for a new text box, rectangle, or ellipse.
 fn shape_xml(node: &Node, node_map: &ShapeMap, losses: &mut Vec<Diagnostic>) -> DltResult<String> {
     let cnvpr = node_map.cnvpr_id;
@@ -1675,13 +2151,18 @@ fn shape_xml(node: &Node, node_map: &ShapeMap, losses: &mut Vec<Diagnostic>) -> 
     let label = if node_map.text_box { "TextBox" } else { "Shape" };
     let name = pxml::escape_attr(&format!("{label} {cnvpr}"))?;
     let cnv_sp = if node_map.text_box { "<p:cNvSpPr txBox=\"1\"/>" } else { "<p:cNvSpPr/>" };
+    let (cnv_sp, nv_pr) = if node_map.placeholder.is_some() {
+        ("<p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr>", format!("<p:nvPr>{}</p:nvPr>", ph_element_xml(node_map)))
+    } else {
+        (cnv_sp, "<p:nvPr/>".to_string())
+    };
     let fill = new_shape_fill(node, losses)?;
     let width = crate::v12::checked_line_width(node.style.stroke_width, &node.id)?;
     let ln = line_fragment(&node.style.stroke, width, node.style.stroke_dash)?;
     let effects =editable::effect_list_xml(&node.style.shadows, &node.id, losses)?;
     let body = if node_map.has_text_body || !rich.paragraphs.is_empty() { tx_body_xml(&rich, &node_map.body)? } else { String::new() };
     Ok(format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{cnvpr}\" name=\"{name}\"/>{cnv_sp}<p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{fill}{ln}{effects}</p:spPr>{body}</p:sp>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{cnvpr}\" name=\"{name}\"/>{cnv_sp}{nv_pr}</p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"{}\"><a:avLst/></a:prstGeom>{fill}{ln}{effects}</p:spPr>{body}</p:sp>",
         xfrm_xml(&node.bounds, node.ext.flip_h, node.ext.flip_v, node.ext.rotation_millidegrees),
         pxml::escape_attr(&node_map.geometry)?
     ))
@@ -1828,7 +2309,7 @@ fn presentation_xml(base: &[u8], entries: &[(u32, String)], created_notes_master
             splices.push(pxml::insert_at(at, &list));
         }
     }
-    splices.extend(section_splices(&parsed, entries, joins));
+    splices.extend(section_splices(&parsed, entries, joins)?);
     if let Some(rid) = created_notes_master_rid {
         if child(root, NS_P, "notesMasterIdLst").is_none() {
             let fragment = format!("<p:notesMasterIdLst><p:notesMasterId r:id=\"{}\"/></p:notesMasterIdLst>", pxml::escape_attr(rid)?);
@@ -1844,15 +2325,19 @@ fn presentation_xml(base: &[u8], entries: &[(u32, String)], created_notes_master
     pxml::apply_checked(base, splices)
 }
 
-/// Rebuilds each section's slide list (`p14:sldIdLst`) from the new slide order. A slide keeps its section. A copy joins
-/// the section of its original, and any other new slide joins the section of the slide before it. A removed slide is
-/// dropped from its section, so no section names a slide that is gone.
-fn section_splices(parsed: &Parsed<'_>, entries: &[(u32, String)], joins: &BTreeMap<u32, u32>) -> Vec<Splice> {
+/// Rebuilds p14:sldIdLst. Only a change in relative order of existing slides is a reorder.
+fn section_splices(parsed: &Parsed<'_>, entries: &[(u32, String)], joins: &BTreeMap<u32, u32>) -> DltResult<Vec<Splice>> {
     let Some(ext_list) = child(parsed.root(), NS_P, "extLst") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    // (span of the section's slide list, its prefix, the slide ids it holds now)
-    let mut sections: Vec<(Range<usize>, String, Vec<u32>)> = Vec::new();
+    // One record per section element, in document order.
+    struct Section {
+        span: Range<usize>,
+        list: Range<usize>,
+        prefix: String,
+        slides: Vec<u32>,
+    }
+    let mut sections: Vec<Section> = Vec::new();
     for ext in elements(ext_list) {
         let Some(section_list) = child(ext, NS_P14, "sectionLst") else {
             continue;
@@ -1861,47 +2346,77 @@ fn section_splices(parsed: &Parsed<'_>, entries: &[(u32, String)], joins: &BTree
             let Some(ids_list) = child(section, NS_P14, "sldIdLst") else {
                 continue;
             };
-            let ids: Vec<u32> = children(ids_list, NS_P14, "sldId")
+            let slides: Vec<u32> = children(ids_list, NS_P14, "sldId")
                 .iter()
                 .filter_map(|id| id.attribute("id").and_then(|value| value.parse().ok()))
                 .collect();
-            sections.push((parsed.span(ids_list), prefix_of(parsed, ids_list), ids));
+            sections.push(Section {
+                span: parsed.span(section),
+                list: parsed.span(ids_list),
+                prefix: prefix_of(parsed, section),
+                slides,
+            });
         }
     }
     if sections.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let positions: BTreeMap<_, _> = entries.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+    let reordered = child(parsed.root(), NS_P, "sldIdLst").is_some_and(|list| {
+        !children(list, NS_P, "sldId").iter()
+            .filter_map(|s| positions.get(&s.attribute("id")?.parse::<u32>().ok()?))
+            .is_sorted()
+    });
+    // PowerPoint's left-to-right MoveTo sequence assigns each slide to its predecessor's section,
+    // even at an unchanged index. The first move uses the first occupied section (#171).
+    let destination = sections.iter().position(|s| !s.slides.is_empty()).filter(|_| reordered);
     let mut owner: BTreeMap<u32, usize> = BTreeMap::new();
-    for (index, (_, _, ids)) in sections.iter().enumerate() {
-        for id in ids {
+    for (index, section) in sections.iter().enumerate() {
+        for id in &section.slides {
             owner.entry(*id).or_insert(index);
         }
     }
+    // Each slide takes its own section when that section is still open, and otherwise the section of the slide before it.
+    // A section that the order has left is never entered again, so every section is one run of the slide order.
     let mut lists: Vec<Vec<u32>> = vec![Vec::new(); sections.len()];
-    let mut current = 0usize;
+    let mut order: Vec<usize> = Vec::new();
+    let mut current: Option<usize> = None;
     for (sld_id, _) in entries {
-        let section = owner
-            .get(sld_id)
-            .copied()
-            .or_else(|| joins.get(sld_id).and_then(|original| owner.get(original).copied()))
-            .unwrap_or(current);
-        current = section;
+        let own = destination
+            .or_else(|| owner.get(sld_id).copied())
+            .or_else(|| joins.get(sld_id).and_then(|original| owner.get(original).copied()));
+        let section = match (own, current) {
+            (Some(own), Some(open)) if own == open => open,
+            (Some(own), _) if !order.contains(&own) => own,
+            _ => current.unwrap_or(0),
+        };
+        if !order.contains(&section) {
+            order.push(section);
+        }
+        current = Some(section);
         lists[section].push(*sld_id);
     }
-    sections
-        .iter()
-        .zip(&lists)
-        .map(|((span, prefix, _), ids)| {
-            let qualify = |local: &str| if prefix.is_empty() { local.to_string() } else { format!("{prefix}:{local}") };
-            let items: String = ids.iter().map(|id| format!("<{} id=\"{id}\"/>", qualify("sldId"))).collect();
-            let replacement = if items.is_empty() {
-                format!("<{}/>", qualify("sldIdLst"))
-            } else {
-                format!("<{0}>{items}</{0}>", qualify("sldIdLst"))
-            };
-            pxml::replace_element(span, &replacement)
-        })
-        .collect()
+    // Empty sections have no slide to order them by. Keep their original slots and move only occupied sections.
+    let mut occupied = order.into_iter();
+    let mut splices = Vec::with_capacity(sections.len());
+    for (slot, section) in sections.iter().enumerate() {
+        if lists[slot].is_empty() && section.slides.is_empty() { continue; }
+        let source = if lists[slot].is_empty() { slot } else { occupied.next().ok_or_else(|| malformed("missing section"))? };
+        let original = &sections[source];
+        if slot == source && lists[source] == original.slides { continue; }
+        let qualify = |local: &str| if original.prefix.is_empty() { local.to_string() } else { format!("{}:{local}", original.prefix) };
+        let items: String = lists[source].iter().map(|id| format!("<{} id=\"{id}\"/>", qualify("sldId"))).collect();
+        let list = if items.is_empty() {
+            format!("<{}/>", qualify("sldIdLst"))
+        } else {
+            format!("<{0}>{items}</{0}>", qualify("sldIdLst"))
+        };
+        let mut replacement = parsed.xml()[original.span.start..original.list.start].to_vec();
+        replacement.extend_from_slice(list.as_bytes());
+        replacement.extend_from_slice(&parsed.xml()[original.list.end..original.span.end]);
+        splices.push(Splice { range: section.span.clone(), replacement });
+    }
+    Ok(splices)
 }
 
 /// The namespace prefix the start tag of `node` is written with (`p14`), or empty when it has none.
@@ -1959,7 +2474,7 @@ mod tests {
             xml.push_str(&format!("<a:t>{text}</a:t></a:r>"));
             let run_end = xml.len();
             for ch in text.chars() {
-                units.push(Unit::Char { ch, style: style.clone() });
+                units.push(Unit::Char { ch, style: style.clone(), link: None });
                 spans.push(UnitSpans { kind: UnitKind::Char, element: run_start..run_end, rpr: Some(rpr_start..rpr_end) });
             }
         }
@@ -1970,7 +2485,7 @@ mod tests {
     }
 
     fn target(text: &str, style: &Style) -> Para {
-        Para { props: ParaProps::default(), units: text.chars().map(|ch| Unit::Char { ch, style: style.clone() }).collect() }
+        Para { props: ParaProps::default(), units: text.chars().map(|ch| Unit::Char { ch, style: style.clone(), link: None }).collect() }
     }
 
     #[test]
@@ -2079,11 +2594,45 @@ mod tests {
         let (xml, src, spans) = source(&[("Hello", LINK_RPR)], &style);
         // Partial edit: the matched prefix keeps its run, and the inserted character takes the same run.
         let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Hi", &style)).unwrap();
-        assert!(out.contains("<a:t>Hi</a:t>") && out.contains("u=\"sng\"") && out.contains("r:id=\"rId7\""), "{out}");
+        // The `i` follows the end of the link, so it is written without the hyperlink (bugs/slides-hyperlink-extends.md).
+        assert!(out.contains("<a:t>H</a:t>") && out.contains("<a:t>i</a:t>") && out.contains("r:id=\"rId7\""), "{out}");
+        assert_eq!(out.matches("hlinkClick").count(), 1, "{out}");
+        assert!(out.find("<a:t>i</a:t>").unwrap() > out.find("hlinkClick").unwrap(), "{out}");
         // Full replacement: no character matches, so the new text takes the run of the first replaced character.
         let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Xy", &style)).unwrap();
         assert!(out.contains("<a:t>Xy</a:t>") && out.contains("u=\"sng\"") && out.contains("r:id=\"rId7\""), "{out}");
         assert_eq!(out.matches("<a:r>").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn replacing_a_trailing_link_after_unformatted_text_clears_the_link() {
+        let style = style("Arial");
+        let (xml, mut src, mut spans) = source(&[("A", ""), ("Link", LINK_RPR)], &style);
+        spans.units[0].rpr = None;
+        for unit in &mut src.units[1..] {
+            if let Unit::Char { link, .. } = unit {
+                *link = Some(Box::new(model::LinkStyle { id: "rId7".into(), color: style.color.clone(), underline: style.underline }));
+            }
+        }
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("AX", &style)).unwrap();
+        assert!(!out.contains("hlinkClick"), "{out}");
+    }
+
+    #[test]
+    fn text_typed_at_the_end_of_a_link_is_not_linked_and_text_inside_it_is() {
+        let style = style("Arial");
+        let (xml, src, spans) = source(&[("Hello", LINK_RPR)], &style);
+        let run_of = |out: &str, text: &str| -> String {
+            let at = out.find(&format!("<a:t>{text}</a:t>")).unwrap_or_else(|| panic!("{text} in {out}"));
+            let start = out[..at].rfind("<a:r>").unwrap();
+            out[start..at].to_string()
+        };
+        // Typed after the last letter: a new run without the hyperlink.
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Hello!", &style)).unwrap();
+        assert!(run_of(&out, "Hello").contains("hlinkClick") && !run_of(&out, "!").contains("hlinkClick"), "{out}");
+        // Typed inside the link: the new character stays linked.
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Helxlo", &style)).unwrap();
+        assert!(out.matches("hlinkClick").count() == out.matches("<a:r>").count(), "{out}");
     }
 
     #[test]
@@ -2133,6 +2682,52 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraph_without_paragraph_properties_gets_none_when_they_do_not_change() {
+        let style = style("Arial");
+        let (xml, src, spans) = source(&[("Hello", PLAIN_RPR)], &style);
+        let out = paragraph_xml(xml.as_bytes(), DECLS, Some((&src, &spans)), &target("Hello!", &style)).unwrap();
+        assert!(!out.contains("<a:pPr"), "an inherited paragraph format must not be written: {out}");
+    }
+
+    #[test]
+    fn a_split_tail_keeps_the_run_properties_of_its_original_runs() {
+        let style = style("Arial");
+        let (xml, para, para_spans) = source(&[("Big ", PLAIN_RPR), ("red", LINK_RPR)], &style);
+        let spans = ShapeSpans {
+            ph: None,
+            element: 0..xml.len(),
+            xfrm: None,
+            off: None,
+            ext: None,
+            sp_pr: None,
+            fill: None,
+            ln: None,
+            effect_list: None,
+            tx_body: Some(0..xml.len()),
+            paragraphs: vec![para_spans],
+        };
+        let source_rich = RichText { paragraphs: vec![para] };
+        let target_rich = RichText { paragraphs: vec![target("Big ", &style), target("red", &style)] };
+        let splices = text_body_splices(xml.as_bytes(), DECLS, &spans, &source_rich, &target_rich).unwrap();
+        let out = String::from_utf8(pxml::apply(xml.as_bytes(), splices).unwrap()).unwrap();
+        // The tail is the original run with its hyperlink, and nothing the model interprets is added to it.
+        assert!(out.contains(&format!("{LINK_RPR}<a:t>red</a:t>")), "{out}");
+        assert!(out.contains(&format!("{PLAIN_RPR}<a:t>Big </a:t>")), "{out}");
+        assert!(!out.contains("srgbClr"), "{out}");
+    }
+
+    #[test]
+    fn a_new_notes_page_has_a_slide_number_placeholder_as_powerpoint_writes_it() {
+        let notes = String::from_utf8(new_notes_xml("Speaker note").unwrap()).unwrap();
+        assert!(notes.contains(r#"<p:ph type="sldNum" sz="quarter" idx="5"/>"#), "{notes}");
+        assert!(notes.contains(r#"type="slidenum""#), "{notes}");
+        // The notes master carries the same placeholder, so the page inherits its position.
+        let master = String::from_utf8(notes_master_xml()).unwrap();
+        assert!(master.contains(r#"<p:ph type="sldNum" sz="quarter" idx="5"/>"#), "{master}");
+        assert!(notes.find(r#"type="body""#).unwrap() < notes.find(r#"type="sldNum""#).unwrap(), "{notes}");
+    }
+
+    #[test]
     fn a_paragraph_inserted_at_the_top_leaves_the_source_paragraphs_with_their_own_bytes() {
         let style = style("Arial");
         let (first_xml, first, first_spans) = source(&[("One", LINK_RPR)], &style);
@@ -2148,6 +2743,7 @@ mod tests {
         }
         let xml = format!("{first_xml}{second_xml}");
         let spans = ShapeSpans {
+            ph: None,
             element: 0..xml.len(),
             xfrm: None,
             off: None,

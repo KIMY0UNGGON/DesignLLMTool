@@ -21,7 +21,7 @@ impl DesktopApp {
                         }
                     });
                     ui.vertical(|ui| {
-                        if small_button(ui, "state-warn", crate::i18n::tr("잘못된 데이터 표시").as_ref(), circles).clicked() {
+                        if super::widgets::button(ui, "state-warn", crate::i18n::tr("잘못된 데이터 표시").as_ref(), Some(circles), false).clicked() {
                             self.invoke_ui("workbook.dv_circles", json!({}));
                         }
                         if small_button(ui, "duplicate", crate::i18n::tr("중복된 항목 제거…").as_ref(), false).clicked() {

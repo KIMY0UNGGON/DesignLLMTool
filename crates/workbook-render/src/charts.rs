@@ -19,8 +19,7 @@ pub fn chart_scene(sheets: &[Worksheet], sheet: usize, drawing: usize, parts: &B
     let Some(item) = ws.drawings.get(drawing) else { return Ok(None) };
     let WorkbookDrawingKind::Chart { part, .. } = &item.kind else { return Ok(None) };
     let Some(chart) = drawn_chart(&ChartSource { parts, sheets }, part) else { return Ok(None) };
-    let setup = ws.page_setup.clone().unwrap_or_default();
-    let Some(grid) = Grid::new_measured(ws, &setup, renderer) else { return Ok(None) };
+    let Some(grid) = Grid::build(ws, &Default::default(), renderer, None) else { return Ok(None) };
     let (x0, y0, x1, y1) = object_rect(&grid, item);
     let size = Size { width: emu(x1 - x0), height: emu(y1 - y0) };
     let id = format!("chart-s{sheet}-d{drawing}");
@@ -58,6 +57,9 @@ pub(crate) fn drawn_chart(source: &ChartSource<'_>, part: &str) -> Option<Chart>
 /// Replaces the cached values of `chart` with the values of its sheet references, and makes every series as long as the
 /// categories. A reference to a sheet that does not exist keeps the cached values.
 pub(crate) fn resolve(chart: &mut Chart, sheets: &[Worksheet]) {
+    if let Some(other) = &mut chart.secondary {
+        resolve(other, sheets);
+    }
     if let Some(labels) = chart.category_ref.as_deref().and_then(|reference| texts(sheets, reference)) {
         chart.categories = labels;
     }
@@ -72,7 +74,11 @@ pub(crate) fn resolve(chart: &mut Chart, sheets: &[Worksheet]) {
             series.name = name;
         }
     }
-    let count = chart.series.iter().map(|s| s.values.len().max(s.x_values.len())).max().unwrap_or(0).max(chart.categories.len());
+    // A category range can be longer than the series (Excel's one-point chart with a two-cell label range).
+    let count = chart.series.iter().map(|s| {
+        if s.drawn == designllm_drawingml_chart::Drawn::Scatter { s.values.len().max(s.x_values.len()) } else { s.values.len() }
+    }).max().unwrap_or(0);
+    chart.categories.truncate(count);
     while chart.categories.len() < count {
         chart.categories.push((chart.categories.len() + 1).to_string());
     }

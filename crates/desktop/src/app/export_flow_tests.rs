@@ -835,3 +835,163 @@ fn an_expired_view_refusing_a_report_ends_it() {
     assert!(window.app.export_reports_waiting.is_empty());
     assert!(!window.app.has_close_work());
 }
+
+#[test]
+fn save_as_cancel_never_writes_the_existing_file() {
+    use eframe::egui::{Event, Key, Modifiers};
+    let mut h = Harness::new();
+    h.open_document("docx", 5);
+    h.sent();
+    h.app.save_path = "C:/docs/original.docx".into();
+    h.app.saved_files.insert(h.app.active.as_ref().unwrap().id.clone(), (h.app.save_path.clone(), "known".into()));
+    crate::dialogs::set_test_answers(Some(Default::default()));
+    for shift in [true, false] {
+        let modifiers = Modifiers { ctrl: true, command: true, shift, ..Modifiers::NONE };
+        let mut input = screen(1.0, 1280.0, 800.0);
+        input.events.push(Event::Key { key: Key::S, physical_key: None, pressed: true, repeat: false, modifiers });
+        let _ = h.ctx.clone().run(input, |ctx| h.app.handle_shortcuts(ctx));
+        let sent = h.sent();
+        let saves: Vec<_> = sent.iter().filter(|r| r.1 == "artifact.save").collect();
+        assert_eq!(saves.len(), usize::from(!shift));
+        if !shift { assert_eq!(saves[0].2["overwrite"], true); }
+    }
+    crate::dialogs::set_test_answers(None);
+}
+
+#[test]
+fn shifted_commands_only_consume_their_own_key() {
+    use eframe::egui::{Event, Modifiers};
+    use crate::commands::*;
+    for id in ["file.save_as", "select.previous", "layer.find.previous", "edit.ungroup", "edit.order_front", "edit.order_back"] {
+        let shortcut = keyboard_shortcut(find(id).unwrap()).unwrap();
+        let mut input = eframe::egui::InputState::default();
+        let modifiers = if shortcut.modifiers.command { shortcut.modifiers | Modifiers::CTRL } else { shortcut.modifiers };
+        input.events.push(Event::Key { key: shortcut.logical_key, physical_key: None, pressed: true, repeat: false, modifiers });
+        let hit = COMMANDS.iter().find(|s| keyboard_shortcut(s).is_some_and(|k| consume_exact(&mut input, &k)));
+        assert_eq!(hit.map(|s| s.id), Some(id));
+    }
+}
+
+#[test]
+fn dirty_office_home_and_pending_write_close_require_a_decision() {
+    let mut h = Harness::new();
+    h.open_document("docx", 5);
+    h.sent();
+    h.app.active.as_mut().unwrap().dirty = true;
+    h.app.save_path = "C:/out/test.docx".into();
+    h.app.invoke("nav.home", json!({})).unwrap();
+    assert!(h.app.screen_is_editor() && h.app.file_leave.is_some());
+    h.app.file_leave = None;
+    h.app.save_path = "C:/out/test.docx".into();
+    h.app.save_active();
+    h.app.active.as_mut().unwrap().dirty = false;
+    assert!(h.app.guard_file_leave(super::close_guard::FileLeave::Close));
+}
+
+#[test]
+fn save_target_revision_change_is_visible_and_never_overwrites() {
+    let mut h = Harness::new();
+    h.open_document("docx", 5);
+    h.sent();
+    h.app.save_active();
+    let requests = h.sent();
+    h.app.active.as_mut().unwrap().revision += 1;
+    h.answer(&requests, "artifact.save_state", Ok(json!({})));
+    assert!(h.message().unwrap().1.contains("다시 저장"));
+    assert!(!methods(&h.sent()).contains(&"artifact.save"));
+}
+
+#[test]
+fn web_exports_reopen_with_explicit_kind_and_templates_use_the_host_catalog() {
+    let mut h = Harness::new();
+    h.sent();
+    for ext in ["HTML", "htm", "zip"] {
+        h.app.open_path = format!("C:/out/site.{ext}");
+        h.app.open_file();
+        assert!(h.sent().iter().any(|r| r.1 == "artifact.open" && r.2["kind"] == "web_code"));
+    }
+    for template in ["motion_showcase", "webgl_animation", "new_host_template"] {
+        h.app.invoke("home.use_template", json!({"template":template, "kind":"web_code"})).unwrap();
+        assert!(h.sent().iter().any(|r| r.1 == "artifact.create" && r.2["template"] == template));
+    }
+    for _ in 0..2 { h.app.invoke("home.attach", json!({"path":"C:/out/a.png"})).unwrap(); }
+    assert_eq!(h.app.home.attachments.len(), 1);
+}
+
+#[test]
+fn advertised_arrangement_shortcuts_supply_valid_parameters() {
+    use crate::commands::{find, parse_shortcut, validate};
+    for (command, key, entries) in [
+        ("props.align", "edge", super::selection::ALIGN_KEYS),
+        ("props.distribute", "axis", super::selection::DISTRIBUTE_KEYS),
+    ] {
+        for &(_, _, value, shortcut) in entries {
+            assert!(parse_shortcut(shortcut).is_some(), "{shortcut}");
+            validate(find(command).unwrap(), &json!({(key):value})).unwrap();
+        }
+    }
+}
+
+#[test]
+fn save_as_supersedes_a_pending_original_path_lookup() {
+    let mut h = Harness::new();
+    h.open_document("docx", 5);
+    h.sent();
+    h.app.save_active();
+    let lookup = h.sent();
+    let path = std::env::temp_dir().join("new-copy.docx");
+    crate::dialogs::set_test_answers(Some([path.clone()].into_iter().collect()));
+    h.app.invoke("file.save_as", json!({})).unwrap();
+    crate::dialogs::set_test_answers(None);
+    let writes = h.sent();
+    assert_eq!(methods(&writes), ["artifact.save"]);
+    assert_eq!(writes[0].2["target_path"], json!(path));
+    h.answer(&lookup, "artifact.save_state", Ok(json!({
+        "artifact_id":"a1", "workspace_revision":5, "target_path":"C:/old.docx", "target_hash":"known",
+        "saved_revision":4, "dirty":true, "externally_modified":false
+    })));
+    assert!(h.sent().is_empty());
+}
+
+#[test]
+fn unsent_speaker_notes_guard_exit_and_delay_file_save_until_confirmation() {
+    let mut h = deck_harness(1);
+    h.sent();
+    let active = h.app.active.as_ref().unwrap();
+    let key = (active.id.clone(), h.app.current_page_id().unwrap().1);
+    h.app.page_note_drafts.insert(key.clone(), super::drafts::PageNote { text: "발표".into(), revision: active.revision, ticket: None });
+    h.app.save_path = "C:/out/notes.pptx".into();
+    assert!(h.app.guard_file_leave(super::close_guard::FileLeave::Close));
+    h.app.save_active();
+    let sent = h.sent();
+    assert!(methods(&sent).contains(&"changes.apply"));
+    assert!(!methods(&sent).contains(&"artifact.save"));
+    h.answer(&sent, "changes.apply", Err(designllm_contracts::DltError::invalid("stale")));
+    assert_eq!(h.app.page_note_drafts[&key].text, "발표");
+    assert!(h.app.save_after_notes.is_none());
+}
+
+#[test]
+fn document_format_is_independent_of_paper_size_and_home_activity_closes() {
+    use designllm_contracts::ArtifactKind;
+    let mut h = Harness::new();
+    h.sent();
+    for (kind, name) in [(ArtifactKind::Docx, "docx"), (ArtifactKind::Hwp, "hwp"), (ArtifactKind::Hwpx, "hwpx")] {
+        h.app.home.document_kind = kind;
+        h.app.invoke("home.create", json!({"tile":"document", "preset":"a4"})).unwrap();
+        assert!(h.sent().iter().any(|r| r.1 == "artifact.create" && r.2["kind"] == name && r.2["size"].is_object()));
+        assert_eq!(super::chrome::origin_extension(kind), format!(".{name}"));
+    }
+    h.app.invoke("nav.home", json!({})).unwrap();
+    h.app.live.enabled = true;
+    h.app.invoke("nav.toggle_right", json!({})).unwrap();
+    assert!(h.app.right_dock_tabs(false).is_empty());
+}
+
+#[test]
+fn gui_schema_errors_identify_the_action_without_raw_json_paths() {
+    let mut h = opened();
+    h.app.invoke_ui("edit.rename", json!({}));
+    let message = h.message().unwrap().1;
+    assert!(message.contains("이름 바꾸기") && !message.contains("edit.rename"));
+}

@@ -79,7 +79,8 @@ pub(crate) struct Face {
     /// has no OS/2 table.
     pub win_ascent: i16,
     /// OS/2 `fsSelection` USE_TYPO_METRICS (bit 7): `ascender`, `descender` and `line_gap` are then the typo values, and Word lays
-    /// out a Latin line by them alone, not by the Windows height (docs/office/word-ealine-model.md §6.1).
+    /// out a Latin line by them alone, not by the Windows height (docs/office/word-ealine-model.md §6.1). Also set for Cambria
+    /// Math, whose OS/2 table is version 3: the three are then the hhea values, two units of 2048 more (record 313).
     pub typo_metrics: bool,
     /// Whether the font claims an East Asian code page (OS/2 `ulCodePageRange1` bits 17 to 21: Japanese, simplified and
     /// traditional Chinese, Korean Wansung and Johab). Word lays out a line of such a face 1.3 times as high as the font's own
@@ -159,7 +160,7 @@ impl Face {
             line_gap: ttf.line_gap(),
             win_descent: ttf.tables().os2.map(|os2| -os2.windows_descender()).unwrap_or(-ttf.descender()),
             win_ascent: ttf.tables().os2.map(|os2| os2.windows_ascender()).unwrap_or(ttf.ascender()),
-            typo_metrics: ttf.tables().os2.is_some_and(|os2| os2.use_typographic_metrics()),
+            typo_metrics: typo_metrics_bit(&ttf),
             east_asian: east_asian_code_page(&ttf),
             scripts: ttf.tables().os2.map(|os2| {
                 let (sup, sub) = (os2.superscript_metrics(), os2.subscript_metrics());
@@ -263,6 +264,16 @@ fn east_asian_code_page(ttf: &ttf_parser::Face<'_>) -> bool {
         .filter(|os2| os2.get(0..2).is_some_and(|v| u16::from_be_bytes([v[0], v[1]]) >= 1))
         .and_then(|os2| os2.get(78..82))
         .is_some_and(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) & (0x1F << 17) != 0)
+}
+
+/// Whether the OS/2 `fsSelection` (at byte 62) has bit 7, in a table of any version: Word honours it in Cambria Math's version 3
+/// table, where `ttf_parser` ignores it (record 313: text and ① in Cambria Math 10 pt on a line of 11.78 pt, not the 55.80 pt of
+/// its Windows height).
+fn typo_metrics_bit(ttf: &ttf_parser::Face<'_>) -> bool {
+    ttf.raw_face()
+        .table(ttf_parser::Tag::from_bytes(b"OS/2"))
+        .and_then(|os2| os2.get(62..64))
+        .is_some_and(|b| u16::from_be_bytes([b[0], b[1]]) & (1 << 7) != 0)
 }
 
 /// Family names of every face parsed in this process, by (file sha256, face index). Content-derived,

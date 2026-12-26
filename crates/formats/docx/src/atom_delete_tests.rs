@@ -41,6 +41,58 @@ fn a_later_edit_after_a_deleted_picture_keeps_the_other_picture() {
     let (xml, _) = doc.saved();
     let paragraphs = body_paragraphs(&xml);
     assert!(!paragraphs[0].contains(r#"<wp:docPr id="1""#) && paragraphs[0].contains(r#"<wp:docPr id="2""#), "{xml}");
+    assert_protected(&doc, "Picture 2");
+    let second = designllm_contracts::new_id();
+    doc.apply(vec![Operation::SplitParagraph { paragraph_id: id, offset: 3, new_paragraph_id: second.clone() }]).unwrap();
+    doc.apply(vec![delete(&doc, &second, 0, 0, "Z")]).unwrap();
+    assert_eq!(doc.saved().1, ["XAB", "Z\u{FFFC}YC"]);
+    assert_protected(&doc, "Picture 2");
+}
+
+fn assert_protected(doc: &Doc, original: &str) {
+    let mut package = designllm_package::Package::open(&doc.save_bytes()).unwrap();
+    let name = crate::write::MAIN_DOCUMENT_PART;
+    let xml = std::str::from_utf8(package.part(name).unwrap()).unwrap();
+    assert!(xml.contains(original));
+    package.set_part(name, xml.replacen(original, "changed", 1).into_bytes()).unwrap();
+    let report = crate::verify::verify_output(doc.artifact(), &package.encode().unwrap());
+    assert!(report.diagnostics.iter().any(|d| d.blocking && d.code == crate::diag::PROTECTED_CHANGED), "{report:?}");
+}
+
+#[test]
+fn a_second_deletion_keeps_the_last_fields_markers_protected() {
+    let mut doc = Doc::open(&format!("<w:p>{FIELD}{FIELD}{FIELD}</w:p>"), false);
+    let id = doc.paragraphs()[0].id.clone();
+    for _ in 0..2 {
+        doc.apply(vec![delete(&doc, &id, 0, 3, "")]).unwrap();
+    }
+    assert_eq!(doc.saved().1, ["LMN"]);
+    assert_protected(&doc, "QUOTE");
+}
+
+#[test]
+fn typing_after_a_final_link_keeps_its_formatting_outside_the_link() {
+    let body = r#"<w:p><w:r><w:t>A</w:t></w:r><w:hyperlink w:anchor="mark"><w:r><w:t>L</w:t></w:r><w:r><w:rPr><w:rStyle w:val="Hyperlink"/><w:i/></w:rPr><w:t>M</w:t></w:r></w:hyperlink></w:p>"#;
+    for track in [false, true] {
+        let mut doc = Doc::open(body, track);
+        doc.apply(vec![delete(&doc, &doc.id("ALM"), 3, 3, "X")]).unwrap();
+        let (xml, reopened) = doc.saved();
+        assert_eq!(reopened, ["ALMX"]);
+        let after = xml.split_once("</w:hyperlink>").unwrap().1;
+        assert!(after.contains(r#"<w:rPr><w:rStyle w:val="Hyperlink"/><w:i/></w:rPr>"#) && after.contains(">X</w:t>"), "{xml}");
+        assert_eq!(after.contains("<w:ins "), track);
+    }
+}
+
+#[test]
+fn typing_past_a_link_keeps_its_hidden_deletion_and_bookmark_together() {
+    let body = r#"<w:p><w:bookmarkStart w:id="1" w:name="mark"/><w:hyperlink w:anchor="mark"><w:r><w:t>LM</w:t></w:r><w:del w:id="6" w:author="Other"><w:r><w:delText>D</w:delText></w:r></w:del></w:hyperlink><w:bookmarkEnd w:id="1"/></w:p>"#;
+    let mut doc = Doc::open(body, false);
+    doc.apply(vec![delete(&doc, &doc.id("LM"), 2, 2, "X")]).unwrap();
+    let (xml, reopened) = doc.saved();
+    assert_eq!(reopened, ["LMX"]);
+    assert_eq!(xml.matches("<w:hyperlink ").count(), 1);
+    assert!(xml.contains(r#"</w:del></w:hyperlink><w:bookmarkEnd w:id="1"/><w:r><w:t xml:space="preserve">X"#), "{xml}");
 }
 
 const FIELD: &str = r#"<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> QUOTE "LMN" </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>LMN</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r>"#;

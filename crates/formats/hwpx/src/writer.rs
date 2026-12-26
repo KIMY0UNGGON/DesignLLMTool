@@ -7,11 +7,16 @@ use designllm_contracts::{
     sha256, AssetRef, AssetStore, Diagnostic, DltResult, FlowBlock, FlowDocument, Node, Paragraph, PageSetup,
     ParagraphFormat, Section, Style, Table, TableCell, TextRun, EMU_PER_HWPUNIT,
 };
+use designllm_flow::TableInsets;
+use designllm_hwp::table_grid::line_sizes;
 use designllm_package::Package;
 
 use crate::diag;
 use crate::doc::{self, Loaded};
-use crate::header::{child_el, HeaderPlan, NativeLine, PCharPr, PHeader, PParaPr};
+use crate::hidden::Placed;
+use designllm_flow::character_spacing::{self, Spacings};
+
+use crate::header::{child_el, paragraph_font_size, same_shape, HeaderPlan, NativeLine, PCharPr, PHeader, PParaPr, Restyle};
 use crate::ops::{new_host_line, paragraph_line, NativeLines};
 use crate::package::{self, CONTENT_HPF, HEADER, PREVIEW_IMAGE, PREVIEW_TEXT};
 use crate::section::{cache_keys, leading_section_head, AtomKind, PAtom, PBlock, PCell, PHidden, PImage, PPara, PSection, PTable};
@@ -20,8 +25,9 @@ use crate::xmlx::{esc_attr, esc_text, render_key, render_part, InlineRun, Item, 
 
 /// Row height used for generated tables, in HWPUNIT.
 const GENERATED_ROW_HU: i64 = 2000;
-/// Cell and table margins used for generated tables, in HWPUNIT.
+/// Cell margins and outer margins used for generated tables, in HWPUNIT.
 const CELL_MARGIN_HU: i64 = 141;
+const TABLE_MARGIN_HU: i64 = 283;
 
 /// Output of a save: the package bytes and the diagnostics of the plan.
 pub struct Written {
@@ -91,9 +97,104 @@ fn grid_changed(orig: &PTable, art: &Table, grid: &[Vec<(usize, usize, usize)>])
     })
 }
 
-/// Height of a file row: the first of its cells that spans one row, or the generated height when it has none.
-fn orig_row_height(orig: &PTable, r: usize) -> i64 {
-    orig.rows[r].iter().find(|cell| cell.row_span == 1 && cell.height_hu > 0).map_or(GENERATED_ROW_HU, |cell| cell.height_hu)
+/// Heights of the file's rows: a cell on one row gives its height, and merged cells give those of the other rows
+/// (`table_grid::line_sizes`). The generated height when no cell tells.
+fn orig_row_heights(orig: &PTable) -> Vec<i64> {
+    let cells: Vec<(usize, usize, i64)> =
+        orig.rows.iter().enumerate().flat_map(|(r, cells)| cells.iter().map(move |cell| (r, cell.row_span as usize, cell.height_hu))).collect();
+    line_sizes(orig.rows.len(), &cells).into_iter().map(|height| height.unwrap_or(GENERATED_ROW_HU)).collect()
+}
+
+/// The file rows that went because no cell starts on them any more (`table_grid`: the row before takes their height), as
+/// opposed to deleted rows. The model holds no row heights, so this is read from what became of the cells that lay on
+/// the row: they went into a merged cell that lies over them now, or with a deleted column. When neither shows (empty
+/// cells merged upwards at the same width), the row counts as deleted and its height goes.
+fn collapsed_rows(orig: &PTable, art: &Table, grid: &[Vec<(usize, usize, usize)>], matched: &[Option<usize>], art_widths: &[i64]) -> Vec<bool> {
+    let edges = |widths: &[i64]| -> Vec<i64> {
+        std::iter::once(0).chain(widths.iter().scan(0, |x, w| { *x += w; Some(*x) })).collect()
+    };
+    let (orig_x, art_x) = (edges(&orig.widths_hu), edges(art_widths));
+    let orig_edge = |column: u32| orig_x[(column as usize).min(orig_x.len() - 1)];
+    let orig_range = |cell: &PCell| orig_edge(cell.col)..orig_edge(cell.col + cell.col_span);
+    let within = |inner: &std::ops::Range<i64>, outer: &std::ops::Range<i64>| outer.start <= inner.start && inner.end <= outer.end;
+    let kept: HashSet<&str> = art.rows.iter().flatten().map(|cell| cell.id.as_str()).collect();
+    let is_kept = |cell: &PCell| kept.contains(cell.id.as_str());
+    let kept_columns: HashSet<u32> = orig.rows.iter().flatten().filter(|cell| is_kept(cell)).map(|cell| cell.col).collect();
+    let orig_cell: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|cell| (cell.id.as_str(), cell)).collect();
+    let narrower = art_x.last() < orig_x.last();
+    (0..orig.rows.len())
+        .map(|r| {
+            let cells = &orig.rows[r];
+            if matched.contains(&Some(r)) || cells.iter().any(is_kept) {
+                return false;
+            }
+            if narrower && cells.iter().all(|cell| !kept_columns.contains(&cell.col)) {
+                return true;
+            }
+            let Some(before) = matched.iter().rposition(|m| m.is_some_and(|p| p < r)) else { return false };
+            let over = || {
+                grid.iter().enumerate().take(before + 1).flat_map(|(a, places)| places.iter().zip(&art.rows[a]).map(move |(&(c, cs, rs), cell)| (a, c, cs, rs, cell))).filter(|&(a, _, _, rs, _)| a + rs > before)
+            };
+            // The cells that lay on the row: those that started on it, and merged cells from above.
+            let from_above = orig.rows[..r].iter().enumerate().flat_map(|(p, cells)| cells.iter().filter(move |cell| p + cell.row_span as usize > r));
+            cells.iter().chain(from_above).filter(|cell| !is_kept(cell)).any(|gone| {
+                let range = orig_range(gone);
+                over().any(|(_, c, cs, _, cell)| {
+                    within(&range, &(art_x[c]..art_x[c + cs]))
+                        && orig_cell.get(cell.id.as_str()).is_some_and(|before| {
+                            !within(&range, &orig_range(before)) || gone.blocks.iter().any(|block| cell.blocks.iter().any(|b| block_id(b) == block.id()))
+                        })
+                })
+            })
+        })
+        .collect()
+}
+
+/// The file row an artifact row copies, among the rows `matched` pairs (`match_rows`): its own; for a new row the one after it,
+/// or the one before it at the end of the table (`table_grid`).
+fn copied_row(matched: &[Option<usize>], a: usize) -> Option<usize> {
+    (a..matched.len()).find(|&q| matched[q].is_some()).or_else(|| (0..a).rfind(|&p| matched[p].is_some()))
+}
+
+/// The row heights of a table whose grid changed (`plan_structure`): a paired row keeps its height and takes those of the rows
+/// that collapsed into it, and a new row has the height of the row it copies.
+fn structure_row_heights(orig: &PTable, art: &Table, grid: &[Vec<(usize, usize, usize)>], matched: &[Option<usize>], widths_hu: &[i64]) -> Vec<i64> {
+    let orig_h = orig_row_heights(orig);
+    let mut row_h: Vec<i64> = matched.iter().map(|m| m.map_or(0, |r| orig_h[r])).collect();
+    for (r, _) in collapsed_rows(orig, art, grid, matched, widths_hu).iter().enumerate().filter(|(_, &collapsed)| collapsed) {
+        if let Some(a) = matched.iter().rposition(|m| m.is_some_and(|p| p < r)) {
+            row_h[a] += orig_h[r];
+        }
+    }
+    for a in 0..row_h.len() {
+        row_h[a] = row_h[copied_row(matched, a).unwrap_or(a)];
+    }
+    row_h
+}
+
+/// The file row of each cell of the file's table by cell id.
+fn orig_rows_by_cell(orig: &PTable) -> HashMap<&str, usize> {
+    orig.rows.iter().enumerate().flat_map(|(r, cells)| cells.iter().map(move |c| (c.id.as_str(), r))).collect()
+}
+
+/// What the layout draws the table `art` with: its frame and its row heights (`HangulLayout::row_heights`), as the save writes
+/// them. `orig` is the file's table, `None` for one that the save generates.
+pub(crate) fn drawn_table(orig: Option<&PTable>, art: &Table) -> (TableInsets, Vec<i64>) {
+    let Some(orig) = orig else {
+        let hu = |v: i64| v * EMU_PER_HWPUNIT;
+        let frame = TableInsets { cell_padding: [hu(CELL_MARGIN_HU); 4], outside_left: hu(TABLE_MARGIN_HU), outside_top: hu(TABLE_MARGIN_HU), outside_bottom: hu(TABLE_MARGIN_HU) };
+        return (frame, vec![hu(GENERATED_ROW_HU); art.rows.len()]);
+    };
+    let spans: Vec<Vec<(u32, u32)>> = art.rows.iter().map(|row| row.iter().map(|c| (c.column_span, c.row_span)).collect()).collect();
+    let heights = match crate::table_edit::place(&spans, art.column_widths.len()) {
+        Ok(grid) if grid_changed(orig, art, &grid) => {
+            let widths_hu: Vec<i64> = art.column_widths.iter().map(|w| w / EMU_PER_HWPUNIT).collect();
+            let matched = match_rows(orig, art, &orig_rows_by_cell(orig));
+            structure_row_heights(orig, art, &grid, &matched, &widths_hu)
+        }
+        _ => orig_row_heights(orig),
+    };
+    (orig.frame, heights.into_iter().map(|height| height * EMU_PER_HWPUNIT).collect())
 }
 
 /// Pairs artifact rows with file rows, in order, so that the number of cells they share is largest. An empty artifact
@@ -200,6 +301,8 @@ fn shape_eq(a: &ParagraphFormat, b: &ParagraphFormat) -> bool {
         && a.space_after == b.space_after
         && designllm_flow::line_spacing::same_line_spacing(a, b)
         && a.indent == b.indent
+        && a.left_indent == b.left_indent
+        && a.right_indent == b.right_indent
 }
 
 pub(crate) fn format_eq(a: &ParagraphFormat, b: &ParagraphFormat) -> bool {
@@ -214,6 +317,23 @@ fn page_break_value(original: Option<&str>, on: bool) -> &'static str {
         (_, true) => "1",
         (_, false) => "0",
     }
+}
+
+/// The format that paragraph `orig` reads back with after a new style, when nothing else changes: the format of its new
+/// shape `base`, the line pitch for the glyphs of `runs`, and its own page break.
+pub(crate) fn restyled_format(orig: &PPara, base: &PParaPr, restyle: Restyle<'_>, runs: &[TextRun]) -> DltResult<ParagraphFormat> {
+    let size = paragraph_font_size(runs, restyled_base_size(orig, restyle)?);
+    Ok(ParagraphFormat {
+        line_spacing: base.line.pitch(size).0,
+        page_break_before: crate::section::flag_on(orig.page_break_attr.as_deref()) || base.format.page_break_before,
+        ..base.format.clone()
+    })
+}
+
+/// Font size of a paragraph's first character shape after a new style, which an empty paragraph takes its pitch from.
+pub(crate) fn restyled_base_size(orig: &PPara, restyle: Restyle<'_>) -> DltResult<Option<i64>> {
+    let own = orig.orig_cps.first().and_then(|cp| restyle.header.char_pr(*cp));
+    own.map(|own| restyle.char(own).map(|(_, _, style)| style.font_size)).transpose().map_err(diag::malformed)
 }
 
 fn setup_eq(a: &PageSetup, b: &PageSetup) -> bool {
@@ -241,6 +361,12 @@ pub(crate) fn normalized_runs(runs: &[TextRun]) -> Vec<(String, Style, bool)> {
     out
 }
 
+/// Whether a character shape with `spacings` gives a run of `font_size` the letter spacing `letter`: some language class
+/// of the shape has that value. No letter spacing is always there.
+fn spacing_has(spacings: &Spacings, font_size: i64, letter: Option<i64>) -> bool {
+    letter.is_none_or(|v| v == 0 || spacings.iter().any(|p| *p != 0 && font_size > 0 && font_size * p / 100 == v))
+}
+
 fn group_items(items: Vec<(u32, Item)>) -> Vec<InlineRun> {
     let mut runs: Vec<InlineRun> = Vec::new();
     for (char_pr, item) in items {
@@ -252,12 +378,50 @@ fn group_items(items: Vec<(u32, Item)>) -> Vec<InlineRun> {
     runs
 }
 
-fn hidden_item(h: &PHidden) -> Item {
-    if h.in_t {
-        Item::TAtom(h.key.clone())
-    } else {
-        Item::RAtom(h.key.clone())
+/// A piece of a paragraph being written: shown content with its character shape, or a hidden item.
+enum Slot<'a> {
+    Shown(u32, Item),
+    Hidden(Placed<'a>),
+}
+
+/// The slots of one text run: its text around the hidden items that `cuts` puts in it. Takes those items from `hidden`.
+fn cut_text<'a>(slots: &mut Vec<Slot<'a>>, hidden: &mut std::iter::Peekable<impl Iterator<Item = ((usize, usize), Placed<'a>)>>, run: usize, text: &str, char_pr: u32) {
+    let mut from = 0;
+    while let Some(((_, byte), placed)) = hidden.next_if(|((r, _), _)| *r <= run) {
+        if byte > from {
+            slots.push(Slot::Shown(char_pr, Item::Text(text[from..byte].to_owned())));
+            from = byte;
+        }
+        slots.push(Slot::Hidden(placed));
     }
+    if from < text.len() {
+        slots.push(Slot::Shown(char_pr, Item::Text(text[from..].to_owned())));
+    }
+}
+
+/// The items of `slots` with their character shapes. A hidden item keeps the shape it has in the file while the text beside it
+/// has that shape; when that text got another shape, the item gets it too if it had the text's shape in the file. In a paragraph
+/// without text it gets `empty`.
+fn settle_slots(slots: Vec<Slot<'_>>, empty: u32, item: impl Fn(&PHidden) -> DltResult<Item>) -> DltResult<Vec<(u32, Item)>> {
+    let shown: Vec<Option<u32>> = slots.iter().map(|slot| if let Slot::Shown(cp, _) = slot { Some(*cp) } else { None }).collect();
+    let mut items = Vec::with_capacity(slots.len());
+    for (index, slot) in slots.into_iter().enumerate() {
+        items.push(match slot {
+            Slot::Shown(cp, item) => (cp, item),
+            Slot::Hidden(placed) => {
+                let own = placed.item.char_pr;
+                let before = shown[..index].iter().rev().find_map(|cp| *cp);
+                let after = shown[index + 1..].iter().find_map(|cp| *cp);
+                let cp = match before.or(after) {
+                    None => empty,
+                    Some(beside) if before != Some(own) && after != Some(own) && crate::hidden::shares_shape(placed.owner, placed.item) => beside,
+                    Some(_) => own,
+                };
+                (cp, item(placed.item)?)
+            }
+        });
+    }
+    Ok(items)
 }
 
 fn atom_item(a: &PAtom) -> Item {
@@ -284,6 +448,8 @@ struct Planner<'a> {
     loaded: &'a Loaded,
     header: &'a PHeader,
     lines: &'a NativeLines,
+    /// The section part being planned.
+    part: String,
     hxml: &'a Xml<'a>,
     hplan: HeaderPlan,
     header_changed: bool,
@@ -293,9 +459,12 @@ struct Planner<'a> {
     /// Pictures that a figure link may update: block id to the render hash the link names.
     figure_targets: &'a BTreeMap<String, String>,
     /// The tabs, line breaks and inline objects of the section being planned that moved to another paragraph (Enter before
-    /// them, record 412): run id to the bytes of the object and of the hidden items after it, each with whether it goes
-    /// inside `hp:t`.
-    moved_atoms: HashMap<String, Vec<MovedPiece>>,
+    /// them, record 412): run id to the object.
+    moved_atoms: HashMap<String, MovedPiece>,
+    /// The hidden items of the section being planned by the paragraph that holds them (`crate::hidden`).
+    hidden: HashMap<String, Vec<Placed<'a>>>,
+    /// The bytes of those items by their anchor, for a paragraph the file does not have.
+    hidden_bytes: HashMap<String, Vec<u8>>,
 }
 
 impl<'a> Planner<'a> {
@@ -366,32 +535,78 @@ impl<'a> Planner<'a> {
     }
 
     /// Character shape id for a run style. Reuses an original shape when one has the same style.
-    fn char_for(&mut self, orig: &PPara, style: &Style, prefer: Option<u32>) -> DltResult<u32> {
+    fn char_for(&mut self, orig: &PPara, style: &Style, prefer: Option<u32>, restyle: Option<Restyle<'_>>, text: &str) -> DltResult<u32> {
+        if restyle.is_some() {
+            return self.char_from(prefer.unwrap_or(orig.base_char_pr), Some(style), restyle);
+        }
         if let Some(p) = prefer {
-            if self.header.char_pr(p).map(|c| &c.style) == Some(style) {
+            if self.header.char_pr(p).is_some_and(|c| same_shape(&c.style, style)) {
                 return Ok(p);
             }
         }
-        for cp in &orig.orig_cps {
-            if self.header.char_pr(*cp).map(|c| &c.style) == Some(style) {
-                return Ok(*cp);
-            }
-        }
         let base = self.header.char_pr(orig.base_char_pr).ok_or_else(|| diag::malformed("missing base charPr"))?;
-        self.hplan.char_pr_for(self.hxml, self.header, base, style).map_err(diag::malformed)
+        let mut shapes: Vec<&PCharPr> = orig.orig_cps.iter().filter_map(|cp| self.header.char_pr(*cp)).collect();
+        shapes.extend(self.header.char_prs.iter());
+        self.spaced_char(base, &shapes, style, text)
+    }
+
+    /// Character shape id for a run whose style is not the shape of a run the file had: a shape of `shapes` with the
+    /// style (its letter spacing aside), whose spacing gives the run its letter spacing, else a shape derived from `base`.
+    /// A letter spacing that no shape of the style has is refused: the save would drop it.
+    fn spaced_char(&mut self, base: &PCharPr, shapes: &[&PCharPr], style: &Style, text: &str) -> DltResult<u32> {
+        let Some(letter) = style.letter_spacing else {
+            return self.hplan.char_pr_for(self.hxml, self.header, base, style).map_err(diag::malformed);
+        };
+        // The shape the new run takes its spacing from: one with the style, whose class of the text gives the value; else one
+        // with the style that has the value in some class; else any shape of the document that has it (a run copied from
+        // another style); else the base. Each shape's percent is taken at its own font size.
+        let same = |c: &PCharPr| same_shape(&c.style, style);
+        let has = |c: &PCharPr| spacing_has(&c.spacings, c.style.font_size, Some(letter));
+        let exact = shapes.iter().copied().find(|c| same(c) && character_spacing::letter_spacing(c.style.font_size, &c.spacings, text) == Some(letter));
+        let source = exact
+            .or_else(|| shapes.iter().copied().find(|c| same(c) && has(c)))
+            .or_else(|| shapes.iter().copied().find(|c| has(c)))
+            .or_else(|| has(base).then_some(base));
+        match source {
+            Some(source) => self.hplan.char_pr_for(self.hxml, self.header, source, style).map_err(diag::malformed),
+            None => Err(diag::unsupported("character spacing (자간) of a new text cannot be set in HWPX: no character shape of the document has it")),
+        }
     }
 
     /// Character shape id for a run the file had with shape `own`: `own` while its style still matches, else a shape
-    /// derived from it, so the fields the model does not carry stay with the run.
-    fn char_from(&mut self, own: u32, style: &Style) -> DltResult<u32> {
+    /// derived from it, so the fields the model does not carry stay with the run. With a new paragraph style, the shape the
+    /// style's rule gives `own` is the base; without `style`, the run takes that shape as it is.
+    fn char_from(&mut self, own: u32, style: Option<&Style>, restyle: Option<Restyle<'_>>) -> DltResult<u32> {
         let base = self.header.char_pr(own).ok_or_else(|| diag::malformed("missing charPr"))?;
-        if base.style == *style {
+        if let Some(restyle) = restyle {
+            let (base, ov, inherited) = restyle.char(base).map_err(diag::malformed)?;
+            return self.hplan.char_pr_from(self.hxml, self.header, &base, ov, style.unwrap_or(&inherited)).map_err(diag::malformed);
+        }
+        let Some(style) = style else { return Ok(own) };
+        // The letter spacing of a run the file had is a value of its shape (it follows the text's class, which may have
+        // changed); a derived shape keeps the spacings of its base, so a value the base does not have would be dropped.
+        if !spacing_has(&base.spacings, base.style.font_size, style.letter_spacing) {
+            return Err(diag::unsupported("character spacing (자간) cannot be set in HWPX"));
+        }
+        if same_shape(&base.style, style) {
             return Ok(own);
         }
         self.hplan.char_pr_for(self.hxml, self.header, base, style).map_err(diag::malformed)
     }
 
-    fn inline_runs(&mut self, orig: &PPara, art: &Paragraph) -> DltResult<Vec<InlineRun>> {
+    fn edited_char(&mut self, edit: crate::ops::CharEdit, fallback: u32, run: &TextRun, restyle: Option<Restyle<'_>>) -> DltResult<u32> {
+        let own = self.header.char_pr(edit.source.unwrap_or(fallback)).ok_or_else(|| diag::malformed("missing range charPr"))?;
+        let restyled = restyle.map(|r| r.char(own)).transpose().map_err(diag::malformed)?;
+        let (base, mut ov) = match restyled {
+            Some((ref base, ov, _)) => (base, ov),
+            None => (own, Overrides::default()),
+        };
+        HeaderPlan::set_metrics(self.hxml, base, &mut ov, edit.metrics).map_err(diag::malformed)?;
+        self.hplan.char_pr_from(self.hxml, self.header, base, ov, &run.style).map_err(diag::malformed)
+    }
+
+    fn inline_runs(&mut self, orig: &PPara, art: &Paragraph, restyle: Option<Restyle<'_>>) -> DltResult<Vec<InlineRun>> {
+        let base_char = self.char_from(orig.base_char_pr, None, restyle)?;
         // The paragraph's objects by run id, in the file's order. The paragraph keeps them in that order; one that Enter moved
         // to the next paragraph (`moved_atoms`) leaves it, and the ones of the next paragraph that a join brought
         // (`moved_atoms` too) come after them.
@@ -424,76 +639,100 @@ impl<'a> Planner<'a> {
         if own.iter().any(|(id, atom)| !kept.contains(atom) && !self.moved_atoms.contains_key(id)) {
             return Err(diag::unsupported("inline objects cannot be added or removed inside an existing paragraph"));
         }
-        let mut items: Vec<(u32, Item)> = Vec::new();
-        for h in &orig.hidden_start {
-            items.push((orig.base_char_pr, hidden_item(h)));
-        }
+        let placed = self.hidden.get(&art.id).cloned().unwrap_or_default();
+        let mut hidden = crate::hidden::cuts(art, &placed).into_iter().zip(placed).peekable();
+        let mut slots: Vec<Slot<'_>> = Vec::new();
         let mut kept = kept.into_iter();
-        for run in &art.runs {
+        for (index, run) in art.runs.iter().enumerate() {
+            if run.protected {
+                cut_text(&mut slots, &mut hidden, index, "", base_char);
+            }
             if run.protected && !own.contains_key(&run.id) {
                 // An object a join brought from the next paragraph (record 412), written from the file by its anchor.
-                let cp = self.char_for(orig, &run.style, None)?;
-                for piece in self.moved_atoms.get(&run.id).expect("checked above") {
-                    items.push((cp, if piece.in_t { Item::TAtom(piece.key.clone()) } else { Item::RAtom(piece.key.clone()) }));
-                }
+                let cp = self.char_for(orig, &run.style, None, restyle, &run.text)?;
+                let piece = self.moved_atoms.get(&run.id).expect("checked above");
+                slots.push(Slot::Shown(cp, if piece.in_t { Item::TAtom(piece.key.clone()) } else { Item::RAtom(piece.key.clone()) }));
             } else if run.protected {
                 let atom = &orig.atoms[kept.next().expect("counted above")];
-                let cp = self.char_for(orig, &run.style, Some(atom.char_pr))?;
-                items.push((cp, atom_item(atom)));
-                for h in &atom.hidden_after {
-                    items.push((cp, hidden_item(h)));
-                }
+                let cp = self.char_for(orig, &run.style, Some(atom.char_pr), restyle, &run.text)?;
+                slots.push(Slot::Shown(cp, atom_item(atom)));
             } else if !run.text.is_empty() {
                 if run.text.contains(TAB_CHAR) || run.text.contains(LINE_BREAK_CHAR) {
                     return Err(diag::unsupported("tab and line-break characters cannot be inserted as text in HWPX"));
                 }
                 // A run the file had keeps its own shape, so runs of one style stay apart when the file kept them apart.
-                let own = (0..orig.runs.len())
-                    .find(|&i| crate::section::flow_run_id(&orig.id, i) == run.id)
-                    .and_then(|i| orig.run_cps.get(i).copied());
-                let cp = match own {
-                    Some(own) => self.char_from(own, &run.style)?,
-                    None => self.char_for(orig, &run.style, None)?,
+                let cp = match (self.lines.chars.get(&run.id), orig.run_shape(&run.id)) {
+                    (Some(edit), _) => self.edited_char(*edit, orig.base_char_pr, run, restyle)?,
+                    (None, Some(own)) => self.char_from(own, Some(&run.style), restyle)?,
+                    (None, None) => self.char_for(orig, &run.style, None, restyle, &run.text)?,
                 };
-                items.push((cp, Item::Text(run.text.clone())));
+                cut_text(&mut slots, &mut hidden, index, &run.text, cp);
             }
         }
+        slots.extend(hidden.map(|(_, placed)| Slot::Hidden(placed)));
+        let items = settle_slots(slots, base_char, |h| Ok(if h.in_t { Item::TAtom(h.key.clone()) } else { Item::RAtom(h.key.clone()) }))?;
         let runs = group_items(items);
         if runs.is_empty() {
-            // Every character is gone. One empty run keeps the base shape, which the reader takes the size from.
-            return Ok(vec![InlineRun { char_pr: orig.base_char_pr, items: Vec::new() }]);
+            // Every character is gone. One empty run keeps the shape of the model's empty run, which the reader takes the size from.
+            let char_pr = match art.runs.iter().rev().find(|run| !run.protected) {
+                Some(run) if self.lines.chars.contains_key(&run.id) => self.edited_char(self.lines.chars[&run.id], orig.base_char_pr, run, restyle)?,
+                Some(run) => self.char_for(orig, &run.style, None, restyle, &run.text)?,
+                None => base_char,
+            };
+            return Ok(vec![InlineRun { char_pr, items: Vec::new() }]);
         }
         Ok(runs)
     }
 
     fn plan_paragraph(&mut self, orig: &PPara, art: &Paragraph, ov: &mut Overrides) -> DltResult<bool> {
-        let runs_changed = normalized_runs(&orig.runs) != normalized_runs(&art.runs);
+        let placed = self.hidden.get(&orig.id).map_or(&[][..], Vec::as_slice);
+        // A floating object that the change removed goes on its own; the runs around it stay as written.
+        let gone: Vec<&str> = crate::hidden::items(orig).map(|h| h.key.as_str()).filter(|key| self.is_gone(&self.part, key)).collect();
+        let hidden_moved = !crate::hidden::items(orig).filter(|h| !gone.contains(&h.key.as_str())).map(|h| (&h.key, h.at)).eq(placed.iter().map(|p| (&p.item.key, p.at)));
+        ov.drop.extend(gone.iter().map(|key| key.to_string()));
+        let mut runs_changed = hidden_moved || art.runs.iter().any(|r| self.lines.chars.contains_key(&r.id)) || normalized_runs(&orig.runs) != normalized_runs(&art.runs);
         let style_changed = orig.style_ref != art.style_ref;
-        let base = self.header.para_pr(orig.para_pr).ok_or_else(|| diag::malformed("missing paraPr"))?;
-        let line = paragraph_line(art, Some((&orig.format, &base.line)), self.lines).map_err(diag::unsupported)?;
+        let own = self.header.para_pr(orig.para_pr).ok_or_else(|| diag::malformed("missing paraPr"))?;
+        // With a new style, the shape the style's rule gives the paragraph is what the model's format is compared with.
+        let restyle = self.header.restyle(orig.style_ref.as_deref(), art.style_ref.as_deref(), self.lines.resets.contains(&art.id));
+        let restyled = restyle.map(|r| r.para(own)).transpose().map_err(diag::malformed)?;
+        let (base, base_ov) = restyled.as_ref().map_or_else(|| (own, Overrides::default()), |(shape, ov)| (shape, ov.clone()));
+        let base_format = match restyle {
+            Some(restyle) => restyled_format(orig, base, restyle, &art.runs)?,
+            None => orig.format.clone(),
+        };
+        for cp in restyle.iter().flat_map(|_| std::iter::once(&orig.base_char_pr).chain(&orig.orig_cps)) {
+            runs_changed |= self.char_from(*cp, None, restyle)? != *cp;
+        }
+        let line = paragraph_line(art, Some((&base_format, &base.line)), self.lines).map_err(diag::unsupported)?;
         let line_edit = (line != base.line || self.lines.get(&art.id).is_some_and(|l| !l.approximated())).then_some(&line);
-        let format_changed = !format_eq(&orig.format, &art.format) || line_edit.is_some();
+        let head = self.lines.lists.heads.get(&art.id);
+        let format_changed = !format_eq(&base_format, &art.format) || line_edit.is_some() || restyle.is_some() || head.is_some();
         if !runs_changed && !format_changed && !style_changed {
-            return Ok(false);
+            return Ok(!gone.is_empty());
         }
         if runs_changed && orig.regen_locked {
             return Err(diag::locked_runs(&orig.id));
         }
         // A carrier's shape is the host `hp:p`'s shape, which the picture or table after it shares. Editing it
         // would change that object's paragraph too, so only the carrier's content is left to the rules above.
-        if orig.page_break_carrier && (!shape_eq(&orig.format, &art.format) || line_edit.is_some() || style_changed) {
+        if orig.page_break_carrier && (!shape_eq(&orig.format, &art.format) || line_edit.is_some() || style_changed || head.is_some()) {
             return Err(diag::unsupported(
                 "the format and style of a paragraph that carries a picture's or table's page break cannot be edited in HWPX: its shape is shared with that picture or table",
             ));
         }
         if runs_changed {
-            let runs = self.inline_runs(orig, art)?;
+            let runs = self.inline_runs(orig, art, restyle)?;
             ov.regen.insert(orig.key.clone(), runs);
         }
         // Only an edited format writes the shape. The file's pitch is the base, so an unchanged line
         // spacing keeps its `hh:lineSpacing`, and a glyph edit never rewrites a PERCENT or approximated one.
         if format_changed {
-            let id = self.hplan.para_pr_for(self.hxml, base, &art.format, line_edit).map_err(diag::malformed)?;
+            let mut base_ov = base_ov;
+            if let Some(head) = head {
+                head.write(base, &mut base_ov).map_err(diag::unsupported)?;
+            }
+            let id = self.hplan.para_pr_from(self.hxml, base, base_ov, &art.format, line_edit).map_err(diag::malformed)?;
             ov.set_attr(&orig.key, "paraPrIDRef", id.to_string());
         }
         // The page break is an attribute of the host `hp:p`. A picture or table paragraph's break is carried by
@@ -580,10 +819,20 @@ impl<'a> Planner<'a> {
             .flat_map(|(r, row)| row.iter().enumerate().map(move |(i, cell)| (cell.id.as_str(), (r, i))))
             .collect();
         let orig_cells: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|cell| (cell.id.as_str(), cell)).collect();
-        // A file row is as high as its first cell that spans one row.
-        let row_height = |r: usize| -> i64 {
-            orig.rows[r].iter().find(|cell| cell.row_span == 1 && cell.height_hu > 0).map_or(GENERATED_ROW_HU, |cell| cell.height_hu)
-        };
+        let row_heights = orig_row_heights(orig);
+        let row_height = |r: usize| -> i64 { row_heights[r] };
+        // The widths read back from the cells: in a table whose cells do not agree on a column's width, a merge can take the
+        // cell that told it. Every cell is written with the model's widths then.
+        let read_back: Vec<(usize, usize, i64)> = placed
+            .iter()
+            .zip(&art.rows)
+            .flat_map(|(places, cells)| places.iter().zip(cells))
+            .map(|(&(c, cs, rs), cell)| {
+                let same = orig_cells.get(cell.id.as_str()).filter(|o| o.col_span as usize == cs && o.row_span as usize == rs);
+                (c, cs, same.map_or_else(|| widths_hu[c..c + cs].iter().sum(), |o| o.width_hu))
+            })
+            .collect();
+        let widths_differ = line_sizes(widths_hu.len(), &read_back).iter().zip(&widths_hu).any(|(read, width)| *read != Some(*width));
         let mut changed = false;
         if widths_changed {
             let sz_key = orig.sz_key.clone().ok_or_else(|| diag::malformed("table without hp:sz"))?;
@@ -611,7 +860,7 @@ impl<'a> Planner<'a> {
                     ov.set_attr(&span_key, "rowSpan", rs.to_string());
                     changed = true;
                 }
-                if widths_changed || spans_changed {
+                if widths_changed || widths_differ || spans_changed {
                     let width: i64 = widths_hu[col..col + cs].iter().sum();
                     let height: i64 = if spans_changed { (r..r + rs).map(|rr| row_height(rr)).sum() } else { ocell.height_hu };
                     if width != ocell.width_hu {
@@ -663,30 +912,25 @@ impl<'a> Planner<'a> {
     fn plan_structure(&mut self, orig: &PTable, art: &Table, grid: &[Vec<(usize, usize, usize)>], ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
         let (rows_n, cols_n) = (art.rows.len(), art.column_widths.len());
         let widths_hu: Vec<i64> = art.column_widths.iter().map(|w| to_hu(*w)).collect::<DltResult<_>>()?;
-        let orig_row: HashMap<&str, usize> = orig.rows.iter().enumerate().flat_map(|(r, cells)| cells.iter().map(move |c| (c.id.as_str(), r))).collect();
+        let orig_row = orig_rows_by_cell(orig);
         let orig_cell: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|c| (c.id.as_str(), c)).collect();
         let at: HashMap<&str, (usize, usize)> = art.rows.iter().enumerate().flat_map(|(a, row)| row.iter().enumerate().map(move |(i, c)| (c.id.as_str(), (a, i)))).collect();
         let matched = match_rows(orig, art, &orig_row);
         let Some(first) = matched.iter().position(Option::is_some) else {
             return Err(diag::unsupported("a table without a kept row cannot take a row or column edit in HWPX"));
         };
-        let first_height = matched[first].map_or(GENERATED_ROW_HU, |r| orig_row_height(orig, r));
-        let mut row_h = vec![0i64; rows_n];
-        for a in 0..rows_n {
-            row_h[a] = match matched[a] {
-                Some(r) => orig_row_height(orig, r),
-                None if a == 0 => first_height,
-                None => row_h[a - 1],
-            };
-        }
-        let orig_total: i64 = (0..orig.rows.len()).map(|r| orig_row_height(orig, r)).sum();
+        let orig_h = orig_row_heights(orig);
+        let row_h = structure_row_heights(orig, art, grid, &matched, &widths_hu);
+        // A new row copies the file row after it; a row at the end of the table, the one before it (`table_grid`).
+        let copied_row = |a: usize| copied_row(&matched, a).unwrap_or(first);
+        let orig_total: i64 = orig_h.iter().sum();
         let art_total: i64 = row_h.iter().sum();
         let width_of = |c: usize, cs: usize| -> i64 { widths_hu[c..c + cs].iter().sum() };
         let height_of = |a: usize, rs: usize| -> i64 { row_h[a..a + rs].iter().sum() };
 
-        // Border fill of each grid position. A kept cell keeps its own. A new cell in a paired row copies the nearest kept
-        // cell beside it in that row; a new cell in an unpaired row copies the cell above it (the first paired row, for a
-        // row above all of them), as Hangul does for an inserted row or column.
+        // Border fill of each grid position. A kept cell keeps its own. A new cell in a paired row copies the next kept cell
+        // in that row (the one before it at the end of the row); a new cell in an unpaired row copies the cell of the copied
+        // row, as Hangul does for an inserted row or column.
         let mut border: Vec<Vec<Option<u32>>> = vec![vec![None; cols_n]; rows_n];
         let mut fresh: Vec<Vec<bool>> = vec![vec![false; cols_n]; rows_n];
         for (a, row) in art.rows.iter().enumerate() {
@@ -716,10 +960,9 @@ impl<'a> Planner<'a> {
                     let value = if paired {
                         let left = (0..c).rev().find(|&cc| !fresh[a][cc]).and_then(|cc| border[a][cc]);
                         let right = (c + cs..cols_n).find(|&cc| !fresh[a][cc]).and_then(|cc| border[a][cc]);
-                        left.or(right)
+                        right.or(left)
                     } else {
-                        let above = if a > 0 { a - 1 } else { first };
-                        border[above][c]
+                        border[copied_row(a)][c]
                     };
                     for rr in a..a + rs {
                         for cc in c..c + cs {
@@ -762,7 +1005,8 @@ impl<'a> Planner<'a> {
                     ov.set_attr(key, "rowSpan", rs.to_string());
                 }
                 let w = width_of(c, cs);
-                let h = if rs != ocell.row_span as usize { height_of(a, rs) } else { ocell.height_hu };
+                let same_rows = rs == ocell.row_span as usize && row_h[a] == orig_h[r];
+                let h = if same_rows { ocell.height_hu } else { height_of(a, rs) };
                 if w != ocell.width_hu {
                     ov.set_attr(&ocell.width_key, "width", w.to_string());
                 }
@@ -837,12 +1081,19 @@ impl<'a> Planner<'a> {
     }
 
     /// Whether paragraph `p` of the file can be left out: it holds nothing the model does not carry (`PPara::removable`), or
-    /// its tabs, line breaks and inline objects all went to the paragraph a join brought them to (`PPara::joinable`,
-    /// `moved_atoms`; record 412).
-    fn leaves_nothing(&self, p: &PPara) -> bool {
+    /// its tabs, line breaks, inline objects and hidden items all went to the paragraph a join brought them to (`PPara::joinable`,
+    /// `moved_atoms`, `hidden`; record 412), but for the floating objects that the change removed (record 488).
+    fn leaves_nothing(&self, part: &str, p: &PPara) -> bool {
+        let settled = |item: &PHidden| item.head || self.is_gone(part, &item.key) || self.hidden.values().flatten().any(|placed| placed.item.key == item.key);
         p.removable
             || (p.joinable
+                && crate::hidden::items(p).all(settled)
                 && p.runs.iter().enumerate().filter(|(_, run)| run.protected).all(|(index, _)| self.moved_atoms.contains_key(&crate::section::flow_run_id(&p.id, index))))
+    }
+
+    /// Whether the change removed the floating object at `key` of the section part `part`.
+    fn is_gone(&self, part: &str, key: &str) -> bool {
+        crate::hidden::gone(&self.lines.hidden, &crate::section::node_id(part, key))
     }
 
     fn plan_cell(&mut self, orig: &PCell, art: &TableCell, ov: &mut Overrides, ids: &mut Ids) -> DltResult<bool> {
@@ -852,7 +1103,9 @@ impl<'a> Planner<'a> {
         // A paragraph that a join removed (record 412) goes; the cell keeps at least the paragraph it joined.
         for block in orig.blocks.iter().filter(|block| !art_ids.contains(block.id())) {
             match block {
-                PBlock::Para(p) if !art.blocks.is_empty() && self.leaves_nothing(p) => {
+                // Its paragraph leaves it out (`plan_paragraph`).
+                block if block.float().is_some() && crate::hidden::gone(&self.lines.hidden, block.id()) => changed = true,
+                PBlock::Para(p) if !art.blocks.is_empty() && self.leaves_nothing(&self.part, p) => {
                     ov.drop.insert(p.key.clone());
                     changed = true;
                 }
@@ -863,10 +1116,13 @@ impl<'a> Planner<'a> {
         for block in &art.blocks {
             match orig_pos.get(block_id(block)) {
                 Some(&oi) => {
-                    if last.is_some_and(|l| oi <= l) {
-                        return Err(diag::unsupported("reordering content inside a table cell is not supported in HWPX"));
+                    // A floating object is written inside its paragraph.
+                    if orig.blocks[oi].float().is_none() {
+                        if last.is_some_and(|l| oi <= l) {
+                            return Err(diag::unsupported("reordering content inside a table cell is not supported in HWPX"));
+                        }
+                        last = Some(oi);
                     }
-                    last = Some(oi);
                     changed |= self.plan_block(&orig.blocks[oi], block, ov, ids)?;
                 }
                 // A paragraph that Enter made (record 412), or one of a covered cell that a merge moved here: written after
@@ -875,11 +1131,18 @@ impl<'a> Planner<'a> {
                     let FlowBlock::Paragraph(_) = block else {
                         return Err(diag::unsupported("adding or moving a table or picture into a table cell is not supported in HWPX"));
                     };
-                    let Some(prev) = last.map(|l| &orig.blocks[l]).filter(|b| matches!(b, PBlock::Para(p) if !p.page_break_carrier)) else {
-                        return Err(diag::unsupported("adding content before the first paragraph, or after a table or picture, in a table cell is not supported in HWPX"));
+                    let slot = match last.map(|l| &orig.blocks[l]) {
+                        Some(PBlock::Para(p)) if !p.page_break_carrier => ov.after.entry(p.key.clone()),
+                        // Enter at cell start followed by Backspace replaces the first paragraph. Dropped anchors emit nothing.
+                        None => {
+                            let list = orig.blocks.first().filter(|b| matches!(b, PBlock::Para(p) if ov.drop.contains(&p.key)))
+                                .and_then(|b| b.host_key().rsplit_once('/'))
+                                .ok_or_else(|| diag::unsupported("adding content before the first paragraph in a table cell is not supported in HWPX"))?;
+                            ov.prepend.entry(list.0.to_string())
+                        }
+                        _ => return Err(diag::unsupported("adding content after a table or picture in a table cell is not supported in HWPX")),
                     };
-                    let bytes = self.new_block(block, None, ids)?;
-                    ov.after.entry(prev.host_key().to_string()).or_default().push(bytes);
+                    slot.or_default().push(self.new_block(block, None, ids)?);
                     changed = true;
                 }
             }
@@ -895,6 +1158,26 @@ impl<'a> Planner<'a> {
             (PBlock::Opaque(oo), FlowBlock::Opaque { label, .. }) if &oo.label == label => Ok(false),
             _ => Err(diag::unsupported("changing the kind of an existing block is not supported in HWPX")),
         }
+    }
+
+    /// The bytes of the floating objects that Enter moved to a paragraph the file does not have, with their own changes: that paragraph
+    /// is written from them (`hidden_bytes`), not from the file. An object inside another is planned before it.
+    fn plan_moved_floats(&mut self, xml: &Xml<'_>, orig: &PSection, art: &Section, ids: &mut Ids) -> DltResult<()> {
+        let mut file: HashMap<&str, &PBlock> = HashMap::new();
+        crate::export::walk_blocks(&orig.blocks, &mut |block| { file.insert(block.id(), block); });
+        let mut target: HashMap<&str, &FlowBlock> = HashMap::new();
+        crate::ops::visit_blocks(&art.blocks, &mut |block| { target.insert(block_id(block), block); });
+        let mut moved: Vec<String> = self.hidden.iter().filter(|(host, _)| !file.contains_key(host.as_str())).flat_map(|(_, items)| items).map(|placed| placed.item.key.clone()).collect();
+        moved.sort_by_key(|key| std::cmp::Reverse(key.len()));
+        for key in moved {
+            let id = crate::section::node_id(&orig.part, &key);
+            let (Some(block), Some(wanted)) = (file.get(id.as_str()), target.get(id.as_str())) else { continue };
+            let mut own = Overrides::default();
+            self.plan_block(block, wanted, &mut own, ids)?;
+            own.drop.extend(cache_keys(block));
+            self.hidden_bytes.insert(key.clone(), render_key(xml, &key, &own).map_err(diag::malformed)?);
+        }
+        Ok(())
     }
 
     /// Plans one section. Returns whether anything changed and the first changed block index.
@@ -916,6 +1199,11 @@ impl<'a> Planner<'a> {
                 continue;
             }
             match block {
+                // The element goes from its paragraph (`plan_paragraph`).
+                block if block.float().is_some() && crate::hidden::gone(&self.lines.hidden, block.id()) => {
+                    let oi = orig.changed_from(oi);
+                    first = Some(first.map_or(oi, |f| f.min(oi)));
+                }
                 PBlock::Image(PImage { sole_content: true, host_key, .. }) | PBlock::Table(PTable { sole_content: true, host_key, .. }) => {
                     ov.drop.insert(host_key.clone());
                     first = Some(first.map_or(oi, |f| f.min(oi)));
@@ -928,7 +1216,7 @@ impl<'a> Planner<'a> {
                 }
                 // A paragraph that a join removed (record 412). The paragraphs after it with the same `hp:p` id renumber
                 // (`verify::removal_shifts`).
-                PBlock::Para(paragraph) if self.leaves_nothing(paragraph) => {
+                PBlock::Para(paragraph) if self.leaves_nothing(&orig.part, paragraph) => {
                     ov.drop.insert(paragraph.key.clone());
                     first = Some(first.map_or(oi, |f| f.min(oi)));
                 }
@@ -944,12 +1232,16 @@ impl<'a> Planner<'a> {
             let carrier = carried.take();
             match orig_pos.get(id) {
                 Some(&oi) => {
-                    if last_orig.map(|prev| oi <= prev).unwrap_or(false) {
-                        return Err(diag::unsupported("reordering blocks is not supported in HWPX"));
+                    // A floating object is written inside its paragraph.
+                    if orig.blocks[oi].float().is_none() {
+                        if last_orig.map(|prev| oi <= prev).unwrap_or(false) {
+                            return Err(diag::unsupported("reordering blocks is not supported in HWPX"));
+                        }
+                        last_orig = Some(oi);
                     }
-                    last_orig = Some(oi);
                     if self.plan_block(&orig.blocks[oi], ab, ov, ids)? {
                         changed = true;
+                        let oi = orig.changed_from(oi);
                         first = Some(first.map_or(oi, |f| f.min(oi)));
                     }
                 }
@@ -1000,8 +1292,15 @@ impl<'a> Planner<'a> {
 
     /// The paragraph shape id and the `styleIDRef` attribute that read back as the format and style of `p`.
     fn paragraph_shape(&mut self, p: &Paragraph, line: &NativeLine) -> DltResult<(u32, String)> {
-        let base_para = self.base_para()?;
-        let para_id = self.hplan.para_pr_for(self.hxml, base_para, &p.format, Some(line)).map_err(diag::malformed)?;
+        let base_para = match p.style_ref.as_deref().and_then(|name| self.header.style_by_name(name)) {
+            Some(style) => self.header.para_pr(style.para_pr).ok_or_else(|| diag::malformed("style without paraPr"))?,
+            None => self.base_para()?,
+        };
+        let mut ov = Overrides::default();
+        if let Some(head) = self.lines.lists.heads.get(&p.id) {
+            head.write(base_para, &mut ov).map_err(diag::unsupported)?;
+        }
+        let para_id = self.hplan.para_pr_from(self.hxml, base_para, ov, &p.format, Some(line)).map_err(diag::malformed)?;
         // Without a style reference the attribute is omitted, so a reparse reads `None` again.
         let style_attr = match &p.style_ref {
             Some(name) => {
@@ -1038,20 +1337,26 @@ impl<'a> Planner<'a> {
 
     fn new_paragraph(&mut self, p: &Paragraph, line: &NativeLine, ids: &mut Ids) -> DltResult<Vec<u8>> {
         let (para_id, style_attr) = self.paragraph_shape(p, line)?;
-        let base_char = self.base_char()?;
-        let mut items: Vec<(u32, Item)> = Vec::new();
-        for run in &p.runs {
+        let base_char = match p.style_ref.as_deref().and_then(|name| self.header.style_by_name(name)) {
+            Some(style) => self.header.char_pr(style.char_pr).ok_or_else(|| diag::malformed("style without charPr"))?,
+            None => self.base_char()?,
+        };
+        // An object or a hidden item that Enter moved here from the paragraph before (record 412), written as the file had it;
+        // its bytes go inside `hp:t` (a tab, a line break) or straight inside `hp:run` (`Item::Raw`).
+        let raw = |in_t: bool, bytes: Vec<u8>| -> DltResult<Item> {
+            Ok(if in_t { Item::TAtom(String::from_utf8(bytes).map_err(|e| diag::malformed(e.to_string()))?) } else { Item::Raw(bytes) })
+        };
+        let placed = self.hidden.get(&p.id).cloned().unwrap_or_default();
+        let mut hidden = crate::hidden::cuts(p, &placed).into_iter().zip(placed).peekable();
+        let mut slots: Vec<Slot<'_>> = Vec::new();
+        for (index, run) in p.runs.iter().enumerate() {
             if run.protected {
-                // An object that Enter moved here from the paragraph before (record 412), written as the file had it; its
-                // bytes go inside `hp:t` (a tab, a line break) or straight inside `hp:run` (`Item::Raw`).
-                let Some(pieces) = self.moved_atoms.get(&run.id) else {
+                let Some(piece) = self.moved_atoms.get(&run.id) else {
                     return Err(diag::unsupported("inline objects can only be inserted as separate blocks in HWPX"));
                 };
                 let cp = self.hplan.char_pr_for(self.hxml, self.header, base_char, &run.style).map_err(diag::malformed)?;
-                for piece in pieces {
-                    let bytes = piece.bytes.clone();
-                    items.push((cp, if piece.in_t { Item::TAtom(String::from_utf8(bytes).map_err(|e| diag::malformed(e.to_string()))?) } else { Item::Raw(bytes) }));
-                }
+                cut_text(&mut slots, &mut hidden, index, "", cp);
+                slots.push(Slot::Shown(cp, raw(piece.in_t, piece.bytes.clone())?));
                 continue;
             }
             if run.text.is_empty() {
@@ -1060,16 +1365,28 @@ impl<'a> Planner<'a> {
             if run.text.contains(TAB_CHAR) || run.text.contains(LINE_BREAK_CHAR) {
                 return Err(diag::unsupported("tab and line-break characters cannot be inserted as text in HWPX"));
             }
-            let cp = self.hplan.char_pr_for(self.hxml, self.header, base_char, &run.style).map_err(diag::malformed)?;
-            items.push((cp, Item::Text(run.text.clone())));
-        }
-        let runs = group_items(items);
-        let body = if runs.is_empty() {
-            // An empty paragraph keeps the shape of its empty run (Enter at a paragraph's end, record 412).
-            let empty = match p.runs.first() {
-                Some(run) => self.hplan.char_pr_for(self.hxml, self.header, base_char, &run.style).map_err(diag::malformed)?,
-                None => base_char.id,
+            let cp = if let Some(edit) = self.lines.chars.get(&run.id) {
+                self.edited_char(*edit, base_char.id, run, None)?
+            } else {
+                let shapes: Vec<&PCharPr> = self.header.char_prs.iter().collect();
+                self.spaced_char(base_char, &shapes, &run.style, &run.text)?
             };
+            cut_text(&mut slots, &mut hidden, index, &run.text, cp);
+        }
+        slots.extend(hidden.map(|(_, placed)| Slot::Hidden(placed)));
+        // An empty paragraph keeps the shape of its empty run (Enter at a paragraph's end, record 412).
+        let empty = match p.runs.first() {
+            Some(run) if slots.is_empty() && self.lines.chars.contains_key(&run.id) => self.edited_char(self.lines.chars[&run.id], base_char.id, run, None)?,
+            Some(run) if !slots.iter().any(|slot| matches!(slot, Slot::Shown(..))) => {
+                self.hplan.char_pr_for(self.hxml, self.header, base_char, &run.style).map_err(diag::malformed)?
+            }
+            _ => base_char.id,
+        };
+        let hidden_bytes = &self.hidden_bytes;
+        let runs = group_items(settle_slots(slots, empty, |h| {
+            raw(h.in_t, hidden_bytes.get(&h.key).cloned().ok_or_else(|| diag::malformed("hidden item without bytes"))?)
+        })?);
+        let body = if runs.is_empty() {
             format!("<hp:run charPrIDRef=\"{}\"/>", empty)
         } else {
             runs.iter()
@@ -1187,7 +1504,7 @@ impl<'a> Planner<'a> {
         }
         let trs: String = rows_xml.iter().map(|r| format!("<hp:tr>{r}</hp:tr>")).collect();
         Ok(format!(
-            "<hp:tbl id=\"{table_id}\" zOrder=\"0\" numberingType=\"TABLE\" textWrap=\"TOP_AND_BOTTOM\" textFlow=\"BOTH_SIDES\" lock=\"0\" dropcapstyle=\"None\" pageBreak=\"CELL\" repeatHeader=\"0\" rowCnt=\"{total_rows}\" colCnt=\"{col_count}\" cellSpacing=\"0\" borderFillIDRef=\"{border}\" noAdjust=\"0\"><hp:sz width=\"{table_width}\" widthRelTo=\"ABSOLUTE\" height=\"{table_height}\" heightRelTo=\"ABSOLUTE\" protect=\"0\"/><hp:pos treatAsChar=\"1\" affectLSpacing=\"0\" flowWithText=\"1\" allowOverlap=\"0\" holdAnchorAndSO=\"0\" vertRelTo=\"PARA\" horzRelTo=\"COLUMN\" vertAlign=\"TOP\" horzAlign=\"LEFT\" vertOffset=\"0\" horzOffset=\"0\"/><hp:outMargin left=\"283\" right=\"283\" top=\"283\" bottom=\"283\"/><hp:inMargin left=\"{CELL_MARGIN_HU}\" right=\"{CELL_MARGIN_HU}\" top=\"{CELL_MARGIN_HU}\" bottom=\"{CELL_MARGIN_HU}\"/>{trs}</hp:tbl>"
+            "<hp:tbl id=\"{table_id}\" zOrder=\"0\" numberingType=\"TABLE\" textWrap=\"TOP_AND_BOTTOM\" textFlow=\"BOTH_SIDES\" lock=\"0\" dropcapstyle=\"None\" pageBreak=\"CELL\" repeatHeader=\"0\" rowCnt=\"{total_rows}\" colCnt=\"{col_count}\" cellSpacing=\"0\" borderFillIDRef=\"{border}\" noAdjust=\"0\"><hp:sz width=\"{table_width}\" widthRelTo=\"ABSOLUTE\" height=\"{table_height}\" heightRelTo=\"ABSOLUTE\" protect=\"0\"/><hp:pos treatAsChar=\"1\" affectLSpacing=\"0\" flowWithText=\"1\" allowOverlap=\"0\" holdAnchorAndSO=\"0\" vertRelTo=\"PARA\" horzRelTo=\"COLUMN\" vertAlign=\"TOP\" horzAlign=\"LEFT\" vertOffset=\"0\" horzOffset=\"0\"/><hp:outMargin left=\"{TABLE_MARGIN_HU}\" right=\"{TABLE_MARGIN_HU}\" top=\"{TABLE_MARGIN_HU}\" bottom=\"{TABLE_MARGIN_HU}\"/><hp:inMargin left=\"{CELL_MARGIN_HU}\" right=\"{CELL_MARGIN_HU}\" top=\"{CELL_MARGIN_HU}\" bottom=\"{CELL_MARGIN_HU}\"/>{trs}</hp:tbl>"
         )
         .into_bytes())
     }
@@ -1452,8 +1769,9 @@ pub fn encode(
 ) -> DltResult<Written> {
     let mut pkg = package::open(&original)?;
     let (edits, diagnostics) = {
-        let loaded = doc::load_package(&pkg, assets)?;
-        plan_and_render(&pkg, &loaded, target, lines, assets, figure_targets)?
+        let mut loaded = doc::load_package(&pkg, assets)?;
+        crate::native::rename(&mut loaded, &lines.aliases);
+        plan_and_render(&pkg, &loaded, &lines.with_source_metrics(target, &loaded), lines, assets, figure_targets)?
     };
     let mut changed = false;
     for edit in edits {
@@ -1475,9 +1793,8 @@ pub fn encode(
     Ok(Written { bytes, diagnostics })
 }
 
-/// A tab, line break or inline object that moved to another paragraph, or a hidden item after it: whether it goes inside
-/// `hp:t`, its bytes as the file has them (for a new paragraph), and its anchor key (for a paragraph of the file).
-#[derive(Clone)]
+/// A tab, line break or inline object that moved to another paragraph: whether it goes inside `hp:t`, its bytes as the file
+/// has them (for a new paragraph), and its anchor key (for a paragraph of the file).
 struct MovedPiece {
     in_t: bool,
     bytes: Vec<u8>,
@@ -1485,9 +1802,8 @@ struct MovedPiece {
 }
 
 /// The tabs, line breaks and inline objects of `orig`, body and cells, that the target has in another paragraph than the
-/// file's (Enter before them, or a join that brought them to the paragraph before, record 412): run id to the object and the
-/// hidden items after it.
-fn moved_atoms(xml: &Xml<'_>, orig: &PSection, art: &Section) -> DltResult<HashMap<String, Vec<MovedPiece>>> {
+/// file's (Enter before them, or a join that brought them to the paragraph before, record 412): run id to the object.
+fn moved_atoms(xml: &Xml<'_>, orig: &PSection, art: &Section) -> DltResult<HashMap<String, MovedPiece>> {
     fn file_paragraphs<'b>(blocks: &'b [PBlock], out: &mut Vec<&'b PPara>) {
         for block in blocks {
             match block {
@@ -1523,14 +1839,8 @@ fn moved_atoms(xml: &Xml<'_>, orig: &PSection, art: &Section) -> DltResult<HashM
             if *owner == p.id {
                 continue;
             }
-            let piece = |in_t: bool, key: &str| -> DltResult<MovedPiece> {
-                Ok(MovedPiece { in_t, bytes: render_key(xml, key, &Overrides::default()).map_err(diag::malformed)?, key: key.to_owned() })
-            };
-            let mut pieces = vec![piece(atom.in_t, &atom.key)?];
-            for hidden in &atom.hidden_after {
-                pieces.push(piece(hidden.in_t, &hidden.key)?);
-            }
-            moved.insert(run.id.clone(), pieces);
+            let bytes = render_key(xml, &atom.key, &Overrides::default()).map_err(diag::malformed)?;
+            moved.insert(run.id.clone(), MovedPiece { in_t: atom.in_t, bytes, key: atom.key.clone() });
         }
     }
     Ok(moved)
@@ -1549,12 +1859,14 @@ fn plan_and_render(
     }
     let header_src = std::str::from_utf8(pkg.part(HEADER)?).map_err(|e| diag::malformed(e.to_string()))?;
     let hxml = Xml::parse(header_src).map_err(diag::malformed)?;
-    let hplan = HeaderPlan::new(&hxml, &loaded.header).map_err(diag::malformed)?;
+    let mut hplan = HeaderPlan::new(&hxml, &loaded.header).map_err(diag::malformed)?;
+    hplan.lists = lines.lists.definitions().map_err(diag::unsupported)?;
     let mut planner = Planner {
         assets,
         loaded,
         header: &loaded.header,
         lines,
+        part: String::new(),
         hxml: &hxml,
         hplan,
         header_changed: false,
@@ -1563,7 +1875,10 @@ fn plan_and_render(
         planned_assets: Vec::new(),
         figure_targets,
         moved_atoms: HashMap::new(),
+        hidden: HashMap::new(),
+        hidden_bytes: HashMap::new(),
     };
+    let target = &*crate::floats::settled(&loaded.sections, target, &lines.hidden);
     planner.plan_styles(target)?;
 
     struct SectionWork {
@@ -1582,13 +1897,24 @@ fn plan_and_render(
         let xml = Xml::parse(src).map_err(diag::malformed)?;
         let mut ids = Ids(max_numeric_id(&xml) + 1);
         let mut ov = Overrides::default();
+        planner.part = orig.part.clone();
         planner.moved_atoms = moved_atoms(&xml, orig, art)?;
+        planner.hidden = crate::hidden::placed(orig, &art.blocks, &lines.hidden);
+        planner.hidden_bytes = HashMap::new();
+        for item in planner.hidden.values().flatten().map(|placed| placed.item).filter(|item| !item.head) {
+            planner.hidden_bytes.insert(item.key.clone(), render_key(&xml, &item.key, &Overrides::default()).map_err(diag::malformed)?);
+        }
+        planner.plan_moved_floats(&xml, orig, art, &mut ids)?;
         let (mut changed, mut first) = planner.plan_section(orig, art, &mut ov, &mut ids)?;
         if !setup_eq(&orig.setup, &art.setup) {
             let page_key = orig.page_key.clone();
             let margin_key = orig.margin_key.clone().ok_or_else(|| diag::malformed("section without hp:margin"))?;
-            ov.set_attr(&page_key, "width", to_hu(art.setup.size.width)?.to_string());
-            ov.set_attr(&page_key, "height", to_hu(art.setup.size.height)?.to_string());
+            if orig.setup.size != art.setup.size {
+                let (width, height) = (to_hu(art.setup.size.width)?, to_hu(art.setup.size.height)?);
+                ov.set_attr(&page_key, "width", width.min(height).to_string());
+                ov.set_attr(&page_key, "height", width.max(height).to_string());
+                ov.set_attr(&page_key, "landscape", if width > height { "NARROWLY" } else { "WIDELY" });
+            }
             // The flow's left, top and bottom margins include the gutter, header and footer distances (as in HWP);
             // the file's own attributes do not.
             let distance = |name: &str| xml.node(&margin_key).and_then(|m| xml.attr_i64(m, name)).unwrap_or(0);

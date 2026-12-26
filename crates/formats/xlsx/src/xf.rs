@@ -12,7 +12,7 @@ use std::collections::HashMap;
 /// to 180 degrees (1 to 90 turns the text up, 91 to 180 turns it down), or 255 for stacked text. `num_fmt_id` below 164 is a
 /// built-in format (see `builtin_formats`). `unlocked` is Excel's Locked = False (`protection locked="0"`); a record with no
 /// `protection` element is locked, as Excel's default is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Extras {
     pub indent: u32,
     pub text_rotation: u16,
@@ -50,20 +50,25 @@ fn xfs_of(doc: &Document<'_>) -> Vec<Extras> {
 
 /// The extras of every cell of worksheet `part` that has a non-default record, keyed by one-based (row, column).
 pub(crate) fn sheet_extras(package: &Package, part: &str, xfs: &[Extras]) -> DltResult<HashMap<(u32, u32), Extras>> {
-    let mut out = HashMap::new();
     if xfs.iter().all(|x| *x == Extras::default()) {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
     let text = std::str::from_utf8(package.part(part)?).map_err(invalid)?;
     let doc = Document::parse(text).map_err(invalid)?;
-    for cell in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "c") {
+    Ok(extras_by_position(doc.root_element(), xfs))
+}
+
+pub(crate) fn extras_by_position(root: roxmltree::Node, xfs: &[Extras]) -> HashMap<(u32, u32), Extras> {
+    let mut out = HashMap::new();
+    if xfs.iter().all(|x| *x == Extras::default()) { return out; }
+    for cell in root.descendants().filter(|n| n.is_element() && n.tag_name().name() == "c") {
         let Some(style) = cell.attribute("s").and_then(|s| s.parse::<usize>().ok()) else { continue };
         let Some(extras) = xfs.get(style).copied().filter(|x| *x != Extras::default()) else { continue };
         if let Some(position) = cell.attribute("r").and_then(position) {
             out.insert(position, extras);
         }
     }
-    Ok(out)
+    out
 }
 
 /// `B12` to (row 12, column 2). Letters are case-insensitive; `None` for anything that is not an A1 address.

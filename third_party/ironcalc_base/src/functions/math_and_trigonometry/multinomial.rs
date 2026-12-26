@@ -111,7 +111,19 @@ impl<'a> Model<'a> {
                         }
                     }
                 }
-                CalcResult::EmptyCell | CalcResult::EmptyArg => values.push(0),
+                CalcResult::String(text) => match self.cast_number(&text) {
+                    Some(n) if n >= 0.0 => values.push(n.trunc() as u64),
+                    Some(_) => {
+                        return CalcResult::new_error(Error::NUM, cell, "Negative argument".into())
+                    }
+                    None => {
+                        return CalcResult::new_error(
+                            Error::VALUE,
+                            cell,
+                            "Expected a number".into(),
+                        )
+                    }
+                },
                 err @ CalcResult::Error { .. } => return err,
                 _ => {
                     return CalcResult::new_error(
@@ -125,7 +137,13 @@ impl<'a> Model<'a> {
 
         // Compute (sum)! / (n1! * n2! * ... * nk!) using f64 to handle large values.
         // Use the log-factorial approach for numerical stability.
-        let sum: u64 = values.iter().sum();
+        let Some(sum) = values
+            .iter()
+            .try_fold(0u64, |n, v| n.checked_add(*v))
+            .filter(|n| *n <= 170)
+        else {
+            return CalcResult::new_error(Error::NUM, cell, "Factorial overflow".into());
+        };
         let log_result = log_factorial(sum) - values.iter().map(|&v| log_factorial(v)).sum::<f64>();
         let result = log_result.exp();
         if !result.is_finite() {

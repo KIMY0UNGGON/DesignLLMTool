@@ -652,6 +652,43 @@ mod tests {
     }
 
     #[test]
+    fn reopened_figure_reports_blank_and_placeholder_content_and_exports_filled_png() {
+        use designllm_contracts::{Artifact, ArtifactBody, ArtifactKind, Editability, EngineAdapter, EngineContext, ExportRequest};
+        let store = Store::default();
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = designllm_render::Renderer::bundled_only(&fonts).unwrap();
+        let ctx = EngineContext { assets: &store, renderer: &renderer };
+        let engine = crate::FigureEngine::default();
+        let reopen = |doc: &FigureDocument| {
+            let restored = decode(&encode(doc, &store).unwrap(), &store).unwrap();
+            Artifact::new(ArtifactKind::Figure, "Diagram", crate::ENGINE_ID, ArtifactBody::Figure(restored))
+        };
+        let mut doc = FigureDocument::new(Size { width: 3_060_000, height: 2_340_000 });
+        assert!(engine.validate(&reopen(&doc), &ctx).iter().any(|d| d.code == "PAGE_EMPTY"));
+        let label = serde_json::from_value(serde_json::json!({
+            "id":"label", "kind":"rectangle", "text":"Lorem ipsum",
+            "bounds":{"x":400000,"y":400000,"width":2000000,"height":1000000}
+        })).unwrap();
+        doc.panels.push(FigurePanel {
+            id: "panel".into(), label: String::new(), style: Style::default(),
+            bounds: Rect { x: 0, y: 0, width: doc.size.width, height: doc.size.height },
+            body: PanelBody::Diagram(Diagram {
+                nodes: vec![label], edges: vec![], evidence_ids: BTreeMap::new(), node_origins: BTreeMap::new(),
+            }),
+        });
+        let found = engine.validate(&reopen(&doc), &ctx);
+        assert!(!found.iter().any(|d| d.blocking), "{found:?}");
+        assert!(found.iter().any(|d| d.code == "TEXT_PLACEHOLDER" && d.node_id.as_deref() == Some("label")));
+        let PanelBody::Diagram(diagram) = &mut doc.panels[0].body else { unreachable!() };
+        diagram.nodes[0].text = "Encoder".into();
+        let filled = reopen(&doc);
+        assert!(!engine.validate(&filled, &ctx).iter().any(|d| matches!(d.code.as_str(), "PAGE_EMPTY" | "TEXT_PLACEHOLDER")));
+        let request = ExportRequest::new(&filled.id, filled.revision, "png", Editability::None);
+        let result = engine.export(&filled, &request, &ctx).unwrap();
+        assert!(result.bytes.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
     fn encoded_envelope_is_canonical_json() {
         let (store, reference) = Store::with(b"x,y\n1,2\n", "text/csv");
         let doc = figure_with_images(std::slice::from_ref(&reference));

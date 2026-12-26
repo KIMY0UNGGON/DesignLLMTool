@@ -152,7 +152,7 @@ pub fn icon_thresholds(set: &str) -> Vec<WorkbookCfPoint> {
         5 => &[0, 20, 40, 60, 80],
         _ => &[0, 33, 67],
     };
-    steps.iter().map(|value| WorkbookCfPoint { kind: "percent".into(), value: value.to_string() }).collect()
+    steps.iter().map(|value| WorkbookCfPoint { kind: "percent".into(), value: value.to_string(), gte: true }).collect()
 }
 
 /// The conditional-format window open on a workbook: the rule manager, or the new-rule dialog. `priority` is the rule the dialog
@@ -274,7 +274,7 @@ impl CfDraft {
             6 => WorkbookCfKind::TimePeriod { period: PERIODS[self.period].0.into() },
             7 => {
                 let colors: Vec<String> = SCALES[self.scale].1.iter().map(|c| (*c).to_owned()).collect();
-                let point = |kind: &str, value: &str| WorkbookCfPoint { kind: kind.into(), value: value.into() };
+                let point = |kind: &str, value: &str| WorkbookCfPoint { kind: kind.into(), value: value.into(), gte: true };
                 let points = if colors.len() == 3 { vec![point("min", ""), point("percentile", "50"), point("max", "")] } else { vec![point("min", ""), point("max", "")] };
                 WorkbookCfKind::ColorScale { points, colors }
             }
@@ -282,8 +282,8 @@ impl CfDraft {
                 // The Excel 2010 options are checked here too, so a bad colour keeps the dialog open.
                 self.bar.options()?;
                 WorkbookCfKind::DataBar {
-                    min: WorkbookCfPoint { kind: "min".into(), value: String::new() },
-                    max: WorkbookCfPoint { kind: "max".into(), value: String::new() },
+                    min: WorkbookCfPoint { kind: "min".into(), value: String::new(), gte: true },
+                    max: WorkbookCfPoint { kind: "max".into(), value: String::new(), gte: true },
                     color: self.bar_color.clone(),
                     show_value: self.show_value,
                     options: None,
@@ -703,7 +703,7 @@ mod tests {
             (false, Some("#1E78D2"), WorkbookDataBarAxis::Midpoint, Some("#202020"), Some("#FF0000"), None)
         );
         let rule = WorkbookCfRule { priority: 1, stop_if_true: false, kind: WorkbookCfKind::DataBar {
-            min: WorkbookCfPoint { kind: "min".into(), value: String::new() }, max: WorkbookCfPoint { kind: "max".into(), value: String::new() },
+            min: WorkbookCfPoint { kind: "min".into(), value: String::new(), gte: true }, max: WorkbookCfPoint { kind: "max".into(), value: String::new(), gte: true },
             color: "#638EC6".into(), show_value: true, options: Some(options.clone()),
         }, format: None };
         assert_eq!(CfDraft::from_rule("A1:A5".into(), &rule).bar.options().unwrap(), options);

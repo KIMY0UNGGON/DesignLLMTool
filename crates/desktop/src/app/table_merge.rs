@@ -806,7 +806,9 @@ impl DesktopApp {
                         }
                         Ok(_) => {}
                         Err(reason) => {
-                            item.on_disabled_hover_text(crate::i18n::tr(&reason.as_str()));
+                            let reason = crate::i18n::tr(reason.as_str());
+                            crate::widgets::disabled_reason(&item, &reason);
+                            item.on_disabled_hover_text(reason);
                         }
                     }
                 }

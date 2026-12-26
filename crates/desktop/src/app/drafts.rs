@@ -79,6 +79,8 @@ pub(super) enum Body {
     /// The AI tab of an open document that is not a Figure (a canvas, slides, a text document, a web project): the prompt and
     /// the figure references it carries.
     Ai { prompt: String, figure_refs: Vec<FigureRevisionRef> },
+    WebSource { path: String, hash: String, text: String },
+    PageNotes { page_id: String, text: String },
     /// A board memo or title being written, on the page it was made for.
     Note { memo: CanvasBoardMemo, page_index: u32, is_new: bool },
     /// The crop fields typed for one image node.
@@ -571,6 +573,8 @@ fn kind_label(body: &Body) -> &'static str {
         Body::Home { .. } => "홈 요청",
         Body::Figure { .. } => "그림 AI 요청",
         Body::Ai { .. } => "AI 요청",
+        Body::WebSource { .. } => "소스",
+        Body::PageNotes { .. } => "노트",
         Body::Note { .. } => "보드 메모",
         Body::Crop { .. } => "이미지 자르기",
         Body::Cell { .. } => "표 셀",
@@ -588,7 +592,7 @@ fn preview(body: &Body) -> String {
         Body::Note { memo, .. } => memo.text.clone(),
         Body::Crop { fields, .. } => fields.join(", "),
         Body::Cell { original, draft, .. } => format!("{original} → {draft}"),
-        Body::Inline { text, .. } => text.clone(),
+        Body::WebSource { text, .. } | Body::PageNotes { text, .. } | Body::Inline { text, .. } => text.clone(),
         Body::PdfEvidence { file_name, page_index, records, .. } => {
             format!("{file_name} · {}쪽 · 근거 {records}개", page_index + 1)
         }
@@ -603,7 +607,7 @@ fn copy_text(body: &Body) -> String {
         Body::Note { memo, .. } => memo.text.clone(),
         Body::Crop { fields, .. } => fields.join(" "),
         Body::Cell { draft, .. } => draft.clone(),
-        Body::Inline { text, .. } => text.clone(),
+        Body::WebSource { text, .. } | Body::PageNotes { text, .. } | Body::Inline { text, .. } => text.clone(),
         Body::PdfEvidence { file_name, page_index, records, .. } => {
             format!("{file_name} · {}쪽 · 근거 {records}개", page_index + 1)
         }
@@ -1328,6 +1332,20 @@ impl DesktopApp {
         if let Some((slot, edit)) = self.inline_edit() {
             self.drafts.sync(&slot, edit, now);
         }
+        let sources = self.web_sources.iter().map(|((artifact, path), draft)| (
+            format!("source:{artifact}:{path}"), Live {
+                artifact_id: Some(artifact.clone()), revision: Some(draft.revision),
+                body: Body::WebSource { path: path.clone(), hash: draft.hash.clone(), text: draft.text.clone() },
+            }
+        )).collect();
+        self.drafts.sync_group("source:", sources, now);
+        let notes = self.page_note_drafts.iter().map(|((artifact, page), draft)| (
+            format!("page-note:{artifact}:{page}"), Live {
+                artifact_id: Some(artifact.clone()), revision: Some(draft.revision),
+                body: Body::PageNotes { page_id: page.clone(), text: draft.text.clone() },
+            }
+        )).collect();
+        self.drafts.sync_group("page-note:", notes, now);
         let pdf = self.held_pdf_items();
         self.drafts.sync_group("pdf:", pdf, now);
         self.drafts.flush_due(now);
@@ -1600,7 +1618,7 @@ impl DesktopApp {
             }
             Body::Inline { .. } => return Standing::blocked("텍스트 입력 초안은 복사하거나 버릴 수 있습니다"),
             Body::PdfEvidence { .. } => return Standing::blocked("PDF 근거는 다시 가져와야 합니다. 보류한 내용은 저장되지 않습니다"),
-            Body::Figure { .. } | Body::Ai { .. } | Body::Note { .. } | Body::Crop { .. } | Body::Cell { .. } => {}
+            Body::WebSource { .. } | Body::PageNotes { .. } | Body::Figure { .. } | Body::Ai { .. } | Body::Note { .. } | Body::Crop { .. } | Body::Cell { .. } => {}
         }
         let (Some(artifact_id), Some(revision)) = (draft.artifact_id.as_deref(), draft.revision) else {
             return Standing::blocked("작업물 정보가 없어 복사하거나 버릴 수 있습니다");
@@ -1621,6 +1639,9 @@ impl DesktopApp {
                 !self.ai_prompt.trim().is_empty() || !self.figure_ai_files().is_empty() || !self.ai_figure_refs.is_empty() || self.figure_ai_request.is_some()
             }
             Body::Ai { .. } => !self.ai_prompt.trim().is_empty() || !self.ai_figure_refs.is_empty(),
+            Body::WebSource { path, hash, .. } => self.web_sources.contains_key(&(artifact_id.into(), path.clone()))
+                || self.web_document().and_then(|doc| doc.files.get(path)).is_none_or(|f| &f.sha256 != hash),
+            Body::PageNotes { page_id, .. } => self.page_note_drafts.contains_key(&(artifact_id.into(), page_id.clone())),
             Body::Note { memo, page_index, .. } => {
                 if self.board_memo_editor.is_some() || self.board_memo_mutation.is_some() {
                     true
@@ -1735,6 +1756,24 @@ impl DesktopApp {
                     if !self.ai_figure_refs.contains(reference) {
                         self.ai_figure_refs.push(reference.clone());
                     }
+                }
+                Vec::new()
+            }
+            Body::WebSource { path, hash, text } => {
+                if let Some(active) = &self.active {
+                    self.web_sources.insert((active.id.clone(), path.clone()), super::web_preview::SourceDraft {
+                        hash: hash.clone(), text: text.clone(), revision: active.revision,
+                    });
+                    self.active_web_path = Some(path.clone());
+                    self.web_preview_state.source_view = super::web_preview::SourceView::Source;
+                }
+                Vec::new()
+            }
+            Body::PageNotes { page_id, text } => {
+                if let Some(active) = &self.active {
+                    self.page_note_drafts.insert((active.id.clone(), page_id.clone()), PageNote {
+                        text: text.clone(), revision: active.revision, ticket: None,
+                    });
                 }
                 Vec::new()
             }
@@ -1855,6 +1894,64 @@ impl DesktopApp {
         }
         if let Some(key) = restore {
             self.restore_draft(&key);
+        }
+    }
+}
+
+pub(super) struct PageNote {
+    pub text: String,
+    pub revision: u64,
+    pub ticket: Option<u64>,
+}
+
+impl DesktopApp {
+    pub(super) fn detach_stale_notes(&mut self, document: &str, revision: u64) {
+        if !self.page_note_drafts.iter().any(|((id, _), draft)| id == document && draft.revision != revision && draft.ticket.is_none()) { return; }
+        self.sync_drafts();
+        self.page_note_drafts.retain(|(id, page), draft| {
+            if id != document || draft.revision == revision || draft.ticket.is_some() { return true; }
+            self.drafts.release(&format!("page-note:{id}:{page}"));
+            false
+        });
+        self.notices.warning(crate::i18n::tr("페이지가 바뀌었습니다. 노트 초안을 확인하고 다시 저장하세요").into_owned(), Instant::now());
+    }
+
+    pub(super) fn commit_page_notes(&mut self, save: Option<&Value>) -> bool {
+        let Some(active) = &self.active else { return false };
+        let id = active.id.clone();
+        let mut ops = Vec::new();
+        for ((artifact, page), draft) in &self.page_note_drafts {
+            if *artifact != id { continue; }
+            if draft.ticket.is_some() {
+                if let Some(args) = save { self.save_after_notes = Some((id, args.clone())); }
+                return true;
+            }
+            if draft.revision != active.revision || self.synced_revision(&id).is_none() {
+                self.set_error("페이지가 바뀌었습니다. 노트 초안을 확인하고 다시 저장하세요".into());
+                return true;
+            }
+            ops.push(designllm_contracts::Operation::SetPageNotes { page_id: page.clone(), notes: draft.text.clone() });
+        }
+        if ops.is_empty() { return false; }
+        self.sync_drafts();
+        if let Some(ticket) = self.enqueue_operations_for(ops, [designllm_contracts::Intent::Content].into_iter().collect(), super::PendingAction::Apply) {
+            for ((artifact, _), draft) in &mut self.page_note_drafts {
+                if *artifact == id { draft.ticket = Some(ticket); }
+            }
+            if let Some(args) = save { self.save_after_notes = Some((id, args.clone())); }
+        }
+        true
+    }
+
+    pub(super) fn resume_note_save(&mut self) {
+        let Some((id, args)) = &self.save_after_notes else { return };
+        if self.active.as_ref().is_none_or(|a| &a.id != id) {
+            self.save_after_notes = None;
+            self.set_error("문서가 바뀌어 파일 저장을 취소했습니다".into());
+        } else if self.synced_revision(id).is_some() && !self.page_note_drafts.iter().any(|((a, _), n)| a == id && n.ticket.is_some()) {
+            let args = args.clone();
+            self.save_after_notes = None;
+            self.invoke_ui("file.save", args);
         }
     }
 }

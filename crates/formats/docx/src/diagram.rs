@@ -183,12 +183,7 @@ fn shape(sp: Node<'_, '_>, theme: &Theme) -> Option<DspShape> {
     let rotation = transform.attribute("rot").and_then(|r| r.parse::<i64>().ok()).unwrap_or(0);
     let (geometry, adjust) = match kid(sppr, NS_A, "prstGeom") {
         Some(preset) => {
-            let adjust = preset
-                .descendants()
-                .filter(|n| is_ns(*n, NS_A, "gd"))
-                .filter_map(|gd| Some((gd.attribute("name")?.to_string(), gd.attribute("fmla")?.strip_prefix("val ")?.trim().parse::<i64>().ok()?)))
-                .collect();
-            (preset.attribute("prst").unwrap_or("rect").to_string(), adjust)
+            (preset.attribute("prst").unwrap_or("rect").to_string(), adjust_values(preset))
         }
         None => ("rect".to_string(), Vec::new()),
     };
@@ -207,6 +202,15 @@ fn shape(sp: Node<'_, '_>, theme: &Theme) -> Option<DspShape> {
         text_of(body, area, font_colour.as_deref(), major, theme)
     });
     Some(DspShape { bounds, geometry, adjust, fill, stroke, opacity, rotation, text })
+}
+
+/// The adjust values of an `a:prstGeom` (`a:avLst/a:gd` with a `val`), by name.
+pub(crate) fn adjust_values(geometry: Node<'_, '_>) -> Vec<(String, i64)> {
+    geometry
+        .descendants()
+        .filter(|n| is_ns(*n, NS_A, "gd"))
+        .filter_map(|gd| Some((gd.attribute("name")?.to_string(), gd.attribute("fmla")?.strip_prefix("val ")?.trim().parse::<i64>().ok()?)))
+        .collect()
 }
 
 fn text_of(body: Node<'_, '_>, area: Rect, font_colour: Option<&str>, major: bool, theme: &Theme) -> Option<DspText> {

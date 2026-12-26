@@ -109,6 +109,51 @@ fn remove_duplicates_moves_a_formula_with_its_row_like_excel() {
     assert_eq!(input(&result, "C4"), "");
 }
 
+fn format(artifact: &Artifact, assets: &Assets, range: &str, number_format: &str) -> Artifact {
+    edit(artifact, assets, OfficeEdit::CellFormat { range: range.into(), number_format: Some(number_format.into()), wrap_text: None }).unwrap()
+}
+
+/// Excel 16 (record 78): a number equals another only when its value and its shown text are both equal, and a text equals a
+/// number when the text is the number's shown text. Measured rows: 45292 `yyyy-mm-dd`, 45292 `0`, text `2024-01-01`,
+/// 45292.5 `yyyy-mm-dd`, 45292.5 `0.0` keep rows 1, 2, 4, 5.
+#[test]
+fn remove_duplicates_compares_shown_text_of_numbers_and_text() {
+    let assets = Assets::default();
+    let grid = typed(&book(&assets), &assets, &[
+        ("A1", "값"), ("B1", "이름"),
+        ("A2", "45292"), ("B2", "R01"),
+        ("A3", "45292"), ("B3", "R02"),
+        ("A4", "'2024-01-01"), ("B4", "R03"),
+        ("A5", "45292.5"), ("B5", "R04"),
+        ("A6", "45292.5"), ("B6", "R05"),
+    ]);
+    let grid = format(&grid, &assets, "A2:A2", "yyyy-mm-dd");
+    let grid = format(&grid, &assets, "A3:A3", "0");
+    let grid = format(&grid, &assets, "A5:A5", "yyyy-mm-dd");
+    let grid = format(&grid, &assets, "A6:A6", "0.0");
+    let result = edit(&grid, &assets, OfficeEdit::RemoveDuplicates { range: "A1:B6".into(), columns: vec![1], header: true }).unwrap();
+    for (cell, text) in [("B2", "R01"), ("B3", "R02"), ("B4", "R04"), ("B5", "R05"), ("B6", "")] {
+        assert_eq!(input(&result, cell), text, "{cell}");
+    }
+}
+
+/// Record 78: a text `1.2` before the numbers 1.234 and 1.23 (both shown as 1.2) keeps one row; after them it keeps two.
+#[test]
+fn remove_duplicates_keeps_later_numbers_next_to_an_earlier_text() {
+    let assets = Assets::default();
+    let text_first = typed(&book(&assets), &assets, &[("A1", "값"), ("A2", "'1.2"), ("A3", "1.234"), ("A4", "1.23")]);
+    let text_first = format(&text_first, &assets, "A3:A4", "0.0");
+    let text_first = edit(&text_first, &assets, OfficeEdit::RemoveDuplicates { range: "A1:A4".into(), columns: vec![1], header: true }).unwrap();
+    assert_eq!(input(&text_first, "A2"), "1.2");
+    assert_eq!(input(&text_first, "A3"), "", "1.234 equals the text 1.2");
+    let numbers_first = typed(&book(&assets), &assets, &[("A1", "값"), ("A2", "1.234"), ("A3", "1.23"), ("A4", "'1.2")]);
+    let numbers_first = format(&numbers_first, &assets, "A2:A3", "0.0");
+    let numbers_first = edit(&numbers_first, &assets, OfficeEdit::RemoveDuplicates { range: "A1:A4".into(), columns: vec![1], header: true }).unwrap();
+    assert_eq!(input(&numbers_first, "A2"), "1.234");
+    assert_eq!(input(&numbers_first, "A3"), "1.23", "1.23 is not 1.234");
+    assert_eq!(input(&numbers_first, "A4"), "");
+}
+
 #[test]
 fn remove_duplicates_without_header_treats_the_first_row_as_data() {
     let assets = Assets::default();
@@ -173,6 +218,39 @@ fn custom_order_list_sorts_its_values_in_list_order() {
     let result = edit(&grid, &assets, op).unwrap();
     // Excel 16 (COM, SortFields CustomOrder): Sun, Mon, Tue, Thu.
     assert_eq!(["A1", "A2", "A3", "A4"].map(|cell| input(&result, cell)), ["Sun", "Mon", "Tue", "Thu"]);
+}
+
+/// Column B holds the row number of each row of A, so the order of A is read back as the order of B.
+fn sorted_ids(result: &Artifact) -> Vec<String> {
+    (1..=8).map(|row| input(result, &format!("B{row}"))).collect()
+}
+
+#[test]
+fn an_error_value_sorts_after_the_logical_values_and_keeps_its_own_order() {
+    let assets = Assets::default();
+    let mut cells: Vec<(String, String)> = [("A1", "2"), ("A2", "b"), ("A3", "a"), ("A5", "FALSE"), ("A6", "=1/0"), ("A7", "-1"), ("A8", "TRUE")]
+        .iter()
+        .map(|(c, t)| (c.to_string(), t.to_string()))
+        .collect();
+    cells.extend((1..=8).map(|row| (format!("B{row}"), row.to_string())));
+    let refs: Vec<(&str, &str)> = cells.iter().map(|(c, t)| (c.as_str(), t.as_str())).collect();
+    let grid = typed(&book(&assets), &assets, &refs);
+    let asc = edit(&grid, &assets, OfficeEdit::SortRange { range: "A1:B8".into(), key_column: 1, descending: false, header: false }).unwrap();
+    // Excel 16 (COM): numbers, text, FALSE, TRUE, the error (row 6), then the blank (row 4).
+    assert_eq!(sorted_ids(&asc), ["7", "1", "3", "2", "5", "8", "6", "4"]);
+    let desc = edit(&grid, &assets, OfficeEdit::SortRange { range: "A1:B8".into(), key_column: 1, descending: true, header: false }).unwrap();
+    // Excel 16 (COM): the error first, then TRUE, FALSE, text, numbers, and the blank last.
+    assert_eq!(sorted_ids(&desc), ["6", "8", "5", "2", "3", "1", "7", "4"]);
+}
+
+#[test]
+fn a_hyphen_does_not_count_in_text_order() {
+    let assets = Assets::default();
+    // Text results of formulas, so that "0.5" and "-1" stay text.
+    let grid = typed(&book(&assets), &assets, &[("A1", "=\"-1\""), ("A2", "=\"0.5\""), ("A3", "=\"a\""), ("B1", "1"), ("B2", "2"), ("B3", "3")]);
+    let asc = edit(&grid, &assets, OfficeEdit::SortRange { range: "A1:B3".into(), key_column: 1, descending: false, header: false }).unwrap();
+    // Excel 16 (COM): "0.5" (row 2) before "-1" (row 1), because the hyphen is ignored and "-1" reads as "1"; then "a" (row 3).
+    assert_eq!(["B1", "B2", "B3"].map(|cell| input(&asc, cell)), ["2", "1", "3"]);
 }
 
 #[test]
@@ -410,4 +488,46 @@ fn a_protected_sheet_refuses_locked_cells_until_it_is_unprotected() {
     assert!(edit(&protected, &assets, OfficeEdit::UnprotectSheet { password: Some("wrong".into()) }).is_err());
     let unprotected = edit(&protected, &assets, OfficeEdit::UnprotectSheet { password: Some("pw".into()) }).unwrap();
     assert_eq!(input(&typed(&unprotected, &assets, &[("A1", "changed")]), "A1"), "changed");
+}
+
+#[test]
+fn excel_data_tools_decimal_ties_and_multiple_keys() {
+    let assets = Assets::default();
+    let grid = typed(&book(&assets), &assets, &[
+        ("A1", "'1.2"), ("B1", "y"), ("A2", "1.25"), ("B2", "Y"),
+        ("A3", "1.25"), ("B3", "y"), ("A4", "1.25"), ("B4", "x"),
+    ]);
+    let grid = format(&grid, &assets, "A2:A4", "0.0");
+    let result = edit(&grid, &assets, OfficeEdit::RemoveDuplicates { range: "A1:B4".into(), columns: vec![1, 2], header: false }).unwrap();
+    assert_eq!(input(&result, "A1"), "1.2");
+    assert_eq!(input(&result, "A2"), "1.25");
+    assert_eq!(input(&result, "B2"), "Y");
+    assert_eq!(input(&result, "B3"), "x");
+    assert_eq!(input(&result, "B4"), "");
+}
+
+#[test]
+fn excel_data_tools_replace_uses_formula_text_and_distinguishes_width() {
+    let assets = Assets::default();
+    let grid = typed(&book(&assets), &assets, &[
+        ("A1", "ＡＢ"), ("A2", "AB"), ("A3", "ab"), ("A4", "=A1&\" text\""),
+        ("A5", "=\"old\"&\"x\""), ("A6", "1234"), ("A7", "=SUM(A11,1)"),
+    ]);
+    let grid = format(&grid, &assets, "A6", "#,##0");
+    let replace = |find: &str, replacement: &str| OfficeEdit::ReplaceText {
+        range: Some("A1:A7".into()), find: find.into(), replace: replacement.into(),
+        options: FindOptions { look_in: FindLookIn::Values, ..Default::default() },
+    };
+    let grid = edit(&grid, &assets, replace("AB", "x")).unwrap();
+    assert_eq!(input(&grid, "A1"), "ＡＢ");
+    assert_eq!(input(&grid, "A2"), "x");
+    assert_eq!(input(&grid, "A3"), "x");
+    let grid = edit(&grid, &assets, replace("1,234", "X")).unwrap();
+    assert_eq!(input(&grid, "A6"), "1234");
+    let grid = edit(&grid, &assets, replace("OLD", "x")).unwrap();
+    assert_eq!(input(&grid, "A5"), "=\"x\"&\"x\"");
+    let grid = edit(&grid, &assets, replace("1", "9")).unwrap();
+    assert_eq!(input(&grid, "A4"), "=A9&\" text\"");
+    assert_eq!(input(&grid, "A6"), "9234");
+    assert_eq!(input(&grid, "A7"), "=SUM(A99,9)");
 }

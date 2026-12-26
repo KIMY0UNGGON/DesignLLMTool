@@ -1,5 +1,7 @@
 use super::*;
-use designllm_contracts::{Primitive, Rect, SourceRegion, EMU_PER_CSS_PX};
+use designllm_contracts::{NodeClip, Point, Primitive, Rect, RenderProvider, SourceRegion, EMU_PER_CSS_PX, EMU_PER_PT};
+use designllm_pptx::text::{Para, ParaProps, RichText, Unit};
+use designllm_pptx::BodyMap;
 use std::sync::{Arc, OnceLock};
 
 fn bounds(frame: El) -> Option<Rect> {
@@ -12,16 +14,15 @@ fn bounds(frame: El) -> Option<Rect> {
         width: ext.attribute("cx")?.parse().ok()?,
         height: ext.attribute("cy")?.parse().ok()?,
     };
-    (b.width > 0 && b.height > 0).then_some(b)
+    (b.width > 0 && b.height > 0 && b.x.unsigned_abs() < (1 << 48) && b.y.unsigned_abs() < (1 << 48)).then_some(b)
 }
-fn offsets(sizes: impl Iterator<Item = f64>, total: f64) -> Vec<f64> {
-    let sizes = sizes.map(|n| if n.is_finite() && n > 0. { n } else { 1. }).collect::<Vec<_>>();
-    let sum: f64 = sizes.iter().sum();
-    let mut o = vec![0.];
-    for n in sizes {
-        o.push(o.last().unwrap() + n / sum * total);
+fn offsets(start: i64, sizes: impl Iterator<Item = i64>) -> DltResult<Vec<i64>> {
+    let mut result = vec![start];
+    for size in sizes {
+        let next = result.last().unwrap().checked_add(size).ok_or_else(|| unsupported("table coordinate overflow"))?;
+        result.push(next);
     }
-    o
+    Ok(result)
 }
 use designllm_pptx::theme::{linear_gradient, parse_color_element, ColorContext, ColorMap, ColorSpec, Theme};
 
@@ -131,11 +132,11 @@ fn fill_of(theme: Option<&Theme>, parent: El) -> Option<Option<String>> {
     Some(stops.first().and_then(|stop| colour_of_spec(theme, &stop.color)))
 }
 
-/// A border line: its colour and width in CSS pixels.
+/// A border line: its colour and width in EMU.
 #[derive(Clone)]
 struct Edge {
     colour: String,
-    width: f64,
+    width: i64,
 }
 
 /// A line element (`a:ln`, `a:lnL`, ...): `Some(None)` is no line, `Some(Some(edge))` a line, and `None` is not set.
@@ -146,8 +147,8 @@ fn edge_of(theme: Option<&Theme>, ln: El) -> Option<Option<Edge>> {
             let width = ln
                 .attribute("w")
                 .and_then(|w| w.parse::<u32>().ok())
-                .map(|w| f64::from(w) / EMU_PER_CSS_PX as f64)
-                .unwrap_or(0.7);
+                .map(i64::from)
+                .unwrap_or(6668);
             Some(Some(Edge { colour, width }))
         }
     }
@@ -203,10 +204,7 @@ struct PlacedCell<'a> {
     tc_pr: Option<El<'a>>,
     row: usize,
     col: usize,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
+    bounds: Rect,
     /// `None` is transparent.
     fill: Option<String>,
     /// Left, right, top, and bottom lines, in that order. `None` draws no line.
@@ -216,15 +214,16 @@ struct PlacedCell<'a> {
     region_italic: Option<bool>,
 }
 
-fn table_svg(tbl: El, w: f64, h: f64, env: &TableEnv) -> DltResult<String> {
-    use std::fmt::Write;
+fn table_scene(
+    tbl: El, frame: &mut Rect, id: &str, env: &TableEnv, renderer: &dyn RenderProvider, clips: &mut Vec<NodeClip>,
+) -> DltResult<layout::PageOut> {
     let rows = grid(tbl)?;
+    // PowerPoint can leave p:xfrm unchanged after inserting rows. The grid holds the current dimensions.
     let grid = child(tbl, NS_A, "tblGrid").unwrap();
-    let xs = offsets(
-        children(grid, NS_A, "gridCol").map(|n| n.attribute("w").and_then(|s| s.parse().ok()).unwrap_or(1.)),
-        w,
-    );
-    let ys = offsets(children(tbl, NS_A, "tr").map(|n| n.attribute("h").and_then(|s| s.parse().ok()).unwrap_or(1.)), h);
+    let xs = offsets(frame.x, children(grid, NS_A, "gridCol").map(|n| i64::from(val(n, "w"))))?;
+    let ys = offsets(frame.y, children(tbl, NS_A, "tr").map(|n| i64::from(val(n, "h"))))?;
+    frame.width = xs.last().unwrap() - frame.x;
+    frame.height = ys.last().unwrap() - frame.y;
     let theme = env.theme.as_ref();
     let tbl_pr = child(tbl, NS_A, "tblPr");
     let flags = table_flags(tbl_pr);
@@ -268,7 +267,7 @@ fn table_svg(tbl: El, w: f64, h: f64, env: &TableEnv) -> DltResult<String> {
                 edges[k] = match direct.or(from_style) {
                     Some(edge) => edge,
                     None if style.is_some() => None,
-                    None => Some(Edge { colour: "#999999".to_owned(), width: 0.7 }),
+                    None => Some(Edge { colour: "#999999".to_owned(), width: 6668 }),
                 };
             }
             let (region_ink, region_bold, region_italic) = match style {
@@ -284,10 +283,7 @@ fn table_svg(tbl: El, w: f64, h: f64, env: &TableEnv) -> DltResult<String> {
                 tc_pr,
                 row: r,
                 col: c,
-                x,
-                y,
-                width,
-                height,
+                bounds: Rect { x, y, width, height },
                 fill,
                 edges,
                 region_ink,
@@ -297,89 +293,86 @@ fn table_svg(tbl: El, w: f64, h: f64, env: &TableEnv) -> DltResult<String> {
         }
     }
     // Fills first, then lines, then text: a neighbour's fill never covers a shared line.
-    let mut svg = String::new();
+    let mut out = layout::PageOut::default();
     for cell in &placed {
-        let fill = cell.fill.as_deref().unwrap_or("none");
-        write!(svg, r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{fill}"/>"#, cell.x, cell.y, cell.width, cell.height)
-            .unwrap();
+        if let Some(fill) = &cell.fill {
+            out.primitives.push(Primitive::Shape {
+                node_id: id.into(), bounds: cell.bounds, shape: "rect".into(),
+                style: Style { fill: fill.clone(), stroke: "none".into(), stroke_width: 0, ..Style::default() },
+            });
+        }
     }
     for cell in &placed {
-        let (x, y, right, bottom) = (cell.x, cell.y, cell.x + cell.width, cell.y + cell.height);
+        let Rect { x, y, width, height } = cell.bounds;
+        let (right, bottom) = (x + width, y + height);
         let segments = [(x, y, x, bottom), (right, y, right, bottom), (x, y, right, y), (x, bottom, right, bottom)];
         for (edge, (x1, y1, x2, y2)) in cell.edges.iter().zip(segments) {
             if let Some(edge) = edge {
-                write!(
-                    svg,
-                    r#"<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="{}" stroke-width="{}"/>"#,
-                    edge.colour,
-                    edge.width
-                )
-                .unwrap();
+                out.primitives.push(Primitive::Line {
+                    node_id: id.into(), from: Point { x: x1, y: y1 }, to: Point { x: x2, y: y2 }, arrow: false,
+                    style: Style { stroke: edge.colour.clone(), stroke_width: edge.width, ..Style::default() },
+                });
             }
         }
     }
     for cell in &placed {
-        let (x, y, width, height) = (cell.x, cell.y, cell.width, cell.height);
-        let (r, c) = (cell.row, cell.col);
-        write!(svg,r##"<clipPath id="clip{r}_{c}"><rect x="{x}" y="{y}" width="{width}" height="{height}"/></clipPath><g clip-path="url(#clip{r}_{c})">"##).unwrap();
-        let margin = |name: &str, default: f64| {
-            cell.tc_pr
-                .and_then(|p| p.attribute(name))
-                .and_then(|v| v.parse::<u32>().ok())
-                .map(|v| f64::from(v) / EMU_PER_CSS_PX as f64)
-                .unwrap_or(default)
-        };
-        let mut baseline = y + margin("marT", 3.);
-        if let Some(body) = child(cell.node, NS_A, "txBody") {
-            for para in children(body, NS_A, "p") {
-                let def = child(para, NS_A, "pPr").and_then(|n| child(n, NS_A, "defRPr"));
-                let font_size = |n: Option<El>| {
-                    n.and_then(|p| p.attribute("sz"))
-                        .or_else(|| def.and_then(|d| d.attribute("sz")))
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .map(|v| f64::from(v) / 75.)
-                        .unwrap_or(16.)
-                        .clamp(1., 200.)
-                };
-                let mut spans = String::new();
-                let mut line_size = 0f64;
-                let (xpos, align) = match child(para, NS_A, "pPr").and_then(|n| n.attribute("algn")) {
-                    Some("ctr") => (x + width / 2., "middle"),
-                    Some("r") => (x + width - margin("marR", 5.), "end"),
-                    _ => (x + margin("marL", 5.), "start"),
-                };
-                let mut write_line = |svg: &mut String, spans: &mut String, line_size: f64| {
-                    baseline += if line_size > 0. { line_size } else { font_size(def) };
-                    write!(svg,r#"<text x="{xpos}" y="{baseline}" text-anchor="{align}" xml:space="preserve" font-family="Pretendard">{spans}</text>"#).unwrap();
-                    baseline += 2.;
-                    spans.clear();
-                };
-                for run in para.children().filter(XmlNode::is_element) {
-                    if run.has_tag_name((NS_A, "br")) {
-                        write_line(&mut svg, &mut spans, line_size);
-                        line_size = 0.;
-                        continue;
-                    }
-                    let Some(text) = child(run, NS_A, "t") else { continue };
-                    let rp = child(run, NS_A, "rPr");
-                    let size = font_size(rp);
-                    line_size = line_size.max(size);
-                    let explicit = |key: &str| rp.and_then(|n| on_off(n, key)).or_else(|| def.and_then(|n| on_off(n, key)));
-                    let weight = if explicit("b").or(cell.region_bold).unwrap_or(false) { "bold" } else { "normal" };
-                    let italic = if explicit("i").or(cell.region_italic).unwrap_or(false) { "italic" } else { "normal" };
-                    let ink = rp
-                        .and_then(|n| fill_of(theme, n).flatten())
-                        .or_else(|| def.and_then(|n| fill_of(theme, n).flatten()))
-                        .or_else(|| cell.region_ink.clone())
-                        .unwrap_or_else(|| "#222222".to_owned());
-                    write!(spans,r#"<tspan font-size="{size}" font-weight="{weight}" font-style="{italic}" fill="{ink}">{}</tspan>"#,xml::escape_text(text.text().unwrap_or(""))?).unwrap();
-                }
-                write_line(&mut svg, &mut spans, line_size);
-            }
+        let Some(tx) = child(cell.node, NS_A, "txBody") else { continue };
+        let rich = cell_text_runs(cell, tx, theme);
+        if rich.paragraphs.iter().all(|p| p.units.is_empty()) {
+            continue;
         }
-        svg.push_str("</g>");
+        let mut body = BodyMap::default();
+        if let Some(pr) = cell.tc_pr {
+            for (margin, name) in body.insets.iter_mut().zip(["marL", "marT", "marR", "marB"]) {
+                if let Some(n) = pr.attribute(name).and_then(|v| v.parse::<u32>().ok()) {
+                    *margin = i64::from(n);
+                }
+            }
+            body.anchor = pr.attribute("anchor").unwrap_or("t").into();
+        }
+        body.wrap_square = child(tx, NS_A, "bodyPr").and_then(|p| p.attribute("wrap")) != Some("none");
+        let node_id = format!("{id}:cell:{}:{}", cell.row, cell.col);
+        layout::layout_text(&node_id, cell.bounds, None, &body, &rich, renderer, Some(&mut out))?;
+        clips.push(NodeClip { node_id, rect: cell.bounds });
     }
-    Ok(svg)
+    Ok(out)
+}
+
+fn cell_text_runs(cell: &PlacedCell<'_>, tx: El, theme: Option<&Theme>) -> RichText {
+    let mut rich = RichText::default();
+    for para in children(tx, NS_A, "p") {
+        let pr = child(para, NS_A, "pPr");
+        let def = pr.and_then(|p| child(p, NS_A, "defRPr"));
+        let align = match pr.and_then(|p| p.attribute("algn")) {
+            Some("ctr") => "center",
+            Some("r") => "right",
+            _ => "left",
+        };
+        let mut units = Vec::new();
+        for run in para.children().filter(XmlNode::is_element) {
+            if run.has_tag_name((NS_A, "br")) {
+                units.push(Unit::Break);
+                continue;
+            }
+            let Some(text) = child(run, NS_A, "t").and_then(|t| t.text()) else { continue };
+            let rp = child(run, NS_A, "rPr");
+            let sources = || [rp, def].into_iter().flatten();
+            let font = |tag| sources().find_map(|p| child(p, NS_A, tag)?.attribute("typeface"));
+            let face = font("latin").unwrap_or("+mn-lt");
+            let font_family = theme.map_or_else(|| face.to_string(), |t| designllm_pptx::theme::font_from_theme(face, t));
+            let size = sources().find_map(|p| p.attribute("sz")?.parse::<i64>().ok())
+                .map(|n| n.clamp(100, 400_000) * 127).unwrap_or(18 * EMU_PER_PT);
+            let color = sources().find_map(|p| fill_of(theme, p).flatten())
+                .or_else(|| cell.region_ink.clone()).unwrap_or_else(|| "#222222".into());
+            let bold = sources().find_map(|p| on_off(p, "b")).or(cell.region_bold).unwrap_or(false);
+            let italic = sources().find_map(|p| on_off(p, "i")).or(cell.region_italic).unwrap_or(false);
+            let mut style = designllm_pptx::theme::run_style(font_family, size, color, bold, italic, align);
+            style.east_asia_family = theme.and_then(|t| designllm_pptx::theme::east_asia_face(font("ea"), t));
+            units.extend(text.chars().map(|ch| Unit::Char { ch, style: style.clone(), link: None }));
+        }
+        rich.paragraphs.push(Para { props: ParaProps { align: align.into(), ..ParaProps::default() }, units });
+    }
+    rich
 }
 
 #[cfg(test)]
@@ -406,38 +399,24 @@ mod table_style_tests {
         )
     }
 
-    fn render(table_xml: &str, env: &TableEnv) -> String {
+    fn render(table_xml: &str, env: &TableEnv) -> Vec<Primitive> {
         let doc = roxmltree::Document::parse(table_xml).unwrap();
-        table_svg(doc.root_element(), 400.0, 300.0, env).unwrap()
+        let mut frame = Rect { x: 0, y: 0, width: 1828800, height: 914400 };
+        table_scene(doc.root_element(), &mut frame, "table", env, &crate::ppt_axes::Env::new().renderer, &mut vec![]).unwrap().primitives
     }
 
-    /// The fill of each cell rectangle in drawing order. `None` is transparent.
-    fn fills(svg: &str) -> Vec<Option<String>> {
-        svg.split("<rect ")
-            .skip(1)
-            .map(|segment| segment.split("/>").next().unwrap_or(""))
-            .filter(|rect| rect.contains(" fill=\""))
-            .map(|rect| {
-                rect.split(" fill=\"")
-                    .nth(1)
-                    .and_then(|s| s.split('"').next())
-                    .filter(|v| *v != "none")
-                    .map(str::to_owned)
-            })
-            .collect()
+    fn fills(scene: &[Primitive]) -> Vec<Option<String>> {
+        scene.iter().filter_map(|p| match p {
+            Primitive::Shape { style, .. } => Some(Some(style.fill.clone())),
+            _ => None,
+        }).collect()
     }
 
-    /// The (stroke, stroke-width) of each drawn line.
-    fn lines(svg: &str) -> Vec<(String, String)> {
-        svg.split("<line ")
-            .skip(1)
-            .map(|segment| {
-                let attr = |name: &str| {
-                    segment.split(&format!(" {name}=\"")).nth(1).and_then(|s| s.split('"').next()).unwrap_or("").to_owned()
-                };
-                (attr("stroke"), attr("stroke-width"))
-            })
-            .collect()
+    fn lines(scene: &[Primitive]) -> Vec<(String, i64)> {
+        scene.iter().filter_map(|p| match p {
+            Primitive::Line { style, .. } => Some((style.stroke.clone(), style.stroke_width)),
+            _ => None,
+        }).collect()
     }
 
     fn tbl_pr(flags: &str) -> String {
@@ -472,9 +451,31 @@ mod table_style_tests {
     }
 
     #[test]
+    fn a_merged_cell_has_one_clip_and_right_bottom_aligned_text() {
+        let table = grid_table(&tbl_pr(""), 1, 2)
+            .replacen("<a:tc>", r#"<a:tc gridSpan="2">"#, 1)
+            .replacen("<a:tc>", r#"<a:tc hMerge="1">"#, 1)
+            .replace(r#"<a:endParaRPr lang="en-US"/>"#, r#"<a:pPr algn="r"/><a:r><a:rPr sz="1200"><a:solidFill><a:srgbClr val="D00D12"/></a:solidFill><a:latin typeface="Pretendard"/></a:rPr><a:t>AB</a:t></a:r>"#)
+            .replace("<a:tcPr/>", r#"<a:tcPr anchor="b" marR="12700" marB="25400"/>"#);
+        let doc = roxmltree::Document::parse(&table).unwrap();
+        let mut frame = Rect { x: 10000, y: 20000, width: 1828800, height: 457200 };
+        let mut clips = vec![];
+        let scene = table_scene(doc.root_element(), &mut frame, "t", &env(None), &crate::ppt_axes::Env::new().renderer, &mut clips).unwrap();
+        assert_eq!(clips, [NodeClip { node_id: "t:cell:0:0".into(), rect: frame }]);
+        assert_eq!(fills(&scene.primitives).len(), 1);
+        assert_eq!(lines(&scene.primitives).len(), 4);
+        let Primitive::Text { text, bounds, style, .. } = scene.primitives.last().unwrap() else { panic!() };
+        assert_eq!(text, "AB");
+        assert_eq!(style.color, "#D00D12");
+        assert_eq!(style.font_size, 12 * EMU_PER_PT);
+        assert_eq!(bounds.x + bounds.width, frame.x + frame.width - 12700);
+        assert_eq!(bounds.y + bounds.height, frame.y + frame.height - 25400);
+    }
+
+    #[test]
     fn the_header_takes_accent1_and_the_bands_take_the_built_in_tints() {
-        let svg = render(&table(&tbl_pr(r#"firstRow="1" bandRow="1""#), 3, ""), &env(None));
-        let filled = fills(&svg);
+        let scene = render(&table(&tbl_pr(r#"firstRow="1" bandRow="1""#), 3, ""), &env(None));
+        let filled = fills(&scene);
         let f: Vec<&str> = filled.iter().map(|c| c.as_deref().unwrap_or("none")).collect();
         assert_eq!(f, ["#4472C4", "#4472C4", "#CFD5EA", "#CFD5EA", "#E9EBF5", "#E9EBF5"]);
     }
@@ -516,24 +517,27 @@ mod table_style_tests {
     #[test]
     fn a_table_without_a_style_keeps_the_plain_fill_and_grey_lines() {
         let xml = table(r#"<a:tblPr firstRow="1"/>"#, 2, "");
-        let svg = render(&xml, &env(None));
-        assert!(fills(&svg).iter().all(|c| c.as_deref() == Some("#ffffff")));
-        assert!(lines(&svg).iter().all(|(stroke, width)| stroke == "#999999" && width == "0.7"));
+        let scene = render(&xml, &env(None));
+        assert!(fills(&scene).iter().all(|c| c.as_deref() == Some("#ffffff")));
+        assert!(lines(&scene).iter().all(|(stroke, width)| stroke == "#999999" && *width == 6668));
     }
 
     #[test]
     fn the_header_text_is_bold_white_and_the_body_text_takes_dk1() {
-        let svg = render(&table(&tbl_pr(r#"firstRow="1" bandRow="1""#), 2, ""), &env(None));
-        assert!(svg.contains(r##"font-weight="bold" font-style="normal" fill="#FFFFFF""##));
-        assert!(svg.contains(r##"font-weight="normal" font-style="normal" fill="#000000""##));
+        let scene = render(&table(&tbl_pr(r#"firstRow="1" bandRow="1""#), 2, ""), &env(None));
+        let ink: Vec<_> = scene.iter().filter_map(|p| match p {
+            Primitive::Text { style, .. } => Some((style.bold, style.color.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(ink, [(true, "#FFFFFF"), (true, "#FFFFFF"), (false, "#000000"), (false, "#000000")]);
     }
 
     #[test]
     fn the_style_draws_white_inside_lines_and_a_three_point_header_rule() {
-        let svg = render(&table(&tbl_pr(r#"firstRow="1" bandRow="1""#), 2, ""), &env(None));
-        let drawn = lines(&svg);
-        assert!(drawn.contains(&("#FFFFFF".to_owned(), "1.3333333333333333".to_owned())));
-        assert!(drawn.contains(&("#FFFFFF".to_owned(), "4".to_owned())));
+        let scene = render(&table(&tbl_pr(r#"firstRow="1" bandRow="1""#), 2, ""), &env(None));
+        let drawn = lines(&scene);
+        assert!(drawn.contains(&("#FFFFFF".to_owned(), 12700)));
+        assert!(drawn.contains(&("#FFFFFF".to_owned(), 38100)));
         assert!(drawn.iter().all(|(stroke, _)| stroke == "#FFFFFF"));
     }
 }
@@ -591,6 +595,11 @@ fn primitive_id(p: &Primitive) -> &str {
     }
 }
 
+enum Drawn {
+    Native(Vec<Primitive>),
+    ChartPng(Vec<u8>),
+}
+
 pub(crate) fn layout(
     a: &Artifact,
     state: &SlideState,
@@ -603,6 +612,7 @@ pub(crate) fn layout(
     }
     let pkg = base_package(a, ctx)?;
     let tables = TableEnv::load(&pkg);
+    let mut table_fonts = BTreeMap::new();
     for page in &mut scene.pages {
         let pm = page_map(&state.mappings, &page.id)?;
         if !pkg.has_part(&pm.part) {
@@ -610,50 +620,45 @@ pub(crate) fn layout(
         }
         let d = doc(pkg.part(&pm.part)?)?;
         for (frame, nv) in frames(&d).filter(|(f, _)| f.parent().is_some_and(|p| p.has_tag_name((NS_P, "spTree")))) {
-            let Some((data, b)) = frame_body(frame).zip(bounds(frame)) else { continue };
+            let Some((data, mut b)) = frame_body(frame).zip(bounds(frame)) else { continue };
             let (w, h) = (
                 (b.width as f64 / EMU_PER_CSS_PX as f64).clamp(1., 20000.),
                 (b.height as f64 / EMU_PER_CSS_PX as f64).clamp(1., 20000.),
             );
             let id = format!("{}:{}", page.id, nv.attribute("id").unwrap_or(""));
-            // A chart the shared chart crate reads is drawn as native primitives. Other charts and tables are pictures.
-            let native = if data.has_tag_name((C, "chart")) {
-                rel(&pkg, &pm.part, data.attribute((NS_R, "id")).unwrap_or(""), "chart")
-                    .and_then(|part| native_chart(&pkg, pkg.part(&part)?, b, &id, ctx))
-                    .ok()
-                    .flatten()
+            let rendered = if data.has_tag_name((NS_A, "tbl")) {
+                table_scene(data, &mut b, &id, &tables, ctx.renderer, &mut page.node_clips).map(|out| {
+                    scene.diagnostics.extend(out.diagnostics);
+                    table_fonts.extend(out.fonts);
+                    Drawn::Native(out.primitives)
+                })
+            } else if data.has_tag_name((C, "chart")) {
+                rel(&pkg, &pm.part, data.attribute((NS_R, "id")).unwrap_or(""), "chart").and_then(|part| {
+                    let chart = pkg.part(&part)?;
+                    if let Ok(Some(primitives)) = native_chart(&pkg, chart, b, &id, ctx) {
+                        return Ok(Drawn::Native(primitives));
+                    }
+                    let xml = themed_chart_xml(&pkg, chart)?;
+                    let chart = rhwp_ooxml_chart::parser::parse_chart_xml(&xml)
+                        .ok_or_else(|| unsupported("unrecognized chart type"))?;
+                    let svg = rhwp_ooxml_chart::renderer::render_chart_svg(&chart, 0., 0., w, h);
+                    png(&svg, w, h).map(Drawn::ChartPng)
+                })
             } else {
-                None
+                continue;
             };
-            let drawn = match native {
-                Some(primitives) => Drawn::Native(primitives),
-                None => {
-                    let fragment = if data.has_tag_name((NS_A, "tbl")) {
-                        table_svg(data, w, h, &tables)
-                    } else if data.has_tag_name((C, "chart")) {
-                        rel(&pkg, &pm.part, data.attribute((NS_R, "id")).unwrap_or(""), "chart").and_then(|part| {
-                            let xml = themed_chart_xml(&pkg, pkg.part(&part)?)?;
-                            let chart = rhwp_ooxml_chart::parser::parse_chart_xml(&xml)
-                                .ok_or_else(|| unsupported("unrecognized chart type"))?;
-                            Ok(rhwp_ooxml_chart::renderer::render_chart_svg(&chart, 0., 0., w, h))
-                        })
-                    } else {
-                        continue;
-                    };
-                    let bytes = match fragment.and_then(|s| png(&s, w, h)) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            scene.diagnostics.push(Diagnostic {
-                                code: "PPTX_NATIVE_PREVIEW".into(),
-                                message: e.message,
-                                node_id: Some(id),
-                                blocking: false,
-                                params: Default::default(),
-                            });
-                            continue;
-                        }
-                    };
-                    Drawn::Image(ctx.assets.put(&bytes, "image/png")?)
+            let primitives = match rendered {
+                Ok(Drawn::Native(primitives)) => primitives,
+                Ok(Drawn::ChartPng(bytes)) => vec![Primitive::Image {
+                    node_id: id.clone(), bounds: b, asset: ctx.assets.put(&bytes, "image/png")?,
+                    fit: None, image_crop_pixel_rect: None, style: None,
+                }],
+                Err(e) => {
+                    scene.diagnostics.push(Diagnostic {
+                        code: "PPTX_NATIVE_PREVIEW".into(), message: e.message, node_id: Some(id),
+                        blocking: false, params: Default::default(),
+                    });
+                    continue;
                 }
             };
             let following = frame
@@ -683,28 +688,15 @@ pub(crate) fn layout(
                 .as_ref()
                 .and_then(|id| page.source_map.iter().position(|r| &r.node_id == id))
                 .unwrap_or(page.source_map.len());
-            match drawn {
-                Drawn::Native(primitives) => {
-                    let tail = page.primitives.split_off(next);
-                    page.primitives.extend(primitives);
-                    page.primitives.extend(tail);
-                }
-                Drawn::Image(asset) => page.primitives.insert(
-                    next,
-                    Primitive::Image { node_id: id.clone(), bounds: b, asset, fit: None, image_crop_pixel_rect: None, style: None },
-                ),
-            }
+            page.primitives.splice(next..next, primitives);
             page.source_map
                 .insert(region, SourceRegion { node_id: id, bounds: b, logical_range: None, grapheme_rects: vec![] });
         }
     }
+    if !table_fonts.is_empty() {
+        scene.font_fingerprint = sha256(canonical_json(&json!([scene.font_fingerprint, table_fonts]))?.as_bytes());
+    }
     Ok(scene)
-}
-
-/// What a chart or table frame of a slide is drawn as: its native primitives, or a picture of its rendering.
-enum Drawn {
-    Native(Vec<Primitive>),
-    Image(designllm_contracts::AssetRef),
 }
 
 /// A chart the shared chart crate reads, painted as primitives in `bounds`, with the deck's first theme part for its colours.

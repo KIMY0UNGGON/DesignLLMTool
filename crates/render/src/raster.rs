@@ -172,6 +172,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
             Primitive::Text { node_id, origin, style, shaped, .. } => {
                 let Some(color) = diags.color(&style.color, node_id) else { continue };
                 let p = paint(faded(color, effects::opacity(style)));
+                let scale_x = crate::char_scale_x(style) as f32;
                 for g in &shaped.glyphs {
                     let face = glyphs.face(shaped, &g.font_key)?;
                     let mut ob = Outline(PathBuilder::new());
@@ -180,7 +181,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                     if face.color_glyphs { diags.add("color_glyphs_monochrome", "Color glyphs are drawn as single-color outlines", None, false); }
                     let s = style.font_size as f32 / f32::from(face.units_per_em) * k;
                     let skew = if style.italic && !face.italic { s * OBLIQUE } else { 0.0 };
-                    let t = moved(Transform::from_row(s, 0.0, skew, -s, px(origin.x + g.position.x), px(origin.y + g.position.y)));
+                    let t = moved(Transform::from_row(s * scale_x, 0.0, skew * scale_x, -s, px(origin.x + g.position.x), px(origin.y + g.position.y)));
                     pm.fill_path(&path, &p, FillRule::Winding, t, mask);
                     if crate::synthetic_bold(style, face.weight) {
                         let stroke = Stroke { width: f32::from(face.units_per_em) * 0.03, ..Stroke::default() };

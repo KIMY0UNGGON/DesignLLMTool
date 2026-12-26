@@ -12,6 +12,8 @@ use std::{
     io::Cursor,
 };
 
+#[cfg(test)]
+mod corpus_roundtrip;
 mod autofit;
 mod calc;
 mod evaluate_steps;
@@ -25,6 +27,7 @@ mod structural;
 mod tabs;
 mod style;
 mod xf;
+mod zip_headers;
 mod tables;
 mod sort;
 mod subtotal;
@@ -82,11 +85,18 @@ mod chart_x10_tests;
 mod tests;
 #[cfg(test)]
 mod date_system_tests;
+#[cfg(test)]
+mod text_section_tests;
 pub struct WorkbookEngine;
 const MIME: &str = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 
 /// Adjust relative cell references when a formula is copied to another position.
 pub fn translate_formula(formula: &str, row_offset: i64, column_offset: i64) -> DltResult<String> {
+    if formula.contains(':') {
+        if let Some(valid) = ironcalc::base::UserModel::autofill_invalid_refs(formula, row_offset, column_offset) {
+            return refshift::translate(&valid, row_offset, column_offset);
+        }
+    }
     refshift::translate(formula, row_offset, column_offset)
 }
 
@@ -102,10 +112,13 @@ fn mime(kind: ArtifactKind) -> &'static str {
 /// as (style, message). None when the entry passes or the cell has no alert. The desktop calls this before it sends an entry, so a
 /// warning can be confirmed first; the engine checks the entry again when the change is applied.
 pub fn entry_alert(bytes: &[u8], sheet: usize, row: i32, column: i32, text: &str) -> DltResult<Option<(WorkbookAlertStyle, String)>> {
-    let package = Package::open(bytes)?;
+    let (mut package, _) = zip_headers::open(bytes)?;
+    sheet::prepare_view(&mut package)?;
     let parts = sheet::parts(&package)?;
     let part = parts.get(sheet).ok_or_else(|| invalid("unknown worksheet"))?;
-    let refusal = validation_check::check_entry(package.part(part)?, sheet as u32, row, column, text, &|| read_model(bytes))?;
+    if !package.part(part)?.windows(15).any(|w| w == b"dataValidations") { return Ok(None); }
+    let (input, _) = entry_input(&package, sheet, row, column, text)?;
+    let refusal = validation_check::check_entry(package.part(part)?, sheet as u32, row, column, &input.text, &|| read_model(&package.encode()?))?;
     Ok(refusal.map(|r| (r.style, r.message)))
 }
 
@@ -204,23 +217,69 @@ pub fn edit_chart_cell(bytes: &[u8], sheet_name: &str, addr: &str, value: &str) 
 
 /// The calculation copy with each formula cell that has no cached value holding empty text. Excel shows such a formula on a loop as
 /// empty text (measured: `testdata/06_sheet_scoped_names.xlsx`), and the engine keeps the value it is given there. Formulas that are not
-/// on a loop are calculated as before. `None` when no cell changes.
-fn uncached_formulas_as_empty_text(prepared: &[u8]) -> DltResult<Option<Vec<u8>>> {
-    let mut package = Package::open(prepared)?;
+/// on a loop are calculated as before. Expand supported 3-D aggregates without changing the saved formula.
+fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo]) -> DltResult<(bool, bool)> {
+    let mut pivots_complete = true;
     let mut edited_any = false;
-    for part in sheet::parts(&package)? {
-        if sheet::part_kind(&package, &part)? != "worksheet" {
+    let names = structural::names(package)?;
+    let defined = names::list(package)?;
+    let mut tables = BTreeMap::new();
+    let mut expansion_budget = designllm_package::Limits::default().max_entry_bytes;
+    for (index, part) in sheet::parts(package)?.into_iter().enumerate() {
+        if sheet::part_kind(package, &part)? != "worksheet" {
             continue;
         }
         let edits = {
             let bytes = package.part(&part)?;
+            if !sheet::may_have_formulas(bytes) { continue; }
             let doc = sheet::document(bytes)?;
             let mut edits = Vec::new();
-            for cell in doc.descendants().filter(|c| c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c")) && c.attribute("t").is_none()) {
+            let mut plain = None;
+            for cell in doc.descendants().filter(|c| c.has_tag_name(("http://schemas.openxmlformats.org/spreadsheetml/2006/main", "c"))) {
                 let Some(formula) = sheet::child(cell, "f") else {
                     continue;
                 };
-                if formula.attribute("t") == Some("array") || sheet::child(cell, "v").is_some() {
+                let expanded = formula.text().and_then(|text| refshift::span_aggregate(text, &names, &defined)
+                    .or_else(|| {
+                        if !pivot::is_data_call(text) { return None; }
+                        let reference = pivot::data_reference(package, &names, index, text);
+                        pivots_complete &= reference.is_some();
+                        reference
+                    })
+                    .or_else(|| {
+                        if formula.attribute("t").is_some() { return None; }
+                        calc::text_result(text, |arg| {
+                            let addr = arg.replace('$', "").to_ascii_uppercase();
+                            sheet::coordinate(&addr).ok()?;
+                            let cells = plain.get_or_insert_with(|| doc.descendants().filter(|n| n.tag_name().name() == "c" && sheet::child(*n, "f").is_none())
+                                .filter_map(|n| Some((n.attribute("r")?, n))).collect::<BTreeMap<_, _>>());
+                            let cell = *cells.get(addr.as_str())?;
+                            match cell.attribute("t")? {
+                                "inlineStr" => Some(sheet::string_item_text(sheet::child(cell, "is")?)),
+                                "s" => sheet::shared_string(package, sheet::child(cell, "v")?.text()?.parse().ok()?).ok(),
+                                "str" => Some(sheet::decode_xstring(sheet::child(cell, "v")?.text()?)),
+                                _ => None,
+                            }
+                        }).filter(|result| result.chars().all(designllm_package::xml::is_xml_char))
+                    }).or_else(|| {
+                        if structured.is_empty() || !text.contains('[') { return None; }
+                        let (row, col) = sheet::coordinate(cell.attribute("r")?).ok()?;
+                        table_refs::for_calculation(text, structured, names.get(index)?, row, col)
+                    }).or_else(|| {
+                        let (row, col) = sheet::coordinate(cell.attribute("r")?).ok()?;
+                        names::cell_formula(text, index, row, col, &names, &defined)
+                    }).or_else(|| {
+                        let (key, arg, options) = refshift::lookup_args(text)?;
+                        let array = tables.entry(arg.to_owned()).or_insert_with(|| sheet::lookup_table(package, arg)).as_ref()?;
+                        Some(format!("VLOOKUP({key},{array},{options})"))
+                    }));
+                if let Some(expanded) = expanded {
+                    let edit = designllm_package::xml::set_text(bytes, &formula.range(), &expanded)?;
+                    expansion_budget = expansion_budget.checked_sub(edit.replacement.len() as u64)
+                        .ok_or_else(|| DltError::unsupported("expanded workbook formulas exceed the calculation limit"))?;
+                    edits.push(edit);
+                }
+                if cell.attribute("t").is_some() || formula.attribute("t") == Some("array") || sheet::child(cell, "v").is_some() {
                     continue;
                 }
                 edits.push(designllm_package::xml::set_attribute(bytes, &cell.range(), "t", "str")?);
@@ -234,10 +293,7 @@ fn uncached_formulas_as_empty_text(prepared: &[u8]) -> DltResult<Option<Vec<u8>>
             edited_any = true;
         }
     }
-    if !edited_any {
-        return Ok(None);
-    }
-    Ok(Some(package.encode()?))
+    Ok((edited_any, pivots_complete))
 }
 
 fn blank() -> DltResult<Vec<u8>> {
@@ -286,6 +342,21 @@ fn workbook_side_data(package: &Package, state: CalcState, model: &mut Model<'_>
     ])
 }
 
+fn entry_input(package: &Package, sheet: usize, row: i32, col: i32, text: &str) -> DltResult<(sheet::UserInput, Option<bool>)> {
+    // Plain words produce identical inline strings in text and numeric formats. Booleans depend on the format.
+    let plain = !text.is_empty() && text.chars().all(|c| c.is_alphabetic() || c.is_whitespace())
+        && !text.eq_ignore_ascii_case("true") && !text.eq_ignore_ascii_case("false");
+    let quote = text.starts_with('\'');
+    let (format, was_quoted) = if plain && !package.part("xl/styles.xml").is_ok_and(|xml| xml.windows(11).any(|w| w == b"quotePrefix")) {
+        (String::new(), false)
+    } else {
+        let (model, _) = calculate(package, None, Some(&BTreeSet::new()))?;
+        let style = model.get_style_for_cell(sheet as u32, row, col).map_err(invalid)?;
+        (style.num_fmt, style.quote_prefix)
+    };
+    Ok((sheet::user_input(text, &format, sheet::date_system_offset(package)?)?, (quote != was_quoted).then_some(quote)))
+}
+
 fn read_model(bytes: &[u8]) -> DltResult<Model<'static>> {
     Ok(read_calc(bytes, Some(&BTreeSet::new()))?.0)
 }
@@ -293,22 +364,35 @@ fn read_model(bytes: &[u8]) -> DltResult<Model<'static>> {
 /// Loads and evaluates the workbook. In manual mode the formula cells outside `recalc` show their cached results; `None`
 /// recalculates every formula cell.
 fn read_calc(bytes: &[u8], recalc: Option<&BTreeSet<calc::Key>>) -> DltResult<(Model<'static>, CalcState)> {
-    let (prepared, special_functions, array_formulas) = sheet::calculation_copy(bytes)?;
-    let prepared = uncached_formulas_as_empty_text(&prepared)?.map_or(prepared, std::borrow::Cow::Owned);
-    let prepared = names::bind_for_calculation(&prepared)?.map_or(prepared, std::borrow::Cow::Owned);
-    let mut workbook = std::panic::catch_unwind(|| load_from_xlsx_bytes(&prepared, "Workbook", "en", "UTC"))
+    calculate(&Package::open(bytes)?, Some(bytes), recalc)
+}
+
+// Prepare one private calculation copy. Only IronCalc needs the zipped form.
+fn calculate(package: &Package, bytes: Option<&[u8]>, recalc: Option<&BTreeSet<calc::Key>>) -> DltResult<(Model<'static>, CalcState)> {
+    let mut copy = package.clone();
+    let (mut changed, special_functions, array_formulas) = sheet::calculation_copy(&mut copy)?;
+    let tables = table_refs::calculation_tables(&copy);
+    let (expanded, pivots_complete) = prepare_formulas(&mut copy, &tables)?;
+    changed |= expanded;
+    changed |= names::bind_for_calculation(&mut copy, &tables)?;
+    let encoded;
+    let prepared = match bytes {
+        Some(bytes) if !changed => bytes,
+        _ => { encoded = copy.encode()?; &encoded }
+    };
+    let mut workbook = std::panic::catch_unwind(|| load_from_xlsx_bytes(prepared, "Workbook", "en", "UTC"))
         .map_err(|_| invalid("unsupported workbook structure in calculation import"))?
         .map_err(invalid)?;
     if workbook.worksheets.is_empty() {
         return Err(invalid("no worksheets"));
     }
-    filter::register_tables(&prepared, &mut workbook)?;
-    table_create::register(&prepared, &mut workbook)?;
+    filter::register_tables(&copy, &mut workbook)?;
+    table_create::register(&copy, &mut workbook)?;
     let mut model = Model::from_workbook(workbook, "en").map_err(invalid)?;
-    let package = Package::open(bytes)?;
-    model.set_date1904(sheet::date_system_offset(&package)? != 0.0);
-    let mode = calc::mode(&package)?;
-    let manual_formulas = if matches!((mode, recalc), (WorkbookCalcMode::Manual, Some(_))) { Some(calc::formulas(&package)?) } else { None };
+    model.set_date1904(sheet::date_system_offset(package)? != 0.0);
+    model.set_korean_text_format(builtin_formats::korean());
+    let mode = calc::mode(package)?;
+    let manual_formulas = if matches!((mode, recalc), (WorkbookCalcMode::Manual, Some(_))) { Some(calc::formulas(package)?) } else { None };
     let snapshot = if mode == WorkbookCalcMode::Manual && recalc.is_some_and(|cells| !cells.is_empty()) {
         Some(model.get_all_cells().into_iter().filter_map(|pos| {
             let cell = model.workbook.worksheet(pos.index).ok()?.cell(pos.row, pos.column)?.into_owned();
@@ -316,10 +400,24 @@ fn read_calc(bytes: &[u8], recalc: Option<&BTreeSet<calc::Key>>) -> DltResult<(M
         }).collect::<Vec<_>>())
     } else { None };
     if array_formulas && mode != WorkbookCalcMode::Manual { model.evaluate_with_cse_recovery(); } else { model.evaluate(); }
-    let special_names = if special_functions { names::special_names(&package)? } else { None };
+    let special_names = if special_functions { names::special_names(package)? } else { None };
     let mut special_complete = !special_functions || special::apply_with_names(&mut model, special_names.as_ref());
     let mut pending = false;
     if let (Some(formulas), Some(recalc)) = (&manual_formulas, recalc) {
+        let cached = calc::cached_keys(formulas, recalc);
+        // Manual mode compares raw <v> strings, then restores them before edited dependents run.
+        let cache_text = |model: &mut Model, encode: bool| -> DltResult<()> {
+            use ironcalc::base::types::{Cell, FormulaValue};
+            for &(sheet, row, col) in &cached {
+                let ws = model.workbook.worksheet_mut(sheet).map_err(invalid)?;
+                if let Some(Cell::CellFormula { v: FormulaValue::Text(value), .. } | Cell::ArrayFormula { v: FormulaValue::Text(value), .. }) = ws.sheet_data.cell_mut(row, col) {
+                    if encode { *value = sheet::encode_xstring(value); }
+                    else if value.contains("_x") { *value = sheet::decode_xstring(value); }
+                }
+            }
+            Ok(())
+        };
+        cache_text(&mut model, true)?;
         pending = calc::restore(&mut model, formulas, recalc)?;
         if let Some(snapshot) = snapshot {
             for (sheet, row, column, cell) in snapshot {
@@ -327,14 +425,16 @@ fn read_calc(bytes: &[u8], recalc: Option<&BTreeSet<calc::Key>>) -> DltResult<(M
             }
             calc::restore(&mut model, formulas, recalc)?;
         }
-        model.set_cached_formulas(&calc::cached_keys(formulas, recalc));
+        cache_text(&mut model, false)?;
+        model.set_cached_formulas(&cached);
         if !recalc.is_empty() {
             model.evaluate();
             special_complete = !special_functions || special::apply_with_names(&mut model, special_names.as_ref());
         }
     }
+    special_complete &= pivots_complete;
     let array_complete = !model.has_unresolved_fixed_array();
-    let source_complete = sheet::grouped_sources_complete(&package, &model)?;
+    let source_complete = sheet::grouped_sources_complete(package, &model)?;
     let mut safety_tracked = true;
     if !special_complete || !array_complete {
         let uncertain: Vec<_> = model.get_all_cells().into_iter().filter_map(|p| {
@@ -349,7 +449,8 @@ fn read_calc(bytes: &[u8], recalc: Option<&BTreeSet<calc::Key>>) -> DltResult<(M
 }
 
 
-fn format_summary_number(value: f64, code: &str, date_offset: i64) -> String {
+/// `substitute` replaces the `/` of a date format with the user's date separator; a built-in id keeps the `/` Excel shows.
+fn format_summary_number(value: f64, code: &str, date_offset: i64, substitute: bool) -> String {
     if code == "# ?/?" && value.is_finite() {
         let whole = value.abs().floor();
         let fraction = value.abs() - whole;
@@ -358,17 +459,45 @@ fn format_summary_number(value: f64, code: &str, date_offset: i64) -> String {
         let sign = if value < 0.0 { "-" } else { "" };
         if numerator == 0 { return format!("{sign}{whole:.0}"); }
         if numerator == denominator { return format!("{sign}{:.0}", whole + 1.0); }
-        return if whole == 0.0 { format!("{sign}{numerator}/{denominator}") } else { format!("{sign}{whole:.0} {numerator}/{denominator}") };
+        return if whole == 0.0 { format!("{sign} {numerator}/{denominator}") } else { format!("{sign}{whole:.0} {numerator}/{denominator}") };
     }
     let mut normalized = String::new();
     let (mut escaped, mut quoted) = (false, false);
+    // `A/P` and `AM/PM` are not dates: their slash stays.
+    let upper = code.to_ascii_uppercase();
+    let dated = substitute && is_date_code(code) && !upper.contains("A/P") && !upper.contains("AM/PM");
     for ch in code.chars() {
         if ch == '₩' && !escaped && !quoted { normalized.push('\\'); }
+        // A `/` in a date format is the date separator of the user's locale (record 124).
+        if ch == '/' && dated && !escaped && !quoted { normalized.push_str(builtin_formats::date_separator()); continue; }
         normalized.push(ch);
         if ch == '"' && !escaped { quoted = !quoted; }
         if escaped { escaped = false; } else if !quoted && matches!(ch, '\\' | '_' | '*') { escaped = true; }
     }
     ironcalc::base::number_format::format_number_with_date_offset(value, &normalized, "en", date_offset).text
+}
+
+/// Whether `code` is a date or time format: a date or time letter outside quotes, escapes and brackets (`[Red]`, `[$-412]`).
+fn is_date_code(code: &str) -> bool {
+    let (mut escaped, mut quoted, mut bracket) = (false, false, false);
+    for ch in code.chars() {
+        if escaped {
+            escaped = false;
+        } else if quoted {
+            quoted = ch != '"';
+        } else if bracket {
+            bracket = ch != ']';
+        } else {
+            match ch {
+                '\\' => escaped = true,
+                '"' => quoted = true,
+                '[' => bracket = true,
+                'd' | 'D' | 'm' | 'M' | 'y' | 'Y' | 'h' | 'H' | 's' | 'S' => return true,
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// The displayed text of a cell. `own_code` marks a format the reader chose (a built-in id in the user's locale) that the model
@@ -377,7 +506,19 @@ fn workbook_display(model: &Model, sheet: u32, row: i32, column: i32, code: &str
     use ironcalc::base::cell::CellValue;
     let value = model.get_cell_value_by_index(sheet, row, column).map_err(invalid)?;
     if let CellValue::Number(number) = value {
-        if own_code || code == "# ?/?" || code.contains('₩') { return Ok(format_summary_number(number, code, date_offset)); }
+        // Excel rounds decimal ties away from zero. Duplicate removal also uses this displayed key.
+        let fixed = code.trim_end_matches('%').trim_start_matches("#,##");
+        if let Some(digits) = fixed.strip_prefix("0.").or_else(|| (fixed == "0").then_some("")) {
+            if digits.len() <= 15 && digits.bytes().all(|b| b == b'0') {
+                let factor = 10f64.powi(digits.len() as i32 + if code.ends_with('%') { 2 } else { 0 });
+                let scaled = number * factor;
+                if scaled.fract().abs() == 0.5 {
+                    return Ok(format_summary_number(scaled.round() / factor, code, date_offset, false));
+                }
+            }
+        }
+        let locale_slash = builtin_formats::date_separator() != "/" && code.contains('/') && is_date_code(code);
+        if own_code || code == "# ?/?" || code.contains('₩') || locale_slash { return Ok(format_summary_number(number, code, date_offset, !own_code)); }
     }
     model.get_formatted_cell_value(sheet, row, column).map_err(invalid)
 }
@@ -444,8 +585,13 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
             target.columns = target.columns.max(column as u32);
         }
         if let Ok(bytes) = package.part(part) {
-            target.conditional_formats = cond_format::view(bytes, &styles).unwrap_or_default();
-            target.data_validations = data_validation::view(bytes).unwrap_or_default();
+            let xml = std::str::from_utf8(bytes).map_err(invalid)?;
+            if xml.contains("conditionalFormatting") {
+                target.conditional_formats = cond_format::view(bytes, &styles).unwrap_or_default();
+            }
+            if xml.contains("dataValidations") {
+                target.data_validations = data_validation::view(bytes).unwrap_or_default();
+            }
         }
     }
     let book = sheet::document(package.part("xl/workbook.xml")?)?;
@@ -455,69 +601,9 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
     }
     // Alignment that ironcalc does not model (indent, text rotation) comes from the sheet's cell styles (X5-E).
     let xfs = xf::cell_xfs(&package)?;
-    let extras_by_sheet = sheet::parts(&package)?
-        .iter()
-        .map(|part| xf::sheet_extras(&package, part, &xfs))
-        .collect::<DltResult<Vec<_>>>()?;
-    for pos in model.get_all_cells() {
-        let (s, r, c) = (pos.index, pos.row, pos.column);
-        let address = format!("{}{r}", number_to_column(c).ok_or_else(|| invalid("invalid column"))?);
-        let style = model.get_style_for_cell(s, r, c).map_err(invalid)?;
-        let extras = extras_by_sheet.get(s as usize).and_then(|m| m.get(&(r as u32, c as u32))).copied().unwrap_or_default();
-        let color =
-            |value: &ironcalc::base::types::Color| (!value.is_none()).then(|| value.to_rgb(&model.workbook.theme));
-        // A built-in format takes its code from the user's locale (see `builtin_formats`); the model's code is the fallback.
-        let builtin = builtin_formats::builtin_code(extras.num_fmt_id);
-        let num_fmt: &str = builtin.unwrap_or(style.num_fmt.as_str());
-        let sheet = &mut sheets[s as usize];
-        sheet.rows = sheet.rows.max(r as u32);
-        sheet.columns = sheet.columns.max(c as u32);
-        sheet.cells.insert(
-            address,
-            WorkbookCell {
-                input: model.get_localized_cell_content(s, r, c).map_err(invalid)?,
-                display: workbook_display(model, s, r, c, num_fmt, builtin.is_some(), date_offset)?,
-                bold: style.font.b,
-                italic: style.font.i,
-                color: color(&style.font.color),
-                fill: color(&style.fill.color),
-                number_format: num_fmt.to_owned(),
-                font_family: style.font.name.clone(),
-                font_size: f64::from(style.font.sz),
-                underline: style.font.u,
-                underline_kind: None,
-                numeric_value: match model.get_cell_value_by_index(s, r, c).map_err(invalid)? {
-                    ironcalc::base::cell::CellValue::Number(n) if n.is_finite() => Some(n),
-                    _ => None,
-                },
-                value_kind: Some({
-                    use ironcalc::base::types::CellType;
-                    if matches!(model.get_cell_value_by_index(s, r, c).map_err(invalid)?, ironcalc::base::cell::CellValue::None) {
-                        "empty"
-                    } else { match model.get_cell_type(s, r, c).map_err(invalid)? {
-                        CellType::Number => {
-                            let mut format = ironcalc::base::formatter::parser::Parser::new(num_fmt);
-                            format.parse();
-                            if format.parts.iter().any(|part| part.is_date()) { "date" } else { "number" }
-                        }
-                        CellType::Text => "text",
-                        CellType::LogicalValue => "boolean",
-                        CellType::ErrorValue => "error",
-                        _ => "empty",
-                    }}.to_owned()
-                }),
-                strikethrough: style.font.strike,
-                align: style.alignment.as_ref().map(|a| a.horizontal.to_string()).unwrap_or_else(|| "general".into()),
-                vertical_align: style.alignment.as_ref().map(|a| a.vertical.to_string()).unwrap_or_else(|| "bottom".into()),
-                wrap: style.alignment.as_ref().is_some_and(|a| a.wrap_text),
-                indent: extras.indent,
-                text_rotation: extras.text_rotation,
-                border: serde_json::to_value(&style.border).map_err(invalid)?,
-                unlocked: extras.unlocked,
-            },
-        );
-    }
     let special_names = names::special_names(package)?;
+    let sheet_names = structural::names(package)?;
+    let defined = names::list(package)?;
     let styles = package.part("xl/styles.xml").ok().and_then(|b| sheet::document(b).ok());
     let colors = color::Colors::new(package, styles.as_ref());
     let width_padding = sheet::normal_width_padding(package);
@@ -525,6 +611,117 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
         let doc = sheet::document(package.part(part)?)?;
         let root = doc.root_element();
         let target = &mut sheets[index];
+        let s = index as u32;
+        let extras = xf::extras_by_position(root, &xfs);
+        let cells = || root.descendants()
+            .filter(|n| n.is_element() && n.tag_name().name() == "c")
+            .filter_map(|cell| Some((cell.attribute("r")?, cell)));
+        let mut ordered = cells();
+        let mut by_address = None;
+        // Repeated literals with the same effective and XML styles have identical formatting. Never reuse a formula.
+        let mut literals = BTreeMap::new();
+        for (r, c, raw) in model.workbook.worksheet(s).map_err(invalid)?.sheet_data.cells() {
+            use ironcalc::base::types::Cell;
+            let address = format!("{}{r}", number_to_column(c).ok_or_else(|| invalid("invalid column"))?);
+            target.rows = target.rows.max(r as u32);
+            target.columns = target.columns.max(c as u32);
+            // Most sheets already follow model order. Spills, implicit addresses and out-of-order cells need lookup.
+            let cell = match ordered.next() {
+                Some((a, cell)) if a == address => Some(cell),
+                _ => by_address.get_or_insert_with(|| cells().collect::<std::collections::HashMap<_, _>>())
+                    .get(address.as_str()).copied(),
+            };
+            let xml_style = cell.and_then(|n| n.attribute("s"));
+            let extras = extras.get(&(r as u32, c as u32)).copied().unwrap_or_default();
+            let key = match raw.as_ref() {
+                Cell::EmptyCell { .. } => Some(None),
+                Cell::NumberCell { v, .. } => Some(Some(v.to_bits())),
+                _ => None,
+            }.map(|value| (raw.get_style(), cell.is_some(), xml_style, extras, value));
+            let mut output = if let Some(hit) = key.and_then(|k| literals.get(&k)).cloned() {
+                hit
+            } else {
+                let style = model.get_style_for_cell(s, r, c).map_err(invalid)?;
+                let color =
+                    |value: &ironcalc::base::types::Color| (!value.is_none()).then(|| value.to_rgb(&model.workbook.theme));
+                // A built-in format takes its code from the user's locale (see `builtin_formats`); the model's code is the fallback.
+                let builtin = builtin_formats::builtin_code(extras.num_fmt_id);
+                let num_fmt: &str = builtin.unwrap_or(style.num_fmt.as_str());
+                let value = model.get_cell_value_by_index(s, r, c).map_err(invalid)?;
+                let mut output = WorkbookCell {
+                    input: match &value {
+                        ironcalc::base::cell::CellValue::String(text) if style.quote_prefix && matches!(raw.as_ref(), Cell::SharedString { .. }) => text.clone(),
+                        _ => model.get_localized_cell_content(s, r, c).map_err(invalid)?,
+                    },
+                    display: workbook_display(model, s, r, c, num_fmt, builtin.is_some(), date_offset)?,
+                    bold: style.font.b,
+                    italic: style.font.i,
+                    color: color(&style.font.color),
+                    fill: color(&style.fill.color),
+                    number_format: num_fmt.to_owned(),
+                    font_family: style.font.name.clone(),
+                    font_size: f64::from(style.font.sz),
+                    underline: style.font.u,
+                    underline_kind: None,
+                    numeric_value: match value {
+                        ironcalc::base::cell::CellValue::Number(n) if n.is_finite() => Some(n),
+                        _ => None,
+                    },
+                    value_kind: Some({
+                        use ironcalc::base::types::CellType;
+                        if matches!(value, ironcalc::base::cell::CellValue::None) {
+                            "empty"
+                        } else { match raw.get_type() {
+                            CellType::Number => {
+                                let mut format = ironcalc::base::formatter::parser::Parser::new(num_fmt);
+                                format.parse();
+                                if format.parts.iter().any(|part| part.is_date()) { "date" } else { "number" }
+                            }
+                            CellType::Text => "text",
+                            CellType::LogicalValue => "boolean",
+                            CellType::ErrorValue => "error",
+                            _ => "empty",
+                        }}.to_owned()
+                    }),
+                    strikethrough: style.font.strike,
+                    align: style.alignment.as_ref().map(|a| a.horizontal.to_string()).unwrap_or_else(|| "general".into()),
+                    vertical_align: style.alignment.as_ref().map(|a| a.vertical.to_string()).unwrap_or_else(|| "bottom".into()),
+                    wrap: style.alignment.as_ref().is_some_and(|a| a.wrap_text),
+                    indent: extras.indent,
+                    text_rotation: extras.text_rotation,
+                    border: serde_json::to_value(&style.border).map_err(invalid)?,
+                    unlocked: extras.unlocked,
+                };
+                if let (Some(styles), Some(_)) = (&styles, cell) {
+                    let style_root = styles.root_element();
+                    let xf_index = xml_style.unwrap_or("0").parse::<usize>().map_err(invalid)?;
+                    let xf = sheet::child(style_root, "cellXfs").and_then(|n| n.children().filter(|n| n.is_element()).nth(xf_index));
+                    let font_index = xf.and_then(|n| n.attribute("fontId")).unwrap_or("0").parse::<usize>().map_err(invalid)?;
+                    let font = sheet::child(style_root, "fonts").and_then(|n| n.children().filter(|n| n.is_element()).nth(font_index));
+                    if let Some(size) = font.and_then(|n| sheet::child(n, "sz")).and_then(|n| n.attribute("val")) { output.font_size = size.parse().map_err(invalid)?; }
+                    output.underline_kind = Some(font.and_then(|n| sheet::child(n, "u")).map_or("none", |n| match n.attribute("val") { Some("0" | "false" | "none") => "none", Some("double") => "double", Some("singleAccounting") => "singleAccounting", Some("doubleAccounting") => "doubleAccounting", _ => "single" }).to_owned());
+                    if let Some(alignment) = xf.and_then(|n| sheet::child(n, "alignment")) {
+                        if let Some(horizontal) = alignment.attribute("horizontal") { output.align = horizontal.to_owned(); }
+                    }
+                    colors.apply(style_root, xf, &mut output);
+                }
+                if let Some(key) = key {
+                    if literals.len() < 256 { literals.insert(key, output.clone()); }
+                }
+                output
+            };
+            if let (Some(_), Some(cell)) = (&styles, cell) {
+                match cell.attribute("t") {
+                    Some("s" | "inlineStr" | "str") if sheet::child(cell, "f").is_none() => output.value_kind = Some("text".into()),
+                    Some("b") => output.value_kind = Some("boolean".into()),
+                    Some("e") => output.value_kind = Some("error".into()),
+                    Some("d") => output.value_kind = Some("date".into()),
+                    _ if sheet::child(cell, "v").is_none() && sheet::child(cell, "f").is_none() && sheet::child(cell, "is").is_none() => output.value_kind = Some("empty".into()),
+                    _ => {}
+                }
+            }
+            target.cells.insert(address, output);
+        }
         if sheet::part_kind(package, part)? != "worksheet" {
             target.sheet_kind = Some(sheet::part_kind(package, part)?.to_owned());
             // A chart sheet shows its chart (X5-F); the other kinds have no drawings the grid draws.
@@ -533,7 +730,9 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
             }
             continue;
         }
-        sheet::restore_formula_inputs(root, target, index as u32, special_names.as_ref())?;
+        if sheet::may_have_formulas(package.part(part)?) {
+            sheet::restore_formula_inputs(root, target, index as u32, special_names.as_ref(), &sheet_names, &defined)?;
+        }
         (target.show_grid_lines, target.show_headers, target.zoom_scale) = view_options::flags(root);
         target.split_panes = view_options::split_panes(root);
         target.ignored_errors = ignored_errors::read(root);
@@ -560,48 +759,26 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
         // A drawing part the reader cannot parse shows none, so the file still opens (as for the sheet's other parts).
         target.drawings = drawings::view(package, part, root).unwrap_or_default();
         target.pivot_tables = pivot::tables_on_sheet(package, part).unwrap_or_default();
-        if let Some(styles) = &styles {
-            let style_root = styles.root_element();
-            for cell in root.descendants().filter(|n| n.is_element() && n.tag_name().name() == "c") {
-                let Some(output) = cell.attribute("r").and_then(|a| target.cells.get_mut(a)) else { continue };
-                let xf_index = cell.attribute("s").unwrap_or("0").parse::<usize>().map_err(invalid)?;
-                let xf = sheet::child(style_root, "cellXfs").and_then(|n| n.children().filter(|n| n.is_element()).nth(xf_index));
-                let font_index = xf.and_then(|n| n.attribute("fontId")).unwrap_or("0").parse::<usize>().map_err(invalid)?;
-                let font = sheet::child(style_root, "fonts").and_then(|n| n.children().filter(|n| n.is_element()).nth(font_index));
-                if let Some(size) = font.and_then(|n| sheet::child(n, "sz")).and_then(|n| n.attribute("val")) { output.font_size = size.parse().map_err(invalid)?; }
-                output.underline_kind = Some(font.and_then(|n| sheet::child(n, "u")).map_or("none", |n| match n.attribute("val") { Some("0" | "false" | "none") => "none", Some("double") => "double", Some("singleAccounting") => "singleAccounting", Some("doubleAccounting") => "doubleAccounting", _ => "single" }).to_owned());
-                if let Some(alignment) = xf.and_then(|n| sheet::child(n, "alignment")) {
-                    if let Some(horizontal) = alignment.attribute("horizontal") { output.align = horizontal.to_owned(); }
-                }
-                match cell.attribute("t") {
-                    Some("s" | "inlineStr" | "str") if sheet::child(cell, "f").is_none() => output.value_kind = Some("text".into()),
-                    Some("b") => output.value_kind = Some("boolean".into()),
-                    Some("e") => output.value_kind = Some("error".into()),
-                    Some("d") => output.value_kind = Some("date".into()),
-                    _ if sheet::child(cell, "v").is_none() && sheet::child(cell, "f").is_none() && sheet::child(cell, "is").is_none() => output.value_kind = Some("empty".into()),
-                    _ => {}
-                }
-                colors.apply(style_root, xf, output);
-            }
-        }
     }
     Ok(sheets)
 }
 
 fn from_bytes(kind: ArtifactKind, bytes: &[u8], asset: AssetRef, title: &str, origin: &str) -> DltResult<Artifact> {
-    let package = Package::open(bytes)?;
+    let (mut package, normalized) = zip_headers::open(bytes)?;
+    let preservation = package.preservation_manifest();
+    let adapted = sheet::prepare_view(&mut package)? || normalized;
     sheet::parts(&package)?;
     if sheet::kind(&package)? != kind {
         return Err(invalid("workbook format does not match its file extension"));
     }
-    let (mut model, state) = read_calc(bytes, Some(&BTreeSet::new()))?;
+    let (mut model, state) = calculate(&package, (!adapted).then_some(bytes), Some(&BTreeSet::new()))?;
     let body = ArtifactBody::Workbook(view(&model, &package)?);
     let mut artifact = Artifact::new(kind, title, WorkbookEngine.id(), body);
     artifact.native = Some(NativeSource {
         asset,
         preserved: workbook_side_data(&package, state, &mut model)?.into_iter().collect(),
         mappings: BTreeMap::new(),
-        preservation: package.preservation_manifest(),
+        preservation,
     });
     artifact.origin = origin.to_owned();
     artifact.capabilities = WorkbookEngine.capabilities(&artifact);
@@ -687,13 +864,14 @@ impl EngineAdapter for WorkbookEngine {
         from_bytes(input.kind, &bytes, input.asset.clone(), &input.title, "imported")
     }
     fn office_objects(&self, a: &Artifact, ctx: &EngineContext<'_>) -> DltResult<Vec<OfficeObject>> {
-        macros::list(&Package::open(&ctx.assets.read(&native(a)?.asset)?)?)
+        macros::list(&zip_headers::open(&ctx.assets.read(&native(a)?.asset)?)?.0)
     }
     fn evaluate_step(&self, a: &Artifact, ctx: &EngineContext<'_>, request: &WorkbookEvaluateStep) -> DltResult<WorkbookEvaluateStepResult> {
         let bytes = ctx.assets.read(&native(a)?.asset)?;
+        let (mut package, _) = zip_headers::open(&bytes)?;
+        sheet::prepare_view(&mut package)?;
         if let Some(formula) = &request.formula {
             if !formula.starts_with('=') { return Err(invalid("preview requires a formula")); }
-            let mut package = Package::open(&bytes)?;
             let index = request.sheet.checked_sub(1).ok_or_else(|| invalid("unknown worksheet"))? as usize;
             let part = sheet::parts(&package)?.get(index).cloned().ok_or_else(|| invalid("unknown worksheet"))?;
             let (row, column) = sheet::coordinate(&request.cell)?;
@@ -705,7 +883,7 @@ impl EngineAdapter for WorkbookEngine {
             let display = view(&model, &package)?[index].cells.get(&request.cell).map(|cell| cell.display.clone()).unwrap_or_default();
             return Ok(WorkbookEvaluateStepResult { formula: formula.clone(), underline: None, steps: 0, enter: None, value: Some(display) });
         }
-        let mut model = read_model(&bytes)?;
+        let mut model = read_model(&package.encode()?)?;
         let (row, column) = sheet::coordinate(&request.cell)?;
         let address = format!("{}{row}", number_to_column(column).ok_or_else(|| invalid("invalid column"))?);
         let input = request.sheet.checked_sub(1).and_then(|index| sheets(a).ok()?.get(index as usize)).and_then(|sheet| sheet.cells.get(&address)).map(|cell| cell.input.as_str()).filter(|input| input.starts_with('='));
@@ -761,15 +939,93 @@ impl EngineAdapter for WorkbookEngine {
         operations: &[Operation],
         ctx: &EngineContext<'_>,
     ) -> DltResult<PreparedChange> {
+        self.prepare_edits(artifact, operations, ctx, None)
+    }
+    fn validate(&self, artifact: &Artifact, _: &EngineContext<'_>) -> Vec<Diagnostic> {
+        let mut diagnostics = Vec::new();
+        if let Ok(sheets) = sheets(artifact) {
+            for (index, sheet) in sheets.iter().enumerate() {
+                for (address, cell) in &sheet.cells {
+                    if cell.input.starts_with('=') && cell.value_kind.as_deref() == Some("error") {
+                        diagnostics.push(Diagnostic { code: "FORMULA_ERROR".into(), message: format!("{}!{address}: {}", sheet.name, cell.display), node_id: Some(format!("{}!{address}", index + 1)), blocking: false, params: BTreeMap::new() }.with_param("severity", "warning"));
+                    }
+                }
+            }
+        }
+        if artifact.native.as_ref().and_then(|n| n.preserved.get(WORKBOOK_CALC_KEY)).is_some_and(|v| v["special_complete"].as_bool() == Some(false) || v["array_complete"].as_bool() == Some(false) || v["source_complete"].as_bool() == Some(false)) {
+            diagnostics.push(incomplete_calculation());
+        }
+        diagnostics
+    }
+    fn content_digest(&self, a: &Artifact) -> DltResult<ContentDigest> {
+        // Displayed results of volatile functions can change on recalculation. Hash the saved inputs.
+        let values: Vec<_> = sheets(a)?
+            .iter()
+            .map(|s| (&s.name, s.cells.iter().filter(|(_, c)| !c.input.is_empty()).map(|(addr, c)| (addr, &c.input)).collect::<Vec<_>>()))
+            .collect();
+        let annotations: Vec<_> = sheets(a)?.iter().map(|s| (&s.notes, &s.threads)).collect();
+        let content = if annotations.iter().all(|(notes, threads)| notes.is_empty() && threads.is_empty()) {
+            json!(values)
+        } else {
+            json!({ "values": values, "annotations": annotations })
+        };
+        Ok(ContentDigest { content: sha256(canonical_json(&content)?.as_bytes()), data: sha256(&[]) })
+    }
+    fn layout(&self, _: &Artifact, _: &EngineContext<'_>) -> DltResult<RenderScene> {
+        Err(DltError::unsupported("workbooks use a cell grid"))
+    }
+    fn encode_native(&self, a: &Artifact, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
+        Ok(EncodedOutput {
+            bytes: ctx.assets.read(&native(a)?.asset)?,
+            mime: mime(a.kind).into(),
+            editability: Editability::NativeData,
+            diagnostics: vec![],
+        })
+    }
+    fn verify_saved(&self, a: &Artifact, bytes: &[u8], _: &EngineContext<'_>) -> DltResult<PreservationVerification> {
+        let src = native(a)?;
+        let (mut package, _) = zip_headers::open(bytes)?;
+        sheet::prepare_view(&mut package)?;
+        if sha256(bytes) != src.asset.sha256 || sheet::parts(&package)?.len() != sheets(a)?.len() {
+            return Err(DltError::new(ErrorCode::UnsafeRoundtrip, "saved XLSX differs from edited workbook"));
+        }
+        Ok(PreservationVerification {
+            checked_parts: package.names().len() as u32,
+            checked_regions: 0,
+            diagnostics: vec![],
+        })
+    }
+    fn export(&self, a: &Artifact, req: &ExportRequest, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
+        if req.format.eq_ignore_ascii_case(artifact_native_extension(a.kind)) && req.page_indices.is_none() {
+            return self.encode_native(a, ctx);
+        }
+        Err(DltError::unsupported("save the workbook as XLSX"))
+    }
+}
+
+impl WorkbookEngine {
+    /// Move one worksheet between zero-based positions. Adjacent swaps need the original mover for 3-D references.
+    pub fn prepare_sheet_move(&self, artifact: &Artifact, from: usize, to: usize, ctx: &EngineContext<'_>) -> DltResult<PreparedChange> {
+        let count = sheets(artifact)?.len();
+        if from >= count || to >= count { return Err(invalid("worksheet move index out of range")); }
+        let mut page_ids = (1..=count).map(|n| n.to_string()).collect::<Vec<_>>();
+        let id = page_ids.remove(from);
+        page_ids.insert(to, id);
+        self.prepare_edits(artifact, &[Operation::ReorderPages { page_ids }], ctx, Some(from))
+    }
+
+    fn prepare_edits(&self, artifact: &Artifact, operations: &[Operation], ctx: &EngineContext<'_>, moved_sheet: Option<usize>) -> DltResult<PreparedChange> {
         // Refused up front: the operation loop below has no catch-all, so an unknown operation must not pass through it.
         if operations.iter().any(|op| matches!(op, Operation::UpdateFields)) {
             return Err(DltError::unsupported("operation update_fields is not supported for workbooks"));
         }
         let source = native(artifact)?;
-        let mut package = Package::open(&ctx.assets.read(&source.asset)?)?;
+        let (mut package, _) = zip_headers::open(&ctx.assets.read(&source.asset)?)?;
         if opc::has_digital_signature(&package)? {
             return Err(DltError::unsupported("editing a signed workbook would invalidate its signature"));
         }
+        let strict = sheet::is_strict(&package)?;
+        if strict { sheet::namespaces(&mut package, false)?; }
         let mut parts = sheet::parts(&package)?;
         let mut changed = BTreeSet::new();
         let mut diagnostics = Vec::new();
@@ -790,9 +1046,9 @@ impl EngineAdapter for WorkbookEngine {
                 let Operation::SetText { node_id, text } = op else { unreachable!() };
                 let (s, address, row, col) = sheet::target(node_id)?;
                 if text.is_empty() || !addresses.insert((s, row, col)) { batches.clear(); break; }
-                let format = model.get_style_for_cell(s as u32, row, col).map_err(invalid)?.num_fmt;
-                let input = sheet::user_input(text, &format, date_offset)?;
-                if input.literal || input.number_format.is_some() { batches.clear(); break; }
+                let style = model.get_style_for_cell(s as u32, row, col).map_err(invalid)?;
+                let input = sheet::user_input(text, &style.num_fmt, date_offset)?;
+                if style.quote_prefix || text.starts_with('\'') || input.literal || input.number_format.is_some() { batches.clear(); break; }
                 batches.entry(s).or_default().push((address.to_owned(), row, col, input.text));
             }
             let mut updated = Vec::new();
@@ -851,9 +1107,7 @@ impl EngineAdapter for WorkbookEngine {
                 if !tabs::visible(&package, s)? {
                     return Err(DltError::unsupported("worksheet is hidden"));
                 }
-                let model = read_model(&package.encode()?)?;
-                let format = model.get_style_for_cell(s as u32, row, col).map_err(invalid)?.num_fmt;
-                let input = sheet::user_input(text, &format, sheet::date_system_offset(&package)?)?;
+                let (input, quote) = entry_input(&package, s, row, col, text)?;
                 let refusal = validation_check::check_entry(package.part(part)?, s as u32, row, col, &input.text, &|| read_model(&package.encode()?))?;
                 if let Some(refusal) = refusal {
                     if refusal.style == WorkbookAlertStyle::Stop {
@@ -863,18 +1117,19 @@ impl EngineAdapter for WorkbookEngine {
                         return Err(refused(&refusal, &node_id, true));
                     }
                 }
-                let header = table_create::header_cell(&package, part, row, col)?.is_some();
-                track_table_refs |= header;
-                if header {
-                    table_create::write_cell_text(&mut package, part, address, row, col, text)?;
+                if let Some((table, old)) = table_create::header_cell(&package, part, row, col)? {
+                    track_table_refs = true;
+                    let name = tables::unique_header(&package, part, &table, &old, text)?;
+                    table_create::write_cell_text(&mut package, part, address, row, col, &name)?;
                 } else {
                     table_create::write_cell_text_with_mode(&mut package, part, address, row, col, &input.text, input.literal)?;
-                    if let Some(format) = input.number_format { style::format(&mut package, part, ((row, col), (row, col)), Some(&format), None)?; }
+                    sheet::entry_style(&mut package, part, (row, col), input.number_format.as_deref(), quote)?;
                 }
                 changed.insert(node_id);
                 continue;
             }
             if let Operation::EditOfficeObject { object_id, edit } = op {
+                edit.refuse_document_options()?;
                 let s = object_id.parse::<usize>().ok().and_then(|v| v.checked_sub(1))
                     .ok_or_else(|| invalid("object_id must be a one-based worksheet number"))?;
                 let part = parts.get(s).ok_or_else(|| invalid("unknown worksheet"))?;
@@ -889,17 +1144,15 @@ impl EngineAdapter for WorkbookEngine {
                 }
                 if matches!(edit, OfficeEdit::PivotCreate { .. } | OfficeEdit::PivotSetSpec { .. } | OfficeEdit::PivotSetSource { .. } | OfficeEdit::PivotRefresh { .. } | OfficeEdit::PivotDelete { .. }) {
                     let mut values = read_model(&package.encode()?)?;
-                    // 새 워크시트: the table goes on a worksheet appended at the end, which the rest of the batch then sees.
-                    let mut dest = s;
                     if let OfficeEdit::PivotCreate { new_sheet: true, .. } = edit {
                         let taken: Vec<String> = values.get_worksheets_properties().iter().map(|p| p.name.clone()).collect();
-                        tabs::insert(&mut package, taken.len(), &pivot::new_sheet_name(&taken))?;
+                        tabs::insert(&mut package, s, &pivot::new_sheet_name(&taken))?;
                         parts = sheet::parts(&package)?;
-                        dest = parts.len() - 1;
+                        changed.extend((s + 1..=parts.len()).map(|id| id.to_string()));
                         values = read_model(&package.encode()?)?;
                     }
                     let names: Vec<String> = values.get_worksheets_properties().iter().map(|p| p.name.clone()).collect();
-                    for touched in pivot::apply(&mut package, &values, &names, &parts, dest, edit)? {
+                    for touched in pivot::apply(&mut package, &values, &names, &parts, s, edit)? {
                         if let Some(index) = parts.iter().position(|p| *p == touched) {
                             changed.insert((index + 1).to_string());
                         }
@@ -974,7 +1227,7 @@ impl EngineAdapter for WorkbookEngine {
                         let sheet_name = model.get_worksheets_properties().get(s).map(|p| p.name.clone()).ok_or_else(|| invalid("unknown worksheet"))?;
                         names::from_selection(&mut package, &model, s, &sheet_name, range, [*top, *left, *bottom, *right])?
                     }
-                    OfficeEdit::InsertRows { row, count } => changed.extend(structural::apply(&mut package, s, refshift::Axis::Row, *row, *count, true)?),
+                    OfficeEdit::InsertRows { row, count, .. } => changed.extend(structural::apply(&mut package, s, refshift::Axis::Row, *row, *count, true)?),
                     OfficeEdit::DeleteRows { row, count } => changed.extend(structural::apply(&mut package, s, refshift::Axis::Row, *row, *count, false)?),
                     OfficeEdit::InsertColumns { column, count } => changed.extend(structural::apply(&mut package, s, refshift::Axis::Column, *column, *count, true)?),
                     OfficeEdit::DeleteColumns { column, count } => changed.extend(structural::apply(&mut package, s, refshift::Axis::Column, *column, *count, false)?),
@@ -1168,7 +1421,10 @@ impl EngineAdapter for WorkbookEngine {
                     }
                     OfficeEdit::SetTableTotalsRow { name, visible } => table_create::set_totals_row(&mut package, part, name, *visible)?,
                     OfficeEdit::SetTableTotal { name, column, function } => table_create::set_total(&mut package, part, name, *column, *function)?,
-                    OfficeEdit::RenameTable { name, new_name } => table_create::rename(&mut package, part, name, new_name)?,
+                    OfficeEdit::RenameTable { name, new_name } => {
+                        table_create::rename(&mut package, part, name, new_name)?;
+                        track_table_refs = true;
+                    }
                     OfficeEdit::ConvertTableToRange { name } => table_convert::convert(&mut package, part, name)?,
                     OfficeEdit::SetTableHeaderRow { name, visible } => table_create::set_header_row(&mut package, part, name, *visible)?,
                     OfficeEdit::SetTableFilterButton { name, visible } => table_create::set_filter_button(&mut package, part, name, *visible)?,
@@ -1243,7 +1499,7 @@ impl EngineAdapter for WorkbookEngine {
                     continue;
                 }
                 Operation::ReorderPages { page_ids } => {
-                    tabs::reorder(&mut package, page_ids)?;
+                    tabs::reorder(&mut package, page_ids, moved_sheet)?;
                     parts = sheet::parts(&package)?;
                     changed.extend(page_ids.iter().cloned());
                     continue;
@@ -1260,9 +1516,7 @@ impl EngineAdapter for WorkbookEngine {
                 return Err(DltError::unsupported("worksheet is hidden"));
             }
             // A typed entry is checked against the data validation of its cell: a stop alert refuses it, the others are reported.
-            let model = read_model(&package.encode()?)?;
-            let format = model.get_style_for_cell(s as u32, row, col).map_err(invalid)?.num_fmt;
-            let input = sheet::user_input(text, &format, sheet::date_system_offset(&package)?)?;
+            let (input, quote) = entry_input(&package, s, row, col, text)?;
             let refusal = validation_check::check_entry(package.part(part)?, s as u32, row, col, &input.text, &|| read_model(&package.encode()?))?;
             if let Some(refusal) = refusal {
                 match refusal.style {
@@ -1276,13 +1530,13 @@ impl EngineAdapter for WorkbookEngine {
                     }),
                 }
             }
-            let header = table_create::header_cell(&package, part, row, col)?.is_some();
-            track_table_refs |= header;
-            if header {
-                table_create::write_cell_text(&mut package, part, address, row, col, text)?;
+            if let Some((table, old)) = table_create::header_cell(&package, part, row, col)? {
+                track_table_refs = true;
+                let name = tables::unique_header(&package, part, &table, &old, text)?;
+                table_create::write_cell_text(&mut package, part, address, row, col, &name)?;
             } else {
                 table_create::write_cell_text_with_mode(&mut package, part, address, row, col, &input.text, input.literal)?;
-                if let Some(format) = input.number_format { style::format(&mut package, part, ((row, col), (row, col)), Some(&format), None)?; }
+                sheet::entry_style(&mut package, part, (row, col), input.number_format.as_deref(), quote)?;
             }
             changed.insert(node_id.clone());
         }
@@ -1308,7 +1562,7 @@ impl EngineAdapter for WorkbookEngine {
             recalc.extend(calc::keys(&after, only.map(|s| s as usize)));
         }
         let only = (manual && recalculate != Some(None)).then_some(&recalc);
-        let (mut model, mut state) = read_calc(&package.encode()?, only)?;
+        let (mut model, mut state) = calculate(&package, None, only)?;
         // A pivot table whose source values changed is refreshed in this revision, so the grid and the saved file show its new cells.
         let synced = pivot::sync(&mut package, &parts, pivot_before.as_ref(), &model)?;
         for part in &synced.sheets {
@@ -1321,77 +1575,25 @@ impl EngineAdapter for WorkbookEngine {
         }
         if !synced.sheets.is_empty() {
             // Formulas can depend on the refreshed totals. Save and display the same calculation.
-            (model, state) = read_calc(&package.encode()?, only)?;
+            (model, state) = calculate(&package, None, only)?;
         }
         if !state.special_complete || !state.array_complete || !state.source_complete { diagnostics.push(incomplete_calculation()); }
         let no_cells = BTreeSet::new();
         sheet::refresh_calculation_in(&mut package, &parts, &model, if state.safety_tracked { only } else { Some(&no_cells) }, !manual)?;
-        let bytes = package.encode()?;
-        let mut next = artifact.clone();
-        next.body = ArtifactBody::Workbook(view(&model, &package)?);
-        let native = next.native.as_mut().ok_or_else(|| invalid("missing native workbook"))?;
-        native.asset = ctx.assets.put(&bytes, mime(artifact.kind))?;
-        native.preservation = package.preservation_manifest();
-        native.preserved.extend(workbook_side_data(&package, state, &mut model)?);
-        Ok(PreparedChange { artifact: next, changed_ids: changed.into_iter().collect(), diagnostics })
-    }
-    fn validate(&self, artifact: &Artifact, _: &EngineContext<'_>) -> Vec<Diagnostic> {
-        let mut diagnostics = Vec::new();
-        if let Ok(sheets) = sheets(artifact) {
-            for (index, sheet) in sheets.iter().enumerate() {
-                for (address, cell) in &sheet.cells {
-                    if cell.input.starts_with('=') && cell.value_kind.as_deref() == Some("error") {
-                        diagnostics.push(Diagnostic { code: "FORMULA_ERROR".into(), message: format!("{}!{address}: {}", sheet.name, cell.display), node_id: Some(format!("{}!{address}", index + 1)), blocking: false, params: BTreeMap::new() }.with_param("severity", "warning"));
-                    }
-                }
-            }
-        }
-        if artifact.native.as_ref().and_then(|n| n.preserved.get(WORKBOOK_CALC_KEY)).is_some_and(|v| v["special_complete"].as_bool() == Some(false) || v["array_complete"].as_bool() == Some(false) || v["source_complete"].as_bool() == Some(false)) {
-            diagnostics.push(incomplete_calculation());
-        }
-        diagnostics
-    }
-    fn content_digest(&self, a: &Artifact) -> DltResult<ContentDigest> {
-        // Displayed results of volatile functions can change on recalculation. Hash the saved inputs.
-        let values: Vec<_> = sheets(a)?
-            .iter()
-            .map(|s| (&s.name, s.cells.iter().filter(|(_, c)| !c.input.is_empty()).map(|(addr, c)| (addr, &c.input)).collect::<Vec<_>>()))
-            .collect();
-        let annotations: Vec<_> = sheets(a)?.iter().map(|s| (&s.notes, &s.threads)).collect();
-        let content = if annotations.iter().all(|(notes, threads)| notes.is_empty() && threads.is_empty()) {
-            json!(values)
-        } else {
-            json!({ "values": values, "annotations": annotations })
+        // The new view replaces every cell. Cloning the old grid can double peak memory.
+        let mut next = Artifact {
+            schema_version: artifact.schema_version, id: artifact.id.clone(), kind: artifact.kind, revision: artifact.revision,
+            title: artifact.title.clone(), engine_id: artifact.engine_id.clone(), origin: artifact.origin.clone(),
+            body: ArtifactBody::Workbook(view(&model, &package)?), native: artifact.native.clone(),
+            capabilities: artifact.capabilities.clone(), figure_links: artifact.figure_links.clone(),
+            design_system: artifact.design_system.clone(), publishes_design_system: artifact.publishes_design_system,
+            diagnostics: artifact.diagnostics.clone(),
         };
-        Ok(ContentDigest { content: sha256(canonical_json(&content)?.as_bytes()), data: sha256(&[]) })
-    }
-    fn layout(&self, _: &Artifact, _: &EngineContext<'_>) -> DltResult<RenderScene> {
-        Err(DltError::unsupported("workbooks use a cell grid"))
-    }
-    fn encode_native(&self, a: &Artifact, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
-        Ok(EncodedOutput {
-            bytes: ctx.assets.read(&native(a)?.asset)?,
-            mime: mime(a.kind).into(),
-            editability: Editability::NativeData,
-            diagnostics: vec![],
-        })
-    }
-    fn verify_saved(&self, a: &Artifact, bytes: &[u8], _: &EngineContext<'_>) -> DltResult<PreservationVerification> {
-        let src = native(a)?;
-        let package = Package::open(bytes)?;
-        if sha256(bytes) != src.asset.sha256 || sheet::parts(&package)?.len() != sheets(a)?.len() {
-            return Err(DltError::new(ErrorCode::UnsafeRoundtrip, "saved XLSX differs from edited workbook"));
-        }
-        Ok(PreservationVerification {
-            checked_parts: package.names().len() as u32,
-            checked_regions: 0,
-            diagnostics: vec![],
-        })
-    }
-    fn export(&self, a: &Artifact, req: &ExportRequest, ctx: &EngineContext<'_>) -> DltResult<EncodedOutput> {
-        if req.format.eq_ignore_ascii_case(artifact_native_extension(a.kind)) && req.page_indices.is_none() {
-            return self.encode_native(a, ctx);
-        }
-        Err(DltError::unsupported("save the workbook as XLSX"))
+        let native = next.native.as_mut().ok_or_else(|| invalid("missing native workbook"))?;
+        native.preserved.extend(workbook_side_data(&package, state, &mut model)?);
+        if strict { sheet::namespaces(&mut package, true)?; }
+        native.asset = ctx.assets.put(&package.encode()?, mime(artifact.kind))?;
+        native.preservation = package.preservation_manifest();
+        Ok(PreparedChange { artifact: next, changed_ids: changed.into_iter().collect(), diagnostics })
     }
 }

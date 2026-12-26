@@ -8,6 +8,7 @@ description = "Slides engine: native PPTX-backed pages, text, shapes, pictures, 
 
 [dependencies]
 designllm-contracts.workspace = true
+designllm-flow.workspace = true
 designllm-quality.workspace = true
 designllm-package.workspace = true
 designllm-pptx.workspace = true

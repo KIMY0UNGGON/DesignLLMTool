@@ -154,6 +154,9 @@ impl<'a> Model<'a> {
             );
         }
 
+        if number == 0.0 {
+            return CalcResult::Number(0.0);
+        }
         if shift.abs() > 53.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -162,8 +165,11 @@ impl<'a> Model<'a> {
             );
         }
 
-        let number = number.trunc() as i64;
+        let number = number.trunc() as u128;
         let shift = shift.trunc() as i64;
+        if shift.abs() > 48 {
+            return CalcResult::Number(0.0);
+        }
         let result = if shift > 0 {
             number << shift
         } else {
@@ -208,6 +214,9 @@ impl<'a> Model<'a> {
             );
         }
 
+        if number == 0.0 {
+            return CalcResult::Number(0.0);
+        }
         if shift.abs() > 53.0 {
             return CalcResult::new_error(
                 Error::NUM,
@@ -216,8 +225,11 @@ impl<'a> Model<'a> {
             );
         }
 
-        let number = number.trunc() as i64;
+        let number = number.trunc() as u128;
         let shift = shift.trunc() as i64;
+        if shift.abs() > 48 {
+            return CalcResult::Number(0.0);
+        }
         let result = if shift > 0 {
             number >> shift
         } else {

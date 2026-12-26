@@ -55,7 +55,14 @@ pub fn parts(text: &str, split: &TextSplit) -> Vec<String> {
             }
             out.push(current);
             if *consecutive {
-                out.retain(|part| !part.is_empty());
+                // The empty part that a delimiter at the very start makes stays (Excel leaves its column blank); the other empty parts go.
+                let leading = text.chars().next().is_some_and(|c| delimiters.contains(&c) && Some(c) != quote);
+                let mut first = true;
+                out.retain(|part| {
+                    let keep = !part.is_empty() || (first && leading);
+                    first = false;
+                    keep
+                });
             }
             out
         }
@@ -88,6 +95,16 @@ mod tests {
     fn comma_keeps_empty_parts_and_consecutive_drops_them() {
         assert_eq!(parts("a,,b", &delimited(true, false, None)), vec!["a", "", "b"]);
         assert_eq!(parts("a,,b", &delimited(true, true, None)), vec!["a", "b"]);
+        assert_eq!(parts("trail,", &delimited(true, true, None)), vec!["trail"]);
+    }
+
+    /// Excel 16 (COM): `,lead` with comma and consecutive delimiters gives a blank first column and `lead` in the second.
+    #[test]
+    fn a_leading_delimiter_keeps_its_blank_first_part_under_consecutive() {
+        assert_eq!(parts(",lead", &delimited(true, true, None)), vec!["", "lead"]);
+        assert_eq!(parts(",lead", &delimited(true, false, None)), vec!["", "lead"]);
+        // Not measured in Excel: the rule for two leading delimiters is a hypothesis (bugs/workbook-text-split-leading-delimiter.md).
+        assert_eq!(parts(",,lead", &delimited(true, true, None)), vec!["", "lead"]);
     }
 
     #[test]

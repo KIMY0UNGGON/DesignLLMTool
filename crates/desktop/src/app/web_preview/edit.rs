@@ -315,7 +315,7 @@ impl DesktopApp {
     /// One page report (the JSON after `edit\t`). Ignored unless edit mode is currently active so untrusted page scripts
     /// can never mutate source files or trigger undo/redo while viewing a preview.
     pub(super) fn web_page_message(&mut self, json: &str) {
-        if !self.web_preview_state.edit_mode {
+        if self.web_preview_state.source_view == super::SourceView::Source || self.web_preview_state.failure.is_some() || !self.web_preview_state.edit_mode {
             return;
         }
         let Ok(message) = serde_json::from_str::<PageMessage>(json) else { return };

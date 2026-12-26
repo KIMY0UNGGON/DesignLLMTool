@@ -1,4 +1,4 @@
-﻿use super::*;
+use super::*;
 use designllm_package::xml::{self, Splice};
 use refshift::{Axis, Change};
 
@@ -18,7 +18,7 @@ fn shift_cell(s: &str, change: Change<'_>) -> DltResult<Option<String>> {
     if change.axis == Axis::Row { r = v } else { c = v }
     Ok(Some(cell_ref(r,c)))
 }
-fn shift_range(s: &str, change: Change<'_>) -> DltResult<Option<String>> {
+pub(super) fn shift_range(s: &str, change: Change<'_>) -> DltResult<Option<String>> {
     let (a,b) = s.split_once(':').unwrap_or((s,s));
     let (mut ar, mut ac) = parse_cell(a)?; let (mut br, mut bc) = parse_cell(b)?;
     let (lo, hi) = if change.axis == Axis::Row { (ar,br) } else { (ac,bc) };
@@ -39,6 +39,7 @@ fn attr_u32(node: roxmltree::Node<'_, '_>, attr: &str) -> DltResult<u32> {
 
 pub(super) fn expand_shared(pkg: &mut Package, part: &str) -> DltResult<()> {
     let bytes = pkg.part(part)?;
+    if !sheet::may_have_formulas(bytes) { return Ok(()); }
     let doc = sheet::document(bytes)?;
     let mut masters = std::collections::BTreeMap::new();
     for f in doc.descendants().filter(|n| n.has_tag_name((NS, "f")) && n.attribute("t") == Some("shared")) {
@@ -82,11 +83,10 @@ const UNMOVABLE: [&str; 9] = ["sheetProtection", "protectedRanges", "rowBreaks",
 /// `UNMOVABLE`, a pivot table on the sheet (linked through the sheet's relationships, not an element), and a data-table
 /// formula on any sheet. `what` names the move in the message.
 pub(super) fn refuse_unmovable(pkg: &Package, parts: &[String], target: &str, what: &str) -> DltResult<()> {
-    refuse_unmovable_inner(pkg, parts, target, what, false)
+    refuse_unmovable_inner(pkg, parts, target, what, false, &sheet::document(pkg.part(target)?)?)
 }
 
-fn refuse_unmovable_inner(pkg: &Package, parts: &[String], target: &str, what: &str, allow_protection: bool) -> DltResult<()> {
-    let doc = sheet::document(pkg.part(target)?)?;
+fn refuse_unmovable_inner(pkg: &Package, parts: &[String], target: &str, what: &str, allow_protection: bool, doc: &roxmltree::Document) -> DltResult<()> {
     if let Some(n) = doc.descendants().find(|n| n.is_element() && UNMOVABLE.contains(&n.tag_name().name()) && !(allow_protection && n.tag_name().name() == "sheetProtection")) {
         return Err(DltError::unsupported(format!("{what}: worksheet {} is not supported yet", n.tag_name().name())));
     }
@@ -95,7 +95,9 @@ fn refuse_unmovable_inner(pkg: &Package, parts: &[String], target: &str, what: &
         return Err(DltError::unsupported(format!("{what}: a worksheet with a pivot table is not supported yet")));
     }
     for part in parts {
-        let d = sheet::document(pkg.part(part)?)?;
+        let bytes = pkg.part(part)?;
+        if !sheet::may_have_formulas(bytes) { continue; }
+        let d = sheet::document(bytes)?;
         if d.descendants().any(|n| n.has_tag_name((NS, "f")) && n.attribute("t") == Some("dataTable")) {
             return Err(DltError::unsupported(format!("{what}: data-table formulas are not supported yet")));
         }
@@ -107,7 +109,7 @@ fn refuse_unmovable_inner(pkg: &Package, parts: &[String], target: &str, what: &
 /// inserted before all of them moves it. A formula the probe cannot rewrite counts as referring.
 fn refers_to(formula: &str, formula_sheet: &str, sheets: &[String], target: &str) -> bool {
     [Axis::Row, Axis::Column].into_iter().any(|axis| {
-        let probe = Change { sheet: target, axis, at: 0, count: 1, insert: true };
+        let probe = Change { sheet: target, axis, at: 0, count: 1, insert: true, table_data: &[] };
         !matches!(refshift::rewrite(formula, Some(formula_sheet), sheets, probe), Ok(ref s) if s == formula)
     })
 }
@@ -138,6 +140,7 @@ pub(super) fn rewrite_sheet_formulas(pkg: &mut Package, parts: &[String], sheet_
     for (i, part) in parts.iter().enumerate() {
         let sheet_name = sheet_names.get(i).ok_or_else(|| invalid("unknown worksheet"))?;
         let bytes = pkg.part(part)?;
+        if !sheet::may_have_formulas(bytes) { continue; }
         let doc = sheet::document(bytes)?;
         let mut edits = Vec::new();
         for f in doc.descendants().filter(|n| n.is_element()) {
@@ -221,7 +224,7 @@ fn shift_sqref(old: &str, change: Change<'_>) -> DltResult<Option<String>> {
     Ok((!ranges.is_empty()).then(|| ranges.join(" ")))
 }
 
-fn table_edits(pkg: &Package, target: &str, change: Change<'_>) -> DltResult<Vec<(String, Vec<u8>, Vec<(String, String)>)>> {
+fn table_edits(pkg: &Package, target: &str, change: Change<'_>, table_data: &mut Vec<(u32, u32, u32)>) -> DltResult<Vec<(String, Vec<u8>, Vec<(String, String)>)>> {
     let rel_path = opc::rels_part_for(target);
     if !pkg.has_part(&rel_path) { return Ok(Vec::new()); }
     let mut result = Vec::new();
@@ -262,12 +265,25 @@ fn table_edits(pkg: &Package, target: &str, change: Change<'_>) -> DltResult<Vec
         let columns = sheet::child(root, "tableColumns").ok_or_else(|| invalid("table missing columns"))?;
         let list: Vec<_> = columns.children().filter(|n| n.has_tag_name((NS, "tableColumn"))).collect();
         if list.len() != (right - left + 1) as usize { return Err(invalid("table range and column count differ")); }
-        let mut edits = Vec::new(); let mut headers = Vec::new();
+        let mut edits = Vec::new(); let mut writes = Vec::new();
         if old != new { edits.push(xml::set_attribute(bytes, &root.range(), "ref", &new)?); }
         if let Some(filter) = sheet::child(root, "autoFilter") {
             let old = filter.attribute("ref").ok_or_else(|| invalid("table filter missing range"))?;
             let new = shift_range(old, change)?.ok_or_else(|| DltError::unsupported("row/column deletion removes the table filter"))?;
             if old != new { edits.push(xml::set_attribute(bytes, &filter.range(), "ref", &new)?); }
+        }
+        if let Some(end) = data_end.filter(|end| change.axis == Axis::Row && change.insert
+            && change.at > top && (data_start..=*end).contains(&change.at)) {
+            if change.at == data_start { table_data.push((end, left, right)); }
+            for (index, column) in list.iter().enumerate() {
+                let Some(formula) = sheet::child(*column, "calculatedColumnFormula").and_then(|f| f.text()) else { continue };
+                if writes.len() + change.count as usize > 100_000 {
+                    return Err(invalid("inserted table formulas exceed 100000 cells"));
+                }
+                for row in change.at..change.at + change.count {
+                    writes.push((cell_ref(row, left + index as u32), format!("={formula}")));
+                }
+            }
         }
         if change.axis == Axis::Column {
             let mut count = list.len();
@@ -276,11 +292,12 @@ fn table_edits(pkg: &Package, target: &str, change: Change<'_>) -> DltResult<Vec
                 let mut id = list.iter().filter_map(|n| n.attribute("id").and_then(|s| s.parse::<u32>().ok())).max().unwrap_or(0);
                 let mut number = 1u32; let mut fragment = String::new();
                 for offset in 0..change.count {
-                    while names.contains(&format!("column{number}")) { number += 1; }
-                    let name = format!("Column{number}"); names.insert(name.to_lowercase()); number += 1;
+                    let base = if builtin_formats::korean() { "세로 막대형" } else { "Column" };
+                    while names.contains(&format!("{base}{number}").to_lowercase()) { number += 1; }
+                    let name = format!("{base}{number}"); names.insert(name.to_lowercase()); number += 1;
                     id = id.checked_add(1).ok_or_else(|| invalid("table column id overflow"))?;
                     fragment.push_str(&format!(r#"<tableColumn xmlns="{NS}" id="{id}" name="{name}"/>"#));
-                    if header { headers.push((cell_ref(top, change.at + offset), name)); }
+                    if header { writes.push((cell_ref(top, change.at + offset), name)); }
                 }
                 let before = list.get((change.at - left) as usize).map(|n| n.range().start);
                 edits.push(xml::insert_child(bytes, &columns.range(), before, &fragment)?);
@@ -302,7 +319,7 @@ fn table_edits(pkg: &Package, target: &str, change: Change<'_>) -> DltResult<Vec
             }
             if count != list.len() { edits.push(xml::set_attribute(bytes, &columns.range(), "count", &count.to_string())?); }
         }
-        result.push((path, xml::apply_checked(bytes, edits)?, headers));
+        result.push((path, xml::apply_checked(bytes, edits)?, writes));
     }
     Ok(result)
 }
@@ -312,7 +329,7 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
     let parts = sheet::parts(pkg)?;
     let sheet_names = names(pkg)?;
     let name = sheet_names.get(sheet_index).ok_or_else(|| invalid("unknown worksheet"))?;
-    let change = Change { sheet: name, axis, at, count, insert };
+    let change = Change { sheet: name, axis, at, count, insert, table_data: &[] };
     change.validate()?;
     let target = &parts[sheet_index];
     let bytes = pkg.part(target)?;
@@ -367,8 +384,8 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
             + usize::from(protected && inherited_row_style.is_some()) + usize::from(protected && inherited_column_style.is_some());
         if inherited_per_band.saturating_mul(count as usize) > 100_000 { return Err(invalid("inserted formatting exceeds 100000 cells")); }
     }
-    refuse_unmovable_inner(pkg, &parts, target, "row/column changes", protected)?;
-    pivot::check_source_move(pkg, &parts, name, |range| Ok(shift_range(range, change)?.as_deref() != Some(range)))?;
+    refuse_unmovable_inner(pkg, &parts, target, "row/column changes", protected, &doc)?;
+    let pivot_edits = pivot::source_edits(pkg, &parts, change)?;
     for f in doc.descendants().filter(|n| n.has_tag_name((NS, "f")) && n.attribute("t") == Some("array")) {
         let range = f.attribute("ref").ok_or_else(|| invalid("array formula missing range"))?;
         let (a, b) = range.split_once(':').unwrap_or((range, range));
@@ -377,7 +394,9 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
         let cut = if insert { lo < at && at <= hi } else { at <= hi && at + count > lo && !(at <= lo && at + count > hi) };
         if cut { return Err(DltError::unsupported("row/column change cuts through an array formula")); }
     }
-    let tables = table_edits(pkg, target, change)?;
+    let mut table_data = Vec::new();
+    let tables = table_edits(pkg, target, change, &mut table_data)?;
+    let change = Change { table_data: &table_data, ..change };
     for path in pkg.names().iter().filter(|p| p.starts_with("xl/tables/") && p.ends_with(".xml")) {
         let table = sheet::document(pkg.part(path)?)?;
         for n in table.descendants().filter(|n| n.is_element() && matches!(n.tag_name().name(), "calculatedColumnFormula" | "totalsRowFormula")) {
@@ -411,7 +430,16 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
                 if let Some(new) = shift_range(range, change)? { ranges.push(single_cell_range(new)); }
             }
             let new = if ranges.is_empty() { "A1".to_string() } else { ranges.join(" ") };
-            if new != old { edits.push(xml::set_attribute(bytes, &view.range(), "sqref", &new)?); }
+            if new != old {
+                edits.push(xml::set_attribute(bytes, &view.range(), "sqref", &new)?);
+                // An omitted activeCell defaults to A1. It must stay inside the shifted selection.
+                if view.attribute("activeCell").is_none() && view.has_tag_name((NS, "selection")) {
+                    let index = view.attribute("activeCellId").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    let range = ranges.get(index).or_else(|| ranges.first()).map_or("A1", String::as_str);
+                    let anchor = range.split_once(':').map_or(range, |(first, _)| first);
+                    if anchor != "A1" { edits.push(xml::set_attribute(bytes, &view.range(), "activeCell", anchor)?); }
+                }
+            }
         }
     }
     for row in doc.descendants().filter(|n| n.has_tag_name((NS,"row"))) {
@@ -490,13 +518,24 @@ pub(super) fn apply(pkg: &mut Package, sheet_index: usize, axis: Axis, at: u32, 
     }
     let updated=xml::apply_checked(bytes,edits)?;
     pkg.set_part(target,updated)?;
-    for (path, bytes, headers) in tables {
+    for (path, bytes) in pivot_edits { pkg.set_part(&path, bytes)?; }
+    for (path, bytes, writes) in tables {
         pkg.set_part(&path, bytes)?;
-        for (address, text) in headers {
+        if writes.is_empty() { continue; }
+        let cells = writes.into_iter().map(|(address, text)| {
             let (row, col) = sheet::coordinate(&address)?;
+            changed.insert(format!("{}!{address}", sheet_index + 1));
+            Ok((address, row, col, text))
+        }).collect::<DltResult<Vec<_>>>()?;
+        if cells.len() > 1 {
+            if let Some(bytes) = sheet::batch_cells(pkg, target, &cells)? {
+                pkg.set_part(target, bytes)?;
+                continue;
+            }
+        }
+        for (address, row, col, text) in cells {
             let bytes = sheet::set_cell(pkg, target, &address, row, col, &text)?;
             pkg.set_part(target, bytes)?;
-            changed.insert(format!("{}!{address}", sheet_index + 1));
         }
     }
     let bytes = pkg.part(target)?; let doc = sheet::document(bytes)?; let mut edits = Vec::new();
@@ -598,6 +637,17 @@ mod tests {
         doc.descendants().filter(|n| n.has_tag_name((ns, tag))).map(|n| n.text().unwrap_or("").to_owned()).collect()
     }
 
+    #[test]
+    fn the_default_active_cell_follows_its_selection() {
+        let (mut pkg, parts, _) = workbook(&[]);
+        set_sheet(&mut pkg, &parts[0], r#"<sheetViews><sheetView workbookViewId="0"><selection sqref="A1:B4"/></sheetView></sheetViews><sheetData/>"#);
+        apply(&mut pkg, 0, Axis::Row, 0, 1, true).unwrap();
+        let doc = sheet::document(pkg.part(&parts[0]).unwrap()).unwrap();
+        let selection = doc.descendants().find(|n| n.has_tag_name((NS, "selection"))).unwrap();
+        assert_eq!(selection.attribute("sqref"), Some("A2:B5"));
+        assert_eq!(selection.attribute("activeCell"), Some("A2"));
+    }
+
     /// Sheet2!B1:B10 is a fill-down of the first sheet's A1 (a shared formula whose dependents have no text). A row
     /// inserted on the first sheet, or cells inserted down there, move B5:B10 with the cells they read. A shared formula
     /// on a sheet that does not read the first sheet stays shared.
@@ -634,7 +684,7 @@ mod tests {
         let (mut pkg, parts, _) = workbook(&[]);
         let part = &parts[0];
         set_sheet(&mut pkg, part, "<sheetData/>");
-        let point = |kind: &str, value: &str| WorkbookCfPoint { kind: kind.into(), value: value.into() };
+        let point = |kind: &str, value: &str| WorkbookCfPoint { kind: kind.into(), value: value.into(), gte: true };
         let bar = WorkbookCfRule { priority: 1, stop_if_true: false, kind: WorkbookCfKind::DataBar { min: point("min", ""), max: point("max", ""), color: "#638EC6".into(), show_value: true, options: None }, format: None };
         let stars = WorkbookCfRule { priority: 2, stop_if_true: false, kind: WorkbookCfKind::IconSet { set: "3Stars".into(), points: vec![point("percent", "0"), point("formula", "$C$3"), point("percent", "67")], reverse: false, show_value: true }, format: None };
         for (range, rule) in [("A3:A5", bar), ("B3:B4", stars)] {

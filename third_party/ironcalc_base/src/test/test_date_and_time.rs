@@ -133,9 +133,8 @@ fn test_year_booleans() {
 
     model.evaluate();
 
-    // We start counting from Dec 31, 1899 (serial 1)
-    assert_eq!(model._get_text("A1"), *"1899");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"1900");
+    assert_eq!(model._get_text("A2"), *"1900");
 }
 
 #[test]
@@ -146,9 +145,8 @@ fn test_month_booleans() {
 
     model.evaluate();
 
-    // We start counting from Dec 31, 1899 (serial 1)
-    assert_eq!(model._get_text("A1"), *"12");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"1");
+    assert_eq!(model._get_text("A2"), *"1");
 }
 
 #[test]
@@ -159,9 +157,8 @@ fn test_day_booleans() {
 
     model.evaluate();
 
-    // We start counting from Dec 31, 1899 (serial 1)
-    assert_eq!(model._get_text("A1"), *"31");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"1");
+    assert_eq!(model._get_text("A2"), *"0");
 }
 
 #[test]
@@ -176,9 +173,8 @@ fn test_day_small_serial() {
     model.evaluate();
 
     assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
-    // Excel thinks is Feb 29, 1900
-    assert_eq!(model._get_text("A3"), *"28");
+    assert_eq!(model._get_text("A2"), *"0");
+    assert_eq!(model._get_text("A3"), *"29");
 
     // From now on everyone agrees
     assert_eq!(model._get_text("A4"), *"1");
@@ -196,7 +192,7 @@ fn test_month_small_serial() {
     model.evaluate();
 
     assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A2"), *"1");
     // We agree with Excel here (We are both in Feb)
     assert_eq!(model._get_text("A3"), *"2");
 
@@ -216,7 +212,7 @@ fn test_year_small_serial() {
     model.evaluate();
 
     assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A2"), *"1900");
 
     assert_eq!(model._get_text("A3"), *"1900");
 
@@ -234,26 +230,20 @@ fn test_date_early_dates() {
 
     model.evaluate();
 
-    // This is 1 in Excel, we agree with Google Docs
     assert_eq!(model._get_text("A1"), *"1/1/1900");
     assert_eq!(
         model.get_cell_value_by_ref("Sheet1!A1"),
-        Ok(CellValue::Number(2.0))
+        Ok(CellValue::Number(1.0))
     );
 
-    // 1900 was not a leap year, this is a bug in EXCEL
-    // This would be 60 in Excel
     assert_eq!(model._get_text("A2"), *"2/28/1900");
     assert_eq!(
         model.get_cell_value_by_ref("Sheet1!A2"),
-        Ok(CellValue::Number(60.0))
+        Ok(CellValue::Number(59.0))
     );
 
-    // This does not agree with Excel, instead of mistakenly allowing
-    // for Feb 29, it will auto-wrap to the next day after Feb 28.
-    assert_eq!(model._get_text("B2"), *"3/1/1900");
+    assert_eq!(model._get_text("B2"), *"2/29/1900");
 
-    // This agrees with Excel from he onward
     assert_eq!(model._get_text("A3"), *"3/1/1900");
     assert_eq!(
         model.get_cell_value_by_ref("Sheet1!A3"),
@@ -898,7 +888,6 @@ fn test_second_function() {
 fn test_fn_weekday_weeknum_isoweeknum_day_zero() {
     let mut model = new_empty_model();
 
-    // Date serial 0 is 0 Jan 1900 in Excel, a valid date. We return #NUM! instead.
     model._set("A1", "=WEEKDAY(0)");
     model._set("A2", "=WEEKNUM(0)");
     model._set("A3", "=ISOWEEKNUM(0)");
@@ -910,20 +899,19 @@ fn test_fn_weekday_weeknum_isoweeknum_day_zero() {
 
     model.evaluate();
 
-    assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
-    assert_eq!(model._get_text("A3"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), *"7");
+    assert_eq!(model._get_text("A2"), *"0");
+    assert_eq!(model._get_text("A3"), *"52");
 
-    assert_eq!(model._get_text("B1"), *"#NUM!");
-    assert_eq!(model._get_text("B2"), *"#NUM!");
-    assert_eq!(model._get_text("B3"), *"#NUM!");
+    assert_eq!(model._get_text("B1"), *"7");
+    assert_eq!(model._get_text("B2"), *"0");
+    assert_eq!(model._get_text("B3"), *"52");
 }
 
 #[test]
 fn test_fn_weekday_weeknum_isoweeknum_day_one() {
     let mut model = new_empty_model();
 
-    // Date serial 1 is 31 Dec 1899 in IronCalc (a Sunday in week 53 of 1899)
     model._set("A1", "=WEEKDAY(1)");
     model._set("A2", "=WEEKDAY(1, 2)");
     model._set("A3", "=WEEKNUM(1)");
@@ -935,8 +923,8 @@ fn test_fn_weekday_weeknum_isoweeknum_day_one() {
 
     assert_eq!(model._get_text("A1"), *"1");
     assert_eq!(model._get_text("A2"), *"7");
-    assert_eq!(model._get_text("A3"), *"53");
-    assert_eq!(model._get_text("A4"), *"53");
+    assert_eq!(model._get_text("A3"), *"1");
+    assert_eq!(model._get_text("A4"), *"1");
     assert_eq!(model._get_text("A5"), *"52");
     assert_eq!(model._get_text("A6"), *"52");
 }
@@ -961,4 +949,39 @@ fn test_fn_weeknum_invalid_return_type() {
     assert_eq!(model._get_text("A3"), *"#NUM!");
     assert_eq!(model._get_text("A4"), *"#NUM!");
     assert_eq!(model._get_text("A5"), *"#NUM!");
+}
+
+#[test]
+fn excel16_serial_calendar_and_coupons() {
+    let mut model = crate::test::util::new_empty_model();
+    model._set("C1", "45352");
+    model._set("C2", "45355");
+    for (formula, want) in [
+        ("=DAY(0)", "0"),
+        ("=YEAR(1)", "1900"),
+        ("=DAY(59)", "28"),
+        ("=DAY(60)", "29"),
+        ("=MONTH(61)", "3"),
+        ("=N(DATE(1900,2,29))", "60"),
+        ("=WEEKNUM(0)", "0"),
+        ("=ISOWEEKNUM(0)", "52"),
+        ("=WEEKNUM(59,2)", "10"),
+        (r#"=DATEDIF(0,60,"MD")"#, "29"),
+        (r#"=DATEDIF("12",47361,"Y")"#, "129"),
+        ("=DAYS(61,0)", "61"),
+        ("=DAYS360(59,61)", "3"),
+        ("=DAYS360(60,61)", "1"),
+        ("=YEARFRAC(60,0)*360", "59"),
+        ("=YEARFRAC(45351,12)*360", "44687"),
+        ("=NETWORKDAYS(0,47361)", "33830"),
+        ("=N(WORKDAY(45351,5,C1:C2))", "45362"),
+        ("=COUPDAYBS(12,47361,2)", "12"),
+        ("=COUPDAYSNC(60,47361,2)", "181"),
+        ("=COUPNUM(0,47361,2)", "#NUM!"),
+        ("=N(COUPNCD(12,47361,2))", "59"),
+    ] {
+        model._set("A1", formula);
+        model.evaluate();
+        assert_eq!(model._get_text("A1"), want, "{formula}");
+    }
 }

@@ -13,6 +13,7 @@ use eframe::egui::{self, Context, Pos2};
 
 use super::story::{body_paragraph_ids, whole_paragraph};
 use super::story_caret::{caret_box, page_lines, StoryResolved, StoryTarget};
+use super::story_range_blocks::{floats_of, Floats};
 use super::DesktopApp;
 
 /// A place between graphemes of a body paragraph.
@@ -281,8 +282,10 @@ pub(super) fn run_change(
 /// the selection began; Enter then splits there. The joins go one by one from the first paragraph (`MergeParagraphs`, which
 /// keeps the first paragraph, or the next one when the first has no text left), so no paragraph is removed any other way. A
 /// table or picture inside the selection goes with its paragraph, as Hangul removes it (measured:
-/// `tests/hangul-oracle/range_objects.py`, record 451): `RemoveNode` before the joins. A section break inside it is refused.
-pub(super) fn hangul_range_change(document: &FlowDocument, anchor: &StoryPoint, focus: &StoryPoint, edit: &RangeEdit) -> Result<(Vec<Operation>, StoryPoint), String> {
+/// `tests/hangul-oracle/range_objects.py`, record 451): `RemoveNode` before the joins. A section break inside it is refused. A
+/// floating object (`floats`) that stands in the first paragraph before the selection stays there; one that is selected is refused,
+/// for the engine cannot take it out of its paragraph (record 488).
+pub(super) fn hangul_range_change(document: &FlowDocument, floats: &Floats, anchor: &StoryPoint, focus: &StoryPoint, edit: &RangeEdit) -> Result<(Vec<Operation>, StoryPoint), String> {
     let (_, order) = body_order(document);
     let (start, end) = ordered(&order, anchor, focus);
     let typed = match edit {
@@ -308,12 +311,22 @@ pub(super) fn hangul_range_change(document: &FlowDocument, anchor: &StoryPoint, 
         if run.blocks.iter().any(|block| !block.paragraph && !block.object) {
             return Err("한글 문서에서는 읽기만 하는 개체가 낀 선택을 지우거나 덮어쓸 수 없습니다".into());
         }
+        const FLOATING: &str = "한글 문서에서는 떠 있는 표나 그림이 낀 선택을 아직 지우거나 덮어쓸 수 없습니다";
+        if floats.values().any(|(host, at)| *host == end.paragraph_id && *at < end.at) {
+            return Err(FLOATING.into());
+        }
         // The selected text goes first, from the end, and the tables and pictures inside with it; then the paragraphs
         // join from the first.
         if end.at > 0 {
             operations.push(replace(&end.paragraph_id, 0, end.at, ""));
         }
         for middle in run.blocks[1..run.blocks.len() - 1].iter().rev() {
+            if let Some((host, at)) = floats.get(&middle.id) {
+                if *host == start.paragraph_id && *at < start.at {
+                    continue;
+                }
+                return Err(FLOATING.into());
+            }
             if middle.object {
                 operations.push(Operation::RemoveNode { node_id: middle.id.clone() });
                 continue;
@@ -351,10 +364,10 @@ pub(super) fn hangul_range_change(document: &FlowDocument, anchor: &StoryPoint, 
 /// Text pasted over the selection from `anchor` to `focus` in a Hangul document: the selection goes as typing over it takes
 /// it (`hangul_range_change`), and each line of `text` after the first starts a paragraph, as Enter would (not measured:
 /// Hangul's paste needs the clipboard). The caret goes after the last line.
-pub(super) fn hangul_paste_over_range(document: &FlowDocument, anchor: &StoryPoint, focus: &StoryPoint, text: &str) -> Result<(Vec<Operation>, StoryPoint), String> {
+pub(super) fn hangul_paste_over_range(document: &FlowDocument, floats: &Floats, anchor: &StoryPoint, focus: &StoryPoint, text: &str) -> Result<(Vec<Operation>, StoryPoint), String> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.split('\n').collect();
-    let (mut operations, caret) = hangul_range_change(document, anchor, focus, &RangeEdit::Type(lines.concat()))?;
+    let (mut operations, caret) = hangul_range_change(document, floats, anchor, focus, &RangeEdit::Type(lines.concat()))?;
     let start = caret.at - grapheme_len(&lines.concat());
     // Where each line ends in the joined paragraph; the splits go from the last, each new paragraph after the edited one.
     let mut ends = Vec::with_capacity(lines.len());
@@ -463,10 +476,44 @@ impl DesktopApp {
             }
             return;
         }
-        let ranges = range_texts(document, &anchor, &focus);
+        self.select_story(anchor, focus);
+    }
+
+    /// Makes the characters from `anchor` to `focus` the selection, without opening an edit.
+    pub(super) fn select_story(&mut self, anchor: StoryPoint, focus: StoryPoint) {
+        let Some(ArtifactBody::Flow(document)) = self.artifact.as_ref().map(|artifact| &artifact.body) else { return };
+        let mut ranges = range_texts(document, &anchor, &focus);
+        if anchor.paragraph_id == focus.paragraph_id {
+            self.story_range = None;
+            self.set_selection(Selection { node_ids: Vec::new(), text_range: ranges.pop() });
+            return;
+        }
         let ids: Vec<String> = ranges.into_iter().map(|range| range.paragraph_id).collect();
         self.story_range = Some(StoryRange { anchor, focus, ids: ids.clone() });
         self.set_selection(Selection { node_ids: ids, text_range: None });
+    }
+
+    /// Where a command inserts: the selection in one paragraph, else the end of the selection over several paragraphs, as an empty
+    /// range. `None` without a selection in the text.
+    pub(super) fn insertion_range(&self) -> Option<TextRange> {
+        let selection = &self.context.as_ref()?.selection;
+        if let Some(range) = &selection.text_range {
+            return Some(range.clone());
+        }
+        let Some(ArtifactBody::Flow(document)) = self.artifact.as_ref().map(|artifact| &artifact.body) else { return None };
+        let at_end = |paragraph_id: &str, at: u32| TextRange { paragraph_id: paragraph_id.to_owned(), start: at, end: at };
+        if let Some(range) = self.story_range.as_ref().filter(|range| range.ids_are(&selection.node_ids)) {
+            let (_, order) = body_order(document);
+            let (_, end) = ordered(&order, &range.anchor, &range.focus);
+            return Some(at_end(&end.paragraph_id, end.at));
+        }
+        let last = selection.node_ids.iter().rev().find(|id| designllm_flow::tree::find_paragraph(document, id).is_some())?;
+        Some(at_end(last, grapheme_count(document, last)))
+    }
+
+    /// The floating objects of the document shown.
+    pub(super) fn floats(&self) -> Floats {
+        self.artifact.as_ref().map(floats_of).unwrap_or_default()
     }
 
     /// Whether the Word document shown tracks changes (Review > Track Changes).
@@ -483,7 +530,7 @@ impl DesktopApp {
     fn send_range_edit(&mut self, ctx: &Context, document: &FlowDocument, range: &StoryRange, edit: &RangeEdit, keys: Vec<egui::Event>) {
         let hangul = self.active.as_ref().is_some_and(|active| super::story::hangul_kind(active.kind));
         let change = if hangul {
-            hangul_range_change(document, &range.anchor, &range.focus, edit)
+            hangul_range_change(document, &self.floats(), &range.anchor, &range.focus, edit)
         } else {
             range_change(document, &range.anchor, &range.focus, edit, self.tracks_changes())
         };
@@ -741,6 +788,7 @@ impl DesktopApp {
     /// and Down then move a line from there). Typing, Delete, Backspace and Enter replace it (record 388); Ctrl+C copies it,
     /// Ctrl+X cuts it and Ctrl+V pastes over it (record 389). Returns whether a key was taken.
     pub(super) fn take_story_range_keys(&mut self, ctx: &Context, input: &mut egui::RawInput) -> bool {
+        if self.native_kind(ctx).is_none() { return false; }
         let Some(kind) = self.active.as_ref().map(|active| active.kind).filter(|kind| super::story::story_kind(*kind)) else { return false };
         let hangul = super::story::hangul_kind(kind);
         let Some(mut range) = self.story_range() else { return false };
@@ -768,10 +816,10 @@ impl DesktopApp {
                 let (keys, pointer): (Vec<_>, Vec<_>) = rest.into_iter().partition(super::inline_cell_nav::is_keyboard);
                 input.events.extend(pointer);
                 let change = match event {
-                    egui::Event::Paste(text) if hangul => hangul_paste_over_range(&document, &range.anchor, &range.focus, &text),
+                    egui::Event::Paste(text) if hangul => hangul_paste_over_range(&document, &self.floats(), &range.anchor, &range.focus, &text),
                     _ if hangul => {
                         self.copy_story_range(ctx, &document, &range);
-                        hangul_range_change(&document, &range.anchor, &range.focus, &RangeEdit::Delete)
+                        hangul_range_change(&document, &self.floats(), &range.anchor, &range.focus, &RangeEdit::Delete)
                     }
                     egui::Event::Paste(text) => {
                         let pasted = super::story_clip::pasted(&text, self.story_clip.as_ref(), self.artifact.as_ref().map(|artifact| artifact.id.as_str()));

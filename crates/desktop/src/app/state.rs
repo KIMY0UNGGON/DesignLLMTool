@@ -177,6 +177,9 @@ pub(super) enum PendingAction {
     PathAdd { artifact_id: String, d: String, view_box: String },
     Selection,
     Apply,
+    /// A change that leaves the caret in `paragraph_id` once the host has accepted it (the 표 레이아웃 delete, record 487).
+    ApplyWithCaret { paragraph_id: String },
+    ApplySlideTable { expected_page: u32, expected_selection_generation: u64 },
     WorkbookReplace { artifact_id: String },
     /// `kept_legend_items`: legend items the profile left as they were (`figure_profile::ProfileChange`), told on success.
     FigureProfile { artifact_id: String, profile_id: String, dpi: u32, kept_legend_items: Vec<String> },
@@ -201,6 +204,7 @@ pub(super) enum PendingAction {
     EvaluateStep { artifact_id: String, revision: u64, sheet: u32, cell: String, step: u32 },
     FunctionPreview { artifact_id: String, revision: u64, target: (usize, u32, u32), formula: String, argument: Option<usize> },
     OfficeEdit { artifact_id: String },
+    LeaveSaveState,
     NativeSaveTarget { artifact_id: String, revision: u64 },
     Save { request_id: String, artifact_id: String },
     Export,
@@ -468,6 +472,8 @@ pub(super) enum SaveRpcOutcome {
 }
 
 pub(super) struct PendingSaveNotice {
+    pub(super) label: String,
+    pub(super) revision: u64,
     pub(super) artifact_id: String,
     pub(super) outcome: SaveRpcOutcome,
     pub(super) diagnostics: Option<Vec<Diagnostic>>,

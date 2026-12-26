@@ -13,7 +13,7 @@
 use designllm_contracts::{ArtifactBody, ArtifactKind, FlowBlock, FlowDocument, Id, Operation, TextRange};
 use eframe::egui::{self, Context};
 
-use super::{inline_cell_nav::CellEditFollow, story_caret::StoryTarget, DesktopApp};
+use super::{inline_cell_nav::CellEditFollow, story_caret::StoryTarget, story_range_blocks::{block_id, floats_of, Floats}, DesktopApp};
 
 /// The key that ends or joins the edited paragraph.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,22 +59,24 @@ fn paragraph_key(event: &egui::Event) -> Option<egui::Key> {
     }
 }
 
-/// The paragraphs right before and after paragraph `id` in its body or cell (`None` where a table or nothing is).
-fn neighbours(document: &FlowDocument, id: &str) -> Option<(Option<Id>, Option<Id>)> {
-    fn find(blocks: &[FlowBlock], id: &str) -> Option<(Option<Id>, Option<Id>)> {
+/// The paragraphs right before and after paragraph `id` in its body or cell (`None` where a table or nothing is). A floating object
+/// (`floats`) stands inside the paragraph before it, so it is not between two paragraphs.
+fn neighbours(document: &FlowDocument, id: &str, floats: &Floats) -> Option<(Option<Id>, Option<Id>)> {
+    fn find(blocks: &[FlowBlock], id: &str, floats: &Floats) -> Option<(Option<Id>, Option<Id>)> {
         let paragraph = |block: Option<&FlowBlock>| match block {
             Some(FlowBlock::Paragraph(p)) => Some(p.id.clone()),
             _ => None,
         };
+        let fixed = |block: &&FlowBlock| !floats.contains_key(block_id(block));
         if let Some(index) = blocks.iter().position(|block| matches!(block, FlowBlock::Paragraph(p) if p.id == id)) {
-            return Some((index.checked_sub(1).and_then(|before| paragraph(blocks.get(before))), paragraph(blocks.get(index + 1))));
+            return Some((paragraph(blocks[..index].iter().rfind(fixed)), paragraph(blocks[index + 1..].iter().find(fixed))));
         }
         blocks.iter().find_map(|block| match block {
-            FlowBlock::Table(table) => table.rows.iter().flatten().find_map(|cell| find(&cell.blocks, id)),
+            FlowBlock::Table(table) => table.rows.iter().flatten().find_map(|cell| find(&cell.blocks, id, floats)),
             _ => None,
         })
     }
-    document.sections.iter().find_map(|section| find(&section.blocks, id))
+    document.sections.iter().find_map(|section| find(&section.blocks, id, floats))
 }
 
 fn grapheme_count(document: &FlowDocument, id: &str) -> Option<u32> {
@@ -87,10 +89,10 @@ fn grapheme_count(document: &FlowDocument, id: &str) -> Option<u32> {
 /// caret before it, and Delete right before it deletes the next character shown (measured in Word's default view,
 /// `tests/word-oracle/paragraph_range_objects.py` tracked_backspace_after_deleted_mark, tracked_backspace_three_times,
 /// tracked_delete_before_deleted_mark, 396).
-pub(super) fn paragraph_change(document: &FlowDocument, edit: &ParagraphEdit, joined: &dyn Fn(&str, &str) -> bool) -> Option<(Vec<Operation>, StoryTarget)> {
+pub(super) fn paragraph_change(document: &FlowDocument, floats: &Floats, edit: &ParagraphEdit, joined: &dyn Fn(&str, &str) -> bool) -> Option<(Vec<Operation>, StoryTarget)> {
     let id = edit.paragraph_id.as_str();
     let paragraph = designllm_flow::tree::find_paragraph(document, id)?;
-    let (before, after) = neighbours(document, id)?;
+    let (before, after) = neighbours(document, id, floats)?;
     let near_page = edit.page_index;
     let target = |paragraph_id: String, at: u32| StoryTarget::Paragraph { paragraph_id, at: Some(at), near_page };
     match edit.key {
@@ -226,7 +228,9 @@ impl DesktopApp {
             return false;
         }
         let Some(key) = self.story_paragraph_key(&input.events[at]) else { return false };
-        if hwpx && matches!(input.events[at], egui::Event::Paste(_)) {
+        // A paste without a line break is the editor's; one with a line break ends the paragraph as Enter does, in HWP and HWPX
+        // too (record 480).
+        if hwpx && matches!(&input.events[at], egui::Event::Paste(text) if !super::story_clip::breaks_paragraph(text)) {
             return false;
         }
         let Some((primary, secondary)) = egui::TextEdit::load_state(ctx, self.text_editor_id)
@@ -292,9 +296,10 @@ impl DesktopApp {
         };
         // Backspace in the body's first paragraph and Delete in its last do nothing, as in Word.
         let boxed = if in_box { self.artifact.as_ref().and_then(|artifact| super::story_box::box_document(artifact, &paragraph_id)) } else { None };
+        let floats = self.artifact.as_ref().map(floats_of).unwrap_or_default();
         let ends = match (boxed.as_ref(), self.artifact.as_ref().map(|artifact| &artifact.body)) {
-            (Some(document), _) => neighbours(document, &paragraph_id),
-            (None, Some(ArtifactBody::Flow(document))) if !in_box => neighbours(document, &paragraph_id),
+            (Some(document), _) => neighbours(document, &paragraph_id, &floats),
+            (None, Some(ArtifactBody::Flow(document))) if !in_box => neighbours(document, &paragraph_id, &floats),
             _ => return false,
         };
         if let Some((before, after)) = ends {
@@ -399,7 +404,7 @@ impl DesktopApp {
             _ => edit,
         };
         let tracking = self.tracks_changes();
-        let (operations, target) = paragraph_change(document, edit, &|first, second| tracking && self.marks_deleted_between(document, first, second))?;
+        let (operations, target) = paragraph_change(document, &floats_of(artifact), edit, &|first, second| tracking && self.marks_deleted_between(document, first, second))?;
         if operations.is_empty() {
             return Some(Err(target));
         }

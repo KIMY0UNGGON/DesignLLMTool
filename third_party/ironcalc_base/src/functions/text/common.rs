@@ -1,5 +1,6 @@
+use super::byte_functions::Units;
 use crate::{
-    arithmetic::{array_of_errors, bcast_idx},
+    arithmetic::bcast_idx,
     calc_result::CalcResult,
     cast::{array_node_to_string, calc_result_to_array_node},
     expressions::{
@@ -15,6 +16,8 @@ use crate::{
     model::Model,
     number_format::to_precision,
 };
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use regex_lite as regex;
 
 /// An argument of a text function that works element by element (LEFT, MID,
 /// EXACT, FIND, ...): a single scalar value or a 2-D array of values.
@@ -58,112 +61,104 @@ impl TextArg {
     }
 }
 
-/// Coerces a single array element to a number for the start/length arguments of
-/// LEFT/RIGHT/MID. Booleans and strings are rejected with `#VALUE!`, matching the
-/// scalar behaviour of these functions; empties are treated as 0 and errors
-/// propagate.
-fn text_num_arg(node: &ArrayNode) -> Result<f64, Error> {
-    match node {
-        ArrayNode::Number(v) => Ok(*v),
-        ArrayNode::Empty => Ok(0.0),
-        ArrayNode::Error(e) => Err(e.clone()),
-        ArrayNode::Boolean(_) | ArrayNode::String(_) => Err(Error::VALUE),
-    }
-}
-
-/// Computes a single LEFT result from one element of each argument.
-fn left_element(text: &ArrayNode, num: &ArrayNode) -> Result<ArrayNode, Error> {
-    let s = array_node_to_string(text)?;
-    let num = text_num_arg(num)?;
-    if num < 0.0 {
-        return Err(Error::VALUE);
-    }
-    let num_chars = num.floor() as usize;
-    Ok(ArrayNode::String(s.chars().take(num_chars).collect()))
-}
-
-/// Computes a single RIGHT result from one element of each argument.
-fn right_element(text: &ArrayNode, num: &ArrayNode) -> Result<ArrayNode, Error> {
-    let s = array_node_to_string(text)?;
-    let num = text_num_arg(num)?;
-    if num < 0.0 {
-        return Err(Error::VALUE);
-    }
-    let num_chars = num.floor() as usize;
-    let skip = s.chars().count().saturating_sub(num_chars);
-    Ok(ArrayNode::String(s.chars().skip(skip).collect()))
-}
-
-/// Computes a single MID result from one element of each argument.
-fn mid_element(
-    text: &ArrayNode,
-    start: &ArrayNode,
-    length: &ArrayNode,
-) -> Result<ArrayNode, Error> {
-    let s = array_node_to_string(text)?;
-    let start = text_num_arg(start)?;
-    let length = text_num_arg(length)?;
-    if start < 1.0 {
-        return Err(Error::VALUE);
-    }
-    if length < 0.0 {
-        return Err(Error::VALUE);
-    }
-    let start_num = start.floor() as usize;
-    let num_chars = length.floor() as usize;
+// The fourth format section is for text, including logical values.
+fn text_section(code: &str, value: &str, korean: bool) -> Option<Result<String, Error>> {
+    let mut quoted = false;
+    let mut sections = 0;
     let mut result = String::new();
-    let mut count: usize = 0;
-    for (index, ch) in s.chars().enumerate() {
-        if count >= num_chars {
-            break;
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            ';' if !quoted => sections += 1,
+            '\\' if !quoted && !korean => {
+                let escaped = chars.next()?;
+                if sections == 3 {
+                    result.push(escaped);
+                }
+            }
+            _ if sections < 3 => continue,
+            _ if sections > 3 => return Some(Err(Error::VALUE)),
+            _ if quoted => result.push(ch),
+            '@' => result.push_str(value),
+            '\\' if korean => result.push('₩'),
+            _ if ch.is_ascii_alphabetic() => return Some(Err(Error::VALUE)),
+            _ => result.push(ch),
         }
-        if index + 1 >= start_num {
-            result.push(ch);
-            count += 1;
+        if result.len() > 4 * 32767 {
+            return Some(Err(Error::VALUE));
         }
     }
-    Ok(ArrayNode::String(result))
+    if sections < 3 {
+        return None;
+    }
+    Some(
+        if quoted || sections > 3 || result.encode_utf16().count() > 32767 {
+            Err(Error::VALUE)
+        } else {
+            Ok(result)
+        },
+    )
 }
 
-/// Computes a single LEN result.
-fn len_element(text: &ArrayNode) -> Result<ArrayNode, Error> {
-    let s = array_node_to_string(text)?;
-    Ok(ArrayNode::Number(s.chars().count() as f64))
+pub(super) fn position_text(node: &ArrayNode) -> Result<String, Error> {
+    let text = array_node_to_string(node)?;
+    if text.contains("_x00") {
+        Ok(super::byte_functions::control_units(&text))
+    } else {
+        Ok(text)
+    }
 }
 
-/// Computes a single FIND or SEARCH result from one element of each argument.
-/// SEARCH is the one that is not case sensitive and understands wildcards.
+// Map each half of a surrogate pair to one regex character. This lets
+// SEARCH("?B", "A😃B") start at the low surrogate without slicing UTF-8.
+fn search_units(text: &str) -> String {
+    text.encode_utf16()
+        .filter_map(|u| char::from_u32(u as u32).or_else(|| char::from_u32(0x10000 + u as u32)))
+        .collect()
+}
+
 fn find_element(
     find_text: &ArrayNode,
     within_text: &ArrayNode,
     start_num: Result<f64, Error>,
     is_search: bool,
+    units: Units,
 ) -> Result<ArrayNode, Error> {
-    let find_text = array_node_to_string(find_text)?;
-    let within_text = array_node_to_string(within_text)?;
-    let start_num = start_num?.floor();
-    if start_num < 1.0 {
-        return Err(Error::VALUE);
+    let needle = position_text(find_text)?;
+    let text = position_text(within_text)?;
+    let start = (start_num? as usize).checked_sub(1).ok_or(Error::VALUE)?;
+    if needle.is_empty() && start <= units.len(&text) {
+        return Ok(ArrayNode::Number((start + 1) as f64));
     }
-    let start_num = start_num as usize;
-    if start_num > within_text.len() {
-        return Err(Error::VALUE);
-    }
-    let position = if is_search {
-        // SEARCH is case insensitive
-        search(
-            &find_text.to_lowercase(),
-            &within_text.to_lowercase(),
-            start_num,
-        )
-    } else {
-        find(&find_text, &within_text, start_num)
+    let text = search_units(&text);
+    let needle = search_units(&needle);
+    let width = |ch: char| {
+        if ch.len_utf16() == 2 {
+            1
+        } else {
+            units.width(ch)
+        }
     };
-    match position {
-        Some(p) => Ok(ArrayNode::Number(p as f64)),
-        // Text not found
-        None => Err(Error::VALUE),
+    let mut pos = 0;
+    for (index, ch) in text.char_indices() {
+        if pos >= start {
+            let tail = &text[index..];
+            let hit = if is_search {
+                from_wildcard_to_regex(&needle, false)
+                    .ok()
+                    .and_then(|r| regex::Regex::new(&format!("(?is){}", r.as_str())).ok())
+                    .and_then(|re| re.find(tail).map(|m| m.start()))
+            } else {
+                tail.find(&needle)
+            }
+            .ok_or(Error::VALUE)?;
+            pos += tail[..hit].chars().map(width).sum::<usize>();
+            return Ok(ArrayNode::Number((pos + 1) as f64));
+        }
+        pos += width(ch);
     }
+    Err(Error::VALUE)
 }
 
 /// Computes a single REPT result from one element of each argument.
@@ -265,43 +260,6 @@ pub(super) fn broadcast_text(
     CalcResult::Array(result)
 }
 
-/// Finds the first instance of 'search_for' in text starting at char index start
-fn find(search_for: &str, text: &str, start: usize) -> Option<i32> {
-    let ch = text.chars();
-    let mut byte_index = 0;
-    for (char_index, c) in ch.enumerate() {
-        if char_index + 1 >= start && text[byte_index..].starts_with(search_for) {
-            return Some((char_index + 1) as i32);
-        }
-        byte_index += c.len_utf8();
-    }
-    None
-}
-
-/// You can use the wildcard characters — the question mark (?) and asterisk (*) — in the find_text argument.
-/// * A question mark matches any single character.
-/// * An asterisk matches any sequence of characters.
-/// * If you want to find an actual question mark or asterisk, type a tilde (~) before the character.
-fn search(search_for: &str, text: &str, start: usize) -> Option<i32> {
-    let re = match from_wildcard_to_regex(search_for, false) {
-        Ok(r) => r,
-        Err(_) => return None,
-    };
-
-    let ch = text.chars();
-    let mut byte_index = 0;
-    for (char_index, c) in ch.enumerate() {
-        if char_index + 1 >= start {
-            {
-                let m = re.find(&text[byte_index..])?;
-                return Some((text[0..(m.start() + byte_index)].chars().count() as i32) + 1);
-            }
-        }
-        byte_index += c.len_utf8();
-    }
-    None
-}
-
 impl<'a> Model<'a> {
     pub(crate) fn fn_concat(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let mut result = "".to_string();
@@ -370,98 +328,132 @@ impl<'a> Model<'a> {
         CalcResult::String(result)
     }
     pub(crate) fn fn_text(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        use crate::expressions::parser::ArrayNode;
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value_result = self.evaluate_node_in_context(&args[0], cell);
-        // Normalise a range to an array so both broadcast (spill) the same way.
-        let value_result = match value_result {
-            CalcResult::Range { left, right } => {
-                CalcResult::Array(self.evaluate_range(left, right))
-            }
-            other => other,
+        let value = match self.text_arg(&args[0], cell) {
+            Ok(t) => t,
+            Err(e) => return e,
         };
-        match value_result {
-            CalcResult::Array(arr) => {
-                let format_code = match self.get_string(&args[1], cell) {
-                    Ok(s) => s,
-                    // An error in every element; the ones that already are
-                    // an error keep theirs.
-                    Err(e) => {
-                        return array_of_errors(&arr, e, |node| match node {
-                            ArrayNode::Error(error) => Some(error.clone()),
-                            _ => None,
-                        })
-                    }
-                };
-                let locale = self.locale;
-                let mut output = Vec::with_capacity(arr.len());
-                for row in arr {
-                    let mut data_row = Vec::with_capacity(row.len());
-                    for node in row {
-                        let out = match node {
-                            ArrayNode::Number(f) => {
-                                let d = format_number_with_date_offset(f, &format_code, locale, self.evaluation.date_offset);
-                                if d.error.is_some() {
-                                    ArrayNode::Error(Error::VALUE)
-                                } else {
-                                    ArrayNode::String(d.text)
-                                }
-                            }
-                            ArrayNode::Empty => {
-                                let d = format_number_with_date_offset(0.0, &format_code, locale, self.evaluation.date_offset);
-                                if d.error.is_some() {
-                                    ArrayNode::Error(Error::VALUE)
-                                } else {
-                                    ArrayNode::String(d.text)
-                                }
-                            }
-                            ArrayNode::Boolean(b) => ArrayNode::Boolean(b),
-                            ArrayNode::String(s) => ArrayNode::String(s),
-                            e @ ArrayNode::Error(_) => e,
-                        };
-                        data_row.push(out);
-                    }
-                    output.push(data_row);
-                }
-                CalcResult::Array(output)
+        let code = match self.get_string(&args[1], cell) {
+            Ok(s) => Ok(s),
+            Err(CalcResult::Error { error, .. }) => Err(error),
+            Err(e) => return e,
+        };
+        broadcast_text(cell, &[&value], |i, j| {
+            let node = value.elem(i, j);
+            if let ArrayNode::Error(e) = node {
+                return Err(e.clone());
             }
-            error @ CalcResult::Error { .. } => error,
-            other => {
-                // The format comes before the value is looked at: an error in
-                // it is the result, whatever the value, as for an array
-                let format_code = match self.get_string(&args[1], cell) {
-                    Ok(s) => s,
-                    Err(s) => return s,
-                };
-                let value = match other {
-                    CalcResult::Number(f) => f,
-                    CalcResult::String(s) => return CalcResult::String(s),
-                    CalcResult::Boolean(b) => return CalcResult::Boolean(b),
-                    CalcResult::Range { .. } => {
-                        return CalcResult::Error {
-                            error: Error::NIMPL,
-                            origin: cell,
-                            message: "Implicit Intersection not implemented".to_string(),
-                        };
+            let code = code.as_ref().map_err(Clone::clone)?;
+            let number = match node {
+                ArrayNode::Number(n) => *n,
+                ArrayNode::Empty => 0.0,
+                _ => {
+                    let text = array_node_to_string(node)?;
+                    if let Some(section) =
+                        text_section(code, &text, self.evaluation.korean_text_format)
+                    {
+                        return section.map(ArrayNode::String);
                     }
-                    CalcResult::EmptyCell | CalcResult::EmptyArg => 0.0,
-                    CalcResult::Error { .. } | CalcResult::Array(_) | CalcResult::Lambda(_) => {
-                        unreachable!()
-                    }
-                };
-                let d = format_number_with_date_offset(value, &format_code, self.locale, self.evaluation.date_offset);
-                if let Some(_e) = d.error {
-                    return CalcResult::Error {
-                        error: Error::VALUE,
-                        origin: cell,
-                        message: "Invalid format code".to_string(),
+                    let Some(n) = self.excel_value(&text) else {
+                        return Ok(ArrayNode::String(text));
                     };
+                    n
                 }
-                CalcResult::String(d.text)
+            };
+            self.format_text_number(number, code).map(ArrayNode::String)
+        })
+    }
+
+    fn format_text_number(&self, mut value: f64, code: &str) -> Result<String, Error> {
+        let offset = self.evaluation.date_offset;
+        if code.is_empty() || code.chars().all(|ch| ch.is_ascii_digit() && ch != '0') {
+            return Ok(code.to_string());
+        }
+        if code == "@" {
+            return Ok(crate::number_format::to_excel_precision_str(value));
+        }
+        if self.evaluation.korean_text_format && code.eq_ignore_ascii_case("general") {
+            return Err(Error::VALUE);
+        }
+        // Excel accepts unquoted literal letters around a Buddhist year.
+        if code.chars().all(|ch| ch.is_ascii_alphabetic())
+            && !code
+                .to_ascii_lowercase()
+                .contains(['d', 'm', 'y', 'h', 's', 'g', 'e'])
+            && !code.to_ascii_lowercase().contains("aaa")
+        {
+            let (year, _, _) = crate::formatter::dates::excel_serial_to_ymd(
+                (value.floor() + offset as f64) as i64,
+            )
+            .ok_or(Error::VALUE)?;
+            let mut chars = code.chars().peekable();
+            let mut out = String::new();
+            while let Some(ch) = chars.next() {
+                if !ch.eq_ignore_ascii_case(&'b') {
+                    out.push(ch);
+                    continue;
+                }
+                let mut count = 1;
+                while chars.next_if(|c| c.eq_ignore_ascii_case(&'b')).is_some() {
+                    count += 1;
+                }
+                let year = year + 543;
+                if count <= 2 {
+                    out.push_str(&format!("{:02}", year % 100));
+                } else {
+                    out.push_str(&year.to_string());
+                }
+            }
+            return Ok(out);
+        }
+        // One-digit mixed fractions have at most nine candidate denominators.
+        if code == "# ?/?" {
+            let n = value.abs();
+            let frac = n.fract();
+            let mut best = (0.0, 1.0, frac);
+            for q in 2..=9 {
+                let q = q as f64;
+                let p = (frac * q).round();
+                let diff = (frac - p / q).abs();
+                if diff < best.2 {
+                    best = (p, q, diff);
+                }
+            }
+            let sign = if value < 0.0 { "-" } else { "" };
+            let (p, q, _) = best;
+            return Ok(if p == 0.0 || p == q {
+                format!("{sign}{}    ", n.round())
+            } else {
+                let whole = if n < 1.0 {
+                    String::new()
+                } else {
+                    format!("{} ", n.floor())
+                };
+                format!("{sign}{whole}{p}/{q}")
+            });
+        }
+        // Round decimal ties away from zero before the formatter sees binary tails.
+        if code.contains('0') && !code.contains([';', '/', 'e', 'E', 'h', 's', 'd', 'y', '[']) {
+            let places = code.split_once('.').map_or(0, |(_, tail)| {
+                tail.chars()
+                    .take_while(|c| matches!(c, '0' | '#' | '?'))
+                    .count()
+            }) + 2 * code.matches('%').count();
+            let scale = 10f64.powi(places.min(15) as i32);
+            if value.abs() * scale < 1e15 {
+                value = to_precision(value * scale, 15).round() / scale;
             }
         }
+        let d = format_number_with_date_offset(value, code, self.locale, offset);
+        if d.error.is_some() {
+            return Err(Error::VALUE);
+        }
+        if code.contains("E+") && d.text.ends_with("E-00") {
+            return Ok(d.text.replace("E-00", "E+00"));
+        }
+        Ok(d.text)
     }
 
     /// FIND(find_text, within_text, [start_num])
@@ -471,10 +463,9 @@ impl<'a> Model<'a> {
     ///  * If find_text does not appear in within_text, FIND and FINDB return the #VALUE! error value.
     ///  * If start_num is not greater than zero, FIND and FINDB return the #VALUE! error value.
     ///  * If start_num is greater than the length of within_text, FIND and FINDB return the #VALUE! error value.
-    ///    NB: FINDB is not implemented. It is the same as FIND function unless locale is a DBCS (Double Byte Character Set)
     ///  * If any of the arguments is an array it works element by element.
     pub(crate) fn fn_find(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.find_or_search(args, cell, false)
+        self.find_or_search(args, cell, false, Units::Utf16)
     }
 
     /// Same API as FIND but:
@@ -482,14 +473,15 @@ impl<'a> Model<'a> {
     ///  * It is case insensitive
     ///    SEARCH(find_text, within_text, [start_num])
     pub(crate) fn fn_search(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        self.find_or_search(args, cell, true)
+        self.find_or_search(args, cell, true, Units::Utf16)
     }
 
-    fn find_or_search(
+    pub(super) fn find_or_search(
         &mut self,
         args: &[Node],
         cell: CellReferenceIndex,
         is_search: bool,
+        units: Units,
     ) -> CalcResult {
         if args.len() < 2 || args.len() > 3 {
             return CalcResult::new_args_number_error(cell);
@@ -516,6 +508,7 @@ impl<'a> Model<'a> {
                 within_text.elem(i, j),
                 self.text_number(start_num.elem(i, j)),
                 is_search,
+                units,
             )
         })
     }
@@ -550,6 +543,15 @@ impl<'a> Model<'a> {
 
     // LEN, LEFT, RIGHT, MID, LOWER, UPPER, TRIM
     pub(crate) fn fn_len(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.text_len(args, cell, false)
+    }
+
+    pub(super) fn text_len(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        bytes: bool,
+    ) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -557,7 +559,14 @@ impl<'a> Model<'a> {
             Ok(o) => o,
             Err(e) => return e,
         };
-        broadcast_text(cell, &[&text], |i, j| len_element(text.elem(i, j)))
+        broadcast_text(cell, &[&text], |i, j| {
+            let s = position_text(text.elem(i, j))?;
+            Ok(ArrayNode::Number(if bytes {
+                s.len()
+            } else {
+                s.encode_utf16().count()
+            } as f64))
+        })
     }
 
     pub(crate) fn fn_trim(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
@@ -702,48 +711,65 @@ impl<'a> Model<'a> {
     }
 
     pub(crate) fn fn_left(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 2 || args.is_empty() {
-            return CalcResult::new_args_number_error(cell);
-        }
-        let text = match self.text_arg(&args[0], cell) {
-            Ok(o) => o,
-            Err(e) => return e,
-        };
-        let num = if args.len() == 2 {
-            match self.text_arg(&args[1], cell) {
-                Ok(o) => o,
-                Err(e) => return e,
-            }
-        } else {
-            TextArg::Scalar(ArrayNode::Number(1.0))
-        };
-        broadcast_text(cell, &[&text, &num], |i, j| {
-            left_element(text.elem(i, j), num.elem(i, j))
-        })
+        self.edge_text(args, cell, false, Units::Utf16)
     }
 
     pub(crate) fn fn_right(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
-        if args.len() > 2 || args.is_empty() {
+        self.edge_text(args, cell, true, Units::Utf16)
+    }
+
+    pub(super) fn edge_text(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        right: bool,
+        units: Units,
+    ) -> CalcResult {
+        if !(1..=2).contains(&args.len()) {
             return CalcResult::new_args_number_error(cell);
         }
         let text = match self.text_arg(&args[0], cell) {
-            Ok(o) => o,
+            Ok(t) => t,
             Err(e) => return e,
         };
         let num = if args.len() == 2 {
             match self.text_arg(&args[1], cell) {
-                Ok(o) => o,
+                Ok(t) => t,
                 Err(e) => return e,
             }
         } else {
             TextArg::Scalar(ArrayNode::Number(1.0))
         };
         broadcast_text(cell, &[&text, &num], |i, j| {
-            right_element(text.elem(i, j), num.elem(i, j))
+            let s = position_text(text.elem(i, j))?;
+            let n = self.text_number(num.elem(i, j))?;
+            if n < 0.0 {
+                return Err(Error::VALUE);
+            }
+            let n = n as usize;
+            let start = if right {
+                units.len(&s).saturating_sub(n)
+            } else {
+                0
+            };
+            Ok(ArrayNode::String(units.slice(
+                &s,
+                start,
+                start.saturating_add(n),
+            )))
         })
     }
 
     pub(crate) fn fn_mid(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
+        self.mid_text(args, cell, Units::Utf16)
+    }
+
+    pub(super) fn mid_text(
+        &mut self,
+        args: &[Node],
+        cell: CellReferenceIndex,
+        units: Units,
+    ) -> CalcResult {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
@@ -760,7 +786,18 @@ impl<'a> Model<'a> {
             Err(e) => return e,
         };
         broadcast_text(cell, &[&text, &start, &length], |i, j| {
-            mid_element(text.elem(i, j), start.elem(i, j), length.elem(i, j))
+            let s = position_text(text.elem(i, j))?;
+            let begin = self.text_number(start.elem(i, j))?;
+            let count = self.text_number(length.elem(i, j))?;
+            if begin < 1.0 || !(0.0..=i32::MAX as f64).contains(&count) {
+                return Err(Error::VALUE);
+            }
+            let start = begin as usize - 1;
+            Ok(ArrayNode::String(units.slice(
+                &s,
+                start,
+                start.saturating_add(count as usize),
+            )))
         })
     }
 
@@ -1130,9 +1167,10 @@ impl<'a> Model<'a> {
                 text.elem(i, j),
                 old_text.elem(i, j),
                 new_text.elem(i, j),
-                instance_num
-                    .as_ref()
-                    .map(|n| self.text_number(n.elem(i, j))),
+                instance_num.as_ref().map(|n| match n.elem(i, j) {
+                    ArrayNode::Boolean(_) => Err(Error::VALUE),
+                    v => self.text_number(v),
+                }),
             )
         })
     }
@@ -1171,14 +1209,72 @@ impl<'a> Model<'a> {
         })
     }
     // VALUE(text)
+    pub(super) fn excel_value(&self, text: &str) -> Option<f64> {
+        use crate::formatter::dates::{date_to_serial_number, excel_serial_to_ymd};
+        use crate::functions::date_and_time::{
+            parse_datevalue_text, parse_time_string, whole_days_in_time,
+        };
+        let normalized: String = text
+            .trim()
+            .chars()
+            .map(|ch| match ch {
+                '０'..='９' => char::from(b'0' + (ch as u32 - '０' as u32) as u8),
+                _ => ch,
+            })
+            .collect();
+        let mut text = normalized.as_str();
+        if text.is_empty() {
+            return None;
+        }
+        if let Ok(serial) = parse_datevalue_text(text) {
+            return Some(
+                serial as f64 - self.evaluation.date_offset as f64
+                    + parse_time_string(text).unwrap_or(0.0),
+            );
+        }
+        if text.contains(':') {
+            return Some(parse_time_string(text)? + whole_days_in_time(text) as f64);
+        }
+        if let Some((left, right)) = text.split_once('/') {
+            let second = right.parse::<u32>().ok()?;
+            if let Some((n, num)) = left.split_once(' ') {
+                let n = n.parse::<f64>().ok()?;
+                let num = num.trim().parse::<u32>().ok()?;
+                return (second != 0 && n.is_finite())
+                    .then(|| n + (num as f64 / second as f64).copysign(n));
+            }
+            let first = left.parse::<u32>().ok()?;
+            let (year, _, _) =
+                excel_serial_to_ymd(crate::tz::excel_serial_for_now(&self.tz)? as i64)?;
+            return Some(
+                date_to_serial_number(second, first, year).ok()? as f64
+                    - self.evaluation.date_offset as f64,
+            );
+        }
+        let mut scale = 1.0;
+        if let Some(inner) = text.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
+            text = inner.trim();
+            if text.starts_with(['+', '-']) {
+                return None;
+            }
+            scale = -1.0;
+        }
+        while let Some(inner) = text.strip_suffix('%') {
+            scale /= 100.0;
+            text = inner.trim_end();
+        }
+        let text = text.strip_prefix('₩').unwrap_or(text);
+        let (v, _) = parse_formatted_number(text, &["$", "€"], self.locale).ok()?;
+        (v * scale).is_finite().then_some(v * scale)
+    }
+
     pub(crate) fn fn_value(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 1 {
             return CalcResult::new_args_number_error(cell);
         }
         match self.evaluate_node_in_context(&args[0], cell) {
             CalcResult::String(text) => {
-                let currencies = vec!["$", "€"];
-                if let Ok((value, _)) = parse_formatted_number(&text, &currencies, self.locale) {
+                if let Some(value) = self.excel_value(&text) {
                     return CalcResult::Number(value);
                 };
                 CalcResult::Error {

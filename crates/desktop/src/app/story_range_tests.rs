@@ -60,6 +60,7 @@ pub(super) fn edit(window: &mut Window, host: &mut Host, paragraph_id: &str, at:
 }
 
 /// The edited paragraph and its selection (anchor, caret) in graphemes.
+#[track_caller]
 pub(super) fn editor_selection(window: &Window) -> (String, u32, u32) {
     let session = window.app.inline_text_edit.as_ref().expect("a paragraph is edited");
     let range = egui::TextEdit::load_state(&window.ctx, window.app.text_editor_id).and_then(|state| state.cursor.char_range()).expect("a caret");

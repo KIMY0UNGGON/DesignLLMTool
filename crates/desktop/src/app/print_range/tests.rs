@@ -127,12 +127,13 @@ fn a_range_is_offered_only_where_the_engine_applies_the_page_selection() {
 
 /// One section of a Word document, A4, with one paragraph.
 fn section(id: &str) -> Section {
-    let setup = PageSetup { section_break: Default::default(), columns: Default::default(), 
+    let setup = PageSetup {
         size: Size::a4(),
         margin_left: 25 * EMU_PER_MM,
         margin_top: 25 * EMU_PER_MM,
         margin_right: 25 * EMU_PER_MM,
         margin_bottom: 25 * EMU_PER_MM,
+        ..Default::default()
     };
     let paragraph = FlowBlock::Paragraph(Paragraph {
         id: format!("{id}-p"),

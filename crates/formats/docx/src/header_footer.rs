@@ -352,6 +352,8 @@ fn page_text(page: u32, format: PageNumberFormat) -> String {
 fn substitute(blocks: &mut [FlowBlock], values: PageValues) {
     for_each_run_mut(blocks, &mut |run| {
         if run.text.contains('\u{E000}') {
+            // A page field is one inline item. Word balances the spaces on either side of it.
+            run.protected |= run.style.shaping.is_some_and(|s| s.balanced_spaces) && PLACEHOLDERS.contains(&run.text.as_str());
             run.text = run
                 .text
                 .replace(PAGE_TOKEN, &page_text(values.page, values.page_format))
@@ -615,12 +617,13 @@ struct LaidPart {
 }
 
 fn lay_part(content: &PartContent, blocks: Vec<FlowBlock>, page: &Size, left: i64, width: i64, styles: &BTreeMap<String, Style>, context: &EngineContext<'_>) -> DltResult<LaidPart> {
-    let frame = PageSetup { section_break: Default::default(), columns: Default::default(),
+    let frame = PageSetup {
         size: page.clone(),
         margin_left: left,
         margin_top: 0,
         margin_right: (page.width - left - width).max(0),
         margin_bottom: 0,
+        ..Default::default()
     };
     let document = FlowDocument { sections: vec![Section { id: "header-footer".to_string(), setup: frame, blocks }], styles: styles.clone() };
     let options = flow::LayoutOptions {

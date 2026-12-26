@@ -33,7 +33,7 @@ const DEFAULT_ROWS: i32 = 16;
 pub(crate) fn insert(package: &mut Package, model: &Model, sheet: usize, sheet_part: &str, data: &str, place: &str, chart_type: WorkbookChartType) -> DltResult<()> {
     let sheet_name = model.get_worksheets_properties().get(sheet).map(|p| p.name.clone()).ok_or_else(|| invalid("unknown worksheet"))?;
     let selection = bounds_of(without_sheet(data, &sheet_name)?)?;
-    let spec = spec_from_selection(model, sheet as u32, &sheet_name, selection, chart_type)?;
+    let spec = spec_from_selection(model, sheet as u32, &sheet_name, selection, chart_type, true)?;
     let (from, to) = if place.trim().is_empty() {
         let (r0, _, _, c1) = selection;
         (anchor(r0 - 1, c1), anchor(r0 - 1 + DEFAULT_ROWS, c1 + DEFAULT_COLUMNS))
@@ -54,7 +54,74 @@ pub(crate) fn edit(package: &mut Package, model: &Model, sheet_part: &str, index
     let slot = slot_at(package, sheet_part, index)?;
     let chart_rel = slot.chart_rel.clone().ok_or_else(|| invalid("the drawing is not a chart"))?;
     let chart_part = chart_part_of(package, &slot.drawing_part, &chart_rel)?;
-    write_chart_part(package, model, &chart_part, spec)
+    let generated = chart_xml(model, &categories_after_type_change(spec), false)?;
+    let kept = keep_value_axis(package.part(&chart_part)?, generated.as_bytes())?;
+    package.set_part(&chart_part, kept)
+}
+
+/// The value axis of a plot area: the axis the last axis id of its first plot group names (the vertical axis of a column chart,
+/// the y axis of a scatter).
+fn value_axis_of<'a>(plot: Node<'a, 'a>) -> Option<Node<'a, 'a>> {
+    let group = plot.children().find(|n| n.is_element() && n.tag_name().namespace() == Some(NS_C) && n.tag_name().name().ends_with("Chart"))?;
+    let id = group.children().filter(|n| n.has_tag_name((NS_C, "axId"))).last()?.attribute("val")?;
+    plot.children().find(|n| n.has_tag_name((NS_C, "valAx")) && chart_child(*n, "axId").and_then(|a| a.attribute("val")) == Some(id))
+}
+
+/// The regenerated chart part `generated` with the manual settings of the value axis in `source` (X5-F): its minimum, maximum,
+/// major unit and number format. Excel keeps them when a chart's title, type or series change (measured 2026-12-13). The rest of
+/// the regenerated part stands.
+fn keep_value_axis(source: &[u8], generated: &[u8]) -> DltResult<Vec<u8>> {
+    let old_doc = sheet::document(source)?;
+    let new_text = std::str::from_utf8(generated).map_err(invalid)?;
+    let new_doc = Document::parse(new_text).map_err(invalid)?;
+    let old_plot = old_doc.descendants().find(|n| n.has_tag_name((NS_C, "plotArea"))).ok_or_else(|| invalid("missing chart plot area"))?;
+    let new_plot = new_doc.descendants().find(|n| n.has_tag_name((NS_C, "plotArea"))).ok_or_else(|| invalid("missing chart plot area"))?;
+    let (Some(old_axis), Some(new_axis)) = (value_axis_of(old_plot), value_axis_of(new_plot)) else {
+        return Ok(generated.to_vec());
+    };
+    let text = |node: Option<Node<'_, '_>>| node.and_then(|n| n.attribute("val")).map(str::to_string);
+    let scaling = chart_child(old_axis, "scaling");
+    let orientation = scaling.and_then(|s| chart_child(s, "orientation")).and_then(|n| n.attribute("val")).unwrap_or("minMax");
+    let minimum = text(scaling.and_then(|s| chart_child(s, "min")));
+    let maximum = text(scaling.and_then(|s| chart_child(s, "max")));
+    let major = text(chart_child(old_axis, "majorUnit"));
+    let format = chart_child(old_axis, "numFmt").and_then(|n| Some((n.attribute("formatCode")?.to_string(), n.attribute("sourceLinked")?.to_string())));
+    let mut scale_xml = format!(r#"<c:scaling><c:orientation val="{}"/>"#, xml::escape_attr(orientation)?);
+    if let Some(value) = &maximum {
+        scale_xml.push_str(&format!(r#"<c:max val="{}"/>"#, xml::escape_attr(value)?));
+    }
+    if let Some(value) = &minimum {
+        scale_xml.push_str(&format!(r#"<c:min val="{}"/>"#, xml::escape_attr(value)?));
+    }
+    scale_xml.push_str("</c:scaling>");
+    let scaling_new = chart_child(new_axis, "scaling").ok_or_else(|| invalid("a value axis has no scaling"))?;
+    let mut edits = vec![xml::replace_element(&scaling_new.range(), &scale_xml)];
+    if let Some((code, linked)) = &format {
+        let numfmt_new = chart_child(new_axis, "numFmt").ok_or_else(|| invalid("a value axis has no number format"))?;
+        let fragment = format!(r#"<c:numFmt formatCode="{}" sourceLinked="{}"/>"#, xml::escape_attr(code)?, xml::escape_attr(linked)?);
+        edits.push(xml::replace_element(&numfmt_new.range(), &fragment));
+    }
+    match (major, chart_child(new_axis, "majorUnit")) {
+        (Some(value), Some(node)) => edits.push(xml::replace_element(&node.range(), &format!(r#"<c:majorUnit val="{}"/>"#, xml::escape_attr(&value)?))),
+        (Some(value), None) => {
+            // The major unit follows the crossing settings and precedes the minor unit, display units and extensions.
+            let before = ["minorUnit", "dispUnits", "extLst"].iter().find_map(|tag| chart_child(new_axis, tag)).map(|n| n.range().start);
+            edits.push(xml::insert_child(generated, &new_axis.range(), before, &format!(r#"<c:majorUnit val="{}"/>"#, xml::escape_attr(&value)?))?);
+        }
+        (None, Some(node)) => edits.push(xml::remove_element(&node.range())),
+        (None, None) => {}
+    }
+    xml::apply_checked(generated, edits)
+}
+
+/// A scatter chart's x values become its categories when the chart changes to another type, as Excel keeps them: the category
+/// axis of the new type reads the same range. A spec that already names categories is kept.
+fn categories_after_type_change(spec: &WorkbookChartSpec) -> WorkbookChartSpec {
+    let mut next = spec.clone();
+    if next.chart_type != WorkbookChartType::Scatter && next.categories.is_none() {
+        next.categories = next.series.iter().find_map(|item| item.x_values.clone());
+    }
+    next
 }
 
 /// `OfficeEdit::SetChartData` (X5-F): points drawing `index` at the sheet range `data`, read as an insert from selection reads it.
@@ -69,10 +136,16 @@ pub(crate) fn set_data(package: &mut Package, model: &Model, sheet: usize, sheet
     let chart_rel = slot.chart_rel.clone().ok_or_else(|| invalid("the drawing is not a chart"))?;
     let chart_part = chart_part_of(package, &slot.drawing_part, &chart_rel)?;
     let current = drawings::chart_spec(package, &chart_part).ok_or_else(|| invalid("the chart cannot be read"))?;
-    let mut spec = spec_from_selection(model, data_sheet, &sheet_name, selection, current.chart_type)?;
+    let mut spec = spec_from_selection(model, data_sheet, &sheet_name, selection, current.chart_type, false)?;
     spec.data_labels = current.data_labels;
-    for (series, old) in spec.series.iter_mut().zip(&current.series) {
-        series.chart_type = old.chart_type;
+    // A series the range adds takes the type of the chart's last plot group, as Excel gives it (X10).
+    let last = last_group_type(package.part(&chart_part)?)?;
+    let base = spec.chart_type;
+    for (k, series) in spec.series.iter_mut().enumerate() {
+        series.chart_type = match current.series.get(k) {
+            Some(old) => old.chart_type,
+            None => last.filter(|kind| *kind != base),
+        };
     }
     combo_groups(&spec).map_err(invalid)?;
     let cache = cache_of(model, &spec)?;
@@ -83,6 +156,31 @@ pub(crate) fn set_data(package: &mut Package, model: &Model, sheet: usize, sheet
 
 fn chart_child<'a>(node: Node<'a, 'a>, tag: &str) -> Option<Node<'a, 'a>> {
     node.children().find(|n| n.has_tag_name((NS_C, tag)))
+}
+
+/// The type of the last plot group in a chart part's plot area, as a chart type (X10). A series a changed range adds takes it.
+fn last_group_type(source: &[u8]) -> DltResult<Option<WorkbookChartType>> {
+    let doc = sheet::document(source)?;
+    let plot = doc.descendants().find(|n| n.has_tag_name((NS_C, "plotArea"))).ok_or_else(|| invalid("missing chart plot area"))?;
+    let groups: Vec<Node> = plot.children().filter(|n| n.is_element() && n.tag_name().namespace() == Some(NS_C) && n.tag_name().name().ends_with("Chart")).collect();
+    let Some(group) = groups.last().copied() else { return Ok(None) };
+    let grouping = chart_child(group, "grouping").and_then(|n| n.attribute("val")).unwrap_or("");
+    let horizontal = chart_child(group, "barDir").and_then(|n| n.attribute("val")) == Some("bar");
+    Ok(Some(match group.tag_name().name() {
+        "barChart" => match (horizontal, grouping == "stacked") {
+            (false, false) => WorkbookChartType::ColumnClustered,
+            (false, true) => WorkbookChartType::ColumnStacked,
+            (true, false) => WorkbookChartType::BarClustered,
+            (true, true) => WorkbookChartType::BarStacked,
+        },
+        "lineChart" => WorkbookChartType::Line,
+        "areaChart" if grouping == "stacked" => WorkbookChartType::AreaStacked,
+        "areaChart" => WorkbookChartType::Area,
+        "scatterChart" => WorkbookChartType::Scatter,
+        "pieChart" => WorkbookChartType::Pie,
+        "doughnutChart" => WorkbookChartType::Doughnut,
+        _ => return Ok(None),
+    }))
 }
 
 fn ordered_series<'a>(group: Node<'a, 'a>) -> Vec<Node<'a, 'a>> {
@@ -177,7 +275,7 @@ const SHEET_CHART_CY: i64 = 6_400_800;
 /// chart of `chart_type` from the range `data` of worksheet `sheet`, read as `insert` reads it.
 pub(crate) fn insert_sheet(package: &mut Package, model: &Model, sheet: usize, data: &str, chart_type: WorkbookChartType, name: &str) -> DltResult<()> {
     let (data_sheet, sheet_name, range) = data_source(model, sheet, data, false)?;
-    let spec = spec_from_selection(model, data_sheet, &sheet_name, bounds_of(&range)?, chart_type)?;
+    let spec = spec_from_selection(model, data_sheet, &sheet_name, bounds_of(&range)?, chart_type, true)?;
     let part = append_chart_sheet(package, name.trim())?;
     let drawing = next_part(package, "xl/drawings/drawing", ".xml");
     package.set_part(&drawing, EMPTY_DRAWING.as_bytes().to_vec())?;
@@ -326,18 +424,24 @@ fn chart_part_of(package: &Package, drawing: &str, rel: &str) -> DltResult<Strin
 
 /// The rewritten chart part: the spec with the cached values of its references.
 fn write_chart_part(package: &mut Package, model: &Model, part: &str, spec: &WorkbookChartSpec) -> DltResult<()> {
+    package.set_part(part, chart_xml(model, spec, true)?.into_bytes())
+}
+
+/// The chart part `spec` writes, with the cached values of its references.
+fn chart_xml(model: &Model, spec: &WorkbookChartSpec, automatic_title: bool) -> DltResult<String> {
     if spec.series.is_empty() {
         return Err(invalid("a chart needs a series"));
     }
     // X10: a series of another type makes a combination chart, which mixes only clustered columns, lines and areas.
     combo_groups(spec).map_err(invalid)?;
     let cache = cache_of(model, spec)?;
-    package.set_part(part, write_chart(spec, &cache).into_bytes())
+    Ok(designllm_drawingml_chart::write::write_with_title(spec, &cache, automatic_title))
 }
 
 /// The spec of a chart made from a selection (Excel's insert from selection): categories from a first column of text, series
-/// names from a first row of text, and for a scatter chart the first column is the x values. A pie or doughnut takes one series.
-fn spec_from_selection(model: &Model, sheet: u32, sheet_name: &str, selection: (i32, i32, i32, i32), chart_type: WorkbookChartType) -> DltResult<WorkbookChartSpec> {
+/// names from a first row of text, and for a scatter chart the first column is the x values. A pie or doughnut takes one series
+/// when `single_pie` (an insert), and one series per column otherwise (a changed range: Excel keeps every column's series).
+fn spec_from_selection(model: &Model, sheet: u32, sheet_name: &str, selection: (i32, i32, i32, i32), chart_type: WorkbookChartType, single_pie: bool) -> DltResult<WorkbookChartSpec> {
     let (r0, c0, r1, c1) = selection;
     let value = |r: i32, c: i32| model.get_cell_value_by_index(sheet, r, c).unwrap_or(CellValue::None);
     let is_text = |r: i32, c: i32| matches!(value(r, c), CellValue::String(ref text) if !text.trim().is_empty());
@@ -357,7 +461,7 @@ fn spec_from_selection(model: &Model, sheet: u32, sheet_name: &str, selection: (
     }
     let categories = (lead && !scatter).then(|| span_ref(sheet_name, c0, first_row, c0, r1));
     let x_column = (scatter && lead).then_some(c0);
-    let columns: Vec<i32> = if pie { vec![data_c0] } else { (data_c0..=c1).collect() };
+    let columns: Vec<i32> = if pie && single_pie { vec![data_c0] } else { (data_c0..=c1).collect() };
     let series = columns
         .into_iter()
         .enumerate()
@@ -370,13 +474,7 @@ fn spec_from_selection(model: &Model, sheet: u32, sheet_name: &str, selection: (
             color: None,
         })
         .collect::<Vec<_>>();
-    let legend = if pie {
-        Some("r")
-    } else if series.len() > 1 {
-        Some("b")
-    } else {
-        None
-    };
+    let legend = (pie || series.len() > 1).then_some("b");
     Ok(WorkbookChartSpec {
         chart_type,
         series,

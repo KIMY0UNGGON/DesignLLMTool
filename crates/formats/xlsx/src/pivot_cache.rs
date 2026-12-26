@@ -14,12 +14,22 @@ fn invalid(message: impl Into<String>) -> DltError {
     DltError::invalid(format!("XLSX: {}", message.into()))
 }
 
-/// Reads the source range from the model (1-based bounds). The first row holds the field names.
-pub(crate) fn read_source(model: &Model, sheet: u32, bounds: ((i32, i32), (i32, i32))) -> DltResult<Source> {
-    let ((top, left), (bottom, right)) = bounds;
+pub(crate) fn check_size(top: i32, left: i32, bottom: i32, right: i32) -> DltResult<()> {
     if bottom <= top {
         return Err(invalid("pivot source needs a header row and at least one data row"));
     }
+    // Even the shortest records_xml value (<m/>) takes four bytes. Never materialize an unwritable cache.
+    let cells = i64::from(bottom - top) * i64::from(right - left + 1);
+    if cells > (designllm_package::Limits::default().max_entry_bytes / 4) as i64 {
+        return Err(DltError::unsupported("pivot cache records would exceed the package entry limit"));
+    }
+    Ok(())
+}
+
+/// Reads the source range from the model (1-based bounds). The first row holds the field names.
+pub(crate) fn read_source(model: &Model, sheet: u32, bounds: ((i32, i32), (i32, i32))) -> DltResult<Source> {
+    let ((top, left), (bottom, right)) = bounds;
+    check_size(top, left, bottom, right)?;
     let cell = |row: i32, column: i32| model.get_cell_value_by_index(sheet, row, column).map_err(invalid);
     let mut fields = Vec::new();
     for column in left..=right {
@@ -106,10 +116,15 @@ fn shared_items_xml(items: Option<&Vec<Key>>, numbers: &[f64], all_integers: boo
                 attrs.push_str(r#" containsBlank="1""#);
             }
             let kinds = usize::from(has_text) + usize::from(has_number) + usize::from(has_bool);
+            let numeric: Vec<f64> = items.iter().filter_map(|k| if let Key::Number(n) = k { Some(*n) } else { None }).collect();
             if kinds > 1 {
                 attrs.push_str(r#" containsMixedTypes="1""#);
                 if has_number {
                     attrs.push_str(r#" containsNumber="1""#);
+                    // Whole numbers in a mixed field are flagged too; Excel repairs the cache without the flag (record 178).
+                    if numeric.iter().all(|n| n.fract() == 0.0) {
+                        attrs.push_str(r#" containsInteger="1""#);
+                    }
                 }
                 if has_text {
                     attrs.push_str(r#" containsString="1""#);
@@ -120,10 +135,14 @@ fn shared_items_xml(items: Option<&Vec<Key>>, numbers: &[f64], all_integers: boo
             } else if has_bool && !has_text && !has_number {
                 attrs.push_str(r#" containsBool="1""#);
             } else if has_number && !has_text && !has_bool {
-                let numeric: Vec<f64> = items.iter().filter_map(|k| if let Key::Number(n) = k { Some(*n) } else { None }).collect();
                 let min = numeric.iter().copied().fold(f64::INFINITY, f64::min);
                 let max = numeric.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                attrs.push_str(r#" containsSemiMixedTypes="0" containsString="0" containsNumber="1""#);
+                // A blank item makes containsSemiMixedTypes="0" false: Excel repairs the cache when both are written (record 177).
+                if has_blank {
+                    attrs.push_str(r#" containsString="0" containsNumber="1""#);
+                } else {
+                    attrs.push_str(r#" containsSemiMixedTypes="0" containsString="0" containsNumber="1""#);
+                }
                 if numeric.iter().all(|n| n.fract() == 0.0) {
                     attrs.push_str(r#" containsInteger="1""#);
                 }
@@ -235,4 +254,51 @@ pub(crate) fn parse_definition(bytes: &[u8]) -> DltResult<CacheMeta> {
         source_name: source.attribute("name").map(str::to_owned),
         fields,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(items: &[Key]) -> String {
+        let numbers: Vec<f64> = items.iter().filter_map(|k| if let Key::Number(n) = k { Some(*n) } else { None }).collect();
+        let all_integers = numbers.iter().all(|n| n.fract() == 0.0);
+        let xml = shared_items_xml(Some(&items.to_vec()), &numbers, all_integers);
+        xml.split(" count=").next().unwrap().to_owned()
+    }
+
+    #[test]
+    fn oversized_full_column_cache_is_refused_before_allocating_records() {
+        let model = Model::new_empty("Book", "en", "UTC", "en").unwrap();
+        let err = read_source(&model, 0, ((1, 1), (1_048_576, 126))).unwrap_err();
+        assert!(err.message.contains("package entry limit"));
+    }
+
+    #[test]
+    fn number_field_with_blank_does_not_claim_no_blanks() {
+        // 0-blank numeric field with blank cells: Excel repairs the cache when containsSemiMixedTypes="0" is written (record 177).
+        let xml = head(&[Key::Number(10.0), Key::Blank, Key::Number(30.0)]);
+        assert!(xml.contains(r#"containsBlank="1""#), "{xml}");
+        assert!(!xml.contains("containsSemiMixedTypes"), "{xml}");
+        assert!(xml.contains(r#"containsNumber="1""#) && xml.contains(r#"containsInteger="1""#), "{xml}");
+    }
+
+    #[test]
+    fn number_field_without_blank_keeps_its_type_flags() {
+        let xml = head(&[Key::Number(10.0), Key::Number(30.0)]);
+        assert!(xml.contains(r#"containsSemiMixedTypes="0" containsString="0" containsNumber="1" containsInteger="1""#), "{xml}");
+    }
+
+    #[test]
+    fn mixed_field_with_integer_numbers_writes_contains_integer() {
+        // Text and whole numbers in one field: Excel repairs the cache unless containsInteger="1" is written (record 178).
+        let xml = head(&[Key::Number(10.0), Key::Text("x".into())]);
+        assert!(xml.contains(r#"containsMixedTypes="1""#) && xml.contains(r#"containsString="1""#) && xml.contains(r#"containsInteger="1""#), "{xml}");
+    }
+
+    #[test]
+    fn mixed_field_with_fractions_does_not_write_contains_integer() {
+        let xml = head(&[Key::Number(1.5), Key::Text("x".into())]);
+        assert!(!xml.contains("containsInteger"), "{xml}");
+    }
 }

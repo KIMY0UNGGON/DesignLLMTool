@@ -3,7 +3,11 @@ pub(super) mod widgets;
 mod slides;
 mod docx;
 mod docx_tabs;
-pub(super) use docx::word_at as docx_word_at;
+mod hangul;
+mod hangul_tabs;
+pub(super) use docx::{docx_characters, word_at as docx_word_at};
+pub(super) use docx_tabs::{dialog_open, open_native_dialog, open_split_dialog, NativeDialog};
+pub(super) use hangul::{RibbonFocus, FIRST_LINE_MM};
 pub(super) use widgets::east_asian_font;
 mod workbook_page;
 mod workbook_data;
@@ -12,6 +16,7 @@ mod workbook_formulas;
 mod x5g;
 mod table_design;
 mod pivot_tools;
+mod docx_table_layout;
 #[cfg(test)]
 mod tests;
 use crate::{theme, widgets as app_widgets};
@@ -29,19 +34,27 @@ fn collapsed_groups(available: f32, widths: &[f32], compact: f32) -> Vec<bool> {
     collapsed
 }
 
-fn ribbon_group(ui: &mut Ui, p: &theme::Palette, label: &str, collapsed: bool, mut contents: impl FnMut(&mut Ui)) {
-    if collapsed {
-        ui.menu_button(crate::i18n::tr(label), |ui| {
-            contents(ui);
-        });
-    } else {
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| contents(ui));
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(crate::i18n::tr(label)).small().color(p.ink_3));
-        });
-    }
+/// Draws one ribbon group and returns the width it took (expanded or collapsed to its menu button).
+fn ribbon_group(ui: &mut Ui, p: &theme::Palette, label: &str, collapsed: bool, mut contents: impl FnMut(&mut Ui)) -> f32 {
+    let width = ui
+        .scope(|ui| {
+            if collapsed {
+                ui.menu_button(crate::i18n::tr(label), |ui| {
+                    contents(ui);
+                });
+            } else {
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| contents(ui));
+                    ui.add_space(2.0);
+                    ui.label(egui::RichText::new(crate::i18n::tr(label)).small().color(p.ink_3));
+                });
+            }
+        })
+        .response
+        .rect
+        .width();
     ui.separator();
+    width
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,6 +68,7 @@ pub(super) enum Tab {
     Data,
     Review,
     View,
+    WordTable,
     TableDesign,
     PivotAnalyze,
     PivotDesign,
@@ -72,6 +86,7 @@ impl Tab {
             Self::Data => "data",
             Self::Review => "review",
             Self::View => "view",
+            Self::WordTable => "word_table",
             Self::TableDesign => "table_design",
             Self::PivotAnalyze => "pivot_analyze",
             Self::PivotDesign => "pivot_design",
@@ -89,6 +104,7 @@ impl Tab {
             "data" => Ok(Self::Data),
             "review" => Ok(Self::Review),
             "view" => Ok(Self::View),
+            "word_table" => Ok(Self::WordTable),
             "table_design" => Ok(Self::TableDesign),
             "pivot_analyze" => Ok(Self::PivotAnalyze),
             "pivot_design" => Ok(Self::PivotDesign),
@@ -99,11 +115,14 @@ impl Tab {
     /// Whether a work of `kind` has the tab (the table and pivot tabs also need the active cell in a table).
     pub(super) fn offered(self, kind: ArtifactKind) -> bool {
         let word = kind == ArtifactKind::Docx;
+        let hangul = matches!(kind, ArtifactKind::Hwp | ArtifactKind::Hwpx);
         match self {
             Self::Home | Self::View => true,
             Self::Insert => kind != ArtifactKind::WebCode,
             Self::Design | Self::References => word,
-            Self::PageLayout | Self::Review => word || kind.is_workbook(),
+            Self::WordTable => word || hangul,
+            Self::PageLayout => word || hangul || kind.is_workbook(),
+            Self::Review => word || kind.is_workbook(),
             Self::Formulas | Self::Data | Self::TableDesign | Self::PivotAnalyze | Self::PivotDesign => kind.is_workbook(),
         }
     }
@@ -125,8 +144,12 @@ impl DesktopApp {
                 let behind_tabs = ui.painter().add(egui::Shape::Noop);
                 let in_table = self.x5g_sheet().is_ok_and(|sheet| crate::app::workbook::table_tools::table_at(sheet.data, sheet.active).is_some());
                 let in_pivot = self.in_pivot_table();
+                let in_word_table = self.word_table_cells().is_some();
                 let mut tab = self.view_ref().ribbon_tab;
                 if tab == Tab::TableDesign && !in_table {
+                    tab = Tab::Home;
+                }
+                if tab == Tab::WordTable && !in_word_table {
                     tab = Tab::Home;
                 }
                 if matches!(tab, Tab::PivotAnalyze | Tab::PivotDesign) && !in_pivot {
@@ -135,21 +158,33 @@ impl DesktopApp {
                 if !tab.offered(kind) {
                     tab = Tab::Home;
                 }
+                ui.data_mut(|data| data.insert_temp(egui::Id::new("ribbon-kind"), kind));
                 let word = kind == ArtifactKind::Docx;
+                let hangul = matches!(kind, ArtifactKind::Hwp | ArtifactKind::Hwpx);
+                let (page_label, page_record) = match (word, hangul) {
+                    (true, _) => ("레이아웃", "리본 레이아웃"),
+                    (_, true) => ("쪽", "리본 쪽"),
+                    _ => ("페이지 레이아웃", "리본 페이지 레이아웃"),
+                };
                 let mut selected = None;
                 let row = ui.horizontal(|ui| {
+                    ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                        node.set_role(egui::accesskit::Role::TabList);
+                        node.set_label(crate::i18n::tr("리본").as_ref());
+                    });
                     // Word's order is 홈, 삽입, 디자인, 레이아웃, 참조, 검토, 보기; Excel's is 홈, 삽입, 페이지 레이아웃, 수식, 데이터,
-                    // 검토, 보기. Each kind shows the tabs it offers, in this one order.
+                    // 검토, 보기. HWP and HWPX call 삽입 입력 and the page tab 쪽, as Hangul does. Each kind shows the tabs it offers, in this one order.
                     for (next, label, record) in [
                         (Tab::Home, "홈", "리본 홈"),
-                        (Tab::Insert, "삽입", "리본 삽입"),
+                        (Tab::Insert, if hangul { docx_tabs::word_label("입력", "Insert") } else { "삽입" }, "리본 삽입"),
                         (Tab::Design, "디자인", "리본 디자인"),
-                        (Tab::PageLayout, if word { "레이아웃" } else { "페이지 레이아웃" }, if word { "리본 레이아웃" } else { "리본 페이지 레이아웃" }),
+                        (Tab::PageLayout, page_label, page_record),
                         (Tab::References, "참조", "리본 참조"),
-                        (Tab::Formulas, "수식", "리본 수식"),
+                        (Tab::Formulas, docx_tabs::word_label("수식", "Formulas"), "리본 수식"),
                         (Tab::Data, "데이터", "리본 데이터"),
                         (Tab::Review, "검토", "리본 검토"),
                         (Tab::View, "보기", "리본 보기"),
+                        (Tab::WordTable, "표 레이아웃", "리본 표 레이아웃"),
                         (Tab::TableDesign, "표 디자인", "리본 표 디자인"),
                         (Tab::PivotAnalyze, "피벗 분석", "리본 피벗 분석"),
                         (Tab::PivotDesign, "피벗 디자인", "리본 피벗 디자인"),
@@ -158,6 +193,9 @@ impl DesktopApp {
                             continue;
                         }
                         if next == Tab::TableDesign && !in_table {
+                            continue;
+                        }
+                        if next == Tab::WordTable && !in_word_table {
                             continue;
                         }
                         if matches!(next, Tab::PivotAnalyze | Tab::PivotDesign) && !in_pivot {
@@ -201,9 +239,13 @@ impl DesktopApp {
                     ui.horizontal_top(|ui| match tab {
                         Tab::Home => self.ribbon_home(ui, &ribbon, kind, available),
                         Tab::Insert if word => self.docx_insert(ui, &ribbon, available),
-                        Tab::Insert => self.ribbon_insert(ui, &ribbon, kind, available),
+                        Tab::Insert => {
+                            self.ribbon_insert(ui, &ribbon, kind, available);
+                            if hangul { self.hangul_insert(ui, available); }
+                        }
                         Tab::Design => self.docx_design(ui, &ribbon, available),
                         Tab::PageLayout if word => self.docx_layout(ui, &ribbon, available),
+                        Tab::PageLayout if hangul => self.hangul_page(ui, available),
                         Tab::PageLayout => self.ribbon_page_layout(ui, available),
                         Tab::References => self.docx_references(ui, &ribbon, available),
                         Tab::Formulas => self.ribbon_formulas(ui, available),
@@ -212,14 +254,13 @@ impl DesktopApp {
                         Tab::Review => self.ribbon_review(ui, available),
                         Tab::View if word => self.docx_view(ui, &ribbon, available),
                         Tab::View => self.ribbon_view(ui, &ribbon, kind, available),
+                        Tab::WordTable if hangul => self.hangul_table(ui, available),
+                        Tab::WordTable => self.docx_table_layout(ui, &ribbon, available),
                         Tab::TableDesign => self.ribbon_table_design(ui, palette, available),
                         Tab::PivotAnalyze => self.ribbon_pivot_analyze(ui, palette),
                         Tab::PivotDesign => self.ribbon_pivot_design(ui, palette, available),
                     });
                 });
-                if word {
-                    self.docx_dialogs(ui.ctx());
-                }
             });
         let rect = panel.response.rect;
         ctx.layer_painter(egui::LayerId::background()).hline(
@@ -234,8 +275,12 @@ impl DesktopApp {
         let usable = enabled && self.command_enabled_for_current_kind(id);
         let response =
             ui.add_enabled_ui(usable, |ui| app_widgets::labeled_button(ui, p, Some(icon), spec.label, false)).inner;
+            if !usable { app_widgets::disabled_reason(&response, &crate::i18n::tr("현재 작업물에서는 사용할 수 없는 명령입니다")); }
         if response.on_hover_text(crate::i18n::tr(&super::chrome::tooltip_for(id))).clicked() {
-            self.invoke_ui(id, json!({}));
+            match id {
+                "edit.undo" | "edit.redo" => self.ui_history(ui.ctx(), id == "edit.redo"),
+                _ => self.invoke_ui(id, json!({})),
+            }
         }
     }
 
@@ -259,6 +304,10 @@ impl DesktopApp {
         }
         if kind == ArtifactKind::Docx {
             self.docx_home(ui, p, available, ready);
+            return;
+        }
+        if matches!(kind, ArtifactKind::Hwp | ArtifactKind::Hwpx) {
+            self.hangul_home(ui, p, kind, available, ready);
             return;
         }
         let has_style = matches!(
@@ -299,7 +348,8 @@ impl DesktopApp {
         let widths_id = Id::new("workbook-ribbon-widths");
         let mut widths = ui.ctx().data(|data| data.get_temp::<[f32; 8]>(widths_id)).unwrap_or([180.0, 100.0, 260.0, 290.0, 200.0, 120.0, 170.0, 150.0]);
         let previous_widths = widths;
-        let collapsed = collapsed_groups(available, &widths, 90.0);
+        let compact = if crate::i18n::language() == crate::i18n::Language::English { 90.0 } else { 68.0 };
+        let collapsed = collapsed_groups(available, &widths, compact);
         #[cfg(test)]
         ui.ctx().data_mut(|data| data.remove::<Vec<(egui::Rect, egui::Rect)>>(Id::new("workbook-ribbon-groups-test")));
         let clip_ready = ready && self.x5g_cells_ready();
@@ -340,7 +390,7 @@ impl DesktopApp {
         let mut style = |ui: &mut Ui| {
             self.x5g_style_buttons(ui, style_enabled);
             ui.add_enabled_ui(style_enabled, |ui| {
-                let button = widgets::icon_button(ui, "layout-grid", "조건부 서식", false);
+                let button = widgets::icon_button(ui, "layout-grid", "조건부 서식", None);
                 egui::Popup::menu(&button).show(|ui| {
                     if ui.button(crate::i18n::tr("새 규칙…")).clicked() { self.invoke_ui("workbook.cf_new", json!({})); }
                     if ui.button(crate::i18n::tr("규칙 관리…")).clicked() { self.invoke_ui("workbook.cf_manage", json!({})); }
@@ -414,7 +464,7 @@ impl DesktopApp {
                             let command = match action { SplitAction::Main | SplitAction::Menu(0) => "workbook.freeze_panes", SplitAction::Menu(1) => "workbook.freeze_top_row", SplitAction::Menu(2) => "workbook.freeze_first_column", _ => "workbook.unfreeze" };
                             self.invoke_ui(command, json!({}));
                         }
-                        if widgets::small_button(ui, "content:filter", crate::i18n::tr("필터").as_ref(), self.workbook_filter_on()).clicked() {
+                        if widgets::button(ui, "content:filter", crate::i18n::tr("필터").as_ref(), Some(self.workbook_filter_on()), false).clicked() {
                             self.invoke_ui("workbook.filter_toggle", json!({}));
                         }
                     });
@@ -482,17 +532,17 @@ impl DesktopApp {
                         self.invoke_ui("workbook.font_size", json!({"value": value}));
                     }
                     for (label, command, icon) in [("글꼴 크기 크게", "workbook.font_grow", "add"), ("글꼴 크기 작게", "workbook.font_shrink", "minus")] {
-                        if widgets::icon_button(ui, icon, label, false).clicked() { self.invoke_ui(command, json!({})); }
+                        if widgets::icon_button(ui, icon, label, None).clicked() { self.invoke_ui(command, json!({})); }
                     }
                 });
                 ui.horizontal(|ui| {
                     for (label, command, icon, on) in [("굵게", "workbook.bold", "bold", bold), ("기울임", "workbook.italic", "italic", italic)] {
-                        if widgets::icon_button(ui, icon, label, on).clicked() { self.invoke_ui(command, json!({})); }
+                        if widgets::icon_button(ui, icon, label, Some(on)).clicked() { self.invoke_ui(command, json!({})); }
                     }
                     if let Some(action) = widgets::split_button(ui, "underline", "밑줄", underline, &["밑줄", "이중 밑줄"]) {
                         self.invoke_ui(match action { widgets::SplitAction::Menu(1) => "workbook.underline_double", _ => "workbook.underline" }, json!({}));
                     }
-                    if widgets::icon_button(ui, "strike", "취소선", strike).clicked() { self.invoke_ui("workbook.strikethrough", json!({})); }
+                    if widgets::icon_button(ui, "strike", "취소선", Some(strike)).clicked() { self.invoke_ui("workbook.strikethrough", json!({})); }
                     let border_label = if crate::i18n::language() == crate::i18n::Language::English { "Borders" } else { "테두리" };
                     if let Some(action) = widgets::split_button(ui, "ins-table", border_label, false, &["모든 테두리", "바깥쪽 테두리", "테두리 없음", "아래쪽 테두리", "위쪽 테두리", "왼쪽 테두리", "오른쪽 테두리", "굵은 바깥쪽 테두리"]) {
                         let command = match action { widgets::SplitAction::Main | widgets::SplitAction::Menu(0) => "workbook.border_all", widgets::SplitAction::Menu(1) => "workbook.border_outside", widgets::SplitAction::Menu(2) => "workbook.border_none", widgets::SplitAction::Menu(3) => "workbook.border_bottom", widgets::SplitAction::Menu(4) => "workbook.border_top", widgets::SplitAction::Menu(5) => "workbook.border_left", widgets::SplitAction::Menu(6) => "workbook.border_right", _ => "workbook.border_thick_outside" };
@@ -521,15 +571,15 @@ impl DesktopApp {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     for (label, command, icon, on) in [("위쪽 맞춤", "workbook.align_top", "text-valign-top", vertical == "top"), ("중간 맞춤", "workbook.align_middle", "text-valign-middle", vertical == "center" || vertical == "middle"), ("아래쪽 맞춤", "workbook.align_bottom", "text-valign-bottom", vertical == "bottom"), ("텍스트 줄 바꿈", "workbook.wrap_text", "wrap", wrap)] {
-                        if widgets::icon_button(ui, icon, label, on).clicked() { self.invoke_ui(command, json!({})); }
+                        if widgets::icon_button(ui, icon, label, Some(on)).clicked() { self.invoke_ui(command, json!({})); }
                     }
                 });
                 ui.horizontal(|ui| {
                     for (label, command, icon, on) in [("왼쪽 맞춤", "workbook.align_left", "text-align-left", horizontal == "left"), ("가운데 맞춤", "workbook.align_center", "text-align-center", horizontal == "center"), ("오른쪽 맞춤", "workbook.align_right", "text-align-right", horizontal == "right")] {
-                        if widgets::icon_button(ui, icon, label, on).clicked() { self.invoke_ui(command, json!({})); }
+                        if widgets::icon_button(ui, icon, label, Some(on)).clicked() { self.invoke_ui(command, json!({})); }
                     }
                     for (label, command, icon) in [("들여쓰기 줄임", "workbook.indent_decrease", "indent-decrease"), ("들여쓰기 늘림", "workbook.indent_increase", "indent-increase")] {
-                        if widgets::icon_button(ui, icon, label, false).clicked() { self.invoke_ui(command, json!({})); }
+                        if widgets::icon_button(ui, icon, label, None).clicked() { self.invoke_ui(command, json!({})); }
                     }
                     if let Some(action) = widgets::split_button(ui, "ins-table", "병합하고 가운데 맞춤", merged, &["병합하고 가운데 맞춤", "가로로 병합", "셀 병합", "병합 해제"]) {
                         let command = match action { SplitAction::Main if merged => "workbook.unmerge", SplitAction::Main | SplitAction::Menu(0) => "workbook.merge_center", SplitAction::Menu(1) => "workbook.merge_across", SplitAction::Menu(2) => "workbook.merge_cells", _ => "workbook.unmerge" };
@@ -576,7 +626,8 @@ impl DesktopApp {
 
     fn ribbon_insert(&mut self, ui: &mut Ui, p: &theme::Palette, kind: ArtifactKind, available: f32) {
         let collapsed = collapsed_groups(available, &[500.0], 90.0)[0];
-        ribbon_group(ui, p, "삽입", collapsed, |ui| self.ribbon_insert_contents(ui, p, kind));
+        let hangul = matches!(kind, ArtifactKind::Hwp | ArtifactKind::Hwpx);
+        ribbon_group(ui, p, if hangul { docx_tabs::word_label("입력", "Insert") } else { "삽입" }, collapsed, |ui| self.ribbon_insert_contents(ui, p, kind));
     }
 
     fn ribbon_insert_contents(&mut self, ui: &mut Ui, p: &theme::Palette, kind: ArtifactKind) {
@@ -604,6 +655,16 @@ impl DesktopApp {
                     "ins-image",
                     ready && self.feature_write_supported(Feature::Images),
                 );
+                if kind != ArtifactKind::Docx {
+                    let on = ready && self.hangul_break_on();
+                    self.ribbon_command(ui, p, "doc.page_break", "ins-paragraph", on);
+                    let picture = self.flow_picture(None).filter(|_| ready && self.command_enabled_for_current_kind("doc.picture_size"));
+                    let button = ui.add_enabled_ui(picture.is_some(), |ui| app_widgets::labeled_button(ui, p, Some("ins-image"), "그림 크기", false)).inner;
+                    app_widgets::disabled_reason(&button, &crate::i18n::tr("크기를 바꿀 그림을 고르세요"));
+                    if let Some((image_id, width, height)) = picture.filter(|_| button.clicked()) {
+                        docx_tabs::open_dialog(ui.ctx(), docx_tabs::DocxDialog::PictureSize { image_id, width: docx_tabs::mm(width), height: docx_tabs::mm(height) });
+                    }
+                }
                 if kind == ArtifactKind::Docx {
                     self.ribbon_command(
                         ui,
@@ -627,15 +688,7 @@ impl DesktopApp {
                 ] {
                     self.ribbon_command(ui, p, id, icon, ready && self.feature_write_supported(feature));
                 }
-                if kind == ArtifactKind::Canvas {
-                    self.ribbon_command(
-                        ui,
-                        p,
-                        "canvas.table.add",
-                        "ins-table",
-                        ready && self.feature_write_supported(Feature::Tables),
-                    );
-                }
+                self.ribbon_command(ui, p, "canvas.table.add", "ins-table", ready);
             }
             ArtifactKind::Xlsx | ArtifactKind::Xlsm => {
                 if ui
@@ -664,9 +717,16 @@ impl DesktopApp {
             self.x5g_view_groups(ui, p, kind, available);
             return;
         }
-        let widths = if !kind.is_workbook() && kind != ArtifactKind::WebCode { vec![230.0, 260.0] } else { vec![230.0] };
+        let hangul = matches!(kind, ArtifactKind::Hwp | ArtifactKind::Hwpx);
+        let shown = if hangul { 400.0 } else { 230.0 };
+        let widths = if !kind.is_workbook() && kind != ArtifactKind::WebCode { vec![shown, 260.0] } else { vec![shown] };
         let collapsed = collapsed_groups(available, &widths, 90.0);
-        ribbon_group(ui, p, "표시", collapsed[0], |ui| self.ribbon_view_panels(ui, p, kind));
+        ribbon_group(ui, p, "표시", collapsed[0], |ui| {
+            self.ribbon_view_panels(ui, p, kind);
+            if hangul {
+                self.view_checks(ui, &[("view.formatting_marks", self.view_ref().formatting_marks), ("view.ruler", self.view_ref().ruler)]);
+            }
+        });
         if widths.len() > 1 {
             ribbon_group(ui, p, "확대/축소", collapsed[1], |ui| {
                 for (id, icon) in [("view.zoom_out", "zoom-out"), ("view.zoom_in", "zoom-in"), ("view.zoom_fit", "zoom-fit")] {
@@ -674,6 +734,21 @@ impl DesktopApp {
                 }
             });
         }
+    }
+
+    /// The 보기 tab's check boxes: a view command each, and whether it is on.
+    fn view_checks(&mut self, ui: &mut Ui, checks: &[(&str, bool)]) {
+        ui.vertical(|ui| {
+            for (id, on) in checks {
+                let label = crate::commands::find(id).expect("view command").label;
+                let mut checked = *on;
+                let response = ui.checkbox(&mut checked, crate::i18n::tr(label));
+                crate::ui_record::note(ui, label, &response);
+                if response.changed() {
+                    self.invoke_ui(id, json!({}));
+                }
+            }
+        });
     }
 
     fn ribbon_view_panels(&mut self, ui: &mut Ui, p: &theme::Palette, kind: ArtifactKind) {

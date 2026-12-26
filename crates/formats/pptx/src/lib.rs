@@ -14,6 +14,7 @@
 pub mod create;
 pub mod editable;
 pub mod guard;
+pub mod layout_plan;
 pub mod model;
 pub mod ns;
 pub mod reader;
@@ -34,6 +35,7 @@ use designllm_package::opc;
 use designllm_package::Package;
 
 pub use create::{blank_deck, encode_scene, SCENE_PRESETS};
+pub use layout_plan::{layout_placeholders, orphan_bounds, plan as plan_layout_change, LayoutPlan, LayoutPlaceholder, Slot, SourcePlaceholder, ORPHAN_IDX};
 pub use model::{BodyMap, Mappings, PageMap, ParagraphMap, SegmentMap, ShapeMap, ORIGIN_ADDED, ORIGIN_COPY, ORIGIN_SOURCE};
 pub use text::{ParaProps, RichText, Unit};
 pub use verify::{owned_part, verify_bytes, VerifyInput};
@@ -58,11 +60,39 @@ pub struct OpenedDeck {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+const MACRO_MAIN: &str = "application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml";
+
+/// The main part declares the presentation type, regardless of the input file extension.
+pub fn macro_enabled(package: &Package) -> DltResult<bool> {
+    let types = opc::ContentTypes::parse(package.part(opc::CONTENT_TYPES_PART)?)?;
+    Ok(types.content_type_for(ns::PRESENTATION_PART) == Some(MACRO_MAIN))
+}
+
+pub fn presentation_mime(package: &Package) -> DltResult<&'static str> {
+    Ok(if macro_enabled(package)? { ns::PPTM_MIME } else { ns::PPTX_MIME })
+}
+
+// VBA remains an opaque, hash-checked part.
+fn verify_opc(package: &Package) -> opc::OpcReport {
+    if matches!(macro_enabled(package), Ok(true)) {
+        let mut expected = ns::EXPECTED_TARGET_TYPES.to_vec();
+        for (rel, content_type) in &mut expected {
+            if *rel == ns::REL_OFFICE_DOCUMENT {
+                *content_type = MACRO_MAIN;
+            }
+        }
+        let mut report = opc::verify(package, &expected);
+        report.warnings.push("Macro-enabled presentation. VBA is preserved without execution. Use the .pptm extension in PowerPoint.".into());
+        return report;
+    }
+    opc::verify(package, ns::EXPECTED_TARGET_TYPES)
+}
+
 /// Opens a PresentationML package. Malformed, unsafe, or structurally broken packages are refused. Objects
 /// that the model does not cover are preserved and reported.
 pub fn open_deck(package: &Package, put: &dyn Fn(&[u8], &str) -> DltResult<AssetRef>) -> DltResult<OpenedDeck> {
     guard::check_package(package)?;
-    let report = opc::verify(package, ns::EXPECTED_TARGET_TYPES);
+    let report = verify_opc(package);
     if !report.errors.is_empty() {
         let mut err = DltError::new(ErrorCode::InvalidArgument, "the package structure is broken; it cannot be opened safely");
         err.diagnostics = report
@@ -248,6 +278,8 @@ pub fn new_shape_map(kind: &str, cnvpr_id: u32, geometry: &str, text_box: bool, 
         custom_head_end_size: false,
         custom_tail_end_size: false,
         placeholder: None,
+        placeholder_idx: None,
+        placeholder_sz: None,
         render_notes: Vec::new(),
         anchor: String::new(),
     }
@@ -360,6 +392,17 @@ mod tests {
     /// A bullet with indents written to a created deck reads back, and a second save on the saved deck that changes the
     /// list, the indents, and the number start (a paragraph that already has a bullet element) reads back as well.
     #[test]
+    fn only_presentation_content_types_are_valid_for_the_main_part() {
+        let mut base = guard::open_package(&create::blank_deck("Deck", designllm_contracts::Size { width: 12_192_000, height: 6_858_000 }).unwrap()).unwrap();
+        let mut types = opc::ContentTypes::parse(base.part(opc::CONTENT_TYPES_PART).unwrap()).unwrap();
+        for (mime, valid) in [("application/vnd.ms-powerpoint.presentation.macroEnabled.main+xml", true), ("application/xml", false)] {
+            types.set_override(ns::PRESENTATION_PART, mime);
+            base.set_part(opc::CONTENT_TYPES_PART, types.to_xml()).unwrap();
+            assert_eq!(verify_opc(&base).errors.is_empty(), valid);
+        }
+    }
+
+    #[test]
     fn list_and_indent_changes_write_and_read_back_on_a_created_deck_and_on_the_saved_deck() {
         use designllm_contracts::{ParagraphList, TextListKind};
         let base = guard::open_package(&create::blank_deck("Deck", designllm_contracts::Size { width: 12_192_000, height: 6_858_000 }).unwrap()).unwrap();
@@ -470,6 +513,245 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_copy_of_a_commented_slide_owns_its_comment_part() {
+        const COMMENTS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments";
+        let size = designllm_contracts::Size { width: 12_192_000, height: 6_858_000 };
+        let base = guard::open_package(&create::blank_deck("Deck", size).unwrap()).unwrap();
+        let put = |_: &[u8], _: &str| -> crate::DltResult<designllm_contracts::AssetRef> { Err(crate::DltError::unsupported("no assets")) };
+        let (pages, mappings) = created_deck_page(&base);
+        let (first, _) = write_deck_reporting(&base, &pages, &mappings, &Default::default(), &NoAssets).unwrap();
+        let mut commented = guard::open_package(&first.encode().unwrap()).unwrap();
+
+        // The first slide gets one legacy comment part, as PowerPoint writes it (ppt/comments/comment1.xml).
+        let opened = open_deck(&commented, &put).unwrap();
+        let original = model::from_value::<model::PageMap>(&opened.pages[0].id, opened.mappings.get(&opened.pages[0].id).unwrap()).unwrap().part;
+        let rels_part = designllm_package::opc::rels_part_for(&original);
+        let mut rels = designllm_package::opc::parse_rels(commented.part(&rels_part).unwrap()).unwrap();
+        rels.push(designllm_package::opc::Relationship {
+            id: designllm_package::opc::next_rel_id(&rels),
+            rel_type: COMMENTS.into(),
+            target: "../comments/comment1.xml".into(),
+            external: false,
+        });
+        commented.set_part(&rels_part, designllm_package::opc::rels_to_xml(&rels)).unwrap();
+        commented
+            .set_part("ppt/comments/comment1.xml", br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><p:cmLst xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"/>"#.to_vec())
+            .unwrap();
+        let mut ct = designllm_package::opc::ContentTypes::parse(commented.part(designllm_package::opc::CONTENT_TYPES_PART).unwrap()).unwrap();
+        ct.set_override("ppt/comments/comment1.xml", "application/vnd.openxmlformats-officedocument.presentationml.comments+xml");
+        commented.set_part(designllm_package::opc::CONTENT_TYPES_PART, ct.to_xml()).unwrap();
+
+        let mut opened = open_deck(&commented, &put).unwrap();
+        copy_page_model(&commented, &mut opened.pages, &mut opened.mappings, 0, "copy_one");
+        let (written, _) = write_deck_reporting(&commented, &opened.pages, &opened.mappings, &Default::default(), &NoAssets).unwrap();
+        let saved = guard::open_package(&written.encode().unwrap()).unwrap();
+
+        let read = open_deck(&saved, &put).unwrap();
+        assert_eq!(read.pages.len(), 2, "the original and its copy");
+        let targets: Vec<String> = read
+            .pages
+            .iter()
+            .map(|page| {
+                let part = model::from_value::<model::PageMap>(&page.id, read.mappings.get(&page.id).unwrap()).unwrap().part;
+                let rels = designllm_package::opc::parse_rels(saved.part(&designllm_package::opc::rels_part_for(&part)).unwrap()).unwrap();
+                let rel = rels.iter().find(|r| r.rel_type == COMMENTS).expect("each slide keeps its comment relationship");
+                designllm_package::opc::resolve_target(&part, &rel.target).unwrap()
+            })
+            .collect();
+        assert_ne!(targets[0], targets[1], "a copy must not share the comment part of its original");
+        for target in &targets {
+            assert!(saved.has_part(target), "{target} is written");
+        }
+    }
+
+    /// Two sections in the presentation part: `first` (named 앞) and `second` (named 뒤), as PowerPoint 2010 writes them.
+    fn with_two_sections(package: &Package, first: &[u32], second: &[u32]) -> Package {
+        let xml = String::from_utf8(package.part(crate::ns::PRESENTATION_PART).unwrap().to_vec()).unwrap();
+        let section = |name: &str, id: &str, ids: &[u32]| {
+            let items: String = ids.iter().map(|sld| format!("<p14:sldId id=\"{sld}\"/>")).collect();
+            format!("<p14:section name=\"{name}\" id=\"{id}\"><p14:sldIdLst>{items}</p14:sldIdLst></p14:section>")
+        };
+        let list = format!(
+            "<p:ext uri=\"{{521415D9-36F7-43E2-AB2F-B90AF26B5E84}}\"><p14:sectionLst xmlns:p14=\"http://schemas.microsoft.com/office/powerpoint/2010/main\">{}{}</p14:sectionLst></p:ext>",
+            section("앞", "{6A3F4B0E-1C2D-4E5F-8A9B-0C1D2E3F4A5B}", first),
+            section("뒤", "{7B4E5C1F-2D3E-4F60-9BAC-1D2E3F4A5B6C}", second)
+        );
+        let patched = if xml.contains("<p:extLst>") {
+            xml.replacen("<p:extLst>", &format!("<p:extLst>{list}"), 1)
+        } else {
+            xml.replacen("</p:presentation>", &format!("<p:extLst>{list}</p:extLst></p:presentation>"), 1)
+        };
+        let mut out = package.clone();
+        out.set_part(crate::ns::PRESENTATION_PART, patched.into_bytes()).unwrap();
+        out
+    }
+
+    /// After a reorder, each section lists one run of the slide order, and the sections follow that order. A section is
+    /// never split: the slides of one section stay together, whatever the order.
+    #[test]
+    fn a_copy_of_a_slide_with_a_chart_and_a_video_owns_the_chart_parts_and_shares_the_media() {
+        const CHART: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+        const PACKAGE: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/package";
+        const STYLE: &str = "http://schemas.microsoft.com/office/2011/relationships/chartStyle";
+        const VIDEO: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/video";
+        const MEDIA: &str = "http://schemas.microsoft.com/office/2007/relationships/media";
+        let size = designllm_contracts::Size { width: 12_192_000, height: 6_858_000 };
+        let base = guard::open_package(&create::blank_deck("Deck", size).unwrap()).unwrap();
+        let put = |_: &[u8], _: &str| -> crate::DltResult<designllm_contracts::AssetRef> { Err(crate::DltError::unsupported("no assets")) };
+        let (pages, mappings) = created_deck_page(&base);
+        let (first, _) = write_deck_reporting(&base, &pages, &mappings, &Default::default(), &NoAssets).unwrap();
+        let mut deck = guard::open_package(&first.encode().unwrap()).unwrap();
+
+        // The slide has a chart whose workbook and style parts belong to the chart, and one video that two relationships
+        // point at (the video relationship and the media extension relationship PowerPoint writes next to it).
+        let opened = open_deck(&deck, &put).unwrap();
+        let original = model::from_value::<model::PageMap>(&opened.pages[0].id, opened.mappings.get(&opened.pages[0].id).unwrap()).unwrap().part;
+        let rels_part = designllm_package::opc::rels_part_for(&original);
+        let mut rels = designllm_package::opc::parse_rels(deck.part(&rels_part).unwrap()).unwrap();
+        let mut add = |rel_type: &str, target: &str| {
+            rels.push(designllm_package::opc::Relationship {
+                id: designllm_package::opc::next_rel_id(&rels),
+                rel_type: rel_type.into(),
+                target: target.into(),
+                external: false,
+            });
+        };
+        add(CHART, "../charts/chart1.xml");
+        add(VIDEO, "../media/video1.mp4");
+        add(MEDIA, "../media/video1.mp4");
+        deck.set_part(&rels_part, designllm_package::opc::rels_to_xml(&rels)).unwrap();
+        deck.set_part("ppt/charts/chart1.xml", br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/>"#.to_vec()).unwrap();
+        deck.set_part("ppt/charts/_rels/chart1.xml.rels", designllm_package::opc::rels_to_xml(&[
+            designllm_package::opc::Relationship { id: "rId1".into(), rel_type: PACKAGE.into(), target: "../embeddings/Microsoft_Excel_Worksheet.xlsx".into(), external: false },
+            designllm_package::opc::Relationship { id: "rId2".into(), rel_type: STYLE.into(), target: "style1.xml".into(), external: false },
+        ]))
+        .unwrap();
+        deck.set_part("ppt/charts/style1.xml", br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><cs:chartStyle xmlns:cs="http://schemas.microsoft.com/office/drawing/2012/chartStyle" id="201"/>"#.to_vec()).unwrap();
+        deck.set_part("ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", b"workbook".to_vec()).unwrap();
+        deck.set_part("ppt/media/video1.mp4", b"video".to_vec()).unwrap();
+        let mut ct = designllm_package::opc::ContentTypes::parse(deck.part(designllm_package::opc::CONTENT_TYPES_PART).unwrap()).unwrap();
+        ct.set_override("ppt/charts/chart1.xml", "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
+        ct.set_override("ppt/charts/style1.xml", "application/vnd.ms-office.chartstyle+xml");
+        ct.set_override("ppt/embeddings/Microsoft_Excel_Worksheet.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        ct.set_override("ppt/media/video1.mp4", "video/mp4");
+        deck.set_part(designllm_package::opc::CONTENT_TYPES_PART, ct.to_xml()).unwrap();
+        let media_before = deck.names().into_iter().filter(|n| n.starts_with("ppt/media/")).count();
+
+        let mut opened = open_deck(&deck, &put).unwrap();
+        copy_page_model(&deck, &mut opened.pages, &mut opened.mappings, 0, "copy_one");
+        let (written, _) = write_deck_reporting(&deck, &opened.pages, &opened.mappings, &Default::default(), &NoAssets).unwrap();
+        let saved = guard::open_package(&written.encode().unwrap()).unwrap();
+
+        let media_after = saved.names().into_iter().filter(|n| n.starts_with("ppt/media/")).count();
+        assert_eq!(media_after, media_before, "a copied video is shared, not copied");
+        let read = open_deck(&saved, &put).unwrap();
+        assert_eq!(read.pages.len(), 2);
+        let slide_rels = |index: usize| -> Vec<designllm_package::opc::Relationship> {
+            let part = model::from_value::<model::PageMap>(&read.pages[index].id, read.mappings.get(&read.pages[index].id).unwrap()).unwrap().part;
+            designllm_package::opc::parse_rels(saved.part(&designllm_package::opc::rels_part_for(&part)).unwrap()).unwrap()
+        };
+        let resolve = |index: usize, rel_type: &str| -> Vec<String> {
+            let part = model::from_value::<model::PageMap>(&read.pages[index].id, read.mappings.get(&read.pages[index].id).unwrap()).unwrap().part;
+            slide_rels(index)
+                .iter()
+                .filter(|r| r.rel_type == rel_type)
+                .map(|r| designllm_package::opc::resolve_target(&part, &r.target).unwrap())
+                .collect()
+        };
+        let (original_chart, copy_chart) = (resolve(0, CHART), resolve(1, CHART));
+        assert_eq!(original_chart.len(), 1);
+        assert_eq!(copy_chart.len(), 1);
+        assert_ne!(original_chart, copy_chart, "the copy owns its chart part");
+        let workbook = |chart: &str| -> String {
+            let rels = designllm_package::opc::parse_rels(saved.part(&designllm_package::opc::rels_part_for(chart)).unwrap()).unwrap();
+            let rel = rels.iter().find(|r| r.rel_type == PACKAGE).expect("the chart keeps its workbook");
+            designllm_package::opc::resolve_target(chart, &rel.target).unwrap()
+        };
+        assert_ne!(workbook(&original_chart[0]), workbook(&copy_chart[0]), "the copy's chart owns its workbook");
+        assert_eq!(
+            saved.part(&workbook(&copy_chart[0])).unwrap(),
+            b"workbook",
+            "the copy's workbook has the original's bytes"
+        );
+        let video = |index: usize| -> Vec<String> {
+            let mut targets = resolve(index, VIDEO);
+            targets.extend(resolve(index, MEDIA));
+            targets
+        };
+        let (original_video, copy_video) = (video(0), video(1));
+        assert_eq!(original_video.len(), 2);
+        assert_eq!(copy_video, original_video, "the copy's two media relationships point at the one shared video");
+
+        let copy_rels = opc::rels_part_for(&model::from_value::<PageMap>("copy_one", &opened.mappings["copy_one"]).unwrap().part);
+        let original_regions = reader::rel_regions(&copy_rels, &rels);
+        opened.opaque.extend(original_regions);
+        let verify = |package: &Package| {
+            let input = VerifyInput {
+                pages: &opened.pages, mappings: &opened.mappings, slide_size: size, manifest: &opened.manifest, opaque: &opened.opaque,
+            };
+            verify::verify_bytes_with_theme(&input, &deck, None, &package.encode().unwrap()).diagnostics.into_iter()
+                .filter(|d| d.blocking).collect::<Vec<_>>()
+        };
+        assert_eq!(verify(&saved).len(), 0);
+        let mut tampered = saved.clone();
+        tampered.set_part(&workbook(&copy_chart[0]), b"different workbook".to_vec()).unwrap();
+        assert!(verify(&tampered).iter().any(|d| d.code == "PPTX_RELATIONSHIP_MISMATCH"));
+        let mut shared = saved.clone();
+        shared.set_part(&copy_rels, deck.part(&rels_part).unwrap().to_vec()).unwrap();
+        assert!(verify(&shared).iter().any(|d| d.code == "PPTX_RELATIONSHIP_MISMATCH"));
+    }
+
+    #[test]
+    fn a_reordered_deck_keeps_each_section_one_run_of_the_slide_order() {
+        let size = designllm_contracts::Size { width: 12_192_000, height: 6_858_000 };
+        let base = guard::open_package(&create::blank_deck("Deck", size).unwrap()).unwrap();
+        let put = |_: &[u8], _: &str| -> crate::DltResult<designllm_contracts::AssetRef> { Err(crate::DltError::unsupported("no assets")) };
+        let (pages, mappings) = created_deck_page(&base);
+        let (first, _) = write_deck_reporting(&base, &pages, &mappings, &Default::default(), &NoAssets).unwrap();
+        let mut saved = guard::open_package(&first.encode().unwrap()).unwrap();
+        for copy in ["copy_one", "copy_two", "copy_three"] {
+            let opened = open_deck(&saved, &put).unwrap();
+            let (mut pages, mut mappings) = (opened.pages, opened.mappings);
+            copy_page_model(&saved, &mut pages, &mut mappings, 0, copy);
+            let (next, _) = write_deck_reporting(&saved, &pages, &mappings, &Default::default(), &NoAssets).unwrap();
+            saved = guard::open_package(&next.encode().unwrap()).unwrap();
+        }
+        let opened = open_deck(&saved, &put).unwrap();
+        let ids: Vec<u32> = opened
+            .pages
+            .iter()
+            .map(|page| model::from_value::<model::PageMap>(&page.id, opened.mappings.get(&page.id).unwrap()).unwrap().sld_id)
+            .collect();
+        assert_eq!(ids.len(), 4);
+        let sectioned = with_two_sections(&saved, &ids[..2], &ids[2..]);
+
+        let mut empty_first = with_two_sections(&saved, &[], &ids);
+        let xml = std::str::from_utf8(empty_first.part(ns::PRESENTATION_PART).unwrap()).unwrap()
+            .replace("name=\"뒤\"", "name=\"뒤\" xmlns:extra=\"urn:extra\" extra:keep=\"1\"");
+        empty_first.set_part(ns::PRESENTATION_PART, xml.into_bytes()).unwrap();
+        let mut opened = open_deck(&empty_first, &put).unwrap();
+        copy_page_model(&empty_first, &mut opened.pages, &mut opened.mappings, 0, "copy_after_empty");
+        let (written, _) = write_deck_reporting(&empty_first, &opened.pages, &opened.mappings, &Default::default(), &NoAssets).unwrap();
+        assert_eq!(section_slide_ids(&written).iter().map(Vec::len).collect::<Vec<_>>(), [0, 5]);
+        assert!(std::str::from_utf8(written.part(ns::PRESENTATION_PART).unwrap()).unwrap().contains("extra:keep=\"1\""));
+
+        // The order of the pages after the change, as indices into the current order.
+        let orders = [[1, 2, 3, 0], [3, 0, 1, 2], [3, 2, 1, 0], [0, 2, 1, 3], [0, 1, 3, 2]];
+        for order in orders {
+            let opened = open_deck(&sectioned, &put).unwrap();
+            let pages: Vec<_> = order.iter().map(|&index| opened.pages[index].clone()).collect();
+            let (written, _) = write_deck_reporting(&sectioned, &pages, &opened.mappings, &Default::default(), &NoAssets).unwrap();
+            let expected: Vec<u32> = order.iter().map(|&index| ids[index]).collect();
+            let lists = section_slide_ids(&written);
+            assert_eq!(lists, [expected, vec![]], "order {order:?}");
+        }
+        let mut opened = open_deck(&empty_first, &put).unwrap();
+        opened.pages.reverse();
+        let (written, _) = write_deck_reporting(&empty_first, &opened.pages, &opened.mappings, &Default::default(), &NoAssets).unwrap();
+        assert_eq!(section_slide_ids(&written), [vec![], ids.into_iter().rev().collect()]);
     }
 
     /// A copy of a saved slide with a text box and speaker notes is a new slide: the same text, its own part and its own

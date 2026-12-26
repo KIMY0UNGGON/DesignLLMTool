@@ -45,6 +45,7 @@ pub struct GraphemeAdapter {
     ime_finished: bool,
     ime_cancelled: bool,
     ime_cancel_requested: bool,
+    pub(crate) clipboard_blocked: bool,
     ime_base_text: Option<String>,
     ime_base_selection: Option<(usize, usize)>,
     ime_text_buffer: Vec<String>,
@@ -258,7 +259,7 @@ impl GraphemeAdapter {
                 }
                 // No Paste or Cut while a composition is open: applied under the preedit (here, or by egui if it were
                 // forwarded), the commit that follows would be mapped against text Core never had.
-                Event::Paste(_) | Event::Cut if has_focus && self.ime_active => {}
+                Event::Paste(_) | Event::Cut if has_focus && self.ime_active => self.clipboard_blocked = true,
                 Event::Paste(inserted) if has_focus && !inserted.is_empty() => {
                     self.apply_input_text(text, inserted, &mut primary, &mut secondary, false);
                     changed_cursor = true;
@@ -1023,7 +1024,7 @@ mod tests {
     /// Paste and Cut during a composition change nothing, neither here nor in egui: the commit lands at the caret the
     /// composition started from.
     #[test]
-    fn paste_and_cut_are_dropped_while_a_composition_is_open() {
+    fn paste_and_cut_request_a_notice_while_a_composition_is_open() {
         let ctx = Context::default();
         let id = Id::new("ime-paste-editor");
         ctx.memory_mut(|memory| memory.request_focus(id));
@@ -1040,6 +1041,7 @@ mod tests {
         let mut clipboard = test_input(vec![Event::Paste("XYZ".into()), Event::Cut]);
         adapter.raw_input_hook(&ctx, &mut clipboard, id, &mut text);
         assert!(clipboard.events.is_empty(), "neither event reaches egui");
+        assert!(adapter.clipboard_blocked);
         assert!(adapter.take_input_edits().is_empty(), "nothing is pasted or cut");
         draw_text(&ctx, id, &mut text, clipboard);
 

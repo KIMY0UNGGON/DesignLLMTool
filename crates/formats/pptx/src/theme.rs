@@ -72,6 +72,9 @@ pub struct Theme {
     /// East Asian faces (`a:ea`) of the major and minor fonts. Empty when the theme names none.
     pub major_ea: String,
     pub minor_ea: String,
+    /// The `a:font script="Hang"` faces of the major and minor fonts: the face Hangul text is drawn with.
+    pub major_hang: String,
+    pub minor_hang: String,
     pub fill_styles: Vec<FillStyle>,
     pub line_styles: Vec<LineStyle>,
 }
@@ -150,6 +153,8 @@ impl Theme {
             theme.minor_latin = font_face(child(fonts, NS_A, "minorFont"), "latin");
             theme.major_ea = font_face(child(fonts, NS_A, "majorFont"), "ea");
             theme.minor_ea = font_face(child(fonts, NS_A, "minorFont"), "ea");
+            theme.major_hang = hang_face(child(fonts, NS_A, "majorFont"));
+            theme.minor_hang = hang_face(child(fonts, NS_A, "minorFont"));
         }
         if let Some(fmt) = child(elements, NS_A, "fmtScheme") {
             if let Some(list) = child(fmt, NS_A, "fillStyleLst") {
@@ -188,11 +193,7 @@ impl Theme {
         let Some(rgb) = base_hex.and_then(|h| parse_hex(&h)) else {
             return Resolved { hex: None, notes };
         };
-        // The one DrawingML rule (`contracts::color::apply_drawingml_transforms`), shared with charts and slide previews.
-        let rgb = designllm_contracts::color::apply_drawingml_transforms(
-            rgb,
-            spec.modifiers.iter().map(|(modifier, value)| (modifier.as_str(), *value as f64)),
-        );
+        let rgb = transformed_rgb(rgb, &spec.modifiers);
         for (modifier, _) in &spec.modifiers {
             match modifier.as_str() {
                 "lumMod" | "lumOff" => {}
@@ -202,6 +203,30 @@ impl Theme {
         }
         Resolved { hex: Some(designllm_contracts::color::rgb_to_hex(rgb)), notes }
     }
+}
+
+fn transformed_rgb(rgb: [u8; 3], modifiers: &[(String, i64)]) -> [u8; 3] {
+    use designllm_contracts::color;
+    if !modifiers.iter().any(|(m, _)| matches!(m.as_str(), "lumMod" | "lumOff"))
+        || modifiers.iter().any(|(m, _)| matches!(m.as_str(), "tint" | "shade"))
+    {
+        return color::apply_drawingml_transforms(rgb, modifiers.iter().map(|(m, v)| (m.as_str(), *v as f64)));
+    }
+    // PowerPoint's HSL input and output round-trip through DrawingML's 100000-step linear RGB (see ppt-frame-model).
+    let quantize = |channel: f64| {
+        let light = (color::srgb_to_linear(channel * 255.0) * 100_000.0).round() / 100_000.0;
+        if light <= 0.003_130_8 { 12.92 * light } else { 1.055 * light.powf(1.0 / 2.4) - 0.055 }
+    };
+    let [h, s, mut l] = color::rgb_to_hsl(color::unit_rgb(rgb).map(quantize));
+    for (name, value) in modifiers {
+        let amount = *value as f64 / 100_000.0;
+        l = match name.as_str() {
+            "lumMod" => l * amount,
+            "lumOff" => l + amount,
+            _ => continue,
+        }.clamp(0.0, 1.0);
+    }
+    color::rgb_of_unit(color::hsl_to_rgb([h, s, l]).map(quantize))
 }
 
 /// Parses a colour element (`srgbClr`, `schemeClr`, `sysClr`) and its modifier children.
@@ -244,6 +269,26 @@ fn font_face(font: Option<Node<'_, '_>>, local: &str) -> String {
         .to_string()
 }
 
+/// `typeface` of the `a:font script="Hang"` entry of a major or minor font (empty when there is none).
+fn hang_face(font: Option<Node<'_, '_>>) -> String {
+    font.into_iter()
+        .flat_map(|f| f.children())
+        .find(|c| is_el(*c, NS_A, "font") && c.attribute("script") == Some("Hang"))
+        .and_then(|c| c.attribute("typeface"))
+        .unwrap_or("")
+        .to_string()
+}
+/// A named East Asian face wins on a run. Theme references for Korean use the Hang script face,
+/// even if the theme also names a generic East Asian face (ppt-frame-model.md).
+pub fn east_asia_face(run_ea: Option<&str>, theme: &Theme) -> Option<String> {
+    let hang = |face: &str| if face.is_empty() { None } else { Some(face.to_string()) };
+    match run_ea {
+        Some("+mj-ea") => hang(&theme.major_hang),
+        Some("+mn-ea") => hang(&theme.minor_hang),
+        Some(name) if !name.is_empty() => Some(name.to_string()),
+        _ => hang(&theme.minor_hang),
+    }
+}
 fn parse_fill_style(node: Node<'_, '_>) -> FillStyle {
     if is_el(node, NS_A, "solidFill") {
         if let Some(spec) = node.children().find(|c| c.is_element()).and_then(parse_color_element) {
@@ -552,6 +597,21 @@ mod tests {
         assert_eq!(theme.resolve(&phclr, &context).hex.as_deref(), Some("#4472C4"));
         let unset = ColorContext { theme: &theme, map: &map, placeholder: None };
         assert_eq!(theme.resolve(&phclr, &unset).hex, None);
+    }
+
+    #[test]
+    fn powerpoint_half_lightness_rounds_both_ways() {
+        let mods = [("lumMod".into(), 50_000), ("lumOff".into(), 50_000)];
+        for (input, expected) in [
+            ("000000", "7F7F7F"), ("010101", "808080"), ("020202", "818181"), ("030303", "818181"),
+            ("101010", "878787"), ("202020", "8F8F8F"), ("303030", "989898"), ("404040", "9F9F9F"),
+            ("606060", "B0B0B0"), ("808080", "BFBFBF"), ("C0C0C0", "DFDFDF"), ("FEFEFE", "FEFEFE"),
+            ("FFFFFF", "FFFFFF"), ("FF0000", "FF7F7F"), ("203040", "7598BA"), ("304050", "889FB7"),
+            ("4472C4", "A2B9E2"), ("4682B4", "A1C1DB"), ("112233", "5991C8"), ("123456", "5799DC"),
+            ("7F8000", "FEFF40"), ("A5A5A5", "D2D2D2"),
+        ] {
+            assert_eq!(transformed_rgb(parse_hex(input).unwrap(), &mods), parse_hex(expected).unwrap(), "{input}");
+        }
     }
 
     #[test]

@@ -43,6 +43,15 @@ pub const CT_RELATIONSHIPS: &str = "application/vnd.openxmlformats-package.relat
 
 /// MIME type of a `.pptx` file.
 pub const PPTX_MIME: &str = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+pub const PPTM_MIME: &str = "application/vnd.ms-powerpoint.presentation.macroEnabled.12";
+
+pub fn presentation_extension(mime: &str) -> Option<&'static str> {
+    match mime {
+        PPTX_MIME => Some("pptx"),
+        PPTM_MIME => Some("pptm"),
+        _ => None,
+    }
+}
 
 pub const PRESENTATION_PART: &str = "ppt/presentation.xml";
 pub const PRESENTATION_RELS_PART: &str = "ppt/_rels/presentation.xml.rels";

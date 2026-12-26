@@ -523,7 +523,9 @@ impl DesktopApp {
                 let label = format!("갱신 r{} → r{}", link.figure_revision, current);
                 let mut update = ui.add_enabled_ui(updatable, |ui| crate::widgets::labeled_button(ui, &palette, Some("figure-update"), &label, false)).inner;
                 if !supported && !reason.is_empty() {
-                    update = update.on_disabled_hover_text(crate::i18n::tr(&reason));
+                    let reason = crate::i18n::tr(&reason);
+                    crate::widgets::disabled_reason(&update, &reason);
+                    update = update.on_disabled_hover_text(reason);
                 }
                 if update.clicked() {
                     self.begin_figure_update(&node_id);

@@ -350,7 +350,7 @@ pub const TOOLS_BOTTOM: f32 = 16.0;
 pub const GROUP_GAP: f32 = 2.0;
 pub const SEPARATOR_HEIGHT: f32 = 20.0;
 pub const SEPARATOR_MARGIN_X: f32 = 4.0;
-pub const SPLIT_CHEVRON_WIDTH: f32 = 14.0;
+pub const SPLIT_CHEVRON_WIDTH: f32 = 28.0;
 pub const MINI_BUTTON: f32 = 24.0;
 pub const ARTBOARD_TITLE_HEIGHT: f32 = 20.0;
 pub const ARTBOARD_TITLE_GAP: f32 = 4.0;
@@ -513,7 +513,23 @@ fn runtime_pretendard_fonts() -> &'static (Option<Arc<FontData>>, Option<Arc<Fon
     })
 }
 
+struct AccessKitFocus;
+
+impl egui::Plugin for AccessKitFocus {
+    fn debug_name(&self) -> &'static str { "AccessKit focus" }
+
+    fn output_hook(&mut self, output: &mut egui::FullOutput) {
+        // egui permits a focus request one frame before its widget exists. AccessKit requires a present node.
+        let Some(update) = &mut output.platform_output.accesskit_update else { return };
+        let Some(tree) = &update.tree else { return };
+        if !update.nodes.iter().any(|(id, _)| *id == update.focus) {
+            update.focus = tree.root;
+        }
+    }
+}
+
 pub fn install(ctx: &Context) {
+    ctx.add_plugin(AccessKitFocus);
     let regular = "pretendard-regular";
     let bold = "pretendard-bold";
     let mut fonts = FontDefinitions::default();
@@ -673,6 +689,12 @@ mod tests {
     fn text_colours_reach_the_contrast_the_design_promises() {
         // §5.1: every text colour is at least 4.5:1 on white; the accent is 4.5:1 too.
         let ratio = wcag_contrast;
+        for p in [LIGHT, DARK] {
+            assert!(ratio(p.ink, p.accent_soft) >= 4.5);
+            assert!(ratio(p.accent_ink, p.accent_soft) >= 4.5);
+            for thumb in [p.ink_3, p.ink_2, p.ink] { assert!(ratio(thumb, p.surface) >= 3.0); }
+            assert_ne!(p.surface_2, p.danger_soft);
+        }
         for ink in [LIGHT.ink, LIGHT.ink_2, LIGHT.ink_3, LIGHT.accent, LIGHT.accent_ink, LIGHT.danger, LIGHT.warn] {
             assert!(ratio(ink, LIGHT.surface) >= 4.5, "{ink:?} on surface");
         }

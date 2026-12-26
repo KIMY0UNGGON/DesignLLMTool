@@ -6,7 +6,7 @@
 use super::ops::WEB_ATTR_FORBIDDEN;
 use crate::common::{invalid, unsupported};
 use designllm_contracts::{DltResult, WebFile};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const MAP_ATTR: &str = "data-dlm-map";
 pub(crate) const VOID: [&str; 14] = [
@@ -397,22 +397,179 @@ pub(crate) struct Inlined {
     pub inlined: Vec<String>,
 }
 
+/// The attributes of `tag` as written, each after one space, without those named in `dropped`.
+fn kept_attrs(html: &str, tag: &Tag, dropped: &[&str]) -> String {
+    tag.attrs.iter().filter(|a| !dropped.contains(&a.name.as_str())).map(|a| format!(" {}", &html[a.nstart..a.end])).collect()
+}
+
+/// Whether the browser runs a script element of this tag as a classic script (no `type`, or a JavaScript type).
+fn is_classic_script(tag: &Tag) -> bool {
+    tag.attr("type").is_none_or(|a| {
+        let kind = a.value.trim().to_ascii_lowercase();
+        kind.is_empty() || matches!(kind.as_str(), "text/javascript" | "application/javascript" | "text/ecmascript" | "application/ecmascript")
+    })
+}
+
+/// Whether JavaScript text imports or re-exports a relative path (`from "./x.js"`, `import "../x.js"`, `import("./x.js")`).
+fn imports_relative_path(mut script: &str) -> bool {
+    if !script.contains("./") { return false; }
+    let mut keyword = "";
+    while !script.is_empty() {
+        script = script.trim_start();
+        if let Some(comment) = script.strip_prefix("//") {
+            script = comment.split_once(['\r','\n']).map_or("", |(_, tail)| tail);
+        } else if let Some(comment) = script.strip_prefix("/*") {
+            script = comment.split_once("*/").map_or("", |(_, tail)| tail);
+        } else if script.starts_with(['"', '\'', '\x60']) {
+            let quote = script.as_bytes()[0];
+            let value = &script[1..];
+            if matches!(keyword, "import" | "from" | "import(") && (value.starts_with("./") || value.starts_with("../")) {
+                return true;
+            }
+            let mut end = 1;
+            while end < script.len() && script.as_bytes()[end] != quote {
+                end += if script.as_bytes()[end] == b'\\' { 2 } else { 1 };
+            }
+            script = script.get(end+1..).unwrap_or("");
+            keyword = "";
+        } else if let Some(c) = script.chars().next() {
+            let tail = script.trim_start_matches(|c: char| c.is_alphanumeric() || matches!(c, '_' | '$'));
+            if tail.len() < script.len() {
+                keyword = if keyword == "." { "" } else { &script[..script.len()-tail.len()] };
+                script = tail;
+            } else {
+                keyword = match c {
+                    '(' if keyword == "import" => "import(",
+                    '.' => ".",
+                    _ => "",
+                };
+                script = &script[c.len_utf8()..];
+            }
+        }
+    }
+    false
+}
+
+fn inline_error(code: &str, reason: impl std::fmt::Display) -> designllm_contracts::DltError {
+    crate::common::fail(designllm_contracts::ErrorCode::UnsafeRoundtrip, code, format!("{reason}. Export ZIP to preserve the project."))
+}
+
+fn unbundled(paths: &mut BTreeSet<String>, base: &str, url: &str) {
+    let url = url.trim();
+    if !url.is_empty() && !url.starts_with('#') && !is_external(url) {
+        paths.insert(local_path(base, url).unwrap_or_else(|| url.to_string()));
+    }
+}
+
+// Resolve before moving a stylesheet to the entry page. Ignore comments and literal text.
+fn css_assets(paths: &mut BTreeSet<String>, base: &str, mut css: &str) {
+    while !css.is_empty() {
+        if let Some(comment) = css.strip_prefix("/*") {
+            css = comment.split_once("*/").map_or("", |(_, tail)| tail);
+            continue;
+        }
+        let url = css.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("url("));
+        let import = css.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("@import"));
+        if url || import {
+            css = css[if url {4} else {7}..].trim_start();
+        }
+        if css.starts_with(['\'','"']) {
+            let quote = css.as_bytes()[0];
+            let mut end = 1;
+            while end < css.len() && css.as_bytes()[end] != quote {
+                end += if css.as_bytes()[end] == b'\\' {2} else {1};
+            }
+            if end >= css.len() { break; }
+            if import || url { unbundled(paths, base, &css[1..end]); }
+            css = &css[end+1..];
+        } else if url {
+            let (value, tail) = css.split_once(')').unwrap_or((css, ""));
+            unbundled(paths, base, value);
+            css = tail;
+        } else if !import {
+            css = &css[css.chars().next().unwrap().len_utf8()..];
+        }
+    }
+}
+
+fn blocks_inline(policy: &str, kind: &str) -> bool {
+    let policy = policy.to_ascii_lowercase();
+    for name in [format!("{kind}-src-elem"), format!("{kind}-src"), "default-src".into()] {
+        for directive in policy.split(';') {
+            let mut tokens = directive.split_ascii_whitespace();
+            if tokens.next() == Some(&name) {
+                // Nonces and hashes can invalidate unsafe-inline. Never relax the policy.
+                return !tokens.clone().any(|s| s == "'unsafe-inline'")
+                    || tokens.any(|s| s.starts_with("'nonce-") || s.starts_with("'sha") || s == "'strict-dynamic'");
+            }
+        }
+    }
+    false
+}
+
 /// Replaces `<link rel=stylesheet href=local>` with `<style>` and `<script src=local></script>` with an inline script.
 /// Content containing a closing tag of the same kind is refused, because it would end the element early.
+///
+/// A script keeps its attributes (`type="module"`, `defer`, `nomodule`, `id`, ...) except those that only describe the fetched
+/// file, and a stylesheet keeps its `media`. The browser ignores `defer` on an inline classic script and would run it before the
+/// page below it exists, so a deferred classic script moves to the end of the body; deferred scripts keep their order. An inline
+/// module is deferred by the browser itself and stays in place, so it runs after every deferred classic script.
 pub(crate) fn inline_local(entry: &str, html: &str, files: &BTreeMap<String, WebFile>) -> DltResult<Inlined> {
     let tags = tokenize(html)?;
+    let end_of = |name: &str| tags.iter().rev().find(|t| t.closing && t.name == name).map(|t| t.start);
+    let body_end = end_of("body").or_else(|| end_of("html")).unwrap_or(html.len());
+    let mut deferred = String::new();
+    let mut paths = BTreeSet::new();
+    let mut module_seen = false;
+    let mut licensed = false;
+    let mut has_script = false;
+    let mut has_style = false;
     let mut replacements: Vec<(usize, usize, String, String)> = Vec::new();
     for (i, tag) in tags.iter().enumerate() {
         if tag.closing {
             continue;
+        }
+        if let Some(style) = tag.attr("style") {
+            css_assets(&mut paths, entry, &style.value);
+        }
+        let body = || tags.get(i + 1).map_or("", |close| &html[tag.end..close.start]);
+        if tag.name == "style" {
+            css_assets(&mut paths, entry, body());
+        }
+        if tag.name != "script" {
+            for attr in &tag.attrs {
+                if matches!(attr.name.as_str(), "src" | "poster")
+                    || (matches!(tag.name.as_str(), "image" | "use") && matches!(attr.name.as_str(), "href" | "xlink:href"))
+                    || (tag.name == "object" && attr.name == "data")
+                    || (tag.name == "link" && attr.name == "href" && tag.attr("rel").is_some_and(|r| r.value.eq_ignore_ascii_case("icon")))
+                {
+                    unbundled(&mut paths, entry, &attr.value);
+                } else if attr.name == "srcset" {
+                    // A data URL can contain commas. Only commas after the URL end a candidate.
+                    let mut candidates = attr.value.as_str();
+                    while !candidates.is_empty() {
+                        let value = candidates.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+                        let end = value.find(|c: char| c.is_ascii_whitespace()).unwrap_or(value.len());
+                        let url = &value[..end];
+                        unbundled(&mut paths, entry, url.trim_end_matches(','));
+                        candidates = if url.ends_with(',') { &value[end..] } else { value[end..].split_once(',').map_or("", |(_, rest)| rest) };
+                    }
+                }
+            }
         }
         if tag.name == "link" && tag.attr("rel").is_some_and(|a| a.value.eq_ignore_ascii_case("stylesheet")) {
             let Some(href) = tag.attr("href") else { continue };
             if is_external(&href.value) {
                 continue;
             }
-            let Some(path) = local_path(entry, &href.value) else { continue };
-            let Some(file) = files.get(&path) else { continue };
+            let Some(path) = local_path(entry, href.value.trim()) else {
+                unbundled(&mut paths, entry, &href.value);
+                continue;
+            };
+            let Some(file) = files.get(&path) else {
+                paths.insert(path);
+                continue;
+            };
             if file.content.to_ascii_lowercase().contains("</style") {
                 return Err(crate::common::fail(
                     designllm_contracts::ErrorCode::UnsafeRoundtrip,
@@ -420,14 +577,30 @@ pub(crate) fn inline_local(entry: &str, html: &str, files: &BTreeMap<String, Web
                     format!("{path} contains a closing style tag and cannot be inlined"),
                 ));
             }
-            replacements.push((tag.start, tag.end, format!("<style>\n{}</style>", file.content), path));
+            has_style = true;
+            css_assets(&mut paths, &path, &file.content);
+            let media = tag.attr("media").map(|a| format!(" {}", &html[a.nstart..a.end])).unwrap_or_default();
+            replacements.push((tag.start, tag.end, format!("<style{media}>\n{}</style>", file.content), path));
         } else if tag.name == "script" {
-            let Some(src) = tag.attr("src") else { continue };
+            let module = tag.attr("type").is_some_and(|a| a.value.trim().eq_ignore_ascii_case("module"));
+            module_seen |= module && tag.attr("async").is_none();
+            let Some(src) = tag.attr("src") else {
+                if (module || is_classic_script(tag)) && imports_relative_path(body()) {
+                    return Err(inline_error("WEB_INLINE_IMPORT", format!("Inline script in {entry} imports a relative path")));
+                }
+                continue;
+            };
             if is_external(&src.value) {
                 continue;
             }
-            let Some(path) = local_path(entry, &src.value) else { continue };
-            let Some(file) = files.get(&path) else { continue };
+            let Some(path) = local_path(entry, src.value.trim()) else {
+                unbundled(&mut paths, entry, &src.value);
+                continue;
+            };
+            let Some(file) = files.get(&path) else {
+                paths.insert(path);
+                continue;
+            };
             let close = tags
                 .get(i + 1)
                 .filter(|t| t.closing && t.name == "script")
@@ -439,17 +612,61 @@ pub(crate) fn inline_local(entry: &str, html: &str, files: &BTreeMap<String, Web
                     format!("{path} contains a closing script tag and cannot be inlined"),
                 ));
             }
-            replacements.push((tag.start, close.end, format!("<script>\n{}</script>", file.content), path));
+            has_script = true;
+            if (module || is_classic_script(tag)) && imports_relative_path(&file.content) {
+                return Err(inline_error("WEB_INLINE_IMPORT", format!("Script {path} imports a relative path")));
+            }
+            let attrs = kept_attrs(html, tag, &["src", "integrity", "crossorigin", "charset", "fetchpriority"]);
+            let notice = if !licensed && (file.content == super::ANIME_BUNDLE || path.rsplit('/').next() == Some("anime.umd.min.js")) {
+                licensed = true;
+                format!("/*\n{}\n*/\n", super::ANIME_LICENSE)
+            } else {
+                String::new()
+            };
+            let script = format!("<script{attrs}>\n{notice}{}</script>", file.content);
+            // `async` wins over `defer`: such a script never waited for the page.
+            let waits = tag.attr("defer").is_some() && tag.attr("async").is_none() && is_classic_script(tag);
+            if waits && module_seen && tag.attr("nomodule").is_none() {
+                return Err(inline_error("WEB_INLINE_ORDER", format!("Inlining deferred script {path} would run it before an earlier module")));
+            }
+            if waits && close.end <= body_end {
+                deferred.push_str(&script);
+                deferred.push('\n');
+                replacements.push((tag.start, close.end, String::new(), path));
+            } else {
+                replacements.push((tag.start, close.end, script, path));
+            }
+        }
+    }
+    if !paths.is_empty() {
+        return Err(inline_error("WEB_INLINE_ASSET", format!("Unbundled local files: {}", paths.into_iter().collect::<Vec<_>>().join(", "))));
+    }
+    for meta in tags.iter().filter(|t| t.name == "meta" && t.attr("http-equiv").is_some_and(|a| a.value.trim().eq_ignore_ascii_case("content-security-policy"))) {
+        let Some(content) = meta.attr("content") else { continue };
+        for (kind, changed) in [("script", has_script), ("style", has_style)] {
+            if changed && blocks_inline(&content.value, kind) {
+                return Err(inline_error("WEB_INLINE_CSP", format!("Page Content-Security-Policy may block inline {kind}")));
+            }
         }
     }
     let mut out = String::with_capacity(html.len());
     let mut cursor = 0usize;
     let mut inlined = Vec::new();
     for (start, end, text, path) in replacements {
+        if !deferred.is_empty() && start >= body_end {
+            out.push_str(&html[cursor..body_end]);
+            out.push_str(&std::mem::take(&mut deferred));
+            cursor = body_end;
+        }
         out.push_str(&html[cursor..start]);
         out.push_str(&text);
         cursor = end;
         inlined.push(path);
+    }
+    if !deferred.is_empty() {
+        out.push_str(&html[cursor..body_end]);
+        out.push_str(&deferred);
+        cursor = body_end;
     }
     out.push_str(&html[cursor..]);
     Ok(Inlined { html: out, inlined })
@@ -514,6 +731,86 @@ mod tests {
         assert!(out.html.contains("<style>\np{color:red}</style>"));
         assert!(out.html.contains("<script>\nconsole.log(1);</script>"));
         assert_eq!(out.inlined, vec!["style.css".to_string(), "app.js".to_string()]);
+    }
+
+    fn project(files: &[(&str, &str)]) -> BTreeMap<String, WebFile> {
+        files.iter().map(|(path, content)| (path.to_string(), WebFile { content: (*content).into(), sha256: String::new() })).collect()
+    }
+
+    #[test]
+    fn inlined_scripts_keep_module_defer_and_other_attributes_but_not_those_of_the_file() {
+        let files = project(&[("app.js", "export {};"), ("lib.js", "let a;"), ("print.css", "p{}")]);
+        let html = "<head><link rel=\"stylesheet\" media=\"print\" href=\"print.css\"></head><body>\
+            <script defer id='lib' data-x=\"a > b\" integrity=\"sha256-x\" src=lib.js></script>\
+            <script type=\"module\" src=\"./app.js\" crossorigin></script>\
+            <script nomodule src=\"lib.js\"></script></body>";
+        let out = inline_local("index.html", html, &files).unwrap();
+        assert!(out.html.contains("<script type=\"module\">\nexport {};</script>"), "{}", out.html);
+        assert!(out.html.contains("<script defer id='lib' data-x=\"a > b\">\nlet a;</script>"), "{}", out.html);
+        assert!(out.html.contains("<script nomodule>\nlet a;</script>"), "{}", out.html);
+        assert!(out.html.contains("<style media=\"print\">\np{}</style>"), "{}", out.html);
+        assert!(!out.html.contains("src=") && !out.html.contains("integrity") && !out.html.contains("crossorigin"), "{}", out.html);
+        assert_eq!(out.inlined, ["print.css", "lib.js", "app.js", "lib.js"]);
+    }
+
+    #[test]
+    fn deferred_classic_scripts_run_after_the_page_and_in_their_order() {
+        let files = project(&[("a.js", "a()"), ("b.js", "b()"), ("m.js", "m()"), ("now.js", "now()"), ("any.js", "any()")]);
+        let html = "<html><head><script defer src=\"a.js\"></script><script src=\"now.js\"></script><script defer type=\"text/javascript\" src=\"b.js\"></script>\
+            <script type=\"module\" defer src=\"m.js\"></script><script async defer src=\"any.js\"></script></head>\
+            <body><main id=\"m\"></main><script>inline()</script></body></html>";
+        let out = inline_local("index.html", html, &files).unwrap().html;
+        let at = |text: &str| out.find(text).unwrap_or_else(|| panic!("{text}: {out}"));
+        assert!(at("now()") < at("m()") && at("m()") < at("any()") && at("any()") < at("<main"), "the others stay in place: {out}");
+        assert!(at("inline()") < at("a()\n".trim_end()) && at("<main") < at("\na()") && at("\na()") < at("\nb()") && at("\nb()") < at("</body>"), "{out}");
+        assert_eq!(out.matches("<script").count(), 6, "{out}");
+
+        // Without a body end tag the script goes to the end; one that already stands after the body stays where it is.
+        let open = inline_local("index.html", "<script defer src=\"a.js\"></script><p>x</p>", &files).unwrap().html;
+        assert_eq!(open, "<p>x</p><script defer>\na()</script>\n");
+        let after = inline_local("index.html", "<script defer src=\"a.js\"></script><body><p>x</p></body><script defer src=\"b.js\"></script>", &files).unwrap().html;
+        assert_eq!(after, "<body><p>x</p><script defer>\na()</script>\n</body><script defer>\nb()</script>");
+    }
+
+    #[test]
+    fn an_inlined_module_with_a_relative_import_is_named() {
+        for (script, broken) in [
+            ("import { a } from './a.js';", true), ("import \"../a.js\"", true), ("export * from\"./a.js\"", true), ("await import( './a.js' )", true),
+            ("// import './absent.js'", false), ("/* import './absent.js' */", false),
+            (r#"const sample = "import './absent.js'";"#, false),
+            ("import /* chunk */ ('./real.js')", true),
+            ("const from = './a.js'; load(\"./a.js\");", false), ("reimport('./a.js')", false), ("import x from 'https://example.com/x.js'", false),
+        ] {
+            let files = project(&[("m.js", script)]);
+            let out = inline_local("index.html", "<body><script type=module src=m.js></script></body>", &files);
+            assert_eq!(out.is_err(), broken, "{script}");
+            if broken { assert_eq!(out.unwrap_err().diagnostics[0].code, "WEB_INLINE_IMPORT"); }
+        }
+    }
+
+    #[test]
+    fn standalone_refuses_unbundled_assets_mixed_order_and_incompatible_policies() {
+        let files = project(&[("css/main.css", "body{background:URL('../art/icon.svg')}"),
+            ("a.js", "a()"), ("m.js", "m()"), ("style.css", "/*url(ignore)*/p{background:url(data:image/svg+xml,foo)}")]);
+        let bad = |html: &str| {
+            let err = inline_local("index.html", html, &files).unwrap_err();
+            assert!(err.message.contains("ZIP") && err.diagnostics[0].blocking);
+            err
+        };
+        let err = bad("<img src='photo.svg?v=1'><link rel=stylesheet href=css/main.css><style>b{background:url(x.png)}</style>");
+        for path in ["art/icon.svg", "photo.svg", "x.png"] { assert!(err.message.contains(path), "{err:?}"); }
+        assert_eq!(bad("<script type=module src=m.js></script><script defer src=a.js></script>").diagnostics[0].code, "WEB_INLINE_ORDER");
+        let images = bad("<picture><source srcset='icons/1.svg 1x, icons/2.svg 2x'></picture>");
+        assert!(images.message.contains("icons/1.svg") && images.message.contains("icons/2.svg"));
+        assert_eq!(bad("<script>import('./b.js')</script>").diagnostics[0].code, "WEB_INLINE_IMPORT");
+        assert_eq!(bad("<script type=module>import './m.js'</script>").diagnostics[0].code, "WEB_INLINE_IMPORT");
+        for (policy, tag) in [("script-src 'self'", "<script defer src=a.js></script>"),
+            ("default-src 'self'", "<link rel=stylesheet href=style.css>")] {
+            assert_eq!(bad(&format!(r#"<meta http-equiv="Content-Security-Policy" content="{policy}">{tag}"#)).diagnostics[0].code, "WEB_INLINE_CSP");
+        }
+        let policy = r#"<meta http-equiv="Content-Security-Policy" content="script-src 'self'">"#;
+        let out = inline_local("index.html", &format!("{policy}<link rel=stylesheet href=style.css>"), &files).unwrap();
+        assert!(out.html.starts_with(policy));
     }
 
     #[test]

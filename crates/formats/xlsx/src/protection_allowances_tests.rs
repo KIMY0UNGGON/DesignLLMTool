@@ -27,8 +27,8 @@ fn protected_insertions_require_the_matching_permission_and_keep_existing_cells(
         let assets = TestAssets::default();
         let locked = fixture(kind, &assets, SheetAllowances::default());
         let allowed = fixture(kind, &assets, SheetAllowances { insert_rows: true, insert_columns: true, ..Default::default() });
-        assert!(refused(&allowed, &assets, vec![sheet_edit(OfficeEdit::InsertRows { row: 1, count: 100_001 })]));
-        for (edit, moved) in [(OfficeEdit::InsertRows { row: 1, count: 1 }, "A3"), (OfficeEdit::InsertColumns { column: 1, count: 1 }, "C2")] {
+        assert!(refused(&allowed, &assets, vec![sheet_edit(OfficeEdit::InsertRows { row: 1, count: 100_001, above: false })]));
+        for (edit, moved) in [(OfficeEdit::InsertRows { row: 1, count: 1, above: false }, "A3"), (OfficeEdit::InsertColumns { column: 1, count: 1 }, "C2")] {
             assert!(refused(&locked, &assets, vec![sheet_edit(edit.clone())]), "{kind:?} {edit:?}");
             let changed = apply_ops(&allowed, &assets, vec![sheet_edit(edit)]);
             let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
@@ -48,7 +48,7 @@ fn first_row_and_column_insertions_do_not_unlock_new_default_cells() {
     for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
         let assets = TestAssets::default();
         let book = fixture(kind, &assets, SheetAllowances { insert_rows: true, insert_columns: true, ..Default::default() });
-        let row = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::InsertRows { row: 0, count: 1 })]);
+        let row = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::InsertRows { row: 0, count: 1, above: false })]);
         assert!(refused(&row, &assets, vec![set_text("1!C1", "locked")]));
         assert!(!refused(&row, &assets, vec![set_text("1!A2", "unlocked")]));
         let col = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::InsertColumns { column: 0, count: 1 })]);
@@ -162,7 +162,7 @@ fn protected_pivots_allow_creation_and_layout_but_not_refresh_or_deletion() {
         let edited = apply_ops(&edited, &assets, vec![sheet_edit(OfficeEdit::PivotSetSource { name: "ProtectedPivot".into(), source: WorkbookPivotSource { sheet: 0, range: "A1:B4".into() } })]);
         assert!(refused(&edited, &assets, vec![sheet_edit(OfficeEdit::PivotRefresh { name: Some("ProtectedPivot".into()) })]));
         assert!(refused(&edited, &assets, vec![sheet_edit(OfficeEdit::PivotDelete { name: "ProtectedPivot".into() })]));
-        assert!(refused(&edited, &assets, vec![sheet_edit(OfficeEdit::InsertRows { row: 1, count: 1 })]), "pivot source ranges must not move");
+        assert!(refused(&edited, &assets, vec![sheet_edit(OfficeEdit::InsertRows { row: 1, count: 1, above: false })]), "pivot source ranges must not move");
         let saved = WorkbookEngine.encode_native(&edited, &ctx).unwrap();
         let asset = assets.put(&saved.bytes, &saved.mime).unwrap();
         let reopened = WorkbookEngine.open(&OpenInput { kind, title: "reopened".into(), asset }, &ctx).unwrap();
@@ -190,7 +190,7 @@ fn protected_range_metadata_prevents_unsafe_structural_shifts() {
         let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
         let asset = assets.put(&pkg.encode().unwrap(), mime(kind)).unwrap();
         let book = WorkbookEngine.open(&OpenInput { kind, title: "protected ranges".into(), asset }, &ctx).unwrap();
-        for edit in [OfficeEdit::InsertRows { row: 1, count: 1 }, OfficeEdit::InsertColumns { column: 1, count: 1 }] {
+        for edit in [OfficeEdit::InsertRows { row: 1, count: 1, above: false }, OfficeEdit::InsertColumns { column: 1, count: 1 }] {
             assert!(refused(&book, &assets, vec![sheet_edit(edit)]));
         }
         assert_eq!(package_of(&book, &assets).part(&part).unwrap(), pkg.part(&part).unwrap());

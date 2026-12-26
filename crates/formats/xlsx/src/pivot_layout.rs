@@ -228,6 +228,8 @@ struct Plan {
     subtotal: Vec<bool>,
     hidden: Vec<Vec<String>>,
     descending: Vec<bool>,
+    /// Whether the spec sorts the field (`sorts`); a sort overrides the order kept from an earlier table.
+    sorted: Vec<bool>,
 }
 
 fn field_index(source: &Source, name: &str) -> DltResult<usize> {
@@ -240,8 +242,8 @@ fn field_index(source: &Source, name: &str) -> DltResult<usize> {
 
 fn plan(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<Plan> {
     let invalid = |m: String| DltError::invalid(format!("XLSX: {m}"));
-    if spec.rows.is_empty() {
-        return Err(invalid("a pivot table needs at least one row field".into()));
+    if spec.rows.is_empty() && (spec.columns.is_empty() || spec.values.len() != 1) {
+        return Err(invalid("a pivot without row fields requires columns and one value field".into()));
     }
     if spec.values.is_empty() {
         return Err(invalid("a pivot table needs at least one value field".into()));
@@ -274,8 +276,11 @@ fn plan(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<Plan> {
         hidden[field_index(source, &filter.field)?] = filter.hidden.clone();
     }
     let mut descending = vec![false; source.fields.len()];
+    let mut sorted = vec![false; source.fields.len()];
     for sort in &spec.sorts {
-        descending[field_index(source, &sort.field)?] = sort.descending;
+        let f = field_index(source, &sort.field)?;
+        descending[f] = sort.descending;
+        sorted[f] = true;
     }
     Ok(Plan {
         layout: spec.layout,
@@ -288,6 +293,7 @@ fn plan(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<Plan> {
         subtotal,
         hidden,
         descending,
+        sorted,
     })
 }
 
@@ -306,11 +312,13 @@ pub(crate) fn aggregate(function: WorkbookPivotFunction, values: &[&Key]) -> Opt
     let numbers: Vec<f64> = values.iter().filter_map(|k| if let Key::Number(n) = k { Some(*n) } else { None }).collect();
     let present = values.iter().filter(|k| !matches!(k, Key::Blank)).count() as f64;
     let n = numbers.len() as f64;
-    let sum: f64 = numbers.iter().sum();
+    // Starts at +0.0: an empty f64 sum is -0.0, which would be written as "-0".
+    let sum: f64 = numbers.iter().fold(0.0, |acc, x| acc + x);
     let mean = if n > 0.0 { sum / n } else { 0.0 };
     let squares: f64 = numbers.iter().map(|x| (x - mean) * (x - mean)).sum();
     match function {
-        F::Sum => Some(sum),
+        // A record that holds only blank cells is shown blank; text or numbers give a sum (text adds 0).
+        F::Sum => (present > 0.0).then_some(sum),
         F::Count => Some(present),
         F::CountNums => Some(n),
         F::Average => (n > 0.0).then_some(mean),
@@ -324,8 +332,9 @@ pub(crate) fn aggregate(function: WorkbookPivotFunction, values: &[&Key]) -> Opt
     }
 }
 
-/// Distinct values of a field over the records, in item order (ascending, or descending when sorted so).
-fn ordered_items(records: &[&Vec<Key>], field: usize, descending: bool) -> Vec<Key> {
+/// Distinct values of a field over the records, in item order. Without a previous order the items are ascending (or descending
+/// when sorted so). With one, the items keep their earlier order and the new items follow in ascending order (bug 103).
+fn ordered_items(records: &[&Vec<Key>], field: usize, descending: bool, previous: Option<&[String]>) -> Vec<Key> {
     let mut items: Vec<Key> = Vec::new();
     for record in records {
         if !items.contains(&record[field]) {
@@ -333,8 +342,15 @@ fn ordered_items(records: &[&Vec<Key>], field: usize, descending: bool) -> Vec<K
         }
     }
     items.sort();
-    if descending {
-        items.reverse();
+    match previous {
+        Some(labels) if !labels.is_empty() => {
+            items.sort_by_key(|k| labels.iter().position(|l| *l == k.label()).unwrap_or(usize::MAX));
+        }
+        _ => {
+            if descending {
+                items.reverse();
+            }
+        }
     }
     items
 }
@@ -434,17 +450,27 @@ fn item_record(positions: &[usize], previous: &mut Option<Vec<usize>>, kind: Ite
 
 /// Computes the body of a pivot table from its source and spec. Errors name the bad field.
 pub(crate) fn compute(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<Layout> {
+    compute_keeping_order(source, spec, &[])
+}
+
+/// As `compute`, with the item labels of each source field in the order of the table being recomputed (`previous[field]`, empty when
+/// none). Items keep that order; a field the spec sorts ignores it.
+pub(crate) fn compute_keeping_order(source: &Source, spec: &WorkbookPivotSpec, previous: &[Vec<String>]) -> DltResult<Layout> {
     let plan = plan(source, spec)?;
     let all: Vec<&Vec<Key>> = source.records.iter().collect();
     let kept: Vec<&Vec<Key>> = all.iter().copied().filter(|r| passes(r, &plan)).collect();
     let mut items: Vec<Vec<Key>> = vec![Vec::new(); source.fields.len()];
     for &f in plan.rows.iter().chain(plan.cols.iter()).chain(plan.pages.iter().map(|(f, _)| f)) {
-        items[f] = ordered_items(&all, f, plan.descending[f]);
+        let order = previous.get(f).filter(|_| !plan.sorted[f]).map(|labels| labels.as_slice());
+        items[f] = ordered_items(&all, f, plan.descending[f], order);
     }
 
     let mut row_list = Vec::new();
-    row_entries(&kept, 0, &plan, &items, &mut Vec::new(), &mut row_list);
-    if plan.column_grand {
+    let has_rows = !plan.rows.is_empty();
+    if has_rows {
+        row_entries(&kept, 0, &plan, &items, &mut Vec::new(), &mut row_list);
+    }
+    if !has_rows || plan.column_grand {
         row_list.push(Entry { path: Vec::new(), kind: Kind::Grand, shows: true, value: 0 });
     }
     let mut col_list = Vec::new();
@@ -462,30 +488,32 @@ pub(crate) fn compute(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<La
         }
     }
 
+    if col_list.is_empty() {
+        return Err(DltError::invalid("XLSX: a pivot must have at least one visible value column"));
+    }
     let value_count = plan.values.len();
     let multi = value_count > 1;
     let compact = plan.layout == WorkbookPivotLayout::Compact;
-    let label_columns = if compact { 1 } else { plan.rows.len() };
-    let header_rows = if has_cols { 1 + plan.cols.len() + usize::from(multi) } else { 1 + usize::from(multi) };
+    let label_columns = if compact { 1 } else { plan.rows.len().max(1) };
+    let header_rows = if has_cols { 1 + plan.cols.len() + usize::from(multi) } else { 1 };
     let last_header = header_rows - 1;
     let width = label_columns + col_list.len();
     let mut body: Vec<Vec<Cell>> = vec![vec![Cell::blank(); width]; header_rows];
 
     // Header: the top row, the column items, the value captions row (several values), and the row captions.
     if has_cols {
-        body[0][0] = if value_count == 1 { Cell::text(plan.values[0].name.clone()) } else { Cell::blank() };
+        body[0][0] = if has_rows && value_count == 1 { Cell::text(plan.values[0].name.clone()) } else { Cell::blank() };
         let caption = if compact { COLUMN_HEADER.to_owned() } else { source.fields[plan.cols[0]].clone() };
         body[0][label_columns] = Cell::text(caption);
         if multi && !compact {
             body[0][label_columns + 1] = Cell::text(VALUES_CAPTION);
         }
     } else {
-        if multi { body[0][label_columns] = Cell::text(VALUES_CAPTION); }
         for (j, entry) in col_list.iter().enumerate() {
             body[last_header][label_columns + j] = Cell::text(plan.values[entry.value].name.clone());
         }
     }
-    if compact {
+    if compact && has_rows {
         body[last_header][0] = Cell::text(ROW_HEADER);
     } else {
         for (j, &f) in plan.rows.iter().enumerate() {
@@ -544,6 +572,7 @@ pub(crate) fn compute(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<La
         let mut cells: Vec<Cell> = vec![Cell::blank(); width];
         let depth = entry.path.len().saturating_sub(1);
         match entry.kind {
+            Kind::Grand if !has_rows => cells[0] = Cell::text(plan.values[0].name.clone()),
             Kind::Grand => cells[0] = Cell::text(GRAND_LABEL),
             Kind::Subtotal => cells[depth] = Cell::text(format!("{}{SUBTOTAL_SUFFIX}", entry.path[depth].label())),
             Kind::Node | Kind::Leaf => match plan.layout {
@@ -596,6 +625,7 @@ pub(crate) fn compute(source: &Source, spec: &WorkbookPivotSpec) -> DltResult<La
         }
         body.push(cells);
         let kind = match entry.kind {
+            Kind::Grand if !has_rows => ItemKind::Item,
             Kind::Grand => ItemKind::Grand,
             Kind::Subtotal => ItemKind::Subtotal,
             Kind::Node | Kind::Leaf => ItemKind::Item,

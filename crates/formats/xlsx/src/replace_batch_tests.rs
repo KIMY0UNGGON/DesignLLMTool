@@ -129,11 +129,11 @@ fn replace_reports_only_actual_cells() {
         assert_eq!(unchanged.diagnostics.iter().find(|d| d.code == "WORKBOOK_REPLACE_COUNT").unwrap().params["count"], 0);
         assert_eq!(serde_json::to_value(&unchanged.artifact).unwrap(), serde_json::to_value(&book).unwrap(), "no-op keeps the artifact unchanged");
         let changed = WorkbookEngine.prepare_change(&book, &[edit("old", "new")], &ctx).unwrap();
-        assert_eq!(changed.changed_ids, ["1!A1", "1!A2"]);
+        assert_eq!(changed.changed_ids, ["1!A1", "1!A2", "1!A3"]);
         let sheet = &sheets(&changed.artifact).unwrap()[0];
         assert_eq!(sheet.cells["A1"].display, "new");
         assert_eq!(sheet.cells["A2"].display, "new");
-        assert_eq!(sheet.cells["A3"].input, "=\"old\"");
+        assert_eq!(sheet.cells["A3"].input, "=\"new\"");
     }
 }
 
@@ -273,7 +273,7 @@ fn structured_shared_formula_inputs_follow_relative_references() {
       <row r="2"><c r="C2"><f t="shared" si="0"/></c></row>
     </sheetData></worksheet>"#;
     let doc = sheet::document(source).unwrap();
-    sheet::restore_formula_inputs(doc.root_element(), &mut view, 0, None).unwrap();
+    sheet::restore_formula_inputs(doc.root_element(), &mut view, 0, None, &[], &[]).unwrap();
     assert_eq!(view.cells["C1"].input, "=SUM(Table1[Sales])+A1");
     assert_eq!(view.cells["C2"].input, "=SUM(Table1[Sales])+A2");
 }

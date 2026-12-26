@@ -373,6 +373,10 @@ fn source(case: &Value) -> Vec<u8> {
     let measured: BTreeMap<String, String> = case["word"]["parts"].as_object().unwrap().iter().map(|(k, v)| (k.clone(), st(v).to_owned())).collect();
     let built: BTreeMap<String, String> = parts.iter().map(|(k, v)| (k.clone(), sha256(v))).collect();
     assert_eq!(built, measured, "{id}: the replay builds other parts than the oracle measured");
+    pack(parts)
+}
+
+fn pack(parts: BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     let mut package = Package::new();
     for (name, bytes) in parts {
         package.set_part(&name, bytes).unwrap();
@@ -659,6 +663,7 @@ struct Laid {
     lines: Vec<i64>,
     column: Vec<i64>,
     y: Vec<f64>,
+    continued: BTreeMap<i64, f64>,
     marks: Vec<BTreeSet<String>>,
 }
 
@@ -669,7 +674,7 @@ fn measure(document: &FlowDocument, scene: &RenderScene) -> Laid {
             paragraphs.push((marker, offset, p.id.clone()));
         }
     });
-    let mut laid = Laid { markers: Vec::new(), page: Vec::new(), lines: Vec::new(), column: Vec::new(), y: Vec::new(), marks: Vec::new() };
+    let mut laid = Laid { markers: Vec::new(), page: Vec::new(), lines: Vec::new(), column: Vec::new(), y: Vec::new(), continued: BTreeMap::new(), marks: Vec::new() };
     for (marker, offset, id) in paragraphs {
         let mut page = 0;
         let mut column = 0;
@@ -684,6 +689,14 @@ fn measure(document: &FlowDocument, scene: &RenderScene) -> Laid {
                     page = index as i64 + 1;
                     column = if region.bounds.x < rendered.size.width / 2 { 1 } else { 2 };
                     y = region.bounds.y as f64 / EMU_PER_PT as f64;
+                }
+            }
+        }
+        // A split cell's first line on a later page has no new marker. It starts the body below any repeated header.
+        if is_table_row(&marker) {
+            for &(index, _, top) in &lines {
+                if index as i64 + 1 > page {
+                    laid.continued.entry(index as i64 + 1).or_insert(top as f64 / EMU_PER_PT as f64);
                 }
             }
         }
@@ -760,7 +773,7 @@ fn is_table_row(marker: &str) -> bool {
 /// fragment (one table, or its part on one page: a new fragment starts at `R01C1` and at each page) are screen-snapped
 /// with [`screen_row_tops`]; every other paragraph keeps the product's top (a paragraph is not snapped). A marker the
 /// product did not place (NaN) is left as it is.
-pub(crate) fn word_line_tops(markers: &[String], pages: &[i64], product: &[f64], dpi: f64) -> Vec<f64> {
+fn word_line_tops(markers: &[String], pages: &[i64], product: &[f64], dpi: f64, continued: &BTreeMap<i64, f64>) -> Vec<f64> {
     let mut out = product.to_vec();
     let mut start = 0;
     while start < markers.len() {
@@ -777,7 +790,13 @@ pub(crate) fn word_line_tops(markers: &[String], pages: &[i64], product: &[f64],
         {
             end += 1;
         }
-        out[start..end].copy_from_slice(&screen_row_tops(&product[start..end], dpi, TABLE_BORDER_PT, TABLE_MARGIN_PT));
+        let mut rows = Vec::new();
+        if markers[start] != "R01C1" {
+            rows.extend(continued.get(&pages[start]));
+        }
+        let skip = rows.len();
+        rows.extend_from_slice(&product[start..end]);
+        out[start..end].copy_from_slice(&screen_row_tops(&rows, dpi, TABLE_BORDER_PT, TABLE_MARGIN_PT)[skip..]);
         start = end;
     }
     out
@@ -819,8 +838,8 @@ pub(crate) fn y_values(value: &Value, out: &mut Vec<f64>) {
 
 /// The first marker whose Word value differs from `info_y` of Word's line top (`word_line_tops`) of the product's line top,
 /// with a count, as `first_difference`.
-pub(crate) fn first_y_difference(markers: &[String], pages: &[i64], word: &[f64], product: &[f64], grid_pt: f64) -> Option<(String, String)> {
-    let reading = word_line_tops(markers, pages, product, 72.0 / grid_pt);
+pub(crate) fn first_y_difference(markers: &[String], pages: &[i64], word: &[f64], product: &[f64], grid_pt: f64, continued: &BTreeMap<i64, f64>) -> Option<(String, String)> {
+    let reading = word_line_tops(markers, pages, product, 72.0 / grid_pt, continued);
     let differs = |i: usize| (info_y(reading[i], grid_pt) - word[i]).abs() > 1e-6;
     let differing: Vec<usize> = (0..markers.len()).filter(|&i| differs(i)).collect();
     let &first = differing.first()?;
@@ -893,7 +912,7 @@ fn observe_layout(case: &Value, product: &Product, grid: f64, found: &mut BTreeM
             found.insert(format!("layout {id} column {m}"), v);
         }
     }
-    if let Some((m, v)) = first_y_difference(&markers, &laid.page, &floats(&word["y"]), &laid.y, grid) {
+    if let Some((m, v)) = first_y_difference(&markers, &laid.page, &floats(&word["y"]), &laid.y, grid, &laid.continued) {
         found.insert(format!("layout {id} y {m}"), v);
     }
     if let Some(path) = std::env::var_os("DLT_WORD_AXES_Y_OUT") {
@@ -1308,12 +1327,55 @@ fn table_cells_restart_per_fragment_and_paragraphs_keep_the_product_top() {
     let markers: Vec<String> = ["P001", "R01C1", "R02C1", "R01C1", "R02C1"].iter().map(|m| m.to_string()).collect();
     let pages = [1, 1, 1, 2, 2];
     let product = [72.0, 90.1, 104.5, 118.9, 140.0];
-    let reading = word_line_tops(&markers, &pages, &product, 144.0);
+    let reading = word_line_tops(&markers, &pages, &product, 144.0, &BTreeMap::new());
     assert_eq!(reading[0], 72.0);
     assert_eq!(reading[1..3], screen_row_tops(&product[1..3], 144.0, 0.5, 0.0)[..]);
     // A new page is a new fragment: its first row is the base, so it reads its own product top with no offset.
     assert_eq!(reading[3..], screen_row_tops(&product[3..], 144.0, 0.5, 0.0)[..]);
     assert!((reading[3] - product[3]).abs() < 1e-9);
+}
+
+#[test]
+fn repeated_header_and_continued_row_have_separate_screen_offsets() {
+    // Word 16 at 144 dpi, long_rows/split/header with 14, 18 and 22 paragraphs above the table.
+    let product = Product::new();
+    if !product.layout_fonts { return; }
+    for (lang, expected) in [("ko", [[592.5, 696.5], [717.0, 157.0], [157.0, 260.5]]),
+                             ("la", [[239.5, 87.0], [322.0, 156.5], [418.5, 253.0]])] {
+        let id = format!("table/{lang}/long_rows/split/header/10");
+        let mut case = CASES.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|c| c["id"] == id).unwrap();
+        for (before, wanted) in [14, 18, 22].into_iter().zip(expected) {
+            let blocks = &mut case["doc"]["sections"][0]["blocks"];
+            blocks[0]["range"][1] = json!(before);
+            blocks[2]["range"][0] = json!(before + 1);
+            let assets = Assets::default();
+            let artifact = product.open(&pack(build_parts(&case["doc"])), &assets).unwrap();
+            let laid = measure(document_of(&artifact).unwrap(), &product.layout(&artifact, &assets).unwrap());
+            let tops = word_line_tops(&laid.markers, &laid.page, &laid.y, 144.0, &laid.continued);
+            for (marker, y) in ["R03C1", "R04C1"].into_iter().zip(wanted) {
+                let i = laid.markers.iter().position(|m| m == marker).unwrap();
+                assert_eq!(info_y(tops[i], 0.5), y, "{lang}/{before} {marker}");
+            }
+        }
+    }
+}
+
+#[test]
+fn automatic_spacing_keeps_the_native_multiple_between_integer_percentages() {
+    let product = Product::new();
+    if !product.layout_fonts { return; }
+    for (font, expected) in [("Malgun Gothic", [640.5, 642.5, 645.0, 685.5, 688.0, 690.5]),
+                             ("Times New Roman", [450.0, 451.5, 453.0, 480.0, 481.5, 483.0])] {
+        for (units, y) in [239, 240, 241, 258, 259, 260].into_iter().zip(expected) {
+            let doc = json!({"font": [font, font], "size": 22, "spacing": [0, 0, units, "auto"],
+                "sections": [{"page": [11906, 16838], "margins": [1440, 1440, 1440, 1440, 708, 708],
+                    "blocks": [{"range": [1, 31, 1, "la"]}]}]});
+            let assets = Assets::default();
+            let artifact = product.open(&pack(build_parts(&doc)), &assets).unwrap();
+            let laid = measure(document_of(&artifact).unwrap(), &product.layout(&artifact, &assets).unwrap());
+            assert_eq!(info_y(laid.y[30], 0.5), y, "{font} {units}");
+        }
+    }
 }
 
 #[test]

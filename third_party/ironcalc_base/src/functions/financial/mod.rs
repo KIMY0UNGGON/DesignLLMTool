@@ -1,4 +1,4 @@
-use chrono::Datelike;
+use chrono::{Datelike, NaiveDate};
 
 use crate::{
     calc_result::CalcResult,
@@ -23,31 +23,13 @@ use financial_util::{compute_irr, compute_npv, compute_rate, compute_xirr, compu
 // https://github.com/apache/openoffice/blob/c014b5f2b55cff8d4b0c952d5c16d62ecde09ca1/main/scaddins/source/analysis/financial.cxx
 
 fn is_less_than_one_year(start_date: i64, end_date: i64) -> Result<bool, String> {
-    let end = from_excel_date(end_date)?;
     let start = from_excel_date(start_date)?;
-    if end_date - start_date < 365 {
-        return Ok(true);
-    }
-    let end_year = end.year();
-    let start_year = start.year();
-    if end_year == start_year {
-        return Ok(true);
-    }
-    if end_year != start_year + 1 {
-        return Ok(false);
-    }
-    let start_month = start.month();
-    let end_month = end.month();
-    if end_month < start_month {
-        return Ok(true);
-    }
-    if end_month > start_month {
-        return Ok(false);
-    }
-    // we are one year later same month
-    let start_day = start.day();
-    let end_day = end.day();
-    Ok(end_day <= start_day)
+    let end = from_excel_date(end_date)?;
+    // Excel carries the leap day into March when finding the anniversary.
+    let anniversary = start.with_year(start.year() + 1).or_else(|| {
+        NaiveDate::from_ymd_opt(start.year() + 1, 3, 1)
+    }).ok_or("Invalid anniversary")?;
+    Ok(end <= anniversary)
 }
 
 fn compute_payment(
@@ -363,11 +345,11 @@ impl<'a> Model<'a> {
         self.get_array_of_numbers_generic(
             arg,
             cell,
-            false,            // Do not accept a single number node
+            true,             // Length is checked against the other vector
             || Ok(Some(0.0)), // Treat empty cells as zero
             || {
                 Err(CalcResult::new_error(
-                    Error::VALUE,
+                    Error::NUM,
                     *cell,
                     "Expected number".to_string(),
                 ))
@@ -492,7 +474,7 @@ impl<'a> Model<'a> {
     // RATE(nper, pmt, pv, [fv], [type], [guess])
     pub(crate) fn fn_rate(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let arg_count = args.len();
-        if !(3..=5).contains(&arg_count) {
+        if !(3..=6).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
         let nper = match self.get_number(&args[0], cell) {
@@ -880,9 +862,12 @@ impl<'a> Model<'a> {
         if arg_count > 2 || arg_count == 0 {
             return CalcResult::new_args_number_error(cell);
         }
+        if matches!(args[0], Node::StringKind(_)) {
+            return CalcResult::new_error(Error::VALUE, cell, "Expected cash flows".to_string());
+        }
         let values = match self.get_array_of_numbers(&args[0], &cell) {
             Ok(s) => s,
-            Err(error) => return error,
+            Err(_) => return CalcResult::new_error(Error::VALUE, cell, "Invalid cash flows".to_string()),
         };
         let guess = if arg_count == 2 {
             match self.get_number(&args[1], cell) {
@@ -905,10 +890,10 @@ impl<'a> Model<'a> {
     // XNPV(rate, values, dates)
     pub(crate) fn fn_xnpv(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         let arg_count = args.len();
-        if !(2..=3).contains(&arg_count) {
+        if arg_count != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let rate = match self.get_number(&args[0], cell) {
+        let rate = match self.get_number_no_bools(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
@@ -916,7 +901,7 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let dates = match self.get_array_of_numbers_xpnv(&args[2], &cell, Error::VALUE) {
+        let dates = match self.get_array_of_numbers_xpnv(&args[2], &cell, Error::NUM) {
             Ok(s) => s,
             Err(error) => return error,
         };
@@ -980,8 +965,8 @@ impl<'a> Model<'a> {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let guess = if arg_count == 3 {
-            match self.get_number(&args[2], cell) {
+        let guess = if arg_count == 3 && !matches!(args[2], Node::EmptyArgKind) {
+            match self.get_number_no_bools(&args[2], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -1002,23 +987,12 @@ impl<'a> Model<'a> {
         if values_count == 0 {
             return CalcResult::new_error(Error::NUM, cell, "Not enough values".to_string());
         }
-        let first_date = dates[0];
         for date in &dates {
-            if *date < MINIMUM_DATE_SERIAL_NUMBER as f64
-                || *date > MAXIMUM_DATE_SERIAL_NUMBER as f64
-            {
+            if *date < 0.0 || *date > MAXIMUM_DATE_SERIAL_NUMBER as f64 {
                 return CalcResult::new_error(
                     Error::NUM,
                     cell,
                     "Invalid number for date".to_string(),
-                );
-            }
-            // If any number in dates precedes the starting date, XIRR returns the #NUM! error value.
-            if date < &first_date {
-                return CalcResult::new_error(
-                    Error::NUM,
-                    cell,
-                    "Date precedes the starting date".to_string(),
                 );
             }
         }
@@ -1044,6 +1018,9 @@ impl<'a> Model<'a> {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
+        if matches!(args[0], Node::StringKind(_)) {
+            return CalcResult::new_error(Error::VALUE, cell, "Expected cash flows".to_string());
+        }
         let values = match self.get_array_of_numbers(&args[0], &cell) {
             Ok(s) => s,
             Err(error) => return error,
@@ -1056,6 +1033,9 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
+        if reinvest_rate == -1.0 {
+            return CalcResult::new_error(Error::DIV, cell, "Division by zero".to_string());
+        }
         let mut positive_values = Vec::new();
         let mut negative_values = Vec::new();
         let mut last_negative_index = -1;
@@ -1250,7 +1230,7 @@ impl<'a> Model<'a> {
             Ok(f) => f,
             Err(s) => return s,
         };
-        if life == 0.0 {
+        if life <= 0.0 || salvage < 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "Division by 0".to_string());
         }
         if per > life || per <= 0.0 {
@@ -1384,22 +1364,25 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         let discount = match self.get_number_no_bools(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let less_than_one_year = match is_less_than_one_year(settlement as i64, maturity as i64) {
+        let less_than_one_year = match is_less_than_one_year(
+            settlement as i64 + self.financial_date_offset(),
+            maturity as i64 + self.financial_date_offset(),
+        ) {
             Ok(f) => f,
             Err(_) => return CalcResult::new_error(Error::NUM, cell, "Invalid date".to_string()),
         };
-        if settlement > maturity {
+        if settlement >= maturity {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -1418,6 +1401,9 @@ impl<'a> Model<'a> {
         }
         // days to maturity
         let d_m = maturity - settlement;
+        if discount * d_m >= 360.0 {
+            return CalcResult::new_error(Error::NUM, cell, "discount too large".to_string());
+        }
         let result = if d_m < 183.0 {
             365.0 * discount / (360.0 - discount * d_m)
         } else {
@@ -1449,22 +1435,25 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         let discount = match self.get_number_no_bools(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let less_than_one_year = match is_less_than_one_year(settlement as i64, maturity as i64) {
+        let less_than_one_year = match is_less_than_one_year(
+            settlement as i64 + self.financial_date_offset(),
+            maturity as i64 + self.financial_date_offset(),
+        ) {
             Ok(f) => f,
             Err(_) => return CalcResult::new_error(Error::NUM, cell, "Invalid date".to_string()),
         };
-        if settlement > maturity {
+        if settlement >= maturity {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -1500,22 +1489,25 @@ impl<'a> Model<'a> {
             return CalcResult::new_args_number_error(cell);
         }
         let settlement = match self.get_number_no_bools(&args[0], cell) {
-            Ok(f) => f,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         let maturity = match self.get_number_no_bools(&args[1], cell) {
-            Ok(f) => f,
+            Ok(f) => f.trunc(),
             Err(s) => return s,
         };
         let pr = match self.get_number_no_bools(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let less_than_one_year = match is_less_than_one_year(settlement as i64, maturity as i64) {
+        let less_than_one_year = match is_less_than_one_year(
+            settlement as i64 + self.financial_date_offset(),
+            maturity as i64 + self.financial_date_offset(),
+        ) {
             Ok(f) => f,
             Err(_) => return CalcResult::new_error(Error::NUM, cell, "Invalid date".to_string()),
         };
-        if settlement > maturity {
+        if settlement >= maturity {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -1756,7 +1748,7 @@ impl<'a> Model<'a> {
         };
         // The rate at which the balance declines.
         let factor = if arg_count > 4 {
-            match self.get_number_no_bools(&args[4], cell) {
+            match self.get_number(&args[4], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -1794,7 +1786,7 @@ impl<'a> Model<'a> {
             Err(s) => return s,
         };
         let month = if arg_count > 4 {
-            match self.get_number_no_bools(&args[4], cell) {
+            match self.get_number(&args[4], cell) {
                 Ok(f) => f.trunc(),
                 Err(s) => return s,
             }
@@ -1823,20 +1815,20 @@ impl<'a> Model<'a> {
         if !(3..=5).contains(&arg_count) {
             return CalcResult::new_args_number_error(cell);
         }
-        let issue_serial = match self.get_number(&args[0], cell) {
+        let issue_serial = match self.get_number_no_bools(&args[0], cell) {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let settlement_serial = match self.get_number(&args[1], cell) {
+        let settlement_serial = match self.get_number_no_bools(&args[1], cell) {
             Ok(c) => c.floor() as i64,
             Err(s) => return s,
         };
-        let rate = match self.get_number(&args[2], cell) {
+        let rate = match self.get_number_no_bools(&args[2], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
         let par = if arg_count > 3 {
-            match self.get_number(&args[3], cell) {
+            match self.get_number_no_bools(&args[3], cell) {
                 Ok(f) => f,
                 Err(s) => return s,
             }
@@ -1849,7 +1841,7 @@ impl<'a> Model<'a> {
         if par <= 0.0 {
             return CalcResult::new_error(Error::NUM, cell, "par must be > 0".to_string());
         }
-        if issue_serial >= settlement_serial {
+        if issue_serial > settlement_serial {
             return CalcResult::new_error(
                 Error::NUM,
                 cell,
@@ -1990,13 +1982,26 @@ impl<'a> Model<'a> {
         if args.len() != 2 {
             return CalcResult::new_args_number_error(cell);
         }
-        let principal = match self.get_number(&args[0], cell) {
+        let principal = match self.get_number_no_bools(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let schedule = match self.get_array_of_numbers(&args[1], &cell) {
-            Ok(s) => s,
-            Err(e) => return e,
+        let schedule_arg = self.evaluate_node_in_context(&args[1], cell);
+        let schedule = match schedule_arg {
+            CalcResult::String(_) => match self.cast_to_number(schedule_arg, cell) {
+                Ok(value) => vec![value],
+                Err(error) => return error,
+            },
+            _ => match self.get_array_of_numbers_generic(
+                &args[1],
+                &cell,
+                true,
+                || Ok(None),
+                || Err(CalcResult::new_error(Error::VALUE, cell, "Expected rate".to_string())),
+            ) {
+                Ok(values) => values,
+                Err(error) => return error,
+            },
         };
         let mut result = principal;
         for rate in schedule {
@@ -2141,7 +2146,7 @@ impl<'a> Model<'a> {
         };
         let basis = if arg_count == 6 {
             match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f,
+                Ok(f) => f.trunc(),
                 Err(s) => return s,
             }
         } else {
@@ -2316,7 +2321,7 @@ impl<'a> Model<'a> {
         };
         let basis = if arg_count == 6 {
             match self.get_number_no_bools(&args[5], cell) {
-                Ok(f) => f,
+                Ok(f) => f.trunc(),
                 Err(s) => return s,
             }
         } else {

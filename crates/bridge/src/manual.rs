@@ -53,7 +53,7 @@ pub const OPERATION_INTENTS: &[(&str, &[&str])] = &[
     (
         "content",
         &[
-            "replace_text", "update_fields", "set_story_text", "insert_section_break", "insert_footnote", "insert_endnote", "insert_bookmark", "insert_cross_reference", "insert_caption", "insert_text_box", "set_watermark", "insert_shape", "set_endnote_position", "set_page_borders", "set_page_color", "set_track_changes", "insert_comment", "remove_comment", "insert_table_of_contents", "insert_hyperlink", "resolve_all_revisions", "set_text", "add_node", "remove_node", "insert_flow_block", "split_paragraph", "merge_paragraphs", "copy_text", "insert_page", "remove_page", "duplicate_page",
+            "replace_text", "update_fields", "set_story_text", "insert_section_break", "insert_footnote", "insert_endnote", "insert_bookmark", "insert_cross_reference", "insert_caption", "insert_text_box", "set_watermark", "insert_shape", "set_endnote_position", "set_page_borders", "set_page_color", "set_track_changes", "insert_comment", "remove_comment", "reply_comment", "set_comment_done", "insert_table_of_contents", "insert_hyperlink", "resolve_all_revisions", "resolve_revision", "set_text", "add_node", "remove_node", "insert_flow_block", "split_paragraph", "merge_paragraphs", "copy_text", "insert_page", "remove_page", "duplicate_page",
             "reorder_pages", "set_page_notes", "connect_diagram", "add_diagram_node", "add_panel", "remove_panel",
             "reorder_panels", "set_caption", "put_evidence", "set_axis_label", "set_panel_label", "update_figure_link",
             "set_interaction", "set_interactions", "set_canvas_table_structure", "replace_web_source", "mapped_web_edit", "move_node", "set_z_order", "set_node_info", "set_node_list", "set_node_path", "rename_page",
@@ -201,7 +201,7 @@ const PRESETS: Page = Page {
     steps: &[
         "artifact_create takes size as EMU: { width, height }. 1 px = 9525 EMU, 1 mm = 36000 EMU, 1 in = 914400 EMU, 1 pt = 12700 EMU.",
         "Preset ids, natural sizes and EMU sizes are in the designllm://presets resource (JSON). Preset ids:",
-        "Call templates.list for template ids available in this build. Use a returned id with artifact_create; omit template when the list is empty.",
+        "Call templates_list for template ids available in this build. Use a returned id with artifact_create; omit template when the list is empty.",
     ],
     examples: &[("artifact_create", r##"{"request_id":"<new UUID>","actor":"agent","kind":"canvas","title":"Screen","size":{"width":3714750,"height":8039100}}"##)],
 };
@@ -265,13 +265,13 @@ const TEMPLATES: Page = Page {
     title: "Templates",
     description: "The templates engines create artifacts from. List them, preview one without creating an artifact, then create from it.",
     task: false,
-    tools: &["templates_list", "templates_preview", "artifact_create"],
+    tools: &["templates_list", "templates_preview", "artifact_create", "web_materialize"],
     steps: &[
         "templates_list lists the templates of the registered engines: id, kind, title, preset (the frame preset of the first page, when there is one) and size (the size to create the template with, when the engine gives one).",
-        "templates_preview renders page 0 of one template as a PNG without creating an artifact. The PNG comes back as image content, and the answer has the asset hash and the page size. Pass kind only when two engines use the same template id.",
+        "Check preview_available first. For WebCode, use artifact_create then web_materialize to inspect the entry page. When available, templates_preview renders page 0 as a PNG without creating an artifact. The PNG comes back as image content, and the answer has the asset hash and the page size. Pass kind only when two engines use the same template id.",
         "A preview is cached per template and dpi, so the same template and dpi give the same asset.",
         "artifact_create with template set to the id creates the artifact from that template. Pass size as the template's size when templates_list shows one.",
-        "A template draws the same page every time it is created.",
+        "Use the returned preset and size to reproduce the preview.",
     ],
     examples: &[
         ("templates_list", "{}"),
@@ -423,7 +423,7 @@ const SLIDES: Page = Page {
         "For an imported PPTX, artifact_inspect with office_objects=true identifies original tables and chart fields. Use edit_office_object on the returned object_id; its fields come from operation_schema(ops=[\"edit_office_object\"]). Table actions table_text (row, column, text), merge (row, column, row_span, column_span) and split (row, column) use content intent. Chart action chart_value takes the returned series, field, index and a replacement value with data intent. Indices are zero-based. Save as PPTX to keep native objects.",
         "artifact_create with kind slides and size slide_16_9: 12192000 x 6858000 EMU (960 x 540 pt).",
         "artifact_inspect the artifact to get its page ids and revision.",
-        "Slide node kinds are text, rectangle, ellipse, line, path and image; groups and tables are refused. Slide styles take font_family, font_size, color, fill, stroke, stroke_width, bold, italic and align, plus stroke_start and stroke_end on lines and one shadow on a rectangle or ellipse. vertical_align, line_height_milli, letter_spacing, font_weight, stroke_dash, underline, corner_radius, opacity_milli and gradient are refused with UNSUPPORTED_OPERATION, so text sits at the top of its box: place each text box where its first line belongs. A new text, rectangle or ellipse node without a style gets a white fill and a 1 pt blue-grey outline, so give every text box fill \"none\", stroke \"none\" and stroke_width 0, and give every shape its fill and stroke explicitly. Colours are #RRGGBB or \"none\".",
+        "Slide node kinds are text, rectangle, ellipse, line, path and image; groups and tables are refused. Slide styles take font_family, font_size, color, fill, stroke, stroke_width, bold, italic and align, plus stroke_start and stroke_end on lines and one shadow on a rectangle or ellipse. On creation or set_style, text, rectangle and ellipse nodes accept vertical_align (top, middle or bottom) and underline. The default anchor is top. Omit line_height_milli, letter_spacing, font_weight, corner_radius, opacity_milli and gradient. A new text, rectangle or ellipse node without a style gets a white fill and a 1 pt blue-grey outline, so give every text box fill \"none\", stroke \"none\" and stroke_width 0, and give every shape its fill and stroke explicitly. Colours are #RRGGBB or \"none\".",
         "A data chart comes from a Figure artifact (paper-figure page): after the user approves its visual review, figure_render_link with representation png returns an asset; add it to the slide as an image node whose asset is that result's asset. A simple bar or line chart with a handful of values may instead be drawn with rectangles, lines and text on the slide.",
         "Add pages with insert_page (content). Copy a page with duplicate_page (content): give the page id and the index of the copy. The copy keeps the shapes, pictures and speaker notes of the original; its page id is <page_id>-copy and its node ids are <node_id>-copy, numbered when taken. Reorder with reorder_pages and remove with remove_page (content). Set speaker notes with set_page_notes (content).",
         "Add text and shapes to a page with add_node and set_text (content).",
@@ -478,7 +478,13 @@ const SLIDES_PLANNING: Page = Page {
 const SLIDES_GRID: &str = "Grid (16:9, 960 x 540 pt; 1 pt = 12700 EMU). Side margins 48 pt, so the content width is 864 pt: 12 columns of 50 pt with 24 pt gutters. Column n (1 to 12) starts at x = 48 + 74 x (n - 1); a span of k columns is 74 x k - 24 pt wide (2 = 124, 3 = 198, 4 = 272, 5 = 346, 6 = 420, 7 = 494, 8 = 568, 9 = 642, 10 = 716, 12 = 864). Bands: title box y 40, height 72 (two lines at 28 pt); body y 136 to 476 (height 340); source line y 488, height 20. Keep 32 pt or more below the lowest text. Align every box to these columns and bands; equal roles get equal sizes and gaps.";
 
 /// The slide type scale.
-const SLIDES_TYPE: &str = "Type scale (pt): cover title 44 to 48; section title 40; statement 36; action title 28 (24 for a reading-first deck); column heading or lead point 20 bold; body 20 for a talk, 16 to 18 for a reading-first deck, never under 16 for body; caption and axis labels 14; source line 12, the minimum for any text. Big numbers 54 to 60. Use at most four sizes on one slide and the same sizes for the same roles on every slide. Text styles: bold only for titles, headings and the one value the slide is about; italic only for symbols, species and titles of works. Size each text box so its longest line fits with no clipping (about 0.55 x the font size per Latin character and 1 x the font size per Korean character, 1.2 x the font size per line).";
+const READ_TYPE: &str = "Reading-first deck: action title 24 pt, body 16 to 18 pt.";
+const TALK_TYPE: &str = "Speaker-led deck: action title 28 pt, body 20 pt.";
+fn slides_type(mode: DesignMode) -> &'static str {
+    if mode == DesignMode::Read { READ_TYPE } else { TALK_TYPE }
+}
+
+const SLIDES_TYPE: &str = "Type scale (pt): cover title 44 to 48; section title 40; statement 36; column heading or lead point 20 bold; never under 16 for body; caption and axis labels 14; source line 12, the minimum for any text. Big numbers 54 to 60. Use at most four sizes on one slide and the same sizes for the same roles on every slide. Text styles: bold only for titles, headings and the one value the slide is about; italic only for symbols, species and titles of works. Size each text box so its longest line fits with no clipping (about 0.55 x the font size per Latin character and 1 x the font size per Korean character, 1.2 x the font size per line).";
 
 const SLIDES_LAYOUTS: Page = Page {
     slug: "slides-layouts",
@@ -489,6 +495,8 @@ const SLIDES_LAYOUTS: Page = Page {
     steps: &[
         SLIDES_GRID,
         SLIDES_TYPE,
+        READ_TYPE,
+        TALK_TYPE,
         "Layout lock: build every slide from one layout below and name its id in the outline. Do not invent a layout; when none fits the content, change the content's form (split it, turn a list into a comparison) or tell the user. Coordinates are x, y, width, height in pt; multiply by 12700 for EMU. Titles start at x 48, left-aligned, in the title band, except where a layout says otherwise.",
         "L01 Cover: the deck's claim or question as the title at (48, 196, 716, 120), 44 to 48 pt, left-aligned; presenter, affiliation or team at (48, 332, 716, 28), 18 pt; date and venue at (48, 476, 716, 24), 14 pt secondary colour. No logos you were not given, no big 01.",
         "L02 Section divider: section title at (48, 210, 716, 56), 40 pt; one sentence saying what this part shows at (48, 278, 642, 60), 20 pt. No bullets. A divider is the place for a dark or accent ground in the styles that use one.",
@@ -769,10 +777,11 @@ const DOCUMENT_EDIT: Page = Page {
         "Mode: Read. Prioritize clear heading hierarchy (>= 1.25x per level), comfortable line lengths, generous margins, and calm neutral typography over decorative styling.",
         "changes_apply lists insert_flow_block, set_named_style, set_paragraph_format, set_table_dimensions, set_page_setup and edit_office_object by name only: call operation_schema(ops=[...]) for the fields of those you send first.",
         "To merge native HWP table cells, artifact_inspect with office_objects=true lists table IDs and zero-based cell coordinates. Use edit_office_object with object_id and edit {action: merge, row, column, row_span, column_span}, or {action: split, row, column} on a merged anchor. Both take content intent. Read the table after a topology change.",
+        "In a DOCX table (object_id is the table's node id), edit_office_object {action: insert_rows, row, count} puts rows before row `row` as copies of the row above them (Word's Insert Below on that row); above: true copies row `row` itself (Word's Insert Above). {action: delete_rows, row, count} deletes rows. {action: insert_columns, column, count} puts columns before column `column` as copies of the column there (after the last column: of the last), and {action: delete_columns, column, count} deletes every cell over these grid columns. {action: split, row, column, into: {rows, columns}} cuts one cell that is not merged into rows and columns and shares its paragraphs among the columns. Each goes alone in its change set. With Track Changes on, a change Word itself does not track (deleted columns, a deleted row with vertically merged cells, a split) is applied at once.",
         "For a new document, create the requested native kind with artifact_create if the workspace does not already provide a blank target. For an existing file, artifact_open copies it into the workspace and infers docx, hwpx or hwp from its extension.",
         DOCUMENT_LAYOUT,
         "artifact_inspect to read the paragraphs and tables with their node ids and the revision.",
-        "flow_styles lists the named styles of a DOCX document (read only); other engines refuse it with UNSUPPORTED_OPERATION. For HWPX, artifact_inspect's body carries the named styles.",
+        "flow_styles lists the named styles of a DOCX document (read only); HWP and HWPX list their paragraph styles; other engines refuse it with UNSUPPORTED_OPERATION. For HWPX, artifact_inspect's body carries the named styles.",
         "Edit with changes: replace_text (content), insert_flow_block (content), set_paragraph_format and set_text_style_range (design), set_table_dimensions (design), set_page_setup (design).",
         "changes_apply. allowed_intents must cover content and design.",
         "A native save is refused with UNSAFE_ROUNDTRIP when the result would lose content the format cannot keep. Nothing is written then.",
@@ -793,7 +802,7 @@ const DOCUMENT_EDIT: Page = Page {
 };
 
 /// Print-size rules shared by the two paper pages.
-const FIGURE_PRINT: &str = "Size the figure for print rather than a screen, and draw it at 1:1 scale. Make single-column figures 84 to 89 mm wide (IEEE 88.9 mm, Nature 89 mm, ACL 77 mm) and double-column figures 175 to 183 mm wide, with height determined by the content. Use 7 to 9 pt for labels and 8 to 10 pt for block or panel names, never go under 6 pt, and use at most three text sizes and one sans-serif font family. If the user names a venue, follow its rules instead (Nature 5 to 7 pt figure text, IEEE about 9 to 10 pt). Set line weights to 0.5 to 1 pt. Unit conversions: 1 mm = 36000 EMU, 1 pt = 12700 EMU.";
+const FIGURE_PRINT: &str = "Draw at 1:1 print size. Canvas examples suggest 84 mm or 174 mm. Figure profiles single_column and double_column use 85 x 65 mm and 175 x 120 mm. An unsized Figure is 170 mm wide. Pass size explicitly for a required width. Make single-column figures 84 to 89 mm wide (IEEE 88.9 mm, Nature 89 mm, ACL 77 mm) and double-column figures 174 to 183 mm wide, with height determined by the content. Use 7 to 9 pt for labels and 8 to 10 pt for block or panel names, never go under 6 pt, and use at most three text sizes and one sans-serif font family. If the user names a venue, follow its rules instead (Nature 5 to 7 pt figure text, IEEE about 9 to 10 pt). Set line weights to 0.5 to 1 pt. Unit conversions: 1 mm = 36000 EMU, 1 pt = 12700 EMU.";
 
 /// What a good paper figure leaves out. Shared by the two paper pages.
 const FIGURE_NO_EXTRA_TEXT: &str = "Make a paper figure understandable from its layout without auxiliary text. Do not put a title, subtitle, section headers, a source line, or explanatory sentences inside the figure; the caption below the figure in the paper provides the title and explanation. Never write labels such as Overall flow, Inside X, Step 1, Input/Output headers, or Legend when position, grouping, and arrows already show that meaning.";
@@ -812,7 +821,7 @@ const PAPER_DIAGRAM: Page = Page {
     steps: &[
         "Draw an architecture or pipeline figure on a Canvas artifact; Canvas provides vector paths (trapezoids, cylinders, circled operators), Line arrows with arrowheads and dashes, and groups. A Figure artifact draws only rectangles, ellipses and math formulas, with straight connectors, in its diagrams, so use it for data plots (paper-figure page).",
         FIGURE_PRINT,
-        "Plan before drawing, and state the plan in your progress text: list the blocks, the data passed between them, and one reading direction. Use bottom-to-top (the Transformer) for a layer stack, and left-to-right for a pipeline. Place inputs at the start edge and outputs at the far edge along one main axis; use side branches only for skip connections, conditioning, or losses.",
+        "Plan before drawing, and state the plan in your progress text: pick the closest structure with design_guide topic paper-archetypes (subject = the method in a few words), then list the blocks, the data passed between them, and one reading direction. Use bottom-to-top (the Transformer) for a layer stack, and left-to-right for a pipeline. Place inputs at the start edge and outputs at the far edge along one main axis; use side branches only for skip connections, conditioning, or losses.",
         FIGURE_NO_EXTRA_TEXT,
         "Align blocks on a grid: give blocks of the same role identical width and height, keep gaps equal (8 to 16 px between blocks, 24 to 32 px between groups), place centres on the flow axis, and align parallel branches edge to edge. Make a one-line block about 1.8 times its font size tall, and add about 1.1 times the font size for each extra line. Leave at least 12 px of margin around the drawing. Do not add a page background panel or a card behind the whole figure, and nest containers at most two levels deep.",
         "Label every block with its name only, in 1 to 3 words (Multi-Head Attention, Add & Norm, Feed Forward, Patch Embedding, Encoder). Do not place sentences, parameter lists, or model sizes inside or under blocks; put those in the caption or paper text. Format math symbols (x, z, Q, K, V, h_t) in italic. Size each block's text box so its longest label fits on one line with at least 4 px padding on every side.",
@@ -894,7 +903,7 @@ const GLOSSARY: Page = Page {
         "Slop or generic look (슬롭, 뻔한 AI 디자인): default patterns that generated designs fall back on. The patterns are card grids with soft drop shadows, a dark navy hero panel, purple or indigo gradients, glass or blur effects, emoji used as icons, pill badges, accent bars on box edges, eyebrows, all text centred, stock colours, filler adjectives, and a big title inside a figure. Do not use any of these patterns unless the user explicitly asks for them.",
         "Paper figure (논문 피규어): a figure placed in a paper with a caption below it. Follow the paper-diagram rules for architecture, pipeline, and method-overview figures. Follow the paper-figure rules for data plots.",
         "Caption (캡션): the text placed under a figure in a paper. Because the caption carries the figure's title and explanation, do not put a title or explanation inside the figure artifact itself.",
-        "Print size, single and double column (인쇄 크기, 단): the figure's width when printed: 84 mm (3.3 in) for single column and 175 mm (6.9 in) for double column. Measure text sizes at this printed width: set labels to 7 to 9 pt, and use no text smaller than 6 pt.",
+        "Print size, single and double column (인쇄 크기, 단): Canvas examples use 84 mm and 174 mm. Figure profiles use 85 mm and 175 mm. Set size explicitly for other widths. Measure text sizes at this printed width: set labels to 7 to 9 pt, and use no text smaller than 6 pt.",
         "Block (블록): one shape representing one module, layer, or operation. Label each block with its name only.",
         "Typed shape (도형 종류): a shape whose outline indicates its component type: trapezoid for encoder or decoder, parallelogram for data or latent, cylinder for store, circle_plus for addition, circle_times for gating, cuboid for tensor, diamond for routing, and hexagon for frozen module or loss. Shape recipes are on the shapes page.",
         "Orthogonal routing (직각 연결): draw connectors using only horizontal and vertical segments that meet at right angles. Do not draw diagonal segments or crossing lines.",
@@ -959,7 +968,7 @@ const PAPER_FIGURE: Page = Page {
         "Diagrams: connect_diagram and add_diagram_node (content). A diagram node can reference evidence_ids. arrange_panels (design) and set_panel_label (content) place the panels.",
         "Check the capability report (artifact_validate) for Effects before you use gradients or shadows in a figure.",
         "Edit cell values with figure_dataset_edit: give the dataset_id, its version_hash and each cell's previous text. A wrong previous text is refused. The edit creates a new dataset version and updates only this figure's plots that use the old version.",
-        "figure_render_link renders an immutable revision of the figure (figure_id, figure_revision, representation) for insertion into a document.",
+        "figure_render_link renders an immutable revision of the figure (figure_id, figure_revision, representation set to svg, png, pdf or pptx) for insertion into a document.",
         "render_get to check, then artifact_export with format pdf (vector), svg, png or pptx.",
     ],
     examples: &[
@@ -977,10 +986,16 @@ const PAPER_FIGURE: Page = Page {
         ),
         (
             "figure_render_link",
-            r##"{"figure_id":"<figure_id>","figure_revision":3,"representation":"print"}"##,
+            r##"{"figure_id":"<figure_id>","figure_revision":3,"representation":"png"}"##,
         ),
     ],
 };
+
+pub(crate) const GUI_FULL_STEPS: &[&str] = &[
+        "Only the full catalog includes render_hit_test, render_caret_rect, render_selection_rects, selection_set and view_transform_set. In the compact catalog use context_read and ui_command_run.",
+        "render_hit_test maps a point of a render snapshot to a node and a text position. render_caret_rect takes a text position and returns the caret rectangle; render_selection_rects takes a text range and returns its selection rectangles. They are read-only and use the same snapshot as render_get. Pass a view_id only after view_transform_set has recorded that view's transform; without it the query is refused with STALE_RENDER.",
+        "selection_set records the selection of a view at one revision and view_transform_set records the transform of a preview view. These write the state the GUI shows; the GUI itself calls them. An agent does not need them to edit: change content with changes_apply, and ask the GUI to change what a person sees with ui_command_run.",
+];
 
 const GUI: Page = Page {
     slug: "gui",
@@ -988,8 +1003,7 @@ const GUI: Page = Page {
     description: "Read the app's view, list its commands, run one the way a person would, and check the result with a screenshot.",
     task: false,
     tools: &["changes_apply", "render_get", "artifact_save", "artifact_export", "job_start",
-        "ui_state_read", "ui_command_list", "ui_command_run", "ui_command_get", "ui_screenshot", "context_read", "render_hit_test",
-        "render_caret_rect", "render_selection_rects", "selection_set", "view_transform_set",
+        "ui_state_read", "ui_command_list", "ui_command_run", "ui_command_get", "ui_screenshot", "context_read",
     ],
     steps: &[
         "The workspace MCP server opens the desktop on its first foreground tool call. Set background: true on calls for explicit background work, or start the MCP server with --background for an entirely background session.",
@@ -999,8 +1013,7 @@ const GUI: Page = Page {
         "ui_command_get with the run_id until status is completed, failed or timed_out. Then read its result or error.",
         "ui_screenshot to check the view. It returns the PNG as image content.",
         "context_read returns, for one artifact at one revision, the selection, properties, persisted capabilities and the render snapshot. It does not need a live GUI view.",
-        "render_hit_test maps a point of a render snapshot to a node and a text position. render_caret_rect takes a text position and returns the caret rectangle; render_selection_rects takes a text range and returns its selection rectangles. They are read-only and use the same snapshot as render_get. Pass a view_id only after view_transform_set has recorded that view's transform; without it the query is refused with STALE_RENDER.",
-        "selection_set records the selection of a view at one revision and view_transform_set records the transform of a preview view. These write the state the GUI shows; the GUI itself calls them. An agent does not need them to edit: change content with changes_apply, and ask the GUI to change what a person sees with ui_command_run.",
+        "Use context_read to inspect the selection and ui_command_run to change what the user sees.",
         "UNAVAILABLE means there is no live GUI view: the app is not open, or its view expired. Tell the user to open the app. Do not retry in a loop; the view stays alive while the GUI keeps publishing its state.",
     ],
     examples: &[
@@ -1015,20 +1028,62 @@ const GUI: Page = Page {
     ],
 };
 
+/// How a project gets a file it does not have (`ops::replace_source` in the web engine).
+const WEB_NEW_FILE: &str = "To add a file, send replace_web_source with the new path and expected_hash \"\" (the empty string): it means that the file does not exist yet. The SHA-256 of empty content (e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855) means the same. The convention never overwrites: when the path already holds a file with content, the change is refused with SOURCE_CHANGED, and a real hash for a path that does not exist is refused with NOT_FOUND. null is not accepted. Send the new file and the edit of the page that links it in one ChangeSet, so the page never points to a missing file.";
+
+const WEB_COLOUR: &str = "Pick colour before layout: design_guide with topic palette (mode, subject, or seed_color for a brand colour) returns WCAG-checked palettes of five roles (ground, surface, ink, accent, secondary) with ready :root custom properties in apply.webcode.css. Put them in one :root rule, use var(--color-...) everywhere else, and write no other hex value into a component. Body text stays in ink; accent marks the one main action.";
+
+const WEB_ASSETS: &str = "A project runs offline: the preview blocks every network request, and so may the reader's machine. Reference local files only: no CDN script, no web-font link, no remote image, no @import of a URL. Project files are text, so draw pictures as SVG or CSS, or embed a small image as a data: URI, and use a system font stack. For library motion use the anime.js file that the motion_showcase template brings (MIT; keep anime.LICENSE.txt beside it) with a <script defer> tag; topic motion has the timing rules. Do not paste in code from sources whose licence forbids it (Commons Clause, AGPL or paid component kits).";
+
+/// Ten rules in our own words, after the public checklists of gkurttech and of emilkowalski/skills. The codes are
+/// `designllm-quality`'s.
+const WEB_UNSLOP: &str = "Ten rules against the generic generated look. (1) No coloured stripe on the left edge of a card, row or note; use position, weight or a full quiet border (WEB_COLORED_LEFT_BORDER). (2) One dialog at a time: open the next step inside it or close it first (WEB_NESTED_MODAL). (3) A badge marks an exception; write the normal state as plain text or leave it out (WEB_BADGE_SPAM). (4) Make the row's name the link instead of ending every row with View or Details (WEB_ROW_VIEW_LINK). (5) Give every image its width and height or an aspect-ratio, so the page does not jump (WEB_IMG_NO_DIMENSIONS). (6) Group with space and hairlines before boxes; no card in a card, no row of equal shadowed cards. (7) One accent, one corner radius, one icon set drawn as inline SVG; no emoji icons, purple gradients, glass or glow. (8) Real copy only: no lorem ipsum, invented numbers, logos or quotes, no small label above each heading (TEXT_PLACEHOLDER blocks a strict export). (9) Design every state: hover, visible keyboard focus, disabled, loading, empty and error; controls are at least 44 px high. (10) Motion explains a change or is left out; respect prefers-reduced-motion (MOTION_NO_REDUCED).";
+
+const WEB_PRE_SHIP: &str = "Before you export: artifact_validate shows no error or warning that the request does not call for. Then look at the page itself, on the desktop web board or by opening the entry file from web_materialize in a browser: at about 390 px and 1440 px wide (no sideways scrolling, no cut text), with the keyboard only, and with reduced motion switched on. Read the browser console: no error, no missing file, no request to another host. If you cannot open the page, say in your reply that the visual and console check is still to be done.";
+
+/// The checks of a WebCode project's source (`designllm-quality` web_rules.rs).
+const WEB_CHECKS: &str = "WebCode source checks (read from the HTML and CSS, not from a rendered page; one diagnostic per rule and file with the file path as node_id, the count and the first place; minified files are skipped): TEXT_PLACEHOLDER (error), TEXT_TINY and CONTRAST_LOW (warning, for a size or colour pair stated in one rule). WEB_COLORED_LEFT_BORDER (advisory): a coloured left border of 2 to 8 px on a card, row or note. WEB_NESTED_MODAL (warning): a dialog inside a dialog. WEB_BADGE_SPAM (advisory): six or more badges for a normal state such as Active or On time. WEB_IMG_NO_DIMENSIONS (warning): an <img> without width and height, aspect-ratio or a sized box. WEB_ROW_VIEW_LINK (advisory): three or more rows that each end in a bare View or Details link. MOTION_NO_REDUCED (warning): movement in the CSS and no prefers-reduced-motion rule in the project. MOTION_LAYOUT_PROP (advisory): width, height, margin or another layout property is animated. MOTION_SLOW_UI (advisory): a button, link, input, menu or tooltip with a transition over 600 ms or with ease-in.";
+
+const MOTION: Page = Page {
+    slug: "motion",
+    title: "Motion for WebCode",
+    description: "When to animate, how long, with which properties, and how to run a motion library offline. For WebCode pages; other kinds have no timeline.",
+    task: false,
+    tools: &["design_guide", "artifact_create", "changes_apply", "artifact_validate"],
+    steps: &[
+        "Decide by frequency first. An action done more than 100 times a day (typing, keyboard shortcuts, switching rows, a command palette) gets no animation. An action done tens of times a day (hover, a menu) gets the shortest times below. An occasional one (a dialog, a drawer, a toast) gets a standard transition. Only a rare moment (a first visit, a finished task) may carry an expressive one.",
+        "Name the purpose before you write it: where something came from, what changed, or that a press was received. If the purpose is that it looks good, leave it out. A view gets one focal effect; everything else stays still or only fades.",
+        "Times: button press and hover 100 to 160 ms; tooltip 125 to 200 ms; dropdown, menu or select 150 to 250 ms; dialog, drawer or sheet 200 to 500 ms. Leaving is faster than entering (about two thirds). Interface motion never exceeds 600 ms (MOTION_SLOW_UI); a page entrance may take up to about one second in total, with 30 to 60 ms between its items.",
+        "Easing: ease-out for what enters or answers a press, such as cubic-bezier(0.23, 1, 0.32, 1); ease-in-out for what moves across the screen; linear only for progress and constant rotation. Never use ease-in on an interface element: it starts slowly, so the press feels late.",
+        "Never start from scale(0): nothing appears from nothing. Start from scale(0.95) with opacity 0, and set transform-origin to the control that opened the menu (a dialog keeps its centre). A press may scale to 0.97.",
+        "Animate compositor properties only: transform, opacity, and with care filter or clip-path. Animating width, height, top, left, margin or padding makes the browser lay the page out on every frame (MOTION_LAYOUT_PROP); move with transform instead. Name the properties; do not write transition: all.",
+        "Use CSS transitions for interface states, because a transition can turn around halfway; use keyframes for entrances and loops; use a library only for a sequence over many elements. Put hover motion inside @media (hover: hover) and (pointer: fine). A loop that never ends needs a reason, and it stops when it leaves the screen.",
+        "Always answer prefers-reduced-motion: in @media (prefers-reduced-motion: reduce) drop movement, scale and parallax, and keep a short fade or colour change where it carries meaning. In scripts test matchMedia('(prefers-reduced-motion: reduce)') before you start, listen to its change event, and leave the page in its final state. Content is never hidden until a script has run (MOTION_NO_REDUCED checks for the rule).",
+        "Library motion runs offline: artifact_create with kind web_code and template motion_showcase brings anime.umd.min.js (anime.js, MIT, unmodified) with anime.LICENSE.txt. Load it with <script defer src=\"./anime.umd.min.js\"></script> before your own deferred script; the global anime then has animate, stagger, createTimeline and more, for example anime.animate('.tile', { opacity: [0, 1], scale: [0.95, 1], duration: 480, delay: anime.stagger(40), ease: 'outCubic' }). Never load a library from a CDN: the preview blocks the network, and an exported page must play on a machine without it. HTML export puts the library inside the page; ZIP keeps the files.",
+        "Check it: play the page at normal speed and at a tenth of it in the browser's animation tools, press a control repeatedly while it still moves, and switch reduced motion on. Then call artifact_validate and fix the MOTION_ findings.",
+    ],
+    examples: &[("artifact_create", r##"{"request_id":"<new UUID>","actor":"agent","kind":"web_code","title":"Launch","template":"motion_showcase"}"##)],
+};
+
 const WEB_CODE: Page = Page {
     slug: "web-code",
     title: "Web code",
-    description: "A web project kept as an artifact. Open it to see the page directly on the desktop board on Windows with WebView2.",
+    description: "A web project kept as an artifact: source edits and new files, five-colour palette, offline motion and assets, the ten rules against the generic look, and the check before export. The desktop board shows the page on Windows with WebView2.",
     task: true,
-    tools: &["artifact_create", "web_materialize", "artifact_inspect", "changes_validate", "changes_apply", "operation_schema", "artifact_validate", "artifact_save", "artifact_export"],
+    tools: &["design_guide", "artifact_create", "web_materialize", "artifact_inspect", "changes_validate", "changes_apply", "operation_schema", "artifact_validate", "artifact_save", "artifact_export"],
     steps: &[
-        "artifact_create with kind web_code and a title.",
+        "artifact_create with kind web_code and a title. The template motion_showcase starts from a page with one offline entrance animation (index.html, styles.css, motion.js and the bundled library); webgl_animation starts from a shader page; without a template the project holds one index.html.",
         "web_materialize writes the source files to a project folder in the workspace and returns the entry path. That folder is a copy. The artifact is the source: do not edit the folder directly.",
         "Change files with replace_web_source (content: path with / separators and no .. segments, expected_hash of the current file) or mapped_web_edit (content: mapping_id and property from the artifact). Their fields come from operation_schema(ops=[\"replace_web_source\", \"mapped_web_edit\"]).",
+        WEB_NEW_FILE,
         "changes_apply. allowed_intents needs content.",
+        WEB_COLOUR,
+        WEB_ASSETS,
+        WEB_UNSLOP,
         "The open web board reloads committed changes automatically. To update a separate source copy, call web_materialize with the new revision. Without WebView2, export HTML or ZIP.",
         "artifact_validate for the diagnostics of the current revision. Check edited text in the source (artifact_inspect with node_ids set to file paths) or in the exported HTML. A web project has no pages, so render_get is refused with UNSUPPORTED_OPERATION; for a visual check use the desktop web board.",
-        "artifact_save writes the editable native WebCode project as .designllm. artifact_export with format zip writes every web project file into one ZIP archive. Format html writes the entry page with its local files inlined. Other formats are refused with UNSUPPORTED_OPERATION, and page_indices is refused because a web project has no pages.",
+        WEB_PRE_SHIP,
+        "artifact_save writes the editable native WebCode project as .designllm. artifact_export with format zip writes every web project file into one ZIP archive. Format html writes the entry page with its local scripts and styles inlined; script attributes such as type=\"module\" and defer are kept, and deferred classic scripts move to the end of the body so that they still run after the page and in order. Use zip when local assets remain (WEB_INLINE_ASSET), a relative module import would break (WEB_INLINE_IMPORT), a deferred script would overtake a module (WEB_INLINE_ORDER), or the page policy may block inline code (WEB_INLINE_CSP). Other formats are refused with UNSUPPORTED_OPERATION, and page_indices is refused because a web project has no pages.",
     ],
     examples: &[
         ("artifact_create", r##"{"request_id":"<new UUID>","actor":"agent","kind":"web_code","title":"Landing"}"##),
@@ -1036,6 +1091,10 @@ const WEB_CODE: Page = Page {
         (
             "changes_apply",
             r##"{"request_id":"<new UUID>","actor":"agent","workspace_id":"<workspace_id>","artifact_id":"<artifact_id>","base_revision":1,"allowed_intents":["content"],"operations":[{"op":"replace_web_source","path":"index.html","expected_hash":"0000000000000000000000000000000000000000000000000000000000000000","content":"<!doctype html><title>Landing</title>"}]}"##,
+        ),
+        (
+            "changes_apply",
+            r##"{"request_id":"<new UUID>","actor":"agent","workspace_id":"<workspace_id>","artifact_id":"<artifact_id>","base_revision":2,"allowed_intents":["content"],"operations":[{"op":"replace_web_source","path":"styles/tokens.css","expected_hash":"","content":":root { --color-ground: #F4F7F5; --color-ink: #17211C; }"}]}"##,
         ),
         (
             "artifact_export",
@@ -1119,7 +1178,8 @@ const DESIGN_QUALITY: Page = Page {
         "TEXT_EYEBROW (opt-in taste advisory): a short upper-case or letter-spaced kicker right above a heading. TEXT_SECTION_NUMBER (opt-in taste advisory): decorative zero-padded section numbers 01, 02, 03.",
         "The warnings do not refuse an edit. Fix them where the request allows, and keep a choice that the request asks for.",
         "Check the result: after the last change, call artifact_validate on the Canvas artifact or the deck. Its diagnostics list each design-quality warning with its node_id. Keep choices explicitly requested by the user and fix the other warnings with changes_apply, then call artifact_validate again. Look at the page with render_get.",
-        "Every Canvas and every slide deck gets these checks regardless of whether v1.2 fields are used. Figure, DOCX, HWPX, HWP and WebCode also run format-specific checks in artifact_validate: FIGURE_CONTRAST_LOW (low figure text/series/swatch contrast; axis units and legend separation are enforced directly by the Figure plot/layout engine), SKIPPED_HEADING (DOCX/HWPX/HWP heading level jump such as Heading 1 to Heading 3), DOC_EXCESS_EMPTY_PARAGRAPHS (4+ consecutive empty paragraphs, excluding page breaks), DOC_TABLE_CELL_CROWDED (excessive prose in a narrow table column), DOC_CONTENT_CLIPPED (DOCX warning, one per cell or text box: an exact-height table row, a cell box or a text box hides part of its text, as Word does without telling; let the row grow with height rule atLeast, or enlarge the box; it never blocks an export), and WebCode static checks (TEXT_PLACEHOLDER, TEXT_TINY, CONTRAST_LOW, capped at warning).",
+        "Every Canvas and every slide deck gets these checks regardless of whether v1.2 fields are used. Figure, DOCX, HWPX, HWP and WebCode also run format-specific checks in artifact_validate: FIGURE_CONTRAST_LOW (low figure text/series/swatch contrast; axis units and legend separation are enforced directly by the Figure plot/layout engine), SKIPPED_HEADING (DOCX/HWPX/HWP heading level jump such as Heading 1 to Heading 3), DOC_EXCESS_EMPTY_PARAGRAPHS (4+ consecutive empty paragraphs, excluding page breaks), DOC_TABLE_CELL_CROWDED (excessive prose in a narrow table column), DOC_CONTENT_CLIPPED (DOCX warning, one per cell or text box: an exact-height table row, a cell box or a text box hides part of its text, as Word does without telling; let the row grow with height rule atLeast, or enlarge the box; it never blocks an export), and the WebCode source checks below.",
+        WEB_CHECKS,
         "Quantitative metrics, waivers, and export safety: render_get attaches structured quality_metrics (whitespace_ratio, min_contrast_ratio, font_sizes_pt, overlap_count, clipped_count, counts_by_severity) and artifact_validate attaches quality_summary. To suppress an intentional user-requested exception without alert fatigue, call design_quality_waive with action add, artifact_id, rule_code, optional target_id, and reason; once the underlying defect is fixed, UNUSED_WAIVER flags stale waivers for removal. artifact_export attaches export_safety noting any unresolved error-severity defects or missing render_get verification (and blocks when DESIGNLLM_STRICT_EXPORT=1).",
     ],
     examples: &[("artifact_validate", r#"{"artifact_id":"<artifact_id>"}"#)],
@@ -1169,7 +1229,7 @@ const DESIGN_THEME: Page = Page {
 pub const PAGES: &[Page] = &[
     INDEX, REFUSALS, INTENTS, DESIGN_SYSTEM, PRESETS, AI_JOBS, COLLABORATION, TEMPLATES, MOBILE_SCREEN, LANDING_PAGE, SOCIAL_POST, POSTER, SLIDES,
     SLIDES_PLANNING, SLIDES_LAYOUTS, SLIDES_STYLES, DOCUMENT_EDIT, WORKBOOK_EDIT,
-    PAPER_DIAGRAM, PAPER_FIGURE, SHAPES_PAGE, WEB_CODE, CANVAS_COMPONENTS, DESIGN_WORKFLOW, DIRECTIONS_PAGE, DESIGN_QUALITY, DESIGN_THEME, GLOSSARY, GUI,
+    PAPER_DIAGRAM, PAPER_FIGURE, SHAPES_PAGE, WEB_CODE, MOTION, CANVAS_COMPONENTS, DESIGN_WORKFLOW, DIRECTIONS_PAGE, DESIGN_QUALITY, DESIGN_THEME, GLOSSARY, GUI,
 ];
 
 /// URI of the shape library resource (JSON).
@@ -1184,6 +1244,8 @@ pub const DESIGN_QUALITY_CODES: &[&str] = &[
     "SHADOW_HARD_OFFSET", "SHADOW_GLOW", "CARD_GHOST", "CARD_NESTED", "TEXT_EYEBROW", "TEXT_SECTION_NUMBER", "SLIDE_TEXT_DENSE",
     "SLIDE_TOPIC_TITLES", "UNUSED_WAIVER", "FIGURE_CONTRAST_LOW",
     "SKIPPED_HEADING", "DOC_EXCESS_EMPTY_PARAGRAPHS", "DOC_TABLE_CELL_CROWDED", "DOC_CONTENT_CLIPPED",
+    "WEB_COLORED_LEFT_BORDER", "WEB_NESTED_MODAL", "WEB_BADGE_SPAM", "WEB_IMG_NO_DIMENSIONS", "WEB_ROW_VIEW_LINK",
+    "MOTION_NO_REDUCED", "MOTION_LAYOUT_PROP", "MOTION_SLOW_UI",
 ];
 
 /// English words and phrases that mark a title or a request as a paper figure (an architecture, a pipeline, a method
@@ -1212,7 +1274,7 @@ fn has_word(lower: &str, phrase: &str) -> bool {
     })
 }
 
-fn mentions(text: &str, words: &[&str], korean: &[&str]) -> bool {
+pub(crate) fn mentions(text: &str, words: &[&str], korean: &[&str]) -> bool {
     let lower = text.to_lowercase();
     words.iter().any(|word| has_word(&lower, word)) || korean.iter().any(|word| lower.contains(word))
 }
@@ -1361,7 +1423,7 @@ fn for_format(kind: ArtifactKind, text: String) -> String {
     let replacements = [
         (DESIGN_WORKFLOW_CHECK, DESIGN_WORKFLOW_CHECK_PAGELESS.to_owned()),
         // directions::directions_markdown_from.
-        ("`artifact_validate` + `render_get`", "`artifact_validate`".to_owned()),
+        ("`artifact_validate` + `render_get`", "`artifact_validate` + `artifact_inspect`".to_owned()),
     ];
     let text = replacements.iter().fold(text, |text, (from, to)| text.replace(from, to));
     text.lines()
@@ -1394,14 +1456,14 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
         (ArtifactKind::Slides, _) => {
             // Bug 14: the first guide reaches typo fixes in an existing PPTX as well as new decks, so each path names its
             // condition; the layout coordinates and the theme patches stay in their topics.
-            text.push_str(&slides_core_lines(job));
+            text.push_str(&slides_core_lines(job, mode));
         }
         (ArtifactKind::Canvas, "paper-diagram") => {
             text.push_str(
-                "- Paper diagram on Canvas (designllm://manual/paper-diagram): use print size (84 mm single column or 175 mm double column), never place a title inside the figure (the manuscript caption carries it).\n\
+                "- Paper diagram on Canvas (designllm://manual/paper-diagram): use print size (84 mm single column or 174 mm double column), never place a title inside the figure (the manuscript caption carries it).\n\
                  - Shapes & routing: use typed path shapes from designllm://shapes (circle_plus, circle_times, trapezoid_narrowing_right, cylinder, parallelogram, diamond, cuboid) and orthogonal arrows; wrap repeated blocks in N× repeat frames.\n\
                  - Palette & typography: neutral/functional fills, near-black ink (#1C1C1C), clean 8-9 pt labels, high WCAG contrast (>= 4.5:1), no overlapping labels or clipped text.\n\
-                 - Deep references: topic=\"paper-diagram\", \"shapes-json\", \"paper-diagram-example\" (full Transformer encoder ChangeSet), \"design-quality\", \"glossary\".\n",
+                 - Deep references: topic=\"paper-archetypes\" (structures by subject), \"paper-diagram\", \"shapes-json\", \"paper-diagram-example\" (full Transformer encoder ChangeSet), \"design-quality\", \"glossary\".\n",
             );
         }
         (ArtifactKind::Canvas, _) => {
@@ -1415,7 +1477,7 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
         }
         (ArtifactKind::Figure, _) => {
             text.push_str(
-                "- Data plots: Okabe-Ito colorblind-safe palette, print size (84/175 mm), no title inside the figure, clear axis labels with units for dimensioned quantities, legible legend and contrast.\n",
+                "- Data plots: Okabe-Ito recommended, Figure profiles 85 mm single column or 175 mm double column (default without size 170 mm), no title inside the figure, clear axis labels with units for dimensioned quantities, legible legend and contrast.\n",
             );
             if key == FIGURE_DIAGRAM_KEY {
                 text.push_str(&format!("- {FIGURE_DIAGRAM_NOTE}\n"));
@@ -1428,15 +1490,17 @@ fn compact_rules(kind: ArtifactKind, hint: &str, mode: DesignMode, job: bool) ->
         (ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp, _) => {
             text.push_str(&format!(
                 "- {DOCUMENT_LAYOUT}\n\
-                 - Edit named styles via set_named_style and add blocks via insert_flow_block (fields: operation_schema(ops=[\"set_named_style\", \"insert_flow_block\"])); keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping. To refresh the contents, SEQ, REF, PAGEREF and PAGE results, send update_fields (operation_schema(ops=[\"update_fields\"])). To edit the text of one header or footer paragraph, send set_story_text (operation_schema(ops=[\"set_story_text\"])): section (0-based), kind (default, first or even), part (header or footer), paragraph (0-based) and text; unlink true first gives the section its own copy of an inherited header; a section with no header or footer gets a new one; fields true writes {{PAGE}} and {{NUMPAGES}} in text as page number and page count fields. To start a new section (for example a landscape page), send insert_section_break (section_id, index of the first block of the new section), then set_page_setup on the new section id. To add a footnote, send insert_footnote (paragraph_id, offset in the paragraph text, text of the note). To give a paragraph a style (heading 1, title), send set_paragraph_style (paragraph_id, style); to turn Track Changes on or off, send set_track_changes (on). To comment on characters of a paragraph, send insert_comment (range, text); remove_comment (comment_id) deletes one (the comments are listed under native.preserved[\"docx.comments\"]). To insert Word's automatic table of contents before a top-level block, send insert_table_of_contents (section_id, index). To accept or reject every tracked change, send resolve_all_revisions (accept). To give paragraphs Word's borders or shading, send set_borders_shading (paragraph_ids, borders [top, bottom, left, right], border_mode add/toggle/replace, shading #RRGGBB or none); with a range instead of paragraph_ids it boxes or shades characters. To link characters, send insert_hyperlink (range, url, tooltip). Each of these six goes alone in its change set.\n\
+                 - Edit named styles via set_named_style and add blocks via insert_flow_block (fields: operation_schema(ops=[\"set_named_style\", \"insert_flow_block\"])); keep heading levels sequential (no skipped headings), avoid excess empty paragraphs, and size table columns for CJK/body wrapping. To refresh the contents, SEQ, REF, PAGEREF and PAGE results, send update_fields (operation_schema(ops=[\"update_fields\"])). To edit the text of one header or footer paragraph, send set_story_text (operation_schema(ops=[\"set_story_text\"])): section (0-based), kind (default, first or even), part (header or footer), paragraph (0-based) and text; unlink true first gives the section its own copy of an inherited header; a section with no header or footer gets a new one; fields true writes {{PAGE}} and {{NUMPAGES}} in text as page number and page count fields. To start a new section (for example a landscape page), send insert_section_break (section_id, index of the first block of the new section), then set_page_setup on the new section id. To add a footnote, send insert_footnote (paragraph_id, offset in the paragraph text, text of the note). To give a paragraph a style (heading 1, title), send set_paragraph_style (paragraph_id, style); to turn Track Changes on or off, send set_track_changes (on). To comment on characters of a paragraph, send insert_comment (range, text); reply_comment (comment_id, text) answers one, set_comment_done (comment_id, done) marks it done, and remove_comment (comment_id) deletes it with its replies (the comments are listed under native.preserved[\"docx.comments\"]). To insert Word's automatic table of contents before a top-level block, send insert_table_of_contents (section_id, index). To accept or reject every tracked change, send resolve_all_revisions (accept); for one change resolve_revision (accept, and revision_id from preserved[\"docx.revisions\"], or ranges for every change the selected text touches). To give paragraphs Word's borders or shading, send set_borders_shading (paragraph_ids, borders [top, bottom, left, right], border_mode add/toggle/replace, shading #RRGGBB or none); with a range instead of paragraph_ids it boxes or shades characters. To link characters, send insert_hyperlink (range, url, tooltip). Each of these six goes alone in its change set.\n\
                  - Deep references: topic=\"document-edit\", \"design-system\", \"glossary\".\n"
             ));
         }
         (ArtifactKind::WebCode, _) => {
             text.push_str(
-                "- Edit project files with replace_web_source (expected_hash) or mapped_web_edit (fields: operation_schema(ops=[\"replace_web_source\", \"mapped_web_edit\"])); keep semantic HTML/CSS, accessible contrast (>= 4.5:1), >= 11 px text, and real copy (no placeholders).\n\
+                "- Edit project files with replace_web_source (expected_hash; \"\" adds a new file) or mapped_web_edit (fields: operation_schema(ops=[\"replace_web_source\", \"mapped_web_edit\"])); keep semantic HTML/CSS, accessible contrast (>= 4.5:1), >= 11 px text, and real copy (no placeholders).\n\
+                 - Colour and motion: five roles on :root (topic=\"palette\"), local files only (no CDN, no external URL), motion with a prefers-reduced-motion rule (topic=\"motion\").\n\
+                 - Avoid the generic look: no coloured left border, no dialog in a dialog, badges for exceptions only, sized images, the row's name as its link.\n\
                  - Export only format=\"html\" (inlined single file) or \"zip\" (full project); do not pass page_indices. Save native via artifact_save.\n\
-                 - Deep references: topic=\"web-code\", \"design-quality\", \"glossary\".\n",
+                 - Deep references: topic=\"web-code\", \"motion\", \"palette\", \"design-quality\", \"glossary\".\n",
             );
         }
         (ArtifactKind::Xlsx | ArtifactKind::Xlsm, _) => {
@@ -1498,10 +1562,11 @@ pub fn guide_for_stage_with_picks(
                 if kind == ArtifactKind::Slides { slides_mode_guidance(mode) } else { mode.guidance().to_owned() }
             );
             if kind == ArtifactKind::Slides {
+                body.push_str(&format!("- {}\n", slides_type(mode)));
                 body.push_str(
                     "Slides build checklist (960 x 540 pt grid; 48 pt margins, 12 cols of 50 pt, 24 pt gutters):\n\
                      - Existing deck: keep its theme, layouts, page count and order; apply the rules below to the slides you add or change, and check only those.\n\
-                     - Type scale: action title 28 pt (title box y 40, height 72), body 20 pt, source/caption 12 pt (never < 12 pt); keep ~40 words/slide, 1 exhibit/slide, >= 30% body whitespace.\n\
+                     - Use title box y 40, height 72, caption 14 pt and source 12 pt (never < 12 pt); keep ~40 words/slide, 1 exhibit/slide, >= 30% body whitespace.\n\
                      - Layouts (L01-L16): L01 Cover, L02 Section divider, L03 Statement, L04 Title and points, L05 Exhibit+takeaway (left chart x=48..542, right takeaway x=566..912), L06 Full exhibit, L07 Two columns, L08 Number strip, L09 Process/timeline, L10 2x2 matrix, L11 Quote, L12 Image+text, L13 Question/claim, L14 Conclusion/ask, L15 Table (text+hairlines), L16 References. Never repeat a layout 3x in a row.\n\
                      - Engine rules: set fill:\"none\", stroke:\"none\", stroke_width:0 on every text node; charts via figure_render_link or rectangle bars. Full coords: topic=\"slides-layouts\", worked ChangeSet: topic=\"slides-example\".\n\
                      - Quality checks: CONTRAST_LOW, TEXT_CLIPPED, TEXT_TINY, PADDING_CRAMPED, WHITESPACE_CROWDED, SLIDE_TEXT_DENSE, SLIDE_TOPIC_TITLES, SLIDE_PLAIN_CLOSING. Apply with changes_apply, check with artifact_validate and render_get, then export.\n",
@@ -1545,7 +1610,7 @@ pub fn compact_index() -> String {
          3. Apply each edit once with `changes_apply` (`request_id`, `base_revision`, `allowed_intents`, `operations`; all or nothing); call `changes_validate` first only for a dry check. The DesignLLMTool window shows each applied change at once. Sizes use EMU: 1 px = 9525, 1 mm = 36000, 1 pt = 12700, 1 in = 914400.\n\
          4. Fix quality warnings (or waive intentional choices with `design_quality_waive`), verify with `render_get` (XLSX and XLSM require printable content, WebCode has no pages. Check edited source or cells with `artifact_validate` and `artifact_inspect`), and deliver with `artifact_export` or `artifact_save`.\n\n\
          Task topics: {}\n\
-         Reference topics: {}, shapes-json, paper-diagram-example, slides-example\n\
+         Reference topics: {}, palette, paper-archetypes, shapes-json, paper-diagram-example, slides-example\n\
          Resources: {MANUAL_PREFIX}<topic>, {PRESETS_URI}, {SHAPES_URI}\n",
         tasks.join(", "),
         refs.join(", "),
@@ -1559,6 +1624,7 @@ pub fn guide_topic(topic: &str) -> Option<String> {
         "shapes-json" => serde_json::to_string_pretty(&shapes_json()).ok(),
         PAPER_DIAGRAM_EXAMPLE => Some(paper_diagram_example_text()),
         SLIDES_EXAMPLE => Some(slides_example_text()),
+        crate::paper_archetypes::TOPIC => Some(crate::paper_archetypes::markdown("")),
         DIRECTIONS_TOPIC => Some(format!(
             "{}\n\n{}",
             page_body(&DIRECTIONS_PAGE),
@@ -1592,7 +1658,7 @@ fn slides_default_style() -> String {
 }
 
 /// The core rules of a Slides guide. `job`: a managed job's guidance, where no person picks a look while the job runs.
-fn slides_core_lines(job: bool) -> String {
+fn slides_core_lines(job: bool, mode: DesignMode) -> String {
     let mut lines = String::from(
         "- Existing deck, edit (typo, text, a slide's content): keep its theme, layouts, page count and order; edit and check only the changed slides. No deck plan, new cover or other look for such an edit.\n",
     );
@@ -1603,9 +1669,10 @@ fn slides_core_lines(job: bool) -> String {
         "- Existing deck, restyle or compare looks: keep its layouts, content, page count and order; each look is one changes_apply holding only a set_theme patch (no insert_page), checked with render_get on the existing page_index 0; rebuild nothing.\n\
          - New or empty deck: design_guide(artifact_id, stage=\"explore\") for the brief, the outline and the best-fit direction, which you state to the user and apply with changes_apply; three real-content covers built at the front of the deck (insert_page, then remove_page of the unpicked ones) only when the user asks to compare looks. Then stage=\"build\".\n"
     });
+    lines.push_str(&format!("- {}\n", slides_type(mode)));
     lines.push_str(
         "- A brand template deck from the user: open it and build from its own slides (duplicate_page, then edit), not the L01-L16 layouts; follow a brand palette or reference; design_themes_search/design_themes_apply only for a saved workspace theme. No other looks unless the user asks.\n\
-         - Slides you add or rebuild: 960 x 540 pt grid (48 pt margins, 12 cols), action title 28 pt (<= 12 words, claim not topic), body 20 pt, nothing < 12 pt, ~40 words/slide, >= 30% whitespace; 1 exhibit per slide, no layout 3x in a row, dark ground only on cover/dividers/closing, no bare 'Thank you'/'Q&A' closing.\n\
+         - Slides you add or rebuild: 960 x 540 pt grid (48 pt margins, 12 cols), action title <= 12 words, nothing < 12 pt, ~40 words/slide, >= 30% whitespace; 1 exhibit per slide, no layout 3x in a row, dark ground only on cover/dividers/closing, no bare 'Thank you'/'Q&A' closing.\n\
          - Engine limits: node kinds text/rectangle/ellipse/line/path/image; set fill:\"none\", stroke:\"none\", stroke_width:0 on text boxes (shapes default to white fill + grey outline); charts come from Figure via figure_render_link or rectangles.\n\
          - Deep references, read when needed: topic=\"slides-planning\" (brief, outline), \"slides-layouts\" (L01-L16 coordinates), \"slides-styles\" (7 theme patches, comparing covers), \"slides-example\", \"design-quality\", \"glossary\".\n",
     );
@@ -1614,10 +1681,14 @@ fn slides_core_lines(job: bool) -> String {
 
 /// The directions text (`directions::directions_markdown_from`) as a Slides artifact gets it: the deck's mode guidance, and in
 /// place of the generic next step (apply the best-fit direction, then "build the rest of the artifact") the deck's own
-/// conditions (bug 14 review). Other kinds get `markdown` unchanged.
+/// conditions (bug 14 review). Pageless formats get source or cell checks.
 pub fn slides_directions(kind: ArtifactKind, mode: DesignMode, markdown: String) -> String {
+    if kind == ArtifactKind::WebCode {
+        let head = markdown.rsplit_once("\nNext step").map_or(markdown.as_str(), |(head, _)| head);
+        return format!("{head}\nNext step (WebCode): choose a direction and apply its CSS with changes_apply. Check artifact_validate and inspect edited files with artifact_inspect. Use web_materialize to review a copy in a browser.\n");
+    }
     if kind != ArtifactKind::Slides {
-        return markdown;
+        return for_format(kind, markdown);
     }
     let markdown = markdown.replacen(mode.guidance(), &slides_mode_guidance(mode), 1);
     let head = markdown.rfind("\nNext step").map_or(markdown.as_str(), |at| &markdown[..at]);
@@ -2000,7 +2071,7 @@ mod tests {
         for page in PAGES {
             texts.push((format!("page {}", page.slug), page_body(page)));
         }
-        for topic in ["shapes-json", PAPER_DIAGRAM_EXAMPLE, SLIDES_EXAMPLE, DIRECTIONS_TOPIC] {
+        for topic in ["shapes-json", PAPER_DIAGRAM_EXAMPLE, SLIDES_EXAMPLE, DIRECTIONS_TOPIC, crate::paper_archetypes::TOPIC] {
             texts.push((format!("topic {topic}"), guide_topic(topic).expect("a topic")));
         }
         texts.push(("index".into(), compact_index()));
@@ -2135,9 +2206,28 @@ mod tests {
             assert!(designllm_quality::stock_color(hex).is_none(), "the example uses the stock colour {hex}");
             assert!(!designllm_quality::navy(hex), "the example uses navy {hex}");
         }
+        let mut page = designllm_contracts::Page::new("page", designllm_contracts::Size { width: 3_024_000, height: 4_320_000 });
+        for op in operations {
+            if let designllm_contracts::Operation::AddNode { node, .. } = op { page.nodes.push(node); }
+        }
+        let frames = page.nodes.iter().map(|node| (node.id.clone(), node.bounds)).collect();
+        let findings = designllm_quality::design_quality_warnings(&[page], &frames);
+        assert!(findings.is_empty(), "{findings:?}");
         let topic = guide_topic(PAPER_DIAGRAM_EXAMPLE).expect("example topic");
         assert!(topic.contains("3024000") && topic.contains("<page_id>"));
         assert!(page_body(&PAPER_DIAGRAM).contains(PAPER_DIAGRAM_EXAMPLE));
+    }
+
+    #[test]
+    fn paper_and_gui_topics_state_the_supported_options() {
+        let figure = page_body(&PAPER_FIGURE);
+        for fragment in ["85 x 65 mm", "175 x 120 mm", "170 mm", r#""representation":"png""#] {
+            assert!(figure.contains(fragment), "{fragment}");
+        }
+        assert!(!page_body(&GUI).contains("render_hit_test"));
+        assert!(!GUI.tools.contains(&"render_hit_test"));
+        assert!(guide_topic("templates").unwrap().contains("preview_available"));
+        assert!(PAGES.iter().all(|p| !page_body(p).contains("templates.list")));
     }
 
     #[test]
@@ -2519,6 +2609,11 @@ mod tests {
 
     #[test]
     fn every_slides_text_gives_the_title_box_of_the_layouts_page() {
+        for (mode, selected, other) in [(DesignMode::Read, READ_TYPE, TALK_TYPE), (DesignMode::Persuade, TALK_TYPE, READ_TYPE)] {
+            let build = guide_for_stage(ArtifactKind::Slides, "Deck", Some(mode), GuideStage::Build, &[]).text;
+            assert!(build.contains(selected) && !build.contains(other));
+            assert!(page_body(&SLIDES_LAYOUTS).contains(selected));
+        }
         assert!(SLIDES_GRID.contains("title box y 40, height 72"));
         let build = guide_for_stage(ArtifactKind::Slides, "Deck", None, GuideStage::Build, &[]).text;
         let prompt = get_prompt("slides", None).unwrap()["messages"][0]["content"]["text"].as_str().unwrap().to_owned();
@@ -2591,7 +2686,7 @@ mod tests {
                         assert!(designllm_quality::stock_color(colour).is_none(), "{colour}");
                     }
                 }
-                for refused in ["vertical_align", "corner_radius", "opacity_milli", "line_height_milli", "letter_spacing", "font_weight", "stroke_dash"] {
+                for refused in ["corner_radius", "opacity_milli", "line_height_milli", "letter_spacing", "font_weight"] {
                     assert!(style.get(refused).is_none(), "{}: slides refuse {refused}", node["id"]);
                 }
             }
@@ -2607,11 +2702,19 @@ mod tests {
             })
             .collect();
         let diags = designllm_quality::deck_quality_warnings(&pages);
-        let severe: Vec<_> = diags
-            .iter()
-            .filter(|d| matches!(designllm_quality::severity_of(d), designllm_quality::QualitySeverity::Error | designllm_quality::QualitySeverity::Warning))
-            .collect();
-        assert!(severe.is_empty(), "worked slides example must have 0 error/warning diagnostics: {severe:#?}");
+        let mut fields = Vec::new();
+        for d in &diags {
+            match designllm_quality::severity_of(d) {
+                designllm_quality::QualitySeverity::Error => {
+                    assert_eq!(d.code, designllm_quality::TEXT_PLACEHOLDER);
+                    fields.push(d.node_id.as_deref().unwrap());
+                }
+                designllm_quality::QualitySeverity::Warning => panic!("{d:?}"),
+                _ => {}
+            }
+        }
+        fields.sort_unstable();
+        assert_eq!(fields, ["close.contact", "cover.byline", "cover.meta", "result.source"]);
     }
 
     #[test]

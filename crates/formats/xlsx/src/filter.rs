@@ -751,13 +751,21 @@ pub(super) fn apply(pkg: &mut Package, sheet: usize, part: &str, edit: &OfficeEd
     set_database_name(pkg, sheet, &sheet_name, name_bounds)
 }
 
+/// Whether an `autoFilter` element has a filter condition. Filter arrows alone (no `filterColumn`) hide nothing, so
+/// rows hidden by hand stay ordinary hidden rows for SUBTOTAL and the other functions that skip filtered rows.
+pub(crate) fn has_criteria(auto_filter: &Node<'_, '_>) -> bool {
+    auto_filter.children().any(|n| n.is_element() && n.has_tag_name((NS, "filterColumn")))
+}
+
 /// Registers each sheet's AutoFilter range as a filtered table in the calculation model. IronCalc then skips the rows
 /// hidden in such a range for every SUBTOTAL function number, which is how Excel treats filtered rows.
-pub(super) fn register_tables(bytes: &[u8], workbook: &mut Workbook) -> DltResult<()> {
-    let pkg = Package::open(bytes)?;
-    for (index, part) in sheet::parts(&pkg)?.iter().enumerate() {
-        if sheet::part_kind(&pkg, part)? != "worksheet" { continue; }
-        let doc = sheet::document(pkg.part(part)?)?;
+pub(super) fn register_tables(pkg: &Package, workbook: &mut Workbook) -> DltResult<()> {
+    for (index, part) in sheet::parts(pkg)?.iter().enumerate() {
+        if sheet::part_kind(pkg, part)? != "worksheet" { continue; }
+        let bytes = pkg.part(part)?;
+        // A sort-only AutoFilter hides no rows. Only filterColumn can change SUBTOTAL.
+        if !std::str::from_utf8(bytes).map_err(invalid)?.contains("filterColumn") { continue; }
+        let doc = sheet::document(bytes)?;
         let Some(node) = doc.root_element().children().find(|n| n.is_element() && n.has_tag_name((NS, "autoFilter"))) else { continue };
         let (Some(reference), Some(sheet)) = (node.attribute("ref"), workbook.worksheets.get(index)) else { continue };
         let name = format!("_dlt_autofilter_{index}");
@@ -773,7 +781,7 @@ pub(super) fn register_tables(bytes: &[u8], workbook: &mut Workbook) -> DltResul
             totals_row_dxf_id: None,
             columns: Vec::new(),
             style_info: TableStyleInfo::default(),
-            has_filters: true,
+            has_filters: has_criteria(&node),
         });
     }
     Ok(())

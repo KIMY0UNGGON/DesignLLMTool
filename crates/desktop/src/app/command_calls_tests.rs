@@ -30,9 +30,13 @@ mod ui_channel_command_tests;
 
 /// Commands that are not run here, with the reason.
 const NOT_RUN: &[(&str, &str)] = &[
-    ("edit.find", "UI only: opens the find/replace popover on its find field; no core call"),
+    ("edit.find", "UI only: opens the search of the left panel (Word, HWP, HWPX) or the popover on its find field (slides); no core call"),
     ("edit.replace", "UI only: opens the find/replace popover on its replace field; no core call"),
     ("workbook.format_painter", "needs a worksheet selection and a click; covered by the x5g painter tests"),
+    ("doc.table.merge_cells", "needs a selection across cells; covered by merge_joins_the_selected_cells (docx_table_tests.rs)"),
+    ("doc.table.unmerge_cell", "HWP and HWPX only, on a merged cell; covered by hwp_and_hwpx_merge_and_unmerge_cells (ribbon/hangul_tabs/tests.rs)"),
+    ("doc.page_break", "HWP and HWPX only; covered by hwp_and_hwpx_page_break_splits_at_the_caret (ribbon/hangul_tabs/tests.rs)"),
+    ("doc.picture_size", "Hangul picture selection, covered by hangul_picture_size_dialog_resizes_and_saves (ribbon/hangul_tabs/tests.rs)"),
     ("doc.format_painter", "needs a selection and a click on the page; covered by the docx painter tests (ribbon/docx_tabs.rs)"),
     ("workbook.cell_style_apply", "needs a worksheet and a named style; covered by the x5g style tests"),
     ("workbook.cell_style_new", "needs a worksheet and a style name; covered by the x5g style tests"),
@@ -237,6 +241,7 @@ const NOT_RUN: &[(&str, &str)] = &[
     ("figure.plot_display", "needs an open figure with a plot; parity_tests sends it"), ("canvas.image.replace", "needs a selected canvas picture and an imported asset; parity_tests sends it"),
     ("canvas.image.crop", "needs a canvas picture with an asset; parity_tests sends it"), ("canvas.board_memos.set", "needs a canvas page; parity_tests sends it"), ("canvas.page_sections.set", "needs a canvas page; parity_tests sends it"),
     ("web.mapped_edit", "needs an open WebCode file with a mapping; web_mapping_tests sends it"), ("web.open_file", "needs a WebCode project with files; web_mapping_tests sends it"),
+    ("web.refresh", "refresh schedules a preview at the next poll; web_mapping_tests covers it"),
     ("web.edit_mode", "needs an open WebCode board; web_mapping_tests sends it"),
     ("repeat.create", "needs a top-level canvas node and a data table; repeat_groups_tests sends it"), ("repeat.bind", "needs a repeat group; repeat_groups_tests sends it"),
     ("repeat.clear", "needs a repeat group; repeat_groups_tests sends it"), ("repeat.condition_set", "needs a repeat component group; repeat_groups_tests sends it"),
@@ -882,9 +887,10 @@ const KIND_RUN: &[&str] = &[
     "props.image_fit", "props.image_alt",
     "page.notes", "props.variant_style", "layer.move_to", "props.grid", "props.grid_span", "props.padding_sides",
     "props.align_self", "props.stroke_style", "props.gradient", "props.gradient_remove", "text.replace", "text.replace_all", "text.style_range",
-    "doc.paragraph_format", "doc.page_setup", "doc.named_style", "doc.table_columns", "doc.section_break", "doc.footnote", "doc.endnote", "doc.bookmark", "doc.cross_reference", "doc.caption", "doc.text_box", "doc.watermark", "doc.shape", "doc.endnote_position", "doc.page_color", "doc.page_borders", "doc.update_fields",
+    "doc.paragraph_format", "doc.page_setup", "doc.named_style", "doc.table_columns", "doc.section_break", "doc.column_break", "doc.footnote", "doc.endnote", "doc.bookmark", "doc.cross_reference", "doc.caption", "doc.text_box", "doc.watermark", "doc.shape", "doc.endnote_position", "doc.page_color", "doc.page_borders", "doc.update_fields",
+    "doc.table.insert_rows_above", "doc.table.insert_rows_below", "doc.table.insert_columns_left", "doc.table.insert_columns_right", "doc.table.delete_rows", "doc.table.delete_columns", "doc.table.delete_table", "doc.table.split_cell", "doc.table.row_height", "doc.table.align_cells", "doc.table.cell_borders", "doc.table.cell_shading",
     "doc.header_footer", "doc.theme_fonts", "doc.paragraph_style", "doc.track_changes", "doc.copy", "doc.cut", "doc.paste", "doc.comment",
-    "doc.comment_delete", "doc.toc", "doc.revisions", "doc.borders", "doc.shading", "doc.hyperlink", "doc.change_case", "doc.list_template", "doc.list_indent", "view.formatting_marks", "view.ruler", "view.navigation_pane", "edit.select_all", "web.replace_source", "data.edit_cell", "add.table", "add.page_break", "figure.style", "figure.toggle_sheet",
+    "doc.comment_delete", "doc.comment_reply", "doc.comment_done", "doc.toc", "doc.revisions", "doc.revision", "doc.revision_previous", "doc.revision_next", "doc.borders", "doc.shading", "doc.hyperlink", "doc.change_case", "doc.list_template", "doc.list_indent", "view.formatting_marks", "view.ruler", "view.navigation_pane", "edit.select_all", "web.replace_source", "data.edit_cell", "add.table", "add.page_break", "figure.style", "figure.toggle_sheet",
     "data.add_column", "data.add_row", "data.remove_row", "data.remove_column", "add.figure_image",
     "fix.grow_to_min", "fix.darken_text", "fix.grow_box", "fix.shrink_text", "fix.grow_parent", "fix.move_into_page", "text.list",
     "layer.find.next", "layer.find.previous", "canvas.open_url", "canvas.interaction.set", "canvas.interaction.remove",
@@ -1067,6 +1073,7 @@ fn arguments(spec: &CommandSpec, canvas: &str) -> Value {
         "nav.page" | "view.zoom_page" => json!({ "page_index": 0 }),
         // The schema asks for an intent or a mode (no key is required by itself); the segment that keeps the defaults.
         "ai.toggle_intent" => json!({ "mode": "both" }),
+        "home.use_template" => json!({"template":"mobile_app"}),
         "nav.open_project" => json!({ "artifact_id": canvas }),
         "nav.open_file" => json!({ "path": super::test_support::repository_root().join("fixtures/office/basic-preserve.docx") }),
         "edit.rename" => json!({ "name": "새 이름" }),
@@ -1511,7 +1518,32 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
                 json!({ "name": name, "bold": true })
             }
             "doc.table_columns" => json!({ "column_widths": [50, 70] }),
+            table if table.starts_with("doc.table.") => {
+                // These commands work on the cell the caret is in.
+                let ArtifactBody::Flow(flow) = &recorder.app.artifact.as_ref().expect("open").body else { unreachable!() };
+                let cell = flow.sections[0].blocks.iter().find_map(|block| match block {
+                    designllm_contracts::FlowBlock::Table(table) => match &table.rows[0][0].blocks[0] {
+                        designllm_contracts::FlowBlock::Paragraph(paragraph) => Some(paragraph.id.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let range = designllm_contracts::TextRange { paragraph_id: cell.expect("a cell"), start: 1, end: 1 };
+                recorder.app.set_selection(designllm_contracts::Selection { node_ids: Vec::new(), text_range: Some(range) });
+                recorder.settle(host);
+                if table == "doc.table.delete_rows" {
+                    recorder.step(host, "doc.table.insert_rows_below", json!({})).expect("a second row");
+                }
+                match table {
+                    "doc.table.row_height" => json!({ "height": 40.0 }),
+                    "doc.table.align_cells" => json!({ "align": "middle" }),
+                    "doc.table.cell_borders" => json!({ "borders": "all" }),
+                    "doc.table.cell_shading" => json!({ "color": "#FFFF00" }),
+                    _ => json!({}),
+                }
+            }
             "doc.section_break" => json!({ "start": "continuous" }),
+            "doc.column_break" => json!({ "paragraph_id": first, "offset": 2 }),
             "doc.footnote" => json!({ "text": "각주 글" }),
             "doc.endnote" => json!({ "text": "미주 글" }),
             "doc.bookmark" => json!({ "name": "Target" }),
@@ -1531,11 +1563,15 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
             "doc.paragraph_style" => json!({ "paragraph_id": first, "style": "heading 1" }),
             "doc.track_changes" => json!({ "on": true }),
             "doc.comment" => json!({ "paragraph_id": first, "start": 0, "end": 2, "text": "메모 글" }),
-            "doc.comment_delete" => {
+            "doc.comment_delete" | "doc.comment_reply" | "doc.comment_done" => {
                 recorder.step(host, "doc.comment", json!({ "paragraph_id": first, "start": 0, "end": 2, "text": "메모 글" })).expect("a comment");
                 let comments = recorder.app.artifact.as_ref().and_then(|a| a.native.as_ref()).and_then(|n| n.preserved.get(designllm_contracts::DOCX_COMMENTS_KEY).cloned());
-                let id = comments.as_ref().and_then(|c| c[0]["id"].as_str()).expect("the comment is listed").to_owned();
-                json!({ "comment_id": id })
+                let comment = comments.as_ref().and_then(|c| c[0]["id"].as_str()).expect("the comment is listed").to_owned();
+                match id {
+                    "doc.comment_reply" => json!({ "comment_id": comment, "text": "회신 글" }),
+                    "doc.comment_done" => json!({ "comment_id": comment, "done": true }),
+                    _ => json!({ "comment_id": comment }),
+                }
             }
             "doc.toc" => json!({ "paragraph_id": first }),
             "doc.borders" => json!({ "paragraph_id": first, "sides": ["bottom"] }),
@@ -1554,6 +1590,11 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
                 recorder.step(host, "text.replace", json!({ "paragraph_id": first, "start": 0, "end": 0, "text": "새 " })).expect("a tracked edit");
                 json!({ "accept": true })
             }
+            "doc.revision" | "doc.revision_previous" | "doc.revision_next" => {
+                recorder.step(host, "doc.track_changes", json!({ "on": true })).expect("tracking");
+                recorder.step(host, "text.replace", json!({ "paragraph_id": first, "start": 0, "end": 0, "text": "새 " })).expect("a tracked edit");
+                if id == "doc.revision" { json!({ "accept": true, "revision_id": recorder.app.first_revision() }) } else { json!({}) }
+            }
             "doc.copy" | "doc.cut" => json!({ "paragraph_id": first, "start": 0, "end": 2 }),
             "doc.paste" => {
                 // The window's own copy, so the paste keeps its formatting whatever the system clipboard holds.
@@ -1562,8 +1603,11 @@ fn prepare_kind(host: &mut Host, id: &str) -> (Recorder, Value) {
             }
             _ => json!({}),
         };
-        recorder.app.select_paragraph(first, "첫째 문단");
-        recorder.settle(host);
+        // A table command keeps the caret its arm put in a cell.
+        if !id.starts_with("doc.table.") {
+            recorder.app.select_paragraph(first, "첫째 문단");
+            recorder.settle(host);
+        }
         return (recorder, args);
     }
     if id == "web.replace_source" {
@@ -3889,16 +3933,17 @@ fn queued_file_export_preserves_and_reports_the_queued_revision() {
 #[test]
 fn queued_file_export_preserves_explicit_loss_consent_target_and_actual_results() {
     let mut host = Host::start();
-    let fixture = std::fs::canonicalize(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/hwpx/opaque-image-preserve.hwpx"))
-        .expect("shared HWPX export-loss fixture");
+    // Two of its rectangles are filled with a picture, which the page does not draw.
+    let fixture = std::fs::canonicalize(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../formats/hwp/tests/fixtures/drawing/D06.hwp"))
+        .expect("the HWP export-loss fixture");
     let opened = host
         .call(
             "artifact.open",
-            json!({ "request_id": designllm_contracts::new_id(), "actor": "test", "path": fixture.to_string_lossy(), "kind": "hwpx" }),
+            json!({ "request_id": designllm_contracts::new_id(), "actor": "test", "path": fixture.to_string_lossy(), "kind": "hwp" }),
         )
-        .expect("the HWPX fixture opens in the real Host");
-    let hwpx = opened["id"].as_str().expect("opened artifact id").to_owned();
-    let mut recorder = Recorder::open(&mut host, &hwpx);
+        .expect("the HWP fixture opens in the real Host");
+    let hwp = opened["id"].as_str().expect("opened artifact id").to_owned();
+    let mut recorder = Recorder::open(&mut host, &hwp);
     let target = std::env::temp_dir().join(format!("designllm-ai-export-{}.pdf", designllm_contracts::new_id()));
     let target_text = target.to_string_lossy().into_owned();
     let no_loss_consent = json!({ "format": "pdf", "target_path": target_text, "scope": "page", "allowed_losses": [] });
@@ -3915,9 +3960,9 @@ fn queued_file_export_preserves_explicit_loss_consent_target_and_actual_results(
     assert_eq!(requests[0].1["dry_run"], Value::Null, "agent export is one actual write, not a dry-run dialog flow");
     assert_eq!(requests[0].1["options"]["allowed_losses"], json!([]), "loss consent is never inferred");
     assert_eq!(host.call("ui.command.get", json!({ "run_id": loss_run })).unwrap()["status"], "delivered");
-    let refusal = host.call("artifact.export", requests[0].1.clone()).expect_err("Core refuses the unaccepted floating object loss");
+    let refusal = host.call("artifact.export", requests[0].1.clone()).expect_err("Core refuses the unaccepted loss of an object that is not drawn");
     assert_eq!(refusal.code, designllm_contracts::ErrorCode::ExportLossRequired);
-    assert!(refusal.diagnostics.iter().any(|diagnostic| diagnostic.code == "HWPX_FLOATING_OBJECT_NOT_RENDERED"));
+    assert!(refusal.diagnostics.iter().any(|diagnostic| diagnostic.code == designllm_contracts::page_losses::OBJECT_NOT_RENDERED));
     let mut allowed_loss_codes = Vec::new();
     for diagnostic in refusal.diagnostics.iter().filter(|diagnostic| diagnostic.blocking) {
         if !allowed_loss_codes.contains(&diagnostic.code) {
@@ -3949,7 +3994,7 @@ fn queued_file_export_preserves_explicit_loss_consent_target_and_actual_results(
     assert_eq!(finished["status"], "completed");
     let bytes = std::fs::read(&target).expect("the accepted PDF was written");
     assert!(bytes.starts_with(b"%PDF"));
-    assert_eq!(finished["result"]["revision"], json!(host.artifact(&hwpx).revision), "the agent sees the actual export revision");
+    assert_eq!(finished["result"]["revision"], json!(host.artifact(&hwp).revision), "the agent sees the actual export revision");
     assert_eq!(finished["result"]["target_path"], target_text);
     assert_eq!(finished["result"]["sha256"], designllm_contracts::sha256(&bytes));
 
@@ -6537,8 +6582,15 @@ fn queued_canvas_table_commands_wait_for_apply_and_keep_flow_table_behavior() {
     slide_recorder.settle(&mut host);
     let slide_list = host.call("ui.command.list", json!({ "view_id": slide_recorder.app.ui.view_id.clone() })).expect("the Slides registry");
     for id in ["canvas.table.add", "canvas.table.add_row", "canvas.table.remove_row", "canvas.table.add_column", "canvas.table.remove_column", "canvas.table.set_header"] {
-        assert!(!slide_list["commands"].as_array().unwrap().iter().find(|item| item["id"] == id).unwrap()["enabled"].as_bool().unwrap(), "Slides must not advertise {id}");
+        assert_eq!(slide_list["commands"].as_array().unwrap().iter().find(|item| item["id"] == id).unwrap()["enabled"], id == "canvas.table.add", "Slides: {id}");
     }
+    let added = complete_queued_table_change(&mut slide_recorder, &mut host, "canvas.table.add",
+        json!({"rows": 3, "columns": 4, "at": {"x": 400, "y": 200}}), &slides);
+    let table = host.call("artifact.inspect", json!({"artifact_id": slides, "office_objects": true})).unwrap();
+    assert_eq!(table["objects"][0]["rows"], 3);
+    assert_eq!(table["objects"][0]["columns"], 4);
+    assert_eq!(table["objects"][0]["id"], added["changed_ids"][0]);
+    assert!(slide_recorder.app.office_editor.is_none(), "an agent's insert keeps the user's focus");
 }
 
 fn complete_queued_table_design_change(recorder: &mut Recorder, host: &mut Host, args: Value, artifact_id: &str) -> Value {

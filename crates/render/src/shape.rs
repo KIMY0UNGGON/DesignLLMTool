@@ -15,6 +15,27 @@ pub fn mul_div_round(a: i64, b: i64, c: i64) -> i64 {
     (q + adj) as i64
 }
 
+/// Scale the already spaced advances about each grapheme's pen. Hangul can use a different scale per language class.
+pub fn scale_advances(shaped: &mut ShapedText, milli: impl Fn(usize) -> u32) {
+    let count = shaped.caret_x.len().saturating_sub(1);
+    if count == 0 { return; }
+    let scaled = |x, k| mul_div_round(x, i64::from(milli(k)), 1000);
+    let old = shaped.caret_x.clone();
+    for k in 0..count {
+        shaped.caret_x[k + 1] = shaped.caret_x[k] + scaled(old[k + 1] - old[k], k);
+    }
+    for glyph in &mut shaped.glyphs {
+        let k = (glyph.grapheme_start as usize).min(count - 1);
+        glyph.position.x = shaped.caret_x[k] + scaled(glyph.position.x - old[k], k);
+        glyph.advance_x = scaled(glyph.advance_x, k);
+    }
+    for (rect, x) in shaped.grapheme_rects.iter_mut().zip(shaped.caret_x.windows(2)) {
+        (rect.x, rect.width) = (x[0], x[1] - x[0]);
+    }
+    for (k, gap) in shaped.east_asian_spacing.iter_mut().enumerate().take(count) { *gap = scaled(*gap, k); }
+    shaped.size.width += shaped.caret_x[count] - old[count];
+}
+
 /// Graphemes drawn without glyphs and with zero advance (layout handles tabs and breaks).
 pub fn is_control_grapheme(g: &str) -> bool {
     g.chars().all(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
@@ -36,7 +57,8 @@ pub fn balance_neighbor(g: &str) -> bool {
 /// The families Word 16 draws a grapheme in when the run's font is not installed or lacks it (`TextShaping::word_fonts`;
 /// docs/office/word-font-model.md §4.2, §4.3): Batang for East Asian text, Cambria for Latin, Greek and Cyrillic text and their
 /// punctuation, Leelawadee UI for Thai, Nirmala UI for Devanagari, Segoe UI Symbol then Segoe UI Emoji for the rest, Segoe UI Emoji
-/// first for an emoji character (Unicode `Emoji=Yes`: Word drew ☎ in Segoe UI Emoji, ★ and ✓ in Segoe UI Symbol).
+/// first for an emoji character (Unicode `Emoji=Yes`: Word drew ☎ in Segoe UI Emoji, ★ and ✓ in Segoe UI Symbol). Enclosed numbers
+/// and letters are drawn in Cambria Math or MS Gothic (record 313, measured in runs of Times New Roman and Arial).
 pub(crate) fn word_fallbacks(g: &str) -> &'static [&'static str] {
     use unicode_properties::UnicodeEmoji;
     let Some(c) = g.chars().next() else { return &[] };
@@ -47,13 +69,23 @@ pub(crate) fn word_fallbacks(g: &str) -> &'static [&'static str] {
     if is_east_asian(g) || spacing_class(g) == SpacingClass::EastAsian {
         return &["Batang"];
     }
+    if ms_gothic_enclosed(g) {
+        return &["MS Gothic"];
+    }
     match c as u32 {
+        // ①-⑳, ⓪, ⓫-⓴, ⓿ and ❶-❿ (record 313).
+        0x2460..=0x2473 | 0x24EA..=0x24F4 | 0x24FF | 0x2776..=0x277F => &["Cambria Math"],
         0x0E00..=0x0E7F => &["Leelawadee UI"],
         0x0900..=0x097F => &["Nirmala UI"],
         0x0000..=0x052F | 0x1E00..=0x1FFF | 0x2000..=0x206F | 0x20A0..=0x20CF => &["Cambria"],
         _ if c.is_emoji_char() => &["Segoe UI Emoji", "Segoe UI Symbol"],
         _ => &["Segoe UI Symbol", "Segoe UI Emoji"],
     }
+}
+
+/// ⑴-⒇, ⒈-⒛, ⒜-⒵ and ⓐ-ⓩ, which Word draws in MS Gothic, on its East Asian line, when the run's font lacks them (record 313).
+fn ms_gothic_enclosed(g: &str) -> bool {
+    g.chars().next().is_some_and(|c| matches!(c as u32, 0x2474..=0x24B5 | 0x24D0..=0x24E9))
 }
 
 /// Whether a font name has Hangul: Word draws all text of such a font that is not installed in Batang (word-font-model.md §4.2).
@@ -68,6 +100,22 @@ enum SpacingClass { EastAsian, Letter, Digit, Other }
 /// Hangul syllables and jamo, Han ideographs and kana are East Asian; letters of other scripts (Latin, Greek, Cyrillic …) are
 /// letters and ASCII digits digits. CJK punctuation, fullwidth forms, spacing modifier letters, other punctuation and symbols take
 /// no space.
+/// The HWP/HWPX language class of a grapheme, the index of its percent in `TextShaping::char_spacing_percent`: 0 Hangul, 1 Latin
+/// (ASCII, blanks, Latin letters, `“`), 2 Hanja, 3 Japanese (kana), 4 other, 5 symbol (CJK punctuation, general punctuation,
+/// fullwidth forms, Greek, Cyrillic), 6 user. Measured in docs/office/hangul-character-shape-model.md §자간; the ranges
+/// without a measured character are assumptions (4 for scripts without one).
+pub fn hwp_character_class(g: &str) -> usize {
+    let Some(c) = g.chars().next() else { return 1 };
+    match c as u32 {
+        0xFF61..=0xFF9F | 0x3040..=0x30FF | 0x31F0..=0x31FF => 3,
+        0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF => 0,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFF => 2,
+        0x20..=0x7E | 0xA0..=0x024F | 0x2018..=0x201F => 1,
+        0x2000..=0x2BFF | 0x3000..=0x303F | 0xFF00..=0xFFEF | 0x0370..=0x04FF => 5,
+        _ => 4,
+    }
+}
+
 fn spacing_class(g: &str) -> SpacingClass {
     let Some(c) = g.chars().next() else { return SpacingClass::Other };
     match c as u32 {
@@ -188,6 +236,8 @@ pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<Sha
     // A format's character spacing (`TextShaping::spacing`) stands in for an unset `letter_spacing`.
     let letter_spacing = style.letter_spacing.or_else(|| style.shaping.map(|shaping| shaping.spacing)).filter(|v| *v != 0);
     let spaced = letter_spacing.is_some();
+    // HWP/HWPX 자간 by class (`TextShaping::char_spacing_percent`): replaces the run's `letter_spacing` in the loop below.
+    let char_percents = style.shaping.and_then(|shaping| shaping.char_spacing_percent);
     const NO_LIGATURES: [rustybuzz::Feature; 2] = [
         rustybuzz::Feature { tag: rustybuzz::ttf_parser::Tag::from_bytes(b"liga"), value: 0, start: 0, end: u32::MAX },
         rustybuzz::Feature { tag: rustybuzz::ttf_parser::Tag::from_bytes(b"clig"), value: 0, start: 0, end: u32::MAX },
@@ -261,7 +311,8 @@ pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<Sha
         descent = descent.max(scale(-i64::from(face.descender), upem));
         line_gap = line_gap.max(scale(i64::from(face.line_gap), upem));
         win_descent = win_descent.max(scale(i64::from(face.win_descent), upem));
-        let face_east_asian = face.east_asian && (named == Some(face_id) || seg.graphemes.clone().any(|k| is_east_asian(graphemes[k].1)));
+        let draws_east_asian = |k: usize| is_east_asian(graphemes[k].1) || (word_fonts && ms_gothic_enclosed(graphemes[k].1));
+        let face_east_asian = face.east_asian && (named == Some(face_id) || seg.graphemes.clone().any(draws_east_asian));
         east_asian |= face_east_asian;
         let (above, below) = word_sides(&face, face_east_asian);
         word_above = word_above.max(above);
@@ -340,14 +391,21 @@ pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<Sha
     // v1.2 letter spacing: after every grapheme (CSS), not after tabs and line breaks. With balanced single-byte widths an East
     // Asian grapheme drawn in a double-byte face (average width half its em: Batang, Gulim, Gungsuh, MS Gothic, SimSun; not Malgun
     // Gothic, 함초롬바탕, Noto Sans KR) takes the spacing twice (docs/office/word-balance-model.md §8).
-    if letter_spacing.is_some() || extra.iter().any(|e| *e != 0) {
+    if letter_spacing.is_some() || char_percents.is_some() || extra.iter().any(|e| *e != 0) {
         let ls = letter_spacing.unwrap_or(0);
         let double_byte = |g: usize| {
             balanced && is_east_asian(graphemes[g].1) && assigned[g].is_some_and(|face| book.face(face).double_byte)
         };
+        // Each grapheme's own advance (all its glyphs, before the shift below moves them), for the class percents.
+        let mut own = vec![0i64; n];
+        if char_percents.is_some() {
+            for glyph in glyphs.iter() { if let Some(w) = own.get_mut(glyph.grapheme_start as usize) { *w += glyph.advance_x; } }
+        }
         let mut shift = vec![0i64; n + 1];
         for g in 0..n {
-            let spacing = if is_control_grapheme(graphemes[g].1) { 0 } else if ls != 0 && double_byte(g) { 2 * ls } else { ls };
+            let spacing = if is_control_grapheme(graphemes[g].1) { 0 }
+                else if let Some(percents) = char_percents { mul_div_round(own[g], percents[hwp_character_class(graphemes[g].1)], 100) }
+                else if ls != 0 && double_byte(g) { 2 * ls } else { ls };
             shift[g + 1] = shift[g] + extra[g] + spacing;
         }
         for (k, g) in caret.iter_mut().enumerate() { *g += shift[k]; }

@@ -139,6 +139,7 @@ h1 { max-width: 560px; margin: 0 0 18px; font-size: clamp(36px, 7vw, 76px); line
 .summary { max-width: 420px; color: #C8C8C8; font-size: 17px; line-height: 1.55; }
 .pulse { display: block; width: 12px; height: 12px; margin-top: 38px; border-radius: 50%; background: #E0A27A; box-shadow: 0 0 18px #E0A27A; animation: pulse 760ms ease-in-out infinite alternate; }
 @keyframes pulse { from { transform: scale(.72); opacity: .52; } to { transform: scale(1.18); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
 @media (max-width: 600px) { body { padding: 12px; } .stage { min-height: 460px; border-radius: 18px; } .copy { padding: 72px 28px; } }
 </style>
 </head>
@@ -220,9 +221,10 @@ const WEBGL_ANIMATION_SCRIPT: &str = r#"(() => {
     let firstTransform = null;
     let frames = 0;
     const started = performance.now();
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
     const draw = now => {
       resize();
-      gl.uniform1f(time, (now - started) / 1000);
+      gl.uniform1f(time, reduced.matches ? 0 : (now - started) / 1000);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       frames += 1;
       if (frames === 1) firstTransform = getComputedStyle(pulse).transform;
@@ -253,6 +255,91 @@ const WEBGL_ANIMATION_SCRIPT: &str = r#"(() => {
   }
 })();
 "#;
+
+/// A page whose one entrance animation is played by the bundled anime.js. Every file is local, so the page also plays offline.
+const MOTION_SHOWCASE_TEMPLATE_ID: &str = "motion_showcase";
+const MOTION_SHOWCASE_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__DLM_TITLE__</title>
+<link rel="stylesheet" href="./styles.css">
+<script defer src="./anime.umd.min.js"></script>
+<script defer src="./motion.js"></script>
+</head>
+<body>
+<main class="stage">
+  <section class="copy">
+    <h1 data-dlm-map="heading">__DLM_TITLE__</h1>
+    <p data-dlm-map="summary">One entrance spreads from the centre of the field, then the page rests. The motion runs offline and stays still when the system asks for reduced motion.</p>
+    <button id="replay" type="button" hidden>Replay</button>
+  </section>
+  <div id="field" class="field" aria-hidden="true"></div>
+</main>
+</body>
+</html>
+"##;
+const MOTION_SHOWCASE_STYLES: &str = r##":root {
+  color-scheme: dark;
+  --color-ground: #12231D;
+  --color-surface: #1A3129;
+  --color-ink: #EFF5F0;
+  --color-accent: #E9B44C;
+  --color-secondary: #4F8B76;
+}
+* { box-sizing: border-box; }
+body { min-height: 100vh; margin: 0; display: grid; align-items: center; background: var(--color-ground); color: var(--color-ink); font-family: "Segoe UI", system-ui, sans-serif; }
+.stage { width: min(1120px, 100%); margin: 0 auto; padding: 48px 32px; display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; }
+h1 { margin: 0 0 20px; font-size: clamp(36px, 5vw, 64px); line-height: 1.04; text-wrap: balance; overflow-wrap: anywhere; }
+p { max-width: 44ch; margin: 0 0 32px; color: color-mix(in srgb, var(--color-ink) 78%, var(--color-ground)); font-size: 17px; line-height: 1.6; }
+button { min-height: 44px; padding: 0 24px; border: 0; border-radius: 6px; background: var(--color-accent); color: var(--color-ground); font: inherit; font-weight: 600; cursor: pointer; transition: transform 140ms ease-out; }
+button:active { transform: scale(.97); }
+button:focus-visible { outline: 2px solid var(--color-ink); outline-offset: 3px; }
+.field { display: grid; grid-template-columns: repeat(11, minmax(0, 1fr)); gap: 8px; padding: 20px; border-radius: 6px; background: var(--color-surface); }
+.tile { aspect-ratio: 1; border-radius: 4px; background: color-mix(in srgb, var(--color-accent) calc(100% - var(--ring) * 18%), var(--color-secondary)); }
+@media (max-width: 760px) { .stage { grid-template-columns: minmax(0, 1fr); gap: 40px; padding: 32px 20px; } .field { gap: 5px; padding: 12px; } }
+@media (prefers-reduced-motion: reduce) { button { transition: none; } button:active { transform: none; } }
+"##;
+const MOTION_SHOWCASE_SCRIPT: &str = r##"(() => {
+  const field = document.getElementById('field');
+  const replay = document.getElementById('replay');
+  const columns = 11;
+  const rows = 9;
+  for (let index = 0; index < columns * rows; index += 1) {
+    const across = index % columns - (columns - 1) / 2;
+    const down = Math.floor(index / columns) - (rows - 1) / 2;
+    const tile = document.createElement('div');
+    tile.className = 'tile';
+    tile.style.setProperty('--ring', Math.min(5.5, Math.hypot(across, down)).toFixed(2));
+    field.append(tile);
+  }
+
+  const { animate, stagger } = window.anime;
+  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let entrance = null;
+  const play = () => {
+    if (entrance) entrance.revert();
+    entrance = null;
+    replay.hidden = reduced.matches;
+    // The tiles are drawn in their final state, so without motion there is nothing else to do.
+    if (reduced.matches) return;
+    entrance = animate(field.children, {
+      opacity: [0, 1],
+      scale: [0.7, 1],
+      duration: 480,
+      delay: stagger(55, { grid: [columns, rows], from: 'center' }),
+      ease: 'outCubic',
+    });
+  };
+  replay.addEventListener('click', play);
+  reduced.addEventListener('change', play);
+  play();
+})();
+"##;
+/// The published bundle, unchanged (assets/web-libs/MANIFEST.json), and the licence text that goes with every copy of it.
+const ANIME_BUNDLE: &str = include_str!("../../../../assets/web-libs/anime.umd.min.js");
+const ANIME_LICENSE: &str = include_str!("../../../../assets/web-libs/anime.LICENSE.txt");
 
 fn webgl_animation_template_html(title: &str, size: Option<Size>) -> DltResult<String> {
     let mut html = WEBGL_ANIMATION_HTML.replace("__DLM_TITLE__", &html::escape_text(title));
@@ -405,13 +492,15 @@ impl EngineAdapter for WebEngine {
     }
 
     fn templates(&self) -> Vec<designllm_contracts::TemplateInfo> {
-        vec![designllm_contracts::TemplateInfo {
-            id: WEBGL_ANIMATION_TEMPLATE_ID.into(),
-            kind: ArtifactKind::WebCode,
-            title: "WebGL animation".into(),
-            preset: None,
-            size: None,
-        }]
+        [(WEBGL_ANIMATION_TEMPLATE_ID, "WebGL animation"), (MOTION_SHOWCASE_TEMPLATE_ID, "Motion showcase")]
+            .map(|(id, title)| designllm_contracts::TemplateInfo {
+                id: id.into(),
+                kind: ArtifactKind::WebCode,
+                title: title.into(),
+                preset: None,
+                size: None,
+            })
+            .into()
     }
 
     fn create(&self, request: &CreateRequest, _context: &EngineContext<'_>) -> DltResult<Artifact> {
@@ -430,6 +519,18 @@ impl EngineAdapter for WebEngine {
                 files.insert("index.html".to_string(), WebFile { sha256: sha256(html.as_bytes()), content: html });
                 let script = WEBGL_ANIMATION_SCRIPT.to_owned();
                 files.insert("animation.js".to_string(), WebFile { sha256: sha256(script.as_bytes()), content: script });
+            }
+            Some(MOTION_SHOWCASE_TEMPLATE_ID) => {
+                let html = MOTION_SHOWCASE_HTML.replace("__DLM_TITLE__", &html::escape_text(&title));
+                for (path, content) in [
+                    ("index.html", html.as_str()),
+                    ("styles.css", MOTION_SHOWCASE_STYLES),
+                    ("motion.js", MOTION_SHOWCASE_SCRIPT),
+                    ("anime.umd.min.js", ANIME_BUNDLE),
+                    ("anime.LICENSE.txt", ANIME_LICENSE),
+                ] {
+                    files.insert(path.to_string(), WebFile { sha256: sha256(content.as_bytes()), content: content.to_owned() });
+                }
             }
             Some(other) => return Err(unsupported("TEMPLATE", format!("template {other} is not available"))),
         }
@@ -683,7 +784,7 @@ impl EngineAdapter for WebEngine {
         let doc = web_doc(artifact)?;
         let diagnostics = validate_project(doc);
         crate::canvas::model::into_result(diagnostics.clone())?;
-        match request.format.as_str() {
+        match request.format.trim().to_ascii_lowercase().as_str() {
             "zip" => {
                 let entries: Vec<(String, Vec<u8>)> =
                     doc.files.iter().map(|(path, f)| (path.clone(), f.content.as_bytes().to_vec())).collect();
@@ -734,5 +835,129 @@ mod tests {
         assert!(diagnostics.iter().any(|d| d.blocking && d.code == "WEB_HASH_STALE"));
         let missing = WebDocument { entry: "app.html".into(), files: BTreeMap::new() };
         assert!(validate_project(&missing).iter().any(|d| d.blocking && d.code == "WEB_ENTRY_MISSING"));
+    }
+
+    /// One stored input file.
+    struct Stored(Vec<u8>);
+    impl designllm_contracts::AssetStore for Stored {
+        fn put(&self, bytes: &[u8], mime: &str) -> DltResult<designllm_contracts::AssetRef> {
+            Ok(designllm_contracts::AssetRef { sha256: sha256(bytes), mime: mime.into(), bytes: bytes.len() as u64 })
+        }
+        fn read(&self, _: &designllm_contracts::AssetRef) -> DltResult<Vec<u8>> {
+            Ok(self.0.clone())
+        }
+        fn lookup(&self, _: &str) -> DltResult<designllm_contracts::AssetRef> {
+            unreachable!()
+        }
+    }
+
+    fn with_context<T>(stored: &[u8], run: impl FnOnce(&EngineContext<'_>) -> T) -> T {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = designllm_render::Renderer::bundled_only(&fonts).expect("the bundled fonts");
+        run(&EngineContext { assets: &Stored(stored.to_vec()), renderer: &renderer })
+    }
+
+    fn create(template: &str) -> Artifact {
+        let request: CreateRequest = serde_json::from_value(json!({ "kind": "web_code", "title": "Field <notes>", "template": template })).expect("a request");
+        with_context(b"", |context| WebEngine.create(&request, context)).expect("the template")
+    }
+
+    fn open(bytes: &[u8]) -> Artifact {
+        let asset = designllm_contracts::AssetRef { sha256: sha256(bytes), mime: "application/octet-stream".into(), bytes: bytes.len() as u64 };
+        let input = OpenInput { kind: ArtifactKind::WebCode, title: "Field".into(), asset };
+        with_context(bytes, |context| WebEngine.open(&input, context)).expect("the project opens")
+    }
+
+    fn export(artifact: &Artifact, format: &str) -> EncodedOutput {
+        let request: ExportRequest = serde_json::from_value(json!({
+            "artifact_id": artifact.id, "expected_revision": artifact.revision, "format": format, "required_editability": "none",
+            "allowed_losses": [], "profile": { "dpi": 96, "transparent": false }
+        }))
+        .expect("a request");
+        with_context(b"", |context| WebEngine.export(artifact, &request, context)).expect("the export")
+    }
+
+    #[test]
+    fn web_export_accepts_case_and_surrounding_whitespace() {
+        let artifact = create("blank");
+        for (canonical, variant) in [("html", "HTML"), ("html", " HtMl "), ("zip", "\tZiP\n")] {
+            let expected = export(&artifact, canonical);
+            let actual = export(&artifact, variant);
+            assert_eq!(actual.mime, expected.mime);
+            assert_eq!(actual.bytes, expected.bytes);
+        }
+    }
+
+    #[test]
+    fn every_template_passes_its_own_checks_without_a_finding() {
+        for template in ["blank", WEBGL_ANIMATION_TEMPLATE_ID, MOTION_SHOWCASE_TEMPLATE_ID] {
+            let artifact = create(template);
+            let found = with_context(b"", |context| WebEngine.validate(&artifact, context));
+            assert!(found.is_empty(), "{template}: {found:?}");
+        }
+        assert_eq!(WebEngine.templates().len(), 2);
+    }
+
+    #[test]
+    fn the_motion_template_is_offline_and_respects_reduced_motion() {
+        let artifact = create(MOTION_SHOWCASE_TEMPLATE_ID);
+        let doc = web_doc(&artifact).expect("a project");
+        let text = |path: &str| doc.files[path].content.as_str();
+        assert!(text("index.html").contains("Field &lt;notes&gt;") && !text("index.html").contains("__DLM_TITLE__"));
+        for (path, file) in &doc.files {
+            // The licence text names its own project; no other file holds an address, so nothing can be fetched.
+            if path != "anime.LICENSE.txt" {
+                assert!(!file.content.contains("http://") && !file.content.contains("https://") && !file.content.contains("@import"), "{path}");
+            }
+        }
+        let root = text("styles.css").split('}').next().expect("the root rule");
+        for role in ["ground", "surface", "ink", "accent", "secondary"] {
+            assert!(root.contains(&format!("--color-{role}: #")), "{role}: the roles of design_guide topic palette");
+        }
+        assert!(text("styles.css").contains("@media (prefers-reduced-motion: reduce)"));
+        assert!(text("motion.js").contains("if (reduced.matches) return;"));
+    }
+
+    #[test]
+    fn the_bundled_library_is_the_file_its_manifest_records() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../../assets/web-libs/MANIFEST.json")).expect("the manifest");
+        let libraries = manifest["libraries"].as_array().expect("the libraries");
+        assert_eq!(libraries.len(), 1);
+        let anime = &libraries[0];
+        for key in ["name", "version", "source_url", "license", "sha256", "notice"] {
+            assert!(anime[key].as_str().is_some_and(|value| !value.is_empty()), "{key}");
+        }
+        assert_eq!((anime["license"].as_str(), anime["modified"].as_bool()), (Some("MIT"), Some(false)));
+        assert_eq!(anime["sha256"], sha256(ANIME_BUNDLE.as_bytes()));
+        assert!(ANIME_BUNDLE[..400].contains("MIT") && ANIME_LICENSE.contains("Permission is hereby granted, free of charge"));
+    }
+
+    #[test]
+    fn the_motion_template_survives_native_zip_and_html_export() {
+        let artifact = create(MOTION_SHOWCASE_TEMPLATE_ID);
+        let contents = |artifact: &Artifact| web_doc(artifact).expect("a project").files.iter().map(|(path, file)| (path.clone(), file.content.clone())).collect::<Vec<_>>();
+
+        let native = with_context(b"", |context| WebEngine.encode_native(&artifact, context)).expect("the project file");
+        assert_eq!(contents(&open(&native.bytes)), contents(&artifact));
+        assert_eq!(contents(&open(&export(&artifact, "zip").bytes)), contents(&artifact));
+
+        // One file: both scripts and the style are in it, the library runs before the script that uses it, and both after the page.
+        let exported = export(&artifact, "html");
+        let html = String::from_utf8(exported.bytes.clone()).expect("UTF-8");
+        assert!(!html.contains("src=\"./") && !html.contains("href=\"./"), "no reference to a local file is left");
+        let at = |part: &str| html.find(part).unwrap_or_else(|| panic!("{part} is in the page"));
+        assert_eq!(html.matches(ANIME_LICENSE).count(), 1);
+        assert!(html.contains(ANIME_BUNDLE));
+        let bundle = ANIME_BUNDLE.lines().rev().find(|line| line.len() > 200).expect("the code of the bundle");
+        assert!(at("id=\"replay\"") < at(&bundle[..200]) && at(&bundle[..200]) < at("const { animate, stagger } = window.anime;"));
+        assert!(at("--color-accent: #E9B44C;") < at("<main"));
+        assert_eq!(html.matches("<script defer>").count(), 2, "defer is kept");
+        assert_eq!(exported.diagnostics.iter().filter(|d| d.code == "WEB_INLINED").count(), 3);
+        let reopened = open(html.as_bytes());
+        let found = with_context(b"", |context| WebEngine.validate(&reopened, context));
+        assert!(found.is_empty(), "{found:?}");
+        if let Some(folder) = std::env::var_os("DLT_WRITE_WEB_EXPORT") {
+            std::fs::write(std::path::Path::new(&folder).join("motion_showcase.html"), html).expect("the exported page");
+        }
     }
 }

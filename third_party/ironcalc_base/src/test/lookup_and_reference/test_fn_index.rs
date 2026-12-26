@@ -151,3 +151,21 @@ fn test_index_range_missing_row_spills_column() {
     assert_eq!(model._get_text("D1"), "30");
     assert_eq!(model._get_text("D2"), "40");
 }
+
+#[test]
+fn test_index_two_dimensional_reference_requires_column() {
+    let mut model = new_empty_model();
+    model._set("A1", "1");
+    model._set("B1", "2");
+    model._set("A2", "3");
+    model._set("B2", "4");
+    model._set("D1", "=INDEX(A1:B2,2)");
+    model._set("D2", "=SUM(INDEX(A1:B2,2))");
+    model._set("D3", "=INDEX(A1:B2,0)");
+    model._set("D4", "=INDEX(A1:B2,2,1)");
+    model.evaluate();
+    assert_eq!(model._get_text("D1"), "#REF!");
+    assert_eq!(model._get_text("D2"), "#REF!");
+    assert_eq!(model._get_text("D3"), "#REF!");
+    assert_eq!(model._get_text("D4"), "3");
+}

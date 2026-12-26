@@ -2,13 +2,15 @@
 //! coordinates; each command updates the guard plan so the saved file can be checked.
 use crate::guard::{NamedStylePlan, PicturePlan, Plan};
 use crate::inspect;
+use crate::lists;
 use crate::project::{self, emu_to_hu, IdMap, LocKind, NodeLoc};
 use crate::view::{self, CharStyle, DocView, ParaView};
 use designllm_contracts::*;
 use designllm_contracts::media_header::{self, png_size, FIGURE_REPRESENTATIONS};
-use designllm_flow::{find_paragraph, LogicalParagraph};
+use designllm_flow::{find_paragraph, hangul_lists::same_list, LogicalParagraph};
 use rhwp::model::control::Control;
-use rhwp::model::shape::{TextWrap, VertRelTo};
+use rhwp::model::paragraph::{ColumnBreakType, Paragraph as RParagraph, RangeTag};
+use rhwp::model::style::HeadType;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -18,10 +20,16 @@ pub type Core = rhwp::DocumentCore;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParaAt { pub section: usize, pub para: usize, #[serde(default)] pub cell: Option<[usize; 3]> }
 
+impl ParaAt {
+    /// The path that `NodeLoc` and `lists` use: section, paragraph, then control, cell and paragraph.
+    fn path(&self) -> Vec<usize> { [self.section, self.para].into_iter().chain(self.cell.into_iter().flatten()).collect() }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum NativeEdit {
-    /// Replace `delete` characters at scalar `offset` (control characters excluded) with `text`.
+    /// Replace `delete` characters at scalar `offset` (control characters excluded) with `text`. In a paragraph without text,
+    /// offset 0 is before its inline objects and offset 1 after all of them (rhwp reads an offset past the text so).
     Text { at: ParaAt, offset: usize, delete: usize, text: String },
     CharFormat { at: ParaAt, start: usize, end: usize, props: Value },
     ParaFormat { at: ParaAt, props: Value },
@@ -30,10 +38,14 @@ pub enum NativeEdit {
     PageDef { section: usize, props: Value },
     ColumnWidths { section: usize, para: usize, control: usize, widths: Vec<u32> },
     InsertParagraph { section: usize, para: usize },
-    /// New first paragraph of a section: the first paragraph is split at its start, as Hangul does on Enter there. The
-    /// section definition controls stay with the new (empty) first paragraph; the old text follows in the next one.
+    /// New empty first paragraph of a section, with the shapes of the old first one. It takes the section and column
+    /// definitions; the old paragraph follows with its text and every other control (see `take_definitions`).
     InsertLeadingParagraph { section: usize },
+    /// Separate the text from its trailing table before inserting a paragraph between the blocks.
+    SplitTable { section: usize, para: usize },
     DeleteParagraph { section: usize, para: usize },
+    /// Remove the one picture or table in a text paragraph, keeping the paragraph itself.
+    RemoveObject { section: usize, para: usize, control: usize },
     /// Enter (record 412): top-level paragraph `at` ends at native scalar `offset`, and the characters after it go to a new
     /// paragraph right after it with the same paragraph shape and style but no page break, as Hangul's Enter does.
     SplitParagraph { at: ParaAt, offset: usize },
@@ -60,6 +72,11 @@ pub enum NativeEdit {
     /// runs that follow it (paragraphs of that style, runs on the style's previous shape, in the
     /// body and in table cells) point to the copy; every other run keeps its shape.
     NamedStyleChar { style: usize, props: Value },
+    /// Paragraph `at` changes from paragraph style `from` to `style` (STYLE indexes) by the rule of `restyle`. Without `from`
+    /// it takes the style's shapes as they are: a new paragraph, or one given the style it already has.
+    ParagraphStyle { at: ParaAt, from: Option<usize>, style: usize },
+    /// Paragraph `at` gets the number, bullet or level `head`, after `add` was added to the definitions of the document.
+    ListHead { at: ParaAt, head: lists::Head, #[serde(default, skip_serializing_if = "Option::is_none")] add: Option<lists::Definition> },
 }
 
 /// Named style changes one edit history may hold: each appends one character shape.
@@ -110,6 +127,44 @@ fn image_bytes(assets: &dyn AssetStore, asset: &AssetRef) -> DltResult<(Vec<u8>,
     if sha256(&data) != asset.sha256 || data.len() as u64 != asset.bytes { return Err(DltError::new(ErrorCode::IntegrityError, "Picture asset bytes do not match their hash")); }
     let (w, h) = designllm_render::image_pixel_size(&data).filter(|(w, h)| *w > 0 && *h > 0).ok_or_else(|| DltError::invalid(format!("The {} image has no readable pixel size", asset.mime)))?;
     Ok((data, w, h))
+}
+
+/// Hangul scales the original picture coordinate space. Its corners, crop and image extent stay put.
+pub(super) fn resize_picture(rs: &mut [inspect::Record], p: usize, c: usize, bounds: &Rect) -> DltResult<u16> {
+    if bounds.x != 0 || bounds.y != 0 {
+        return Err(DltError::unsupported("HWP picture position cannot change"));
+    }
+    let size = |n| u32::try_from(emu_to_hu(n)).ok().filter(|v| (1..=i32::MAX as u32).contains(v))
+        .ok_or_else(|| DltError::invalid("HWP picture size must be positive and fit in HWPUNIT"));
+    let (w, h) = (size(bounds.width)?, size(bounds.height)?);
+    let tree = inspect::build_tree(rs).map_err(DltError::invalid)?;
+    let missing = || DltError::unsupported("expected a top-level HWP picture");
+    let ctrl = tree.get(p).and_then(|n| n.children.iter().filter(|n| rs[n.index].tag == inspect::TAG_CTRL_HEADER).nth(c)).ok_or_else(missing)?;
+    let shape = ctrl.children.iter().find(|n| rs[n.index].tag == inspect::TAG_SHAPE_COMPONENT).ok_or_else(missing)?;
+    let pic = inspect::picture_record(rs, ctrl).ok_or_else(missing)?;
+    let (ow, oh) = pic.original;
+    let identity = [1., 0., 0., 0., 1., 0.];
+    let [translate, scale, rotate] = pic.matrices.as_slice() else {
+        return Err(DltError::unsupported("expected one HWP picture transform"));
+    };
+    if ow == 0 || oh == 0 || pic.rotation != 0 || pic.flip & 3 != 0 || *translate != identity || *rotate != identity
+        || *scale != [scale[0], 0., 0., 0., scale[4], 0.] || scale[0] <= 0. || scale[4] <= 0. {
+        return Err(DltError::unsupported("only upright, unflipped HWP pictures can be resized"));
+    }
+    let data = &mut rs[shape.index].payload;
+    if !data.starts_with(b"cip$cip$") || data.len() < 196 {
+        return Err(DltError::unsupported("unexpected HWP picture component"));
+    }
+    for (at, n) in [(28, w), (32, h), (42, w / 2), (46, h / 2)] {
+        data[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    for (at, n, original) in [(100, w, ow), (132, h, oh)] {
+        data[at..at + 8].copy_from_slice(&(f64::from(n) / f64::from(original)).to_le_bytes());
+    }
+    let frame = &mut rs[ctrl.index].payload;
+    frame[16..20].copy_from_slice(&w.to_le_bytes());
+    frame[20..24].copy_from_slice(&h.to_le_bytes());
+    Ok(pic.bin_id)
 }
 
 fn picture_mut(doc: &mut rhwp::model::document::Document, section: usize, para: usize, control: usize) -> DltResult<&mut rhwp::model::image::Picture> {
@@ -183,11 +238,26 @@ pub fn prune_added_bin_data(doc: &mut rhwp::model::document::Document, original:
     removed
 }
 
+const MAX_FILE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Text and picture records need no pagination. The editor also normalizes controls such as
+/// click-here fields (moving the prompt into guide_residue), so keep its loader for other controls.
+pub(crate) fn read_back(bytes: &[u8], saved: &inspect::Hwp5) -> DltResult<rhwp::model::document::Document> {
+    if saved.streams.keys().any(|p| p.starts_with("/ViewText/")) || saved.records.values().flatten().any(|r| r.tag == inspect::TAG_CTRL_HEADER
+        && !matches!(r.payload.get(..4), Some(b"dces" | b"dloc" | b" osg"))) {
+        return Ok(std::mem::take(open_core(bytes)?.document_mut()));
+    }
+    if bytes.len() > MAX_FILE_BYTES { return Err(DltError::invalid("Saved HWP exceeds size limit")); }
+    rhwp::parser::parse_hwp(bytes).map_err(|e| DltError::invalid(format!("The saved HWP file cannot be opened: {e}")))
+}
+
 pub fn open_core(bytes: &[u8]) -> DltResult<Core> {
+    if bytes.len() > MAX_FILE_BYTES { return Err(DltError::invalid("HWP exceeds size limit")); }
+    let bytes = crate::review::editor_bytes(bytes)?;
     rhwp::service::DocumentService::new()
         .with_title_scan(false)
-        .with_max_bytes(Some(512 * 1024 * 1024))
-        .open_bytes(bytes, &rhwp::service::OpenOptions::new())
+        .with_max_bytes(Some(MAX_FILE_BYTES))
+        .open_bytes(&bytes, &rhwp::service::OpenOptions::new())
         .map(|o| o.into_core())
         .map_err(|e| DltError::invalid(format!("The HWP file cannot be opened: {e}")))
 }
@@ -218,7 +288,7 @@ fn shift_pictures(plan: &mut Plan, section: usize, from: usize, delta: isize, re
 
 fn plan_insert(plan: &mut Plan, section: usize, at: usize) {
     if let Some(o) = plan.origin.get_mut(section) { o.insert(at.min(o.len()), None); }
-    for set in [&mut plan.edited, &mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.page_break_edited, &mut plan.style_edited] { shift(set, section, at, 1); }
+    for set in [&mut plan.edited, &mut plan.boundaries, &mut plan.objects_removed, &mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.page_break_edited, &mut plan.style_edited, &mut plan.cell_style_edited] { shift(set, section, at, 1); }
     shift_pictures(plan, section, at, 1, None);
 }
 
@@ -228,7 +298,7 @@ fn plan_delete(plan: &mut Plan, section: usize, at: usize) {
             if let Some(orig) = o.remove(at) { plan.deleted.insert((section, orig)); }
         }
     }
-    for set in [&mut plan.edited, &mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.page_break_edited, &mut plan.style_edited] {
+    for set in [&mut plan.edited, &mut plan.boundaries, &mut plan.objects_removed, &mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.page_break_edited, &mut plan.style_edited, &mut plan.cell_style_edited] {
         set.remove(&(section, at));
         shift(set, section, at + 1, -1);
     }
@@ -266,50 +336,62 @@ mod page_def_tests {
     }
 }
 
-/// Top-and-bottom tables of the first paragraph of `section` that are not treated as characters, as (control index in the
-/// first paragraph, control index in the second part after the split). The split moves the controls other than the section
-/// and column definitions to the second part, in order.
-fn leading_wrap_tables(doc: &rhwp::model::document::Document, section: usize) -> DltResult<Vec<(usize, usize)>> {
-    let para = doc.sections.get(section).and_then(|s| s.paragraphs.first()).ok_or_else(|| DltError::invalid("the section has no first paragraph"))?;
-    let mut out = Vec::new();
-    let mut moved = 0;
-    for (c, ctrl) in para.controls.iter().enumerate() {
-        if matches!(ctrl, Control::SectionDef(_) | Control::ColumnDef(_)) { continue; }
-        if let Control::Table(t) = ctrl {
-            if !t.common.treat_as_char && matches!(t.common.text_wrap, TextWrap::TopAndBottom) && matches!(t.common.vert_rel_to, VertRelTo::Para) {
-                out.push((c, moved));
-            }
-        }
-        moved += 1;
+/// Moves the section and column definitions of `old`, the first paragraph of a section until now, to `first`, the empty
+/// paragraph in front of it. Everything else stays in `old`. rhwp's paragraph split does not do this: it leaves an object
+/// with square wrap, a hidden comment, a header, a footer or a bookmark in the first part (record 489).
+///
+/// A definition is a control character of eight UTF-16 units before the first character. The positions behind it move up.
+fn take_definitions(first: &mut RParagraph, old: &mut RParagraph) -> DltResult<()> {
+    let is_definition = |c: &Control| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_));
+    let count = old.controls.iter().take_while(|c| is_definition(c)).count();
+    let units = u32::try_from(count * 8).map_err(|_| unsupported("too many section definitions"))?;
+    // A definition after another control or after text has no known place in the new paragraph.
+    if old.controls[count..].iter().any(is_definition) || old.char_offsets.first().is_some_and(|&at| at < units) {
+        return Err(unsupported("The section definition is not at the start of the HWP section"));
     }
-    Ok(out)
-}
+    old.align_ctrl_data_records();
+    first.controls = old.controls.drain(..count).collect();
+    first.ctrl_data_records = old.ctrl_data_records.drain(..count).collect();
+    first.char_count += units;
+    first.has_para_text |= count > 0;
+    // The new paragraph has the character shape at the start of the old one, where it stands.
+    if let Some(shape) = old.char_shapes.first() { first.char_shapes = vec![rhwp::model::paragraph::CharShapeRef { start_pos: 0, ..shape.clone() }]; }
 
-fn set_table_wrap(core: &mut Core, section: usize, para: usize, control: usize, wrap: &str) -> DltResult<()> {
-    core.set_table_properties_native(section, para, control, &format!("{{\"textWrap\":\"{wrap}\"}}")).map(|_| ()).map_err(|e| native_err("table wrap", e))
-}
-
-/// Sets the wrap of the tables that `leading_wrap_tables` found back to top-and-bottom, in the second part of the split.
-fn restore_table_wraps(core: &mut Core, section: usize, tables: &[(usize, usize)]) -> DltResult<()> {
-    if tables.is_empty() { return Ok(()); }
-    let moved_ok = {
-        let paragraphs = &core.document().sections[section].paragraphs;
-        let first_keeps_only_definitions = paragraphs.first().is_some_and(|p| p.controls.iter().all(|c| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_))));
-        let second_has_them = paragraphs.get(1).is_some_and(|p| tables.iter().all(|&(_, j)| matches!(p.controls.get(j), Some(Control::Table(_)))));
-        first_keeps_only_definitions && second_has_them
-    };
-    if !moved_ok { return Err(unsupported("A table before the inserted leading paragraph did not move as expected in HWP")); }
-    for &(_, j) in tables { set_table_wrap(core, section, 1, j, "TopAndBottom")?; }
+    let up = |at: u32| at.saturating_sub(units);
+    for at in &mut old.char_offsets { *at = up(*at); }
+    for shape in &mut old.char_shapes { shape.start_pos = up(shape.start_pos); }
+    // Of the shapes that began on the definitions, the last one is the shape of what follows them.
+    old.char_shapes.dedup_by(|later, kept| {
+        let same = later.start_pos == kept.start_pos;
+        if same { kept.char_shape_id = later.char_shape_id; }
+        same
+    });
+    for tag in &mut old.range_tags { (tag.start, tag.end) = (up(tag.start), up(tag.end)); }
+    for mark in &mut old.markpen_marks { mark.utf16_pos = mark.utf16_pos.map(up); }
+    for line in &mut old.line_segs { line.text_start = up(line.text_start); }
+    for range in &mut old.field_ranges { range.control_idx -= count; }
+    old.char_count = up(old.char_count);
+    old.has_para_text = old.char_count > 1;
     Ok(())
 }
 
 /// Apply one native edit to rhwp and record the permitted changes in `plan`.
 pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore, plan: &mut Plan) -> DltResult<()> {
-    let pages_before = matches!(edit, NativeEdit::InsertParagraph { .. } | NativeEdit::InsertLeadingParagraph { .. } | NativeEdit::DeleteParagraph { .. } | NativeEdit::SplitParagraph { .. } | NativeEdit::JoinParagraphs { .. } | NativeEdit::JoinCellParagraphs { .. } | NativeEdit::InsertTable { .. } | NativeEdit::InsertPicture { .. })
+    let pages_before = matches!(edit, NativeEdit::InsertParagraph { .. } | NativeEdit::InsertLeadingParagraph { .. } | NativeEdit::SplitTable { .. } | NativeEdit::RemoveObject { .. } | NativeEdit::DeleteParagraph { .. } | NativeEdit::SplitParagraph { .. } | NativeEdit::JoinParagraphs { .. } | NativeEdit::JoinCellParagraphs { .. } | NativeEdit::InsertTable { .. } | NativeEdit::InsertPicture { .. })
         .then(|| page_def_digests(core.document()));
     match edit {
         NativeEdit::Text { at, offset, delete, text } => {
             mark_paragraph(plan, at);
+            let p = native_para(core.document(), at)?;
+            let stop = offset.checked_add(*delete).ok_or_else(|| mismatch("HWP text range overflow"))?;
+            let reset = if let Some((id, start, end)) = crate::summary::target(p, *offset, stop)? {
+                let mut value: String = p.text.chars().skip(start).take(*offset - start).collect();
+                value.push_str(text);
+                value.extend(p.text.chars().skip(stop).take(end - stop));
+                plan.summary.insert(id, value);
+                // Replacing the last character can coalesce the shape on the eight-unit field end.
+                p.char_shapes.last().filter(|r| p.char_count.checked_sub(9) == Some(r.start_pos) && end == p.text.chars().count()).cloned()
+            } else { None };
             match at.cell {
                 None => {
                     if *delete > 0 && !text.is_empty() { core.replace_text_native(at.section, at.para, *offset, *delete, text).map_err(|e| native_err("text replace", e))?; }
@@ -320,6 +402,12 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
                     if *delete > 0 { core.delete_text_in_cell_native(at.section, at.para, c, cell, cp, *offset, *delete).map_err(|e| native_err("cell text delete", e))?; }
                     if !text.is_empty() { core.insert_text_in_cell_native(at.section, at.para, c, cell, cp, *offset, text).map_err(|e| native_err("cell text insert", e))?; }
                 }
+            }
+            if let Some(mut reset) = reset {
+                let path = at.cell.map(|[c, cell, p]| (c, cell, p));
+                let p = paragraph_at_mut(core.document_mut(), at.section, at.para, path.as_slice()).ok_or_else(|| mismatch("Missing summary field"))?;
+                reset.start_pos = p.char_count.checked_sub(9).ok_or_else(|| mismatch("Missing field end"))?;
+                if p.char_shapes.last().is_some_and(|r| r.start_pos < reset.start_pos) { p.char_shapes.push(reset); }
             }
         }
         NativeEdit::CharFormat { at, start, end, props } => {
@@ -347,7 +435,11 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
         }
         NativeEdit::PageDef { section, props } => {
             plan.page_edited.insert(*section);
-            core.set_page_def_native(*section, &props.to_string()).map_err(|e| native_err("page setup", e))?;
+            let json = props.to_string();
+            core.set_page_def_native(*section, &json).map_err(|e| native_err("page setup", e))?;
+            if props.get("hideHeader").is_some() {
+                core.set_section_def_native(*section, &json).map_err(|e| native_err("first-page visibility", e))?;
+            }
         }
         NativeEdit::ColumnWidths { section, para, control, widths } => {
             plan.table_resized.insert((*section, *para));
@@ -362,47 +454,93 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
             plan.docinfo_append.insert(inspect::TAG_PARA_SHAPE);
         }
         NativeEdit::InsertLeadingParagraph { section } => {
-            // rhwp keeps the structure controls (section and column definitions) with the first part of a split, which is the
-            // new first paragraph; the text and the other controls move to the second part. Enter at the start of a paragraph
-            // with a top-and-bottom table that is not treated as a character is different in rhwp: the table stays in the first
-            // part and an empty paragraph follows it. Such a table gets square wrap for the split, and its wrap is set back
-            // after it, so the split is the ordinary one.
-            let tables = leading_wrap_tables(core.document(), *section)?;
-            for &(c, _) in &tables { set_table_wrap(core, *section, 0, c, "Square")?; }
-            core.split_paragraph_native(*section, 0, 0, None).map_err(|e| native_err("paragraph insert at the section start", e))?;
-            restore_table_wraps(core, *section, &tables)?;
+            core.insert_paragraph_native(*section, 0).map_err(|e| native_err("paragraph insert at the section start", e))?;
+            let [first, old, ..] = core.document_mut().sections[*section].paragraphs.as_mut_slice() else { return Err(unsupported("the section has no first paragraph")) };
+            take_definitions(first, old)?;
             plan_insert(plan, *section, 0);
             plan.edited.insert((*section, 1));
             plan.section_defs_moved.insert(*section);
             plan.docinfo_append.insert(inspect::TAG_CHAR_SHAPE);
             plan.docinfo_append.insert(inspect::TAG_PARA_SHAPE);
         }
+        NativeEdit::RemoveObject { section, para, control } => {
+            let (s, p, k) = (*section, *para, *control);
+            let at = ParaAt { section: s, para: p, cell: None };
+            let host = native_para(core.document(), &at)?;
+            if host.text.is_empty() || !matches!(host.controls.get(k), Some(Control::Table(_) | Control::Picture(_)))
+                || host.controls.iter().enumerate().any(|(i, c)| i != k && !matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
+                || !host.range_tags.is_empty() || !view::native_marks(host).is_empty() {
+                return Err(unsupported("Removing an anchored HWP object requires one table or picture in a text paragraph without other inline controls"));
+            }
+            core.delete_control_native(s, p, k).map_err(|e| native_err("object removal", e))?;
+            plan.edited.insert((s, p));
+            plan.objects_removed.insert((s, p));
+            plan.pictures.remove(&(s, p, k));
+            plan.pictures_replaced.remove(&(s, p, k));
+        }
         NativeEdit::DeleteParagraph { section, para } => {
             core.delete_paragraph_native(*section, *para).map_err(|e| native_err("paragraph delete", e))?;
             plan_delete(plan, *section, *para);
         }
-        NativeEdit::SplitParagraph { at, offset } => match at.cell {
-            None => {
-                core.split_paragraph_native(at.section, at.para, *offset, None).map_err(|e| native_err("paragraph split", e))?;
-                mark_paragraph(plan, at);
-                plan_insert(plan, at.section, at.para + 1);
+        NativeEdit::SplitTable { section, para } => {
+            let (s, p) = (*section, *para);
+            let old = core.document().sections.get(s).and_then(|section| section.paragraphs.get(p))
+                .ok_or_else(|| unsupported("Missing HWP table host"))?;
+            let n = old.text.chars().count();
+            let Some((Control::Table(_), prefix)) = old.controls.split_last() else { return Err(unsupported("Missing trailing HWP table")); };
+            if n == 0 || old.control_text_positions().last() != Some(&n)
+                || !prefix.iter().all(|c| matches!(c, Control::SectionDef(_) | Control::ColumnDef(_)))
+                || !old.range_tags.is_empty() || !view::native_marks(old).is_empty() {
+                return Err(unsupported("Only a single table after the paragraph text can be separated"));
             }
-            // A cell's paragraphs are written with their host paragraph (record 452).
-            Some([c, cell, cp]) => {
-                core.split_paragraph_in_cell_native(at.section, at.para, c, cell, cp, *offset, None).map_err(|e| native_err("cell paragraph split", e))?;
-                mark_paragraph(plan, at);
-                plan.cells_restructured.insert((at.section, at.para));
+            let original = plan.origin.get(s).and_then(|v| v.get(p)).copied().flatten().ok_or_else(|| unsupported("The table has no original anchor"))?;
+            core.split_paragraph_native(s, p, n, None).map_err(|e| native_err("split before table", e))?;
+            plan_insert(plan, s, p + 1);
+            plan.origin[s][p + 1] = Some(original);
+            plan.split_tables.insert((s, original));
+            plan.edited.extend([(s, p), (s, p + 1)]);
+            for set in [&mut plan.subtree_edited, &mut plan.cells_restructured, &mut plan.table_resized, &mut plan.cell_style_edited] {
+                if set.remove(&(s, p)) { set.insert((s, p + 1)); }
             }
-        },
+        }
+        NativeEdit::SplitParagraph { at, offset } => {
+            let p = native_para(core.document(), at)?;
+            let (head, tail) = split_ranges(p, *offset);
+            let clear_break = para_shape_of(core.document(), p.para_shape_id)?.attr1 & (1 << 19) != 0;
+            let mut next = at.clone();
+            match at.cell {
+                None => {
+                    core.split_paragraph_native(at.section, at.para, *offset, None).map_err(|e| native_err("paragraph split", e))?;
+                    next.para += 1;
+                    plan_insert(plan, at.section, next.para);
+                }
+                Some([c, cell, cp]) => {
+                    core.split_paragraph_in_cell_native(at.section, at.para, c, cell, cp, *offset, None).map_err(|e| native_err("cell paragraph split", e))?;
+                    next.cell = Some([c, cell, cp + 1]);
+                    plan.cells_restructured.insert((at.section, at.para));
+                }
+            }
+            mark_paragraph(plan, at);
+            plan.boundaries.insert((at.section, at.para));
+            if clear_break {
+                let edit = NativeEdit::ParaFormat { at: next.clone(), props: json!({"pageBreakBefore": false}) };
+                apply_native(core, &edit, assets, plan)?;
+            }
+            set_ranges(core, at, head)?;
+            set_ranges(core, &next, tail)?;
+        }
         NativeEdit::JoinCellParagraphs { at, second_shape } => {
             let [c, cell, cp] = at.cell.ok_or_else(|| mismatch("A cell join without its cell"))?;
-            let (shape, style) = {
+            let (shape, style, ranges) = {
                 let (paras, index) = native_list(core.document(), at)?;
                 let next = paras.get(index + 1).ok_or_else(|| mismatch("The cell paragraph to join is missing"))?;
-                (next.para_shape_id, next.style_id)
+                (next.para_shape_id, next.style_id, joined_ranges(&paras[index], next))
             };
             core.merge_paragraph_in_cell_native(at.section, at.para, c, cell, cp + 1).map_err(|e| native_err("cell paragraph join", e))?;
+            plan.boundaries.insert((at.section, at.para));
+            set_ranges(core, at, ranges)?;
             if *second_shape {
+                plan.cell_style_edited.insert((at.section, at.para));
                 core.set_cell_para_shape_id_native(at.section, at.para, c, cell, cp, shape).map_err(|e| native_err("joined cell paragraph shape", e))?;
                 if let Some(Control::Table(t)) = core.document_mut().sections[at.section].paragraphs[at.para].controls.get_mut(c) {
                     if let Some(q) = t.cells.get_mut(cell).and_then(|x| x.paragraphs.get_mut(cp)) {
@@ -416,8 +554,13 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
         NativeEdit::JoinParagraphs { section, para, second_shape } => {
             let next = core.document().sections.get(*section).and_then(|s| s.paragraphs.get(*para + 1)).map(|q| (q.para_shape_id, q.style_id, view::explicit_page_break(q)));
             let (shape, style, page_break) = next.ok_or_else(|| mismatch("The paragraph to join is missing"))?;
+            let paras = &core.document().sections[*section].paragraphs;
+            let ranges = joined_ranges(&paras[*para], &paras[*para + 1]);
             core.merge_paragraph_native(*section, *para + 1).map_err(|e| native_err("paragraph join", e))?;
-            mark_paragraph(plan, &ParaAt { section: *section, para: *para, cell: None });
+            let at = ParaAt { section: *section, para: *para, cell: None };
+            mark_paragraph(plan, &at);
+            plan.boundaries.insert((*section, *para));
+            set_ranges(core, &at, ranges)?;
             plan_delete(plan, *section, *para + 1);
             if *second_shape {
                 core.set_para_shape_id_native(*section, *para, shape).map_err(|e| native_err("joined paragraph shape", e))?;
@@ -426,6 +569,13 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
                 if page_break {
                     core.mark_page_break_at_paragraph_start_native(*section, *para).map_err(|e| native_err("joined paragraph page break", e))?;
                     plan.page_break_edited.insert((*section, *para));
+                } else {
+                    let p = &mut core.document_mut().sections[*section].paragraphs[*para];
+                    if view::explicit_page_break(p) {
+                        p.raw_break_type &= !4;
+                        p.column_type = if p.raw_break_type & 1 != 0 { ColumnBreakType::Section } else { ColumnBreakType::None };
+                        plan.page_break_edited.insert((*section, *para));
+                    }
                 }
             }
         }
@@ -505,6 +655,19 @@ pub fn apply_native(core: &mut Core, edit: &NativeEdit, assets: &dyn AssetStore,
             plan.named_styles.push(NamedStylePlan { style: *style, old, new });
             plan.docinfo_append.insert(inspect::TAG_CHAR_SHAPE);
         }
+        NativeEdit::ParagraphStyle { at, from, style } => {
+            mark_paragraph(plan, at);
+            if at.cell.is_some() { &mut plan.cell_style_edited } else { &mut plan.style_edited }.insert((at.section, at.para));
+            apply_paragraph_style(core, at, *from, *style)?;
+        }
+        NativeEdit::ListHead { at, head, add } => {
+            if let Some(add) = add {
+                plan.docinfo_append.insert(match add { lists::Definition::Numbering => inspect::TAG_NUMBERING, lists::Definition::Bullet(_) => inspect::TAG_BULLET });
+                if add.add(core.document_mut())? != head.id { return Err(mismatch("The added list definition has another id than the edit records")); }
+            }
+            lists::defined(core.document(), head)?;
+            apply_native(core, &NativeEdit::ParaFormat { at: at.clone(), props: head.props() }, assets, plan)?;
+        }
     }
     if pages_before.is_some_and(|before| before != page_def_digests(core.document())) {
         return Err(mismatch("Page definition changed during a structural edit"));
@@ -522,6 +685,11 @@ fn char_mods(props: &Value, doc: &rhwp::model::document::Document) -> DltResult<
         match key.as_str() {
             "bold" => mods.bold = Some(v.as_bool().ok_or_else(bad)?),
             "italic" => mods.italic = Some(v.as_bool().ok_or_else(bad)?),
+            "underline" => mods.underline = Some(v.as_bool().ok_or_else(bad)?),
+            "strikethrough" => mods.strikethrough = Some(v.as_bool().ok_or_else(bad)?),
+            "strikeShape" => mods.strike_shape = Some(v.as_u64().and_then(|x| u8::try_from(x).ok()).ok_or_else(bad)?),
+            "superscript" => mods.superscript = Some(v.as_bool().ok_or_else(bad)?),
+            "subscript" => mods.subscript = Some(v.as_bool().ok_or_else(bad)?),
             "fontSize" => mods.base_size = Some(v.as_i64().and_then(|x| i32::try_from(x).ok()).filter(|x| *x > 0).ok_or_else(bad)?),
             "textColor" => mods.text_color = Some(v.as_str().and_then(color_ref).ok_or_else(bad)?),
             // The face name goes with `fontId`, which alone sets the index; named styles only use faces already in the file.
@@ -538,7 +706,7 @@ fn char_mods(props: &Value, doc: &rhwp::model::document::Document) -> DltResult<
 }
 
 /// `#RRGGBB` as an HWP COLORREF (0x00BBGGRR): the one conversion of a character format colour.
-fn color_ref(hex: &str) -> Option<u32> {
+pub(super) fn color_ref(hex: &str) -> Option<u32> {
     let v = u32::from_str_radix(hex.strip_prefix('#')?, 16).ok().filter(|_| hex.len() == 7)?;
     Some(((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF))
 }
@@ -690,6 +858,61 @@ fn relayout_repointed(core: &mut Core, new: u32, repointed: &Repointed) -> DltRe
     Ok(())
 }
 
+/// The index of `shape` in `list`, appended when the list has no equal one.
+fn intern<T: PartialEq>(list: &mut Vec<T>, shape: T, added: &mut bool) -> DltResult<u16> {
+    let at = list.iter().position(|x| *x == shape).unwrap_or_else(|| {
+        list.push(shape);
+        *added = true;
+        list.len() - 1
+    });
+    u16::try_from(at).map_err(|_| unsupported("The HWP document has no room for another shape"))
+}
+
+fn apply_paragraph_style(core: &mut Core, at: &ParaAt, from: Option<usize>, style: usize) -> DltResult<()> {
+    let missing = || DltError::new(ErrorCode::IntegrityError, "An HWP paragraph style or its shapes are missing");
+    let style_id = u8::try_from(style).map_err(|_| unsupported("Paragraphs cannot refer to HWP styles past index 255"))?;
+    let path: Vec<(usize, usize, usize)> = at.cell.iter().map(|c| (c[0], c[1], c[2])).collect();
+    let native = native_para(core.document(), at)?;
+    if from.is_some_and(|from| from != usize::from(native.style_id)) { return Err(mismatch("The paragraph does not have the style the edit changes")); }
+    let (own_para, mut runs) = (native.para_shape_id, native.char_shapes.clone());
+    let doc = core.document_mut();
+    let info = &mut doc.doc_info;
+    let shapes = |k: usize| info.styles.get(k).map(|s| (s.para_shape_id, s.char_shape_id)).ok_or_else(missing);
+    let (to_para, to_char) = shapes(style)?;
+    if usize::from(to_para) >= info.para_shapes.len() || usize::from(to_char) >= info.char_shapes.len() { return Err(missing()); }
+    let mut added = false;
+    let para_id = match from {
+        None => to_para,
+        Some(from) => {
+            let (from_para, from_char) = shapes(from)?;
+            for run in &mut runs {
+                // A shape without a direct value is the new style's own, also when the file holds an equal one before it.
+                if run.char_shape_id == u32::from(from_char) { run.char_shape_id = u32::from(to_char); continue; }
+                let get = |id: usize| info.char_shapes.get(id).ok_or_else(missing);
+                let shape = crate::restyle::char_shape(get(run.char_shape_id as usize)?, get(usize::from(from_char))?, get(usize::from(to_char))?);
+                run.char_shape_id = u32::from(if shape == info.char_shapes[usize::from(to_char)] { to_char } else { intern(&mut info.char_shapes, shape, &mut added)? });
+            }
+            let get = |id: u16| info.para_shapes.get(usize::from(id)).ok_or_else(missing);
+            let shape = crate::restyle::para_shape(get(own_para)?, get(from_para)?, get(to_para)?);
+            if own_para == from_para || shape == info.para_shapes[usize::from(to_para)] { to_para } else { intern(&mut info.para_shapes, shape, &mut added)? }
+        }
+    };
+    if from.is_none() { for run in &mut runs { run.char_shape_id = u32::from(to_char); } }
+    runs.dedup_by(|next, kept| next.char_shape_id == kept.char_shape_id);
+    if added { info.raw_stream_dirty = true; }
+    let first = runs.first().map(|r| r.char_shape_id);
+    let p = paragraph_at_mut(doc, at.section, at.para, &path).ok_or_else(missing)?;
+    p.style_id = style_id;
+    p.char_shapes = runs;
+    match at.cell {
+        None => core.set_para_shape_id_native(at.section, at.para, para_id),
+        Some([c, cell, cp]) => core.set_cell_para_shape_id_native(at.section, at.para, c, cell, cp, para_id),
+    }.map_err(|e| native_err("paragraph style", e))?;
+    // The new glyph sizes need their own line layout: the call above lays out only when the paragraph shape says so.
+    if let Some(first) = first { relayout_repointed(core, first, &vec![(at.section, at.para, path)])?; }
+    Ok(())
+}
+
 fn apply_named_style_char(core: &mut Core, style: usize, props: &Value) -> DltResult<(u32, u32)> {
     let (old, new, repointed) = set_named_style_char(core.document_mut(), style, props)?;
     if !repointed.is_empty() {
@@ -736,13 +959,23 @@ pub struct Translation { pub edits: Vec<NativeEdit>, pub diagnostics: Vec<Diagno
 
 fn unsupported(msg: impl Into<String>) -> DltError { DltError::unsupported(msg) }
 
+fn check_paragraph_options(format: &ParagraphFormat) -> DltResult<()> {
+    if format.align == "distribute_space" {
+        return Err(DltError::invalid("HWP does not support distribute_space alignment"));
+    }
+    if [format.left_indent, format.right_indent].iter().any(|v| v.unsigned_abs() > (1000 * EMU_PER_MM) as u64) {
+        return Err(DltError::invalid("Paragraph margins exceed 1 m"));
+    }
+    Ok(())
+}
+
 fn not_found(kind: &str, id: &str) -> DltError {
     let mut e = DltError::new(ErrorCode::NotFound, format!("{kind} {id} was not found in this HWP document"));
     e.affected_ids = vec![id.to_string()];
     e
 }
 
-fn para_at(ids: &IdMap, id: &str) -> DltResult<ParaAt> {
+pub(super) fn para_at(ids: &IdMap, id: &str) -> DltResult<ParaAt> {
     let loc = ids.loc(id).ok_or_else(|| not_found("Paragraph", id))?;
     if loc.kind != LocKind::Paragraph { return Err(DltError::invalid(format!("{id} is not a paragraph"))); }
     match loc.path.as_slice() {
@@ -768,15 +1001,61 @@ fn is_inline_object(c: &Control) -> bool {
 
 fn is_field(c: &Control) -> bool { matches!(c, Control::Field(_)) }
 
-/// Why paragraph `p` is not split or joined (record 412). Only text moves between paragraphs: the section and column
-/// definitions a section's first paragraph holds stay where they are, and any other control, a range tag or an inline mark
-/// would have to move, which the save check does not allow (`guard::check` compares an edited paragraph's controls as they
-/// were).
-fn split_join_refusal(p: &rhwp::model::paragraph::Paragraph) -> Option<&'static str> {
+/// Extended controls stay in the original paragraph. Only title marks and plain highlight ranges may move.
+fn split_join_refusal(p: &RParagraph) -> Option<&'static str> {
     if p.controls.iter().any(|c| !matches!(c, Control::SectionDef(_) | Control::ColumnDef(_))) { return Some("holds an object, a field or another control"); }
-    if !p.range_tags.is_empty() { return Some("holds range tags"); }
-    if !view::native_marks(p).is_empty() { return Some("holds inline marks"); }
+    if !p.field_ranges.is_empty() || !p.orphan_field_ends.is_empty() { return Some("holds field marks"); }
+    if !p.range_tags.is_empty() {
+        let end = text_units_before(p, usize::MAX);
+        if p.range_tags.iter().any(|r| r.start >= r.end || r.end > end || (r.tag != 0 && r.tag >> 24 != 2)) {
+            return Some("holds unrecognised or invalid range tags");
+        }
+    }
     None
+}
+
+// PARA_TEXT positions include the definitions, eight words per tab/title mark and UTF-16 surrogate pairs.
+fn text_units_before(p: &RParagraph, offset: usize) -> u32 {
+    let slots = p.controls.len() + p.title_marks.iter().filter(|m| m.char_idx < offset).count();
+    slots as u32 * 8 + p.text.chars().take(offset).map(|ch| if ch == '\t' { 8 } else { ch.len_utf16() as u32 }).sum::<u32>()
+}
+
+fn split_ranges(p: &RParagraph, offset: usize) -> (Vec<RangeTag>, Vec<RangeTag>) {
+    let mut head = vec![];
+    let mut tail = vec![];
+    if !p.range_tags.is_empty() {
+        let cut = text_units_before(p, offset);
+        for r in &p.range_tags {
+            if r.start < cut { head.push(RangeTag { end: r.end.min(cut), ..*r }); }
+            if r.end > cut { tail.push(RangeTag { start: r.start.saturating_sub(cut), end: r.end - cut, tag: r.tag }); }
+        }
+    }
+    (head, tail)
+}
+
+fn joined_ranges(p: &RParagraph, q: &RParagraph) -> Vec<RangeTag> {
+    let mut ranges = p.range_tags.clone();
+    if !q.range_tags.is_empty() {
+        let base = text_units_before(p, usize::MAX);
+        for r in &q.range_tags {
+            if let Some(old) = ranges.iter_mut().find(|old| old.tag == r.tag && old.end == base + r.start) {
+                old.end = base + r.end;
+            } else {
+                ranges.push(RangeTag { start: base + r.start, end: base + r.end, tag: r.tag });
+            }
+        }
+        ranges.sort_by_key(|r| (r.tag != 0, r.start));
+    }
+    ranges
+}
+
+fn set_ranges(core: &mut Core, at: &ParaAt, ranges: Vec<RangeTag>) -> DltResult<()> {
+    let path = at.cell.map(|[c, cell, cp]| (c, cell, cp));
+    let p = paragraph_at_mut(core.document_mut(), at.section, at.para, path.as_slice()).ok_or_else(|| mismatch("Missing paragraph for range tags"))?;
+    // rhwp's derived mark pairs omit the other half of a highlight that crossed the caret.
+    p.markpen_marks.clear();
+    p.range_tags = ranges;
+    Ok(())
 }
 
 /// The refusal of a page break on a table cell paragraph (an existing one or one of a new table).
@@ -794,8 +1073,9 @@ fn native_list<'a>(doc: &'a rhwp::model::document::Document, at: &ParaAt) -> Dlt
     }
 }
 
-/// Validate a text edit [a, b) + text against controls of paragraph `index` of the native list `paras`.
-fn check_text_edit(paras: &[rhwp::model::paragraph::Paragraph], index: usize, lp: &LogicalParagraph, start: u32, a: usize, b: usize, text: &str) -> DltResult<()> {
+/// Validate a text edit [a, b) + text against controls of paragraph `index` of the native list `paras`. Returns the offset of
+/// the `NativeEdit::Text`: `a`, or 1 for text after the inline objects of a paragraph without text.
+fn check_text_edit(paras: &[RParagraph], index: usize, lp: &LogicalParagraph, start: u32, a: usize, b: usize, text: &str) -> DltResult<usize> {
     let p = &paras[index];
     let n = p.text.chars().count();
     let positions: Vec<usize> = p.control_text_positions().into_iter().map(|x| x.min(n)).collect();
@@ -814,6 +1094,7 @@ fn check_text_edit(paras: &[rhwp::model::paragraph::Paragraph], index: usize, lp
             return Err(unsupported("The edit changes hyperlink text or a hyperlink boundary; HWP text edits keep a hyperlink only when its characters and boundaries stay unchanged"));
         }
     }
+    if crate::summary::target(p, a, b)?.is_some() { return Ok(a); }
     let mut marks: Vec<usize> = p.field_ranges.iter().map(|r| r.start_char_idx).collect();
     marks.extend(view::native_marks(p).into_iter().map(|m| m.1));
     for (k, c) in p.controls.iter().enumerate() {
@@ -827,20 +1108,19 @@ fn check_text_edit(paras: &[rhwp::model::paragraph::Paragraph], index: usize, lp
         if m > a && m < b { return Err(unsupported("The range crosses a field boundary")); }
         if !text.is_empty() && m == a && a != 0 && !after_field_end(m) { return Err(unsupported("Inserting text at a field boundary is not supported for HWP")); }
     }
-    if text.is_empty() { return Ok(()); }
-    // Insertion point: rhwp inserts before an inline object located there.
-    for (k, c) in p.controls.iter().enumerate() {
-        if positions[k] != a || !is_inline_object(c) { continue; }
-        let ok = if project::role(c) == project::Role::Atom {
-            // The logical position must be just before that atom.
-            lp.graphemes.get(start as usize).map(|g| g.protected).unwrap_or(false)
-        } else {
-            a == n && n > 0
-        };
-        if !ok { return Err(unsupported("Inserting text next to an embedded object is ambiguous in HWP; insert inside the text instead")); }
-        break;
-    }
-    Ok(())
+    if text.is_empty() { return Ok(a); }
+    // Insertion point: rhwp inserts before the first inline object located there. An atom is a grapheme of the paragraph, and
+    // any other object (`Role::Block`) is a block that the flow shows after the text when it is at the end.
+    let is_atom = |c: &Control| project::role(c) == project::Role::Atom;
+    let here: Vec<&Control> = p.controls.iter().enumerate().filter(|&(k, c)| positions[k] == a && is_inline_object(c)).map(|(_, c)| c).collect();
+    let Some(first) = here.first() else { return Ok(a) };
+    let start = start as usize;
+    let protected = |i: usize| lp.graphemes.get(i).is_some_and(|g| g.protected);
+    let before_atoms = !here.iter().any(|c| is_atom(c)) || protected(start) && (start == 0 || !protected(start - 1));
+    if before_atoms && (is_atom(first) || a == n) { return Ok(a); }
+    // Without text, Hangul has a caret position after the last atom as well (an equation in a table cell, record 489).
+    if n == 0 && start == lp.graphemes.len() && here.iter().all(|c| is_atom(c)) && view::native_marks(p).is_empty() { return Ok(1); }
+    Err(unsupported("Inserting text next to an embedded object is ambiguous in HWP; insert inside the text instead"))
 }
 
 fn hwp_text_ok(text: &str) -> DltResult<()> {
@@ -880,12 +1160,33 @@ fn char_format_json(core: &mut Core, props: &Value) -> DltResult<String> {
     Ok(out.to_string())
 }
 
+/// Flow properties the HWP writer and both readers support.
+pub const SUPPORT: designllm_flow::guard::ParagraphSupport = designllm_flow::guard::ParagraphSupport { indents: true, list: true, run_decorations: true, hangul_text: true, inserted_spacing: true };
+
+/// The underline, strikethrough and script position a patch sets or clears, as rhwp's character format properties.
+fn decoration_props(patch: &StylePatch, props: &mut serde_json::Map<String, Value>) {
+    let of = |set: Option<bool>, field: StyleField| set.or(patch.clear.contains(&field).then_some(false));
+    if let Some(on) = of(patch.underline, StyleField::Underline) { props.insert("underline".into(), json!(on)); }
+    if let Some(on) = of(patch.strikethrough, StyleField::Strikethrough) {
+        props.insert("strikethrough".into(), json!(on));
+        // A shape without a strikethrough may hold a line shape that means none (15); Hangul writes a solid line.
+        if on { props.insert("strikeShape".into(), json!(0)); }
+    }
+    if patch.baseline.is_some() || patch.clear.contains(&StyleField::Baseline) {
+        props.insert("superscript".into(), json!(patch.baseline == Some(TextBaseline::Superscript)));
+        props.insert("subscript".into(), json!(patch.baseline == Some(TextBaseline::Subscript)));
+    }
+}
+
 /// rhwp char-format properties for a style patch, or an error for fields HWP text cannot take.
-fn char_props(core: &mut Core, patch: &StylePatch, current_rel: u8, diags: &mut Vec<Diagnostic>) -> DltResult<Value> {
-    let v12 = designllm_flow::guard::patch_v12(patch, "");
+fn char_props(core: &mut Core, patch: &StylePatch, diags: &mut Vec<Diagnostic>) -> DltResult<Value> {
+    let mut rest = patch.clone();
+    (rest.underline, rest.strikethrough, rest.baseline) = (None, None, None);
+    rest.clear.retain(|field| !designllm_flow::guard::is_run_decoration(*field));
+    let v12 = designllm_flow::guard::patch_v12(&rest, "");
     if !v12.is_empty() { return Err(unsupported(format!("HWP character styles do not support the contract v1.2 fields {}", v12.join(", ")))); }
     if patch.fill.is_some() || patch.stroke.is_some() || patch.stroke_width.is_some() || patch.align.is_some() {
-        return Err(unsupported("HWP character styles accept font_family, font_size, color, bold and italic (use set_paragraph_format for alignment)"));
+        return Err(unsupported("HWP character styles accept font_family, font_size, color, bold, italic, underline, strikethrough and baseline (use set_paragraph_format for alignment)"));
     }
     let mut props = serde_json::Map::new();
     if let Some(b) = patch.bold { props.insert("bold".into(), json!(b)); }
@@ -893,11 +1194,8 @@ fn char_props(core: &mut Core, patch: &StylePatch, current_rel: u8, diags: &mut 
     if let Some(size) = patch.font_size {
         if size <= 0 { return Err(DltError::invalid("Font size must be positive")); }
         let hu = emu_to_hu(size);
-        let rel = i64::from(if current_rel == 0 { 100 } else { current_rel });
-        let base = (hu * 100 + rel / 2) / rel;
-        if base * rel / 100 != hu { return Err(unsupported("The requested size cannot be stored exactly with this character's relative size")); }
         diags.extend(rounding_diag("font_size", size, hu));
-        props.insert("fontSize".into(), json!(base));
+        props.insert("fontSize".into(), json!(hu));
     }
     if let Some(color) = &patch.color {
         let hex = color.strip_prefix('#').filter(|h| h.len() == 6 && h.chars().all(|c| c.is_ascii_hexdigit())).ok_or_else(|| DltError::invalid("HWP text color must be #RRGGBB"))?;
@@ -910,11 +1208,11 @@ fn char_props(core: &mut Core, patch: &StylePatch, current_rel: u8, diags: &mut 
         props.insert("fontId".into(), json!(id));
         props.insert("fontFace".into(), json!(name));
     }
+    decoration_props(patch, &mut props);
     if props.is_empty() { return Err(DltError::invalid("The style patch has no HWP character properties")); }
     Ok(Value::Object(props))
 }
 
-fn alignment_name(code: u32) -> &'static str { match code { 1 => "left", 2 => "right", 3 => "center", 4 => "distribute", 5 => "split", _ => "justify" } }
 
 /// Character style and paragraph format a new paragraph at native index `q`, and the cells of a
 /// new table there, are written with: rhwp gives them the last character shape and the paragraph
@@ -937,6 +1235,9 @@ fn unwritten_style_fields(wanted: &Style, written: &Style) -> Vec<&'static str> 
         ("color", color(&wanted.color, &written.color)), ("fill", color(&wanted.fill, &written.fill)), ("stroke", color(&wanted.stroke, &written.stroke)),
         ("stroke_width", wanted.stroke_width == written.stroke_width), ("bold", wanted.bold == written.bold), ("italic", wanted.italic == written.italic),
         ("align", wanted.align == written.align),
+        ("underline", (wanted.underline == Some(true)) == (written.underline == Some(true))),
+        ("strikethrough", (wanted.strikethrough == Some(true)) == (written.strikethrough == Some(true))), ("baseline", wanted.baseline == written.baseline),
+        ("letter_spacing", wanted.letter_spacing.is_none() || wanted.letter_spacing == written.letter_spacing),
     ]
     .into_iter().filter(|(_, same)| !same).map(|(name, _)| name).collect()
 }
@@ -953,10 +1254,12 @@ fn run_problems(runs: &[TextRun], written: &Style) -> Vec<(Id, Vec<String>)> {
 fn para_format_props(format: &ParagraphFormat, current: &ParagraphFormat, fmt: &view::ParaFmt, line_spacing_given: bool, node_id: &Id, diags: &mut Vec<Diagnostic>) -> serde_json::Map<String, Value> {
     let mut props = serde_json::Map::new();
     if format.align != current.align {
-        let keep_distribute = format.align == "justify" && matches!(fmt.alignment, 4 | 5);
-        if !keep_distribute { props.insert("alignment".into(), json!(format.align)); }
+        props.insert("alignment".into(), json!(format.align));
     }
-    for (key, want, have, name) in [("spacingBefore", format.space_before, current.space_before, "space_before"), ("spacingAfter", format.space_after, current.space_after, "space_after"), ("indent", format.indent, current.indent, "indent")] {
+    for (key, want, have, name) in [
+        ("marginLeft", format.left_indent, current.left_indent, "left_indent"),
+        ("marginRight", format.right_indent, current.right_indent, "right_indent"),
+        ("spacingBefore", format.space_before, current.space_before, "space_before"), ("spacingAfter", format.space_after, current.space_after, "space_after"), ("indent", format.indent, current.indent, "indent")] {
         if want != have {
             let hu = emu_to_hu(want);
             diags.extend(rounding_diag(name, want, hu));
@@ -989,59 +1292,158 @@ fn para_format_props(format: &ParagraphFormat, current: &ParagraphFormat, fmt: &
     props
 }
 
-/// Paragraph format fields that would not be written; the default format means "not given". `page_break_before` is
-/// not compared: a body paragraph writes it as its explicit page break, and a table cell refuses it (see `translate`).
-/// A line pitch of 0 without a percentage takes the written spacing (task 25, decision 1). A percentage must be the
-/// written one (100 is single spacing), and a pitch given with it must be 0 or the written pitch.
-fn format_problem(id: &str, wanted: &ParagraphFormat, written: &ParagraphFormat) -> Option<(Id, Vec<String>)> {
+/// Whether a new paragraph gives a format; the default one means "not given".
+fn format_given(f: &ParagraphFormat) -> bool {
     let d = ParagraphFormat::default();
-    if (&wanted.align, wanted.space_before, wanted.space_after, wanted.line_spacing, wanted.indent, wanted.line_spacing_percent) == (&d.align, d.space_before, d.space_after, d.line_spacing, d.indent, d.line_spacing_percent) { return None; }
-    let percent_written = match wanted.line_spacing_percent {
-        None => true,
-        Some(100) => written.line_spacing_percent.is_none() && written.line_spacing == 0,
-        Some(p) => written.line_spacing_percent == Some(p),
-    };
-    let fields: Vec<String> = [
-        ("align", wanted.align == written.align), ("space_before", wanted.space_before == written.space_before), ("space_after", wanted.space_after == written.space_after),
-        ("line_spacing", wanted.line_spacing == 0 || wanted.line_spacing == written.line_spacing), ("line_spacing_percent", percent_written), ("indent", wanted.indent == written.indent),
-    ]
-    .into_iter().filter(|(_, same)| !same).map(|(name, _)| format!("format.{name}")).collect();
-    (!fields.is_empty()).then(|| (id.to_string(), fields))
+    f.left_indent != 0 || f.right_indent != 0 || (&f.align, f.space_before, f.space_after, f.line_spacing, f.indent, f.line_spacing_percent) != (&d.align, d.space_before, d.space_after, d.line_spacing, d.indent, d.line_spacing_percent)
 }
 
-/// A paragraph style name (`style_ref`) is not stored in HWP, so a new paragraph that names one is refused, not dropped.
-fn style_ref_problem(id: &str, style_ref: Option<&str>) -> Option<(Id, Vec<String>)> {
-    style_ref.map(|_| (id.to_string(), vec!["style_ref".to_string()]))
+fn para_shape_of(doc: &rhwp::model::document::Document, id: u16) -> DltResult<&rhwp::model::style::ParaShape> {
+    doc.doc_info.para_shapes.get(usize::from(id)).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "Paragraph shape missing"))
+}
+
+/// The STYLE index of the paragraph style `name` names: a style name, else an English style name.
+fn paragraph_style(doc: &rhwp::model::document::Document, name: &str) -> DltResult<usize> {
+    let styles = &doc.doc_info.styles;
+    let find = |same: &dyn Fn(&rhwp::model::style::Style) -> bool| styles.iter().position(|s| s.style_type == 0 && same(s));
+    if let Some(k) = find(&|s| s.local_name == name).or_else(|| find(&|s| !s.english_name.is_empty() && s.english_name.eq_ignore_ascii_case(name))) { return Ok(k); }
+    if styles.iter().any(|s| s.local_name == name) { return Err(unsupported(format!("'{name}' is an HWP character style; a paragraph needs a paragraph style"))); }
+    let names: Vec<&str> = styles.iter().filter(|s| s.style_type == 0).map(|s| s.local_name.as_str()).collect();
+    Err(DltError::new(ErrorCode::NotFound, format!("Paragraph style '{name}' was not found in this HWP document; it has {}", names.join(", "))))
+}
+
+/// The character style and paragraph format of paragraph style `k`.
+fn style_shapes(doc: &rhwp::model::document::Document, k: usize) -> DltResult<(Style, ParagraphFormat, view::ParaFmt)> {
+    let missing = || DltError::new(ErrorCode::IntegrityError, "An HWP paragraph style refers to missing shapes");
+    let s = doc.doc_info.styles.get(k).ok_or_else(missing)?;
+    let style = project::char_style(doc, u32::from(s.char_shape_id));
+    let format = project::paragraph_format_of(doc, s.para_shape_id, style.font_size);
+    Ok((style, format, view::rhwp_para_fmt(doc, s.para_shape_id).ok_or_else(missing)?))
+}
+
+/// What a new paragraph with a style is written with. As in `restyle`, it is a paragraph of the default style that takes the
+/// style: a given value that equals the default style's says nothing, so it is the style's.
+struct NewStyle { index: usize, style: Style, format: ParagraphFormat, fmt: view::ParaFmt, plain: Style, plain_format: ParagraphFormat }
+
+impl NewStyle {
+    fn of(doc: &rhwp::model::document::Document, name: Option<&str>) -> DltResult<Option<Self>> {
+        let Some(name) = name else { return Ok(None) };
+        let index = paragraph_style(doc, name)?;
+        let ((style, format, fmt), (plain, plain_format, _)) = (style_shapes(doc, index)?, style_shapes(doc, 0)?);
+        Ok(Some(Self { index, style, format, fmt, plain, plain_format }))
+    }
+
+    fn run_problems(&self, runs: &[TextRun]) -> Vec<(Id, Vec<String>)> {
+        runs.iter().filter_map(|r| {
+            let plain = unwritten_style_fields(&r.style, &self.plain);
+            let fields: Vec<String> = unwritten_style_fields(&r.style, &self.style).into_iter().filter(|f| plain.contains(f)).map(|f| format!("style.{f}")).collect();
+            (!fields.is_empty()).then(|| (r.id.clone(), fields))
+        }).collect()
+    }
+
+    fn format(&self, given: &ParagraphFormat) -> ParagraphFormat {
+        let (plain, style) = (&self.plain_format, &self.format);
+        if !format_given(given) { return ParagraphFormat { page_break_before: given.page_break_before, ..style.clone() }; }
+        let mut f = given.clone();
+        if f.align == plain.align { f.align = style.align.clone(); }
+        if f.space_before == plain.space_before { f.space_before = style.space_before; }
+        if f.space_after == plain.space_after { f.space_after = style.space_after; }
+        if f.left_indent == plain.left_indent { f.left_indent = style.left_indent; }
+        if f.right_indent == plain.right_indent { f.right_indent = style.right_indent; }
+        if f.indent == plain.indent { f.indent = style.indent; }
+        let same_line = f.line_spacing_percent == plain.line_spacing_percent && (f.line_spacing_percent.is_some() || f.line_spacing == plain.line_spacing);
+        if same_line || f.line_spacing_percent.is_none() && f.line_spacing == 0 { (f.line_spacing, f.line_spacing_percent) = (style.line_spacing, style.line_spacing_percent); }
+        f
+    }
 }
 
 /// R09: values of a new paragraph or table that HWP would not write are refused, not replaced.
 fn not_written(problems: Vec<(Id, Vec<String>)>, written: &Style) -> DltError {
     let detail = problems.iter().map(|(id, f)| format!("{id}: {}", f.join(", "))).collect::<Vec<_>>().join("; ");
     let mut e = unsupported(format!(
-        "These values of the new block are not written to HWP: {detail}. A new paragraph and the cells of a new table take the preceding paragraph's character shape ({} {} EMU) and paragraph shape, and table borders and fills are not written; insert with the default style and format, then use set_text_style_range or set_paragraph_format",
+        "These values of the new block are not written to HWP: {detail}. A new paragraph takes its style's shapes or the preceding paragraph's and stores font family, size, color, bold, italic, underline, strikethrough and baseline of its text, and a character spacing only when the preceding paragraph has it. New table cells inherit the preceding paragraph's character shape ({} {} EMU), and table borders and fills are not written: insert those with the default style and format, then use set_text_style_range or set_paragraph_format",
         written.font_family, written.font_size));
     e.affected_ids = problems.iter().map(|(id, _)| id.clone()).collect();
     e.diagnostics = problems.into_iter().map(|(id, f)| Diagnostic { code: "hwp_insert_value_not_written".into(), message: format!("{} would not be written", f.join(", ")), node_id: Some(id), blocking: true, params: Default::default() }).collect();
     e
 }
 
+/// The paragraphs that hold or follow a new table or picture take the preceding paragraph's shape, but not its number, bullet
+/// or outline number: these edits clear it from the `count` paragraphs at `q`.
+fn no_list_from_above(doc: &rhwp::model::document::Document, s: usize, q: usize, count: usize) -> Vec<NativeEdit> {
+    let above = doc.sections[s].paragraphs.get(q.saturating_sub(1)).and_then(|p| doc.doc_info.para_shapes.get(usize::from(p.para_shape_id)));
+    let Some(head) = above.map(lists::Head::of).filter(|head| head.kind != 0) else { return vec![] };
+    (q..q + count).map(|para| NativeEdit::ListHead { at: ParaAt { section: s, para, cell: None }, head: lists::Head { kind: 0, id: 0, ..head.clone() }, add: None }).collect()
+}
+
+/// The character format of the runs of a new paragraph written with the character shape `base` of style `written`: the fields
+/// that differ, as rhwp's properties by character range. A value that equals the default style's says nothing in a paragraph
+/// with a style (see [`NewStyle`]). `above` are the character shapes of the preceding paragraph: a run may have their spacing.
+fn new_run_formats(core: &mut Core, runs: &[TextRun], base: u32, written: &Style, plain: Option<&Style>, above: &[u32], diags: &mut Vec<Diagnostic>) -> DltResult<Vec<(usize, usize, Value)>> {
+    let (mut out, mut problems, mut start) = (Vec::new(), Vec::new(), 0);
+    for run in runs {
+        let end = start + run.text.chars().count();
+        let mut fields = unwritten_style_fields(&run.style, written);
+        if let Some(plain) = plain {
+            let plain = unwritten_style_fields(&run.style, plain);
+            fields.retain(|f| plain.contains(f));
+        }
+        let shapes = &core.document().doc_info.char_shapes;
+        let spaced = |id: &u32| shapes.get(*id as usize).map(|c| c.spacings).filter(|spacings| spacings.iter().any(|x| Some(run.style.font_size * i64::from(*x) / 100) == run.style.letter_spacing));
+        let mut spacings = None;
+        if fields.contains(&"letter_spacing") {
+            if spaced(&base).is_none() { spacings = above.iter().find_map(spaced); }
+            if spacings.is_some() || spaced(&base).is_some() { fields.retain(|f| *f != "letter_spacing"); }
+        }
+        let mut patch = StylePatch::default();
+        let s = &run.style;
+        fields.retain(|field| {
+            match *field {
+                "font_family" => patch.font_family = Some(s.font_family.clone()),
+                "font_size" => patch.font_size = Some(s.font_size),
+                "color" => patch.color = Some(s.color.clone()),
+                "bold" => patch.bold = Some(s.bold),
+                "italic" => patch.italic = Some(s.italic),
+                "underline" => patch.underline = Some(s.underline == Some(true)),
+                "strikethrough" => patch.strikethrough = Some(s.strikethrough == Some(true)),
+                "baseline" => match s.baseline { Some(b) => patch.baseline = Some(b), None => { patch.clear.insert(StyleField::Baseline); } },
+                _ => return true,
+            }
+            // A run without text has no character to hold the value.
+            start == end
+        });
+        if !fields.is_empty() {
+            problems.push((run.id.clone(), fields.into_iter().map(|f| format!("style.{f}")).collect()));
+        } else if start < end && (patch != StylePatch::default() || spacings.is_some()) {
+            let mut props = if patch == StylePatch::default() { json!({}) } else { char_props(core, &patch, diags)? };
+            if let Some(spacings) = spacings { props["spacings"] = json!(spacings); }
+            out.push((start, end, props));
+        }
+        start = end;
+    }
+    if problems.is_empty() { Ok(out) } else { Err(not_written(problems, written)) }
+}
+
 /// Flow block index -> native paragraph insertion index (only between paragraph groups).
-fn native_insert_index(section: &Section, ids: &IdMap, index: usize, para_count: usize) -> DltResult<usize> {
+pub(super) fn native_insert_index(section: &Section, ids: &IdMap, index: usize, para_count: usize) -> DltResult<(usize, bool)> {
     if index > section.blocks.len() { return Err(DltError::invalid(format!("Insert index {index} is past the {} blocks", section.blocks.len()))); }
     let para_of = |b: &FlowBlock| -> Option<usize> { ids.loc(designllm_flow::tree::block_id(b)).and_then(|l| l.path.get(1).copied()) };
     let q = if index == section.blocks.len() { para_count } else {
         let here = para_of(&section.blocks[index]).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "Block without HWP mapping"))?;
         if index > 0 && para_of(&section.blocks[index - 1]) == Some(here) {
+            if matches!((&section.blocks[index - 1], &section.blocks[index]), (FlowBlock::Paragraph(_), FlowBlock::Table(_))) {
+                return Ok((here + 1, true));
+            }
             return Err(unsupported("A block cannot be inserted between a paragraph and the object anchored in it"));
         }
         here
     };
     if para_count == 0 { return Err(unsupported("The HWP section has no paragraph to insert before")); }
-    Ok(q)
+    Ok((q, false))
 }
 
 pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Core, assets: &dyn AssetStore) -> DltResult<Translation> {
-    designllm_flow::guard::refuse_v12_operations("HWP documents", std::slice::from_ref(op))?;
+    designllm_flow::guard::refuse_v12_operations_with("HWP documents", std::slice::from_ref(op), SUPPORT)?;
     let mut diags = Vec::new();
     let mut new_ids = Vec::new();
     let edits = match op {
@@ -1054,8 +1456,21 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             let (a, b) = (scalar_of(&lp, range.start), scalar_of(&lp, range.end));
             let (paras, index) = native_list(core.document(), &at)?;
             native_para(core.document(), &at)?;
-            check_text_edit(paras, index, &lp, range.start, a, b, text)?;
-            if a == b && text.is_empty() { vec![] } else { vec![NativeEdit::Text { at, offset: a, delete: b - a, text: text.clone() }] }
+            let offset = check_text_edit(paras, index, &lp, range.start, a, b, text)?;
+            let last = lp.graphemes.len() as u32 - u32::from(!lp.graphemes.is_empty());
+            if a == b && text.is_empty() { vec![] } else if text.is_empty() && a == 0 && last > 0 && range.end == last + 1 {
+                // The whole text goes. Hangul keeps the shape of the last character, so that character goes last.
+                let k = scalar_of(&lp, last);
+                vec![NativeEdit::Text { at: at.clone(), offset: 0, delete: k, text: String::new() }, NativeEdit::Text { at, offset: 0, delete: b - k, text: String::new() }]
+            } else if offset != a {
+                vec![NativeEdit::Text { at, offset, delete: 0, text: text.clone() }]
+            } else {
+                let pieces = designllm_flow::replacement_pieces(fp, range, text)?;
+                pieces.into_iter().map(|(part, text)| {
+                    let (a, b) = (scalar_of(&lp, part.start), scalar_of(&lp, part.end));
+                    NativeEdit::Text { at: at.clone(), offset: a, delete: b - a, text }
+                }).collect()
+            }
         }
         Operation::SetText { node_id, .. } => return Err(unsupported(format!("set_text on {node_id} would replace every run of an HWP paragraph; use replace_text on a range"))),
         Operation::SetTextStyleRange { range, patch } => {
@@ -1066,9 +1481,31 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             if range.start == range.end { return Err(DltError::invalid("set_text_style_range needs a non-empty range")); }
             let (a, b) = (scalar_of(&lp, range.start), scalar_of(&lp, range.end));
             if a == b { return Err(unsupported("The range only covers embedded objects; their character style is not editable")); }
-            let rel = native_para(core.document(), &at).map(|p| p.char_shape_id_at(a).unwrap_or(0)).ok().and_then(|id| core.document().doc_info.char_shapes.get(id as usize).map(|c| c.relative_sizes[0])).unwrap_or(100);
-            let props = char_props(core, patch, rel, &mut diags)?;
-            vec![NativeEdit::CharFormat { at, start: a, end: b, props }]
+            if patch.changes_character_metrics() { lp.text_spans(range.start, range.end)?; }
+            let rest = designllm_flow::guard::without_range_metrics(patch);
+            let mut edits = Vec::new();
+            let mut start = a;
+            for span in lp.all_spans(range.start, range.end)? {
+                let run = &fp.runs[span.run];
+                if run.protected { continue; }
+                let end = start + run.text[span.bytes].chars().count();
+                let metrics = designllm_flow::character_spacing::range_metrics(patch, patch.font_size.unwrap_or(run.style.font_size))?;
+                let mut props = if rest == StylePatch::default() && patch.changes_character_metrics() {
+                    json!({})
+                } else {
+                    char_props(core, &rest, &mut diags)?
+                };
+                for (key, value) in [("spacings", metrics.spacing), ("ratios", metrics.ratio), ("relativeSizes", metrics.rel_size), ("charOffsets", metrics.offset)] {
+                    if let Some(percent) = value { props[key] = Value::from([percent; 7]); }
+                }
+                // One native edit per distinct format. Equal EMU can mean different percentages across sizes.
+                match edits.last_mut() {
+                    Some(NativeEdit::CharFormat { end: last, props: previous, .. }) if *previous == props => *last = end,
+                    _ => edits.push(NativeEdit::CharFormat { at: at.clone(), start, end, props }),
+                }
+                start = end;
+            }
+            edits
         }
         Operation::SetStyle { node_ids, patch } => {
             let mut out = Vec::new();
@@ -1089,8 +1526,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                 let lp = LogicalParagraph::new(fp);
                 let (a, b) = (scalar_of(&lp, start), scalar_of(&lp, end));
                 if a == b { continue; }
-                let rel = native_para(core.document(), &at).map(|p| p.char_shape_id_at(a).unwrap_or(0)).ok().and_then(|cid| core.document().doc_info.char_shapes.get(cid as usize).map(|c| c.relative_sizes[0])).unwrap_or(100);
-                let props = char_props(core, patch, rel, &mut diags)?;
+                let props = char_props(core, patch, &mut diags)?;
                 out.push(NativeEdit::CharFormat { at, start: a, end: b, props });
             }
             if out.is_empty() { return Err(DltError::invalid("set_style matched no HWP text")); }
@@ -1098,14 +1534,39 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
         }
         Operation::SetParagraphFormat { paragraph_id, format } => {
             designllm_flow::validate_paragraph_format(format)?;
+            check_paragraph_options(format)?;
             let at = para_at(ids, paragraph_id)?;
             let fp = find_paragraph(body, paragraph_id).ok_or_else(|| not_found("Paragraph", paragraph_id))?;
             let current = &fp.format;
-            let native = native_para(core.document(), &at)?;
-            let fmt = view::rhwp_para_fmt(core.document(), native.para_shape_id).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "Paragraph shape missing"))?;
-            let props = para_format_props(format, current, &fmt, true, paragraph_id, &mut diags);
-            let _ = alignment_name(fmt.alignment);
+            let doc = core.document();
+            let native = native_para(doc, &at)?;
             let mut edits = Vec::new();
+            let mut shape = para_shape_of(doc, native.para_shape_id)?.clone();
+            let (mut format, mut current, list_changes) = (format.clone(), current.clone(), !same_list(&format.list, &current.list));
+            if list_changes && format.list.is_some() {
+                if shape.head_type == HeadType::Outline {
+                    // An outline paragraph takes the default style first. The values the caller left as they were are that style's.
+                    let from = usize::from(native.style_id);
+                    let style_shape = |k: usize| doc.doc_info.styles.get(k).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "An HWP paragraph style is missing")).and_then(|s| para_shape_of(doc, s.para_shape_id));
+                    shape = if from == 0 { style_shape(0)?.clone() } else { crate::restyle::para_shape(&shape, style_shape(from)?, style_shape(0)?) };
+                    edits.push(NativeEdit::ParagraphStyle { at: at.clone(), from: (from != 0).then_some(from), style: 0 });
+                    let mut now = project::shape_format(doc, &shape, fp.runs.iter().map(|r| r.style.font_size).max().unwrap_or(0));
+                    now.page_break_before = current.page_break_before;
+                    let before = std::mem::replace(&mut current, now.clone());
+                    designllm_flow::hangul_lists::inherit_format(&mut now, &format, &before);
+                    if !designllm_flow::line_spacing::same_line_spacing(&format, &before) { (now.line_spacing, now.line_spacing_percent) = (format.line_spacing, format.line_spacing_percent); }
+                    now.list = format.list;
+                    format = now;
+                }
+                // A new number or bullet has no first-line indent, as in Hangul.
+                if current.list.is_none() && format.indent == current.indent { format.indent = 0; }
+            }
+            let (format, current) = (&format, &current);
+            let props = para_format_props(format, current, &view::para_fmt(&shape), true, paragraph_id, &mut diags);
+            if list_changes {
+                let (head, add) = lists::head_for(doc, &at.path(), &shape, &format.list)?;
+                edits.push(NativeEdit::ListHead { at: at.clone(), head, add });
+            }
             if !props.is_empty() { edits.push(NativeEdit::ParaFormat { at: at.clone(), props: Value::Object(props) }); }
             if format.page_break_before != current.page_break_before {
                 // Only the set direction is written: rhwp has no call that clears the explicit bit and relays out the
@@ -1132,7 +1593,12 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             for (name, want, hu) in [("width", setup.size.width, w), ("height", setup.size.height, h), ("margin_left", setup.margin_left, emu_to_hu(setup.margin_left)), ("margin_top", setup.margin_top, emu_to_hu(setup.margin_top)), ("margin_right", setup.margin_right, right), ("margin_bottom", setup.margin_bottom, emu_to_hu(setup.margin_bottom))] {
                 diags.extend(rounding_diag(name, want, hu));
             }
-            let props = json!({"width": nw, "height": nh, "marginLeft": left, "marginRight": right, "marginTop": top, "marginBottom": bottom});
+            let mut props = json!({"width": nw, "height": nh, "marginLeft": left, "marginRight": right, "marginTop": top, "marginBottom": bottom});
+            let def = &core.document().sections[s].section_def;
+            if (def.hide_header, def.hide_footer) != (setup.hide_first_header, setup.hide_first_footer) {
+                props["hideHeader"] = json!(setup.hide_first_header);
+                props["hideFooter"] = json!(setup.hide_first_footer);
+            }
             vec![NativeEdit::PageDef { section: s, props }]
         }
         Operation::SetTableDimensions { table_id, column_widths } => {
@@ -1154,7 +1620,8 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             let s = loc.path[0];
             let section = body.sections.iter().find(|x| &x.id == section_id).ok_or_else(|| not_found("Section", section_id))?;
             let para_count = core.document().sections[s].paragraphs.len();
-            let q = native_insert_index(section, ids, *index as usize, para_count)?;
+            let (q, split) = native_insert_index(section, ids, *index as usize, para_count)?;
+            if split && !matches!(block, FlowBlock::Paragraph(_)) { return Err(unsupported("Only a paragraph can be inserted before an anchored table")); }
             let existing: std::collections::BTreeSet<Id> = designllm_flow::tree::collect_ids(body).into_iter().collect();
             let mut block_ids = Vec::new();
             designllm_flow::tree::collect_block_ids(std::slice::from_ref(block), &mut block_ids);
@@ -1162,17 +1629,35 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             match block {
                 FlowBlock::Paragraph(np) => {
                     if np.runs.iter().any(|r| r.protected) { return Err(unsupported("New HWP paragraphs cannot contain protected objects")); }
-                    designllm_flow::line_spacing::validate_percent(&np.format)?;
-                    let (style, format) = inherited_shapes(core.document(), s, q);
-                    let mut problems = run_problems(&np.runs, &style);
-                    problems.extend(style_ref_problem(&np.id, np.style_ref.as_deref()));
-                    if !problems.is_empty() { return Err(not_written(problems, &style)); }
+                    check_paragraph_options(&np.format)?;
+                    designllm_flow::validate_paragraph_format(&np.format)?;
+                    let doc = core.document();
+                    let above = doc.sections[s].paragraphs.get(q.saturating_sub(1));
+                    let above_shapes: Vec<u32> = above.map(|p| p.char_shapes.iter().map(|c| c.char_shape_id).collect()).unwrap_or_default();
+                    let (style, format) = inherited_shapes(doc, s, q);
+                    // A paragraph like the preceding one takes that one's shapes, as Enter does: they hold values the model does
+                    // not show. Any other one takes the shapes of its style.
+                    let like_above = |n: &NewStyle| {
+                        let f = &np.format;
+                        above.is_some_and(|p| usize::from(p.style_id) == n.index)
+                            && np.runs.iter().all(|r| r.style != Style::default() && unwritten_style_fields(&r.style, &style).iter().all(|f| *f == "letter_spacing"))
+                            && format_given(f) && (&f.align, f.space_before, f.space_after, f.indent) == (&format.align, format.space_before, format.space_after, format.indent)
+                            && (f.left_indent, f.right_indent) == (format.left_indent, format.right_indent)
+                            && designllm_flow::line_spacing::same_line_spacing(f, &format)
+                    };
+                    let named = NewStyle::of(doc, np.style_ref.as_deref())?.filter(|n| !like_above(n));
+                    let base = named.as_ref().and_then(|n| doc.doc_info.styles.get(n.index)).map(|s| u32::from(s.char_shape_id)).or(above_shapes.last().copied()).unwrap_or(0);
+                    let (style, format) = named.as_ref().map_or((style, format), |n| (n.style.clone(), n.format.clone()));
+                    let run_formats = new_run_formats(core, &np.runs, base, &style, named.as_ref().map(|n| &n.plain), &above_shapes, &mut diags)?;
                     // The paragraph format the new paragraph gives is written on it as set_paragraph_format writes it, so a
                     // paragraph shape of its own is appended when it differs from the preceding paragraph's.
                     let preceding = core.document().sections[s].paragraphs.get(q.saturating_sub(1)).and_then(|p| view::rhwp_para_fmt(core.document(), p.para_shape_id));
-                    let d = ParagraphFormat::default();
-                    let given = (&np.format.align, np.format.space_before, np.format.space_after, np.format.line_spacing, np.format.indent, np.format.line_spacing_percent) != (&d.align, d.space_before, d.space_after, d.line_spacing, d.indent, d.line_spacing_percent);
-                    let format_props = match preceding {
+                    let given = format_given(&np.format);
+                    let format_props = match named.as_ref().map_or(preceding, |n| Some(n.fmt.clone())) {
+                        Some(fmt) if given && named.is_some() => {
+                            let wanted = named.as_ref().map(|n| n.format(&np.format)).unwrap_or_default();
+                            para_format_props(&wanted, &format, &fmt, wanted.line_spacing_percent.is_some() || wanted.line_spacing != 0, &np.id, &mut diags)
+                        }
                         Some(fmt) if given => para_format_props(&np.format, &format, &fmt, np.format.line_spacing_percent.is_some() || np.format.line_spacing != 0, &np.id, &mut diags),
                         _ => serde_json::Map::new(),
                     };
@@ -1180,33 +1665,62 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                     hwp_text_ok(&text)?;
                     let at = ParaAt { section: s, para: q, cell: None };
                     let mut edits = vec![if q == 0 { NativeEdit::InsertLeadingParagraph { section: s } } else { NativeEdit::InsertParagraph { section: s, para: q } }];
+                    if split { edits.insert(0, NativeEdit::SplitTable { section: s, para: q - 1 }); }
+                    if let Some(named) = &named { edits.push(NativeEdit::ParagraphStyle { at: at.clone(), from: None, style: named.index }); }
                     if !format_props.is_empty() { edits.push(NativeEdit::ParaFormat { at: at.clone(), props: Value::Object(format_props) }); }
+                    // The paragraph is an item of the list it names, or of none, whatever the preceding paragraph is.
+                    let doc = core.document();
+                    let base = named.as_ref().and_then(|n| doc.doc_info.styles.get(n.index)).map(|s| s.para_shape_id)
+                        .or_else(|| doc.sections[s].paragraphs.get(q.saturating_sub(1)).map(|p| p.para_shape_id));
+                    if let Some(shape) = base.map(|id| para_shape_of(doc, id)).transpose()? {
+                        if !same_list(&np.format.list, &lists::model(doc, shape)) {
+                            let (head, add) = lists::head_for(doc, &at.path(), shape, &np.format.list)?;
+                            edits.push(NativeEdit::ListHead { at: at.clone(), head, add });
+                        }
+                    }
                     if !text.is_empty() { edits.push(NativeEdit::Text { at: at.clone(), offset: 0, delete: 0, text }); }
+                    edits.extend(run_formats.into_iter().map(|(start, end, props)| NativeEdit::CharFormat { at: at.clone(), start, end, props }));
                     // The explicit page break is set on the new paragraph, as SetParagraphFormat sets it on an existing one.
                     if np.format.page_break_before { edits.push(NativeEdit::PageBreak { at }); }
                     new_ids.push((np.id.clone(), NodeLoc { kind: LocKind::Paragraph, path: vec![s, q] }));
-                    diags.push(Diagnostic { code: "hwp_new_paragraph_style".into(), message: "A new HWP paragraph takes its character and paragraph shape from the preceding paragraph; apply styles with separate operations".into(), node_id: Some(np.id.clone()), blocking: false, params: Default::default() });
+                    if np.style_ref.is_none() { diags.push(Diagnostic { code: "hwp_new_paragraph_style".into(), message: "A new HWP paragraph takes its character and paragraph shape from the preceding paragraph; apply styles with separate operations".into(), node_id: Some(np.id.clone()), blocking: false, params: Default::default() }); }
                     edits
                 }
                 FlowBlock::Table(t) => {
                     if t.rows.is_empty() || t.column_widths.is_empty() { return Err(DltError::invalid("A new table needs rows and column widths")); }
                     if q == 0 { return Err(unsupported("A new table cannot be inserted before the first paragraph of an HWP section (which holds the section definition)")); }
-                    let (style, format) = inherited_shapes(core.document(), s, q);
+                    let doc = core.document();
+                    let (style, format) = inherited_shapes(doc, s, q);
+                    let mut cell_formats = Vec::new();
                     let mut problems: Vec<(Id, Vec<String>)> = Vec::new();
                     let table_fields = unwritten_style_fields(&t.style, &project::table_style());
                     if !table_fields.is_empty() { problems.push((t.id.clone(), table_fields.into_iter().map(|f| format!("table.style.{f}")).collect())); }
-                    for cell in t.rows.iter().flatten() {
+                    for (ci, cell) in t.rows.iter().flatten().enumerate() {
                         for b in &cell.blocks {
                             if let FlowBlock::Paragraph(cp) = b {
-                                designllm_flow::line_spacing::validate_percent(&cp.format)?;
+                                check_paragraph_options(&cp.format)?;
+                                designllm_flow::validate_paragraph_format(&cp.format)?;
                                 if cp.format.page_break_before {
                                     let mut e = cell_page_break_refused();
                                     e.affected_ids = vec![cp.id.clone()];
                                     return Err(e);
                                 }
-                                problems.extend(run_problems(&cp.runs, &style));
-                                problems.extend(format_problem(&cp.id, &cp.format, &format));
-                                problems.extend(style_ref_problem(&cp.id, cp.style_ref.as_deref()));
+                                if cp.format.list.is_some() { problems.push((cp.id.clone(), vec!["format.list".into()])); }
+                                let named = NewStyle::of(doc, cp.style_ref.as_deref())?;
+                                problems.extend(match &named {
+                                    Some(n) => n.run_problems(&cp.runs),
+                                    None => run_problems(&cp.runs, &style),
+                                });
+                                if format_given(&cp.format) {
+                                    let (wanted, current, fmt) = match &named {
+                                        Some(n) => (n.format(&cp.format), &n.format, n.fmt.clone()),
+                                        None => (cp.format.clone(), &format, view::para_fmt(para_shape_of(doc, doc.sections[s].paragraphs[q - 1].para_shape_id)?)),
+                                    };
+                                    let props = para_format_props(&wanted, current, &fmt, wanted.line_spacing_percent.is_some() || wanted.line_spacing != 0, &cp.id, &mut diags);
+                                    if !props.is_empty() {
+                                        cell_formats.push(NativeEdit::ParaFormat { at: ParaAt { section: s, para: q, cell: Some([0, ci, 0]) }, props: Value::Object(props) });
+                                    }
+                                }
                             }
                         }
                     }
@@ -1231,10 +1745,15 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                                 let text: String = cp.runs.iter().map(|r| r.text.as_str()).collect();
                                 hwp_text_ok(&text)?;
                                 new_ids.push((cp.id.clone(), NodeLoc { kind: LocKind::Paragraph, path: vec![s, q, 0, ci, 0] }));
+                                if let Some(name) = cp.style_ref.as_deref() {
+                                    edits.push(NativeEdit::ParagraphStyle { at: ParaAt { section: s, para: q, cell: Some([0, ci, 0]) }, from: None, style: paragraph_style(core.document(), name)? });
+                                }
                                 if !text.is_empty() { edits.push(NativeEdit::Text { at: ParaAt { section: s, para: q, cell: Some([0, ci, 0]) }, offset: 0, delete: 0, text }); }
                             }
                         }
                     }
+                    edits.extend(cell_formats);
+                    edits.extend(no_list_from_above(core.document(), s, q, 2));
                     diags.push(Diagnostic { code: "hwp_table_trailing_paragraph".into(), message: "HWP keeps an empty paragraph after an inserted table".into(), node_id: Some(t.id.clone()), blocking: false, params: Default::default() });
                     edits
                 }
@@ -1273,6 +1792,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                         let name = match want { 3 => "center", 2 => "right", _ => "left" };
                         edits.push(NativeEdit::ParaFormat { at: ParaAt { section: s, para: q, cell: None }, props: json!({"alignment": name}) });
                     }
+                    edits.extend(no_list_from_above(core.document(), s, q, 1));
                     edits
                 }
                 FlowBlock::Opaque { .. } => return Err(unsupported("Opaque blocks preserve imported content and cannot be inserted")),
@@ -1288,18 +1808,21 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                     if !native.controls.is_empty() { return Err(unsupported("This paragraph anchors objects; removing it would remove them too")); }
                     vec![NativeEdit::DeleteParagraph { section: *s, para: *p }]
                 }
-                (kind @ (LocKind::Image | LocKind::Table), [s, p, _]) => {
+                (kind @ (LocKind::Image | LocKind::Table), [s, p, c]) => {
                     // A picture or a table alone in its paragraph (a block object) goes with that paragraph, as Hangul removes
                     // it with a selection over that paragraph (record 451).
                     let what = if kind == LocKind::Table { "table" } else { "picture" };
                     let native = core.document().sections.get(*s).and_then(|x| x.paragraphs.get(*p)).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, format!("HWP {what} mapping points past the document")))?;
-                    if *p == 0 || native.controls.len() != 1 || !native.text.is_empty() {
-                        return Err(unsupported(format!("This {what} shares its paragraph with text or other objects; HWP removes only pictures and tables that stand alone in a paragraph")));
+                    if native.text.is_empty() {
+                        if *p == 0 || native.controls.len() != 1 {
+                            return Err(unsupported(format!("This {what} shares its paragraph with other controls")));
+                        }
+                        vec![NativeEdit::DeleteParagraph { section: *s, para: *p }]
+                    } else {
+                        vec![NativeEdit::RemoveObject { section: *s, para: *p, control: *c }]
                     }
-                    if core.document().sections[*s].paragraphs.len() <= 1 { return Err(unsupported("A section needs at least one paragraph")); }
-                    vec![NativeEdit::DeleteParagraph { section: *s, para: *p }]
                 }
-                _ => return Err(unsupported("HWP supports removing whole text paragraphs and stand-alone pictures and tables only")),
+                _ => return Err(unsupported("HWP supports removing body paragraphs, pictures and tables only")),
             }
         }
         Operation::SplitParagraph { paragraph_id, offset, new_paragraph_id } => {
@@ -1314,12 +1837,6 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             let p = native_para(core.document(), &at)?;
             if let Some(why) = split_join_refusal(p) { return Err(unsupported(format!("Paragraph {paragraph_id} {why}; Enter there is not supported for HWP"))); }
             if a > p.text.chars().count() { return Err(DltError::new(ErrorCode::IntegrityError, format!("Offset {offset} is past the text of HWP paragraph {paragraph_id}"))); }
-            // The first part keeps its paragraph header; a tab or line break that would leave it changes its control mask.
-            let mut kept = p.clone();
-            kept.split_at(a);
-            if kept.control_mask != p.control_mask {
-                return Err(unsupported(format!("Enter in {paragraph_id} would move its only tabs or line breaks to the new paragraph; this is not supported for HWP")));
-            }
             let path = match at.cell { None => vec![at.section, at.para + 1], Some([c, cell, cp]) => vec![at.section, at.para, c, cell, cp + 1] };
             new_ids.push((new_paragraph_id.clone(), NodeLoc { kind: LocKind::Paragraph, path }));
             vec![NativeEdit::SplitParagraph { at, offset: a }]
@@ -1337,12 +1854,7 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
                 for (id, x) in [(paragraph_id, p), (next_id, q)] {
                     if let Some(why) = split_join_refusal(x) { return Err(unsupported(format!("Paragraph {id} {why}; joining it is not supported for HWP"))); }
                 }
-                let mut joined = p.clone();
-                joined.merge_from(q);
-                if joined.control_mask != p.control_mask {
-                    return Err(unsupported(format!("Joining {next_id} would bring tabs or line breaks to {paragraph_id}; this is not supported for HWP")));
-                }
-                return Ok(Translation { edits: vec![NativeEdit::JoinCellParagraphs { at: first, second_shape: p.text.is_empty() }], diagnostics: diags, new_ids });
+                return Ok(Translation { edits: vec![NativeEdit::JoinCellParagraphs { at: first, second_shape: p.text.is_empty() && p.title_marks.is_empty() }], diagnostics: diags, new_ids });
             }
             if first.cell.is_some() || second.cell.is_some() { return Err(unsupported(format!("{paragraph_id} and {next_id} are not neighbouring paragraphs of one HWP section or table cell"))); }
             if first.section != second.section || second.para != first.para + 1 {
@@ -1356,18 +1868,10 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             if !q.controls.is_empty() { return Err(unsupported(format!("Paragraph {next_id} holds the section or column definition; joining it is not supported for HWP"))); }
             // Hangul keeps the second paragraph's shapes when the first has no text (measured, record 412): the first goes, or,
             // when it holds the section definition, stays with the second's shapes.
-            let second_shape = p.text.is_empty();
+            let second_shape = p.text.is_empty() && p.title_marks.is_empty();
             if second_shape && p.controls.is_empty() {
                 vec![NativeEdit::DeleteParagraph { section: first.section, para: first.para }]
             } else {
-                if second_shape && view::explicit_page_break(p) && !view::explicit_page_break(q) {
-                    return Err(unsupported(format!("Empty paragraph {paragraph_id} starts a page and {next_id} does not; joining them is not supported for HWP")));
-                }
-                let mut joined = p.clone();
-                joined.merge_from(q);
-                if joined.control_mask != p.control_mask {
-                    return Err(unsupported(format!("Joining {next_id} would bring tabs or line breaks to {paragraph_id}; this is not supported for HWP")));
-                }
                 vec![NativeEdit::JoinParagraphs { section: first.section, para: first.para, second_shape }]
             }
         }
@@ -1392,15 +1896,44 @@ pub fn translate(op: &Operation, body: &FlowDocument, ids: &IdMap, core: &mut Co
             };
             let st = &styles[style];
             if st.style_type != 0 { return Err(unsupported(format!("'{name}' is an HWP character style; HWP 5 runs do not record which character style they use, so it cannot be changed"))); }
-            let rel = core.document().doc_info.char_shapes.get(usize::from(st.char_shape_id)).map(|c| c.relative_sizes[0]).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, format!("Named style '{name}' refers to a missing character shape")))?;
+            core.document().doc_info.char_shapes.get(usize::from(st.char_shape_id)).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, format!("Named style '{name}' refers to a missing character shape")))?;
             // A new face would be registered by char_props before the edit; replay starts from the file, so only faces the file has are used.
             if let Some(family) = &patch.font_family {
                 let faces = &core.document().doc_info.font_faces;
                 let present = faces.len() >= 7 && faces[0].iter().position(|f| f.name == family.trim()).map(|i| faces.iter().all(|slot| slot.get(i).map(|f| f.name.as_str()) == Some(family.trim()))).unwrap_or(false);
                 if !present { return Err(unsupported(format!("Font '{}' is not registered in every language slot of this HWP document; named styles use registered fonts only", family.trim()))); }
             }
-            let props = char_props(core, patch, rel, &mut diags)?;
+            let props = char_props(core, patch, &mut diags)?;
             vec![NativeEdit::NamedStyleChar { style, props }]
+        }
+        Operation::SetParagraphStyle { paragraph_id, style } => {
+            let at = para_at(ids, paragraph_id)?;
+            let style = paragraph_style(core.document(), style)?;
+            let from = usize::from(native_para(core.document(), &at)?.style_id);
+            vec![NativeEdit::ParagraphStyle { at, from: (from != style).then_some(from), style }]
+        }
+        Operation::JoinList { paragraph_id, list_of } => {
+            let (at, other) = (para_at(ids, paragraph_id)?, para_at(ids, list_of)?);
+            let doc = core.document();
+            let shape = para_shape_of(doc, native_para(doc, &other)?.para_shape_id)?;
+            if !matches!(shape.head_type, HeadType::Number | HeadType::Bullet) { return Err(unsupported(format!("paragraph {list_of} is not a list item"))); }
+            vec![NativeEdit::ListHead { at, head: lists::Head::of(shape), add: None }]
+        }
+        Operation::ListIndent { paragraph_id, step, selection } => {
+            let doc = core.document();
+            let mut seen = std::collections::BTreeSet::new();
+            let mut edits = Vec::new();
+            for id in std::iter::once(paragraph_id).chain(selection).filter(|id| seen.insert(id.as_str())) {
+                let at = para_at(ids, id)?;
+                let native = native_para(doc, &at)?;
+                let from = usize::from(native.style_id);
+                match lists::step(doc, para_shape_of(doc, native.para_shape_id)?, *step)? {
+                    lists::Step::Head(head) => edits.push(NativeEdit::ListHead { at, head, add: None }),
+                    lists::Step::Style(style) => edits.push(NativeEdit::ParagraphStyle { at, from: (from != style).then_some(from), style }),
+                    lists::Step::Nothing => {}
+                }
+            }
+            edits
         }
         other => return Err(unsupported(format!("Operation {} is not supported for HWP documents", serde_json::to_value(other).ok().and_then(|v| v["op"].as_str().map(str::to_string)).unwrap_or_default()))),
     };
@@ -1538,7 +2071,7 @@ fn same_host(before: &ParaView, after: &ParaView, cell_target: Option<(usize, (u
     if let Some((ordinal, (row, col), cp)) = cell_target {
         for v in [&mut x, &mut y] {
             if let Some(cell) = v.tables.get_mut(ordinal).and_then(|t| t.cells.iter_mut().find(|c| c.row == row && c.col == col)) {
-                if let Some(p) = cell.paras.get_mut(cp) { p.text.clear(); p.ctrls.clear(); p.marks.clear(); p.styles.clear(); p.format = None; }
+                if let Some(p) = cell.paras.get_mut(cp) { p.text.clear(); p.ctrls.clear(); p.marks.clear(); p.styles.clear(); p.format = None; p.style = 0; }
             }
         }
     }
@@ -1588,16 +2121,19 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
                 let native_cell = match doc_after.sections[at.section].paragraphs[at.para].controls.get(c) { Some(Control::Table(t)) => t.cells.get(cell).map(|x| (x.row, x.col)), _ => None }.ok_or_else(|| mismatch("Edited cell missing"))?;
                 same_host(host_b, host_a, Some((ordinal, native_cell, cp)))?;
             }
+            if pb.prompts != pa.prompts { return Err(mismatch("A text edit changed a click-here prompt")); }
             if let NativeEdit::Text { offset, delete, text, .. } = edit {
                 let old = chars(&pb.text);
-                let (a, b) = (*offset, *offset + *delete);
+                // Past the text of a paragraph without text: after its objects, which stay where they are.
+                let after_objects = old.is_empty() && *offset > 0;
+                let (a, b) = if after_objects { (0, 0) } else { (*offset, *offset + *delete) };
                 let expected: String = old[..a].iter().chain(text.chars().collect::<Vec<_>>().iter()).chain(old[b..].iter()).collect();
                 if pa.text != expected { return Err(mismatch(format!("HWP text after the edit is {:?}, expected {:?}", pa.text, expected))); }
                 let added = text.chars().count();
                 if pb.ctrls.len() != pa.ctrls.len() || pb.marks.len() != pa.marks.len() { return Err(mismatch("Controls or field markers were added or removed by a text edit")); }
                 for (k, (cb, ca)) in pb.ctrls.iter().zip(&pa.ctrls).enumerate() {
                     let inline = matches!(cb.id.as_str(), "gso " | "tbl " | "eqed" | "form" | "fn  " | "en  " | "tdut" | "tcps" | "atno");
-                    let want = if cb.pos < a { cb.pos } else if cb.pos > b { cb.pos - (b - a) + added } else if inline { a + added } else { a };
+                    let want = if cb.pos < a || after_objects { cb.pos } else if cb.pos > b { cb.pos - (b - a) + added } else if inline { a + added } else { a };
                     if ca.id != cb.id || ca.pos != want { return Err(mismatch(format!("Control {k} ({}) moved from {} to {} (expected {want})", cb.id, cb.pos, ca.pos))); }
                     if ca.field != cb.field { return Err(mismatch(format!("Control {k} ({}) changed its field record", cb.id))); }
                 }
@@ -1607,12 +2143,12 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
                     let ok = if mb.1 < a { ma.1 == mb.1 } else if mb.1 > b { ma.1 == mb.1 - (b - a) + added } else { ma.1 == a || ma.1 == a + added };
                     if ma.0 != mb.0 || !ok { return Err(mismatch(format!("Inline mark {k} (code {}) moved from {} to {}", mb.0, mb.1, ma.1))); }
                 }
-                if pb.format != pa.format || pb.tables != pa.tables && at.cell.is_none() || pb.pictures != pa.pictures { return Err(mismatch("A text edit changed paragraph format or objects")); }
+                if pb.format != pa.format || pb.style != pa.style || pb.tables != pa.tables && at.cell.is_none() || pb.pictures != pa.pictures { return Err(mismatch("A text edit changed paragraph format or objects")); }
                 let (sb, sa) = (per_char(pb), per_char(pa));
                 if sa.len() != expected.chars().count() || sb[..a] != sa[..a] || sb[b..] != sa[a + added..] { return Err(mismatch("A text edit changed the style of untouched characters")); }
                 if sa[a..a + added].iter().any(|s| s.link.is_some()) { return Err(mismatch("Inserted text became part of a hyperlink")); }
             } else if let NativeEdit::CharFormat { start, end, props, .. } = edit {
-                if pa.text != pb.text || pa.ctrls != pb.ctrls || pa.marks != pb.marks || pa.format != pb.format { return Err(mismatch("A character format edit changed text, controls or paragraph format")); }
+                if pa.text != pb.text || pa.ctrls != pb.ctrls || pa.marks != pb.marks || pa.format != pb.format || pa.style != pb.style { return Err(mismatch("A character format edit changed text, controls or paragraph format")); }
                 let (sb, sa) = (per_char(pb), per_char(pa));
                 if sb.len() != sa.len() { return Err(mismatch("Character count changed")); }
                 for i in 0..sb.len() {
@@ -1627,13 +2163,18 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             let (pb, pa) = (para_ref(before, at, doc_after).ok_or_else(|| mismatch("Paragraph missing"))?, para_ref(after, at, doc_after).ok_or_else(|| mismatch("Paragraph missing"))?);
             let mut want = pb.format.clone().ok_or_else(|| mismatch("Paragraph format missing"))?;
             if let Some(a) = props.get("alignment").and_then(|v| v.as_str()) { want.alignment = match a { "left" => 1, "right" => 2, "center" => 3, "distribute" => 4, "split" => 5, _ => 0 }; }
+            if let Some(v) = props.get("marginLeft").and_then(|v| v.as_i64()) { want.margin_left = v as i32; }
+            if let Some(v) = props.get("marginRight").and_then(|v| v.as_i64()) { want.margin_right = v as i32; }
             if let Some(v) = props.get("spacingBefore").and_then(|v| v.as_i64()) { want.spacing_before = v as i32; }
             if let Some(v) = props.get("spacingAfter").and_then(|v| v.as_i64()) { want.spacing_after = v as i32; }
             if let Some(v) = props.get("indent").and_then(|v| v.as_i64()) { want.indent = v as i32; }
             if let Some(t) = props.get("lineSpacingType").and_then(|v| v.as_str()) { want.line_spacing_type = match t { "Fixed" => 1, "SpaceOnly" => 2, "Minimum" => 3, _ => 0 }; }
             if let Some(v) = props.get("lineSpacing").and_then(|v| v.as_i64()) { want.line_spacing = v; }
+            if let Some(v) = props.get("headType").and_then(|v| v.as_str()) { want.heading = match v { "Outline" => 1, "Number" => 2, "Bullet" => 3, _ => 0 }; }
+            if let Some(v) = props.get("paraLevel").and_then(|v| v.as_u64()) { want.level = v as u8; }
+            if let Some(v) = props.get("numberingId").and_then(|v| v.as_u64()) { want.numbering = v as u16; }
             if pa.format.as_ref() != Some(&want) { return Err(mismatch(format!("Paragraph format is {:?}, expected {:?}", pa.format, want))); }
-            if pa.text != pb.text || pa.styles != pb.styles || pa.ctrls != pb.ctrls || pa.marks != pb.marks { return Err(mismatch("A paragraph format edit changed text, character styles, controls or inline marks")); }
+            if pa.text != pb.text || pa.styles != pb.styles || pa.ctrls != pb.ctrls || pa.marks != pb.marks || pa.style != pb.style { return Err(mismatch("A paragraph format edit changed text, character styles, controls or inline marks")); }
             Ok(())
         }
         NativeEdit::PageBreak { at } => {
@@ -1654,6 +2195,8 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             if let Some(v) = get("marginRight") { want.margin_right = v; }
             if let Some(v) = get("marginTop") { want.margin_top = v; }
             if let Some(v) = get("marginBottom") { want.margin_bottom = v; }
+            if let Some(v) = props.get("hideHeader").and_then(Value::as_bool) { want.hide_header = v; }
+            if let Some(v) = props.get("hideFooter").and_then(Value::as_bool) { want.hide_footer = v; }
             let got = after.sections.get(*section).and_then(|s| s.page.clone());
             if got.as_ref() != Some(&want) { return Err(mismatch(format!("Page definition is {got:?}, expected {want:?}"))); }
             let strip = |v: &DocView| { let mut v = v.clone(); for s in v.sections.iter_mut() { s.page = None; for p in s.paras.iter_mut() { for t in p.tables.iter_mut() { for c in t.cells.iter_mut() { c.height = 0; } } } } v };
@@ -1697,6 +2240,19 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             }
             Ok(())
         }
+        NativeEdit::RemoveObject { section, para, control } => {
+            same_except(before, after, &ParaAt { section: *section, para: *para, cell: None })?;
+            let mut expected = before.sections[*section].paras[*para].clone();
+            match expected.ctrls.remove(*control).id.as_str() {
+                "tbl " => expected.tables.clear(),
+                "gso " => expected.pictures.clear(),
+                _ => return Err(mismatch("Only a table or picture can be removed")),
+            }
+            if let Some(problem) = view::para_difference(&expected, &after.sections[*section].paras[*para]) {
+                return Err(mismatch(format!("Removing the object changed its host: {problem}")));
+            }
+            Ok(())
+        }
         NativeEdit::InsertParagraph { section, para } | NativeEdit::DeleteParagraph { section, para } => {
             same_other_sections_and_page(before, after, *section)?;
             let (bs, as_) = (&before.sections[*section].paras, &after.sections[*section].paras);
@@ -1714,6 +2270,20 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             if insert && as_[*para].page_break != new_break { return Err(mismatch("The inserted paragraph's page break is not the one of its place")); }
             Ok(())
         }
+        NativeEdit::SplitTable { section, para } => {
+            same_other_sections_and_page(before, after, *section)?;
+            let (bs, saved) = (&before.sections[*section].paras, &after.sections[*section].paras);
+            let mut head = bs[*para].clone();
+            let mut ctrl = head.ctrls.pop().ok_or_else(|| mismatch("Missing table control"))?;
+            ctrl.pos = 0;
+            let tables = std::mem::take(&mut head.tables);
+            let tail = &saved[*para + 1];
+            if head != saved[*para] || tail.ctrls != [ctrl] || tail.tables != tables || !tail.text.is_empty()
+                || !tail.marks.is_empty() || tail.format != head.format || tail.style != head.style || tail.page_break {
+                return Err(mismatch("Splitting before the table changed the text, formatting or anchored table"));
+            }
+            same_paragraphs_around(bs, saved, *para..*para + 1, 1)
+        }
         NativeEdit::SplitParagraph { at, offset } => {
             let (bs, as_, index) = split_join_lists(before, after, at, doc_after)?;
             if as_.len() != bs.len() + 1 { return Err(mismatch("Paragraph count did not change as requested")); }
@@ -1725,16 +2295,22 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             if head.text != chars[..*offset].iter().collect::<String>() || tail.text != chars[*offset..].iter().collect::<String>() {
                 return Err(mismatch("Splitting the paragraph did not divide its text at the caret"));
             }
+            if head.tabs.iter().chain(&tail.tabs).ne(&old.tabs) || head.titles.iter().chain(&tail.titles).ne(&old.titles) {
+                return Err(mismatch("Splitting changed tab data or title marks"));
+            }
             if per_char(head) != styles[..*offset] || per_char(tail) != styles[*offset..] {
                 return Err(mismatch("Splitting the paragraph changed character shapes"));
             }
-            if head.ctrls != old.ctrls || head.marks != old.marks || head.format != old.format || head.page_break != old.page_break
+            let (left, right): (Vec<_>, Vec<_>) = old.marks.iter().copied().partition(|m| m.1 < *offset);
+            let mut tail_format = old.format.clone();
+            if let Some(f) = &mut tail_format { f.page_break_before = false; }
+            if head.ctrls != old.ctrls || head.marks != left || head.style != old.style || head.format != old.format || head.page_break != old.page_break
                 || head.tables != old.tables || head.pictures != old.pictures || head.unverifiable != old.unverifiable
             {
                 return Err(mismatch("The first part of the split paragraph changed its controls, shape or page break"));
             }
-            if !tail.ctrls.is_empty() || !tail.marks.is_empty() || !tail.tables.is_empty() || !tail.pictures.is_empty() || tail.unverifiable.is_some()
-                || tail.format != old.format || tail.page_break
+            if !tail.ctrls.is_empty() || tail.marks.iter().copied().ne(right.into_iter().map(|(code, i)| (code, i - offset))) || !tail.tables.is_empty() || !tail.pictures.is_empty() || tail.unverifiable.is_some()
+                || tail.style != old.style || tail.format != tail_format || tail.page_break
             {
                 return Err(mismatch("The new paragraph does not have the split paragraph's shape without its page break"));
             }
@@ -1753,8 +2329,13 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
                 return Err(mismatch("Joining did not append the next paragraph's text with its character shapes"));
             }
             // The shapes are the first paragraph's, or the second's when the first has no text.
+            if p.tabs.iter().chain(&q.tabs).ne(&joined.tabs) || p.titles.iter().chain(&q.titles).ne(&joined.titles) {
+                return Err(mismatch("Joining changed tab data or title marks"));
+            }
             let shaped = if *second_shape { q } else { p };
-            if joined.ctrls != p.ctrls || joined.marks != p.marks || joined.format != shaped.format || joined.page_break != shaped.page_break
+            let len = p.text.chars().count();
+            let marks = p.marks.iter().copied().chain(q.marks.iter().map(|(code, i)| (*code, i + len)));
+            if joined.ctrls != p.ctrls || joined.marks.iter().copied().ne(marks) || joined.style != shaped.style || joined.format != shaped.format || joined.page_break != shaped.page_break
                 || joined.tables != p.tables || joined.pictures != p.pictures || joined.unverifiable != p.unverifiable
             {
                 return Err(mismatch("The joined paragraph did not keep the controls of the first paragraph and the shape and page break it should"));
@@ -1852,7 +2433,62 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             }
             Ok(())
         }
+        NativeEdit::ListHead { at, head, .. } => {
+            lists::defined(doc_after, head)?;
+            check_intent(&NativeEdit::ParaFormat { at: at.clone(), props: head.props() }, before, after, doc_after, plan)
+        }
+        NativeEdit::ParagraphStyle { at, from, style } => {
+            same_except(before, after, at)?;
+            let missing = || mismatch("Paragraph missing");
+            let (pb, pa) = (para_ref(before, at, doc_after).ok_or_else(missing)?, para_ref(after, at, doc_after).ok_or_else(missing)?);
+            if let Some([c, cell, cp]) = at.cell {
+                let host = &doc_after.sections[at.section].paragraphs[at.para];
+                let ordinal = host.controls.iter().take(c).filter(|x| matches!(x, Control::Table(_))).count();
+                let place = match host.controls.get(c) { Some(Control::Table(t)) => t.cells.get(cell).map(|x| (x.row, x.col)), _ => None }.ok_or_else(missing)?;
+                same_host(&before.sections[at.section].paras[at.para], &after.sections[at.section].paras[at.para], Some((ordinal, place, cp)))?;
+            }
+            if usize::from(pa.style) != *style || from.is_some_and(|from| usize::from(pb.style) != from) { return Err(mismatch("The paragraph did not change to the asked style")); }
+            if pa.text != pb.text || pa.ctrls != pb.ctrls || pa.marks != pb.marks || pa.page_break != pb.page_break || pa.pictures != pb.pictures || (at.cell.is_none() && !same_tables(pb, pa)) {
+                return Err(mismatch("A paragraph style edit changed text, objects or the page break"));
+            }
+            let shapes = |k: usize| doc_after.doc_info.styles.get(k).and_then(|s| Some((view::rhwp_char_style(doc_after, u32::from(s.char_shape_id)), view::rhwp_para_fmt(doc_after, s.para_shape_id)?))).ok_or_else(missing);
+            let (to_char, to_para) = shapes(*style)?;
+            let from = from.map(shapes).transpose()?;
+            let want = match (&from, &pb.format) { (Some((_, from)), Some(own)) => restyled_format(own, from, &to_para), _ => to_para };
+            if pa.format.as_ref() != Some(&want) { return Err(mismatch(format!("Paragraph format is {:?}, the style gives {want:?}", pa.format))); }
+            let (sb, sa) = (per_char(pb), per_char(pa));
+            if sb.len() != sa.len() { return Err(mismatch("Character count changed")); }
+            for (i, (own, got)) in sb.iter().zip(&sa).enumerate() {
+                let want = CharStyle { link: own.link.clone(), ..from.as_ref().map_or_else(|| to_char.clone(), |(from, _)| restyled_char(own, from, &to_char)) };
+                if *got != want { return Err(mismatch(format!("Character {i} has style {got:?}, the paragraph style gives {want:?}"))); }
+            }
+            Ok(())
+        }
     }
+}
+
+fn same_tables(a: &ParaView, b: &ParaView) -> bool { a.tables == b.tables }
+
+/// `restyle`'s rule on the values both parsers read.
+fn restyled_format(own: &view::ParaFmt, from: &view::ParaFmt, to: &view::ParaFmt) -> view::ParaFmt {
+    let mut out = to.clone();
+    macro_rules! keep { ($($f:ident),*) => { $(if own.$f != from.$f { out.$f = own.$f; })* } }
+    keep!(page_break_before, alignment, margin_left, margin_right, indent, spacing_before, spacing_after, heading, level, numbering);
+    if (own.line_spacing_type, own.line_spacing) != (from.line_spacing_type, from.line_spacing) { (out.line_spacing_type, out.line_spacing) = (own.line_spacing_type, own.line_spacing); }
+    out
+}
+
+fn restyled_char(own: &CharStyle, from: &CharStyle, to: &CharStyle) -> CharStyle {
+    let mut out = to.clone();
+    macro_rules! keep { ($($f:ident),*) => { $(if own.$f != from.$f { out.$f = own.$f.clone(); })* } }
+    keep!(face, base_size, bold, italic, color, underline, strike, script);
+    for k in 0..7 {
+        if own.relative_sizes[k] != from.relative_sizes[k] { out.relative_sizes[k] = own.relative_sizes[k]; }
+        if own.char_offsets[k] != from.char_offsets[k] { out.char_offsets[k] = own.char_offsets[k]; }
+        if own.ratios[k] != from.ratios[k] { out.ratios[k] = own.ratios[k]; }
+        if own.spacings[k] != from.spacings[k] { out.spacings[k] = own.spacings[k]; }
+    }
+    out
 }
 
 /// The explicit page breaks after a paragraph is inserted at `para` of `bs`: those of the kept paragraphs (by their index in
@@ -1879,6 +2515,15 @@ fn breaks_after_insert(bs: &[ParaView], para: usize) -> (Vec<bool>, bool) {
 fn patched_style(mut s: CharStyle, props: &Value, doc: &rhwp::model::document::Document) -> CharStyle {
     if let Some(b) = props.get("bold").and_then(|v| v.as_bool()) { s.bold = b; }
     if let Some(it) = props.get("italic").and_then(|v| v.as_bool()) { s.italic = it; }
+    if let Some(on) = props.get("underline").and_then(|v| v.as_bool()) { s.underline = on; }
+    if let Some(on) = props.get("strikethrough").and_then(|v| v.as_bool()) { s.strike = on; }
+    for (key, code) in [("superscript", 1), ("subscript", 2)] {
+        match props.get(key).and_then(|v| v.as_bool()) { Some(true) => s.script = code, Some(false) if s.script == code => s.script = 0, _ => {} }
+    }
+    if let Some(values) = props.get("relativeSizes") { s.relative_sizes = serde_json::from_value(values.clone()).unwrap_or(s.relative_sizes); }
+    if let Some(values) = props.get("charOffsets") { s.char_offsets = serde_json::from_value(values.clone()).unwrap_or(s.char_offsets); }
+    if let Some(values) = props.get("ratios") { s.ratios = serde_json::from_value(values.clone()).unwrap_or(s.ratios); }
+    if let Some(values) = props.get("spacings") { s.spacings = serde_json::from_value(values.clone()).unwrap_or(s.spacings); }
     if let Some(sz) = props.get("fontSize").and_then(|v| v.as_i64()) { s.base_size = sz as i32; }
     if let Some(c) = props.get("textColor").and_then(|v| v.as_str()) { s.color = color_ref(c).unwrap_or(0); }
     if let Some(f) = props.get("fontId").and_then(|v| v.as_i64()).and_then(|id| doc.doc_info.font_faces.first().and_then(|f| f.get(id as usize)).map(|f| f.name.clone())) { s.face = f; }
@@ -1954,7 +2599,7 @@ pub fn top_level_runs(doc: &rhwp::model::document::Document) -> std::collections
     doc.sections.iter().enumerate().flat_map(|(si, s)| s.paragraphs.iter().enumerate().map(move |(pi, p)| ((si, pi), p.char_shapes.iter().map(|r| (r.start_pos, r.char_shape_id)).collect()))).collect()
 }
 
-/// Snapshot the model fields needed to verify saved records when other edits share a named-style history.
+/// Snapshot the exact saved shapes, including those on nonprinting controls.
 pub fn expect_named_style_paragraphs(plan: &mut Plan, doc: &rhwp::model::document::Document) {
     use crate::guard::CellParagraph;
     fn collect(host: &rhwp::model::paragraph::Paragraph, out: &mut Vec<CellParagraph>) {
@@ -1967,8 +2612,8 @@ pub fn expect_named_style_paragraphs(plan: &mut Plan, doc: &rhwp::model::documen
             }
         }
     }
+    if plan.check_runs() { plan.expected_runs = top_level_runs(doc); }
     if plan.named_styles.is_empty() { return; }
-    plan.expected_runs = top_level_runs(doc);
     plan.expected_cells.clear();
     for (si, section) in doc.sections.iter().enumerate() {
         for (pi, host) in section.paragraphs.iter().enumerate() {
@@ -2271,14 +2916,14 @@ mod new_paragraph_format_tests {
         let mut plan = Plan::identity(&inspect::open(&bytes).unwrap());
         let mut core = open_core(&bytes).unwrap();
         let first = core.document().sections[0].paragraphs[0].para_shape_id;
-        assert_ne!(alignment_name(view::rhwp_para_fmt(core.document(), first).unwrap().alignment), "center", "the fixture's first paragraph must not be centred already");
+        assert_ne!(view::rhwp_para_fmt(core.document(), first).unwrap().alignment, 3, "the fixture's first paragraph must not be centred already");
         apply_native(&mut core, &NativeEdit::InsertParagraph { section: 0, para: 1 }, &NoAssets, &mut plan).unwrap();
         let at = ParaAt { section: 0, para: 1, cell: None };
         apply_native(&mut core, &NativeEdit::ParaFormat { at, props: json!({"alignment": "center"}) }, &NoAssets, &mut plan).unwrap();
         let doc = core.document();
         let own = doc.sections[0].paragraphs[1].para_shape_id;
         assert_ne!(own, first, "the new paragraph has a shape of its own");
-        assert_eq!(alignment_name(view::rhwp_para_fmt(doc, own).unwrap().alignment), "center");
+        assert_eq!(view::rhwp_para_fmt(doc, own).unwrap().alignment, 3);
         assert_eq!(doc.sections[0].paragraphs[0].para_shape_id, first, "the preceding paragraph keeps its shape");
         assert!(plan.docinfo_append.contains(&inspect::TAG_PARA_SHAPE), "the appended paragraph shape is declared to the guard");
     }
@@ -2352,8 +2997,8 @@ mod leading_paragraph_tests {
         let mut plan = Plan::identity(&original);
         let mut core = open_core(&bytes).unwrap();
         let table = core.document().sections[0].paragraphs[0].controls.iter().position(|c| matches!(c, Control::Table(_))).unwrap();
-        set_table_wrap(&mut core, 0, 0, table, "TopAndBottom").unwrap();
-        assert!(!leading_wrap_tables(core.document(), 0).unwrap().is_empty(), "the table takes the wrap path of a leading insert");
+        core.set_table_properties_native(0, 0, table, "{\"textWrap\":\"TopAndBottom\"}").unwrap();
+        assert!(matches!(&core.document().sections[0].paragraphs[0].controls[table], Control::Table(t) if !t.common.treat_as_char), "rhwp's own split keeps such a table in the first part");
         let widths = |doc: &rhwp::model::document::Document| -> Vec<i64> {
             doc.sections[0].paragraphs.iter().flat_map(|p| p.controls.iter()).filter_map(|c| match c {
                 Control::Table(t) => Some(t.cells.iter().map(|cell| i64::from(cell.width)).collect::<Vec<i64>>()),

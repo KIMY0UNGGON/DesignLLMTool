@@ -4,9 +4,9 @@
 //! `parse::parse_note_part`) read them the same way: Word applies the body's table rules in every story
 //! (docs/office/word-table-stories.md §3.1).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use designllm_contracts::{DltResult, Id};
+use designllm_contracts::{DltResult, Id, EMU_PER_TWIP};
 use designllm_flow as flow;
 
 use crate::styles::StyleTable;
@@ -49,8 +49,11 @@ pub(crate) fn table_flags_of(table: roxmltree::Node<'_, '_>, styles: &StyleTable
     let layout = |name: &str| edges.get(name).cloned().flatten().map_or(0, |line| line.layout);
     let stroke = styles.table_border_line(style, &own).map_or(0, |line| line.width);
     let borders = flow::TableBorders { top: layout("top"), inside_h: layout("insideH"), bottom: layout("bottom"), stroke };
-    let lines = boundary_lines(&rows, &borders);
-    flow::TableRowFlags { header, cant_split, heights, borders: Some(borders), lines }
+    let margins = crate::parse::CellMargins::read(tbl_pr.and_then(|pr| pr.children().find(|n| tree::is_w(*n, "tblCellMar"))));
+    let top = margins.top.unwrap_or_else(|| styles.table_cell_margins(style)[0]);
+    let mut flags = flow::TableRowFlags { header, cant_split, heights, borders: Some(borders), ..Default::default() };
+    flags.lines = boundary_lines(&rows, &borders, top, styles, &mut flags.hide_marks);
+    flags
 }
 
 /// What sets the x of one DOCX table (word-layout-model.md §4.6, XCOL), in EMU: its indent (`w:tblInd`, its table style's when
@@ -79,7 +82,7 @@ impl TableFrame {
             (true, false) => self.indent,
             (false, _) => self.indent.saturating_add(self.left_line / 2),
         };
-        flow::TableInsets { cell_padding_x: flow::CELL_PADDING_X, outside_left, outside_top: 0, outside_bottom: 0 }
+        flow::TableInsets { cell_padding: flow::CELL_PADDING, outside_left, outside_top: 0, outside_bottom: 0 }
     }
 }
 
@@ -129,11 +132,15 @@ pub(crate) fn legacy_tables(settings: Option<&[u8]>) -> DltResult<bool> {
 /// `w:tcBorders/w:bottom` and the lower cell's `w:tcBorders/w:top`; a cell side without its own value takes its row's inside
 /// edge (the row's `w:tblPrEx/w:tblBorders/w:insideH`, else the table's `insideH`). The first row's cell tops and the last row's
 /// cell bottoms replace the table's top and bottom edges, which a cell without its own value takes. A `nil` or `none` line is 0,
-/// and the boundary is its widest column. A column where a vertically merged cell continues keeps the rows' inside edge (Word's
-/// width there is not measured). `edges` holds the table's own edges (layout widths).
-pub(crate) fn boundary_lines(rows: &[roxmltree::Node<'_, '_>], edges: &flow::TableBorders) -> Vec<i64> {
-    struct Side { start: usize, end: usize, top: Option<i64>, bottom: Option<i64>, continues: bool }
-    let width = |line: Option<crate::styles::BorderLine>| line.map_or(0, |line| line.layout);
+/// and the boundary is its widest column. The lower cell's top margin absorbs the excess of the upper border.
+/// The same rule holds across a vertical merge, even where the horizontal line is not drawn (#335).
+pub(crate) fn boundary_lines(
+    rows: &[roxmltree::Node<'_, '_>], edges: &flow::TableBorders, default_top: i64, styles: &StyleTable,
+    hide_marks: &mut BTreeSet<(usize, usize)>,
+) -> Vec<i64> {
+    struct Side { start: usize, end: usize, top: Option<i64>, bottom: Option<i64>, margin: i64 }
+    // Word measures cell borders in whole twips, including odd sizes in eighths of a point.
+    let width = |line: Option<crate::styles::BorderLine>| line.map_or(0, |line| line.layout / EMU_PER_TWIP * EMU_PER_TWIP);
     let mut cells: Vec<Vec<Side>> = Vec::with_capacity(rows.len());
     let mut inside: Vec<i64> = Vec::with_capacity(rows.len());
     for tr in rows {
@@ -147,10 +154,18 @@ pub(crate) fn boundary_lines(rows: &[roxmltree::Node<'_, '_>], edges: &flow::Tab
             let tc_pr = tree::elements(tc).into_iter().find(|n| tree::is_w(*n, "tcPr"));
             let child = |name: &str| tc_pr.and_then(|pr| tree::elements(pr).into_iter().find(|n| tree::is_w(*n, name)));
             let span = child("gridSpan").and_then(|n| tree::w_attr(n, "val")).and_then(crate::units::parse_int).filter(|v| *v >= 1).unwrap_or(1);
-            let continues = child("vMerge").is_some_and(|n| tree::w_attr(n, "val") != Some("restart"));
+            let margin = crate::parse::CellMargins::read(child("tcMar")).top.unwrap_or(default_top).max(0);
+            if child("hideMark").is_some_and(|n| crate::props::on_off(tree::w_attr(n, "val"))) {
+                // Even an inherited pBdr with nil edges keeps the final empty paragraph's line in Word.
+                let ppr = tc.children().rfind(|n| tree::is_w(*n, "p")).and_then(|p| p.children().find(|n| tree::is_w(*n, "pPr")));
+                let pstyle = ppr.and_then(|pr| pr.children().find(|n| tree::is_w(*n, "pStyle"))).and_then(|n| tree::w_attr(n, "val"));
+                if !ppr.is_some_and(|pr| pr.children().any(|n| tree::is_w(n, "pBdr"))) && !styles.para_has_borders(pstyle) {
+                    hide_marks.insert((cells.len(), column));
+                }
+            }
             let mut own = crate::styles::border_edges(tc_pr, "tcBorders");
             let end = column.saturating_add(usize::try_from(span).unwrap_or(1));
-            row.push(Side { start: column, end, top: own.remove("top").map(width), bottom: own.remove("bottom").map(width), continues });
+            row.push(Side { start: column, end, top: own.remove("top").map(width), bottom: own.remove("bottom").map(width), margin });
             column = end;
         }
         cells.push(row);
@@ -168,12 +183,10 @@ pub(crate) fn boundary_lines(rows: &[roxmltree::Node<'_, '_>], edges: &flow::Tab
                 return at(nrows - 1, c).and_then(|side| side.bottom).unwrap_or(edges.bottom);
             }
             let (upper, lower) = (at(k - 1, c), at(k, c));
-            if lower.is_some_and(|side| side.continues) {
-                return inside[k - 1].max(inside[k]);
-            }
+            let margin = lower.map_or(0, |side| side.margin);
             let upper = upper.and_then(|side| side.bottom).unwrap_or(inside[k - 1]);
             let lower = lower.and_then(|side| side.top).unwrap_or(inside[k]);
-            upper.max(lower)
+            upper.saturating_sub(margin).max(lower)
         };
         let line = if columns == 0 {
             match k {

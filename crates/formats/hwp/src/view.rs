@@ -5,7 +5,7 @@ use crate::inspect::{self, Hwp5, RecNode, TextUnit};
 use rhwp::model::control::{Control, Field, FieldType};
 use rhwp::model::document::Document;
 use rhwp::model::paragraph::{ColumnBreakType, Paragraph as RParagraph};
-use rhwp::model::style::{Alignment, LineSpacingType};
+use rhwp::model::style::{Alignment, LineSpacingType, UnderlineType};
 use rhwp::parser::tags::FIELD_HYPERLINK;
 use serde::Serialize;
 
@@ -16,11 +16,14 @@ pub struct DocView { pub sections: Vec<SectionView> }
 pub struct SectionView { pub page: Option<PageView>, pub paras: Vec<ParaView> }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct PageView { pub width: u32, pub height: u32, pub margin_left: u32, pub margin_right: u32, pub margin_top: u32, pub margin_bottom: u32, pub margin_header: u32, pub margin_footer: u32, pub margin_gutter: u32, pub landscape: bool }
+pub struct PageView { pub hide_header: bool, pub hide_footer: bool, pub width: u32, pub height: u32, pub margin_left: u32, pub margin_right: u32, pub margin_top: u32, pub margin_bottom: u32, pub margin_header: u32, pub margin_footer: u32, pub margin_gutter: u32, pub landscape: bool }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CharStyle {
-    pub face: String, pub base_size: i32, pub relative_size: u8, pub bold: bool, pub italic: bool, pub color: u32,
+    pub ratios: [u8; 7], pub spacings: [i8; 7],
+    pub face: String, pub base_size: i32, pub relative_sizes: [u8; 7], pub char_offsets: [i8; 7], pub bold: bool, pub italic: bool, pub color: u32,
+    /// Underline and strikethrough on or off, and the script position: 0 baseline, 1 superscript, 2 subscript.
+    pub underline: bool, pub strike: bool, pub script: u8,
     /// Field id of the innermost hyperlink field around the character (`CONTINUED_FIELD` before the end of a field that
     /// began in an earlier paragraph). The link travels with its characters, so every check that keeps the style of
     /// untouched characters also keeps where the link starts and ends.
@@ -28,7 +31,9 @@ pub struct CharStyle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ParaFmt { pub alignment: u32, pub margin_left: i32, pub margin_right: i32, pub indent: i32, pub spacing_before: i32, pub spacing_after: i32, pub line_spacing_type: u32, pub line_spacing: i64 }
+pub struct ParaFmt { pub page_break_before: bool, pub alignment: u32, pub margin_left: i32, pub margin_right: i32, pub indent: i32, pub spacing_before: i32, pub spacing_after: i32, pub line_spacing_type: u32, pub line_spacing: i64,
+    /// Heading kind (0 none, 1 outline, 2 number, 3 bullet), its level from 0, and the NUMBERING or BULLET it refers to (from 1).
+    pub heading: u32, pub level: u8, pub numbering: u16 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CtrlView { pub id: String, pub pos: usize, pub field: Option<FieldV> }
@@ -44,15 +49,23 @@ pub struct FieldV { pub properties: u32, pub extra: u8, pub command: String, pub
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ParaView {
+    /// Empty click-here fields have editable length zero, but their prompt and shape must survive the save.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub prompts: Vec<(usize, String, u32)>,
     /// Visible text: tab '\t', line break '\n', hyphen '-', NBSP U+00A0, fixed space U+2007.
     pub text: String,
     /// Extended controls in stream order with the scalar position they precede.
     pub ctrls: Vec<CtrlView>,
     /// Inline 8-unit marks that are not text (field end, title mark, ...): (code, position).
     pub marks: Vec<(u16, usize)>,
+    pub ranges: Vec<(u32, u32, u32)>,
+    pub tabs: Vec<[u16; 7]>,
+    pub titles: Vec<bool>,
     /// Style runs: (start scalar index, style), merged when equal.
     pub styles: Vec<(usize, CharStyle)>,
     pub format: Option<ParaFmt>,
+    /// Index of the paragraph's STYLE.
+    pub style: u8,
     /// The explicit page break bit (0x04) of the paragraph header: what the saved records must carry.
     pub page_break: bool,
     pub tables: Vec<TableV>,
@@ -95,6 +108,11 @@ fn merge_styles(per_char: Vec<CharStyle>, links: &[(usize, usize, u32)]) -> Vec<
         out.push((i, s));
     }
     out
+}
+
+/// 0 baseline, 1 superscript, 2 subscript (superscript wins, as `project::char_style` reads it).
+fn script_code(superscript: bool, subscript: bool) -> u8 {
+    if superscript { 1 } else { u8::from(subscript) * 2 }
 }
 
 pub fn alignment_code(a: &Alignment) -> u32 {
@@ -140,7 +158,7 @@ fn hyperlink_field(c: &Control) -> Option<&Field> {
 /// Fields open after paragraph `p`, given those `open` where it begins (outermost first, true for a hyperlink): a field end
 /// that continues an earlier paragraph closes the latest open field, and a field that does not end in its paragraph stays
 /// open.
-fn open_after(open: &mut Vec<bool>, p: &RParagraph) {
+pub(crate) fn open_after(open: &mut Vec<bool>, p: &RParagraph) {
     for _ in &p.orphan_field_ends { open.pop(); }
     for (k, c) in p.controls.iter().enumerate() {
         if matches!(c, Control::Field(_)) && !p.field_ranges.iter().any(|r| r.control_idx == k) { open.push(hyperlink_field(c).is_some()); }
@@ -198,7 +216,7 @@ pub fn rhwp_view(doc: &Document) -> DocView {
         sections: doc.sections.iter().map(|s| {
             let pd = &s.section_def.page_def;
             SectionView {
-                page: Some(PageView { width: pd.width as u32, height: pd.height as u32, margin_left: pd.margin_left as u32, margin_right: pd.margin_right as u32, margin_top: pd.margin_top as u32, margin_bottom: pd.margin_bottom as u32, margin_header: pd.margin_header as u32, margin_footer: pd.margin_footer as u32, margin_gutter: pd.margin_gutter as u32, landscape: pd.landscape }),
+                page: Some(PageView { hide_header: s.section_def.hide_header, hide_footer: s.section_def.hide_footer, width: pd.width as u32, height: pd.height as u32, margin_left: pd.margin_left as u32, margin_right: pd.margin_right as u32, margin_top: pd.margin_top as u32, margin_bottom: pd.margin_bottom as u32, margin_header: pd.margin_header as u32, margin_footer: pd.margin_footer as u32, margin_gutter: pd.margin_gutter as u32, landscape: pd.landscape }),
                 paras: rhwp_paras(doc, &s.paragraphs),
             }
         }).collect(),
@@ -209,17 +227,28 @@ pub fn rhwp_char_style(doc: &Document, id: u32) -> CharStyle {
     match doc.doc_info.char_shapes.get(id as usize) {
         Some(cs) => CharStyle {
             face: doc.doc_info.font_faces.first().and_then(|f| f.get(cs.font_ids[0] as usize)).map(|f| f.name.clone()).unwrap_or_default(),
-            base_size: cs.base_size, relative_size: cs.relative_sizes[0], bold: cs.bold, italic: cs.italic, color: cs.text_color, link: None,
+            ratios: cs.ratios, spacings: cs.spacings, base_size: cs.base_size, relative_sizes: cs.relative_sizes, char_offsets: cs.char_offsets, bold: cs.bold, italic: cs.italic, color: cs.text_color,
+            underline: cs.underline_type != UnderlineType::None, strike: cs.strikethrough, script: script_code(cs.superscript, cs.subscript), link: None,
         },
-        None => CharStyle { face: String::new(), base_size: 0, relative_size: 0, bold: false, italic: false, color: 0, link: None },
+        None => CharStyle { face: String::new(), ratios: [100; 7], spacings: [0; 7], base_size: 0, relative_sizes: [0; 7], char_offsets: [0; 7], bold: false, italic: false, color: 0, underline: false, strike: false, script: 0, link: None },
     }
 }
 
+pub fn heading_code(kind: &rhwp::model::style::HeadType) -> u32 {
+    use rhwp::model::style::HeadType::*;
+    match kind { None => 0, Outline => 1, Number => 2, Bullet => 3 }
+}
+
 pub fn rhwp_para_fmt(doc: &Document, id: u16) -> Option<ParaFmt> {
-    doc.doc_info.para_shapes.get(id as usize).map(|ps| ParaFmt {
-        alignment: alignment_code(&ps.alignment), margin_left: ps.margin_left, margin_right: ps.margin_right, indent: ps.indent,
+    doc.doc_info.para_shapes.get(id as usize).map(para_fmt)
+}
+
+pub fn para_fmt(ps: &rhwp::model::style::ParaShape) -> ParaFmt {
+    ParaFmt {
+        page_break_before: ps.attr1 & (1 << 19) != 0, alignment: alignment_code(&ps.alignment), margin_left: ps.margin_left, margin_right: ps.margin_right, indent: ps.indent,
         spacing_before: ps.spacing_before, spacing_after: ps.spacing_after, line_spacing_type: line_spacing_code(&ps.line_spacing_type), line_spacing: i64::from(ps.line_spacing),
-    })
+        heading: heading_code(&ps.head_type), level: ps.para_level, numbering: ps.numbering_id,
+    }
 }
 
 /// The explicit page break bit the HWP writer stores: a non-zero raw break byte is written as it is. Otherwise the
@@ -229,7 +258,7 @@ pub(crate) fn explicit_page_break(p: &RParagraph) -> bool {
 }
 
 /// The paragraphs of a list (a section or a cell). Links continue from earlier paragraphs of the same list only.
-fn rhwp_paras(doc: &Document, paras: &[RParagraph]) -> Vec<ParaView> {
+pub(crate) fn rhwp_paras(doc: &Document, paras: &[RParagraph]) -> Vec<ParaView> {
     let mut open = Vec::new();
     paras.iter().map(|p| { let v = rhwp_para(doc, p, &open); open_after(&mut open, p); v }).collect()
 }
@@ -260,7 +289,14 @@ pub fn rhwp_para(doc: &Document, p: &RParagraph, open: &[bool]) -> ParaView {
             _ => {}
         }
     }
-    ParaView { text: p.text.clone(), ctrls, marks: native_marks(p), styles: merge_styles(per_char, &links_of(p, open)), format: rhwp_para_fmt(doc, p.para_shape_id), page_break: explicit_page_break(p), tables, pictures, unverifiable: None }
+    let prompts = p.controls.iter().enumerate().filter_map(|(k, c)| {
+        let Control::Field(field) = c else { return None };
+        let guide = field.guide_residue.as_ref()?;
+        Some((k, guide.text.clone(), guide.char_shape_id))
+    }).collect();
+    let ranges = p.range_tags.iter().map(|r| (r.start, r.end, r.tag)).collect();
+    let titles = p.title_marks.iter().map(|m| m.ignore).collect();
+    ParaView { prompts, ranges, tabs: p.tab_extended.clone(), titles, text: p.text.clone(), ctrls, marks: native_marks(p), styles: merge_styles(per_char, &links_of(p, open)), format: rhwp_para_fmt(doc, p.para_shape_id), style: p.style_id, page_break: explicit_page_break(p), tables, pictures, unverifiable: None }
 }
 
 // ------------------------------------------------------------------ independent side
@@ -295,7 +331,8 @@ fn find_page_def(ctx: &Ctx<'_>, node: &RecNode) -> Option<PageView> {
                 let pr = &ctx.recs[g.index];
                 if pr.tag == inspect::TAG_PAGE_DEF {
                     let p = inspect::parse_page_def(&pr.payload)?;
-                    return Some(PageView { width: p.width, height: p.height, margin_left: p.margin_left, margin_right: p.margin_right, margin_top: p.margin_top, margin_bottom: p.margin_bottom, margin_header: p.margin_header, margin_footer: p.margin_footer, margin_gutter: p.margin_gutter, landscape: p.landscape() });
+                    let flags = *r.payload.get(4)?;
+                    return Some(PageView { hide_header: flags & 1 != 0, hide_footer: flags & 2 != 0, width: p.width, height: p.height, margin_left: p.margin_left, margin_right: p.margin_right, margin_top: p.margin_top, margin_bottom: p.margin_bottom, margin_header: p.margin_header, margin_footer: p.margin_footer, margin_gutter: p.margin_gutter, landscape: p.landscape() });
                 }
             }
         }
@@ -307,9 +344,10 @@ fn style_of(ctx: &Ctx<'_>, id: u32) -> CharStyle {
     match ctx.shapes.get(id as usize) {
         Some(cs) => CharStyle {
             face: ctx.faces.first().and_then(|f| f.get(cs.face_ids[0] as usize)).cloned().unwrap_or_default(),
-            base_size: cs.base_size, relative_size: cs.relative_sizes[0], bold: cs.bold(), italic: cs.italic(), color: cs.text_color, link: None,
+            ratios: cs.ratios, spacings: cs.spacings, base_size: cs.base_size, relative_sizes: cs.relative_sizes, char_offsets: cs.char_offsets, bold: cs.bold(), italic: cs.italic(), color: cs.text_color,
+            underline: cs.underline(), strike: cs.strike(ctx.h.header.version), script: script_code(cs.superscript(), cs.subscript()), link: None,
         },
-        None => CharStyle { face: String::new(), base_size: 0, relative_size: 0, bold: false, italic: false, color: 0, link: None },
+        None => CharStyle { face: String::new(), ratios: [100; 7], spacings: [0; 7], base_size: 0, relative_sizes: [0; 7], char_offsets: [0; 7], bold: false, italic: false, color: 0, underline: false, strike: false, script: 0, link: None },
     }
 }
 
@@ -323,11 +361,15 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
     let mut marks = Vec::new();
     let mut runs: Vec<(u32, u32)> = Vec::new();
     let mut ctrl_nodes: Vec<&RecNode> = Vec::new();
+    let (mut ranges, mut tabs, mut titles) = (vec![], vec![], vec![]);
+    let mut mask = 0u32;
     // Field begins (code 3) still open: (position, ordinal of the begin control, is a hyperlink). A field end (code 4)
     // closes the latest.
     let mut open_fields: Vec<(usize, usize, bool)> = Vec::new();
     // The first hyperlink structure the check cannot verify.
     let mut unverifiable: Option<String> = None;
+    // Ordinals of the controls that begin a field.
+    let mut fields: Vec<usize> = Vec::new();
     let mut refuse = |reason: &str| { if unverifiable.is_none() { unverifiable = Some(reason.to_string()); } };
     // Closed fields: (begin position, end position, ordinal of the begin control).
     let mut field_pairs: Vec<(usize, usize, usize)> = Vec::new();
@@ -342,11 +384,19 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
                     match unit {
                         TextUnit::Char(c) => { utf16_of_char.push(pos16); text.push(c); pos16 += c.len_utf16() as u32; }
                         TextUnit::Mark(m) => {
+                            if matches!(m, 10 | 30 | 31) { mask |= 1 << m; }
                             let visible = match m { 10 => Some('\n'), 24 => Some('-'), 30 => Some('\u{00A0}'), 31 => Some('\u{2007}'), _ => None };
                             if let Some(c) = visible { utf16_of_char.push(pos16); text.push(c); }
                             pos16 += 1;
                         }
-                        TextUnit::Ctrl { code, id, .. } => {
+                        TextUnit::Ctrl { code, id, raw } => {
+                            if matches!(code, 8 | 9) {
+                                mask |= 1 << code;
+                                if raw.len() != 8 || raw[7] != code { refuse("invalid inline marker"); }
+                                else if code == 9 { tabs.push(raw[1..].try_into().unwrap()); }
+                                else if matches!(&id.to_be_bytes(), b"Mtit" | b"Mign") && raw[3..7] == [0; 4] { titles.push(id.to_be_bytes() == *b"Mtit"); }
+                                else { refuse("unknown title mark"); }
+                            }
                             if code == 9 { utf16_of_char.push(pos16); text.push('\t'); }
                             else if inspect::is_extended(code) {
                                 let pos = text.chars().count();
@@ -354,6 +404,7 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
                                 let hyperlink = id == HYPERLINK_ID;
                                 if hyperlink && code != 3 { refuse("a hyperlink control is not a field begin"); }
                                 if code == 3 {
+                                    fields.push(ctrls.len());
                                     if open_fields.iter().any(|f| f.2 || hyperlink) { refuse("a hyperlink field is nested with another field"); }
                                     open_fields.push((pos, ctrls.len(), hyperlink));
                                 }
@@ -374,6 +425,13 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
                 }
             }
             inspect::TAG_PARA_CHAR_SHAPE => runs = r.payload.chunks_exact(8).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()), u32::from_le_bytes(c[4..8].try_into().unwrap()))).collect(),
+            inspect::TAG_PARA_RANGE_TAG => {
+                if !r.payload.len().is_multiple_of(12) { refuse("invalid range tag"); }
+                for v in r.payload.chunks_exact(12) {
+                    let word = |k| u32::from_le_bytes(v[k..k + 4].try_into().unwrap());
+                    ranges.push((word(0), word(4), word(8)));
+                }
+            }
             inspect::TAG_CTRL_HEADER => ctrl_nodes.push(child),
             _ => {}
         }
@@ -383,6 +441,28 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
         for &(start, sid) in &runs { if start <= pos16 { id = sid; } else { break; } }
         id
     };
+    // A single clean click-here field at the end can be separated from the editable prefix
+    // without moving another control. Require the exact prompt and a single character shape.
+    let mut prompts = Vec::new();
+    if let [(start, end, k)] = field_pairs.as_slice() {
+        if *start < *end && *end == utf16_of_char.len() && *k + 1 == ctrls.len()
+            && ctrl_nodes.len() == ctrls.len() && marks == [(4, *end)] && ctrls[*k].id == "%clk" {
+            let data = &ctx.recs[ctrl_nodes[*k].index].payload;
+            if data.starts_with(b"klc%") && data.get(5).is_some_and(|b| b & 128 == 0) {
+                if let Some(command) = inspect::utf16_at(data, 9) {
+                    let field = Field { field_type: FieldType::ClickHere, command, ..Default::default() };
+                    let prompt: String = text.chars().skip(*start).collect();
+                    let shape = shape_at(utf16_of_char[*start]);
+                    if field.guide_text() == Some(prompt.as_str()) && utf16_of_char[*start..].iter().all(|&at| shape_at(at) == shape) {
+                        text.truncate(text.len() - prompt.len());
+                        utf16_of_char.truncate(*start);
+                        marks[0].1 = *start;
+                        prompts.push((*k, prompt, shape));
+                    }
+                }
+            }
+        }
+    }
     let per_char: Vec<CharStyle> = utf16_of_char.iter().map(|&p| style_of(ctx, shape_at(p))).collect();
     // A hyperlink is read from its own CTRL_HEADER: the k-th extended control owns the k-th header.
     let hyperlinks = ctrls.iter().filter(|c| c.id == HYPERLINK_ID).count();
@@ -391,6 +471,14 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
         if c.id != HYPERLINK_ID { continue; }
         c.field = hyperlink_header(&ctx.recs[n.index].payload);
         if c.field.is_none() { refuse("a hyperlink CTRL_HEADER cannot be read"); }
+    }
+    // The kind of any other field is the one in its CTRL_HEADER, which rhwp reads too. PARA_TEXT can hold another id for the
+    // same field: a revision mark is `%%*c` there and `%unk` in its header (record 489).
+    if ctrls.len() == ctrl_nodes.len() {
+        for k in fields {
+            if ctrls[k].id == HYPERLINK_ID { continue; }
+            if let Some(id) = ctx.recs[ctrl_nodes[k].index].payload.get(0..4) { ctrls[k].id = inspect::ctrl_id_string(u32::from_le_bytes([id[0], id[1], id[2], id[3]])); }
+        }
     }
     if open_fields.iter().any(|f| f.2) { refuse("a hyperlink field has no end in its paragraph"); }
     if continued.len() > 1 { refuse("more than one field end continues an earlier paragraph"); }
@@ -424,12 +512,16 @@ fn inspect_para(ctx: &Ctx<'_>, node: &RecNode, open: &mut Vec<bool>) -> Result<P
         }
     }
     let format = ctx.para_shapes.get(header.para_shape_id as usize).map(|ps| ParaFmt {
-        alignment: ps.alignment(), margin_left: ps.margin_left, margin_right: ps.margin_right, indent: ps.indent, spacing_before: ps.spacing_before, spacing_after: ps.spacing_after,
+        page_break_before: ps.attr1 & (1 << 19) != 0, alignment: ps.alignment(), margin_left: ps.margin_left, margin_right: ps.margin_right, indent: ps.indent, spacing_before: ps.spacing_before, spacing_after: ps.spacing_after,
         line_spacing_type: ps.line_spacing_type(), line_spacing: ps.line_spacing_value(),
+        heading: ps.heading(), level: ps.level(), numbering: ps.numbering,
     });
     marks.sort_unstable();
     let _ = ctx.h;
-    Ok(ParaView { text, ctrls, marks, styles: merge_styles(per_char, &links), format, page_break: header.break_type & 0x04 != 0, tables, pictures, unverifiable })
+    if mask != header.control_mask & 0xc000_0700 || ranges.len() != header.range_tag_count as usize {
+        unverifiable = Some("inline control mask or range count disagrees with paragraph contents".into());
+    }
+    Ok(ParaView { prompts, ranges, tabs, titles, text, ctrls, marks, styles: merge_styles(per_char, &links), format, style: header.style_id, page_break: header.break_type & 0x04 != 0, tables, pictures, unverifiable })
 }
 
 /// The hyperlink field of a CTRL_HEADER payload: id `%hlk`, properties (4), extra properties (1), command length (2), the
@@ -457,13 +549,15 @@ fn find_picture<'a>(ctx: &Ctx<'a>, node: &RecNode) -> Option<&'a [u8]> {
     None
 }
 
+/// The table of a `tbl ` control. The paragraph list of its caption precedes TABLE; the ones after TABLE are the cells
+/// (as in `guard::cell_paragraphs`). The caption is not part of the view: [`caption_problem`] checks its records.
 fn inspect_table(ctx: &Ctx<'_>, node: &RecNode) -> Result<TableV, String> {
     let mut rows = 0;
     let mut cols = 0;
     let mut cells: Vec<CellV> = Vec::new();
     // The cell being read and the fields open in its paragraph list.
     let mut pending: Option<(CellV, Vec<bool>)> = None;
-    for child in &node.children {
+    for child in node.children.iter().skip_while(|c| ctx.recs[c.index].tag != inspect::TAG_TABLE) {
         let r = &ctx.recs[child.index];
         match r.tag {
             inspect::TAG_TABLE => { if let Some(t) = inspect::parse_table(&r.payload) { rows = t.rows; cols = t.cols; } }
@@ -483,30 +577,80 @@ fn inspect_table(ctx: &Ctx<'_>, node: &RecNode) -> Result<TableV, String> {
     Ok(TableV { rows, cols, cells })
 }
 
+/// The records of every table caption under `node`, in order. Line segments are a cache, so they and their count are left out.
+fn captions(recs: &[inspect::Record], node: &RecNode, out: &mut Vec<inspect::Record>) {
+    fn copy(recs: &[inspect::Record], node: &RecNode, out: &mut Vec<inspect::Record>) {
+        let mut record = recs[node.index].clone();
+        if record.tag == inspect::TAG_PARA_LINE_SEG { return; }
+        if record.tag == inspect::TAG_PARA_HEADER { if let Some(count) = record.payload.get_mut(16..18) { count.fill(0); } }
+        out.push(record);
+        for child in &node.children { copy(recs, child, out); }
+    }
+    let record = &recs[node.index];
+    if record.tag == inspect::TAG_CTRL_HEADER && record.payload.starts_with(b" lbt") {
+        for child in node.children.iter().take_while(|c| recs[c.index].tag != inspect::TAG_TABLE) { copy(recs, child, out); }
+    }
+    for child in &node.children { captions(recs, child, out); }
+}
+
+/// No edit changes a table caption, and the views do not hold it, while the guard lets the text of an edited table change. So
+/// the captions of every edited paragraph must have their original records (the header of the list aside when the columns
+/// changed, because it holds the width). Returns the first that does not.
+pub(crate) fn caption_problem(original: &Hwp5, saved: &Hwp5, plan: &crate::guard::Plan) -> Option<String> {
+    for (si, path) in original.section_paths().iter().enumerate() {
+        let (Some(a), Some(b), Some(origin)) = (original.records.get(path), saved.records.get(path), plan.origin.get(si)) else { continue };
+        // A broken tree is reported by the guard.
+        let (Ok(ta), Ok(tb)) = (inspect::build_tree(a), inspect::build_tree(b)) else { continue };
+        for (j, i) in origin.iter().enumerate() {
+            if plan.untouched(si, j).is_some() || plan.objects_removed.contains(&(si, j)) { continue; }
+            if i.is_some_and(|i| plan.table_part(si, j, i) == Some(false)) { continue; }
+            let (Some(before), Some(after)) = (i.and_then(|i| ta.get(i)), tb.get(j)) else { continue };
+            let read = |recs: &[inspect::Record], node: &RecNode| {
+                let mut out = Vec::new();
+                captions(recs, node, &mut out);
+                if plan.table_resized.contains(&(si, j)) { out.retain(|r| r.tag != inspect::TAG_LIST_HEADER); }
+                out
+            };
+            if read(a, before) != read(b, after) { return Some(format!("section {si} paragraph {j}: a table caption changed")); }
+        }
+    }
+    None
+}
+
 /// Human-readable first difference between two views (None when equal).
 pub fn first_difference(a: &DocView, b: &DocView) -> Option<String> {
     if a == b { return None; }
+    difference_where(a, b, |_, _| true).or_else(|| Some("views differ".into()))
+}
+
+/// [`first_difference`] of the page definitions, the paragraph counts and the paragraphs (section, paragraph) that `compared` names.
+pub fn difference_where(a: &DocView, b: &DocView, compared: impl Fn(usize, usize) -> bool) -> Option<String> {
     if a.sections.len() != b.sections.len() { return Some(format!("section count {} vs {}", a.sections.len(), b.sections.len())); }
     for (si, (x, y)) in a.sections.iter().zip(&b.sections).enumerate() {
         if x.page != y.page { return Some(format!("section {si} page definition differs: {:?} vs {:?}", x.page, y.page)); }
         if x.paras.len() != y.paras.len() { return Some(format!("section {si} paragraph count {} vs {}", x.paras.len(), y.paras.len())); }
         for (pi, (p, q)) in x.paras.iter().zip(&y.paras).enumerate() {
+            if !compared(si, pi) { continue; }
             if let Some(d) = para_difference(p, q) { return Some(format!("section {si} paragraph {pi}: {d}")); }
         }
     }
-    Some("views differ".into())
+    None
 }
 
 pub fn para_difference(p: &ParaView, q: &ParaView) -> Option<String> {
+    if p.prompts != q.prompts { return Some("click-here prompt or its character shape changed".into()); }
     if p.unverifiable != q.unverifiable {
         let reason = p.unverifiable.as_deref().or(q.unverifiable.as_deref()).unwrap_or_default();
-        return Some(format!("hyperlink fields cannot be verified: {reason}"));
+        return Some(format!("paragraph controls cannot be verified: {reason}"));
     }
     if p.text != q.text { return Some(format!("text {:?} vs {:?}", p.text, q.text)); }
     if p.ctrls != q.ctrls { return Some(format!("controls {:?} vs {:?}", p.ctrls, q.ctrls)); }
+    if p.ranges != q.ranges { return Some(format!("range tags {:?} vs {:?}", p.ranges, q.ranges)); }
+    if p.tabs != q.tabs || p.titles != q.titles { return Some("tab data or title marks changed".into()); }
     if p.marks != q.marks { return Some(format!("inline marks {:?} vs {:?}", p.marks, q.marks)); }
     if p.styles != q.styles { return Some(format!("character styles {:?} vs {:?}", p.styles, q.styles)); }
     if p.format != q.format { return Some(format!("paragraph format {:?} vs {:?}", p.format, q.format)); }
+    if p.style != q.style { return Some(format!("paragraph style {} vs {}", p.style, q.style)); }
     if p.page_break != q.page_break { return Some(format!("explicit page break {} vs {}", p.page_break, q.page_break)); }
     if p.pictures != q.pictures { return Some(format!("pictures {:?} vs {:?}", p.pictures, q.pictures)); }
     if p.tables.len() != q.tables.len() { return Some(format!("table count {} vs {}", p.tables.len(), q.tables.len())); }

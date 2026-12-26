@@ -102,7 +102,7 @@ fn a_tracked_replace_of_a_picture_writes_the_insertion_first() {
 
 /// A saved paragraph's content as `tests/word-oracle/paragraph_range_objects.py` `body_of` prints Word's: a change without its
 /// `w:id`, `w:author` and `w:date`, no `xml:space`, no end tag.
-fn word_form(xml: &str) -> String {
+pub(crate) fn word_form(xml: &str) -> String {
     let mut out = xml.trim_end_matches("</w:p>").replace(r#" xml:space="preserve""#, "");
     for tag in ["<w:del ", "<w:ins "] {
         while let Some(at) = out.find(tag) {
@@ -187,7 +187,7 @@ fn a_tracked_delete_of_a_simple_field_writes_a_deleted_word_field() {
         ),
         (
             r#"<w:fldSimple w:instr=" PAGE " w:dirty="true"><w:r><w:t>1</w:t></w:r></w:fldSimple>"#,
-            format!(r#"<w:r><w:fldChar w:fldCharType="begin" w:dirty="true"/></w:r><w:r><w:delInstrText> PAGE </w:delInstrText></w:r>{SEPARATE}<w:r><w:delText>1</w:delText></w:r>{END}"#),
+            format!(r#"{BEGIN}<w:r><w:delInstrText> PAGE </w:delInstrText></w:r>{SEPARATE}<w:r><w:delText>1</w:delText></w:r>{END}"#),
         ),
     ];
     for (simple, inside) in cases {
@@ -251,11 +251,11 @@ fn a_tracked_delete_of_a_whole_link_writes_a_deleted_hyperlink_field() {
 }
 
 /// What a tracked deletion of a whole field or link does not do yet stays refused and changes nothing: a range that only
-/// crosses a field's begin or end (Word's result not measured), typing over a whole field or link (Word rewrites the paragraph,
-/// `tracked_field_forms.py` fieldtype, linktype), and taking the rest of a field or link that holds an earlier deletion (it would
-/// not be one `w:del`). A deletion inside a result, which leaves the field, goes on.
+/// crosses a field's begin or end (Word's result not measured), and taking the rest of a field or link that holds an earlier
+/// deletion (it would not be one `w:del`). A deletion inside a result, which leaves the field, goes on. (Typing over a whole
+/// field or link is done: `tracked_note_delete_tests.rs`.)
 #[test]
-fn a_tracked_delete_that_cuts_a_field_or_replaces_a_field_or_link_is_refused() {
+fn a_tracked_delete_that_cuts_a_field_is_refused() {
     let refused = |object: &str, steps: &[(u32, u32, &str)]| {
         let (mut doc, id) = open(object);
         let (last, done) = steps.split_last().expect("a step");
@@ -268,10 +268,8 @@ fn a_tracked_delete_that_cuts_a_field_or_replaces_a_field_or_link_is_refused() {
     };
     refused(&field("LMN"), &[(0, 2, "")]);
     refused(&field("LMN"), &[(3, 5, "")]);
-    refused(&field("LMN"), &[(1, 4, "X")]);
+    refused(&field("LMN"), &[(0, 2, "X")]);
     refused(&field("LMN"), &[(2, 3, ""), (1, 3, "")]);
-    refused(FLD_SIMPLE, &[(1, 2, "X")]);
-    refused(LINK, &[(1, 3, "X")]);
     refused(LINK, &[(1, 2, ""), (1, 2, "")]);
     let (mut doc, id) = open(&field("LMN"));
     replace(&mut doc, &id, 2, 3, "").expect("M inside the result");
@@ -324,6 +322,29 @@ fn a_tracked_object_delete_before_a_deletion_of_the_file_saves() {
 const OTHER_INSERTED_LINK: &str = r#"<w:hyperlink w:anchor="mark"><w:ins w:id="5" w:author="Other" w:date="2026-01-01T00:00:00Z"><w:r><w:rPr><w:b/></w:rPr><w:t>LMN</w:t></w:r></w:ins></w:hyperlink>"#;
 /// Another author's deletion of `D` inside a link of `L` and `M` in italics (424).
 const OTHER_DELETION: &str = r#"<w:del w:id="6" w:author="Other" w:date="2026-01-01T00:00:00Z"><w:r><w:delText>D</w:delText></w:r></w:del>"#;
+
+#[test]
+fn tracked_text_edits_keep_another_authors_deletion_separate() {
+    for (body, edits, typed, original) in [
+        (format!("{A}{OTHER_DELETION}"), 1, "", "AD"),
+        (format!("{OTHER_DELETION}{A}"), 1, "X", "DA"),
+        (format!("{A}{OTHER_DELETION}{B}"), 2, "", "ADB"),
+    ] {
+        let mut doc = Doc::open(&format!("<w:p>{body}</w:p>"), true);
+        let id = doc.paragraphs()[0].id.clone();
+        for _ in 0..edits {
+            replace(&mut doc, &id, 0, 1, typed).unwrap();
+        }
+        let saved = paragraph(&doc);
+        assert!(saved.contains(OTHER_DELETION), "{saved}");
+        assert_eq!(saved.matches("<w:del ").count(), edits + 1, "{saved}");
+        for accept in [false, true] {
+            let mut resolved = Doc::from_bytes(&doc.save_bytes());
+            resolved.apply(vec![Operation::ResolveAllRevisions { accept }]).unwrap();
+            assert_eq!(resolved.texts(), [if accept { typed } else { original }]);
+        }
+    }
+}
 
 fn other_deleted_link() -> String {
     format!(r#"<w:hyperlink w:anchor="mark"><w:r><w:rPr><w:i/></w:rPr><w:t>L</w:t></w:r>{OTHER_DELETION}<w:r><w:rPr><w:i/></w:rPr><w:t>M</w:t></w:r></w:hyperlink>"#)

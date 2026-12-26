@@ -3,7 +3,7 @@
 //!
 //! Operations are the shared `Operation` enum. HWPX supports a subset; every other operation is
 //! refused with UNSUPPORTED_OPERATION rather than silently ignored.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use designllm_contracts::{
     new_id, AssetStore, Diagnostic, DltError, DltResult, ErrorCode, FigureLink, FlowBlock, FlowDocument, Operation,
@@ -14,11 +14,12 @@ use crate::diag;
 use crate::doc::Loaded;
 use crate::figure;
 use crate::guard;
-use crate::header::{align_is_supported, paragraph_font_size, NativeLine, PHeader, DEFAULT_FONT_SIZE};
-use crate::section::{PBlock, PPara};
+use crate::header::{align_is_supported, inherit, inherit_format, paragraph_font_size, NativeLine, PHeader, PStyle, DEFAULT_FONT_SIZE};
+use crate::section::{project_metrics, PBlock, PPara};
 use crate::table_edit;
 use crate::text;
 use crate::writer::normalized_runs;
+use designllm_flow::character_spacing::RangeMetrics;
 use designllm_flow::line_spacing::same_line_spacing;
 
 /// Result of preparing a change: the candidate model, its figure links, and what changed.
@@ -44,8 +45,100 @@ pub struct ChangeInputs<'a> {
     pub loaded: &'a Loaded,
 }
 
-/// Only distinctions lost when projecting native spacing into the model are kept between prepare and save.
-pub type NativeLines = std::collections::BTreeMap<String, NativeLine>;
+/// An explicit reset must override even a mixed-language shape whose projected scale was already None.
+/// A fragment split from an existing run keeps its native source, including unmodelled attributes.
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct CharEdit {
+    pub source: Option<u32>,
+    #[serde(flatten)]
+    pub metrics: RangeMetrics,
+}
+
+/// Only distinctions lost when projecting native shapes into the model are kept between prepare and save.
+#[derive(Debug, Clone, Default)]
+pub struct NativeLines {
+    lines: BTreeMap<String, NativeLine>,
+    pub(crate) chars: BTreeMap<String, CharEdit>,
+    /// Paragraphs given the style they already had: their direct formatting is gone, also what the model does not hold.
+    pub resets: BTreeSet<String>,
+    /// Numbers and bullets that differ from the file's.
+    pub lists: crate::lists::Lists,
+    /// Where the hidden items of edited paragraphs stand in their text.
+    pub hidden: crate::hidden::Places,
+    /// The ids of the document that differ from those of its file (`crate::native::rename`).
+    pub aliases: HashMap<String, String>,
+}
+
+impl NativeLines {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Restore uniform metrics missing from older snapshots, except explicit range resets.
+    pub fn with_source_metrics<'a>(&self, doc: &'a FlowDocument, source: &Loaded) -> std::borrow::Cow<'a, FlowDocument> {
+        use designllm_flow::tree::{for_each_paragraph, for_each_paragraph_mut};
+        let mut target = std::borrow::Cow::Borrowed(doc);
+        // A visibility change always replaces the native source. Older snapshots omit both flags.
+        for (index, (current, original)) in doc.sections.iter().zip(&source.flow.sections).enumerate() {
+            let (old, new) = (&current.setup, &original.setup);
+            if (!old.hide_first_header && new.hide_first_header) || (!old.hide_first_footer && new.hide_first_footer) {
+                let setup = &mut target.to_mut().sections[index].setup;
+                setup.hide_first_header |= new.hide_first_header;
+                setup.hide_first_footer |= new.hide_first_footer;
+            }
+        }
+        if source.header.char_prs.iter().all(|cp| cp.shape == Default::default()) { return target; }
+        let mut originals = HashMap::new();
+        for_each_paragraph(&source.flow, |p| {
+            if self.resets.contains(&p.id) { return; }
+            for run in &p.runs {
+                let s = &run.style;
+                if s.char_scale_x_milli.is_some() || s.char_rel_size_percent.is_some() || s.char_offset_percent.is_some() {
+                    originals.insert(run.id.as_str(), s);
+                }
+            }
+        });
+        let missing = |run: &TextRun| {
+            let original = originals.get(run.id.as_str())?;
+            let edit = self.chars.get(&run.id).map(|e| e.metrics).unwrap_or_default();
+            let scale = original.char_scale_x_milli.filter(|_| run.style.char_scale_x_milli.is_none() && edit.ratio.is_none());
+            let size = original.char_rel_size_percent.filter(|_| run.style.char_rel_size_percent.is_none() && edit.rel_size.is_none());
+            let offset = original.char_offset_percent.filter(|_| run.style.char_offset_percent.is_none() && edit.offset.is_none());
+            (scale.is_some() || size.is_some() || offset.is_some()).then_some((scale, size, offset))
+        };
+        let mut restore = false;
+        for_each_paragraph(doc, |p| restore |= p.runs.iter().any(|run| missing(run).is_some()));
+        if restore {
+            for_each_paragraph_mut(target.to_mut(), |p| {
+                for run in &mut p.runs {
+                    if let Some((scale, size, offset)) = missing(run) {
+                        run.style.char_scale_x_milli = scale.or(run.style.char_scale_x_milli);
+                        run.style.char_rel_size_percent = size.or(run.style.char_rel_size_percent);
+                        run.style.char_offset_percent = offset.or(run.style.char_offset_percent);
+                    }
+                }
+            });
+        }
+        target
+    }
+
+    pub fn with(lines: BTreeMap<String, NativeLine>, resets: BTreeSet<String>, lists: crate::lists::Lists, hidden: crate::hidden::Places) -> Self {
+        Self { lines, resets, lists, hidden, ..Self::default() }
+    }
+}
+
+impl std::ops::Deref for NativeLines {
+    type Target = BTreeMap<String, NativeLine>;
+    fn deref(&self) -> &Self::Target {
+        &self.lines
+    }
+}
+
+impl std::ops::DerefMut for NativeLines {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lines
+    }
+}
 
 pub fn paragraph_line(p: &Paragraph, source: Option<(&ParagraphFormat, &NativeLine)>, lines: &NativeLines) -> Result<NativeLine, String> {
     if let Some(line) = lines.get(&p.id) {
@@ -73,6 +166,8 @@ struct LineContext<'a> {
     header: &'a PHeader,
     paragraphs: HashMap<&'a str, &'a PPara>,
     hosts: HashMap<&'a str, &'a NativeLine>,
+    /// The floating tables and pictures: they stand in a paragraph, and have no line of their own.
+    floats: HashSet<&'a str>,
     new_base_size: i64,
 }
 
@@ -83,6 +178,7 @@ impl<'a> LineContext<'a> {
             header,
             paragraphs: HashMap::new(),
             hosts: HashMap::new(),
+            floats: crate::floats::ids(&loaded.sections),
             new_base_size: paragraph_font_size(&[], header.char_prs.first().map(|c| c.style.font_size)),
         };
         for section in &loaded.sections {
@@ -91,9 +187,25 @@ impl<'a> LineContext<'a> {
         context
     }
 
+    // A run moved by Enter or Backspace can no longer find its original charPr through its paragraph id.
+    fn keep_shapes(&self, id: &str, lines: &mut NativeLines) {
+        let Some(p) = self.paragraphs.get(id) else { return };
+        for (index, &cp) in p.run_cps.iter().enumerate() {
+            if self.header.char_pr(cp).is_some_and(|shape| shape.shape != Default::default() || shape.spacings != [0; 7] || shape.faces.is_some() || shape.use_kerning) {
+                lines.chars.entry(crate::section::flow_run_id(id, index)).or_insert(CharEdit { source: Some(cp), ..Default::default() });
+            }
+        }
+    }
+
     fn collect(&mut self, blocks: &'a [PBlock]) {
         let mut carrier_line = None;
         for block in blocks {
+            if block.float().is_some() {
+                if let PBlock::Table(t) = block {
+                    t.rows.iter().flatten().for_each(|cell| self.collect(&cell.blocks));
+                }
+                continue;
+            }
             let host = match block {
                 PBlock::Para(p) => {
                     self.paragraphs.insert(&p.id, p);
@@ -133,6 +245,10 @@ impl<'a> LineContext<'a> {
         };
         if inherit || line.kind == "PERCENT" || line.approximated() {
             let base = match source {
+                Some(op) if self.header.restyle(op.style_ref.as_deref(), p.style_ref.as_deref(), lines.resets.contains(&p.id)).is_some() => {
+                    let restyle = self.header.restyle(op.style_ref.as_deref(), p.style_ref.as_deref(), lines.resets.contains(&p.id)).expect("just checked");
+                    crate::writer::restyled_base_size(op, restyle)?.unwrap_or(DEFAULT_FONT_SIZE)
+                }
                 Some(op) => op.orig_cps.first().and_then(|id| self.header.char_pr(*id)).map_or(DEFAULT_FONT_SIZE, |c| c.style.font_size),
                 // A new empty paragraph's one run is its base shape, as the reader takes it (Enter at the end, record 412).
                 None => match p.runs.as_slice() {
@@ -181,6 +297,9 @@ impl<'a> LineContext<'a> {
                 }
             }
             let id = block_id(block);
+            if self.floats.contains(id) {
+                continue;
+            }
             if let Some(host) = self.hosts.get(id) {
                 preceding = (*host).clone();
             } else if matches!(block, FlowBlock::Table(_) | FlowBlock::Image(_)) {
@@ -243,7 +362,7 @@ fn check_patch(patch: &StylePatch) -> DltResult<()> {
     Ok(())
 }
 
-fn visit_blocks<'a>(blocks: &'a [FlowBlock], f: &mut dyn FnMut(&'a FlowBlock)) {
+pub(crate) fn visit_blocks<'a>(blocks: &'a [FlowBlock], f: &mut dyn FnMut(&'a FlowBlock)) {
     for block in blocks {
         f(block);
         if let FlowBlock::Table(t) = block {
@@ -302,11 +421,12 @@ fn block_id(block: &FlowBlock) -> &str {
     }
 }
 
-/// Table grid: a placement with spans must give every column one unspanned anchor cell.
+/// Table grid of a new table: a cell must start on every row and every column. Hangul does not open an HWPX with a row
+/// that has no cell of its own (docs/office/hangul-table-model.md).
 fn check_grid(table: &Table) -> DltResult<()> {
     let cols = table.column_widths.len();
     let mut occupied: Vec<Vec<bool>> = Vec::new();
-    let mut resolved = vec![false; cols];
+    let mut starts = vec![false; cols];
     for (r, row) in table.rows.iter().enumerate() {
         while occupied.len() <= r {
             occupied.push(vec![false; cols]);
@@ -329,14 +449,12 @@ fn check_grid(table: &Table) -> DltResult<()> {
                     occupied[rr][cc] = true;
                 }
             }
-            if cs == 1 {
-                resolved[c] = true;
-            }
+            starts[c] = true;
             c += cs;
         }
     }
-    if cols == 0 || resolved.iter().any(|r| !r) {
-        return Err(diag::unsupported("each table column needs a cell that is not merged horizontally"));
+    if cols == 0 || starts.contains(&false) || table.rows.iter().any(Vec::is_empty) {
+        return Err(diag::unsupported("each table row and column needs a cell that starts on it"));
     }
     Ok(())
 }
@@ -350,7 +468,7 @@ fn paragraph_of_node<'a>(doc: &'a FlowDocument, id: &str) -> Option<&'a Paragrap
 }
 
 /// Pre-checks against the current model and the assets, before the flow model is changed.
-fn precheck(body: &FlowDocument, operations: &[Operation], assets: &dyn AssetStore) -> DltResult<()> {
+fn precheck(body: &FlowDocument, operations: &[Operation], floats: &HashSet<&str>, assets: &dyn AssetStore) -> DltResult<()> {
     for op in operations {
         match op {
             Operation::ReplaceText { range, text } => {
@@ -390,6 +508,18 @@ fn precheck(body: &FlowDocument, operations: &[Operation], assets: &dyn AssetSto
                     return Err(diag::unsupported(format!("alignment {} is not supported by HWPX", format.align)));
                 }
             }
+            // The rest is checked against the file by `apply_style`.
+            Operation::SetParagraphStyle { paragraph_id, .. } => {
+                find_paragraph(body, paragraph_id)
+                    .ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("paragraph {paragraph_id} not found")))?;
+            }
+            // Checked and applied by `lists::Editor`.
+            Operation::JoinList { .. } => {}
+            Operation::ListIndent { step, .. } => {
+                if !matches!(step, 1 | -1) {
+                    return Err(DltError::invalid("list_indent step must be 1 or -1"));
+                }
+            }
             Operation::SetGeometry { node_id, bounds } => {
                 let is_picture = all_blocks(body).into_iter().any(|b| matches!(b, FlowBlock::Image(n) if n.id == *node_id));
                 if !is_picture {
@@ -414,9 +544,15 @@ fn precheck(body: &FlowDocument, operations: &[Operation], assets: &dyn AssetSto
                     return Err(DltError::invalid("table column widths must be positive"));
                 }
             }
-            Operation::InsertFlowBlock { section_id, block, .. } => {
+            Operation::InsertFlowBlock { section_id, index, block } => {
                 if !body.sections.iter().any(|s| &s.id == section_id) {
                     return Err(DltError::new(ErrorCode::NotFound, format!("section {section_id} not found")));
+                }
+                // BreakPage at the document start creates a preceding empty paragraph.
+                if *index == 0 && body.sections.first().is_some_and(|s| &s.id == section_id)
+                    && matches!(block, FlowBlock::Paragraph(p) if p.format.page_break_before)
+                {
+                    return Err(diag::unsupported("cannot insert a page break before the first paragraph"));
                 }
                 check_insert_block(block, assets)?;
             }
@@ -425,14 +561,14 @@ fn precheck(body: &FlowDocument, operations: &[Operation], assets: &dyn AssetSto
             Operation::EditOfficeObject { object_id, edit } => table_edit::check(body, object_id, edit)?,
             Operation::SplitParagraph { paragraph_id, offset, .. } => crate::paragraph_split::check(body, paragraph_id, *offset)?,
             Operation::MergeParagraphs { paragraph_id, next_id } => {
-                crate::paragraph_split::check_merge(body, paragraph_id, next_id)?;
+                crate::paragraph_split::check_merge(body, paragraph_id, next_id, floats)?;
             }
             Operation::RemoveNode { node_id } => {
-                let object = |b: &FlowBlock| matches!(b, FlowBlock::Image(n) if n.id == *node_id) || matches!(b, FlowBlock::Table(t) if t.id == *node_id);
+                let object = |b: &FlowBlock| !matches!(b, FlowBlock::Opaque { .. }) && block_id(b) == node_id;
                 let present = all_blocks(body).into_iter().any(object);
                 let inserted_here = operations.iter().any(|o| matches!(o, Operation::InsertFlowBlock { block, .. } if object(block)));
                 if !present && !inserted_here {
-                    return Err(diag::unsupported("remove_node is supported for pictures and tables only in HWPX"));
+                    return Err(diag::unsupported("remove_node is supported for paragraphs, pictures and tables only in HWPX"));
                 }
             }
             other => return Err(unsupported_op(other)),
@@ -503,6 +639,8 @@ fn round_format(format: &mut ParagraphFormat, node: &str, diags: &mut Vec<Diagno
     format.space_before = round_grid(format.space_before, node, "space before", diags)?;
     format.space_after = round_grid(format.space_after, node, "space after", diags)?;
     format.indent = round_grid(format.indent, node, "indent", diags)?;
+    format.left_indent = round_grid(format.left_indent, node, "left indent", diags)?;
+    format.right_indent = round_grid(format.right_indent, node, "right indent", diags)?;
     Ok(())
 }
 
@@ -513,6 +651,9 @@ fn round_blocks(blocks: &mut [FlowBlock], diags: &mut Vec<Diagnostic>) -> DltRes
                 let id = p.id.clone();
                 for run in &mut p.runs {
                     round_style(&mut run.style, &id, diags)?;
+                    if let Some(values) = run.style.shaping.and_then(|s| s.char_spacing_percent).filter(|v| *v == [v[0]; 7]) {
+                        run.style.letter_spacing = designllm_flow::character_spacing::letter_spacing(run.style.font_size, &values, &run.text);
+                    }
                 }
                 round_format(&mut p.format, &id, diags)?;
             }
@@ -655,6 +796,35 @@ fn removal_refused(body: &FlowDocument, id: &str) -> DltError {
     }
 }
 
+/// Takes the block `id` out of `blocks` or of their table cells.
+fn take_block(blocks: &mut Vec<FlowBlock>, id: &str) -> Option<FlowBlock> {
+    if let Some(at) = blocks.iter().position(|block| block_id(block) == id) {
+        return Some(blocks.remove(at));
+    }
+    blocks.iter_mut().find_map(|block| match block {
+        FlowBlock::Table(t) => t.rows.iter_mut().flatten().find_map(|cell| take_block(&mut cell.blocks, id)),
+        _ => None,
+    })
+}
+
+/// Refuses to remove the paragraph `id` with its text when something that the model does not show would go with it: a note, a
+/// field, a bookmark, an inline object. The floating objects it holds (`floats`) go with it, as in Hangul.
+fn check_paragraph_removal(doc: &FlowDocument, id: &str, loaded: &Loaded, hidden: &crate::hidden::Tracker<'_>, floats: &HashSet<&str>) -> DltResult<()> {
+    let kept = source_paragraph(loaded, id).is_some_and(|p| !p.joinable)
+        || find_paragraph(doc, id).is_some_and(|p| p.runs.iter().any(|run| run.protected))
+        || hidden.held(id).any(|item| !floats.contains(item));
+    if kept {
+        return Err(removal_refused(doc, id));
+    }
+    // A floating object stands in a paragraph: it is no content of its own.
+    let alone = |blocks: &[FlowBlock]| blocks.iter().filter(|block| !floats.contains(block_id(block))).all(|block| block_id(block) == id) && !blocks.is_empty();
+    let in_cell = all_blocks(doc).into_iter().any(|block| matches!(block, FlowBlock::Table(t) if t.rows.iter().flatten().any(|cell| alone(&cell.blocks))));
+    if in_cell || doc.sections.iter().any(|section| alone(&section.blocks)) {
+        return Err(diag::unsupported(format!("paragraph {id} is all that its section or table cell holds, which HWPX cannot leave without a paragraph")));
+    }
+    Ok(())
+}
+
 /// A paragraph whose runs a rewrite would drop keeps its runs: the candidate must not change them.
 fn check_locked_runs(body: &FlowDocument, doc: &FlowDocument, locked: &HashSet<String>) -> DltResult<()> {
     if locked.is_empty() {
@@ -697,23 +867,6 @@ fn restyled_by_named_style<'d>(body: &FlowDocument, doc: &'d FlowDocument, origi
     (normalized_runs(&inherited) == normalized_runs(&p.runs)).then_some(name)
 }
 
-/// `style` with every field that equals the old named style taken from the new one, field by field over the serialized
-/// style. The other fields are the run's direct formatting and stay.
-fn inherit(style: &Style, old: &Style, new: &Style) -> Option<Style> {
-    use serde_json::{to_value, Map, Value};
-    let (Value::Object(own), Value::Object(old), Value::Object(new)) = (to_value(style).ok()?, to_value(old).ok()?, to_value(new).ok()?) else {
-        return None;
-    };
-    let mut out = Map::new();
-    for key in own.keys().chain(old.keys()).chain(new.keys()) {
-        let value = if own.get(key) == old.get(key) { new.get(key) } else { own.get(key) };
-        if let Some(value) = value {
-            out.insert(key.clone(), value.clone());
-        }
-    }
-    serde_json::from_value(Value::Object(out)).ok()
-}
-
 /// Refusal of a named style change that would restyle a paragraph whose runs carry unmodeled markup. HWPX keeps a run's
 /// character shape on the run, so the change reaches the paragraph only through a rewrite of its runs.
 fn locked_runs_named_style(name: &str, paragraph_id: &str) -> DltError {
@@ -726,6 +879,175 @@ fn locked_runs_named_style(name: &str, paragraph_id: &str) -> DltError {
     )
 }
 
+/// Gives `p` the paragraph style `to` by Hangul's rule (docs/office/hangul-shape-model.md): each value of the paragraph and
+/// of its runs that equals the old style's becomes the new style's, and the others stay as direct formatting.
+fn restyle_paragraph(p: &mut Paragraph, styles: &BTreeMap<String, Style>, header: &PHeader, source: Option<(&ParagraphFormat, &NativeLine)>, to: &PStyle, lines: &mut NativeLines) -> DltResult<()> {
+    let missing = || diag::malformed("a style refers to a missing shape");
+    let from = p.style_ref.as_deref().map_or_else(|| header.default_style(), |name| header.style_by_name(name)).ok_or_else(missing)?;
+    let (from_shape, to_shape) = (header.para_pr(from.para_pr).ok_or_else(missing)?, header.para_pr(to.para_pr).ok_or_else(missing)?);
+    let again = from.id == to.id;
+    let own_line = paragraph_line(p, source, lines).map_err(diag::unsupported)?;
+    let mut format = ParagraphFormat { line_spacing: p.format.line_spacing, line_spacing_percent: p.format.line_spacing_percent, ..to_shape.format.clone() };
+    if again {
+        format.page_break_before = p.format.page_break_before;
+    } else {
+        inherit_format(&mut format, &p.format, &from_shape.format);
+    }
+    p.format = format;
+    if again || own_line == from_shape.line {
+        set_line(p, &to_shape.line, lines);
+    }
+    for run in &mut p.runs {
+        if let (Some(old), Some(new)) = (styles.get(&from.name), styles.get(&to.name)) {
+            // A newly inserted paragraph can also take the default style. Its requested spacing still needs validation.
+            if again && (lines.resets.contains(&p.id) || lines.chars.contains_key(&run.id)) {
+                let shape = header.char_pr(to.char_pr).ok_or_else(missing)?;
+                run.style = new.clone();
+                project_metrics(run, shape);
+                lines.chars.remove(&run.id);
+                if !run.protected && (lines.resets.contains(&p.id) || shape.shape != Default::default()) {
+                    lines.chars.insert(run.id.clone(), CharEdit { source: Some(to.char_pr), ..Default::default() });
+                }
+                continue;
+            }
+            // Named styles do not project the native run metrics.
+            let (scale, size, offset) = (run.style.char_scale_x_milli, run.style.char_rel_size_percent, run.style.char_offset_percent);
+            let (letter_spacing, percents) = (run.style.letter_spacing, run.style.shaping.and_then(|s| s.char_spacing_percent));
+            run.style = if again { new.clone() } else { inherit(&run.style, old, new).ok_or_else(missing)? };
+            run.style.letter_spacing = letter_spacing;
+            run.style.char_scale_x_milli = scale;
+            run.style.char_rel_size_percent = size;
+            run.style.char_offset_percent = offset;
+            if percents.is_some() {
+                run.style.shaping = Some(designllm_contracts::TextShaping { char_spacing_percent: percents, ..run.style.shaping.unwrap_or_default() });
+            }
+        }
+    }
+    p.style_ref = Some(to.name.clone());
+    Ok(())
+}
+
+/// Gives `p` the native line spacing `line`; `settle_line_spacing` derives the pitch.
+fn set_line(p: &mut Paragraph, line: &NativeLine, lines: &mut NativeLines) {
+    p.format.line_spacing_percent = if line.kind == "PERCENT" { u32::try_from(line.value).ok() } else { None };
+    p.format.line_spacing = line.pitch(paragraph_font_size(&p.runs, None)).0;
+    if line.approximated() { lines.insert(p.id.clone(), line.clone()); } else { lines.remove(&p.id); }
+}
+
+/// Refuses a style whose shapes the file does not have: files hold an arbitrary number for the paragraph shape of a style that
+/// has none (record 486), and the rule of [`crate::header::Restyle`] needs the values of both styles.
+fn has_shapes(header: &PHeader, style: &crate::header::PStyle) -> DltResult<()> {
+    if header.para_pr(style.para_pr).is_some() && header.char_pr(style.char_pr).is_some() { return Ok(()); }
+    Err(diag::unsupported(format!("style {} has no paragraph or character shape in this document (paraPr {}, charPr {}), so it cannot be applied or replaced", style.name, style.para_pr, style.char_pr)))
+}
+
+/// `SetParagraphStyle`: Hangul's style list on a paragraph.
+fn apply_style(doc: &mut FlowDocument, id: &str, style: &str, inputs: &ChangeInputs<'_>, lines: &mut NativeLines) -> DltResult<()> {
+    let header = &inputs.loaded.header;
+    let to = header.paragraph_style(style).ok_or_else(|| match header.style_by_name(style) {
+        Some(_) => diag::unsupported(format!("{style} is a character style; a paragraph needs a paragraph style")),
+        None => DltError::new(ErrorCode::NotFound, format!("paragraph style {style} not found")),
+    })?;
+    has_shapes(header, to)?;
+    let current = designllm_flow::find_paragraph(doc, id).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("paragraph {id} not found")))?;
+    if let Some(from) = current.style_ref.as_deref().map_or_else(|| header.default_style(), |name| header.style_by_name(name)) {
+        has_shapes(header, from)?;
+    }
+    let source = source_paragraph(inputs.loaded, id);
+    // Read before `resets` changes what the file gives the paragraph.
+    let head = crate::lists::head_of(header, source, current, lines);
+    if source.is_some_and(|p| p.page_break_carrier) {
+        return Err(diag::unsupported("the style of a paragraph that carries a picture's or table's page break cannot be changed in HWPX: its shape is shared with that picture or table"));
+    }
+    if let Some(p) = source.filter(|p| p.regen_locked) {
+        // The runs of such a paragraph stay as they are, so the new style must not change their shapes.
+        let restyle = header.restyle(p.style_ref.as_deref(), Some(&to.name), true).map(|r| crate::header::Restyle { reset: r.from.id == r.to.id, ..r });
+        let changes = |cp: &u32| {
+            let own = header.char_pr(*cp)?;
+            let (base, ov, inherited) = restyle?.char(own).ok()?;
+            Some(!ov.is_empty() || !crate::header::same_shape(&base.style, &inherited) || base.id != own.id)
+        };
+        if p.orig_cps.iter().any(|cp| changes(cp).unwrap_or(false)) {
+            return Err(diag::locked_runs(id));
+        }
+    }
+    let shape = source.and_then(|p| header.para_pr(p.para_pr).map(|shape| (&p.format, &shape.line)));
+    // The same style again drops the direct formatting of the source paragraph; one on its style's own shapes has none.
+    let styled = |p: &PPara| {
+        let own = p.style_ref.as_deref().map_or_else(|| header.default_style(), |name| header.style_by_name(name));
+        own.is_some_and(|own| p.para_pr == own.para_pr && std::iter::once(&p.base_char_pr).chain(&p.orig_cps).all(|cp| *cp == own.char_pr))
+    };
+    let current = designllm_flow::find_paragraph(doc, id).and_then(|p| header.restyle(p.style_ref.as_deref(), Some(&to.name), true));
+    if current.is_some_and(|r| r.from.id == r.to.id) && source.is_some_and(|p| !styled(p)) {
+        lines.resets.insert(id.to_string());
+    }
+    let styles = doc.styles.clone();
+    let p = designllm_flow::tree::find_paragraph_mut(doc, id).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("paragraph {id} not found")))?;
+    // Both shapes are there (`has_shapes`).
+    let shapes = |r: crate::header::Restyle<'_>| Some((header.para_pr(r.from.para_pr)?.clone(), header.para_pr(r.to.para_pr)?.clone(), r.from.id == r.to.id));
+    let change = header.restyle(p.style_ref.as_deref(), Some(&to.name), true).and_then(shapes);
+    restyle_paragraph(p, &styles, header, shape, to, lines)?;
+    if let Some((from, to, again)) = change {
+        crate::lists::restyle_head(header, source, p, &head, &from, &to, again, lines);
+    }
+    Ok(())
+}
+
+/// New paragraphs with a style get the style's shapes (record 155) by the same rule, as a paragraph of the default style
+/// that then takes the style. A format or a run style left at the contract's defaults says nothing, so it is the style's.
+fn style_new_paragraphs(block: &mut FlowBlock, styles: &BTreeMap<String, Style>, header: &PHeader) -> DltResult<()> {
+    match block {
+        FlowBlock::Paragraph(p) => {
+            let Some(name) = p.style_ref.as_deref() else { return Ok(()) };
+            let to = header.paragraph_style(name).ok_or_else(|| diag::unsupported(format!("unknown style {name}")))?;
+            has_shapes(header, to)?;
+            let missing = || diag::malformed("a style refers to a missing shape");
+            let default = header.default_style().ok_or_else(missing)?;
+            let shape = header.para_pr(default.para_pr).ok_or_else(missing)?;
+            let mut lines = NativeLines::new();
+            p.style_ref = None;
+            let list = p.format.list.take();
+            if crate::writer::format_eq(&p.format, &ParagraphFormat::default()) {
+                p.format = shape.format.clone();
+            }
+            if p.format.line_spacing_percent.is_none() && p.format.line_spacing == 0 {
+                set_line(p, &shape.line, &mut lines);
+            }
+            for run in &mut p.runs {
+                if let Some(plain) = styles.get(&default.name).filter(|_| run.style == Style::default()) { run.style = plain.clone(); }
+            }
+            restyle_paragraph(p, styles, header, Some((&shape.format, &shape.line)), to, &mut lines)?;
+            if list.is_some() { p.format.list = list; }
+            Ok(())
+        }
+        FlowBlock::Table(t) => t.rows.iter_mut().flatten().flat_map(|cell| &mut cell.blocks).try_for_each(|block| style_new_paragraphs(block, styles, header)),
+        _ => Ok(()),
+    }
+}
+
+/// The flow model's operations, with the fields HWPX stores ([`guard::SUPPORT`]).
+fn apply_flow(doc: &mut FlowDocument, operations: &[Operation]) -> DltResult<Vec<String>> {
+    designllm_flow::apply_flow_operations_with(doc, operations, guard::SUPPORT)
+}
+
+/// Text typed into a paragraph without text takes the shape the file gives that paragraph. The model holds no run for it, so
+/// the paragraph gets an empty one with that shape; without it the text would have the contract's default style.
+fn seat_text(doc: &mut FlowDocument, batch: &[Operation], loaded: &Loaded, lines: &NativeLines) -> DltResult<()> {
+    for op in batch {
+        let Operation::ReplaceText { range, text } = op else { continue };
+        let Some(p) = designllm_flow::tree::find_paragraph_mut(doc, &range.paragraph_id).filter(|p| p.runs.is_empty() && !text.is_empty()) else { continue };
+        let Some(source) = source_paragraph(loaded, &p.id) else { continue };
+        let header = &loaded.header;
+        let own = header.char_pr(source.base_char_pr).ok_or_else(|| diag::malformed("missing charPr"))?;
+        let style = match header.restyle(source.style_ref.as_deref(), p.style_ref.as_deref(), lines.resets.contains(&p.id)) {
+            Some(restyle) => restyle.char(own).map_err(diag::malformed)?.2,
+            None => own.style.clone(),
+        };
+        p.runs.push(TextRun { style, ..TextRun::new(designllm_contracts::new_id(), String::new()) });
+    }
+    Ok(())
+}
+
 /// Applies `operations` to a copy of `body` and returns the candidate with its figure links and
 /// diagnostics. Flow operations run in order. An `UpdateFigureLink` runs against the candidate state
 /// left by the operations before it, and a failure anywhere refuses the whole change. The contract v1.2
@@ -733,6 +1055,8 @@ fn locked_runs_named_style(name: &str, paragraph_id: &str) -> DltError {
 pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInputs<'_>, lines: &mut NativeLines) -> DltResult<Prepared> {
     guard::check_operations(operations)?;
     guard::check_body(body)?;
+    let body = &*lines.with_source_metrics(body, inputs.loaded);
+    let body = &*crate::floats::settled(&inputs.loaded.sections, body, &lines.hidden);
     let original_ids = block_ids(body);
     let mut doc = body.clone();
     let mut figure_links = inputs.figure_links.to_vec();
@@ -740,8 +1064,11 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
     // Paragraphs of the cells that a table edit removed: their loss is part of the change.
     let mut removed_ids: HashSet<String> = HashSet::new();
     let context = LineContext::new(inputs.loaded);
+    let lists = crate::lists::Editor { loaded: inputs.loaded, sources: &context.paragraphs };
     let mut diagnostics = Vec::new();
     let mut settled_ids = None;
+    let mut places = std::mem::take(&mut lines.hidden);
+    let mut hidden = crate::hidden::Tracker::new(&inputs.loaded.sections, body, &mut places);
     // Resolve an insertion before a later operation can change its predecessor. Forward insertions
     // in the same section can be resolved together in document order. A split or a join is checked
     // against the state the operations before it leave, and the operations after it against the
@@ -755,30 +1082,118 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
     }).peekable();
     loop {
         let batch = batches.next().unwrap_or_default();
-        precheck(&doc, batch, inputs.assets)?;
+        precheck(&doc, batch, &context.floats, inputs.assets)?;
+        let mut batch = std::borrow::Cow::Borrowed(batch);
+        if batch.iter().any(|op| matches!(op, Operation::InsertFlowBlock { .. })) {
+            for op in batch.to_mut() {
+                if let Operation::InsertFlowBlock { block, .. } = op {
+                    style_new_paragraphs(block, &doc.styles, &inputs.loaded.header)?;
+                }
+            }
+        }
+        let batch: &[Operation] = &batch;
+        seat_text(&mut doc, batch, inputs.loaded, lines)?;
         let mut start = 0;
         for (index, op) in batch.iter().enumerate() {
+            hidden.replaced(op);
             match op {
+                Operation::SetText { node_id, .. } if paragraph_of_node(&doc, node_id).is_some_and(|p| hidden.holds(&p.id)) => {
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    let before = hidden.texts(&doc);
+                    changed_ids.extend(apply_flow(&mut doc, &batch[index..=index])?);
+                    hidden.changed(&before, &doc);
+                }
+                Operation::SetTextStyleRange { range, patch } => {
+                    if start < index { changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?); }
+                    start = index + 1;
+                    let id = &range.paragraph_id;
+                    let previous: HashSet<_> = find_paragraph(&doc, id).into_iter().flat_map(|p| &p.runs).map(|r| r.id.clone()).collect();
+                    changed_ids.extend(apply_flow(&mut doc, &batch[index..=index])?);
+                    let p = find_paragraph(&doc, id).expect("styled paragraph");
+                    let spans = designllm_flow::LogicalParagraph::new(p).all_spans(range.start, range.end)?;
+                    let mut selected = spans.iter().map(|span| span.run).peekable();
+                    let mut source = CharEdit::default();
+                    for (i, run) in p.runs.iter().enumerate() {
+                        if previous.contains(&run.id) {
+                            source = lines.chars.get(&run.id).copied().unwrap_or_else(|| {
+                                let cp = context.paragraphs.get(id.as_str()).and_then(|orig| orig.run_shape(&run.id));
+                                CharEdit { source: cp, ..Default::default() }
+                            });
+                        }
+                        // A split keeps the left id. Both new pieces start with its pre-edit shape.
+                        let mut edit = source;
+                        if selected.next_if_eq(&i).is_some() && patch.changes_character_metrics() {
+                            let metrics = designllm_flow::character_spacing::range_metrics(patch, run.style.font_size)?;
+                            edit.metrics.spacing = metrics.spacing.or(edit.metrics.spacing);
+                            edit.metrics.ratio = metrics.ratio.or(edit.metrics.ratio);
+                            edit.metrics.rel_size = metrics.rel_size.or(edit.metrics.rel_size);
+                            edit.metrics.offset = metrics.offset.or(edit.metrics.offset);
+                        }
+                        if edit.metrics != RangeMetrics::default() || (!previous.contains(&run.id) && edit.source.is_some()) {
+                            lines.chars.insert(run.id.clone(), edit);
+                        }
+                    }
+                }
                 Operation::UpdateFigureLink { link } => {
-                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
                     start = index + 1;
                     figure::apply_link(&mut doc, &mut figure_links, link, inputs.assets, &mut changed_ids)?;
                 }
                 Operation::EditOfficeObject { object_id, edit } => {
-                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
                     start = index + 1;
+                    let before = hidden.texts(&doc);
                     table_edit::apply(&mut doc, object_id, edit, &mut changed_ids, &mut removed_ids)?;
+                    hidden.changed(&before, &doc);
                 }
                 Operation::SplitParagraph { paragraph_id, offset, new_paragraph_id } => {
-                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
                     start = index + 1;
-                    crate::paragraph_split::split(&mut doc, paragraph_id, *offset, new_paragraph_id, &mut changed_ids)?;
+                    context.keep_shapes(paragraph_id, lines);
+                    crate::paragraph_split::split(&mut doc, paragraph_id, *offset, new_paragraph_id, &mut changed_ids, lines)?;
+                    hidden.split(paragraph_id, *offset, new_paragraph_id);
+                    lists.copy(&mut doc, paragraph_id, new_paragraph_id, lines)?;
+                }
+                Operation::SetParagraphStyle { paragraph_id, style } => {
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    apply_style(&mut doc, paragraph_id, style, inputs, lines)?;
+                    changed_ids.push(paragraph_id.clone());
+                }
+                Operation::SetParagraphFormat { paragraph_id, format } => {
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    let default = inputs.loaded.header.default_style().map(|s| s.name.clone());
+                    let format = lists.set_format(&mut doc, paragraph_id, format, lines, |doc, lines| match &default {
+                        Some(style) => apply_style(doc, paragraph_id, style, inputs, lines),
+                        None => Ok(()),
+                    })?;
+                    changed_ids.extend(apply_flow(&mut doc, &[Operation::SetParagraphFormat { paragraph_id: paragraph_id.clone(), format }])?);
+                }
+                Operation::JoinList { paragraph_id, list_of } => {
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    lists.join(&mut doc, paragraph_id, list_of, lines)?;
+                    changed_ids.push(paragraph_id.clone());
+                }
+                Operation::ListIndent { paragraph_id, step, selection } => {
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    for id in std::iter::once(paragraph_id).chain(selection) {
+                        if let Some(style) = lists.step(&mut doc, id, *step, lines)? {
+                            apply_style(&mut doc, id, &style, inputs, lines)?;
+                        }
+                        changed_ids.push(id.clone());
+                    }
                 }
                 Operation::MergeParagraphs { paragraph_id, next_id } => {
-                    changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..index])?);
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
                     start = index + 1;
                     let mut gone = HashSet::new();
-                    crate::paragraph_split::merge(&mut doc, paragraph_id, next_id, &mut changed_ids, &mut gone)?;
+                    let own = find_paragraph(&doc, paragraph_id).map_or(0, designllm_flow::grapheme_count);
+                    context.keep_shapes(next_id, lines);
+                    crate::paragraph_split::merge(&mut doc, paragraph_id, next_id, &context.floats, &mut changed_ids, &mut gone)?;
                     // A paragraph of the file goes only when the writer can leave it out (`PPara::removable`), or when its
                     // tabs, line breaks and inline objects move to the paragraph it joins (`PPara::joinable`).
                     for id in &gone {
@@ -791,14 +1206,38 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
                             }
                         }
                     }
+                    hidden.joined(paragraph_id, own, next_id, if gone.contains(next_id) { paragraph_id } else { next_id });
                     removed_ids.extend(gone);
+                }
+                Operation::RemoveNode { node_id } if context.floats.contains(node_id.as_str()) || find_paragraph(&doc, node_id).is_some() => {
+                    changed_ids.extend(apply_flow(&mut doc, &batch[start..index])?);
+                    start = index + 1;
+                    let mut going = vec![node_id.clone()];
+                    if !context.floats.contains(node_id.as_str()) {
+                        check_paragraph_removal(&doc, node_id, inputs.loaded, &hidden, &context.floats)?;
+                        going.extend(hidden.held(node_id).map(str::to_string));
+                    }
+                    for id in going {
+                        let block = doc.sections.iter_mut().find_map(|section| take_block(&mut section.blocks, &id));
+                        let block = block.ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("{id} not found")))?;
+                        let ids: Vec<String> = all_blocks_of(std::slice::from_ref(&block)).into_iter().map(|b| block_id(b).to_string()).collect();
+                        if context.floats.contains(id.as_str()) {
+                            hidden.removed(&id);
+                        }
+                        changed_ids.extend(ids.iter().cloned());
+                        removed_ids.extend(ids);
+                    }
                 }
                 _ => {}
             }
         }
-        changed_ids.extend(designllm_flow::apply_flow_operations(&mut doc, &batch[start..])?);
+        changed_ids.extend(apply_flow(&mut doc, &batch[start..])?);
+        if let std::borrow::Cow::Owned(settled) = crate::floats::settled(&inputs.loaded.sections, &doc, hidden.places()) {
+            doc = settled;
+        }
         let known = settled_ids.as_ref().unwrap_or(&original_ids);
         normalize_new_tables(&mut doc, known);
+        lists.settle_new(&mut doc, known, lines)?;
         if batches.peek().is_none() {
             round_document(&mut doc, &mut diagnostics)?;
         }
@@ -845,7 +1284,15 @@ pub fn prepare(body: &FlowDocument, operations: &[Operation], inputs: &ChangeInp
         }
     }
     check_locked_runs(body, &doc, inputs.locked_paragraphs)?;
+    if !lines.chars.is_empty() {
+        let live: HashSet<_> = all_blocks(&doc).into_iter().filter_map(|b| match b { FlowBlock::Paragraph(p) => Some(p), _ => None })
+            .flat_map(|p| p.runs.iter().map(|r| &r.id)).collect();
+        lines.chars.retain(|id, _| live.contains(id));
+    }
     lines.retain(|id, _| after_ids.contains(id));
+    lines.lists.heads.retain(|id, _| after_ids.contains(id));
+    places.retain(|_, (id, _)| id.is_empty() || after_ids.contains(id));
+    lines.hidden = places;
     check_representable(&doc)?;
     // A figure link follows its picture: a link whose picture the change removed goes with it.
     let pictures: HashSet<String> = all_blocks(&doc)

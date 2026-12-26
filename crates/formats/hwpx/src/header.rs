@@ -5,17 +5,21 @@
 //! clone. Derived model values use the native grid: 1 HWPUNIT = 127 EMU (1/100 pt for font height).
 use std::collections::BTreeMap;
 
-use designllm_contracts::{ParagraphFormat, Style, TextRun, EMU_PER_HWPUNIT, EMU_PER_PT};
+use designllm_contracts::{ParagraphFormat, Style, TextBaseline, TextRun, TextShaping, EMU_PER_HWPUNIT, EMU_PER_PT};
 pub use designllm_flow::line_spacing::hu_to_emu;
+use designllm_flow::character_spacing::{CharShape, Spacings};
 use designllm_flow::line_spacing::{model_percent, percent_line_pitch};
 use roxmltree::Node;
 
+use crate::lists::{branch_value, Head, Lists, PBullet, PLevel, PNumbering};
 use crate::xmlx::{render_key, Overrides, Xml, NS_HC, NS_HH};
 
 /// Language slots of the font table, in the order `hh:charPr/hh:fontRef` attributes use.
 pub const LANGS: [&str; 7] = ["HANGUL", "LATIN", "HANJA", "JAPANESE", "OTHER", "SYMBOL", "USER"];
 /// `hh:fontRef` attribute names, parallel to [`LANGS`].
 pub const FONT_REF_ATTRS: [&str; 7] = ["hangul", "latin", "hanja", "japanese", "other", "symbol", "user"];
+/// `hh:spacing` attribute names (자간), parallel to [`LANGS`].
+const SPACING_ATTRS: [&str; 7] = ["hangul", "latin", "hanja", "japanese", "other", "symbol", "user"];
 /// Type information written on newly added `<hh:font>` entries.
 pub(crate) const DEFAULT_TYPE_INFO: &str = r##"<hh:typeInfo familyType="FCAT_GOTHIC" weight="6" proportion="4" contrast="0" strokeVariation="1" armStyle="1" letterform="1" midline="1" xHeight="1"/>"##;
 
@@ -46,6 +50,144 @@ pub struct FontList {
     pub fonts: Vec<(u32, String)>,
 }
 
+/// An element of a character or paragraph shape (the shape itself first), with its attributes but the shape's id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PElement {
+    pub key: String,
+    /// `case` or `default` inside an `hp:switch`, else empty.
+    pub branch: &'static str,
+    pub name: String,
+    pub attrs: BTreeMap<String, String>,
+}
+
+fn elements_of(xml: &Xml<'_>, shape: Node<'_, '_>) -> Vec<PElement> {
+    shape
+        .descendants()
+        .filter(|n| n.is_element())
+        .map(|n| PElement {
+            key: xml.key(n).unwrap_or_default().to_string(),
+            branch: n
+                .ancestors()
+                .take_while(|a| *a != shape)
+                .find_map(|a| match a.tag_name().name() {
+                    "case" => Some("case"),
+                    "default" => Some("default"),
+                    _ => None,
+                })
+                .unwrap_or(""),
+            name: n.tag_name().name().to_string(),
+            attrs: n.attributes().filter(|a| a.namespace().is_none() && (n != shape || a.name() != "id")).map(|a| (a.name().to_string(), a.value().to_string())).collect(),
+        })
+        .collect()
+}
+
+/// The element of `list` in the place of `like`: the same name in the same branch, else the first of that name.
+fn same_place<'a>(list: &'a [PElement], like: &PElement) -> Option<&'a PElement> {
+    list.iter().find(|e| e.name == like.name && e.branch == like.branch).or_else(|| list.iter().find(|e| e.name == like.name))
+}
+
+/// Hangul's rule for a new style (docs/office/hangul-shape-model.md), attribute by attribute: a value of `own` that equals
+/// the one of the old style's shape `from` becomes the new style's (`to`), any other is direct formatting and stays.
+/// Returns the attributes in which the result differs from `to`, as `(element of to, attribute, value)`.
+pub fn restyled_attributes<'t>(own: &[PElement], from: &[PElement], to: &'t [PElement]) -> Vec<(&'t PElement, String, String)> {
+    let mut out = Vec::new();
+    for e in to {
+        let (Some(o), Some(f)) = (same_place(own, e), same_place(from, e)) else { continue };
+        // The kind, value and unit of a line spacing are one value: a pitch of one kind says nothing in another.
+        if e.name == "lineSpacing" && o.attrs != f.attrs {
+            out.extend(o.attrs.iter().filter(|(name, value)| e.attrs.get(*name) != Some(*value)).map(|(name, value)| (e, name.clone(), value.clone())));
+            continue;
+        }
+        for (name, value) in &o.attrs {
+            if f.attrs.get(name) != Some(value) && e.attrs.get(name) != Some(value) {
+                out.push((e, name.clone(), value.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// `style` with every field that equals the old named style taken from the new one, field by field over the serialized
+/// style. The other fields are the run's direct formatting and stay.
+pub fn inherit(style: &Style, old: &Style, new: &Style) -> Option<Style> {
+    use serde_json::{to_value, Map, Value};
+    let (Value::Object(own), Value::Object(old), Value::Object(new)) = (to_value(style).ok()?, to_value(old).ok()?, to_value(new).ok()?) else {
+        return None;
+    };
+    let mut out = Map::new();
+    for key in own.keys().chain(old.keys()).chain(new.keys()) {
+        let value = if own.get(key) == old.get(key) { new.get(key) } else { own.get(key) };
+        if let Some(value) = value {
+            out.insert(key.clone(), value.clone());
+        }
+    }
+    serde_json::from_value(Value::Object(out)).ok()
+}
+
+/// A paragraph's change from one paragraph style to another: the shapes of both.
+#[derive(Clone, Copy)]
+pub struct Restyle<'h> {
+    pub header: &'h PHeader,
+    pub from: &'h PStyle,
+    pub to: &'h PStyle,
+    /// The paragraph was given the style it already had, which drops its direct formatting (measured, `style/again-*`):
+    /// its shapes are the style's.
+    pub reset: bool,
+}
+
+impl<'h> Restyle<'h> {
+    /// The character shape `own` takes: the new style's shape as the base, with what stays direct as overrides, and the
+    /// style the run then has.
+    pub fn char(&self, own: &PCharPr) -> Result<(PCharPr, Overrides, Style), String> {
+        let shape = |id: u32| self.header.char_pr(id).ok_or_else(|| format!("missing charPr {id}"));
+        let (from, to) = (shape(self.from.char_pr)?, shape(self.to.char_pr)?);
+        if self.reset {
+            return Ok((to.clone(), Overrides::default(), to.style.clone()));
+        }
+        let mut ov = Overrides::default();
+        for (e, name, value) in restyled_attributes(&own.elements, &from.elements, &to.elements) {
+            ov.set_attr(&e.key, &name, value);
+        }
+        let style = inherit(&own.style, &from.style, &to.style).ok_or("a run style cannot be compared")?;
+        // Bold, italic and the scripts are elements of their own: `HeaderPlan::char_pr_for` adds or drops them.
+        let mut base = to.clone();
+        base.style = Style { bold: to.style.bold, italic: to.style.italic, baseline: to.style.baseline, ..style.clone() };
+        if to.underline_key.is_none() { base.style.underline = to.style.underline; }
+        if to.strike_key.is_none() { base.style.strikethrough = to.style.strikethrough; }
+        Ok((base, ov, style))
+    }
+
+    /// The paragraph shape `own` takes: the new style's shape as the base, with what stays direct as overrides. The base
+    /// carries the resulting format and line spacing.
+    pub fn para(&self, own: &PParaPr) -> Result<(PParaPr, Overrides), String> {
+        let shape = |id: u32| self.header.para_pr(id).ok_or_else(|| format!("missing paraPr {id}"));
+        let (from, to) = (shape(self.from.para_pr)?, shape(self.to.para_pr)?);
+        if self.reset {
+            return Ok((to.clone(), Overrides::default()));
+        }
+        let mut ov = Overrides::default();
+        let mut base = to.clone();
+        for (e, name, value) in restyled_attributes(&own.elements, &from.elements, &to.elements) {
+            if let Some(border) = base.border.as_mut().filter(|_| e.name == "border") {
+                border.set(&name, &value);
+            }
+            ov.set_attr(&e.key, &name, value);
+        }
+        inherit_format(&mut base.format, &own.format, &from.format);
+        if own.line != from.line {
+            (base.line, base.uniform_line) = (own.line.clone(), own.uniform_line);
+            base.format.line_spacing_percent = own.format.line_spacing_percent;
+        }
+        Ok((base, ov))
+    }
+}
+
+pub fn inherit_format(format: &mut ParagraphFormat, own: &ParagraphFormat, from: &ParagraphFormat) {
+    designllm_flow::hangul_lists::inherit_format(format, own, from);
+    if own.left_indent != from.left_indent { format.left_indent = own.left_indent; }
+    if own.right_indent != from.right_indent { format.right_indent = own.right_indent; }
+}
+
 #[derive(Debug, Clone)]
 pub struct PCharPr {
     pub id: u32,
@@ -54,9 +196,28 @@ pub struct PCharPr {
     pub italic_key: Option<String>,
     pub underline_key: Option<String>,
     pub strike_key: Option<String>,
+    pub super_key: Option<String>,
+    pub sub_key: Option<String>,
     pub font_ref_key: Option<String>,
-    /// Derived run style. Fields HWPX cannot store keep the model defaults.
+    pub elements: Vec<PElement>,
+    /// Derived run style. Fields HWPX cannot store keep the model defaults. The letter spacing (자간) depends on the
+    /// text of a run, so it is not here: a run gets it from `spacings` (`section.rs`).
     pub style: Style,
+    /// Per-script faces for layout only. The editable font remains the Hangul face.
+    pub faces: Option<Box<[String; 7]>>,
+    pub use_kerning: bool,
+    /// `hh:spacing` in percent of the font size, per language class (Hangul, Latin, Hanja, Japanese, other, symbol, user).
+    pub spacings: Spacings,
+    /// `hh:ratio`, `hh:relSz` and `hh:offset`.
+    pub shape: CharShape,
+}
+
+/// Whether two run styles are the same character shape. The letter spacing is left out: it follows the text of a run
+/// (see [`PCharPr::spacings`]), and a save keeps the spacing of the shape the run has.
+pub fn same_shape(a: &Style, b: &Style) -> bool {
+    let shaping = |style: &Style| style.shaping.map(|s| TextShaping { char_spacing_percent: None, ..s }).filter(|s| *s != TextShaping::default());
+    let unspaced = |style: &Style| Style { letter_spacing: None, char_scale_x_milli: None, char_rel_size_percent: None, char_offset_percent: None, shaping: shaping(style), ..style.clone() };
+    unspaced(a) == unspaced(b)
 }
 
 #[derive(Debug, Clone)]
@@ -67,17 +228,25 @@ pub struct PParaPr {
     pub prev_keys: Vec<String>,
     pub next_keys: Vec<String>,
     pub intent_keys: Vec<String>,
+    pub left_keys: Vec<String>,
+    pub right_keys: Vec<String>,
     pub line_keys: Vec<String>,
     pub line: NativeLine,
     /// The compatibility branches agree on the native type and value.
     pub uniform_line: bool,
     /// Anchor of `hh:breakSetting`, which holds `pageBreakBefore` (None when the shape has no such element).
     pub break_key: Option<String>,
+    pub elements: Vec<PElement>,
     /// Everything but the line pitch. `line_spacing` is 0 here: the pitch depends on the font size of
     /// each paragraph and is resolved by [`NativeLine::pitch`] when the paragraph is read.
     /// `line_spacing_percent` is the PERCENT value, except 100 (single spacing).
     /// `page_break_before` is the shape's own break (`hh:breakSetting/@pageBreakBefore`).
     pub format: ParagraphFormat,
+    /// `breakNonLatinWord="BREAK_WORD"`: Korean text breaks at spaces only (the names are the wrong way round,
+    /// docs/office/published/hangul-rules.md §9).
+    pub keep_words: bool,
+    /// None when the shape has no `hh:border`.
+    pub border: Option<ParaBorder>,
 }
 
 /// Font height used when a paragraph has no run to take a size from: 10 pt.
@@ -150,8 +319,82 @@ pub struct PStyle {
     pub id: u32,
     pub key: String,
     pub name: String,
+    pub eng_name: String,
+    /// A character style (`type="CHAR"`), which no paragraph can take.
+    pub character: bool,
     pub para_pr: u32,
     pub char_pr: u32,
+}
+
+/// A line of an `hh:borderFill`: its type (`SOLID`, `DASH`, ...), width (EMU) and colour (`#RRGGBB`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BorderLine {
+    pub kind: String,
+    pub width: i64,
+    pub color: String,
+}
+
+/// What an `hh:borderFill` draws around a paragraph or a cell. The gradients, pictures and hatches of its brush are not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BorderFill {
+    /// Left, right, top and bottom. None for a side of the type `NONE`.
+    pub sides: [Option<BorderLine>; 4],
+    /// The `faceColor` (`#RRGGBB`) of a solid brush.
+    pub face: Option<String>,
+}
+
+impl BorderFill {
+    fn parse(node: Node<'_, '_>) -> Self {
+        let side = |name: &str| {
+            let line = child_el(node, NS_HH, name)?;
+            let kind = line.attribute("type").filter(|kind| *kind != "NONE")?.to_string();
+            let color = line.attribute("color").filter(|c| c.starts_with('#')).unwrap_or("#000000").to_string();
+            Some(BorderLine { kind, width: crate::stories::line_width(line), color }).filter(|line| line.width > 0)
+        };
+        let brush = child_el(node, NS_HC, "fillBrush").and_then(|brush| child_el(brush, NS_HC, "winBrush"));
+        let face = brush.and_then(|brush| brush.attribute("faceColor")).filter(|f| f.starts_with('#')).map(str::to_string);
+        BorderFill { sides: ["leftBorder", "rightBorder", "topBorder", "bottomBorder"].map(side), face }
+    }
+
+    /// Whether it draws a line or a background.
+    pub fn paints(&self) -> bool {
+        self.face.is_some() || self.sides.iter().any(Option::is_some)
+    }
+}
+
+/// The `hh:border` of a paragraph shape: the border fill around the paragraph and how it lies there (`crate::frames`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParaBorder {
+    pub fill: u32,
+    /// How far outside the paragraph the left, right, top and bottom sides lie (EMU).
+    pub offsets: [i64; 4],
+    /// The frame is one with that of a neighbour that connects too.
+    pub connect: bool,
+    /// The frame leaves out the paragraph's margins and the space around it.
+    pub ignore_margin: bool,
+}
+
+impl ParaBorder {
+    fn parse(node: Node<'_, '_>) -> Self {
+        let mut border = ParaBorder::default();
+        node.attributes().for_each(|a| border.set(a.name(), a.value()));
+        border
+    }
+
+    fn set(&mut self, name: &str, value: &str) {
+        let on = matches!(value, "1" | "true");
+        let offset = || value.parse().map_or(0, hu_to_emu);
+        match name {
+            "borderFillIDRef" => self.fill = value.parse().unwrap_or(0),
+            "offsetLeft" => self.offsets[0] = offset(),
+            "offsetRight" => self.offsets[1] = offset(),
+            "offsetTop" => self.offsets[2] = offset(),
+            "offsetBottom" => self.offsets[3] = offset(),
+            "connect" => self.connect = on,
+            "ignoreMargin" => self.ignore_margin = on,
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,11 +404,15 @@ pub struct PHeader {
     pub para_list_key: Option<String>,
     pub style_list_key: Option<String>,
     pub border_fill_ids: Vec<u32>,
-    /// `faceColor` (`#RRGGBB`) of each border fill that has a solid brush, by its id.
-    pub border_fill_faces: BTreeMap<u32, String>,
+    pub border_fills: BTreeMap<u32, BorderFill>,
     pub char_prs: Vec<PCharPr>,
     pub para_prs: Vec<PParaPr>,
     pub styles: Vec<PStyle>,
+    pub numberings: Vec<PNumbering>,
+    pub bullets: Vec<PBullet>,
+    /// `hh:numberings` and `hh:bullets`.
+    pub numbering_list_key: Option<String>,
+    pub bullet_list_key: Option<String>,
     /// (list key, declared itemCnt, actual children) for every counted list.
     pub item_counts: Vec<(String, Option<usize>, usize)>,
 }
@@ -180,7 +427,7 @@ impl PHeader {
     }
 
     pub fn default_para(&self) -> Option<&PParaPr> {
-        self.style_by_id(0).or(self.styles.first()).and_then(|s| self.para_pr(s.para_pr)).or(self.para_prs.first())
+        self.default_style().and_then(|s| self.para_pr(s.para_pr)).or(self.para_prs.first())
     }
 
     pub fn style_by_id(&self, id: u32) -> Option<&PStyle> {
@@ -189,6 +436,25 @@ impl PHeader {
 
     pub fn style_by_name(&self, name: &str) -> Option<&PStyle> {
         self.styles.iter().find(|s| s.name == name)
+    }
+
+    /// The style a paragraph without `styleIDRef` has.
+    pub fn default_style(&self) -> Option<&PStyle> {
+        self.style_by_id(0).or(self.styles.first())
+    }
+
+    /// The paragraph style that `name` names: a style name, else an English style name.
+    pub fn paragraph_style(&self, name: &str) -> Option<&PStyle> {
+        let styles = || self.styles.iter().filter(|s| !s.character);
+        styles().find(|s| s.name == name).or_else(|| styles().find(|s| !s.eng_name.is_empty() && s.eng_name.eq_ignore_ascii_case(name)))
+    }
+
+    /// The change from style `old` (None = the default style) to `new`; None when it is the same style and the paragraph
+    /// was not `reset` to it.
+    pub fn restyle<'h>(&'h self, old: Option<&str>, new: Option<&str>, reset: bool) -> Option<Restyle<'h>> {
+        let from = old.map_or_else(|| self.default_style(), |name| self.style_by_name(name))?;
+        let to = new.map_or_else(|| self.default_style(), |name| self.style_by_name(name))?;
+        (reset || from.id != to.id).then_some(Restyle { header: self, from, to, reset })
     }
 
     pub fn font_list(&self, lang: &str) -> Option<&FontList> {
@@ -206,11 +472,10 @@ impl PHeader {
         map
     }
 
+    /// The paragraph shape of a style is not checked: a character style (쪽 번호) has none, and files hold an arbitrary
+    /// number there.
     pub fn validate_refs(&self) -> Result<(), String> {
         for s in &self.styles {
-            if self.para_pr(s.para_pr).is_none() {
-                return Err(format!("style {} refers to missing paraPr {}", s.name, s.para_pr));
-            }
             if self.char_pr(s.char_pr).is_none() {
                 return Err(format!("style {} refers to missing charPr {}", s.name, s.char_pr));
             }
@@ -255,9 +520,8 @@ pub fn parse(xml: &Xml<'_>) -> Result<PHeader, String> {
         header.item_counts.push((xml.key(list).unwrap_or_default().to_string(), attr_count(list, "itemCnt"), child_els(list, NS_HH, "borderFill").len()));
         header.border_fill_ids = child_els(list, NS_HH, "borderFill").iter().filter_map(|n| xml.attr_u32(*n, "id")).collect();
         for node in child_els(list, NS_HH, "borderFill") {
-            let face = child_el(node, NS_HC, "fillBrush").and_then(|brush| child_el(brush, NS_HC, "winBrush")).and_then(|brush| brush.attribute("faceColor"));
-            if let (Some(id), Some(face)) = (xml.attr_u32(node, "id"), face.filter(|f| f.starts_with('#'))) {
-                header.border_fill_faces.insert(id, face.to_string());
+            if let Some(id) = xml.attr_u32(node, "id") {
+                header.border_fills.insert(id, BorderFill::parse(node));
             }
         }
     }
@@ -292,12 +556,41 @@ pub fn parse(xml: &Xml<'_>) -> Result<PHeader, String> {
                 id: xml.attr_u32(node, "id").ok_or("hh:style without id")?,
                 key: xml.key(node).unwrap_or_default().to_string(),
                 name: node.attribute("name").unwrap_or("").to_string(),
+                eng_name: node.attribute("engName").unwrap_or("").to_string(),
+                character: node.attribute("type") == Some("CHAR"),
                 para_pr: xml.attr_u32(node, "paraPrIDRef").unwrap_or(0),
                 char_pr: xml.attr_u32(node, "charPrIDRef").unwrap_or(0),
             });
         }
     }
-    for (name, child) in [("tabProperties", "tabPr"), ("numberings", "numbering")] {
+    if let Some(list) = child_el(ref_list, NS_HH, "numberings") {
+        header.numbering_list_key = xml.key(list).map(str::to_string);
+        for node in child_els(list, NS_HH, "numbering") {
+            let levels = child_els(node, NS_HH, "paraHead").into_iter().map(|n| PLevel {
+                start: xml.attr_u32(n, "start").unwrap_or(1),
+                shape: n.attribute("numFormat").unwrap_or("DIGIT").to_string(),
+                text: n.text().unwrap_or("").to_string(),
+                char_pr: xml.attr_u32(n, "charPrIDRef").unwrap_or(u32::MAX),
+            });
+            header.numberings.push(PNumbering { id: xml.attr_u32(node, "id").unwrap_or(0), levels: levels.collect() });
+        }
+    }
+    if let Some(list) = child_el(ref_list, NS_HH, "bullets") {
+        header.bullet_list_key = xml.key(list).map(str::to_string);
+        for node in child_els(list, NS_HH, "bullet") {
+            header.bullets.push(PBullet {
+                id: xml.attr_u32(node, "id").unwrap_or(0),
+                ch: node.attribute("char").and_then(|c| c.chars().next()),
+                image: matches!(node.attribute("useImage"), Some("1" | "true")),
+                char_pr: child_el(node, NS_HH, "paraHead").and_then(|n| xml.attr_u32(n, "charPrIDRef")).unwrap_or(u32::MAX),
+            });
+        }
+    }
+    let lists: Vec<_> = header.para_prs.iter().map(|shape| Lists::default().model(&header, &Head::of(shape))).collect();
+    for (shape, list) in header.para_prs.iter_mut().zip(lists) {
+        shape.format.list = list;
+    }
+    for (name, child) in [("tabProperties", "tabPr"), ("numberings", "numbering"), ("bullets", "bullet")] {
         if let Some(list) = child_el(ref_list, NS_HH, name) {
             header.item_counts.push((xml.key(list).unwrap_or_default().to_string(), attr_count(list, "itemCnt"), child_els(list, NS_HH, child).len()));
         }
@@ -323,14 +616,28 @@ fn parse_char_pr(xml: &Xml<'_>, node: Node<'_, '_>, fonts: &[FontList]) -> Resul
     }
     let bold = child_el(node, NS_HH, "bold").and_then(|n| xml.key(n).map(str::to_string));
     let italic = child_el(node, NS_HH, "italic").and_then(|n| xml.key(n).map(str::to_string));
-    // An underline is on when its type is not NONE, a strikethrough when its shape is not NONE.
+    // An underline is on when its type is not NONE, a strikethrough when its shape is a line: not NONE and not 3D, which
+    // Hangul writes for a shape without a strikethrough.
     let underline_node = child_el(node, NS_HH, "underline");
     let underline = underline_node.and_then(|n| xml.key(n).map(str::to_string));
     let underlined = underline_node.and_then(|n| n.attribute("type")).is_some_and(|kind| kind != "NONE");
     let strike_node = child_el(node, NS_HH, "strikeout");
     let strike = strike_node.and_then(|n| xml.key(n).map(str::to_string));
-    let struck = strike_node.and_then(|n| n.attribute("shape")).is_some_and(|shape| shape != "NONE");
-    let face = font_face_for(fonts, 0, font_ids[0]);
+    let struck = strike_node.and_then(|n| n.attribute("shape")).is_some_and(|shape| !matches!(shape, "NONE" | "3D"));
+    let keyed = |name: &str| child_el(node, NS_HH, name).and_then(|n| xml.key(n).map(str::to_string));
+    let (superscript, subscript) = (keyed("supscript"), keyed("subscript"));
+    let faces: [String; 7] = std::array::from_fn(|i| font_face_for(fonts, i, font_ids[i]));
+    let face = faces[0].clone();
+    let faces = faces.iter().any(|f| !f.is_empty() && *f != face).then(|| Box::new(faces));
+    // `hh:spacing` holds the letter spacing of each language class in percent; an attribute that is missing is 0.
+    let by_class = |name: &str, default: i64| {
+        let element = child_el(node, NS_HH, name);
+        SPACING_ATTRS.map(|attr| element.and_then(|element| xml.attr_i64(element, attr)).unwrap_or(default))
+    };
+    let spacings: Spacings = by_class("spacing", 0);
+    // Hangul takes a ratio of 50 to 200, a size of 10 to 250 and an offset of -100 to 100 percent.
+    let positive = |values: [i64; 7]| values.map(|value| if value <= 0 { 100 } else { value });
+    let shape = CharShape { ratio: positive(by_class("ratio", 100)), size: positive(by_class("relSz", 100)), offset: by_class("offset", 0) };
     let style = Style {
         font_family: face,
         font_size: hu_to_emu(height),
@@ -339,6 +646,11 @@ fn parse_char_pr(xml: &Xml<'_>, node: Node<'_, '_>, fonts: &[FontList]) -> Resul
         italic: italic.is_some(),
         underline: underlined.then_some(true),
         strikethrough: struck.then_some(true),
+        baseline: match (&superscript, &subscript) {
+            (Some(_), _) => Some(TextBaseline::Superscript),
+            (None, Some(_)) => Some(TextBaseline::Subscript),
+            (None, None) => None,
+        },
         ..Style::default()
     };
     Ok(PCharPr {
@@ -348,8 +660,15 @@ fn parse_char_pr(xml: &Xml<'_>, node: Node<'_, '_>, fonts: &[FontList]) -> Resul
         italic_key: italic,
         underline_key: underline,
         strike_key: strike,
+        super_key: superscript,
+        sub_key: subscript,
         font_ref_key: font_ref.and_then(|n| xml.key(n).map(str::to_string)),
+        elements: elements_of(xml, node),
         style,
+        faces,
+        use_kerning: crate::section::flag_on(node.attribute("useKerning")),
+        spacings,
+        shape,
     })
 }
 
@@ -361,6 +680,8 @@ fn parse_para_pr(xml: &Xml<'_>, node: Node<'_, '_>) -> Result<PParaPr, String> {
     let prev_nodes = descendant_els(node, NS_HC, "prev");
     let next_nodes = descendant_els(node, NS_HC, "next");
     let intent_nodes = descendant_els(node, NS_HC, "intent");
+    let left_nodes = descendant_els(node, NS_HC, "left");
+    let right_nodes = descendant_els(node, NS_HC, "right");
     let line_nodes = descendant_els(node, NS_HH, "lineSpacing");
     let value_of = |n: &Node<'_, '_>| xml.attr_i64(*n, "value").unwrap_or(0);
     let line_type = line_nodes.first().and_then(|n| n.attribute("type")).unwrap_or("PERCENT").to_string();
@@ -371,6 +692,8 @@ fn parse_para_pr(xml: &Xml<'_>, node: Node<'_, '_>) -> Result<PParaPr, String> {
         align,
         space_before: prev_nodes.first().map(|n| hu_to_emu(value_of(n))).unwrap_or(0),
         space_after: next_nodes.first().map(|n| hu_to_emu(value_of(n))).unwrap_or(0),
+        left_indent: left_nodes.first().map(|n| hu_to_emu(value_of(n))).unwrap_or(0),
+        right_indent: right_nodes.first().map(|n| hu_to_emu(value_of(n))).unwrap_or(0),
         indent: intent_nodes.first().map(|n| hu_to_emu(value_of(n))).unwrap_or(0),
         page_break_before: matches!(break_node.and_then(|n| n.attribute("pageBreakBefore")), Some("1" | "true")),
         line_spacing_percent: line.percent(),
@@ -384,11 +707,16 @@ fn parse_para_pr(xml: &Xml<'_>, node: Node<'_, '_>) -> Result<PParaPr, String> {
         prev_keys: key_of(&prev_nodes),
         next_keys: key_of(&next_nodes),
         intent_keys: key_of(&intent_nodes),
+        left_keys: key_of(&left_nodes),
+        right_keys: key_of(&right_nodes),
         line_keys: key_of(&line_nodes),
         uniform_line: line_nodes.iter().all(|n| n.attribute("type") == Some(line.kind.as_str()) && xml.attr_i64(*n, "value") == Some(line.value)),
         line,
         break_key: break_node.and_then(|n| xml.key(n).map(str::to_string)),
+        elements: elements_of(xml, node),
         format,
+        keep_words: break_node.and_then(|n| n.attribute("breakNonLatinWord")) == Some("BREAK_WORD"),
+        border: child_el(node, NS_HH, "border").map(ParaBorder::parse),
     })
 }
 
@@ -409,6 +737,8 @@ pub struct HeaderPlan {
     para_next: u32,
     font_next: [u32; 7],
     style_refs: BTreeMap<String, u32>,
+    /// New `hh:numbering` and `hh:bullet` elements (`Lists::definitions`).
+    pub lists: (Vec<String>, Vec<String>),
 }
 
 impl HeaderPlan {
@@ -437,6 +767,7 @@ impl HeaderPlan {
             para_next: h.para_prs.iter().map(|p| p.id).max().map(|m| m + 1).unwrap_or(0),
             font_next,
             style_refs: BTreeMap::new(),
+            lists: Default::default(),
         })
     }
 
@@ -445,6 +776,8 @@ impl HeaderPlan {
             || !self.para_added.is_empty()
             || self.font_added.iter().any(|f| !f.is_empty())
             || !self.style_refs.is_empty()
+            || !self.lists.0.is_empty()
+            || !self.lists.1.is_empty()
     }
 
     /// Font ids for a face name in all seven language slots, adding the face where missing.
@@ -466,12 +799,37 @@ impl HeaderPlan {
         Ok(ids)
     }
 
+    /// Set all seven slots, preserving the native child and any unrelated attributes.
+    pub fn set_metrics(xml: &Xml<'_>, base: &PCharPr, ov: &mut Overrides, edit: designllm_flow::character_spacing::RangeMetrics) -> Result<(), String> {
+        let parent = xml.node(&base.key).ok_or("missing charPr")?;
+        let axes = [("ratio", edit.ratio, 50..=200), ("spacing", edit.spacing, -50..=50),
+            ("relSz", edit.rel_size, 10..=250), ("offset", edit.offset, -100..=100)];
+        for (index, (name, percent, limits)) in axes.iter().cloned().enumerate() {
+            let Some(percent) = percent else { continue };
+            if !limits.contains(&percent) { return Err(format!("invalid charPr {name} {percent}")); }
+            if let Some(key) = child_el(parent, NS_HH, name).and_then(|n| xml.key(n)) {
+                for attr in SPACING_ATTRS { ov.set_attr(key, attr, percent.to_string()); }
+            } else {
+                let attrs: String = SPACING_ATTRS.iter().map(|attr| format!(r#" {attr}="{percent}""#)).collect();
+                let next = parent.children().filter(|n| n.is_element()).find(|n| {
+                    !is_el(*n, NS_HH, "fontRef") && !axes[..index].iter().any(|(prior, ..)| is_el(*n, NS_HH, prior))
+                });
+                insert_child(ov, next.and_then(|n| xml.key(n)), &base.key, &format!("<hh:{name}{attrs}/>"));
+            }
+        }
+        Ok(())
+    }
+
     /// Id of a character shape for `style`, reusing the base when it already matches.
     pub fn char_pr_for(&mut self, xml: &Xml<'_>, h: &PHeader, base: &PCharPr, style: &Style) -> Result<u32, String> {
-        if base.style == *style {
-            return Ok(base.id);
+        self.char_pr_from(xml, h, base, Overrides::default(), style)
+    }
+
+    /// [`Self::char_pr_for`] for a base with the changes `ov`, which `base.style` includes (`Restyle::char`).
+    pub fn char_pr_from(&mut self, xml: &Xml<'_>, h: &PHeader, base: &PCharPr, mut ov: Overrides, style: &Style) -> Result<u32, String> {
+        if same_shape(&base.style, style) {
+            return if ov.is_empty() { Ok(base.id) } else { self.intern(xml, &base.key, ov, 'c') };
         }
-        let mut ov = Overrides::default();
         if style.font_family != base.style.font_family {
             let ids = self.font_ids_for(h, &style.font_family)?;
             let fr = base.font_ref_key.clone().ok_or("charPr without fontRef cannot change font")?;
@@ -484,35 +842,47 @@ impl HeaderPlan {
         }
         ov.set_attr(&base.key, "height", emu_to_hu(style.font_size).to_string());
         ov.set_attr(&base.key, "textColor", style.color.clone());
-        toggle_child(&mut ov, base.bold_key.as_deref(), style.bold, base.underline_key.as_deref(), "bold", base.key.as_str());
-        toggle_child(&mut ov, base.italic_key.as_deref(), style.italic, base.underline_key.as_deref(), "italic", base.key.as_str());
+        let next = base.underline_key.as_deref().or(base.strike_key.as_deref());
+        toggle_child(&mut ov, base.bold_key.as_deref(), style.bold, next, "bold", base.key.as_str());
+        toggle_child(&mut ov, base.italic_key.as_deref(), style.italic, next, "italic", base.key.as_str());
         if (style.underline == Some(true)) != (base.style.underline == Some(true)) {
-            let key = base.underline_key.clone().ok_or("charPr without underline cannot change underline")?;
-            let kind = if style.underline == Some(true) { "BOTTOM" } else { "NONE" };
-            ov.set_attr(&key, "type", kind.to_string());
+            // Hangul draws and writes 밑줄 as a solid line below the text; the color and the shape stay as they are.
+            match &base.underline_key {
+                Some(key) => ov.set_attr(key, "type", if style.underline == Some(true) { "BOTTOM" } else { "NONE" }),
+                None => insert_child(&mut ov, base.strike_key.as_deref(), &base.key, r##"<hh:underline type="BOTTOM" shape="SOLID" color="#000000"/>"##),
+            }
         }
         if (style.strikethrough == Some(true)) != (base.style.strikethrough == Some(true)) {
-            let key = base.strike_key.clone().ok_or("charPr without strikeout cannot change strikethrough")?;
-            let shape = if style.strikethrough == Some(true) { "SOLID" } else { "NONE" };
-            ov.set_attr(&key, "shape", shape.to_string());
+            match &base.strike_key {
+                Some(key) => ov.set_attr(key, "shape", if style.strikethrough == Some(true) { "SOLID" } else { "NONE" }),
+                None => insert_child(&mut ov, None, &base.key, r##"<hh:strikeout shape="SOLID" color="#000000"/>"##),
+            }
         }
+        // `supscript` and `subscript` are the last children of a character shape, and at most one of them is on.
+        toggle_child(&mut ov, base.super_key.as_deref(), style.baseline == Some(TextBaseline::Superscript), None, "supscript", base.key.as_str());
+        toggle_child(&mut ov, base.sub_key.as_deref(), style.baseline == Some(TextBaseline::Subscript), None, "subscript", base.key.as_str());
         self.intern(xml, &base.key, ov, 'c')
     }
 
     /// Reuse a shape only when its native line spacing also matches.
     pub fn para_pr_for(&mut self, xml: &Xml<'_>, base: &PParaPr, format: &ParagraphFormat, line: Option<&NativeLine>) -> Result<u32, String> {
+        self.para_pr_from(xml, base, Overrides::default(), format, line)
+    }
+
+    /// [`Self::para_pr_for`] for a base with the changes `ov`, which `base.format` and `base.line` include (`Restyle::para`).
+    pub fn para_pr_from(&mut self, xml: &Xml<'_>, base: &PParaPr, mut ov: Overrides, format: &ParagraphFormat, line: Option<&NativeLine>) -> Result<u32, String> {
         let b = &base.format;
         let line_edit = line.filter(|l| base.line != **l || !base.uniform_line);
         // The shape's own break stays on for every paragraph that uses it, so a paragraph that must not start
         // a page gets a clone without it. A break the paragraph sets itself (`pageBreak`) needs no clone.
         let break_cleared = b.page_break_before && !format.page_break_before;
-        if !break_cleared && b.align == format.align && b.space_before == format.space_before && b.space_after == format.space_after && b.indent == format.indent && line_edit.is_none() {
-            return Ok(base.id);
+        if !break_cleared && b.align == format.align && b.space_before == format.space_before && b.space_after == format.space_after && b.indent == format.indent
+            && b.left_indent == format.left_indent && b.right_indent == format.right_indent && line_edit.is_none() {
+            return if ov.is_empty() { Ok(base.id) } else { self.intern(xml, &base.key, ov, 'p') };
         }
         if !align_is_supported(&format.align) {
             return Err(format!("alignment {} is not supported by HWPX", format.align));
         }
-        let mut ov = Overrides::default();
         if b.align != format.align {
             let key = base.align_key.clone().ok_or("paraPr without hh:align")?;
             ov.set_attr(&key, "horizontal", format.align.to_ascii_uppercase());
@@ -520,6 +890,8 @@ impl HeaderPlan {
         for (what, element, old, new, keys) in [
             ("space before", "hc:prev", b.space_before, format.space_before, &base.prev_keys),
             ("space after", "hc:next", b.space_after, format.space_after, &base.next_keys),
+            ("left margin", "hc:left", b.left_indent, format.left_indent, &base.left_keys),
+            ("right margin", "hc:right", b.right_indent, format.right_indent, &base.right_keys),
             ("indent", "hc:intent", b.indent, format.indent, &base.intent_keys),
         ] {
             if old != new {
@@ -531,7 +903,8 @@ impl HeaderPlan {
                     return Err(format!("paragraph spacing {new} is not on the native grid"));
                 }
                 for key in keys {
-                    ov.set_attr(key, "value", emu_to_hu(new).to_string());
+                    let branch = base.elements.iter().find(|e| e.key == *key).map_or("", |e| e.branch);
+                    ov.set_attr(key, "value", branch_value(base, branch, emu_to_hu(new)).to_string());
                 }
             }
         }
@@ -611,6 +984,26 @@ impl HeaderPlan {
             ov.append.insert(list.key.clone(), bytes);
             ov.set_attr(&list.key, "fontCnt", (existing + self.font_added[i].len()).to_string());
         }
+        // The lists stand in this order before the paragraph shapes.
+        for (name, key, count, items) in [
+            ("numberings", &h.numbering_list_key, h.numberings.len(), &self.lists.0),
+            ("bullets", &h.bullet_list_key, h.bullets.len(), &self.lists.1),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            let total = count + items.len();
+            match key {
+                Some(key) => {
+                    ov.append.insert(key.clone(), items.iter().map(|item| item.clone().into_bytes()).collect());
+                    ov.set_attr(key, "itemCnt", total.to_string());
+                }
+                None => {
+                    let next = h.bullet_list_key.as_ref().filter(|_| name == "numberings").or(h.para_list_key.as_ref()).ok_or("header has no paraProperties list")?;
+                    ov.before.entry(next.clone()).or_default().push(format!("<hh:{name} itemCnt=\"{total}\">{}</hh:{name}>", items.concat()).into_bytes());
+                }
+            }
+        }
         for (style_key, char_pr) in &self.style_refs {
             ov.set_attr(style_key, "charPrIDRef", char_pr.to_string());
         }
@@ -628,17 +1021,22 @@ fn normal_form(xml: &Xml<'_>, key: &str, ov: &Overrides) -> Result<String, Strin
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+/// Adds a child element before the child `next`, or as the last child of `parent`.
+fn insert_child(ov: &mut Overrides, next: Option<&str>, parent: &str, element: &str) {
+    let element = element.as_bytes().to_vec();
+    match next {
+        Some(next) => ov.before.entry(next.to_string()).or_default().push(element),
+        None => ov.append.entry(parent.to_string()).or_default().push(element),
+    }
+}
+
 fn toggle_child(ov: &mut Overrides, child: Option<&str>, want: bool, underline: Option<&str>, name: &str, parent: &str) {
     match (child, want) {
         (Some(key), false) => {
             ov.drop.insert(key.to_string());
         }
         (None, true) => {
-            let element = format!("<hh:{name}/>").into_bytes();
-            match underline {
-                Some(u) => ov.before.entry(u.to_string()).or_default().push(element),
-                None => ov.append.entry(parent.to_string()).or_default().push(element),
-            }
+            insert_child(ov, underline, parent, &format!("<hh:{name}/>"));
         }
         _ => {}
     }
@@ -711,5 +1109,35 @@ mod tests {
         let shape = &saved.char_pr(id).expect("new shape").style;
         assert_eq!((shape.underline, shape.strikethrough), (None, None));
         assert_eq!(saved.char_pr(0).expect("charPr 0").style.underline, Some(true));
+    }
+
+    /// Superscript and subscript exclude each other, and a shape without any decoration element takes all of them in
+    /// the order Hangul writes (underline, strikeout, ..., supscript).
+    #[test]
+    fn a_derived_shape_writes_and_clears_superscript_and_subscript() {
+        let text = header_text(false);
+        let style_of = |text: &str, id: u32| parse(&Xml::parse(text).expect("xml")).expect("header").char_pr(id).expect("charPr").style.clone();
+        let raised = Style { baseline: Some(TextBaseline::Superscript), ..style_of(&text, 0) };
+        let (saved, id) = derived_shape(&text, raised);
+        assert_eq!(saved.char_pr(id).expect("new shape").style.baseline, Some(TextBaseline::Superscript));
+        let raised_text = text.replacen("</hh:charPr>", "<hh:supscript/></hh:charPr>", 1);
+        for want in [Some(TextBaseline::Subscript), None] {
+            let (saved, id) = derived_shape(&raised_text, Style { baseline: want, ..style_of(&raised_text, 0) });
+            let shape = saved.char_pr(id).expect("new shape");
+            assert_eq!((shape.style.baseline, shape.super_key.is_some()), (want, false));
+        }
+    }
+
+    #[test]
+    fn a_shape_without_decoration_elements_takes_them() {
+        let text = header_text(false);
+        let start = text.find("<hh:underline ").expect("underline");
+        let strike = text.find("<hh:strikeout ").expect("strikeout");
+        let end = strike + text[strike..].find("/>").expect("end") + 2;
+        let bare = format!("{}{}", &text[..start], &text[end..]);
+        let base = parse(&Xml::parse(&bare).expect("xml")).expect("header").char_pr(0).expect("charPr 0").style.clone();
+        let want = Style { bold: true, underline: Some(true), strikethrough: Some(true), baseline: Some(TextBaseline::Subscript), ..base };
+        let (saved, id) = derived_shape(&bare, want.clone());
+        assert_eq!(saved.char_pr(id).expect("new shape").style, want);
     }
 }

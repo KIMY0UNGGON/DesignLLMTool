@@ -20,10 +20,11 @@ use designllm_contracts::{
     ParagraphList, Point, Primitive, Rect, RenderPage, RenderProvider, RenderScene, ShapedText, SourceRegion, Style,
     TextListKind, TextRange, NodeTransform,
 };
-use designllm_pptx::model::{from_value, DisplayItem, PageMap, KIND_PAGE};
+use designllm_pptx::model::{from_value, BodyMap, DisplayItem, PageMap, KIND_PAGE};
 use designllm_pptx::text::{bullet_glyph, is_symbol_font, number_marker, ParaProps, Para, RichText, Unit};
 use designllm_pptx::{Mappings, ShapeMap};
-use designllm_render::face_matches_family;
+use designllm_flow::linebreak::{classify, BreakClass};
+use designllm_render::{face_matches_family, mul_div_round};
 use serde_json::json;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -124,8 +125,20 @@ fn display_items(mappings: &Mappings, page_id: &str) -> DltResult<Vec<DisplayIte
 /// Lays out one display-only item into `out`. Its primitives, transforms, fonts, and notes are kept. Its source regions
 /// are dropped: a display item is not a node, so it has no selection, hit test, or cursor.
 fn lay_out_display(item: &DisplayItem, renderer: &dyn RenderProvider, out: &mut PageOut) -> DltResult<()> {
+    if item.node.kind == NodeKind::Group {
+        return Ok(()); // The group's members supply the drawing.
+    }
     let mut scratch = PageOut::default();
-    layout_node(&item.node, &item.map, renderer, &mut scratch)?;
+    // A group reflects geometry, but its labels remain readable. The node retains its own COM flip flags.
+    let mut mirrored;
+    let mut node = &item.node;
+    if node.text.is_empty() && (node.ext.flip_h, node.ext.flip_v) != (item.map.flip_h, item.map.flip_v) {
+        mirrored = node.clone();
+        mirrored.ext.flip_h = item.map.flip_h;
+        mirrored.ext.flip_v = item.map.flip_v;
+        node = &mirrored;
+    }
+    layout_node(node, &item.map, renderer, &mut scratch)?;
     out.primitives.extend(scratch.primitives);
     out.transforms.extend(scratch.transforms);
     out.diagnostics.extend(scratch.diagnostics);
@@ -136,12 +149,12 @@ fn lay_out_display(item: &DisplayItem, renderer: &dyn RenderProvider, out: &mut 
 }
 
 #[derive(Default)]
-struct PageOut {
-    primitives: Vec<Primitive>,
+pub(crate) struct PageOut {
+    pub(crate) primitives: Vec<Primitive>,
     regions: Vec<SourceRegion>,
     transforms: Vec<NodeTransform>,
-    diagnostics: Vec<Diagnostic>,
-    fonts: BTreeMap<String, FontFaceRef>,
+    pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) fonts: BTreeMap<String, FontFaceRef>,
     /// Substitutions already reported on this page: node id, requested family, and the families drawn.
     substitutions: BTreeSet<(String, String, String)>,
 }
@@ -261,7 +274,7 @@ fn layout_node(node: &Node, map: &ShapeMap, renderer: &dyn RenderProvider, out: 
                 }
             }
             let rich = RichText::from_parts(&node.text, &map.paragraphs)?;
-            layout_text(node, map, &rich, renderer, out)?;
+            layout_text(&node.id, node.bounds, node.style.vertical_align, &map.body, &rich, renderer, Some(out))?;
             if rich.paragraphs.is_empty() {
                 out.regions.push(SourceRegion { node_id: node.id.clone(), bounds: node.bounds, logical_range: None, grapheme_rects: vec![] });
             }
@@ -281,6 +294,8 @@ struct Piece {
     shaped: ShapedText,
     /// Advance in EMU. An inline element without display text has none.
     width: i64,
+    /// PowerPoint's line-breaking advance, rounded per character in eighths of a point.
+    fit: i64,
     /// A protected inline element is one logical grapheme, however its display text shapes.
     atom: bool,
 }
@@ -339,31 +354,52 @@ fn clusters_of(units: &[Unit]) -> Vec<&[Unit]> {
 }
 
 /// Splits clusters into tokens. A token ends after a space, and each CJK cluster, protected inline element, and
-/// break is a token of its own.
+/// break is a token of its own. A mark that may not start a line (`BreakClass::Close`, such as `.` `」`) stays with
+/// the text before it, and a mark that may not end a line (`BreakClass::Open`, such as `(` `「`) stays with the text
+/// after it. The classes are the shared line-break rules of the flow engine.
 fn tokenize(units: &[Unit]) -> Vec<Token<'_>> {
     let mut tokens: Vec<Token<'_>> = Vec::new();
     let mut current: Vec<&[Unit]> = Vec::new();
+    // An opening mark is in `current` and the next cluster joins it.
+    let mut joins_next = false;
     for cluster in clusters_of(units) {
         if matches!(cluster.first(), Some(Unit::Break)) {
             flush(&mut current, &mut tokens);
             tokens.push(Token { clusters: vec![cluster], is_break: true });
+            joins_next = false;
         } else if cluster.iter().any(|unit| matches!(unit, Unit::Atom { .. })) {
             flush(&mut current, &mut tokens);
             tokens.push(Token { clusters: vec![cluster], is_break: false });
+            joins_next = false;
         } else {
             let first = match cluster.first() {
                 Some(Unit::Char { ch, .. }) => *ch,
                 _ => continue,
             };
-            if is_cjk(first) {
-                flush(&mut current, &mut tokens);
-                tokens.push(Token { clusters: vec![cluster], is_break: false });
+            let class = classify(first);
+            if class == BreakClass::Close && current.is_empty() {
+                // The mark joins the token before it, unless a break or an atom ends that token.
+                match tokens.last_mut() {
+                    Some(last) if !last.is_break => last.clusters.push(cluster),
+                    _ => current.push(cluster),
+                }
+            } else if matches!(class, BreakClass::Close | BreakClass::Open) {
+                current.push(cluster);
+            } else if is_cjk(first) {
+                if joins_next {
+                    current.push(cluster);
+                    flush(&mut current, &mut tokens);
+                } else {
+                    flush(&mut current, &mut tokens);
+                    tokens.push(Token { clusters: vec![cluster], is_break: false });
+                }
             } else {
                 current.push(cluster);
                 if first == ' ' {
                     flush(&mut current, &mut tokens);
                 }
             }
+            joins_next = class == BreakClass::Open;
         }
     }
     flush(&mut current, &mut tokens);
@@ -428,7 +464,19 @@ fn shape_piece(
         out.note(node_id, &format!("missing glyphs: {}", shaped.missing_glyphs.join(" ")), "PPTX_MISSING_GLYPHS");
     }
     let width = shaped.size.width;
-    Ok(Piece { text, style, shaped, width, atom })
+    // Keep the shaped glyphs for drawing. PowerPoint fits text with unkerned character advances on a 1/8 pt grid.
+    let unkerned;
+    let metrics = if text.is_ascii() && text.len() > 1 && style.shaping.is_none() {
+        let plain = Style { shaping: Some(Default::default()), ..style.clone() };
+        unkerned = renderer.shape_text(&text, &plain)?;
+        &unkerned
+    } else {
+        &shaped
+    };
+    // A difference of two rounded caret positions can be up to one EMU below an exact half step.
+    let eighths: i64 = metrics.grapheme_rects.iter().map(|r| mul_div_round(r.width + 1, 8, 12_700)).sum();
+    let fit = mul_div_round(eighths, 12_700, 8);
+    Ok(Piece { text, style, shaped, width, fit, atom })
 }
 
 /// A protected inline element. Its display text is shaped like text. Without display text it has no width, but it is
@@ -436,7 +484,7 @@ fn shape_piece(
 fn inline_piece(display: String, style: Style, renderer: &dyn RenderProvider, out: &mut PageOut, node_id: &str) -> DltResult<Piece> {
     if display.is_empty() {
         let shaped = renderer.shape_text(" ", &style)?;
-        return Ok(Piece { text: String::new(), style, shaped, width: 0, atom: true });
+        return Ok(Piece { text: String::new(), style, shaped, width: 0, fit: 0, atom: true });
     }
     shape_piece(display, style, true, renderer, out, node_id)
 }
@@ -534,11 +582,13 @@ fn build_lines(para: &Para, wrap: Option<i64>, indents: Indents, renderer: &dyn 
             current_width = 0;
             continue;
         }
-        let pieces = pieces_for(&token.clusters, renderer, out, node_id)?;
-        let token_width: i64 = pieces.iter().map(|p| p.width).sum();
-        let too_wide = line_limit(wrap, indents, built.is_empty()).is_some_and(|w| token_width > w && w > 0);
+        let pieces = token_pieces(&token.clusters, renderer, out, node_id)?;
+        let token_width: i64 = pieces.iter().map(|p| p.fit).sum();
+        // Trailing spaces and closing marks can hang past the wrap limit.
+        let fit_width = token_width - hanging_width(&token.clusters, renderer, out, node_id)?;
+        let too_wide = line_limit(wrap, indents, built.is_empty()).is_some_and(|w| fit_width > w && w > 0);
         if let Some(limit) = line_limit(wrap, indents, built.is_empty()) {
-            if !current.is_empty() && current_width + token_width > limit {
+            if !current.is_empty() && current_width + fit_width > limit {
                 built.push((std::mem::take(&mut current), false));
                 current_width = 0;
             }
@@ -547,7 +597,7 @@ fn build_lines(para: &Para, wrap: Option<i64>, indents: Indents, renderer: &dyn 
             // A token wider than the line breaks at cluster boundaries.
             for cluster in &token.clusters {
                 let cluster_pieces = pieces_for(std::slice::from_ref(cluster), renderer, out, node_id)?;
-                let cluster_width: i64 = cluster_pieces.iter().map(|p| p.width).sum();
+                let cluster_width: i64 = cluster_pieces.iter().map(|p| p.fit).sum();
                 if let Some(limit) = line_limit(wrap, indents, built.is_empty()) {
                     if !current.is_empty() && current_width + cluster_width > limit {
                         built.push((std::mem::take(&mut current), false));
@@ -558,6 +608,7 @@ fn build_lines(para: &Para, wrap: Option<i64>, indents: Indents, renderer: &dyn 
                 current.extend(cluster_pieces);
             }
         } else {
+            // Spaces and closing marks can hang at the end, but occupy space if another token follows.
             current_width += token_width;
             current.extend(pieces);
         }
@@ -572,18 +623,40 @@ fn build_lines(para: &Para, wrap: Option<i64>, indents: Indents, renderer: &dyn 
         let size = pieces.iter().map(|p| p.style.font_size).max().unwrap_or(empty_style.font_size);
         let (height, baseline) = line_pitch(&para.props, size);
         let advance: i64 = pieces.iter().map(|p| p.width).sum();
-        // Trailing spaces do not count toward alignment.
-        let mut width = advance;
-        if let Some(last) = pieces.last() {
-            let trailing = last.text.chars().rev().take_while(|c| *c == ' ').count();
-            if trailing > 0 && last.text.chars().all(|c| c == ' ') {
-                width -= last.width;
-            }
-        }
+        // Trailing spaces do not count toward alignment, even when shaped with the preceding word.
+        let trailing: i64 = pieces.iter().rev().flat_map(|p| p.text.graphemes(true).rev().zip(p.shaped.grapheme_rects.iter().rev()))
+            .take_while(|(g, _)| *g == " ").map(|(_, r)| r.width).sum();
+        let width = advance - trailing;
         let slots = slots_of(&pieces, ends_with_break);
         result.push(Line { pieces, width: width.max(0), advance, height, baseline, slots });
     }
     Ok(result)
+}
+
+/// The width of spaces and closing marks that end a token. PowerPoint lets them hang past the right edge of a line.
+fn hanging_width(clusters: &[&[Unit]], renderer: &dyn RenderProvider, out: &mut PageOut, node_id: &str) -> DltResult<i64> {
+    let closing = |cluster: &[Unit]| matches!(cluster.first(), Some(Unit::Char { ch, .. }) if *ch == ' ' || classify(*ch) == BreakClass::Close);
+    let start = clusters.iter().rposition(|cluster| !closing(cluster)).map_or(0, |index| index + 1);
+    if start == clusters.len() {
+        return Ok(0);
+    }
+    let tail: i64 = token_pieces(&clusters[start..], renderer, out, node_id)?.iter().map(|p| p.fit).sum();
+    Ok(tail)
+}
+
+/// The pieces of a token. A closing mark is shaped on its own, as the text before it is, so that no kerning joins a
+/// letter and the mark.
+fn token_pieces(clusters: &[&[Unit]], renderer: &dyn RenderProvider, out: &mut PageOut, node_id: &str) -> DltResult<Vec<Piece>> {
+    let closing = |cluster: &[Unit]| matches!(cluster.first(), Some(Unit::Char { ch, .. }) if classify(*ch) == BreakClass::Close);
+    let mut pieces = Vec::new();
+    let mut group_start = 0;
+    for index in 1..=clusters.len() {
+        if index == clusters.len() || closing(clusters[index]) {
+            pieces.extend(pieces_for(&clusters[group_start..index], renderer, out, node_id)?);
+            group_start = index;
+        }
+    }
+    Ok(pieces)
 }
 
 /// Baselines of PowerPoint's exact line spacing (`spcPts`) for 20 pt text, as (pitch, baseline) in points. Measured
@@ -671,15 +744,74 @@ fn slots_of(pieces: &[Piece], ends_with_break: bool) -> Vec<(i64, i64)> {
     slots
 }
 
-/// Lays out the text of one node: wraps paragraphs into lines, aligns them, anchors the block, and records the
-/// source map with one region per visual line.
-fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn RenderProvider, out: &mut PageOut) -> DltResult<()> {
-    if rich.paragraphs.is_empty() {
-        return Ok(());
+/// The text as drawn under `a:normAutofit`: font sizes times `fontScale`, rounded to whole points (measured: 18 pt at
+/// 85% is drawn at 15 pt, 32 pt at 85% at 27 pt, 18 pt at 62.5% at 11 pt), and percentage line spacing less
+/// `lnSpcReduction` percentage points (measured: 100% less 10 points is 90%). Exact point spacing is left as it is.
+fn shrink_rich(rich: &RichText, body: &BodyMap) -> RichText {
+    let mut out = rich.clone();
+    for para in &mut out.paragraphs {
+        for unit in &mut para.units {
+            if let Unit::Char { style, .. } | Unit::Atom { style, .. } = unit {
+                let scaled = style.font_size * i64::from(body.font_scale) / 100_000;
+                style.font_size = (scaled + 6_350) / 12_700 * 12_700;
+            }
+        }
+        let reduced = para.props.line_spacing_pct.saturating_sub(body.line_reduction / 1000);
+        para.props.line_spacing_pct = reduced.max(1);
     }
-    let body = &map.body;
+    out
+}
+
+/// PowerPoint 16 tries these pairs in order, rewrapping at each font size (ppt-autofit-sections-model.md).
+const SHRINK_STEPS: [(u32, u32); 15] = [
+    (100_000, 0), (100_000, 10_000), (92_500, 0), (92_500, 10_000), (92_500, 20_000),
+    (85_000, 10_000), (85_000, 20_000), (77_500, 20_000), (70_000, 20_000), (62_500, 20_000),
+    (55_000, 20_000), (47_500, 20_000), (40_000, 20_000), (32_500, 20_000), (25_000, 20_000),
+];
+
+pub(crate) fn fit_edited_text(node: &mut Node, body: &mut BodyMap, rich: &RichText, renderer: &dyn RenderProvider) -> DltResult<()> {
+    let [_, top, _, bottom] = body.insets;
+    if body.shape_fit {
+        let text = if node.text.is_empty() {
+            // Clearing the last character leaves a line at the paragraph mark's size.
+            let Some(para) = rich.paragraphs.first() else { return Ok(()) };
+            node.style.font_size = *body.end_font_size.get_or_insert(node.style.font_size);
+            line_pitch(&para.props, node.style.font_size).0
+        } else {
+            layout_text(&node.id, node.bounds, None, body, rich, renderer, None)?
+        };
+        node.bounds.height = mul_div_round(text + top + bottom, 517, 512);
+    } else if body.shrink_fit {
+        for (scale, reduction) in SHRINK_STEPS {
+            body.font_scale = scale;
+            body.line_reduction = reduction;
+            if node.text.is_empty() || layout_text(&node.id, node.bounds, None, body, rich, renderer, None)? + top + bottom <= node.bounds.height {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lays out the text block of a node into `out` and returns its height in EMU (paragraph spacing included).
+pub(crate) fn layout_text(
+    id: &str, bounds: Rect, vertical: Option<designllm_contracts::VerticalAlign>, body: &BodyMap,
+    rich: &RichText, renderer: &dyn RenderProvider, output: Option<&mut PageOut>,
+) -> DltResult<i64> {
+    if rich.paragraphs.is_empty() {
+        return Ok(0);
+    }
+    let measure_only = output.is_none();
+    let mut scratch = PageOut::default();
+    let out = output.unwrap_or(&mut scratch);
+    let shrunk;
+    let rich = if body.font_scale < 100_000 || body.line_reduction > 0 {
+        shrunk = shrink_rich(rich, body);
+        &shrunk
+    } else {
+        rich
+    };
     let [left, top, right, bottom] = body.insets;
-    let bounds = node.bounds;
     let inner_x = bounds.x + left;
     let inner_y = bounds.y + top;
     let inner_w = (bounds.width - left - right).max(0);
@@ -694,7 +826,7 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
     let mut bullets: Vec<Option<Piece>> = Vec::with_capacity(rich.paragraphs.len());
     for (index, para) in rich.paragraphs.iter().enumerate() {
         let bullet = match &para.props.list {
-            Some(list) if !para.plain().is_empty() => Some(bullet_piece(para, list, numbers[index], renderer, out, &node.id)?),
+            Some(list) if !para.plain().is_empty() => Some(bullet_piece(para, list, numbers[index], renderer, out, id)?),
             _ => None,
         };
         let rest = para.props.left_indent;
@@ -703,9 +835,22 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
             None => rest + para.props.indent,
         };
         let indents = Indents { first, rest, right: para.props.right_indent };
-        paragraph_lines.push(build_lines(para, wrap, indents, renderer, out, &node.id)?);
+        paragraph_lines.push(build_lines(para, wrap, indents, renderer, out, id)?);
         paragraph_indents.push(indents);
         bullets.push(bullet);
+    }
+
+    // Only the last line has no following baseline. Its lower edge is the font descent below the adjusted baseline.
+    if let Some(last) = paragraph_lines.last_mut().and_then(|lines| lines.last_mut()) {
+        if let Some(piece) = last.pieces.iter().max_by_key(|p| p.style.font_size) {
+            let single = piece.style.font_size * 12 / 10;
+            let metrics = &piece.shaped;
+            let descent = mul_div_round(single, metrics.descent, metrics.ascent + metrics.descent);
+            let adjusted = last.height * 3 / 4 + descent;
+            if last.height > single || last.height < 4 * descent {
+                last.height = adjusted;
+            }
+        }
     }
 
     // Vertical block: lines and paragraph spacing.
@@ -717,13 +862,16 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
         }
         total += space_after_of(para);
     }
+    if measure_only {
+        return Ok(total);
+    }
     if total > inner_h && !body.wrap_square {
-        out.note(&node.id, "text is taller than its shape", "PPTX_TEXT_OVERFLOW");
+        out.note(id, "text is taller than its shape", "PPTX_TEXT_OVERFLOW");
     } else if total > inner_h {
-        out.note(&node.id, "text is taller than its shape; the overflow is drawn", "PPTX_TEXT_OVERFLOW");
+        out.note(id, "text is taller than its shape; the overflow is drawn", "PPTX_TEXT_OVERFLOW");
     }
     // The node style wins over the text body's anchor, so a vertical alignment set on the node is drawn as saved.
-    let anchor = match node.style.vertical_align {
+    let anchor = match vertical {
         Some(designllm_contracts::VerticalAlign::Middle) => "ctr",
         Some(designllm_contracts::VerticalAlign::Bottom) => "b",
         Some(designllm_contracts::VerticalAlign::Top) => "t",
@@ -739,7 +887,7 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
     let mut y = block_top;
     for (index, (para, lines)) in rich.paragraphs.iter().zip(&paragraph_lines).enumerate() {
         y += space_before_of(para, index);
-        let paragraph_id = format!("{}#p{index}", node.id);
+        let paragraph_id = format!("{}#p{index}", id);
         let plain = para.plain();
         let graphemes = plain.graphemes(true).count() as u32;
         let indents = paragraph_indents[index];
@@ -757,7 +905,7 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
                 // The bullet sits at the left margin plus the first-line indent, on the first line's baseline.
                 let bullet_x = inner_x + indents.rest + para.props.indent;
                 out.primitives.push(Primitive::Text {
-                    node_id: node.id.clone(),
+                    node_id: id.to_string(),
                     bounds: Rect { x: bullet_x, y: line_top, width: bullet.width, height: line.height },
                     origin: Point { x: bullet_x, y: baseline_y },
                     text: bullet.text.clone(),
@@ -769,7 +917,7 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
             for piece in &line.pieces {
                 if !piece.text.is_empty() {
                     out.primitives.push(Primitive::Text {
-                        node_id: node.id.clone(),
+                        node_id: id.to_string(),
                         bounds: Rect { x, y: line_top, width: piece.width, height: line.height },
                         origin: Point { x, y: baseline_y },
                         text: piece.text.clone(),
@@ -786,7 +934,7 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
                 .collect();
             let count = rects.len() as u32;
             out.regions.push(SourceRegion {
-                node_id: node.id.clone(),
+                node_id: id.to_string(),
                 bounds: Rect { x: line_x, y: line_top, width: line.advance, height: line.height },
                 logical_range: Some(TextRange { paragraph_id: paragraph_id.clone(), start: next, end: next + count }),
                 grapheme_rects: rects,
@@ -796,14 +944,14 @@ fn layout_text(node: &Node, map: &ShapeMap, rich: &RichText, renderer: &dyn Rend
         }
         if next != graphemes {
             out.note(
-                &node.id,
+                id,
                 &format!("the source map covers {next} of the {graphemes} graphemes of paragraph {index}"),
                 "PPTX_SOURCE_MAP_MISMATCH",
             );
         }
         y += space_after_of(para);
     }
-    Ok(())
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -812,6 +960,20 @@ mod spacing_layout_tests {
 
     fn pt(points: i64) -> i64 {
         points * 12_700
+    }
+
+    #[test]
+    fn measured_line_widths_use_eighths_of_a_point_before_fitting() {
+        let env = crate::ppt_axes::Env::new();
+        for (size, text, eighths) in [
+            (11, "Quarterly revenue grew in every region while operating ", 2311),
+            (20, "Quarterly revenue grew in every ", 2460),
+            (27, "Quarterly revenue grew ", 2463),
+        ] {
+            let style = Style { bold: true, font_size: pt(size), ..Style::default() };
+            let piece = shape_piece(text.into(), style, false, &env.renderer, &mut PageOut::default(), "t").unwrap();
+            assert_eq!(piece.fit, mul_div_round(eighths, 12_700, 8), "{size} pt");
+        }
     }
 
     #[test]
@@ -888,5 +1050,40 @@ mod numbering_layout_tests {
         };
         let paragraphs = vec![numbered(Some(3)), numbered(Some(3)), numbered(Some(1)), numbered(Some(1)), item(TextListKind::Bullet, 0), numbered(Some(5))];
         assert_eq!(paragraph_numbers(&paragraphs), vec![3, 4, 1, 2, 0, 5]);
+    }
+}
+
+#[cfg(test)]
+mod line_end_token_tests {
+    use super::*;
+
+    /// The text of each token, with a `|` for a break token.
+    fn tokens_of(text: &str) -> Vec<String> {
+        let units: Vec<Unit> = text.chars().map(|ch| Unit::Char { ch, style: default_style(), link: None }).collect();
+        tokenize(&units)
+            .iter()
+            .map(|token| {
+                if token.is_break {
+                    return "|".to_string();
+                }
+                token.clusters.iter().flat_map(|cluster| cluster.iter()).filter_map(|unit| match unit {
+                    Unit::Char { ch, .. } => Some(*ch),
+                    _ => None,
+                }).collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_closing_mark_stays_with_the_character_before_it() {
+        assert_eq!(tokens_of("가나.다"), ["가", "나.", "다"]);
+        assert_eq!(tokens_of("가나」다"), ["가", "나」", "다"]);
+        assert_eq!(tokens_of("abc,가"), ["abc,", "가"]);
+    }
+
+    #[test]
+    fn an_opening_mark_stays_with_the_character_after_it() {
+        assert_eq!(tokens_of("가(나다"), ["가", "(나", "다"]);
+        assert_eq!(tokens_of("가「나」다"), ["가", "「나」", "다"]);
     }
 }

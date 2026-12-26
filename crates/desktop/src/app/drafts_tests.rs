@@ -189,6 +189,8 @@ fn every_kind_of_draft_survives_a_save_and_a_load() {
         Body::Home { prompt: "로그인 화면".into(), attachments: vec!["C:/refs/a.png".into()], figure_refs: Vec::new() },
         Body::Figure { prompt: "축 정리".into(), attachments: vec!["C:/data/run.csv".into()], figure_refs: Vec::new() },
         Body::Note { memo, page_index: 2, is_new: false },
+        Body::WebSource { path: "index.html".into(), hash: "original".into(), text: "<p>draft</p>".into() },
+        Body::PageNotes { page_id: "p2".into(), text: "발표 노트".into() },
         Body::Crop { node_id: "node-7".into(), asset_sha256: "ab".repeat(32), fields: ["1".into(), "2".into(), "300".into(), "200".into()] },
         Body::Cell {
             dataset_id: "ds-1".into(),

@@ -87,13 +87,20 @@ fn fn_bitrshift() {
     assert_eq!(model._get_text("B2"), *"#ERROR!");
 }
 
-// Excel does not pass this test (g sheets does)
 #[test]
 fn fn_bitshift_overflow() {
     let mut model = new_empty_model();
     model._set("A1", "=BITRSHIFT(12, -53)");
     model._set("A2", "=BITLSHIFT(12, 53)");
+    model._set("A3", "=BITRSHIFT(0, 54)");
+    model._set("A4", "=BITLSHIFT(1, 48)");
+    model._set("A5", "=BITLSHIFT(1, 47)=140737488355328");
+    model._set("A6", "=BITLSHIFT(1, 54)");
     model.evaluate();
-    assert_eq!(model._get_text("A1"), *"#NUM!");
-    assert_eq!(model._get_text("A2"), *"#NUM!");
+    assert_eq!(model._get_text("A1"), "0");
+    assert_eq!(model._get_text("A2"), "0");
+    assert_eq!(model._get_text("A3"), "0");
+    assert_eq!(model._get_text("A4"), "#NUM!");
+    assert_eq!(model._get_text("A5"), "TRUE");
+    assert_eq!(model._get_text("A6"), "#NUM!");
 }

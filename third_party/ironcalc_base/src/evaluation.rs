@@ -43,6 +43,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::calc_result::CalcResult;
+use crate::cast::NumberOrArray;
+use crate::expressions::parser::Node;
+use crate::expressions::token::OpSum;
 use crate::constants::{LAST_COLUMN, LAST_ROW};
 use crate::expressions::token::Error;
 use crate::expressions::types::CellReferenceIndex;
@@ -397,6 +400,7 @@ pub(crate) struct Evaluation {
     pub(crate) cached_formulas: HashSet<CellKey, KeyBuild>,
     /// Days between the workbook's date epoch and the 1900 date epoch.
     pub(crate) date_offset: i64,
+    pub(crate) korean_text_format: bool,
     /// Safely recovered fixed-array cycles, kept fixed while dependents recalculate.
     pub(crate) recovered_cse: HashSet<CellKey, KeyBuild>,
     pub(crate) recovered_cse_cells: HashSet<CellKey, KeyBuild>,
@@ -498,6 +502,7 @@ impl Default for Evaluation {
             frozen: HashSet::default(),
             cached_formulas: HashSet::default(),
             date_offset: 0,
+            korean_text_format: false,
             recovered_cse: HashSet::default(),
             recovered_cse_cells: HashSet::default(),
             uncertain: HashSet::default(),
@@ -590,6 +595,10 @@ impl<'a> Model<'a> {
     /// Choose the 1904 date system for date functions and number formatting.
     pub fn set_date1904(&mut self, enabled: bool) {
         self.evaluation.date_offset = if enabled { 1462 } else { 0 };
+    }
+
+    pub fn set_korean_text_format(&mut self, korean: bool) {
+        self.evaluation.korean_text_format = korean;
     }
 
     /// Keep these formula cells at their stored values during subsequent evaluations.
@@ -1141,11 +1150,45 @@ impl<'a> Model<'a> {
     }
 
     /// Runs the parsed formula and turns a reference into a value or an array.
+    /// A formula whose last operation is `+` or `-` returns exactly 0 when the result is within 15 significant digits
+    /// of its operands (Excel's final-operation correction: `=0.1+0.2-0.3` shows 0). The same operation inside another
+    /// function, such as `IF((0.1+0.2-0.3)=0,..)`, keeps the residue.
+    fn final_sum(
+        &mut self,
+        kind: &OpSum,
+        left: &Node,
+        right: &Node,
+        cell: CellReferenceIndex,
+    ) -> CalcResult {
+        let add = matches!(kind, OpSum::Add);
+        let op = |f1: f64, f2: f64| -> Result<f64, Error> {
+            Ok(match add {
+                true => f1 + f2,
+                false => f1 - f2,
+            })
+        };
+        let l = self.get_number_or_array(left, cell);
+        let r = self.get_number_or_array(right, cell);
+        if let (Ok(NumberOrArray::Number(a)), Ok(NumberOrArray::Number(b))) = (&l, &r) {
+            let result = op(*a, *b).unwrap_or(f64::NAN);
+            if result.is_finite() && result != 0.0 && result.abs() <= 1e-15 * a.abs().max(b.abs()) {
+                return CalcResult::Number(0.0);
+            }
+        }
+        self.arithmetic_on_values(l, r, cell, &op)
+    }
+
     fn compute_formula(&mut self, cell_reference: CellReferenceIndex, formula: i32) -> CalcResult {
         // Shares the formula, it does not copy it.
         let node =
             Arc::clone(&self.parsed_formulas[cell_reference.sheet as usize][formula as usize].0);
-        match self.evaluate_node_in_context(&node, cell_reference) {
+        let value = match &*node {
+            Node::OpSumKind { kind, left, right } => {
+                self.final_sum(kind, left, right, cell_reference)
+            }
+            _ => self.evaluate_node_in_context(&node, cell_reference),
+        };
+        match value {
             CalcResult::Range { left, right } => {
                 if left == right {
                     self.evaluate_cell(left)

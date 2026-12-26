@@ -37,6 +37,7 @@ pub const FILE_FLAG_CERTIFICATE_ENCRYPTED: u32 = 1 << 8;
 pub const FILE_FLAG_SIGNATURE_RESERVED: u32 = 1 << 9;
 pub const FILE_FLAG_CERTIFICATE_DRM: u32 = 1 << 10;
 pub const FILE_FLAG_PERSONAL_INFO_SECURITY: u32 = 1 << 13;
+pub const FILE_FLAG_TRACK_CHANGES: u32 = 1 << 14;
 pub const DIGITAL_SIGNATURE_STREAM: &str = "/DocOptions/DigitalSignature";
 
 pub fn tag_name(tag: u16) -> &'static str {
@@ -202,9 +203,16 @@ pub fn open(bytes: &[u8]) -> Result<Hwp5, String> {
         Err(error) => return Err(format!("digital signature stream lookup failed: {error}")),
     };
     if signature_ok && !header.has_protected_markers() && !header.has_signature_markers() && !signature_stream {
-        let keys: Vec<String> = streams.keys().filter(|k| is_record_stream(k)).cloned().collect();
+        let keys: Vec<String> = streams.keys().filter(|k| is_record_stream(k) ||
+            (header.flags & FILE_FLAG_TRACK_CHANGES != 0 && k.starts_with("/ViewText/Section"))).cloned().collect();
         let mut total_inflated: u64 = 0;
         for k in keys {
+            if let Some(suffix) = k.strip_prefix("/ViewText/Section") {
+                let index = suffix.parse::<usize>().map_err(|_| format!("invalid review stream {k}"))?;
+                if suffix != index.to_string() || !records.contains_key(&format!("/BodyText/Section{index}")) {
+                    return Err(format!("unpaired review stream {k}"));
+                }
+            }
             let s = streams.get_mut(&k).unwrap();
             let parsed = if header.compressed() {
                 let remaining = MAX_HWP_TOTAL_INFLATED.saturating_sub(total_inflated);
@@ -310,26 +318,42 @@ pub fn para_header(p: &[u8]) -> Option<ParaHeader> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CharShapeView { pub face_ids: [u16; 7], pub relative_sizes: [u8; 7], pub base_size: i32, pub attr: u32, pub text_color: u32 }
+pub struct CharShapeView { pub face_ids: [u16; 7], pub ratios: [u8; 7], pub spacings: [i8; 7], pub relative_sizes: [u8; 7], pub char_offsets: [i8; 7], pub base_size: i32, pub attr: u32, pub text_color: u32 }
 impl CharShapeView {
     pub fn italic(&self) -> bool { self.attr & 1 != 0 }
     pub fn bold(&self) -> bool { self.attr & 2 != 0 }
+    /// Bits 2-3: 1 below the text, 3 above it.
+    pub fn underline(&self) -> bool { matches!((self.attr >> 2) & 3, 1 | 3) }
+    /// Bits 18-20 with a line shape (bits 26-29, 0 to 12). Hangul also writes 1 there with shape 15 for text without a
+    /// strikethrough, and files of version 5.0.2.4 write 1 for it with shape 0.
+    pub fn strike(&self, version: [u8; 4]) -> bool {
+        let kind = (self.attr >> 18) & 7;
+        kind != 0 && (self.attr >> 26) & 15 <= 12 && !(kind == 1 && version == [5, 0, 2, 4])
+    }
+    pub fn superscript(&self) -> bool { self.attr & (1 << 15) != 0 }
+    pub fn subscript(&self) -> bool { self.attr & (1 << 16) != 0 }
 }
 
 pub fn parse_char_shape(p: &[u8]) -> Option<CharShapeView> {
     if p.len() < 56 { return None; }
     let mut face_ids = [0u16; 7];
     for (k, f) in face_ids.iter_mut().enumerate() { *f = u16::from_le_bytes([p[2 * k], p[2 * k + 1]]); }
+    let ratios = p[14..21].try_into().ok()?;
+    let spacings = std::array::from_fn(|k| p[21 + k] as i8);
     let mut relative_sizes = [0u8; 7];
     relative_sizes.copy_from_slice(&p[28..35]);
-    Some(CharShapeView { face_ids, relative_sizes, base_size: i32::from_le_bytes(p[42..46].try_into().ok()?), attr: u32::from_le_bytes(p[46..50].try_into().ok()?), text_color: u32::from_le_bytes(p[52..56].try_into().ok()?) })
+    Some(CharShapeView { face_ids, ratios, spacings, relative_sizes, char_offsets: std::array::from_fn(|k| p[35 + k] as i8), base_size: i32::from_le_bytes(p[42..46].try_into().ok()?), attr: u32::from_le_bytes(p[46..50].try_into().ok()?), text_color: u32::from_le_bytes(p[52..56].try_into().ok()?) })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParaShapeView { pub attr1: u32, pub margin_left: i32, pub margin_right: i32, pub indent: i32, pub spacing_before: i32, pub spacing_after: i32, pub line_spacing_old: i32, pub attr3: Option<u32>, pub line_spacing: Option<u32> }
+pub struct ParaShapeView { pub attr1: u32, pub margin_left: i32, pub margin_right: i32, pub indent: i32, pub spacing_before: i32, pub spacing_after: i32, pub line_spacing_old: i32, pub numbering: u16, pub level_tail: u32, pub attr3: Option<u32>, pub line_spacing: Option<u32> }
 impl ParaShapeView {
     /// 0 justify, 1 left, 2 right, 3 center, 4 distribute, 5 split.
     pub fn alignment(&self) -> u32 { (self.attr1 >> 2) & 0x7 }
+    /// 0 none, 1 outline, 2 number, 3 bullet.
+    pub fn heading(&self) -> u32 { (self.attr1 >> 23) & 0x3 }
+    /// Heading level from 0; the levels past 6 are only in the record's tail.
+    pub fn level(&self) -> u8 { (((self.attr1 >> 25) & 0x7) as u8).max(self.level_tail.min(9) as u8) }
     /// 0 percent, 1 fixed, 2 space only, 3 minimum (5.0.2.5+ attr3, else attr1 bits 0..1).
     pub fn line_spacing_type(&self) -> u32 { self.attr3.map(|a| a & 0x1F).unwrap_or(self.attr1 & 0x3) }
     pub fn line_spacing_value(&self) -> i64 { self.line_spacing.map(i64::from).unwrap_or(i64::from(self.line_spacing_old)) }
@@ -341,6 +365,8 @@ pub fn parse_para_shape(p: &[u8]) -> Option<ParaShapeView> {
     Some(ParaShapeView {
         attr1: u32::from_le_bytes(p[0..4].try_into().ok()?),
         margin_left: i32_at(4), margin_right: i32_at(8), indent: i32_at(12), spacing_before: i32_at(16), spacing_after: i32_at(20), line_spacing_old: i32_at(24),
+        numbering: p.get(30..32).map(|b| u16::from_le_bytes(b.try_into().unwrap())).unwrap_or(0),
+        level_tail: p.get(54..58).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0),
         attr3: p.get(46..50).map(|b| u32::from_le_bytes(b.try_into().unwrap())),
         line_spacing: p.get(50..54).map(|b| u32::from_le_bytes(b.try_into().unwrap())),
     })
@@ -415,7 +441,7 @@ impl BinDataEntry {
     pub fn stream_path(&self) -> String { format!("/BinData/BIN{:04X}.{}", self.storage_id, self.extension) }
 }
 
-fn utf16_at(p: &[u8], at: usize) -> Option<String> {
+pub(crate) fn utf16_at(p: &[u8], at: usize) -> Option<String> {
     let n = u16::from_le_bytes([*p.get(at)?, *p.get(at + 1)?]) as usize;
     let units: Vec<u16> = p.get(at + 2..at + 2 + 2 * n)?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     Some(String::from_utf16_lossy(&units))
@@ -483,6 +509,14 @@ impl Hwp5 {
     pub fn section_paths(&self) -> Vec<String> {
         let mut v: Vec<String> = self.records.keys().filter(|k| k.starts_with("/BodyText/Section")).cloned().collect();
         v.sort_by_key(|k| k.trim_start_matches("/BodyText/Section").parse::<u32>().unwrap_or(u32::MAX));
+        // Hangul's paragraph positions include review ranges, even across a deleted
+        // paragraph break. The flattened BodyText can have fewer paragraphs.
+        if self.header.flags & FILE_FLAG_TRACK_CHANGES != 0 {
+            for path in &mut v {
+                let view = path.replacen("/BodyText/", "/ViewText/", 1);
+                if self.records.contains_key(&view) { *path = view; }
+            }
+        }
         v
     }
 
@@ -539,6 +573,11 @@ impl Hwp5 {
         let entries = self.bin_data_entries();
         let entry = position.checked_sub(1).and_then(|i| entries.get(usize::from(i))).ok_or_else(|| format!("BinData position {position} does not exist ({} records)", entries.len()))?;
         let entry = entry.as_ref().ok_or_else(|| format!("BinData {position} is a link or malformed record"))?;
+        self.embedded_payload(usize::from(position), entry)
+    }
+
+    /// Callers walking the BIN_DATA list already have the entry. Avoid reparsing the list per image.
+    pub(crate) fn embedded_payload(&self, position: usize, entry: &BinDataEntry) -> Result<Vec<u8>, String> {
         if entry.kind() != 1 { return Err(format!("BinData {position} has type {} (embedding expected)", entry.kind())); }
         let path = entry.stream_path();
         let stream = self.streams.get(&path).ok_or_else(|| format!("stream {path} of BinData {position} is missing"))?;

@@ -13,6 +13,17 @@ impl DesktopApp {
             }
         }
         for reply in replies {
+            self.page_note_drafts.retain(|_, note| {
+                if note.ticket != Some(reply.ticket) { return true; }
+                if reply.result.is_ok() { return false; }
+                note.ticket = None;
+                self.save_after_notes = None;
+                true
+            });
+            if self.office_dialog_ticket == Some(reply.ticket) {
+                self.office_dialog_ticket = None;
+                if reply.result.is_ok() { self.dismiss_office_dialog(ctx); }
+            }
             self.live.completed(reply.ticket, &reply.result);
             self.note_host_reply(reply.ticket, reply.result.as_ref().err());
             if reply.result.is_err() {
@@ -431,7 +442,7 @@ impl DesktopApp {
                         PendingAction::PdfEvidenceImport => figure_tools::pdf_read_failure_message(&error),
                         _ => user_error(&error),
                     };
-                    if matches!(action, PendingAction::LinkApply | PendingAction::Apply | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. })
+                    if matches!(action, PendingAction::LinkApply | PendingAction::Apply | PendingAction::ApplyWithCaret { .. } | PendingAction::ApplySlideTable { .. } | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. })
                         && self.select_after_commit_ticket.is_none_or(|ticket| ticket == reply.ticket)
                     {
                         self.select_after_commit = None;
@@ -482,7 +493,7 @@ impl DesktopApp {
                     super::web_preview::discard_pending_play_files(&action);
                     // A reserved node refuses the edit: the callout names the node, and the status line stays clear.
                     let on_node = error.code == ErrorCode::TargetBusy;
-                    if matches!(action, PendingAction::Apply | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
+                    if matches!(action, PendingAction::Apply | PendingAction::ApplyWithCaret { .. } | PendingAction::ApplySlideTable { .. } | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
                         let kind = self.active.as_ref().map_or(ArtifactKind::Canvas, |item| item.kind);
                         let (line, fixes) = selection::refusal_for(&error, &friendly, kind, self.artifact.as_ref());
                         self.refusal_fixes = if on_node { Vec::new() } else { fixes };
@@ -506,7 +517,7 @@ impl DesktopApp {
                     if self.state_moved_on(&error, user_action) {
                         continue;
                     }
-                    if on_node && matches!(action, PendingAction::Apply | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
+                    if on_node && matches!(action, PendingAction::Apply | PendingAction::ApplyWithCaret { .. } | PendingAction::ApplySlideTable { .. } | PendingAction::WorkbookReplace { .. } | PendingAction::FigureProfile { .. } | PendingAction::TokenChange { .. } | PendingAction::ApplyWithSelectionIfUnchanged { .. }) {
                         continue;
                     }
                     if matches!(action, PendingAction::StopForEdit) {

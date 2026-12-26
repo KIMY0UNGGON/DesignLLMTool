@@ -195,8 +195,12 @@ fn usable_korean(text: &str) -> bool {
     korean && !code
 }
 
-fn warning_text(diagnostic: &designllm_contracts::Diagnostic, kind: designllm_contracts::ArtifactKind, artifact: Option<&designllm_contracts::Artifact>) -> String {
+pub(super) fn warning_text(diagnostic: &designllm_contracts::Diagnostic, kind: designllm_contracts::ArtifactKind, artifact: Option<&designllm_contracts::Artifact>) -> String {
+    static RULES: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    let rules = RULES.get_or_init(|| serde_json::from_str(include_str!("../../../../design/tokens.json")).expect("design tokens"));
     lint_message(diagnostic, kind, artifact)
+        .or_else(|| rules["text"]["lint-rules"][lint_rule(&diagnostic.code)]["message"].as_str()
+            .filter(|s| !s.contains('{')).map(str::to_owned))
         .or_else(|| lint_label(&diagnostic.code).map(str::to_owned))
         .or_else(|| usable_korean(&diagnostic.message).then(|| diagnostic.message.clone()))
         .unwrap_or_else(|| String::from("이 편집은 적용되지 않았습니다"))
@@ -211,6 +215,17 @@ fn page_of(body: &ArtifactBody, id: &str) -> Option<u32> {
         _ => None,
     }
 }
+
+pub(super) const ALIGN_KEYS: &[(&str, &str, &str, &str)] = &[
+    ("align-left", "왼쪽", "left", "Alt+A"),
+    ("align-h-center", "가운데", "h-center", "Alt+H"),
+    ("align-right", "오른쪽", "right", "Alt+D"),
+    ("align-top", "위쪽", "top", "Alt+W"),
+    ("align-v-center", "중간", "v-center", "Alt+V"),
+    ("align-bottom", "아래쪽", "bottom", "Alt+S"),
+];
+
+pub(super) const DISTRIBUTE_KEYS: &[(&str, &str, &str, &str)] = &[("distribute-h", "가로 분배", "h", "Alt+Shift+H"), ("distribute-v", "세로 분배", "v", "Alt+Shift+V")];
 
 impl DesktopApp {
     /// Draws the selection outline, its handles, the toolbar and the refusal explanation.
@@ -413,7 +428,7 @@ impl DesktopApp {
             "CONTRAST" => 4,
             _ => 5,
         };
-        warnings.sort_by_key(|diagnostic| rank(&diagnostic.code));
+        warnings.sort_by_key(|diagnostic| (super::lint::severity(diagnostic), rank(&diagnostic.code)));
         let expanded_id = egui::Id::new(("lint-warnings-expanded", node_id.to_owned()));
         let expanded = ctx.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
         let shown = if expanded { warnings.len() } else { warnings.len().min(3) };
@@ -460,11 +475,12 @@ impl DesktopApp {
                     .show(ui, |ui| {
                         ui.set_max_width(280.0 - 20.0);
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 8.0);
-                        for (line, fixes) in &lines {
+                        for ((line, fixes), diagnostic) in lines.iter().zip(&warnings) {
+                            let (severity, color) = super::lint::appearance(diagnostic, palette);
                             ui.horizontal(|ui| {
                                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                icons::paint(ui, icon_rect, "state-warn", palette.warn);
-                                ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(&line)).font(theme::display_font(false, 12.0)).color(palette.ink)).wrap());
+                                icons::paint(ui, icon_rect, "state-warn", color);
+                                ui.add(egui::Label::new(egui::RichText::new(format!("{severity} · {}", crate::i18n::tr(line))).font(theme::display_font(false, 12.0)).color(palette.ink)).wrap());
                             });
                             if !fixes.is_empty() {
                                 ui.horizontal(|ui| {
@@ -617,6 +633,8 @@ impl DesktopApp {
                                 ui.painter().text(Pos2::new(button.left() + 10.0, button.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font.clone(), palette.ink);
                                 icons::paint(ui, Rect::from_min_size(Pos2::new(button.right() - 20.0, button.center().y - 8.0), Vec2::splat(16.0)), "chev-down", palette.ink_3);
                                 let response = response.on_hover_text(crate::i18n::tr("차트 종류"));
+                                widgets::button_info(&response, &format!("{} {}", crate::i18n::tr("차트 종류"), crate::i18n::tr(label)));
+                                widgets::focus_ring(ui, &response, palette);
                                 menu(&response, |ui| {
                                     for (value, name) in [("line", "선"), ("bar", "막대"), ("scatter", "점")] {
                                         let chosen = name == label;
@@ -631,17 +649,17 @@ impl DesktopApp {
                                 // The data sheet under the board (§8): on while it is shown.
                                 if sheet_toggle {
                                     let shown = !self.view_ref().sheet_hidden;
-                                    if tool_button(ui, palette, Some("data-sheet"), shown, "데이터 시트").clicked() {
+                                    if tool_button(ui, palette, Some("data-sheet"), Some(shown), "데이터 시트").clicked() {
                                         self.invoke_ui("figure.toggle_sheet", json!({}));
                                     }
                                 }
                                 let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0 + 2.0 * theme::SEPARATOR_MARGIN_X, 32.0), Sense::hover());
                                 ui.painter().rect_filled(Rect::from_center_size(sep.center(), Vec2::new(1.0, theme::SEPARATOR_HEIGHT)), CornerRadius::ZERO, palette.line);
                             }
-                            if tool_button(ui, palette, Some("ai-agent"), false, Action::Ai.hint()).clicked() {
+                            if tool_button(ui, palette, Some("ai-agent"), None, Action::Ai.hint()).clicked() {
                                 self.invoke_ui("nav.ai", json!({}));
                             }
-                            let more = tool_button(ui, palette, Some("more"), false, Action::More.hint());
+                            let more = tool_button(ui, palette, Some("more"), None, Action::More.hint());
                             menu(&more, |ui| {
                                 for (command, args) in [("figure.arrange_panels", json!({})), ("figure.remove_panel", json!({ "panel_id": panel.id }))] {
                                     if !commands::available(command) {
@@ -730,7 +748,7 @@ impl DesktopApp {
                 ui.painter().rect_filled(Rect::from_center_size(rect.center(), Vec2::new(1.0, theme::SEPARATOR_HEIGHT)), CornerRadius::ZERO, palette.line);
             }
             Tool::Fill(colour) => {
-                let response = tool_button(ui, palette, None, false, "채우기");
+                let response = tool_button(ui, palette, None, None, "채우기");
                 let sample = Rect::from_center_size(response.rect.center(), Vec2::splat(18.0));
                 ui.painter().rect_filled(sample, CornerRadius::same(5), *colour);
                 ui.painter().rect_stroke(sample, CornerRadius::same(theme::RADIUS_MINI), Stroke::new(1.0, palette.swatch_ring), StrokeKind::Inside);
@@ -753,6 +771,8 @@ impl DesktopApp {
                 ui.painter().text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink);
                 icons::paint(ui, Rect::from_min_size(Pos2::new(rect.right() - 20.0, rect.center().y - 8.0), Vec2::splat(16.0)), "chev-down", palette.ink_3);
                 let response = response.on_hover_text(crate::i18n::tr("글자 크기"));
+                widgets::button_info(&response, &format!("{} {label}", crate::i18n::tr("글자 크기")));
+                widgets::focus_ring(ui, &response, palette);
                 popup(&response, |ui| {
                     let size = node.style.font_size as f64 / designllm_contracts::EMU_PER_PT as f64;
                     if let Some(new) = super::properties::row(ui, palette, Some("크기"), |ui| {
@@ -764,11 +784,11 @@ impl DesktopApp {
                 });
             }
             Tool::Icon { icon, action, active } => {
-                let response = tool_button(ui, palette, Some(icon), *active, action.hint());
+                let response = tool_button(ui, palette, Some(icon), matches!(action, Action::Bold | Action::Italic | Action::Strike).then_some(*active), action.hint());
                 self.toolbar_action(palette, *action, &response, node);
             }
             Tool::Split { icon, action } => {
-                let main = tool_button(ui, palette, Some(icon), false, action.hint());
+                let main = tool_button(ui, palette, Some(icon), None, action.hint());
                 let (chev, chev_response) = {
                     let saved = ui.spacing().item_spacing.x;
                     ui.spacing_mut().item_spacing.x = 0.0;
@@ -781,20 +801,15 @@ impl DesktopApp {
                     ui.painter().rect_filled(chev, CornerRadius::same(5), palette.surface_2);
                 }
                 icons::paint(ui, Rect::from_center_size(chev.center(), Vec2::splat(16.0)), "chev-down", palette.ink_3);
+                widgets::button_info(&chev_response, &format!("{} {}", crate::i18n::tr(action.hint()), crate::i18n::tr("메뉴")));
+                widgets::focus_ring(ui, &chev_response, palette);
                 match action {
                     Action::Align => {
                         if main.clicked() {
                             self.invoke_ui("props.align", json!({ "edge": "left" }));
                         }
                         menu(&chev_response, |ui| {
-                            for (icon, label, edge, keys) in [
-                                ("align-left", "왼쪽", "left", "Alt+A"),
-                                ("align-h-center", "가운데", "h-center", "Alt+H"),
-                                ("align-right", "오른쪽", "right", "Alt+D"),
-                                ("align-top", "위쪽", "top", "Alt+W"),
-                                ("align-v-center", "중간", "v-center", "Alt+V"),
-                                ("align-bottom", "아래쪽", "bottom", "Alt+S"),
-                            ] {
+                            for (icon, label, edge, keys) in ALIGN_KEYS.iter().copied() {
                                 if widgets::menu_item(ui, palette, Some(icon), label, keys, false).clicked() {
                                     self.invoke_ui("props.align", json!({ "edge": edge }));
                                     ui.close();
@@ -807,7 +822,7 @@ impl DesktopApp {
                             self.invoke_ui("props.distribute", json!({ "axis": "v" }));
                         }
                         menu(&chev_response, |ui| {
-                            for (icon, label, axis, keys) in [("distribute-h", "가로 분배", "h", "Alt+Shift+H"), ("distribute-v", "세로 분배", "v", "Alt+Shift+V")] {
+                            for (icon, label, axis, keys) in DISTRIBUTE_KEYS.iter().copied() {
                                 if widgets::menu_item(ui, palette, Some(icon), label, keys, false).clicked() {
                                     self.invoke_ui("props.distribute", json!({ "axis": axis }));
                                     ui.close();
@@ -1063,17 +1078,19 @@ fn toolbar_size(ui: &Ui, tools: &[Tool]) -> Vec2 {
 
 /// A 32 px toolbar button (mockup `.ib`): a 24 px icon in `ink-2`, `surface-2` on hover, `accent` on `accent-soft`
 /// when on. The hover text is its name and shortcut.
-fn tool_button(ui: &mut Ui, palette: &theme::Palette, icon: Option<&str>, active: bool, hint: &str) -> egui::Response {
+fn tool_button(ui: &mut Ui, palette: &theme::Palette, icon: Option<&str>, active: Option<bool>, hint: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(theme::ICON_BUTTON), Sense::click());
     let corner = CornerRadius::same(theme::RADIUS_CONTROL);
-    if active {
+    if active == Some(true) {
         ui.painter().rect_filled(rect, corner, palette.accent_soft);
     } else if response.hovered() {
         ui.painter().rect_filled(rect, corner, palette.surface_2);
     }
     if let Some(icon) = icon {
-        icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(theme::ICON_IN_BUTTON)), icon, if active { palette.accent } else { palette.ink_2 });
+        icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(theme::ICON_IN_BUTTON)), icon, if active == Some(true) { palette.accent } else { palette.ink_2 });
     }
+    widgets::control_info(&response, &crate::i18n::tr(hint), egui::accesskit::Role::Button, active);
+    widgets::focus_ring(ui, &response, palette);
     response.on_hover_text(crate::i18n::tr(&hint))
 }
 
@@ -1244,6 +1261,8 @@ fn callout_button_ring(ui: &mut Ui, palette: &theme::Palette, icon: &str, label:
     ui.painter().rect(rect, CornerRadius::same(theme::RADIUS_CONTROL), fill, Stroke::new(1.0, ring), StrokeKind::Outside);
     icons::paint(ui, Rect::from_min_size(rect.min + Vec2::new(8.0, 6.0), Vec2::splat(16.0)), icon, palette.ink_2);
     ui.painter().text(rect.min + Vec2::new(30.0, 14.0), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink);
+    widgets::button_info(&response, &crate::i18n::tr(label));
+    widgets::focus_ring(ui, &response, palette);
     response
 }
 

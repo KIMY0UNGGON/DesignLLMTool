@@ -1,6 +1,7 @@
 pub mod dates;
 pub mod format;
 pub mod lexer;
+mod numbers;
 pub mod parser;
 
 #[cfg(test)]
@@ -67,8 +68,6 @@ mod test;
 //  | $     1234 |
 // We can't do this easily in IronCalc
 //
-// 3.- You can use ?/? to format fractions in Excel (this is probably not too hard)
-
 // TOKENs
 // ======
 //

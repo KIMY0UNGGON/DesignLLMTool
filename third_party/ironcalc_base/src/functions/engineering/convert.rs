@@ -24,6 +24,15 @@ fn convert_temperature(
     from_temperature: Temperature,
     to_temperature: Temperature,
 ) -> f64 {
+    if matches!(to_temperature, Temperature::Celsius) {
+        return match from_temperature {
+            Temperature::Kelvin => value - 273.15,
+            Temperature::Celsius => value,
+            Temperature::Rankine => (value - 491.67) * 5.0 / 9.0,
+            Temperature::Reaumur => value * 5.0 / 4.0,
+            Temperature::Fahrenheit => (value - 32.0) * 5.0 / 9.0,
+        };
+    }
     let from_t_kelvin = match from_temperature {
         Temperature::Kelvin => value,
         Temperature::Celsius => value + 273.15,
@@ -34,7 +43,7 @@ fn convert_temperature(
 
     match to_temperature {
         Temperature::Kelvin => from_t_kelvin,
-        Temperature::Celsius => from_t_kelvin - 273.5,
+        Temperature::Celsius => from_t_kelvin - 273.15,
         Temperature::Rankine => 9.0 * from_t_kelvin / 5.0,
         Temperature::Reaumur => 4.0 * (from_t_kelvin - 273.15) / 5.0,
         Temperature::Fahrenheit => 9.0 * from_t_kelvin / 5.0 - 459.67,
@@ -42,20 +51,32 @@ fn convert_temperature(
 }
 
 impl<'a> Model<'a> {
+    fn convert_unit(&mut self, node: &Node, cell: CellReferenceIndex) -> Result<String, CalcResult> {
+        let result = self.evaluate_node_in_context(node, cell);
+        let result = match result {
+            CalcResult::Range { .. } => self.implicit_intersection_to_value(result, cell),
+            other => other,
+        };
+        if matches!(result, CalcResult::Boolean(_)) {
+            return Err(CalcResult::new_error(Error::VALUE, cell, "Expected unit".to_string()));
+        }
+        self.cast_to_string(result, cell)
+    }
+
     // CONVERT(number, from_unit, to_unit)
     pub(crate) fn fn_convert(&mut self, args: &[Node], cell: CellReferenceIndex) -> CalcResult {
         if args.len() != 3 {
             return CalcResult::new_args_number_error(cell);
         }
-        let value = match self.get_number(&args[0], cell) {
+        let value = match self.get_number_no_bools(&args[0], cell) {
             Ok(f) => f,
             Err(s) => return s,
         };
-        let from_unit = match self.get_string(&args[1], cell) {
+        let from_unit = match self.convert_unit(&args[1], cell) {
             Ok(s) => s,
             Err(error) => return error,
         };
-        let to_unit = match self.get_string(&args[2], cell) {
+        let to_unit = match self.convert_unit(&args[2], cell) {
             Ok(s) => s,
             Err(error) => return error,
         };

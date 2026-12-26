@@ -897,13 +897,7 @@ impl<'a> Model<'a> {
                             self.lambdas.insert(lambda_id, (param_names, body));
                             CalcResult::Lambda(lambda_id)
                         }
-                        _ => {
-                            return CalcResult::new_error(
-                                Error::NAME,
-                                cell,
-                                format!("Invalid function: {name}"),
-                            )
-                        }
+                        _ => return self.offline_function(name, args, cell),
                     }
                 };
                 self.call_lambda(lambda_result, args, cell)
@@ -1037,13 +1031,9 @@ impl<'a> Model<'a> {
         row: i32,
         column: i32,
     ) -> Option<ArrayNode> {
-        let width = array[0].len() as i32;
-        let height = array.len() as i32;
-        if row < 1 || row > height || column < 1 || column > width {
-            return None;
-        }
-        let value = &array[(row - 1) as usize][(column - 1) as usize];
-        Some(value.clone())
+        let r = if array.len() == 1 { 0 } else { row - 1 };
+        let c = if array[0].len() == 1 { 0 } else { column - 1 };
+        array.get(r as usize)?.get(c as usize).cloned()
     }
 
     /// Sets `result` in the formula cell at `cell_reference`, which `cell`
@@ -1077,9 +1067,6 @@ impl<'a> Model<'a> {
                     ),
                 );
             }
-            let array_width = array[0].len() as i32;
-            let array_height = array.len() as i32;
-
             match original_range {
                 Some((true, old_area)) => {
                     return match self.spill_dynamic_array(
@@ -1120,7 +1107,7 @@ impl<'a> Model<'a> {
                             } else {
                                 let sv = match value {
                                     Some(node) => array_node_to_spill_value(node),
-                                    None => SpillValue::Error(Error::VALUE),
+                                    None => SpillValue::Error(Error::NA),
                                 };
                                 let existing_style =
                                     self.workbook.worksheets[sheet as usize].get_style(r, c);
@@ -1139,51 +1126,12 @@ impl<'a> Model<'a> {
                     return Ok(());
                 }
                 None => {
-                    // Scalar formula produced an array at runtime. We only coerce safely
-                    // when the array is 1x1 (the result is genuinely a single value just
-                    // wrapped in an array). For larger arrays, Excel would apply implicit
-                    // intersection (legacy) or, for formulas identified as dynamic/array
-                    // at parse time, auto-spill. In this `original_range == None` path we
-                    // do not have that array/dynamic context, so neither behavior is
-                    // available here; picking [0][0] could silently produce wrong results.
-                    // Emit #VALUE! instead so the divergence is visible.
-                    let coerced = if array_width == 1 && array_height == 1 {
-                        match self.get_value_from_array(array, 1, 1) {
-                            Some(node) => array_node_to_formula_value(node),
-                            None => FormulaValue::new_error(
-                                Error::VALUE,
-                                "".to_string(),
-                                "Unexpected array result".to_string(),
-                            ),
-                        }
-                    } else {
-                        // Currently unreachable from normal user formulas: static
-                        // analysis wraps array-returning subexpressions in scalar
-                        // contexts in implicit intersection (`@`), which collapses
-                        // them to a single value before they reach the cell. If we
-                        // ever get here, static analysis or implicit-intersection
-                        // insertion has regressed.
-                        debug_assert!(
-                            false,
-                            "Larger-than-1x1 array reached scalar-context cell \
-                             (sheet={sheet}, row={row}, column={column}, \
-                             {array_width}x{array_height}); implicit intersection \
-                             was expected to collapse it.",
-                        );
-                        FormulaValue::new_error(
-                            Error::VALUE,
-                            "".to_string(),
-                            "Array result in scalar context".to_string(),
-                        )
-                    };
-                    *self.workbook.worksheets[sheet as usize]
-                        .cell_mut(row, column)
-                        .ok_or("expected a cell")? = Cell::CellFormula {
-                        f: formula,
-                        s,
-                        v: coerced,
-                    };
-                    return Ok(());
+                    // A name can produce an array at runtime. Apply the same coercion as @.
+                    return self.set_cells_with_result(
+                        cell_reference,
+                        cell,
+                        &top_left_of_array(array, cell_reference),
+                    );
                 }
             }
         }
@@ -3124,10 +3072,9 @@ impl<'a> Model<'a> {
         match self.workbook.worksheet(sheet_index)?.cell(row, column) {
             Some(cell) => {
                 let format = self.get_style_for_cell(sheet_index, row, column)?.num_fmt;
-                let formatted_value =
-                    cell.formatted_value(&self.workbook.shared_strings, self.language, |value| {
-                        format_number_with_date_offset(value, &format, self.locale, self.evaluation.date_offset).text
-                    });
+                let formatted_value = cell.formatted_value(&self.workbook.shared_strings, self.language, &format, |value| {
+                    format_number_with_date_offset(value, &format, self.locale, self.evaluation.date_offset).text
+                });
                 Ok(formatted_value)
             }
             None => Ok("".to_string()),

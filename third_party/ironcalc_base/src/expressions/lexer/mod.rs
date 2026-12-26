@@ -800,6 +800,14 @@ impl<'a> Lexer<'a> {
     /// The sheet is checked by the parser.
     fn consume_sheet_qualified(&mut self, sheet: String) -> TokenType {
         let after_bang = self.position;
+        // `Sheet!#REF!` is what Excel writes for a reference whose target was deleted. It is the error itself.
+        if self.peek_char() == Some('#') {
+            self.position += 1;
+            if let TokenType::Error(kind) = self.consume_error() {
+                return TokenType::Error(kind);
+            }
+            self.position = after_bang;
+        }
         let name = self.consume_identifier();
         let next = self.peek_char();
         // `R` and `C` are not names, and neither are `RC`, `R5C` or `R1C`: in R1C1 text they are references.

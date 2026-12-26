@@ -66,6 +66,7 @@ struct LayerRow {
     icon: &'static str,
     node_id: Option<String>,
     page_index: Option<u32>,
+    page_id: Option<String>,
     section_id: Option<String>,
     section_indent: bool,
     /// The page a node belongs to; page_index remains set only on page rows for drag grouping.
@@ -136,6 +137,7 @@ fn push_nodes(rows: &mut Vec<LayerRow>, nodes: &[Node], depth: usize, owner_page
             icon: node_icon(node),
             node_id: Some(node.id.clone()),
             page_index: None,
+            page_id: None,
             section_id: None,
             section_indent: false,
             owner_page: Some(owner_page),
@@ -671,6 +673,11 @@ impl DesktopApp {
             .collect()
     }
 
+    pub(super) fn close_layer_find(&mut self) {
+        self.layer_find_open = false;
+        self.layer_find_query.clear();
+    }
+
     /// The layers tree of the open document.
     pub(super) fn draw_layers(&mut self, ui: &mut Ui, palette: &theme::Palette) {
         if self.layer_find_open {
@@ -683,9 +690,12 @@ impl DesktopApp {
             let show_find_navigation = self.active.as_ref().is_some_and(|active| {
                 matches!(active.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp | ArtifactKind::Canvas)
             });
+            // The search of a Word, HWP or HWPX document goes through its text.
+            let hint = if self.active.as_ref().is_some_and(|active| super::story::story_kind(active.kind)) { "찾을 내용" } else { "레이어 찾기" };
             ui.horizontal(|ui| {
                 let reserved = if show_find_navigation { 108.0 } else { 36.0 };
-                let response = widgets::text_field(ui, palette, &mut query, "레이어 찾기", (ui.available_width() - reserved).max(0.0));
+                let response = widgets::text_field(ui, palette, &mut query, hint, (ui.available_width() - reserved).max(0.0));
+                ui.data_mut(|d| d.insert_temp("layer-find-field".into(), response.id));
                 if focus {
                     response.request_focus();
                 }
@@ -701,8 +711,7 @@ impl DesktopApp {
                 self.layer_find_query = query;
             }
             if close {
-                self.layer_find_open = false;
-                self.layer_find_query.clear();
+                self.close_layer_find();
             }
             if !close && previous {
                 self.invoke_ui("layer.find.previous", json!({}));
@@ -765,7 +774,8 @@ impl DesktopApp {
             // Open by default: the current page and every row on the way to the selection (and the selection itself).
             // A figure's panels are all open (figure-board): it has few elements.
             let open_default = mark.ancestor || mark.selected || row.page_index == Some(page_index) || (figure && row.depth == 0);
-            let open = row.has_children && (searching || overrides.get(&key).copied().unwrap_or(open_default));
+            let reveal_name = self.layer_rename.is_some() && mark.ancestor;
+            let open = row.has_children && (searching || reveal_name || overrides.get(&key).copied().unwrap_or(open_default));
             if row.has_children && !open {
                 hidden_below = Some(row.depth);
             }
@@ -796,11 +806,14 @@ impl DesktopApp {
             } else if response.hovered() {
                 ui.painter().rect_filled(rect, corner, palette.surface_2);
             }
+            widgets::control_info(&response, &row.label, egui::accesskit::Role::TreeItem, Some(is_selected));
+            widgets::focus_ring(ui, &response, palette);
             let mut x = rect.left() + 2.0 + (row.depth + usize::from(row.section_indent)) as f32 * 16.0;
             let twisty = Rect::from_min_size(Pos2::new(x, rect.center().y - 8.0), Vec2::splat(16.0));
             if row.has_children {
                 icons::paint(ui, twisty, if open { "chev-down" } else { "chev-right" }, if is_selected { palette.accent } else { palette.ink_3 });
                 let toggle = ui.interact(twisty.expand(4.0), ui.id().with(("twisty", key.as_str())), Sense::click());
+                widgets::control_info(&toggle, &row.label, egui::accesskit::Role::Button, Some(open));
                 if toggle.clicked() {
                     overrides.insert(key.clone(), !open);
                 }
@@ -816,9 +829,9 @@ impl DesktopApp {
             let agent_here = row.node_id.as_ref().is_some_and(|id| reserved.contains(id)) || (row.page_index.is_some() && !open && mark.holds_reserved(&rows, position, &reserved));
             // tokens `lint-warning.layer-row`: `state-warn` 16 warn at the row end (4 left of the agent dot); a closed
             // row shows it when a node inside it has a warning.
-            let warn_here = row.node_id.as_ref().is_some_and(|id| warned.contains(id)) || (row.has_children && !open && mark.holds_reserved(&rows, position, &warned));
+            let warn_here = row.node_id.as_ref().or(row.page_id.as_ref()).is_some_and(|id| warned.contains(id)) || (row.has_children && !open && mark.holds_reserved(&rows, position, &warned));
             let state_slots = if layer_state_supported { row.hidden as usize + row.locked as usize } else { 0 };
-            let state_space = state_slots as f32 * 20.0;
+            let state_space = state_slots as f32 * 28.0;
             let room = rect.right() - 8.0 - x - if agent_here { 12.0 } else { 0.0 } - if warn_here { 20.0 } else { 0.0 } - state_space;
             let label = widgets::truncate_to_width(ui, &row.label, room, color);
             if !renaming {
@@ -829,7 +842,17 @@ impl DesktopApp {
             }
             if warn_here {
                 let right = rect.right() - 8.0 - if agent_here { 6.0 + 4.0 } else { 0.0 };
-                icons::paint(ui, Rect::from_min_size(Pos2::new(right - 16.0, rect.center().y - 8.0), Vec2::splat(16.0)), "state-warn", palette.warn);
+                let marker = Rect::from_min_size(Pos2::new(right - 16.0, rect.center().y - 8.0), Vec2::splat(16.0));
+                let issue = self.lint_warnings.iter().find(|d| d.node_id.as_ref() == row.page_id.as_ref().or(row.node_id.as_ref()));
+                let color = issue.map_or(palette.warn, |d| super::lint::appearance(d, palette).1);
+                icons::paint(ui, marker, "state-warn", color);
+                if let (Some(index), Some(d), Some(active)) = (row.page_index, issue, self.active.as_ref()) {
+                    let message = super::selection::warning_text(d, active.kind, self.artifact.as_ref());
+                    let button = ui.interact(marker.expand(5.0).intersect(rect), ui.id().with(("page-issue", index)), Sense::click())
+                        .on_hover_text(crate::i18n::tr(&message));
+                        widgets::button_info(&button, &crate::i18n::tr(&message));
+                    if button.clicked() { self.invoke_ui("nav.page", json!({"page_index":index})); }
+                }
             }
             let mut state_action_clicked = false;
             let mut state_right = rect.right() - 8.0 - if agent_here { 12.0 } else { 0.0 } - if warn_here { 20.0 } else { 0.0 };
@@ -838,9 +861,14 @@ impl DesktopApp {
                 let state_rect = Rect::from_min_size(Pos2::new(state_right, rect.center().y - 8.0), Vec2::splat(16.0));
                 let sense = if row.locked { Sense::hover() } else { Sense::click() };
                 let state = ui
-                    .interact(state_rect, ui.id().with(("layer-hidden", key.as_str())), sense)
+                    .interact(state_rect.expand(6.0).intersect(rect), ui.id().with(("layer-hidden", key.as_str())), sense)
                     .on_hover_text(crate::i18n::tr(&if row.locked { "숨김" } else { "표시" }));
                 icons::paint(ui, state_rect, "eye-off", palette.ink_2);
+                if row.locked {
+                    state.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, crate::i18n::tr("숨김")));
+                } else {
+                    widgets::button_info(&state, &format!("{} {}", crate::i18n::tr("표시"), row.label));
+                }
                 if state.clicked() {
                     if let Some(id) = &row.node_id {
                         state_action_clicked = true;
@@ -848,16 +876,17 @@ impl DesktopApp {
                         self.invoke_ui("edit.show", json!({}));
                     }
                 }
-                state_right -= 4.0;
+                state_right -= 12.0;
             }
             if layer_state_supported && row.locked {
                 state_right -= 16.0;
                 let state_rect = Rect::from_min_size(Pos2::new(state_right, rect.center().y - 8.0), Vec2::splat(16.0));
                 let state = ui
-                    .interact(state_rect, ui.id().with(("layer-locked", key.as_str())), Sense::click())
+                    .interact(state_rect.expand(6.0).intersect(rect), ui.id().with(("layer-locked", key.as_str())), Sense::click())
                     .on_hover_text(crate::i18n::tr("잠금 해제"));
                 // Locked, and on hover the action the click takes (unlock).
                 icons::paint(ui, state_rect, if state.hovered() { "unlock" } else { "lock" }, palette.ink_2);
+                widgets::button_info(&state, &format!("{} {}", crate::i18n::tr("잠금 해제"), row.label));
                 if state.clicked() {
                     if let Some(id) = &row.node_id {
                         state_action_clicked = true;
@@ -1018,6 +1047,8 @@ impl DesktopApp {
             let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 2.0 + 16.0 + 4.0, rect.center().y - 8.0), Vec2::splat(16.0));
             icons::paint(ui, icon_rect, icon, palette.ink_2);
             ui.painter().text(Pos2::new(icon_rect.right() + 4.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), theme::font(theme::Type::Body), palette.ink_2);
+            widgets::button_info(&response, &crate::i18n::tr(label));
+            widgets::focus_ring(ui, &response, palette);
             if response.clicked() {
                 self.invoke_ui(command, json!({}));
             }
@@ -1168,6 +1199,7 @@ impl DesktopApp {
                         // A component page holds component sources (D12).
                         icon: if page.role == Some(designllm_contracts::PageRole::Component) { "layer-component" } else { "layer-page" },
                         page_index: Some(index as u32),
+                        page_id: Some(page.id.clone()),
                         section_indent,
                         has_children: !page.nodes.is_empty(),
                         ..Default::default()
@@ -1185,6 +1217,7 @@ impl DesktopApp {
                         label: self.page_title(index as u32),
                         icon: "layer-slide",
                         page_index: Some(index as u32),
+                        page_id: Some(page.id.clone()),
                         has_children: !page.nodes.is_empty(),
                         ..Default::default()
                     });
@@ -1443,6 +1476,7 @@ impl DesktopApp {
         ui.add_space(8.0);
         let mut prompt = self.ai_prompt.clone();
         let response = widgets::text_field(ui, palette, &mut prompt, "요청", ui.available_width());
+        ui.data_mut(|d| d.insert_temp("ai-composer".into(), response.id));
         if std::mem::take(&mut self.ai_focus_request) {
             response.request_focus();
         }
@@ -1463,7 +1497,9 @@ impl DesktopApp {
                 (true, true, false) => 0,
                 _ => usize::MAX,
             };
-            if let Some(index) = widgets::segmented(ui, palette, &["내용+디자인", "디자인만", "내용만"], selected) {
+            if let Some(index) = widgets::segmented_fill(ui, palette, if crate::i18n::language() == crate::i18n::Language::English {
+                &["Both", "Design", "Content"]
+            } else { &["내용+디자인", "디자인만", "내용만"] }, selected, ui.available_width()) {
                 let args = match index {
                     1 => json!({ "mode": "design_only" }),
                     2 => json!({ "mode": "content_only" }),
@@ -1914,6 +1950,15 @@ pub(super) struct LayerRename {
 impl DesktopApp {
     /// The name field of a renamed row. Enter or leaving the field commits: a node is renamed with
     /// `edit.rename`, a page with `props.rename_page` (after going to that page).
+    pub(super) fn rename_selected_layer(&mut self) {
+        let [key] = self.selected_nodes.as_slice() else { return };
+        let Some(row) = self.layer_rows().into_iter().find(|r| r.node_id.as_ref() == Some(key)) else { return };
+        self.layer_rename = Some(LayerRename { key: key.clone(), text: row.label });
+        self.view().left_open = true;
+        self.view().left_tab = super::board::LeftTab::Layers;
+        self.layer_find_query.clear();
+    }
+
     fn draw_rename_field(&mut self, ui: &mut Ui, rect: Rect, x: f32, palette: &theme::Palette) {
         let Some(mut rename) = self.layer_rename.take() else {
             return;
@@ -1926,8 +1971,10 @@ impl DesktopApp {
             margin: Some(egui::Margin::symmetric(4, 2)),
             ..Default::default()
         });
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) { return; }
         if !response.lost_focus() {
             response.request_focus();
+            response.scroll_to_me(None);
             self.layer_rename = Some(rename);
             return;
         }
