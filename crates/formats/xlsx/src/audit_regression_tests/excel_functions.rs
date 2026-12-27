@@ -1,7 +1,7 @@
 //! Replay docs/office/excel-functions.jsonl: worksheet functions under generated argument conditions (argument kind x
 //! value pool x literal / cell reference / range source, 1900 and 1904 date systems, CSE array blocks). Every expected
 //! value was measured in Excel by tests/excel-oracle/excel_functions.py; the formula text fed to the product is the text
-//! Excel saved. No expected value is written by hand here.
+//! Excel saved. INFO("system") identifies the host OS, so its Windows observation is translated on macOS.
 //!
 //! Each book is one sheet: the value pool in A and C:H, one case per odd row of K, CSE blocks from M. Formula caches are
 //! seeded with -987654321, so skipped recalculation cannot pass. The edit is typing 17 into Z1.
@@ -237,7 +237,12 @@ fn observe(book: &Value, pool: &serde_json::Map<String, Value>, kind: ArtifactKi
         known_addrs.insert(addr.to_owned());
         let (r, c) = position(addr);
         below.insert(format!("{}{}", number_to_column(c as i32).unwrap(), r + 1), (function.to_owned(), formula.to_owned()));
-        let want = expected(&case[3], &case[4]);
+        // https://support.microsoft.com/en-gb/excel/functions/info-function
+        let want = if cfg!(target_os = "macos") && formula == r#"INFO("system")"# {
+            expected(&case[3], &json!("mac"))
+        } else {
+            expected(&case[3], &case[4])
+        };
         let got = actual(&cells, addr);
         let entry = out.seeded.entry(function.to_owned()).or_default();
         entry.0 += 1;
