@@ -105,6 +105,8 @@ fn ui_run_awaits_reply(id: &str) -> bool {
     commands::find(id).is_some_and(|spec| spec.awaits_reply) || tracked_command(id) || commands::one_tracked_change(id)
 }
 
+pub(super) type UserSelection = (String, String, Vec<String>);
+
 /// The channel's own state.
 pub(super) struct UiChannel {
     /// This window's view id (a new one per process).
@@ -126,7 +128,7 @@ pub(super) struct UiChannel {
     commands_legend: bool,
     /// The items the user chose on the open document, as (view id, artifact id, node ids in the order chosen). Only the user's own
     /// selection sets it, never a reload that re-applies the window's selection or an agent's run; an AI request names these items.
-    pub user_selection: Option<(String, String, Vec<String>)>,
+    pub user_selection: Option<UserSelection>,
     /// Set while the window applies a selection that is not the user's choice (`restore_selection`): a reload that re-applies the
     /// window's own selection, or the selection a commit an agent started brings. `set_selection` then leaves `user_selection`.
     pub restoring_selection: bool,
@@ -638,10 +640,10 @@ impl DesktopApp {
             return Some(DltError::new(ErrorCode::TargetBusy, super::table_merge::EDITING_REFUSAL));
         }
         if commands::ui_permission(spec) != UiPermission::Read && !state_relative_read {
-            if let Some(error) = self.ui_run_state_refusal(&run) {
+            if let Some(error) = self.ui_run_state_refusal(run) {
                 return Some(error);
             }
-            if self.ui_run_uses_context_selection(&run) && !self.selection_matches_context() {
+            if self.ui_run_uses_context_selection(run) && !self.selection_matches_context() {
                 return Some(DltError::new(
                     ErrorCode::RevisionConflict,
                     "글 선택이 아직 최신 상태와 동기화되지 않아 실행하지 않았습니다. 선택 상태가 갱신된 뒤 다시 요청해 주세요",
@@ -659,7 +661,7 @@ impl DesktopApp {
             }
         }
         if spec.id == "file.save" {
-            if !run.args.get("target_path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty()) {
+            if run.args.get("target_path").and_then(Value::as_str).is_none_or(|path| path.trim().is_empty()) {
                 return Some(DltError::new(ErrorCode::InvalidArgument, "저장할 target_path를 지정해 주세요"));
             }
             let Some(artifact_id) = run.expected.as_ref().and_then(|expected| expected.artifact_id.as_deref()) else {
@@ -670,7 +672,7 @@ impl DesktopApp {
             }
         }
         if matches!(spec.id, "file.export" | "file.export_selection") {
-            if !run.args.get("target_path").and_then(Value::as_str).is_some_and(|path| !path.trim().is_empty()) {
+            if run.args.get("target_path").and_then(Value::as_str).is_none_or(|path| path.trim().is_empty()) {
                 return Some(DltError::new(ErrorCode::InvalidArgument, "내보낼 target_path를 지정해 주세요"));
             }
             let Some(format) = run.args.get("format").and_then(Value::as_str) else {
@@ -946,9 +948,7 @@ impl DesktopApp {
 
     /// `complete_ui_run`, returning the ticket of the report when it went out.
     pub(super) fn complete_ui_run_ticket(&mut self, run_id: &str, result: Option<Value>, error: Option<DltError>) -> Option<u64> {
-        let Some(token) = self.ui.token.clone() else {
-            return None;
-        };
+        let token = self.ui.token.clone()?;
         let request = UiCompleteRequest {
             view_id: self.ui.view_id.clone(),
             view_token: token,
@@ -1112,6 +1112,10 @@ fn same_selection(left: &Selection, right: &Selection) -> bool {
             _ => false,
         }
 }
+
+/// How many times the outcome of an agent's export is sent before the window gives up on it.
+const EXPORT_COMPLETION_ATTEMPTS: u32 = 3;
+
 #[cfg(test)]
 mod tests {
     use designllm_contracts::{new_id, ArtifactBody, Intent, Node, Operation, PanelBody};
@@ -2121,6 +2125,3 @@ mod tests {
         }
     }
 }
-
-/// How many times the outcome of an agent's export is sent before the window gives up on it.
-const EXPORT_COMPLETION_ATTEMPTS: u32 = 3;

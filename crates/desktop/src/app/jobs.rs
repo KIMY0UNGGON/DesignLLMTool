@@ -177,7 +177,7 @@ impl DesktopApp {
             return;
         };
         // Only the job of the open document is cancelled from here (a job kept aside belongs to another document).
-        if !self.active.as_ref().is_some_and(|active| active.id == job.artifact_id) {
+        if self.active.as_ref().is_none_or(|active| active.id != job.artifact_id) {
             return;
         }
         self.call(

@@ -542,7 +542,7 @@ fn field_marks(kids: &[Node<'_, '_>]) -> BTreeMap<usize, FieldMark> {
             text.push_str(&instr_text(*child));
         } else if let Some((token, shown)) = result.as_mut() {
             if elements(*child).into_iter().any(|c| is_w(c, "t")) {
-                let mark = if *shown { FieldMark::Hide } else { FieldMark::Show(*token) };
+                let mark = if *shown { FieldMark::Hide } else { FieldMark::Show(token) };
                 marks.insert(index, mark);
                 *shown = true;
             }
@@ -922,7 +922,7 @@ fn columns_from(cols: Node<'_, '_>) -> Columns {
     let count = count as u32;
     let on = |value: Option<&str>| matches!(value, Some("1" | "true" | "on"));
     let explicit_children: Vec<Node<'_, '_>> = elements(cols).into_iter().filter(|c| is_w(*c, "col")).collect();
-    let equal_width = w_attr(cols, "equalWidth").map_or(true, |value| on(Some(value)));
+    let equal_width = w_attr(cols, "equalWidth").is_none_or(|value| on(Some(value)));
     let explicit = !equal_width && explicit_children.len() == count as usize;
     let mut widths = Vec::new();
     let mut spacings = Vec::new();

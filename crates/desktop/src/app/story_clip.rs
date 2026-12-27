@@ -284,7 +284,7 @@ fn set_props(document: &FlowDocument, paragraph_id: &str, props: &Props) -> Vec<
 /// graphemes follow `at`, `tail` the properties the paragraph has (the last pasted piece's paragraph keeps them), and
 /// `base` the character formatting text inserted at `at` takes. Returns the operations and where the caret goes: after
 /// the last piece.
-fn paste_at(document: &FlowDocument, paragraph_id: &str, at: u32, after: u32, tail: &Props, base: Option<&Style>, pasted: &Pasted, copies: Option<Vec<TextRange>>) -> (Vec<Operation>, StoryPoint) {
+fn paste_at(document: &FlowDocument, (paragraph_id, at): (&str, u32), after: u32, tail: &Props, base: Option<&Style>, pasted: &Pasted, copies: Option<Vec<TextRange>>) -> (Vec<Operation>, StoryPoint) {
     if let Some(copies) = copies {
         return paste_copies(document, paragraph_id, at, after, tail, pasted, &copies);
     }
@@ -368,7 +368,7 @@ pub(super) fn paste_in_paragraph(document: &FlowDocument, paragraph_id: &str, st
     // Characters copied from this paragraph after the caret move with the deletion or the line breaks: those are pasted as text.
     let single = pasted.pieces.len() == 1;
     let copies = sources(document, pasted, |range| range.paragraph_id == paragraph_id && range.end > start && !(single && start == end));
-    let (paste, caret) = paste_at(document, paragraph_id, start, length.saturating_sub(end), &props_of(paragraph), base.as_ref(), pasted, copies);
+    let (paste, caret) = paste_at(document, (paragraph_id, start), length.saturating_sub(end), &props_of(paragraph), base.as_ref(), pasted, copies);
     operations.extend(paste);
     Some((operations, caret))
 }
@@ -391,7 +391,7 @@ pub(super) fn paste_over_range(document: &FlowDocument, anchor: &StoryPoint, foc
     // Characters copied from the selected paragraphs move with the selection's removal: those are pasted as text.
     let selected: Vec<String> = super::story_range::range_texts(document, anchor, focus).into_iter().map(|range| range.paragraph_id).collect();
     let copies = sources(document, pasted, |range| selected.contains(&range.paragraph_id));
-    let (paste, caret) = paste_at(document, &caret.paragraph_id, caret.at, after, &tail, base.as_ref(), pasted, copies);
+    let (paste, caret) = paste_at(document, (&caret.paragraph_id, caret.at), after, &tail, base.as_ref(), pasted, copies);
     operations.extend(paste);
     Ok((operations, caret))
 }

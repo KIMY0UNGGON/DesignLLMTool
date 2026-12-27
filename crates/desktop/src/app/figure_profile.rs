@@ -118,12 +118,12 @@ impl DesktopApp {
         if let Ok((width, height)) = figure_png_pixels(figure.size, self.view_ref().figure_export_dpi) {
             ui.label(crate::i18n::tr(&format!("{width} × {height} px")));
         }
-        ui.label(crate::i18n::tr(&FIGURE_OUTPUT_PROFILE_DISCLAIMER));
+        ui.label(crate::i18n::tr(FIGURE_OUTPUT_PROFILE_DISCLAIMER));
         let label = self.view_ref().figure_output_profile.as_deref().and_then(figure_output_profile).map_or("프로필 선택", |profile| profile.label);
         let mut chosen = None;
-        egui::ComboBox::from_id_salt("figure-output-profile").selected_text(crate::i18n::tr(&label)).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("figure-output-profile").selected_text(crate::i18n::tr(label)).show_ui(ui, |ui| {
             for profile in FIGURE_OUTPUT_PROFILES {
-                if ui.selectable_label(self.view_ref().figure_output_profile.as_deref() == Some(profile.id), crate::i18n::tr(&profile.label)).clicked() { chosen = Some(profile.id); }
+                if ui.selectable_label(self.view_ref().figure_output_profile.as_deref() == Some(profile.id), crate::i18n::tr(profile.label)).clicked() { chosen = Some(profile.id); }
             }
         });
         if let Some(id) = chosen { self.invoke_ui("figure.output_profile", json!({ "profile": id })); }

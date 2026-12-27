@@ -68,7 +68,7 @@ pub fn label_of<T: Copy + PartialEq>(table: &[(T, &'static str)], value: T) -> &
 #[derive(Clone, Debug, PartialEq)]
 pub enum PivotDialog {
     Create { source: String, destination: String, name: String, spec: WorkbookPivotSpec, error: Option<String>, new_sheet: bool },
-    Fields { table: WorkbookPivotTable, spec: WorkbookPivotSpec, error: Option<String> },
+    Fields { table: Box<WorkbookPivotTable>, spec: WorkbookPivotSpec, error: Option<String> },
     Source { name: String, sheet: u32, range: String, error: Option<String> },
 }
 

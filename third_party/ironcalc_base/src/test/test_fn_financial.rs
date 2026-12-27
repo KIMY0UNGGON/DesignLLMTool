@@ -3,6 +3,61 @@
 use crate::{cell::CellValue, test::util::new_empty_model};
 
 #[test]
+fn rate_singular_cash_flows_match_excel_16() {
+    let cases = [
+        ("RATE(1,-100,100,0,1)", 0.10193182888540031),
+        ("RATE(1,100,-100,0,1)", 0.0988),
+        ("RATE(1,100,-100,0,0,)", 0.0),
+        ("RATE(1,100,-100,0,0)", -4.600151947992631e-9),
+        ("RATE(10,0,-1000,0,0,)", -0.9999987687668586),
+        ("RATE(1.75,0,1000)", -0.9999998866158317),
+        ("RATE(3,-145,435,0,1,-0.45)", 5.043864165379953e-9),
+        ("RATE(24,100,-2400)", -9.880393142510874e-10),
+        ("RATE(10,-100,1000)", -1.963351707292562e-10),
+        ("RATE(10,100,-1000)", -1.1338703438170818e-9),
+        ("RATE(10,-100,1000,0,0,0)", 0.0),
+        ("RATE(10,-99,1000,0,0,0)", -0.0018231722742027717),
+        ("RATE(10,-100,1000,0,1)", -1.487997633973174e-9),
+        ("RATE(10,100,-1000,0,1)", 3.0299697923749155e-9),
+        ("RATE(10,0,-1000,0,0,0)", -0.9999987687668586),
+        ("RATE(10,0,-1000,0,0,0.01)", -0.9999987564621293),
+        ("RATE(10,0,-1000)", -0.9999987411013713),
+        ("RATE(10,0,-1000,0,0,0.5)", -0.9999987183987615),
+        ("RATE(10,0,-1000,0,0,-0.5)", -0.9999987213361151),
+        ("RATE(3,0,300)", -0.9999997450700758),
+        ("RATE(20,0,-1000)", -0.9991120719125393),
+        ("RATE(24,0,1000)", -0.9970174837486894),
+        ("RATE(7,100,-700)", -8.70920943303304e-10),
+        ("RATE(9,-100,900)", 3.106547623576451e-9),
+        ("RATE(10,-99.99,1000)", -0.00001818231317694698),
+        ("RATE(10,-100.01,1000)", 0.000018181323284576143),
+    ];
+    let mut model = new_empty_model();
+    for (i, (formula, _)) in cases.iter().enumerate() {
+        model._set(&format!("A{}", i + 1), &format!("={formula}"));
+    }
+    model._set("B1", "=RATE(10,0,1000,0,0,-0.999)");
+    model._set("B2", "=RATE(10,0,1000,0,0,-1)");
+    model._set("B3", "=RATE(11,0,-1000)");
+    model._set("B4", "=RATE(25,0,-1000)");
+    model._set("B5", "=RATE(1.5,0,1000)");
+    model._set("B6", "=RATE(360,0,2520,0,0,-0.9)");
+    model.evaluate();
+    for (i, (formula, expected)) in cases.iter().enumerate() {
+        let Ok(CellValue::Number(actual)) = model.get_cell_value_by_ref(&format!("Sheet1!A{}", i + 1)) else {
+            panic!("expected a number for {formula}")
+        };
+        assert!((actual - expected).abs() <= 1e-10, "{formula}: {actual}");
+    }
+    assert_eq!(model._get_text("B1"), "#NUM!");
+    assert_eq!(model._get_text("B2"), "#VALUE!");
+    assert_eq!(model._get_text("B3"), "#NUM!");
+    assert_eq!(model._get_text("B4"), "#NUM!");
+    assert_eq!(model._get_text("B5"), "#NUM!");
+    assert_eq!(model._get_text("B6"), "#NUM!");
+}
+
+#[test]
 fn fn_arguments() {
     let mut model = new_empty_model();
     model._set("A1", "=PMT()");

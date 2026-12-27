@@ -362,7 +362,6 @@ impl DesktopApp {
                 return;
             }
             self.inline_text_edit = None;
-        } else {
         }
         self.finalize_close_after_inline_cleanup(ctx);
     }
@@ -380,7 +379,7 @@ impl DesktopApp {
         }
     }
 
-    pub(super) fn complete_close_reservation_check(&mut self, ctx: &Context, session_id: u64, view_id: &str, actor: &str, node_id: &str, expected_artifact: &str, value: &Value) {
+    pub(super) fn complete_close_reservation_check(&mut self, ctx: &Context, session_id: u64, (view_id, actor): (&str, &str), node_id: &str, expected_artifact: &str, value: &Value) {
         let Some(artifact_id) = value.get("artifact_id").and_then(Value::as_str) else {
             self.fail_close_reservation_check(session_id);
             return;
@@ -533,7 +532,7 @@ impl DesktopApp {
         // The buttons stay under the text, in view however long it is (`dialog_with_choices`).
         let shown = crate::widgets::dialog_with_choices(ctx, &palette, Id::new("held-edit-close-confirmation"), "보류된 변경", crate::widgets::DialogPlace::Modal, |ui| {
             if let Some(text) = warning.as_deref() {
-                ui.label(crate::i18n::tr(&text));
+                ui.label(crate::i18n::tr(text));
             }
             if drafts_unsaved {
                 ui.label(crate::i18n::tr("초안을 저장하지 못했습니다. 그래도 닫을까요?"));
@@ -582,7 +581,7 @@ impl DesktopApp {
             } else {
                 // A figure job that runs on its own is not discarded by closing: the button then only closes.
                 let discard_label = self.close_discard_label(drafts_unsaved);
-                if let Some(note) = self.held_drop_note(drafts_unsaved) { ui.label(crate::i18n::tr(&note)); }
+                if let Some(note) = self.held_drop_note(drafts_unsaved) { ui.label(crate::i18n::tr(note)); }
                 answers.push(keep);
                 answers.push((Answer::Discard, DialogChoice::new(discard_label, DialogButton::Danger).human_only()));
             }

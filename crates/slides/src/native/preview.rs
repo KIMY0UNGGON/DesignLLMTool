@@ -156,7 +156,7 @@ fn edge_of(theme: Option<&Theme>, ln: El) -> Option<Option<Edge>> {
 
 /// The last value that the style regions in `regions` set, in layering order.
 fn layered<'a, T>(style: El<'a>, regions: &[&'static str], pick: impl Fn(El<'a>) -> Option<T>) -> Option<T> {
-    regions.iter().filter_map(|&name| child(style, NS_A, name)).filter_map(pick).last()
+    regions.iter().filter_map(|&name| child(style, NS_A, name)).filter_map(pick).next_back()
 }
 
 fn region_fill(theme: Option<&Theme>, region: El) -> Option<Option<String>> {
@@ -814,8 +814,7 @@ fn apply_theme_colours(chart: &[u8], colors: &std::collections::BTreeMap<String,
             let anchor = node
                 .children()
                 .filter(|c| c.is_element() && c.tag_name().namespace() == Some(C))
-                .filter(|c| matches!(c.tag_name().name(), "idx" | "order" | "tx"))
-                .last();
+                .rfind(|c| matches!(c.tag_name().name(), "idx" | "order" | "tx"));
             let (Some(anchor), Some(hex)) = (anchor, colour(&format!("accent{}", ordinal % 6 + 1))) else {
                 continue;
             };

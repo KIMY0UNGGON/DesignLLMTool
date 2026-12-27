@@ -73,13 +73,13 @@ fn the_preview_reason_is_read_from_the_end_of_a_bounded_stderr_file() {
     std::fs::write(&path, oversized).expect("the oversized stderr");
     let read = read_preview_stderr(&path);
     assert!(read.is_empty(), "a file past the cap is not read");
-    assert_eq!(crate::app::messages::preview_exit_message(&read, false).as_deref(), Some(generic), "past the cap");
+    assert_eq!(crate::app::messages::preview_exit_message(&read, false), Some(generic), "past the cap");
 
     // Under the cap and far larger than the tail: only the tail is read, and the reason at its end is found.
     std::fs::write(&path, line.repeat(256) + &reason).expect("the large stderr");
     let read = read_preview_stderr(&path);
     assert!(read.len() <= PREVIEW_STDERR_TAIL_BYTES as usize, "{} bytes were read", read.len());
-    assert_eq!(crate::app::messages::preview_exit_message(&read, false).as_deref(), Some(known), "under the cap");
+    assert_eq!(crate::app::messages::preview_exit_message(&read, false), Some(known), "under the cap");
 
     let _ = std::fs::remove_dir_all(&folder);
 }

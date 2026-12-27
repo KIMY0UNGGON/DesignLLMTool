@@ -20,7 +20,9 @@ fn attr_index(node: Node<'_, '_>, name: &str) -> DltResult<usize> {
     node.attribute(name).unwrap_or("0").parse().map_err(invalid)
 }
 
-pub(super) fn target(id: &str) -> DltResult<(usize, ((i32, i32), (i32, i32)))> {
+pub(super) type Bounds = ((i32, i32), (i32, i32));
+
+pub(super) fn target(id: &str) -> DltResult<(usize, Bounds)> {
     let (sheet, range) = id.split_once('!').ok_or_else(|| invalid("use a cell or range such as 1!A1:B2"))?;
     let sheet = sheet.parse::<usize>().ok().and_then(|s| s.checked_sub(1)).ok_or_else(|| invalid("invalid sheet number"))?;
     let (a, b) = range.split_once(':').unwrap_or((range, range));
@@ -466,7 +468,7 @@ pub(super) fn number_format_code(styles: &[u8], id: i32) -> DltResult<String> {
             return Ok(code.to_owned());
         }
     }
-    if id < 0 || id >= 164 { return Err(invalid(format!("missing pivot number format {id}"))); }
+    if !(0..164).contains(&id) { return Err(invalid(format!("missing pivot number format {id}"))); }
     if let Some(code) = crate::builtin_formats::builtin_code(id as u32) { return Ok(code.to_owned()); }
     let code = ironcalc::base::number_format::get_num_fmt(id, &[]);
     if id != 0 && code.eq_ignore_ascii_case("general") { return Err(invalid(format!("unsupported pivot number format {id}"))); }
@@ -549,7 +551,8 @@ fn apply_with_inner(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32
             let mut found_row = None; let mut next_row = None;
             for n in data.children().filter(|n| n.has_tag_name((NS, "row"))) {
                 let r: i32 = n.attribute("r").ok_or_else(|| invalid("implicit row references are not editable"))?.parse().map_err(invalid)?;
-                if r == row { found_row = Some(n); break; } if r > row { next_row = Some(n.range().start); break; }
+                if r == row { found_row = Some(n); break; }
+                if r > row { next_row = Some(n.range().start); break; }
             }
             let mut found = None; let mut next = None;
             if let Some(r) = found_row {
@@ -557,7 +560,8 @@ fn apply_with_inner(pkg: &mut Package, part: &str, range: ((i32, i32), (i32, i32
                     if !n.has_tag_name((NS, "c")) { next = Some(n.range().start); break; }
                     let reference = n.attribute("r").ok_or_else(|| invalid("implicit cell references are not editable"))?;
                     let (_, c) = sheet::coordinate(reference)?;
-                    if c == col { found = Some(n); break; } if c > col { next = Some(n.range().start); break; }
+                    if c == col { found = Some(n); break; }
+                    if c > col { next = Some(n.range().start); break; }
                 }
             }
             let old = crate::protect::effective_style(root, found_row, found, col)?;

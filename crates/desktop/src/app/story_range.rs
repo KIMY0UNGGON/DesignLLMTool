@@ -179,6 +179,7 @@ pub(super) fn range_bounds(document: &FlowDocument, anchor: &StoryPoint, focus: 
 ///   then ends the paragraph at the caret;
 /// - Delete and Backspace remove the same text and paragraphs but leave the first and the last paragraph apart;
 /// - a selection that ends at a paragraph's start leaves that paragraph (its mark before it stays).
+///
 /// Over the whole body (모두 선택) every block but the body's last paragraph goes; that paragraph keeps its properties when
 /// typed over, and loses its direct ones when deleted.
 ///

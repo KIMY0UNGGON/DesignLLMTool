@@ -3,7 +3,7 @@
 //! together. The values come from the calculation model of the source range; the shown cells are written as ordinary cell values so
 //! the grid and a file opened in Excel show the same numbers before any refresh.
 use super::pivot_cache::{self, CacheMeta, REL};
-use super::pivot_layout::{ItemKind, Layout, Out, Source};
+use super::pivot_layout::{ItemKind, Key, Layout, Out, Source};
 use super::pivot_xml;
 use super::{sheet, style};
 use designllm_contracts::{
@@ -228,8 +228,10 @@ fn body_rect(layout: &Layout, top: i32, left: i32) -> (i32, i32, i32, i32) {
     (top, left, top + rows - 1, left + width - 1)
 }
 
+type ItemFormat = ((i32, i32), usize, Option<String>);
+
 /// Keeps explicit cell formats with uniquely identifiable row labels and value captions across a rebuild.
-fn preserved_item_formats(pkg: &Package, part: &str, model: &Model, sheet_index: u32, old: (i32, i32, i32, i32), old_headers: usize, old_keys: &[Option<String>], layout: &Layout, fields: &[String]) -> DltResult<Vec<((i32, i32), usize, Option<String>)>> {
+fn preserved_item_formats(pkg: &Package, (part, sheet_index): (&str, u32), model: &Model, old: (i32, i32, i32, i32), parsed: &pivot_xml::Parsed, layout: &Layout, fields: &[String]) -> DltResult<Vec<ItemFormat>> {
     fn model_key(value: CellValue) -> Option<String> {
         match value { CellValue::String(value) if !value.is_empty() => Some(format!("s:{value}")), CellValue::Number(value) => Some(format!("n:{}", value.to_bits())), CellValue::Boolean(value) => Some(format!("b:{value}")), _ => None }
     }
@@ -237,9 +239,10 @@ fn preserved_item_formats(pkg: &Package, part: &str, model: &Model, sheet_index:
         match value { Out::Text(value) if !value.is_empty() => Some(format!("s:{value}")), Out::Number(value) => Some(format!("n:{}", value.to_bits())), _ => None }
     }
     let (top, left, _bottom, right) = old;
+    let old_headers = parsed.header_rows;
     let mut old_rows: BTreeMap<String, Vec<i32>> = BTreeMap::new();
     let mut new_rows: BTreeMap<String, Vec<i32>> = BTreeMap::new();
-    for (index, key) in old_keys.iter().enumerate() {
+    for (index, key) in parsed.row_keys.iter().enumerate() {
         if let Some(key) = key { old_rows.entry(key.clone()).or_default().push(top + old_headers as i32 + index as i32); }
     }
     let mut previous = Vec::<usize>::new();
@@ -393,10 +396,9 @@ fn room(pkg: &Package, model: &Model, parts: &[String], found: &[Found], table: 
 }
 
 /// Writes the cache definition and records of a source (the definition's relationship id is `rId1`).
-fn write_cache(pkg: &mut Package, cache: &str, records: &str, source: &Source, axis: &[bool], sheet_name: &str, source_ref: &str, source_name: Option<&str>) -> DltResult<()> {
-    let shared = pivot_cache::shared_items(source, axis);
-    pkg.set_part(cache, pivot_cache::definition_xml(source, &shared, sheet_name, source_ref, source_name, "rId1")?.into_bytes())?;
-    pkg.set_part(records, pivot_cache::records_xml(source, &shared).into_bytes())?;
+fn write_cache(pkg: &mut Package, (cache, records): (&str, &str), source: &Source, shared: &[Option<Vec<Key>>], sheet_name: &str, source_ref: &str, source_name: Option<&str>) -> DltResult<()> {
+    pkg.set_part(cache, pivot_cache::definition_xml(source, shared, sheet_name, source_ref, source_name, "rId1")?.into_bytes())?;
+    pkg.set_part(records, pivot_cache::records_xml(source, shared).into_bytes())?;
     let rel = opc::Relationship { id: "rId1".into(), rel_type: REL_PIVOT_RECORDS.into(), target: records.rsplit('/').next().unwrap_or_default().into(), external: false };
     write_rels(pkg, cache, &[rel])
 }
@@ -651,7 +653,8 @@ fn create(pkg: &mut Package, model: &Model, names: &[String], parts: &[String], 
     let records_part = cache_part.replace("pivotCacheDefinition", "pivotCacheRecords");
     let table_part = next_part(pkg, "xl/pivotTables/pivotTable", ".xml");
     let source_sheet_name = sheet_name_of(model, source_index)?;
-    write_cache(pkg, &cache_part, &records_part, &source_data, &axis, &source_sheet_name, &source_ref, None)?;
+    let shared = pivot_cache::shared_items(&source_data, &axis);
+    write_cache(pkg, (&cache_part, &records_part), &source_data, &shared, &source_sheet_name, &source_ref, None)?;
     let cache_id = max_cache_id(pkg)? + 1;
     let cache_rid = add_workbook_relationship(pkg, REL_PIVOT_CACHE, cache_part.trim_start_matches("xl/"))?;
     add_cache_entry(pkg, cache_id, &cache_rid)?;
@@ -659,17 +662,15 @@ fn create(pkg: &mut Package, model: &Model, names: &[String], parts: &[String], 
     set_content_type(pkg, &records_part, CT_PIVOT_RECORDS)?;
 
     let location = a1(body.0, body.1) + ":" + &a1(body.2, body.3);
-    let shared = pivot_cache::shared_items(&source_data, &axis);
     let format_ids = value_format_ids(pkg, spec)?;
-    let table_xml = pivot_xml::table_xml(&layout, &shared, &source_data.fields, spec, &table_name, cache_id, &location, &format_ids, true)?;
+    let table_xml = pivot_xml::table_xml(&layout, &shared, &source_data.fields, spec, (&table_name, cache_id, &location), &format_ids, true)?;
     pkg.set_part(&table_part, table_xml.into_bytes())?;
     let table_rels = vec![opc::Relationship { id: "rId1".into(), rel_type: REL_PIVOT_CACHE.into(), target: format!("../{}", cache_part.trim_start_matches("xl/")), external: false }];
     write_rels(pkg, &table_part, &table_rels)?;
     set_content_type(pkg, &table_part, CT_PIVOT_TABLE)?;
     link_sheet(pkg, dest_part, &table_part)?;
 
-    let field_names = source_data.fields.clone();
-    write_block(pkg, dest_part, &layout, &field_names, body.0, body.1, look_of(spec).as_ref())?;
+    write_block(pkg, dest_part, &layout, &source_data.fields, body.0, body.1, look_of(spec).as_ref())?;
     Ok(vec![dest_part.to_owned()])
 }
 
@@ -725,18 +726,18 @@ fn rebuild(pkg: &mut Package, model: &Model, names: &[String], parts: &[String],
     let preserve = parsed.preserve_formatting;
     let formats = if preserve {
         let sheet_index = parts.iter().position(|part| part == &found.sheet).ok_or_else(|| invalid("unknown worksheet"))?;
-        preserved_item_formats(pkg, &found.sheet, model, sheet_index as u32, old_location, parsed.header_rows, &parsed.row_keys, &layout, &source.fields)?
+        preserved_item_formats(pkg, (&found.sheet, sheet_index as u32), model, old_location, &parsed, &layout, &source.fields)?
     } else { Vec::new() };
     clear(pkg, &found.sheet, old_occupied)?;
 
     let axis = axis_flags(&layout, source.fields.len());
     let records = found.records.clone().unwrap_or_else(|| found.cache.replace("pivotCacheDefinition", "pivotCacheRecords"));
-    write_cache(pkg, &found.cache, &records, &source, &axis, &source_sheet_name, &source_ref, if new_source.is_none() { cache_meta.source_name.as_deref() } else { None })?;
     let shared = pivot_cache::shared_items(&source, &axis);
+    write_cache(pkg, (&found.cache, &records), &source, &shared, &source_sheet_name, &source_ref, if new_source.is_none() { cache_meta.source_name.as_deref() } else { None })?;
     let location = a1(body.0, body.1) + ":" + &a1(body.2, body.3);
     let cache_id = parsed.cache_id;
     let format_ids = value_format_ids(pkg, &spec)?;
-    let table_xml = pivot_xml::table_xml(&layout, &shared, &source.fields, &spec, &parsed.name, cache_id, &location, &format_ids, parsed.preserve_formatting)?;
+    let table_xml = pivot_xml::table_xml(&layout, &shared, &source.fields, &spec, (&parsed.name, cache_id, &location), &format_ids, parsed.preserve_formatting)?;
     pkg.set_part(&found.table, table_xml.into_bytes())?;
     write_block(pkg, &found.sheet, &layout, &source.fields, body.0, body.1, look_of(&spec).as_ref())?;
     for (position, format, code) in formats {

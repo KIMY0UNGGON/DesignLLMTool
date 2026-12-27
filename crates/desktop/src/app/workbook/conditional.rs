@@ -44,7 +44,7 @@ impl DesktopApp {
         let rule = || serde_json::from_value::<WorkbookCfRule>(args.get("rule").cloned().unwrap_or(Value::Null)).map_err(|e| format!("rule: {e}"));
         let mut edits = match id {
             "workbook.cf_manage" => return self.open_cf_dialog(CfDialog::Manager, cx.sheet),
-            "workbook.cf_new" => return self.open_cf_dialog(CfDialog::Rule { draft: CfDraft::new(range), priority: None }, cx.sheet),
+            "workbook.cf_new" => return self.open_cf_dialog(CfDialog::Rule { draft: Box::new(CfDraft::new(range)), priority: None }, cx.sheet),
             "workbook.cf_add" => {
                 let mut edits = vec![OfficeEdit::AddConditionalFormat { range, rule: rule()? }];
                 let next = cx.rules as u32 + 1;
@@ -143,7 +143,7 @@ impl DesktopApp {
                                 actions.push(("workbook.cf_move", json!({"priority": priority, "to": priority + 1})));
                             }
                             if ui.button(crate::i18n::tr("편집")).clicked() {
-                                next = Some(CfDialog::Rule { draft: CfDraft::from_rule(ranges.clone(), rule), priority: Some(*priority) });
+                                next = Some(CfDialog::Rule { draft: Box::new(CfDraft::from_rule(ranges.clone(), rule)), priority: Some(*priority) });
                             }
                             if ui.button(crate::i18n::tr("삭제")).clicked() {
                                 actions.push(("workbook.cf_delete", json!({"priority": priority})));
@@ -153,7 +153,7 @@ impl DesktopApp {
                     ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button(crate::i18n::tr("새 규칙…")).clicked() {
-                            next = Some(CfDialog::Rule { draft: CfDraft::new(String::new()), priority: None });
+                            next = Some(CfDialog::Rule { draft: Box::new(CfDraft::new(String::new())), priority: None });
                         }
                         if ui.add_enabled(!rules.is_empty(), egui::Button::new(crate::i18n::tr("선택 영역의 규칙 지우기"))).clicked() {
                             actions.push(("workbook.cf_clear", json!({})));

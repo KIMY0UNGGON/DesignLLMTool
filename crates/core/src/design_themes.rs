@@ -53,7 +53,20 @@ fn text_sizes(nodes: &[Node], sizes: &mut std::collections::BTreeMap<i64, usize>
     }
 }
 
-fn bind_nodes(nodes: &[Node], page: &Page, origin: (i128, i128), body_size: i64, single: bool, dominant: &str, doc: &CanvasDocument, on_fill: bool, fills: &mut Vec<(i128, i128, i128, i128)>, text: Option<&str>, background: Option<&str>, fonts: &[String; 2], radii: &[(String, i64)], ops: &mut Vec<Operation>, notes: &mut Vec<Value>) {
+struct PageTheme<'a> {
+    doc: &'a CanvasDocument,
+    page: &'a Page,
+    body_size: i64,
+    single: bool,
+    dominant: &'a str,
+    text: Option<&'a str>,
+    background: Option<&'a str>,
+    fonts: &'a [String; 2],
+    radii: &'a [(String, i64)],
+}
+
+fn bind_nodes(nodes: &[Node], theme: &PageTheme<'_>, origin: (i128, i128), on_fill: bool, fills: &mut Vec<(i128, i128, i128, i128)>, ops: &mut Vec<Operation>, notes: &mut Vec<Value>) {
+    let PageTheme { doc, page, body_size, single, dominant, text, background, fonts, radii } = *theme;
     for node in nodes {
         let x = origin.0 + i128::from(node.bounds.x);
         let y = origin.1 + i128::from(node.bounds.y);
@@ -101,7 +114,7 @@ fn bind_nodes(nodes: &[Node], page: &Page, origin: (i128, i128), body_size: i64,
             }
         }
         if filled && !is_background { fills.push((x, y, x + i128::from(node.bounds.width), y + i128::from(node.bounds.height))); }
-        bind_nodes(&node.children, page, (x, y), body_size, single, dominant, doc, on_fill || (filled && !is_background), fills, text, background, fonts, radii, ops, notes);
+        bind_nodes(&node.children, theme, (x, y), on_fill || (filled && !is_background), fills, ops, notes);
     }
 }
 
@@ -144,7 +157,8 @@ fn canvas_operations(entry: &DesignThemeEntry, doc: &CanvasDocument, notes: &mut
         text_sizes(&page.nodes, &mut sizes, &mut std::collections::BTreeMap::new());
         let single = sizes.values().sum::<usize>() == 1;
         let body_size = sizes.keys().next().copied().unwrap_or(0);
-        bind_nodes(&page.nodes, page, (0, 0), body_size, single, &dominant, doc, false, &mut Vec::new(), text, background, &fonts, &radii, &mut ops, notes);
+        let theme = PageTheme { doc, page, body_size, single, dominant: &dominant, text, background, fonts: &fonts, radii: &radii };
+        bind_nodes(&page.nodes, &theme, (0, 0), false, &mut Vec::new(), &mut ops, notes);
     }
     for reason in ["bound_color", "filled_shape", "explicit_color", "no_text_color"] {
         let count = notes.iter().filter(|n| n["kind"] == "skipped_text_color" && n["reason"] == reason).count();

@@ -501,7 +501,7 @@ impl Workspace {
             return to_value(&engine.evaluate_step(&artifact, &ctx, &request)?);
         }
         match p.node_ids.filter(|ids| !ids.is_empty()) {
-            None => to_value(&artifact.public_view()),
+            None => to_value(&artifact.into_public_view()),
             Some(ids) => engine.inspect(&artifact, &ids),
         }
     }
@@ -546,7 +546,7 @@ impl Workspace {
 
     /// `node_frames` (RenderRequest.include_node_frames): the scene comes from the engine's
     /// `layout_with_node_frames`; the snapshot is cached under its own key.
-    pub(crate) fn render_snapshot(&mut self, artifact_id: &str, revision: Revision, page_index: u32, profile: &RenderProfile, region: Option<Rect>, node_frames: bool) -> DltResult<RenderSnapshot> {
+    pub(crate) fn render_snapshot(&mut self, artifact_id: &str, revision: Revision, page_index: u32, profile: &RenderProfile, region: Option<Rect>, node_frames: bool) -> DltResult<Arc<RenderSnapshot>> {
         let req = RenderRequest { artifact_id: artifact_id.to_string(), expected_revision: revision, page_index, profile: profile.clone(), region, include_node_frames: node_frames };
         match self.prepare_render(false, String::new(), req)? {
             crate::render_split::Prepared::Cached(snapshot) => Ok(snapshot),
@@ -554,7 +554,7 @@ impl Workspace {
         }
     }
     pub(crate) fn render_get(&mut self, req: RenderRequest) -> DltResult<Value> {
-        to_value(&self.render_snapshot(&req.artifact_id, req.expected_revision, req.page_index, &req.profile, req.region, req.include_node_frames)?)
+        to_value(self.render_snapshot(&req.artifact_id, req.expected_revision, req.page_index, &req.profile, req.region, req.include_node_frames)?.as_ref())
     }
 
     /// `render.chart`: one chart drawing as a PNG of its own size (X5-E/X5-F). The workbook's chart parts feed the chart, so the
@@ -575,15 +575,15 @@ impl Workspace {
 
     /// Snapshot + transform validity at the protocol boundary, then pure page-EMU queries.
     pub(crate) fn render_query(&mut self, method: &str, q: RenderQuery) -> DltResult<Value> {
-        let entry = self.renders.snapshot(&q.snapshot_id).cloned()
+        let entry = self.renders.snapshot(&q.snapshot_id)
             .ok_or_else(|| err(ErrorCode::StaleRender, format!("render snapshot {} is unknown or expired; call render.get", q.snapshot_id)))?;
-        let snap = entry.snapshot;
+        let snap = &entry.snapshot;
         if snap.artifact_id != q.artifact_id { return Err(invalid("snapshot belongs to another artifact")); }
         let row = store::artifact_row(&self.conn, &q.artifact_id)?;
         if snap.revision != row.current_revision {
             return Err(err(ErrorCode::StaleRender, format!("snapshot is revision {}, artifact is at {}", snap.revision, row.current_revision)).at(row.current_revision));
         }
-        let page = snap.scene.pages.first().cloned().ok_or_else(|| integrity("snapshot without page"))?;
+        let page = snap.scene.pages.first().ok_or_else(|| integrity("snapshot without page"))?;
         if page.page_index != q.page_index { return Err(invalid(format!("snapshot shows page {}, query names page {}", page.page_index, q.page_index))); }
         let transform = match &q.view_id {
             Some(view_id) => {
@@ -604,15 +604,15 @@ impl Workspace {
             ("render.hit_test", RenderQueryKind::HitTest { point }) => {
                 let emu = screen_to_emu(&transform, *point)?;
                 out.insert("point_emu".into(), to_value(&emu)?);
-                out.insert("hit".into(), to_value(&self.renderer.hit_test(&page, emu)?)?);
+                out.insert("hit".into(), to_value(&self.renderer.hit_test(page, emu)?)?);
             }
             ("render.caret_rect", RenderQueryKind::Caret { position }) => {
-                let r = self.renderer.caret_rect(&page, position)?;
+                let r = self.renderer.caret_rect(page, position)?;
                 out.insert("rect_emu".into(), to_value(&r)?);
                 out.insert("rect_screen".into(), to_value(&emu_to_screen(&transform, r)?)?);
             }
             ("render.selection_rects", RenderQueryKind::Selection { range }) => {
-                let rects = self.renderer.selection_rects(&page, range)?;
+                let rects = self.renderer.selection_rects(page, range)?;
                 let screen = rects.iter().map(|r| emu_to_screen(&transform, *r)).collect::<DltResult<Vec<_>>>()?;
                 out.insert("rects_emu".into(), to_value(&rects)?);
                 out.insert("rects_screen".into(), to_value(&screen)?);
@@ -663,7 +663,7 @@ impl Workspace {
     fn job_asset_scope_as(&self, row: &store::JobRow, artifact: &Artifact, attempt_id: &str) -> DltResult<BTreeSet<String>> {
         if artifact.id != row.artifact_id { return Err(integrity("job asset scope received another artifact")); }
         let mut set = BTreeSet::new();
-        asset_refs(&serde_json::to_value(&artifact).map_err(|e| err(ErrorCode::Internal, e.to_string()))?, &mut set);
+        asset_refs(&serde_json::to_value(artifact).map_err(|e| err(ErrorCode::Internal, e.to_string()))?, &mut set);
         set.extend(row.request.source_refs.iter().map(|a| a.sha256.clone()));
         set.extend(self.renders.previews_of(&row.artifact_id));
         if attempt_id == row.current_attempt {
@@ -896,7 +896,7 @@ impl Workspace {
         // Artifacts without a page scene still return their context; the render gap is explicit.
         let (render_snapshot, render_unavailable) = if p.include_render {
             match self.render_snapshot(&artifact_id, rev, visible_page, &p.profile.unwrap_or_default(), None, false) {
-                Ok(s) => (Some(s), Value::Null),
+                Ok(s) => (Some(Arc::unwrap_or_clone(s)), Value::Null),
                 Err(e) if e.code == ErrorCode::UnsupportedOperation => (None, to_value(&e)?),
                 Err(e) => return Err(e),
             }
@@ -1144,9 +1144,7 @@ mod tests {
              INSERT INTO schema_backups VALUES ('ready', 'backups/store1-ready.sqlite3', 'candidate', 'stage', 'ready', 1, 3, 1);
              INSERT INTO schema_backups VALUES ('missing', 'backups/store1-missing.sqlite3', 'candidate', 'stage', 'ready', 1, 3, 2);",
         ).expect("migration table fixture");
-        let mut report = crate::RecoveryReport::default();
-        report.removed_pending_temps = 2;
-        report.recovered_saves = 1;
+        let mut report = crate::RecoveryReport { removed_pending_temps: 2, recovered_saves: 1, ..Default::default() };
         report.migration_warnings.push(String::from(
             "preserved unregistered migration staging at backups/.store1-migration-running.staging; it is not a committed backup (manifest state=running; recovery may be partial and its exact counts are unknown (stored numeric fields are untrusted))",
         ));

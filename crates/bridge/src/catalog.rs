@@ -1997,11 +1997,10 @@ mod tests {
                 );
             }
         }
-        for tool in ["changes_validate"] {
-            let spec = find(&tools_for(Scope::Workspace), tool).expect("tool");
-            assert!(spec.description.contains("changes_apply"), "{tool} should reference changes_apply schema");
-            assert!(spec.description.contains("operation_schema"), "{tool} should say where the fields of a listed-by-name operation are");
-        }
+        let tool = "changes_validate";
+        let spec = find(&tools_for(Scope::Workspace), tool).expect("tool");
+        assert!(spec.description.contains("changes_apply"), "{tool} should reference changes_apply schema");
+        assert!(spec.description.contains("operation_schema"), "{tool} should say where the fields of a listed-by-name operation are");
     }
 
     /// Bug 19, fix 2: all 58 tools with `background` in a JSON-RPC reply (86,423 measured), `changes_apply` (22,133) and the

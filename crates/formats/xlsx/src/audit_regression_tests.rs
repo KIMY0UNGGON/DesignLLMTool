@@ -103,7 +103,7 @@ fn bug58_shared_and_fixed_array_cache_follows_evaluated_cells() {
             let (mut pkg, part) = formula_book(kind, array);
             let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
             assert!(state.special_complete && state.array_complete && state.safety_tracked);
-            sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, None, true).unwrap();
+            sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, None, true).unwrap();
             assert_eq!(saved_value(&pkg, &part, "B15").as_deref(), Some("200"), "{kind:?} array={array}");
             assert_eq!(saved_value(&pkg, &part, "C1").as_deref(), Some("2720"), "{kind:?} array={array}");
             assert_eq!(saved_value(&pkg, &part, "B1").as_deref(), Some("2"));
@@ -149,8 +149,8 @@ fn bug58_manual_mode_keeps_shared_and_array_caches_until_recalculation() {
         for array in [false, true] {
             let (mut pkg, part) = formula_book(kind, array);
             calc::set_mode(&mut pkg, WorkbookCalcMode::Manual).unwrap();
-            let (model, _) = read_calc(&pkg.encode().unwrap(), Some(&BTreeSet::new())).unwrap();
-            sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, Some(&BTreeSet::new()), false).unwrap();
+            let (model, state) = read_calc(&pkg.encode().unwrap(), Some(&BTreeSet::new())).unwrap();
+            sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, Some(&BTreeSet::new()), false).unwrap();
             assert_eq!(saved_value(&pkg, &part, "B15").as_deref(), Some("30"), "{kind:?} array={array}");
             assert_eq!(saved_value(&pkg, &part, "C1").as_deref(), Some("2550"), "{kind:?} array={array}");
         }
@@ -164,7 +164,7 @@ fn bug58_manual_recalculation_updates_the_whole_fixed_array_only() {
     let only = BTreeSet::from([(0, 1, 2)]);
     let (model, state) = read_calc(&pkg.encode().unwrap(), Some(&only)).unwrap();
     assert!(state.source_complete && state.safety_tracked);
-    sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, Some(&only), false).unwrap();
+    sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, Some(&only), false).unwrap();
     assert_eq!(saved_value(&pkg, &part, "B15").as_deref(), Some("200"));
     assert_eq!(saved_value(&pkg, &part, "C1").as_deref(), Some("2550"));
 }
@@ -180,7 +180,7 @@ fn bug58_unsupported_shared_and_array_never_replace_source_or_dependent_cache() 
         pkg.set_part(&part, text.into_bytes()).unwrap();
         let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
         let empty = BTreeSet::new();
-        sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, if state.safety_tracked { None } else { Some(&empty) }, true).unwrap();
+        sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, if state.safety_tracked { None } else { Some(&empty) }, true).unwrap();
         assert_eq!(saved_value(&pkg, &part, "B15").as_deref(), Some("30"), "array={array}");
         assert_eq!(saved_value(&pkg, &part, "C1").as_deref(), Some("2550"), "array={array}");
     }
@@ -193,7 +193,7 @@ fn bug58_fixed_array_conditional_does_not_write_wrong_values() {
     pkg.set_part(&part, text.into_bytes()).unwrap();
     let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
     let empty = BTreeSet::new();
-    sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, if state.safety_tracked { None } else { Some(&empty) }, true).unwrap();
+    sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, if state.safety_tracked { None } else { Some(&empty) }, true).unwrap();
     let actual = (saved_value(&pkg, &part, "B1"), saved_value(&pkg, &part, "B15"), saved_value(&pkg, &part, "C1"));
     assert_eq!(actual, (Some("0".into()), Some("200".into()), Some("2610".into())));
     assert_eq!(saved_value(&pkg, &part, "B50").as_deref(), Some("100"));
@@ -206,7 +206,7 @@ fn bug58_shared_follower_outside_master_range_keeps_all_caches() {
     pkg.set_part(&part, text.into_bytes()).unwrap();
     let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
     assert!(!state.source_complete && !state.safety_tracked);
-    sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, Some(&BTreeSet::new()), true).unwrap();
+    sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, Some(&BTreeSet::new()), true).unwrap();
     assert_eq!(saved_value(&pkg, &part, "B15").as_deref(), Some("30"));
     assert_eq!(saved_value(&pkg, &part, "C1").as_deref(), Some("2550"));
 }
@@ -218,7 +218,7 @@ fn bug58_missing_array_output_does_not_save_an_inconsistent_total() {
     pkg.set_part(&part, text.into_bytes()).unwrap();
     let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
     assert!(!state.source_complete && !state.safety_tracked);
-    sheet::refresh_calculation_in(&mut pkg, &[part.clone()], &model, Some(&BTreeSet::new()), true).unwrap();
+    sheet::refresh_calculation_in(&mut pkg, std::slice::from_ref(&part), &model, &state.surrogates, Some(&BTreeSet::new()), true).unwrap();
     assert_eq!(saved_value(&pkg, &part, "B15"), None);
     assert_eq!(saved_value(&pkg, &part, "C1").as_deref(), Some("2550"));
 }

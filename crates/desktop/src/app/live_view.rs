@@ -83,6 +83,10 @@ impl Overlay {
     }
 }
 
+use designllm_workbook_ui::fill::Bounds as CellRange;
+
+type TargetRects = HashMap<(String, Option<(u32, u32)>), Vec<(u32, Bounds)>>;
+
 #[derive(Default)]
 pub(super) struct LiveView {
     pub enabled: bool,
@@ -103,7 +107,7 @@ pub(super) struct LiveView {
     pub(super) activity_shown: bool,
     overlays: Vec<Overlay>,
     marked: Vec<Overlay>,
-    pub(super) cell_rects: std::cell::RefCell<HashMap<(usize, ((u32, u32), (u32, u32))), Rect>>,
+    pub(super) cell_rects: std::cell::RefCell<HashMap<(usize, CellRange), Rect>>,
     playing: Option<Playing>,
     navigating: Option<Instant>,
     lookup: Option<PageLookup>,
@@ -115,7 +119,7 @@ struct PageLookup {
     batch: Arc<Batch>,
     revision: u64,
     next: u32,
-    found: HashMap<(String, Option<(u32, u32)>), Vec<(u32, Bounds)>>,
+    found: TargetRects,
 }
 
 impl LiveView {
@@ -296,7 +300,7 @@ impl LiveView {
         json!({"kind":kind, "ids":[o.id], "rect":cell_rect.unwrap_or_else(|| json!(o.rect)), "rect_space":if o.id.contains('!') { "screen_px" } else { "page_emu" }, "page_index":o.page, "label":o.label})
     }
 
-    pub(super) fn cell_flashes(&self, artifact: &str) -> Vec<(usize, ((u32, u32), (u32, u32)), f32, &str)> {
+    pub(super) fn cell_flashes(&self, artifact: &str) -> Vec<(usize, CellRange, f32, &str)> {
         let now = Instant::now();
         self.overlays.iter().filter(|o| o.batch.artifact == artifact && !o.remaining(now).is_zero()).chain(self.marked.iter().filter(|mark| {
             mark.batch.artifact == artifact && !self.overlays.iter().any(|o| o.id == mark.id && Arc::ptr_eq(&o.batch, &mark.batch) && !o.remaining(now).is_zero())
@@ -674,7 +678,7 @@ impl DesktopApp {
             };
             let max_zoom = if clicked { 2. } else { self.view_ref().zoom };
             if let Some((zoom, _)) =
-                board::settle_zoom(&world, |rect| crate::board::fit_zoom(rect, room.shrink(16.), max_zoom), 4)
+                board::settle_zoom(world, |rect| crate::board::fit_zoom(rect, room.shrink(16.), max_zoom), 4)
             {
                 let Some(world) = world(zoom) else { return };
                 let local = crate::board::to_screen(world, Pos2::ZERO, zoom);
@@ -815,7 +819,7 @@ impl DesktopApp {
                     let weak = batch.read_only;
                     if entries.len() > 1 {
                         let verb = match entry.action { Action::Create => "생성", Action::Move => "이동", Action::Resize => "크기 변경", Action::Delete => "삭제", Action::Text => "수정", Action::Select => "선택", Action::Visit => "변경" };
-                        let kinds: Vec<_> = entries.iter().filter_map(|s| s.label.split('·').nth(1)).map(|s| s.trim().split_whitespace().next().unwrap_or("")).collect();
+                        let kinds: Vec<_> = entries.iter().filter_map(|s| s.label.split('·').nth(1)).map(|s| s.split_whitespace().next().unwrap_or("")).collect();
                         let title = format!("{verb} {}개 · {}", entries.len(), kinds.join(", "));
                         let id = ui.make_persistent_id(("live-group", Arc::as_ptr(batch) as usize, *i));
                         let open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);

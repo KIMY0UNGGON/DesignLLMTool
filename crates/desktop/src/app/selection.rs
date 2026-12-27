@@ -603,7 +603,7 @@ impl DesktopApp {
             _ => None,
         };
         let font = theme::display_font(false, 13.0);
-        let kind_width = chart_kind.map(|label| 10.0 + ui.painter().layout_no_wrap(crate::i18n::tr(&label).into_owned(), font.clone(), palette.ink).size().x + 2.0 + 16.0 + 4.0);
+        let kind_width = chart_kind.map(|label| 10.0 + ui.painter().layout_no_wrap(crate::i18n::tr(label).into_owned(), font.clone(), palette.ink).size().x + 2.0 + 16.0 + 4.0);
         let sheet_toggle = commands::available("figure.toggle_sheet");
         let sheet_width = if sheet_toggle { 32.0 + 2.0 } else { 0.0 };
         let width = kind_width.map_or(0.0, |width| width + 2.0 + sheet_width + 9.0 + 2.0) + 32.0 + 2.0 + 32.0 + 8.0 + 2.0;
@@ -630,7 +630,7 @@ impl DesktopApp {
                                 if response.hovered() {
                                     ui.painter().rect_filled(button, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
                                 }
-                                ui.painter().text(Pos2::new(button.left() + 10.0, button.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font.clone(), palette.ink);
+                                ui.painter().text(Pos2::new(button.left() + 10.0, button.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), font.clone(), palette.ink);
                                 icons::paint(ui, Rect::from_min_size(Pos2::new(button.right() - 20.0, button.center().y - 8.0), Vec2::splat(16.0)), "chev-down", palette.ink_3);
                                 let response = response.on_hover_text(crate::i18n::tr("차트 종류"));
                                 widgets::button_info(&response, &format!("{} {}", crate::i18n::tr("차트 종류"), crate::i18n::tr(label)));
@@ -763,12 +763,12 @@ impl DesktopApp {
             }
             Tool::Size(label) => {
                 let font = theme::display_font(false, 13.0);
-                let text = ui.painter().layout_no_wrap(crate::i18n::tr(&label).into_owned(), font.clone(), palette.ink).size().x;
+                let text = ui.painter().layout_no_wrap(crate::i18n::tr(label).into_owned(), font.clone(), palette.ink).size().x;
                 let (rect, response) = ui.allocate_exact_size(Vec2::new(10.0 + text + 2.0 + 16.0 + 4.0, 32.0), Sense::click());
                 if response.hovered() {
                     ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
                 }
-                ui.painter().text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink);
+                ui.painter().text(Pos2::new(rect.left() + 10.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), font, palette.ink);
                 icons::paint(ui, Rect::from_min_size(Pos2::new(rect.right() - 20.0, rect.center().y - 8.0), Vec2::splat(16.0)), "chev-down", palette.ink_3);
                 let response = response.on_hover_text(crate::i18n::tr("글자 크기"));
                 widgets::button_info(&response, &format!("{} {label}", crate::i18n::tr("글자 크기")));
@@ -862,7 +862,7 @@ impl DesktopApp {
         let style = &node.style;
         match action {
             Action::Stroke => popup(response, |ui| {
-                let colour = super::properties::paints(&style.stroke).then(|| style.stroke.clone()).unwrap_or_else(|| String::from("#566479"));
+                let colour = if super::properties::paints(&style.stroke) { style.stroke.clone() } else { String::from("#566479") };
                 if let Some(new) = super::properties::row(ui, palette, Some("색"), |ui| {
                     let width = ui.available_width();
                     super::properties::colour_field(ui, palette, id("stroke"), width, Some(&colour))
@@ -1068,7 +1068,7 @@ fn toolbar_size(ui: &Ui, tools: &[Tool]) -> Vec2 {
         .map(|tool| match tool {
             Tool::Sep => 9.0,
             Tool::Split { .. } => 46.0,
-            Tool::Size(label) => 10.0 + ui.painter().layout_no_wrap(crate::i18n::tr(&label).into_owned(), theme::display_font(false, 13.0), Color32::BLACK).size().x + 2.0 + 16.0 + 4.0,
+            Tool::Size(label) => 10.0 + ui.painter().layout_no_wrap(crate::i18n::tr(label).into_owned(), theme::display_font(false, 13.0), Color32::BLACK).size().x + 2.0 + 16.0 + 4.0,
             _ => 32.0,
         })
         .sum();
@@ -1091,7 +1091,7 @@ fn tool_button(ui: &mut Ui, palette: &theme::Palette, icon: Option<&str>, active
     }
     widgets::control_info(&response, &crate::i18n::tr(hint), egui::accesskit::Role::Button, active);
     widgets::focus_ring(ui, &response, palette);
-    response.on_hover_text(crate::i18n::tr(&hint))
+    response.on_hover_text(crate::i18n::tr(hint))
 }
 
 /// A small popover under a toolbar control with its value fields.
@@ -1147,7 +1147,7 @@ fn resized_bounds(start: designllm_contracts::Rect, corner: usize, delta: Vec2, 
     let dx = (f64::from(delta.x) * page_size.width as f64 / f64::from(page_rect.width())).round() as i64;
     let dy = (f64::from(delta.y) * page_size.height as f64 / f64::from(page_rect.height())).round() as i64;
     let (left, top, right, bottom) = (start.x, start.y, start.x + start.width, start.y + start.height);
-    let (moved_x, fixed_x) = if corner % 2 == 0 { (left + dx, right) } else { (right + dx, left) };
+    let (moved_x, fixed_x) = if corner.is_multiple_of(2) { (left + dx, right) } else { (right + dx, left) };
     let (moved_y, fixed_y) = if corner < 2 { (top + dy, bottom) } else { (bottom + dy, top) };
     let bounds = designllm_contracts::Rect {
         x: moved_x.min(fixed_x),
@@ -1216,7 +1216,7 @@ fn refusal_callout_with(
                     ui.horizontal(|ui| {
                         let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
                         icons::paint(ui, icon_rect, "state-error", palette.danger);
-                        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(&reason)).font(theme::display_font(false, 12.0)).color(palette.ink)).wrap());
+                        ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr(reason)).font(theme::display_font(false, 12.0)).color(palette.ink)).wrap());
                     });
                     if buttons {
                         ui.horizontal(|ui| {
@@ -1254,13 +1254,13 @@ fn callout_button(ui: &mut Ui, palette: &theme::Palette, icon: &str, label: &str
 /// A callout button with the ring of its box (`danger-ring` on a refusal, `warn-ring` on a warning).
 fn callout_button_ring(ui: &mut Ui, palette: &theme::Palette, icon: &str, label: &str, ring: Color32) -> egui::Response {
     let font = theme::display_font(false, 12.0);
-    let text_width = ui.painter().layout_no_wrap(crate::i18n::tr(&label).into_owned(), font.clone(), palette.ink).size().x;
+    let text_width = ui.painter().layout_no_wrap(crate::i18n::tr(label).into_owned(), font.clone(), palette.ink).size().x;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(8.0 + 16.0 + 6.0 + text_width + 10.0, 28.0), Sense::click());
     let fill = if response.hovered() { palette.surface_2 } else { palette.field };
     // The ring sits outside the 28 px button, as the mockup's `box-shadow: 0 0 0 1px` does (outer 30).
     ui.painter().rect(rect, CornerRadius::same(theme::RADIUS_CONTROL), fill, Stroke::new(1.0, ring), StrokeKind::Outside);
     icons::paint(ui, Rect::from_min_size(rect.min + Vec2::new(8.0, 6.0), Vec2::splat(16.0)), icon, palette.ink_2);
-    ui.painter().text(rect.min + Vec2::new(30.0, 14.0), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink);
+    ui.painter().text(rect.min + Vec2::new(30.0, 14.0), Align2::LEFT_CENTER, crate::i18n::tr(label), font, palette.ink);
     widgets::button_info(&response, &crate::i18n::tr(label));
     widgets::focus_ring(ui, &response, palette);
     response
@@ -1334,14 +1334,14 @@ const AGENT_OUTSET: f32 = 3.0;
 /// The rectangle of an agent's name tag for a node frame (tokens.json `agent-tag`): 18 high, 6 px side padding,
 /// left = frame.left − 3, bottom = frame.top − 5 (2 above the outline's outer edge).
 fn tag_rect(painter: &egui::Painter, frame_top_left: Pos2, text: &str) -> Rect {
-    let width = painter.layout_no_wrap(crate::i18n::tr(&text).into_owned(), theme::display_font(true, 11.0), Color32::WHITE).size().x + 12.0;
+    let width = painter.layout_no_wrap(crate::i18n::tr(text).into_owned(), theme::display_font(true, 11.0), Color32::WHITE).size().x + 12.0;
     Rect::from_min_size(Pos2::new(frame_top_left.x - AGENT_OUTSET, frame_top_left.y - AGENT_OUTSET - 2.0 - 18.0), Vec2::new(width, 18.0))
 }
 
 /// The agent's name tag (§5.5, mockup `.atag`): 11 px bold `on-agent` text on the agent colour, corners 4·4·4·0.
 fn name_tag(painter: &egui::Painter, frame_top_left: Pos2, text: &str, fill: Color32, ink: Color32) {
     let tag = tag_rect(painter, frame_top_left, text);
-    let galley = painter.layout_no_wrap(crate::i18n::tr(&text).into_owned(), theme::display_font(true, 11.0), ink);
+    let galley = painter.layout_no_wrap(crate::i18n::tr(text).into_owned(), theme::display_font(true, 11.0), ink);
     painter.rect_filled(tag, CornerRadius { nw: 4, ne: 4, se: 4, sw: 0 }, fill);
     let text_top = tag.center().y - galley.size().y / 2.0;
     painter.galley(Pos2::new(tag.left() + 6.0, text_top), galley, ink);

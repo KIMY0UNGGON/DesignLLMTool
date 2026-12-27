@@ -149,8 +149,7 @@ pub(crate) fn marked_bytes(
     context: &EngineContext<'_>,
 ) -> DltResult<Vec<u8>> {
     ops::apply_operations(&mut state, marks, &original.styles, context.assets)?;
-    let mut marked = artifact.clone();
-    engine::store_state(&mut marked, state)?;
+    let marked = engine::with_state(artifact, state)?;
     Ok(engine.encode_with_released(&marked, context)?.0.bytes)
 }
 

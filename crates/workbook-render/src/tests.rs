@@ -281,6 +281,22 @@ fn page_indices_run_across_sheets_and_selection_keeps_the_order_asked() {
 }
 
 #[test]
+fn scale_audit_selecting_one_page_of_a_long_workbook_preserves_the_scene() {
+    let mut ws = sheet("One");
+    ws.cells.insert("A1".into(), text_cell("a"));
+    let mut scene = layout(&[ws], &Stub, &LayoutOptions::default()).unwrap();
+    scene.metadata.insert("source".into(), "book".into());
+    scene.pages = (0..10_000).map(|page_index| RenderPage { page_index, ..scene.pages[0].clone() }).collect();
+    let picked = select_pages(&scene, Some(&[9999]));
+    assert_eq!(picked.pages.len(), 1);
+    assert_eq!(picked.pages[0].page_index, 9999);
+    assert_eq!(picked.metadata, scene.metadata);
+    assert_eq!(picked.font_fingerprint, scene.font_fingerprint);
+    let repeated = select_pages(&picked, Some(&[9999, 0, 9999]));
+    assert_eq!(repeated.pages.len(), 2);
+}
+
+#[test]
 fn a_hidden_sheet_and_an_empty_sheet_print_nothing() {
     let mut hidden = sheet("Hidden");
     hidden.visible = false;
@@ -389,7 +405,7 @@ fn a_picture_crossing_a_page_break_prints_each_part_on_its_page_and_the_parts_ad
         .iter()
         .flat_map(|p| p.primitives.iter())
         .filter_map(|p| match p {
-            Primitive::Image { image_crop_pixel_rect: Some(rect), .. } => Some(rect.clone()),
+            Primitive::Image { image_crop_pixel_rect: Some(rect), .. } => Some(*rect),
             _ => None,
         })
         .collect();

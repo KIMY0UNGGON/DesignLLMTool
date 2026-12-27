@@ -25,7 +25,7 @@ fn paint(c: Rgba) -> Paint<'static> {
 }
 
 pub(crate) fn encode_png(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: &RenderProfile, region: Option<Rect>, assets: &dyn AssetStore, diags: &mut Diags) -> DltResult<Vec<u8>> {
-    write_png(&raster_page(glyphs, page, profile, region, assets, diags)?, profile.dpi)
+    write_png(raster_page(glyphs, page, profile, region, assets, diags)?, profile.dpi)
 }
 
 /// The pixels of [`encode_png`] (premultiplied alpha), before PNG encoding.
@@ -159,7 +159,7 @@ pub(crate) fn raster_page(glyphs: &GlyphSource<'_>, page: &RenderPage, profile: 
                         pm.draw_pixmap(0, 0, src.as_ref(), &quality, t, clip);
                     }
                     other => {
-                        let error = match other { Err(e) => Some(e), Ok(_) => None };
+                        let error = other.err();
                         let reason = error.as_ref().map(|error| error.message.as_str()).unwrap_or("empty image");
                         let code = error.as_ref().and_then(crop_diagnostic_code).unwrap_or("image_not_rendered");
                         diags.add(code, format!("Image {node_id} is shown as a placeholder: {reason}"), Some(node_id), true);
@@ -227,15 +227,12 @@ pub(crate) fn shape_path(kind: ShapeKind, x: f32, y: f32, w: f32, h: f32) -> Opt
 }
 
 /// PNG with straight alpha and a pHYs chunk recording the DPI.
-fn write_png(pm: &Pixmap, dpi: u32) -> DltResult<Vec<u8>> {
-    let mut data = Vec::with_capacity(pm.data().len());
-    for p in pm.pixels() {
-        let c = p.demultiply();
-        data.extend_from_slice(&[c.red(), c.green(), c.blue(), c.alpha()]);
-    }
+fn write_png(pm: Pixmap, dpi: u32) -> DltResult<Vec<u8>> {
+    let (width, height) = (pm.width(), pm.height());
+    let data = pm.take_demultiplied();
     let mut out = Vec::new();
     {
-        let mut enc = png::Encoder::new(&mut out, pm.width(), pm.height());
+        let mut enc = png::Encoder::new(&mut out, width, height);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let ppm = (f64::from(dpi) / 0.0254).round() as u32;
@@ -260,10 +257,7 @@ fn fill_paint(style: &Style, value: &str, bounds: Rect, k: f32, opacity: f32, no
             tiny_skia::GradientStop::new(s.pos_milli.min(1000) as f32 / 1000.0, tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a))
         })).collect();
         let shader = tiny_skia::LinearGradient::new(tiny_skia::Point::from_xy(a.x as f32 * k, a.y as f32 * k), tiny_skia::Point::from_xy(b.x as f32 * k, b.y as f32 * k), stops, tiny_skia::SpreadMode::Pad, Transform::identity())?;
-        let mut p = Paint::default();
-        p.shader = shader;
-        p.anti_alias = true;
-        return Some(p);
+        return Some(Paint { shader, anti_alias: true, ..Default::default() });
     }
     diags.color(value, node).map(|c| paint(faded(c, opacity)))
 }
@@ -360,4 +354,25 @@ fn draw_path(pm: &mut Pixmap, node: &str, bounds: Rect, path: &PathSpec, style: 
     shadows_v12(pm, style, k, op, window, &|dx, dy, _spread| turned(p.clone().transform(Transform::from_translate(dx, dy)), turn), mask, node, diags);
     if let Some(fill) = fill_paint(style, &style.fill, bounds, k, op, node, diags) { pm.fill_path(&p, &fill, effects::sk_fill_rule(path.fill_rule), base, mask); }
     stroke_v12(pm, &p, style, style.stroke_width, k, op, base, mask, node, diags);
+}
+
+#[test]
+fn scale_audit_png_straight_alpha_and_resolution() {
+    let mut pm = Pixmap::new(3, 2).unwrap();
+    pm.data_mut().copy_from_slice(&[
+        0, 0, 0, 0, 1, 0, 1, 1, 63, 32, 127, 127,
+        0, 32, 64, 128, 252, 32, 50, 254, 3, 5, 7, 255,
+    ]);
+    let mut expected = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut expected, 3, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_pixel_dims(Some(png::PixelDimensions { xppu: 5669, yppu: 5669, unit: png::Unit::Meter }));
+        enc.write_header().unwrap().write_image_data(&[
+            0, 0, 0, 0, 255, 0, 255, 1, 126, 64, 255, 127,
+            0, 64, 128, 128, 253, 32, 50, 254, 3, 5, 7, 255,
+        ]).unwrap();
+    }
+    assert_eq!(write_png(pm, 144).unwrap(), expected);
 }

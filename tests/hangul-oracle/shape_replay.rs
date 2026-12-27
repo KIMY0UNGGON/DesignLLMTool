@@ -359,7 +359,7 @@ impl Replay<'_> {
         self.with(|ctx| {
             let artifact = self.open(&break_style(self.base), ctx).unwrap();
             for step in [Step::Style(1, "강조 문단"), Step::New(1, "강조 문단", "새 문단")] {
-                let error = self.engine.prepare_change(&artifact, &operations(&artifact, step), ctx).err().expect("refused");
+                let error = self.engine.prepare_change(&artifact, &operations(&artifact, step), ctx).expect_err("refused");
                 assert!(error.message.contains("강조 문단"), "{}", error.message);
             }
         });
@@ -454,7 +454,7 @@ impl Replay<'_> {
                 (with_list(&a, 1, TextListKind::Numbered, 0, Some("%1.")), "number format"),
                 (Operation::JoinList { paragraph_id: id(&a, 1), list_of: id(&a, 2) }, "not a list item"),
             ] {
-                let error = apply(&a, operation).err().expect("refused");
+                let error = apply(&a, operation).expect_err("refused");
                 assert!(error.contains(reason), "{error}");
             }
         });

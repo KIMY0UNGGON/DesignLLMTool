@@ -284,7 +284,7 @@ impl DesktopApp {
     /// `path_add_placed` clears it, and `path_add_refused` puts it back here, open, with the reason.
     fn path_form(&mut self, ui: &mut Ui, palette: &theme::Palette, open_id: egui::Id, draft_id: egui::Id) {
         // Taken out of the menu's memory for this frame and put back at its end: the text is moved, not cloned, each frame.
-        let mut draft = ui.data_mut(|data| data.remove_temp::<PathDraft>(draft_id)).unwrap_or_else(PathDraft::new);
+        let mut draft = ui.data_mut(|data| data.remove_temp::<PathDraft>(draft_id)).unwrap_or_default();
         let mut changed = false;
         let mut place = false;
         ui.add_space(4.0);

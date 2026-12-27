@@ -216,10 +216,7 @@ mod tests {
 
     /// The plan of an edit to paragraph 0 of section 0 (text changes allowed there; every paragraph keeps its origin).
     fn text_edit_plan(paragraphs: usize) -> guard::Plan {
-        let mut plan = guard::Plan::default();
-        plan.origin = vec![(0..paragraphs).map(Some).collect()];
-        plan.edited.insert((0, 0));
-        plan
+        guard::Plan { origin: vec![(0..paragraphs).map(Some).collect()], edited: [(0, 0)].into(), ..Default::default() }
     }
 
     #[test]

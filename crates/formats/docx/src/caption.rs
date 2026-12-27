@@ -366,7 +366,7 @@ fn style_paragraph(xml: &[u8], style_id: &str, place: Place) -> DltResult<Vec<u8
         let before = paragraph.prev_sibling_element();
         let held = match before {
             Some(node) if is_w(node, "p") => Some(node),
-            Some(node) if is_w(node, "tbl") => node.descendants().filter(|n| is_w(*n, "p")).last(),
+            Some(node) if is_w(node, "tbl") => node.descendants().rfind(|n| is_w(*n, "p")),
             _ => None,
         };
         if let Some(held) = held.filter(|p| !has_keep_next(*p)) {
@@ -432,7 +432,7 @@ fn style_tracked(xml: &[u8], style_id: &str, place: Place, tracked: &mut Tracked
                 splices.push(put_ppr(xml, &tree, paragraph, &caption)?);
             }
             Some(before) if is_w(before, "tbl") => {
-                if let Some(last) = before.descendants().filter(|n| is_w(*n, "p")).last().filter(|p| !has_keep_next(*p)) {
+                if let Some(last) = before.descendants().rfind(|n| is_w(*n, "p")).filter(|p| !has_keep_next(*p)) {
                     let mut parts = ppr_parts(&tree, last);
                     if !tree::has_part(&parts, "w:pPrChange") {
                         let change = tracked.properties_change(&old_properties(&parts))?;

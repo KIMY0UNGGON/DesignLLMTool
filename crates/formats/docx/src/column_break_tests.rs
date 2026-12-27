@@ -1,4 +1,4 @@
-//! Insert > Column Break (`column_break.rs`) against the paragraphs Word 16 wrote (`word-oracle/merged_cell_and_break_cases.py`),
+//! Insert > Column Break (`column_break.rs`) against the paragraphs Word 16 wrote (`office merged_cell_and_break_cases`),
 //! which are the same with one column and with two.
 
 use designllm_contracts::{Operation, TextRange};

@@ -136,6 +136,7 @@ impl PdfReading {
     /// 6. No page marked read carries a blocking diagnostic.
     /// 7. `read_pages` equals the set of `page_reports` pages. Each evidence item has `source_sha256`, sits on a read page,
     ///    and each page's `evidence_count` equals the evidence returned for that page.
+    ///
     /// A refusal names pages and fixed text only. It never carries evidence text or reader messages.
     pub(crate) fn validate(&mut self, source_sha256: &str, requested: &[u32]) -> DltResult<()> {
         let reports: Vec<(u32, bool)> = self.page_reports.iter().map(|page| (page.physical_page_index, page.read)).collect();
@@ -147,7 +148,7 @@ impl PdfReading {
         let requested_set: BTreeSet<u32> = requested.iter().copied().collect();
         let named = |page: u32| -> bool {
             if requested.is_empty() {
-                self.page_count.map_or(true, |count| page < count)
+                self.page_count.is_none_or(|count| page < count)
             } else {
                 requested_set.contains(&page)
             }
@@ -872,10 +873,12 @@ impl Workspace {
         Ok((row, engine, artifact, hash))
     }
     /// Normalized (revision 0) engine snapshot; restore(snapshot(x)) must reproduce the bytes.
-    pub(crate) fn snapshot_of(engine: &dyn EngineAdapter, artifact: &Artifact) -> DltResult<(Vec<u8>, String)> {
-        let mut normalized = artifact.clone();
-        normalized.revision = 0;
-        let bytes = engine.snapshot(&normalized)?;
+    pub(crate) fn snapshot_of(engine: &dyn EngineAdapter, artifact: &mut Artifact) -> DltResult<(Vec<u8>, String)> {
+        // Restore the caller's revision before propagating even a failed snapshot.
+        let revision = std::mem::take(&mut artifact.revision);
+        let snapshot = engine.snapshot(artifact);
+        artifact.revision = revision;
+        let bytes = snapshot?;
         snapshot_guard::check(&bytes)?;
         let back = engine.restore(&bytes).map_err(|e| err(ErrorCode::Internal, format!("engine {} cannot restore its own snapshot: {}", engine.id(), e.message)))?;
         if engine.snapshot(&back)? != bytes {
@@ -902,14 +905,14 @@ impl Workspace {
     pub fn job_start_request(&self, job_id: &str) -> DltResult<JobStartRequest> { Ok(store::job_row(&self.conn, job_id)?.request) }
     /// Jobs in queued/running/validating (host.stop cancels these).
     pub fn active_jobs(&self) -> DltResult<Vec<Job>> {
-        store::job_ids_with_status(&self.conn, &["queued", "running", "validating"])?.iter().map(|id| self.job(id)).collect()
+        store::active_jobs(&self.conn)
     }
     /// Stored events with `event_seq > after_seq` (at most `limit`, 1..=1000).
     pub fn events_after(&self, after_seq: u64, limit: usize) -> DltResult<EventBatch> {
         let limit = limit.clamp(1, 1000);
         let last_seq = store::last_event_seq(&self.conn)?;
         let min_seq = store::min_event_seq(&self.conn)?;
-        let gap = match min_seq { Some(min) => after_seq + 1 < min, None => after_seq < last_seq };
+        let gap = match min_seq { Some(min) => after_seq.saturating_add(1) < min, None => after_seq < last_seq };
         if after_seq > last_seq || gap {
             let artifacts = store::artifact_rows(&self.conn)?.iter().map(store::ArtifactRow::summary).collect();
             return Ok(EventBatch { events: vec![], last_seq, resync_required: true, artifacts, ui_runs: vec![] });

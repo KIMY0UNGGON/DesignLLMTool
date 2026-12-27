@@ -136,7 +136,7 @@ pub(super) fn component_table_mapping_matches(
             }
         }
     }
-    if source.header_row_id.as_deref().map(|id| derived(id))
+    if source.header_row_id.as_deref().map(&derived)
         != materialized.header_row_id.as_deref().map(str::to_owned)
     {
         return false;

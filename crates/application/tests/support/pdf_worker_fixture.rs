@@ -56,7 +56,7 @@ fn oversized() {
 
 /// `cmd` keeps the inherited pipes open while `ping` runs for about two minutes. `ping` writes to nul, so nothing else is written.
 fn grandchild() {
-    Command::new(r"C:\Windows\System32\cmd.exe").args(["/c", "ping -n 120 127.0.0.1 >nul"]).spawn().expect("the grandchild starts");
+    drop(Command::new(r"C:\Windows\System32\cmd.exe").args(["/c", "ping -n 120 127.0.0.1 >nul"]).spawn().expect("the grandchild starts"));
 }
 
 /// Commits chunks until one of them cannot be committed. The failure is caught here, so the process does not abort: the only trace

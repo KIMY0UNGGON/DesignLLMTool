@@ -464,7 +464,8 @@ pub fn redact(text: &str) -> String {
 /// (prefix bytes, token bytes) when a secret starts at the beginning of `text`. The token characters are ASCII, so
 /// the character count is the byte count.
 fn secret_at(text: &str) -> Option<(usize, usize)> {
-    let shapes: [(&str, usize, fn(char) -> bool); 11] = [
+    type SecretShape = (&'static str, usize, fn(char) -> bool);
+    let shapes: [SecretShape; 11] = [
         ("sk-", 16, is_key_char),
         ("Bearer ", 8, is_bearer_char),
         ("AIza", 20, is_key_char),

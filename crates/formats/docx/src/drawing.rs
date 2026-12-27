@@ -1710,9 +1710,9 @@ pub(crate) fn draw(scene: &mut RenderScene, artifact: &Artifact, context: &Engin
         // The flow reports its placeholder as blocking; the object takes its place.
         scene.diagnostics.retain(|d| !(d.code == "inline_object_placeholder" && d.node_id.as_ref() == Some(&run_id)));
         let page = &scene.pages[page_index];
-        let size: Size = page.size.clone();
+        let size: Size = page.size;
         let setup = section_of(&page.id, document).map(|k| document.sections[k].setup.clone()).unwrap_or_else(|| PageSetup {
-            size: size.clone(),
+            size,
             margin_left: 0,
             margin_top: 0,
             margin_right: 0,

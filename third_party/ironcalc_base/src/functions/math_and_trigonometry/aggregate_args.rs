@@ -53,49 +53,6 @@ impl Model<'_> {
         ])
     }
 
-    pub(crate) fn rate_with_guess(
-        &mut self,
-        args: &[Node],
-        cell: CellReferenceIndex,
-    ) -> CalcResult {
-        let mut numbers = [0.0; 6];
-        for (i, arg) in args.iter().enumerate() {
-            numbers[i] = match self.get_number(arg, cell) {
-                Ok(_) if i == 5 && matches!(arg, Node::EmptyArgKind) => 0.1,
-                Ok(n) => n,
-                Err(e) => return e,
-            };
-        }
-        let [n, pmt, pv, fv, timing, mut r] = numbers;
-        if r <= -1.0 {
-            return CalcResult::new_error(Error::VALUE, cell, "Invalid initial rate".into());
-        }
-        let due = u8::from(timing != 0.0) as f64;
-        for _ in 0..50 {
-            if n <= 0.0 || r <= -1.0 || !r.is_finite() {
-                break;
-            }
-            let growth = (r.ln_1p() * n).exp_m1();
-            let derivative = n * (growth + 1.0) / (1.0 + r);
-            let (factor, slope) = if r.abs() < 1e-9 {
-                let slope = n * (n - 1.0) * 0.5;
-                (n + slope * r, slope)
-            } else {
-                (growth / r, (derivative - growth / r) / r)
-            };
-            let value = pv * (1.0 + growth) + pmt * (1.0 + due * r) * factor + fv;
-            if value == 0.0 {
-                return CalcResult::Number(r);
-            }
-            let step = value / (pv * derivative + pmt * (due * factor + (1.0 + due * r) * slope));
-            r -= step;
-            if step.abs() < 1e-10 && r > -1.0 {
-                return CalcResult::Number(r);
-            }
-        }
-        CalcResult::new_error(Error::NUM, cell, "RATE did not converge".into())
-    }
-
     // A constant predictor has zero slope. With an intercept the only
     // fitted value is the mean (the geometric mean for log regression).
     fn constant_fit(

@@ -347,6 +347,7 @@ pub struct PageNumber {
 
 /// A control of the body text that changes what the pages draw from the page it is on.
 #[derive(Debug, Clone)]
+#[expect(clippy::large_enum_variant, reason = "Boxing the public Note payload would change constructors and pattern matches in format engines")]
 pub enum ControlKind {
     Edge { edge: Edge, pages: Pages, align: VerticalAlign, story: Story },
     /// The page numbers from the page of the control on; None draws none.
@@ -858,7 +859,7 @@ impl<'a> Sheets<'a> {
                 if section.start_page > 0 {
                     number = section.start_page;
                 }
-                if section.starts_on == Pages::Even && number % 2 == 1 || section.starts_on == Pages::Odd && number % 2 == 0 {
+                if section.starts_on == Pages::Even && number % 2 == 1 || section.starts_on == Pages::Odd && number.is_multiple_of(2) {
                     number += 1;
                 }
             }

@@ -331,7 +331,7 @@ impl DesktopApp {
             content
         };
         let not_found = || String::from("선택한 항목의 위치를 찾지 못했습니다");
-        let (zoom, _) = super::board::settle_zoom(&selected_at, |content| crate::board::fit_zoom(content, board_rect, crate::board::ZOOM_MAX), 6)
+        let (zoom, _) = super::board::settle_zoom(selected_at, |content| crate::board::fit_zoom(content, board_rect, crate::board::ZOOM_MAX), 6)
             .ok_or_else(not_found)?;
         // The centring uses the selection at the zoom it gets: the pages are placed for that zoom.
         let content = selected_at(zoom).ok_or_else(not_found)?;
@@ -932,8 +932,8 @@ impl DesktopApp {
             "workbook.rename_sheet" | "workbook.delete_sheet" | "workbook.hide_sheet" | "workbook.unhide_sheet" => self.workbook_sheet_command(id, args),
             "workbook.sum" | "workbook.average" | "workbook.count" | "workbook.max" | "workbook.min" | "workbook.clear_contents" | "workbook.clear_all" | "workbook.clear_formats" | "workbook.sort_ascending" | "workbook.sort_descending" => self.workbook_edit_command(id),
             "workbook.indent_increase" | "workbook.indent_decrease" | "workbook.underline_double" => self.workbook_indent_command(id), "workbook.calc_mode_automatic" | "workbook.calc_mode_auto_except_tables" | "workbook.calc_mode_manual" | "workbook.calc_now" | "workbook.calc_sheet" => self.workbook_calc_command(id),
-            id if super::workbook::x5g::handles(id) => self.workbook_x5g_command(id, &args),
-            "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.filter_toggle" | "workbook.filter_apply" | "workbook.filter_clear" | "workbook.filter_reapply" | "workbook.filter_sort" => self.workbook_filter_command(id, &args),
+            id if super::workbook::x5g::handles(id) => self.workbook_x5g_command(id, args),
+            "workbook.freeze_panes" | "workbook.freeze_top_row" | "workbook.freeze_first_column" | "workbook.unfreeze" | "workbook.filter_toggle" | "workbook.filter_apply" | "workbook.filter_clear" | "workbook.filter_reapply" | "workbook.filter_sort" => self.workbook_filter_command(id, args),
             "workbook.border_all" | "workbook.border_outside" | "workbook.border_none" | "workbook.border_bottom" | "workbook.border_top" | "workbook.border_left" | "workbook.border_right" | "workbook.border_thick_outside" => self.workbook_border_command(id),
             "workbook.number_format" | "workbook.percent_style" | "workbook.comma_style" | "workbook.decimal_increase" | "workbook.decimal_decrease" => self.workbook_number_command(id, args),
             "workbook.font_family" | "workbook.font_size" | "workbook.font_grow" | "workbook.font_shrink"
@@ -1875,9 +1875,12 @@ impl DesktopApp {
                     return Ok(());
                 }
                 let preset = text(args, "preset").unwrap_or_default().to_owned();
-                if !(self.home.tile == "document" && matches!(preset.as_str(), "hwp_a4" | "hwpx_a4")) && !preset.is_empty() && designllm_contracts::frame_preset(&preset).is_none()
-                    && super::home::custom_size(&preset).is_none()
-                    && !(matches!(self.home.tile.as_str(), "figure" | "diagram") && designllm_contracts::figure_rules::figure_output_profile(&preset).is_some()) {
+                let known = preset.is_empty()
+                    || self.home.tile == "document" && matches!(preset.as_str(), "hwp_a4" | "hwpx_a4")
+                    || designllm_contracts::frame_preset(&preset).is_some()
+                    || super::home::custom_size(&preset).is_some()
+                    || matches!(self.home.tile.as_str(), "figure" | "diagram") && designllm_contracts::figure_rules::figure_output_profile(&preset).is_some();
+                if !known {
                     return Err("없는 크기입니다".into());
                 }
                 self.home_preset = preset;
@@ -2196,11 +2199,10 @@ impl DesktopApp {
             || patch.underline.is_some()
             || patch.strikethrough.is_some()
             || patch.baseline.is_some();
-        if !supports_effects {
-            if has_effects {
+        if !supports_effects
+            && has_effects {
                 return Err("대상 작업물이 복사한 효과나 글꼴 속성을 지원하지 않습니다".into());
             }
-        }
         let artifact = self.artifact.as_ref().ok_or("작업물을 아직 읽는 중입니다")?;
         let operations = node_ids
             .into_iter()
@@ -2211,12 +2213,12 @@ impl DesktopApp {
                 patch.clear.retain(|field| target_fields.contains(field));
                 let text_only_clears = [StyleField::FontWeight, StyleField::Underline, StyleField::Strikethrough, StyleField::Baseline];
                 if !patch.clear.is_empty() && !supports_effects {
-                    return Err("대상 작업물에서 기존 효과를 지울 수 없습니다".into());
+                    return Err("대상 작업물에서 기존 효과를 지울 수 없습니다");
                 }
                 if matches!(node.kind, NodeKind::Image | NodeKind::Line | NodeKind::Path | NodeKind::Group)
                     && patch.clear.iter().any(|field| text_only_clears.contains(field))
                 {
-                    return Err("대상 종류에서 기존 글꼴 효과를 지울 수 없습니다".into());
+                    return Err("대상 종류에서 기존 글꼴 효과를 지울 수 없습니다");
                 }
                 Ok(Operation::SetStyle { node_ids: vec![id], patch })
             })
@@ -2357,6 +2359,38 @@ pub(super) fn ungroup_operations(group: &Node, page_id: &str, base: u32) -> Vec<
     }
     operations.push(Operation::RemoveNode { node_id: group.id.clone() });
     operations
+}
+
+impl DesktopApp {
+    /// Takes back one change batch (`history.undo_change`), named by the batch's request id.
+    fn undo_batch(&mut self, args: &Value) -> Result<(), String> {
+        let change_id = text(args, "change_id").unwrap_or_default().to_owned();
+        let (workspace_id, artifact_id, revision) = match (self.context.as_ref(), self.active.as_ref()) {
+            (Some(context), Some(active)) => (context.workspace_id.clone(), active.id.clone(), active.revision),
+            _ => return Err("되돌릴 작업물이 열려 있지 않습니다".into()),
+        };
+        let (actor, allowed_intents) = self.change_actor_intents([Intent::Content, Intent::Design, Intent::Data].into_iter().collect());
+        let mut request = undo_change_request(&workspace_id, &artifact_id, revision, change_id);
+        request.actor = actor;
+        request.allowed_intents = allowed_intents;
+        let params = serde_json::to_value(request).map_err(|error| error.to_string())?;
+        self.call("history.undo_change", params, PendingAction::History);
+        Ok(())
+    }
+}
+
+/// The request that takes back one batch of changes, named by the batch's request id.
+pub(super) fn undo_change_request(workspace_id: &str, artifact_id: &str, revision: u64, change_id: String) -> designllm_contracts::UndoChangeRequest {
+    designllm_contracts::UndoChangeRequest {
+        request_id: new_id(),
+        actor: "desktop".into(),
+        workspace_id: workspace_id.into(),
+        artifact_id: artifact_id.into(),
+        expected_revision: revision,
+        change_id,
+        allowed_intents: [Intent::Content, Intent::Design, Intent::Data].into_iter().collect(),
+        job_ref: None,
+    }
 }
 
 #[cfg(test)]
@@ -2506,37 +2540,5 @@ mod tests {
             .collect();
         assert_eq!(placed, vec![("a".to_owned(), 1100, 2200), ("b".to_owned(), 1050, 2060)]);
         assert!(matches!(operations.last(), Some(Operation::RemoveNode { node_id }) if node_id == "group"));
-    }
-}
-
-impl DesktopApp {
-    /// Takes back one change batch (`history.undo_change`), named by the batch's request id.
-    fn undo_batch(&mut self, args: &Value) -> Result<(), String> {
-        let change_id = text(args, "change_id").unwrap_or_default().to_owned();
-        let (workspace_id, artifact_id, revision) = match (self.context.as_ref(), self.active.as_ref()) {
-            (Some(context), Some(active)) => (context.workspace_id.clone(), active.id.clone(), active.revision),
-            _ => return Err("되돌릴 작업물이 열려 있지 않습니다".into()),
-        };
-        let (actor, allowed_intents) = self.change_actor_intents([Intent::Content, Intent::Design, Intent::Data].into_iter().collect());
-        let mut request = undo_change_request(&workspace_id, &artifact_id, revision, change_id);
-        request.actor = actor;
-        request.allowed_intents = allowed_intents;
-        let params = serde_json::to_value(request).map_err(|error| error.to_string())?;
-        self.call("history.undo_change", params, PendingAction::History);
-        Ok(())
-    }
-}
-
-/// The request that takes back one batch of changes, named by the batch's request id.
-pub(super) fn undo_change_request(workspace_id: &str, artifact_id: &str, revision: u64, change_id: String) -> designllm_contracts::UndoChangeRequest {
-    designllm_contracts::UndoChangeRequest {
-        request_id: new_id(),
-        actor: "desktop".into(),
-        workspace_id: workspace_id.into(),
-        artifact_id: artifact_id.into(),
-        expected_revision: revision,
-        change_id,
-        allowed_intents: [Intent::Content, Intent::Design, Intent::Data].into_iter().collect(),
-        job_ref: None,
     }
 }

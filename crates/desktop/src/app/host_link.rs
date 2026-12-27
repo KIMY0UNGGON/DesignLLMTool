@@ -194,10 +194,10 @@ impl DesktopApp {
         let palette = crate::theme::palette(ctx);
         let shown = crate::widgets::dialog_with_choices(ctx, &palette, Id::new("host-link-lost"), HOST_LOST, crate::widgets::DialogPlace::Modal, |ui| {
             if let Some(failure) = &self.host_link.failure {
-                ui.label(crate::i18n::tr(&failure));
+                ui.label(crate::i18n::tr(failure));
             }
             if close_work {
-                ui.label(crate::i18n::tr(&HOST_LOST_CLOSE_NOTE));
+                ui.label(crate::i18n::tr(HOST_LOST_CLOSE_NOTE));
             }
             ((), vec![
                 DialogChoice::new(RECONNECT, DialogButton::Primary).enabled(can_restart).human_only(),

@@ -12,12 +12,7 @@ use designllm_contracts::{
 use designllm_core::Workspace;
 use serde_json::{json, Value};
 
-use super::{core_request, review_refusal_with};
-
-// The integration tests' test canvas engine (SetText and SetStyle on one text node), so the workspace has an artifact.
-#[allow(dead_code)]
-#[path = "../tests/support/engine.rs"]
-mod engine;
+use super::{core_request, engine, review_refusal_with};
 
 struct NoRenderer;
 

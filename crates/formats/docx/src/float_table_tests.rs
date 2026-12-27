@@ -67,7 +67,8 @@ fn word_16_floating_tables_stand_at_their_anchor_and_the_lines_go_around_them() 
     }
     let page = r#"w:vertAnchor="page" w:horzAnchor="margin""#;
     // name, paragraphs before, tblpPr, width, Word lines (text, baseline, x).
-    let cases: [(&str, usize, String, u32, &[(&str, f64, f64)]); 7] = [
+    type AnchorCase<'a> = (&'a str, usize, String, u32, &'a [(&'a str, f64, f64)]);
+    let cases: [AnchorCase<'_>; 7] = [
         ("page_y", 1, format!(r#"{page} w:tblpY="2880""#), 9360, &[("A1", 83.18, 72.0), ("B1", 96.98, 72.0), ("B4", 138.38, 72.0), ("B5", 198.5, 72.0), ("r1", 155.66, 77.3)]),
         ("margin_y", 1, r#"w:vertAnchor="margin" w:horzAnchor="margin" w:tblpY="1440""#.to_string(), 9360, &[("B4", 138.38, 72.0), ("B5", 198.5, 72.0), ("r1", 155.66, 77.3)]),
         ("text_y", 1, r#"w:vertAnchor="text" w:horzAnchor="margin" w:tblpY="1032""#.to_string(), 9360, &[("B3", 124.58, 72.0), ("B4", 192.02, 72.0), ("r1", 149.06, 77.3)]),
@@ -198,7 +199,8 @@ fn word_16_lays_out_a_floating_table_after_its_cells_are_edited_and_its_saved_fi
     use designllm_contracts::{EngineAdapter, EngineContext};
     // Word 16 drew the product's saved files (float_table_cases.py pdf, record 422) and opened them without repairing them.
     // case, edit, Word lines (text, baseline, x).
-    let expected: [(&str, &str, &[(&str, f64, f64)]); 4] = [
+    type EditCase<'a> = (&'a str, &'a str, &'a [(&'a str, f64, f64)]);
+    let expected: [EditCase<'_>; 4] = [
         // The table grows by two lines: the lines before it that meet it and those after it go lower.
         ("ko_over", "grow", &[("A1", 83.18, 72.0), ("A2", 172.22, 72.0), ("B1", 199.82, 72.0), ("B12", 351.65, 72.0), ("r3", 157.94, 77.3)]),
         // Enter adds a paragraph to the cell of a table placed from its place in the flow.

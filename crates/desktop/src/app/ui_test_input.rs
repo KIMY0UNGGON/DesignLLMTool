@@ -330,8 +330,10 @@ fn key_event(key: Key, pressed: bool, held: Modifiers) -> Event {
     Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: held }
 }
 
+type InputFrame = (Vec<Event>, Option<Modifiers>);
+
 /// The frames of one event, each a list of egui events with the modifiers held.
-fn frames_of(event: &UiInputEvent) -> Result<Vec<(Vec<Event>, Option<Modifiers>)>, String> {
+fn frames_of(event: &UiInputEvent) -> Result<Vec<InputFrame>, String> {
     let pointer = |pos: Pos2, kind: UiPointerButton, pressed: bool, held: Modifiers| Event::PointerButton {
         pos,
         button: button(kind),
@@ -616,7 +618,7 @@ impl DesktopApp {
         }
         if let Some(held) = next.modifiers {
             // Held with what a person holds, not in place of it.
-            input.modifiers = input.modifiers | held;
+            input.modifiers |= held;
         }
         if !next.events.is_empty() {
             // A person types into the window they look at.

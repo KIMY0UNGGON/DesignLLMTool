@@ -82,7 +82,8 @@ impl Default for Limits {
 #[derive(Clone, Debug)]
 struct Entry {
     name: String,
-    data: Vec<u8>,
+    // Clones share the decoded payload until set_part replaces it in one package.
+    data: Arc<Vec<u8>>,
     /// Position of the entry in the source archive. Its bytes are copied from there while `modified` is false.
     source_index: Option<usize>,
     /// True when the payload was replaced or the entry was added after `open`.
@@ -97,6 +98,8 @@ struct Entry {
 pub struct Package {
     entries: Vec<Entry>,
     index: BTreeMap<String, usize>,
+    lowercase_names: BTreeSet<String>,
+    decoded_bytes: u64,
     source: Option<Arc<[u8]>>,
 }
 
@@ -135,7 +138,9 @@ impl Package {
                 return Err(error(ErrorCode::InvalidArgument, DIAG_MALFORMED, "entries overlap in the source archive"));
             }
         }
-        let mut entries = Vec::new();
+        let mut entries = Vec::with_capacity(scanned);
+        let mut lowercase_names = BTreeSet::new();
+        let mut total: u64 = 0;
         {
             let mut archive = ZipArchive::new(Cursor::new(&source[..]))
                 .map_err(|e| error(ErrorCode::InvalidArgument, DIAG_MALFORMED, format!("ZIP directory is unreadable: {e}")))?;
@@ -148,8 +153,6 @@ impl Package {
                     format!("central directory lists {} records but {} distinct entries", scanned, archive.len()),
                 ));
             }
-            let mut seen_lowercase = BTreeSet::new();
-            let mut total: u64 = 0;
             for index in 0..archive.len() {
                 let (name, declared, compressed, encrypted, method) = {
                     let raw = archive
@@ -162,7 +165,7 @@ impl Package {
                     (name, raw.size(), raw.compressed_size(), raw.encrypted(), raw.compression())
                 };
                 validate_name(&name, true)?;
-                if !seen_lowercase.insert(name.to_ascii_lowercase()) {
+                if !lowercase_names.insert(name.to_ascii_lowercase()) {
                     return Err(error(ErrorCode::InvalidArgument, DIAG_DUPLICATE, format!("duplicate package entry {name:?}")));
                 }
                 if encrypted {
@@ -202,11 +205,11 @@ impl Package {
                 if data.len() as u64 != declared {
                     return Err(error(ErrorCode::InvalidArgument, DIAG_SIZE, format!("entry {name:?} size does not match its header")));
                 }
-                entries.push(Entry { name, data, source_index: Some(index), modified: false });
+                entries.push(Entry { name, data: Arc::new(data), source_index: Some(index), modified: false });
             }
         }
         let index = build_index(&entries);
-        Ok(Self { entries, index, source: Some(source) })
+        Ok(Self { entries, index, lowercase_names, decoded_bytes: total, source: Some(source) })
     }
 
     /// Entry names in archive order (new entries follow the original order).
@@ -245,35 +248,39 @@ impl Package {
         if bytes.len() as u64 > limits.max_entry_bytes {
             return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, format!("part {name:?} exceeds the per-entry size limit")));
         }
-        let current_total: u64 = self.entries.iter().map(|e| e.data.len() as u64).sum();
         if let Some(&position) = self.index.get(name) {
             let entry = &mut self.entries[position];
-            if entry.data == bytes {
+            if entry.data.as_slice() == bytes {
                 return Ok(());
             }
-            let next_total = current_total.saturating_sub(entry.data.len() as u64).saturating_add(bytes.len() as u64);
+            let next_total = self.decoded_bytes.saturating_sub(entry.data.len() as u64).saturating_add(bytes.len() as u64);
             if next_total > limits.max_total_bytes {
                 return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package exceeds the total uncompressed size limit"));
             }
-            entry.data = bytes;
+            self.decoded_bytes = next_total;
+            entry.data = Arc::new(bytes);
             entry.modified = true;
             return Ok(());
         }
-        if current_total.saturating_add(bytes.len() as u64) > limits.max_total_bytes {
+        let next_total = self.decoded_bytes.saturating_add(bytes.len() as u64);
+        if next_total > limits.max_total_bytes {
             return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package exceeds the total uncompressed size limit"));
         }
-        if self.entries.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
+        let lowercase = name.to_ascii_lowercase();
+        if self.lowercase_names.contains(&lowercase) {
             return Err(error(
                 ErrorCode::AlreadyExists,
                 DIAG_DUPLICATE,
                 format!("part {name:?} differs from an existing part only by case"),
             ));
         }
-        if self.entries.len() >= Limits::default().max_entries {
+        if self.entries.len() >= limits.max_entries {
             return Err(error(ErrorCode::InvalidArgument, DIAG_LIMIT, "package has too many entries"));
         }
+        self.decoded_bytes = next_total;
+        self.lowercase_names.insert(lowercase);
         self.index.insert(name.to_string(), self.entries.len());
-        self.entries.push(Entry { name: name.to_string(), data: bytes, source_index: None, modified: true });
+        self.entries.push(Entry { name: name.to_string(), data: Arc::new(bytes), source_index: None, modified: true });
         Ok(())
     }
 
@@ -284,7 +291,9 @@ impl Package {
             .get(name)
             .copied()
             .ok_or_else(|| error(ErrorCode::NotFound, "PACKAGE_PART_NOT_FOUND", format!("package part not found: {name}")))?;
-        self.entries.remove(position);
+        let removed = self.entries.remove(position);
+        self.decoded_bytes -= removed.data.len() as u64;
+        self.lowercase_names.remove(&name.to_ascii_lowercase());
         self.index = build_index(&self.entries);
         Ok(())
     }
@@ -466,7 +475,7 @@ fn scan_central_directory(bytes: &[u8]) -> DltResult<CentralDirectory> {
             return Err(malformed("zip64 end of central directory is missing"));
         }
         let zip64_u64 = |offset: usize| {
-            record.checked_add(offset).and_then(|at| u64_at(at)).ok_or_else(|| malformed("zip64 record is truncated"))
+            record.checked_add(offset).and_then(&u64_at).ok_or_else(|| malformed("zip64 record is truncated"))
         };
         total = zip64_u64(32)?;
         cd_size = zip64_u64(40)?;
@@ -776,6 +785,57 @@ mod tests {
         assert_eq!(manifest.parts["docs/a.xml"].sha256, sha256(b"<a>text</a>"));
         assert_eq!(manifest.parts["docs/a.xml"].content_type.as_deref(), Some("application/xml"));
         assert!(manifest.parts.values().all(|p| p.immutable), "a freshly opened package is fully immutable");
+    }
+
+    #[test]
+    fn scale_audit_package_insert_replace_remove_and_reject() {
+        let check = |package: &Package| {
+            assert_eq!(package.decoded_bytes, package.entries.iter().map(|e| e.data.len() as u64).sum::<u64>());
+            assert_eq!(package.lowercase_names, package.entries.iter().map(|e| e.name.to_ascii_lowercase()).collect::<BTreeSet<_>>());
+        };
+        let mut package = Package::open(&zip_bytes(&[("Title.xml", b"<t/>".to_vec())])).unwrap();
+        check(&package);
+        for i in 0..4096 {
+            package.set_part(&format!("ppt/slides/slide{i}.xml"), b"<s/>".to_vec()).unwrap();
+        }
+        assert_eq!(package.set_part("title.xml", vec![1]).unwrap_err().code, ErrorCode::AlreadyExists);
+        assert_eq!(package.remove_part("title.xml").unwrap_err().code, ErrorCode::NotFound);
+        assert_eq!(package.part("Title.xml").unwrap(), b"<t/>");
+        check(&package);
+        package.set_part("Title.xml", b"<new/>".to_vec()).unwrap();
+        check(&package);
+        package.remove_part("Title.xml").unwrap();
+        check(&package);
+        package.set_part("title.xml", b"<back/>".to_vec()).unwrap();
+        check(&package);
+        assert_eq!(package.part("title.xml").unwrap(), b"<back/>");
+        assert_eq!(package.part("ppt/slides/slide4095.xml").unwrap(), b"<s/>");
+    }
+
+    #[test]
+    fn scale_audit_package_clone_shares_payloads_and_preserves_independent_saves() {
+        let bytes = zip_bytes(&[("image.bin", vec![42; 512 * 1024]), ("a.xml", b"<a/>".to_vec()), ("b.xml", b"<b/>".to_vec())]);
+        let original = Package::open(&bytes).unwrap();
+        let mut copy = original.clone();
+        let duplicated: usize = original.names().iter().map(|name| {
+            let part = original.part(name).unwrap();
+            if part.as_ptr() == copy.part(name).unwrap().as_ptr() { 0 } else { part.len() }
+        }).sum();
+        copy.set_part("image.bin", original.part("image.bin").unwrap().to_vec()).unwrap();
+        assert!(!copy.is_modified("image.bin").unwrap());
+        copy.set_part("a.xml", b"<edited/>".to_vec()).unwrap();
+        copy.remove_part("b.xml").unwrap();
+        let mut expected = Package::open(&bytes).unwrap();
+        expected.set_part("a.xml", b"<edited/>".to_vec()).unwrap();
+        expected.remove_part("b.xml").unwrap();
+        let saved = copy.encode().unwrap();
+        assert_eq!(saved, expected.encode().unwrap());
+        assert_eq!(original.encode().unwrap(), bytes);
+        let reopened = Package::open(&saved).unwrap();
+        assert_eq!(reopened.part("a.xml").unwrap(), b"<edited/>");
+        assert!(!reopened.has_part("b.xml"));
+        assert_eq!(duplicated, 0, "decoded bytes copied during clone");
+        assert_eq!(copy.part("image.bin").unwrap().as_ptr(), original.part("image.bin").unwrap().as_ptr());
     }
 
     #[test]

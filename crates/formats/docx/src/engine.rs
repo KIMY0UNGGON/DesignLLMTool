@@ -216,7 +216,11 @@ pub(crate) fn native_of(artifact: &Artifact) -> DltResult<&NativeSource> {
 }
 
 pub(crate) fn document_of(artifact: &Artifact) -> DltResult<&FlowDocument> {
-    match &artifact.body {
+    flow_body(&artifact.body)
+}
+
+fn flow_body(body: &ArtifactBody) -> DltResult<&FlowDocument> {
+    match body {
         ArtifactBody::Flow(document) => Ok(document),
         _ => Err(DltError::new(ErrorCode::IntegrityError, "the DOCX artifact body is not a flow document")),
     }
@@ -365,6 +369,19 @@ pub(crate) fn rebase_on_package(artifact: &mut Artifact, base: &[u8], bytes: &[u
         }
     }
     Ok(())
+}
+
+pub(crate) fn with_state(artifact: &Artifact, state: State) -> DltResult<Artifact> {
+    let source = native_of(artifact)?;
+    let native = NativeSource {
+        asset: source.asset.clone(),
+        mappings: BTreeMap::new(),
+        preserved: source.preserved.iter().filter(|(key, _)| key.as_str() != STYLE_OVERRIDES).map(|(key, value)| (key.clone(), value.clone())).collect(),
+        preservation: source.preservation.clone(),
+    };
+    let mut next = artifact.with_content(ArtifactBody::Flow(FlowDocument::default()), Some(native), Vec::new());
+    store_state(&mut next, state)?;
+    Ok(next)
 }
 
 pub(crate) fn store_state(artifact: &mut Artifact, state: State) -> DltResult<()> {
@@ -1597,22 +1614,22 @@ impl DocxEngine {
         let doc_part = original.doc_part.clone();
         let (encoded, released, removed) = self.encode_with_released(&next, context)?;
         // The ids of the blocks that the change keeps: a manifest region of any other owner has nothing to protect.
-        let owners = model::collect_ids(document_of(&next)?)?;
+        let document = flow_body(&next.body)?;
+        let owners = model::collect_ids(document)?;
         let review = crate::review::summary(&encoded.bytes)?;
         // Original parts that this save drops leave the preservation manifest. The immutable-part check then holds
         // for every part that stays, and the dropped ones are no longer expected. The markers that the save takes out
         // leave it too, and the markers after them in the same paragraph are renumbered.
         // Split paragraphs (393) anchor their regions again in the written document.
-        let document = document_of(&next)?.clone();
         if let Some(native) = next.native.as_mut() {
             native.preservation.parts.retain(|name, _| !released.contains(name));
             write::settle_removed_markers(&mut native.preservation, &doc_part, &removed, &owners);
             let records = model::records_from_mappings(&native.mappings)?;
-            write::settle_split_regions(&mut native.preservation, &doc_part, &document, &records, &encoded.bytes)?;
+            write::settle_split_regions(&mut native.preservation, &doc_part, document, &records, &encoded.bytes)?;
             review.store(&mut native.preserved);
-            crate::review_change::store(&encoded.bytes, &document, &mut native.preserved)?;
-            crate::field_keys::store(&document, &records, &mut native.preserved);
-            crate::text_box_edit::store(&original, &document, &records, &mut native.preserved);
+            crate::review_change::store(&encoded.bytes, document, &mut native.preserved)?;
+            crate::field_keys::store(document, &records, &mut native.preserved);
+            crate::text_box_edit::store(&original, document, &records, &mut native.preserved);
         }
         diagnostics.extend(encoded.diagnostics);
         Ok(PreparedChange { artifact: next, changed_ids: changed, diagnostics })
@@ -1638,8 +1655,7 @@ impl DocxEngine {
                     return Err(DltError::invalid("the comment range starts after its end"));
                 }
                 ops::apply_operations(&mut state, &marks, &original.styles, context.assets)?;
-                let mut marked = artifact.clone();
-                store_state(&mut marked, state)?;
+                let marked = with_state(artifact, state)?;
                 let bytes = self.encode_with_released(&marked, context)?.0.bytes;
                 let rewritten = crate::review::insert_comment(&bytes, &comment)?;
                 let next = self.rebuild(artifact, &rewritten, "comment", context)?;
@@ -1727,9 +1743,6 @@ impl DocxEngine {
         }
         let asset = context.assets.put(bytes, DOCX_MIME)?;
         let fresh = self.open(&OpenInput { kind: ArtifactKind::Docx, title: current.title.clone(), asset }, context)?;
-        let mut next = current.clone();
-        next.body = fresh.body;
-        next.diagnostics = fresh.diagnostics;
         let mut native = fresh.native.ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "the rebuilt document has no native source"))?;
         let rebuilt = [
             STYLE_OVERRIDES,
@@ -1746,10 +1759,11 @@ impl DocxEngine {
                 native.preserved.insert(key.clone(), value.clone());
             }
         }
-        next.native = Some(native);
+        let mut next = current.with_content(fresh.body, Some(native), current.figure_links.clone());
+        next.diagnostics = fresh.diagnostics;
         carry_ids(document_of(current)?, &mut next)?;
-        let document = document_of(&next)?.clone();
-        next.figure_links.retain(|link| matches!(flow::tree::find_node(&document, &link.target_node_id), Some(FlowNode::Image(_))));
+        let document = flow_body(&next.body)?;
+        next.figure_links.retain(|link| matches!(flow::tree::find_node(document, &link.target_node_id), Some(FlowNode::Image(_))));
         Ok(next)
     }
 }
@@ -2238,20 +2252,21 @@ impl EngineAdapter for DocxEngine {
         let document = document_of(artifact)?;
         let mut nodes = Vec::with_capacity(node_ids.len());
         for id in node_ids {
+            if let Some(node) = flow::tree::find_node(document, id) {
+                nodes.push(node_json(node));
+                continue;
+            }
             // A paragraph of a text box or one of its runs (record 434) is read from the window's list of boxes.
-            if let Some((paragraph, run)) = flow::tree::find_node(document, id).is_none().then(|| crate::text_box_edit::listed_node(artifact, id)).flatten() {
+            if let Some((paragraph, run)) = crate::text_box_edit::listed_node(artifact, id) {
                 nodes.push(node_json(match run {
                     Some(index) => FlowNode::Run { paragraph: &paragraph, index },
                     None => FlowNode::Paragraph(&paragraph),
                 }));
                 continue;
             }
-            let node = flow::tree::find_node(document, id).ok_or_else(|| {
-                let mut error = DltError::new(ErrorCode::NotFound, format!("node {id} was not found"));
-                error.affected_ids = vec![id.clone()];
-                error
-            })?;
-            nodes.push(node_json(node));
+            let mut error = DltError::new(ErrorCode::NotFound, format!("node {id} was not found"));
+            error.affected_ids = vec![id.clone()];
+            return Err(error);
         }
         Ok(json!({ "nodes": nodes }))
     }
@@ -2319,8 +2334,7 @@ impl EngineAdapter for DocxEngine {
             error.diagnostics = problems;
             return Err(error);
         }
-        let mut next = artifact.clone();
-        store_state(&mut next, state)?;
+        let mut next = with_state(artifact, state)?;
         if operations.iter().any(|operation| matches!(operation, Operation::SetStoryText { .. })) {
             let story = rebase_on_story_edits(&mut next, &original.bytes, operations, context)?;
             outcome.diagnostics.extend(story);
@@ -2701,6 +2715,23 @@ mod marker_edit_tests {
     /// P003 holds comment 1 over "india juliet" with its reference; P002 holds comment 2 over "papa".
     const COMMENT_BODY: &str = r#"<w:p><w:r><w:t>P001 alpha</w:t></w:r></w:p><w:p><w:r><w:t xml:space="preserve">P003 hotel </w:t></w:r><w:commentRangeStart w:id="1"/><w:r><w:t xml:space="preserve">india juliet</w:t></w:r><w:commentRangeEnd w:id="1"/><w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:commentReference w:id="1"/></w:r><w:r><w:t xml:space="preserve"> kilo lima</w:t></w:r></w:p><w:p><w:commentRangeStart w:id="2"/><w:r><w:t>papa</w:t></w:r><w:commentRangeEnd w:id="2"/><w:r><w:commentReference w:id="2"/></w:r></w:p>"#;
     const COMMENT_NOTES: &str = r#"<w:comment w:id="1" w:author="Tester"><w:p><w:r><w:t>C1 note</w:t></w:r></w:p></w:comment><w:comment w:id="2" w:author="Tester"><w:p><w:r><w:t>C2 note</w:t></w:r></w:p></w:comment>"#;
+
+    #[test]
+    fn memory_audit_new_docx_state_matches_updating_a_private_copy() {
+        let product = Product::new();
+        let assets = Assets::default();
+        let mut artifact = product.open(&docx_with("<w:p><w:r><w:t>original</w:t></w:r></w:p>", None, false), &assets).unwrap();
+        artifact.native.as_mut().unwrap().preserved.insert("other".into(), serde_json::json!([42]));
+        let original = super::load_original(&assets, &super::native_of(&artifact).unwrap().asset).unwrap();
+        let mut state = super::load_state(&artifact).unwrap();
+        let node_id = paragraph_starting(&artifact, "original");
+        super::ops::apply_operations(&mut state, &[Operation::SetText { node_id, text: "edited".into() }], &original.styles, &assets).unwrap();
+        let mut expected = artifact.clone();
+        super::store_state(&mut expected, state.clone()).unwrap();
+        let next = super::with_state(&artifact, state).unwrap();
+        assert_eq!(serde_json::to_value(&next).unwrap(), serde_json::to_value(&expected).unwrap());
+        assert_eq!(product.save(&next, &assets).unwrap(), product.save(&expected, &assets).unwrap());
+    }
 
     #[test]
     fn an_untracked_set_text_over_a_comment_removes_the_comment_and_passes_validation() {

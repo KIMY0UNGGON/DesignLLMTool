@@ -40,7 +40,7 @@ enum Vml {
 
 const MITER: &str = r#"<v:stroke joinstyle="miter"/>"#;
 
-/// Word 16 (Korean, measured 2026-12-20 and 2026-12-25 with `word-oracle/preset_shape_cases.py`), by the wire names of `ShapeKind`.
+/// Word 16 (Korean, measured 2026-12-20 and 2026-12-25 with `office preset_shape_cases`), by the wire names of `ShapeKind`.
 const PRESETS: [Preset; 9] = [
     Preset { kind: "rectangle", geometry: "rect", name: "직사각형", effect: r#"l="0" t="0" r="19050" b="19050""#, vml: Vml::Element("rect", "", "") },
     Preset { kind: "ellipse", geometry: "ellipse", name: "타원", effect: r#"l="0" t="0" r="19050" b="19050""#, vml: Vml::Element("oval", "", MITER) },

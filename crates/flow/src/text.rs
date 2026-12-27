@@ -55,25 +55,26 @@ impl LogicalParagraph {
                 i += 1;
                 continue;
             }
-            let mut stretch = String::new();
-            let mut starts: Vec<(usize, usize)> = Vec::new();
+            let base = text.len();
+            let mut run = i;
             while i < runs.len() && !runs[i].protected {
-                starts.push((i, stretch.len()));
-                stretch.push_str(&runs[i].text);
+                text.push_str(&runs[i].text);
                 i += 1;
             }
-            let base = text.len();
-            text.push_str(&stretch);
-            for (offset, grapheme) in stretch.grapheme_indices(true) {
+            let mut run_start = 0;
+            for (offset, grapheme) in text[base..].grapheme_indices(true) {
                 let end = offset + grapheme.len();
                 let mut pieces = Vec::new();
-                for (k, &(run, run_start)) in starts.iter().enumerate() {
-                    let run_end = starts.get(k + 1).map(|s| s.1).unwrap_or(stretch.len());
+                while run_start < end {
+                    let run_end = run_start + runs[run].text.len();
                     let a = offset.max(run_start);
                     let b = end.min(run_end);
                     if a < b {
                         pieces.push(RunPiece { run, bytes: (a - run_start)..(b - run_start) });
                     }
+                    if run_end > end { break; }
+                    run_start = run_end;
+                    run += 1;
                 }
                 graphemes.push(LogicalGrapheme { logical: (base + offset)..(base + end), pieces, protected: false });
             }
@@ -153,19 +154,18 @@ impl LogicalParagraph {
     /// Logical grapheme index of the first grapheme of `run`, or the boundary where an empty
     /// run sits.
     pub fn run_start_index(&self, run: usize) -> u32 {
-        self.graphemes.iter().position(|g| g.pieces.iter().any(|p| p.run >= run)).unwrap_or(self.graphemes.len()) as u32
+        self.graphemes.partition_point(|g| g.pieces.last().is_some_and(|p| p.run < run)) as u32
     }
 
     /// Grapheme range `[start, end)` that a run covers (empty runs give an empty range).
     pub fn run_range(&self, run: usize) -> (u32, u32) {
-        let start = self.graphemes.iter().position(|g| g.pieces.iter().any(|p| p.run == run));
-        match start {
-            None => { let at = self.run_start_index(run); (at, at) }
-            Some(s) => {
-                let end = self.graphemes.iter().rposition(|g| g.pieces.iter().any(|p| p.run == run)).unwrap_or(s) + 1;
-                (s as u32, end as u32)
-            }
+        let start = self.run_start_index(run);
+        // A combining character may join two runs across an empty run.
+        if self.graphemes.get(start as usize).is_none_or(|g| g.pieces.binary_search_by_key(&run, |p| p.run).is_err()) {
+            return (start, start);
         }
+        let end = self.graphemes.partition_point(|g| g.pieces.first().is_some_and(|p| p.run <= run));
+        (start, end as u32)
     }
 }
 
@@ -201,6 +201,26 @@ mod tests {
 
     fn run(id: &str, text: &str, protected: bool) -> TextRun { TextRun { protected, ..TextRun::new(id, text) } }
     fn para(runs: Vec<TextRun>) -> Paragraph { Paragraph { id: "p".into(), runs, style_ref: None, format: ParagraphFormat::default() } }
+
+    #[test]
+    fn scale_audit_fragmented_paragraph_preserves_run_boundaries() {
+        let p = para((0..10_000).map(|i| run(&i.to_string(), "a", false)).collect());
+        let logical = LogicalParagraph::new(&p);
+        assert_eq!(logical.graphemes.len(), p.runs.len());
+        for (i, g) in logical.graphemes.iter().enumerate() {
+            assert_eq!(g.pieces, [RunPiece { run: i, bytes: 0..1 }]);
+            assert_eq!(logical.run_range(i), (i as u32, i as u32 + 1));
+        }
+        let p = para(vec![run("a", "e", false), run("b", "", false), run("c", "\u{301}한", false), run("d", "", false)]);
+        let logical = LogicalParagraph::new(&p);
+        assert_eq!(logical.graphemes[0].pieces, [RunPiece { run: 0, bytes: 0..1 }, RunPiece { run: 2, bytes: 0..2 }]);
+        assert_eq!(logical.graphemes[1].pieces, [RunPiece { run: 2, bytes: 2..5 }]);
+        assert_eq!(logical.run_range(1), (0, 0));
+        assert_eq!(logical.run_range(0), (0, 1));
+        assert_eq!(logical.run_range(2), (0, 2));
+        assert_eq!(logical.run_range(3), (2, 2));
+        assert_eq!(logical.run_range(usize::MAX), (2, 2));
+    }
 
     #[test]
     fn atoms_are_one_grapheme_and_runs_join() {

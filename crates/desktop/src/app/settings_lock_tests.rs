@@ -123,7 +123,7 @@ fn a_refused_export_writes_no_setting() {
     let target = root.join("selection.png").to_string_lossy().into_owned();
     let refused = window.step(&mut host, "file.export", json!({ "format": "png", "dpi": 150, "scope": "selection", "target_path": target }));
     assert!(refused.is_err(), "nothing is selected: {refused:?}");
-    assert!(load(&settings_path(&root)).figure_outputs.get(&figure_id).is_none(), "nothing was kept for the Figure");
+    assert!(!load(&settings_path(&root)).figure_outputs.contains_key(&figure_id), "nothing was kept for the Figure");
     let _ = std::fs::remove_dir_all(&root);
 }
 

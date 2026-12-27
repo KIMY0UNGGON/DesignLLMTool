@@ -108,7 +108,8 @@ fn assert_near(case: &str, what: &str, product: &[f64], word: &[f64]) {
 /// The other lines of an item keep the text's pitch, and mode 15 is the same.
 #[test]
 fn word_16_list_first_line_is_as_tall_as_the_bullet_font() {
-    let cases: [(&str, &str, &str, Option<&str>, Option<u32>, u32, usize, &str, &[f64]); 7] = [
+    type BulletCase<'a> = (&'a str, &'a str, &'a str, Option<&'a str>, Option<u32>, u32, usize, &'a str, &'a [f64]);
+    let cases: [BulletCase<'_>; 7] = [
         ("l_num", "decimal", "%1.", None, None, 11, 4, "", &[81.38, 92.9, 104.3, 115.82, 127.34, 138.86]),
         ("l_sym", "bullet", "\u{F0B7}", Some("Symbol"), None, 11, 4, "", &[81.38, 93.62, 105.74, 117.98, 130.1, 141.5]),
         ("l_sym20", "bullet", "\u{F0B7}", Some("Symbol"), Some(40), 11, 4, "", &[81.38, 103.58, 125.78, 147.98, 170.18, 181.82]),
@@ -137,7 +138,8 @@ fn word_16_list_first_line_is_as_tall_as_the_bullet_font() {
 /// without it "TOP" stays; t and b 1.5 pt raise the picture's box by 3 pt.
 #[test]
 fn word_16_inline_picture_lays_out_with_its_effect_extent() {
-    let cases: [(&str, [i64; 4], &[f64], [f64; 4]); 3] = [
+    type ExtentCase<'a> = (&'a str, [i64; 4], &'a [f64], [f64; 4]);
+    let cases: [ExtentCase<'_>; 3] = [
         ("p_ext", [19050, 0, 9525, 0], &[81.38, 99.26, 107.3, 122.18], [493.77, 83.5, 509.52, 99.25]),
         ("p_noext", [0; 4], &[81.38, 95.78, 99.26, 110.78], [492.27, 83.5, 508.02, 99.25]),
         ("p_extt", [0, 19050, 0, 19050], &[81.38, 98.78, 102.26, 113.78], [492.27, 85.0, 508.02, 100.75]),
@@ -167,7 +169,8 @@ fn word_16_inline_picture_lays_out_with_its_effect_extent() {
 /// than the 432 pt line makes an empty line of its own; a picture wider than the line is drawn at its size from the margin.
 #[test]
 fn word_16_picture_lines_have_no_text_below_and_a_wide_one_keeps_its_size() {
-    let cases: [(&str, i64, bool, bool, [i64; 4], &[f64], [f64; 4]); 7] = [
+    type PictureCase<'a> = (&'a str, i64, bool, bool, [i64; 4], &'a [f64], [f64; 4]);
+    let cases: [PictureCase<'_>; 7] = [
         ("o_wide", 5715000, true, true, [19050, 0, 0, 0], &[157.58, 169.22], [91.5, 72.0, 541.5, 135.0]),
         ("o_wide0", 5715000, true, true, [0; 4], &[157.58, 169.22], [90.0, 72.0, 540.0, 135.0]),
         ("o_narrow", 5080000, true, true, [19050, 0, 0, 0], &[146.06, 157.7], [106.75, 72.0, 506.75, 135.0]),

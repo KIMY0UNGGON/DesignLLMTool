@@ -587,7 +587,7 @@ mod tests {
             node_id: "image".into(), expected_asset_sha256: "old".into(), asset_sha256: "new".into(),
         };
         let existing = set(&["image", "other"]);
-        assert!(check(&[replace.clone()], &set(&["image"]), &existing).outside.is_empty());
+        assert!(check(std::slice::from_ref(&replace), &set(&["image"]), &existing).outside.is_empty());
         assert_eq!(check(&[replace], &set(&["other"]), &existing).outside, ["image"]);
     }
 
@@ -801,7 +801,7 @@ mod tests {
             page_id: "page".into(), expected: Vec::new(), memos: vec![memo.clone()],
         };
         assert_eq!(op_targets(&create), vec!["page".to_string(), "memo-1".to_string()]);
-        let created = check(&[create.clone()], &set(&["page"]), &set(&["page"]));
+        let created = check(std::slice::from_ref(&create), &set(&["page"]), &set(&["page"]));
         assert!(created.outside.is_empty());
         assert_eq!(created.created, set(&["memo-1"]));
         assert_eq!(check(&[create], &set(&["other-page"]), &set(&["page"])).outside, ["page"]);

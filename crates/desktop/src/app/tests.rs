@@ -499,7 +499,7 @@ fn inline_canvas_ime_commit_is_one_change_and_releases_its_target_reservation() 
             change.range.clone(), change.text.clone(), change.after_text.clone(), change.ime_commit, change.request_id.clone(),
         )),
     ));
-    assert!(before_reply.as_ref().is_some_and(|state| state.2 == false && state.3 && state.4.as_deref() == Some("ime-reservation") && state.7.as_ref().is_some_and(|change| change.3)), "IME state before ChangeSet reply: {before_reply:?}");
+    assert!(before_reply.as_ref().is_some_and(|state| !state.2 && state.3 && state.4.as_deref() == Some("ime-reservation") && state.7.as_ref().is_some_and(|change| change.3)), "IME state before ChangeSet reply: {before_reply:?}");
     harness.answer(&committed, "changes.apply", Ok(json!({ "revision": 2, "changed_ids": ["text-1"], "diagnostics": [] })));
     let after = harness.sent();
     let remaining = harness.app.inline_text_edit.as_ref().map(|edit| (

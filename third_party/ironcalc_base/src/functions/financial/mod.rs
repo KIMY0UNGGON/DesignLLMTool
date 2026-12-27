@@ -16,6 +16,7 @@ mod accrint;
 mod financial_bonds;
 mod financial_depreciation;
 mod financial_util;
+mod zero_fv_rate;
 
 use financial_util::{compute_irr, compute_npv, compute_rate, compute_xirr, compute_xnpv};
 
@@ -508,13 +509,14 @@ impl<'a> Model<'a> {
             0
         };
 
+        // A trailing empty argument is numeric zero. Only an omitted guess defaults to 0.1.
         let guess = if arg_count > 5 {
             match self.get_number(&args[5], cell) {
-                Ok(f) => f,
+                Ok(f) => Some(f),
                 Err(s) => return s,
             }
         } else {
-            0.1
+            None
         };
 
         match compute_rate(pv, fv, nper, pmt, annuity_type, guess) {

@@ -250,7 +250,7 @@ pub(super) fn engine_warning_message(diagnostics: &[Diagnostic]) -> Option<Strin
             None if crate::strings::lint_label(&diagnostic.code).is_some() => continue,
             None => "일부 요소를 완전히 표현하지 못했습니다. 결과를 확인해 주세요.",
         };
-        if !messages.iter().any(|existing| *existing == message) {
+        if !messages.contains(&message) {
             messages.push(message);
         }
     }
@@ -327,6 +327,17 @@ pub(super) fn preview_exit_message(stderr: &str, success: bool) -> Option<&'stat
         _ if success => None,
         _ => Some("미리보기 창이 예기치 않게 닫혔습니다. 다시 열어 주세요"),
     }
+}
+
+pub(super) const AGENT_FOLLOW_NOTICE: &str = "AI가 다른 작업물을 편집했습니다";
+pub(super) const AGENT_FOLLOW_BUSY: &str = "편집을 마친 후 작업물을 열어 주세요";
+
+pub(super) fn agent_follow_notice(title: &str) -> String {
+    format!("AI가 ‘{title}’ 작업물을 편집했습니다")
+}
+
+pub(super) fn agent_editing(revision: u64, changes: usize) -> String {
+    format!("AI 편집 중 · 리비전 {revision} · 변경 {changes}개")
 }
 
 #[cfg(test)]
@@ -549,14 +560,3 @@ mod tests {
         assert!(sentence.contains("상대 주소"), "{sentence}");
     }
 }
-pub(super) const AGENT_FOLLOW_NOTICE: &str = "AI가 다른 작업물을 편집했습니다";
-pub(super) const AGENT_FOLLOW_BUSY: &str = "편집을 마친 후 작업물을 열어 주세요";
-
-pub(super) fn agent_follow_notice(title: &str) -> String {
-    format!("AI가 ‘{title}’ 작업물을 편집했습니다")
-}
-
-pub(super) fn agent_editing(revision: u64, changes: usize) -> String {
-    format!("AI 편집 중 · 리비전 {revision} · 변경 {changes}개")
-}
-

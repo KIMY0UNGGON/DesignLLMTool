@@ -47,6 +47,8 @@ pub const DEFAULT_RULES: u16 = 0x1FF & !(1 << 6);
 /// The one error the formula error rule leaves out: Excel does not flag `#N/A` (Range.Errors and the grid show no button for it).
 const NOT_FLAGGED_ERROR: &str = "#N/A";
 
+type ErrorCache = (u64, usize, u16, Arc<HashMap<Cell, u16>>);
+
 /// The error checking of one workbook view: the rules on, background checking, and the flags for the revision on screen. The
 /// ignored errors are the sheet's `ignoredErrors`, which `evaluate` applies. The smart tag keeps its open menu and what it drew.
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +61,7 @@ pub struct ErrorState {
     /// The 오류 표시 색 the dialog shows (None is 자동). It is set when the dialog opens: 확인 applies it to every workbook
     /// (`indicator_choice`), 취소 and the close button drop it, so the colour saved when the dialog opened stays.
     pub indicator_pick: Option<Color32>,
-    cache: Option<(u64, usize, u16, Arc<HashMap<Cell, u16>>)>,
+    cache: Option<ErrorCache>,
     /// The sheet and active cell whose smart tag menu is open.
     pub menu: Option<(usize, Cell)>,
     /// The menu's rectangle as drawn last frame: a click outside it and the button closes the menu.
@@ -171,7 +173,7 @@ pub fn evaluate(ws: &Worksheet, rules: u16) -> HashMap<Cell, u16> {
 
 /// Clears the rules that the sheet's `ignoredErrors` ignore from the cells they cover, and drops the cells left with no rule.
 fn apply_ignored(ws: &Worksheet, flags: &mut HashMap<Cell, u16>) {
-    let ignored: Vec<(Vec<((u32, u32), (u32, u32))>, u16)> = ws
+    let ignored: Vec<(Vec<crate::fill::Bounds>, u16)> = ws
         .ignored_errors
         .iter()
         .filter_map(|entry| {

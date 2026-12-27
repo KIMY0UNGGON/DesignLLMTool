@@ -418,7 +418,7 @@ impl Workspace {
                 return Err(err(ErrorCode::TargetBusy, format!("targets are reserved by {owner:?}")).ids(hit));
             }
             let engine = self.engine_by_id(&row.engine_id)?;
-            let base = |kind: CommitKind, after: String, after_bytes: Option<Vec<u8>>, title: String, diagnostics: Vec<Diagnostic>, staged: Vec<(AssetRef, Arc<Vec<u8>>)>, candidate: Option<Artifact>, persisted_features: BTreeSet<String>| Candidate {
+            let base = |kind: CommitKind, after: String, after_bytes: Option<Vec<u8>>, title: String, diagnostics: Vec<Diagnostic>, staged: Vec<StagedAsset>, candidate: Option<Artifact>, persisted_features: BTreeSet<String>| Candidate {
                 key: key.clone(), artifact_id: req.artifact_id.clone(), actor: req.actor.clone(), job: job.cloned(), audit_job: None,
                 allowed: req.allowed_intents.clone(), base_revision: rev, before: row.current_snapshot.clone(), after, after_bytes, title,
                 changed_ids: changed_ids.clone(), intents: intents.clone(), diagnostics, kind, staged, candidate, design_system_revision_guard: None, undone_change: Some(change_id.to_string()), created_ids: BTreeSet::new(), persisted_features, receipt_notes: None,
@@ -444,14 +444,14 @@ impl Workspace {
                     .map(|p| Diagnostic { code: "undo_conflict".into(), message: if p.is_empty() { "(the whole document)".into() } else { p }, node_id: None, blocking: true, params: Default::default() }).collect();
                 err(ErrorCode::RevisionConflict, format!("change {change_id} cannot be undone alone: later changes edited the same data at {total} place(s)")).diags(listed)
             })?;
-            let candidate: Artifact = serde_json::from_value(merged)
+            let mut candidate: Artifact = serde_json::from_value(merged)
                 .map_err(|e| err(ErrorCode::RevisionConflict, format!("change {change_id} cannot be undone alone: the result is not a valid document ({e})")))?;
             if candidate.id != c.id || candidate.kind != c.kind || candidate.engine_id != c.engine_id || candidate.schema_version != c.schema_version {
                 return Err(integrity("undo log snapshots disagree on the artifact identity"));
             }
             let staging = self.staging();
             let subject = format!("undoing change {change_id} alone");
-            let passed = self.commit_gate(&*engine, &req.artifact_id, &c, &row.current_snapshot, &candidate, Vec::new(), &changed_ids, &req.allowed_intents, &staging, GateSpec {
+            let passed = self.commit_gate(&*engine, &req.artifact_id, &c, &row.current_snapshot, &mut candidate, Vec::new(), &changed_ids, &req.allowed_intents, &staging, GateSpec {
                 subject: &subject,
                 no_effect: "the change was already taken back",
                 writer: Some((req.actor.as_str(), job.map(|j| j.job_id.as_str()))),

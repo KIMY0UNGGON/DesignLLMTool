@@ -596,7 +596,7 @@ fn align_top_on_one_selected_box_moves_only_that_box() {
     window.app.invoke_ui("props.align", json!({ "edge": "top" }));
     window.settle(&mut host);
     let nodes = stored_nodes(&mut host, &canvas);
-    let bounds_of = |id: &str| nodes.iter().find(|node| node.id == id).expect("the box is stored").bounds.clone();
+    let bounds_of = |id: &str| nodes.iter().find(|node| node.id == id).expect("the box is stored").bounds;
     assert_eq!(bounds_of("b").y, 0, "the single box moves to the top of the page");
     assert_eq!(bounds_of("a").y, 1_000_000, "the other boxes keep their y");
     assert_eq!(bounds_of("c").y, 1_000_000);

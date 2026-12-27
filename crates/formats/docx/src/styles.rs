@@ -2480,8 +2480,10 @@ mod tests {
         )
     }
 
+    type Ts8Case<'a> = (&'a str, &'a str, &'a str, (usize, usize), &'a str, &'a str, &'a str);
+
     /// Compares the TS8 cases `cases` (id, table style, look, grid, `ts8::layout` name, Word's fills, Word's text) with the product.
-    fn check_ts8(cases: &[(&str, &str, &str, (usize, usize), &str, &str, &str)]) {
+    fn check_ts8(cases: &[Ts8Case<'_>]) {
         let styles_xml = ts8_styles();
         let mut failures = Vec::new();
         for &(id, style, look, grid, layout, word_fills, word_text) in cases {

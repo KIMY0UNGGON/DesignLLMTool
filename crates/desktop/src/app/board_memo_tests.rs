@@ -5,7 +5,7 @@ use designllm_contracts::{
 use eframe::egui::{Context, Pos2, Rect as ScreenRect, Vec2};
 
 use super::{
-    memo_copy_payload, observe_gesture_transform, remove_page_memo, replace_page_memo,
+    memo_copy_payload, observe_gesture_transform, EditorView, remove_page_memo, replace_page_memo,
     screen_to_page_emu, BoardMemoEditor, BoardMemoGesture, BoardMemoMutation, DesktopApp,
 };
 use super::super::{board::Tool, drafts::{drafts_path, DraftBook}};
@@ -37,7 +37,7 @@ fn page_memo_crud_changes_only_the_requested_page_list() {
     assert_eq!(after_update, [first.clone(), updated]);
 
     let after_delete = remove_page_memo(&[first.clone(), second.clone()], "m2").expect("delete");
-    assert_eq!(after_delete, [first.clone()]);
+    assert_eq!(after_delete, [first]);
     assert_eq!(page_two.page_id, "p2", "page-scoped edits do not include other pages");
 }
 
@@ -153,11 +153,9 @@ fn any_space_or_view_transform_transition_invalidates_the_whole_drag() {
 
     observe_gesture_transform(
         &mut gesture,
-        Tool::Hand,
+        &EditorView { tool: Tool::Hand, zoom: 1.25, pan: Vec2::new(10.0, 0.0), ..Default::default() },
         true,
         true,
-        1.25,
-        Vec2::new(10.0, 0.0),
         true,
         Some(page_rect.translate(Vec2::new(10.0, 0.0))),
         Some("transform-2"),
@@ -166,11 +164,9 @@ fn any_space_or_view_transform_transition_invalidates_the_whole_drag() {
 
     observe_gesture_transform(
         &mut gesture,
-        Tool::Select,
+        &EditorView { tool: Tool::Select, ..Default::default() },
         false,
         false,
-        1.0,
-        Vec2::ZERO,
         true,
         Some(page_rect),
         Some("transform-1"),
@@ -209,7 +205,7 @@ fn board_title_kind_and_text_color_survive_page_list_replacement() {
         color: "#18212F".into(),
     };
     let desired = replace_page_memo(&[], &title, true).expect("title is a board-memo variant");
-    assert_eq!(desired, [title.clone()]);
+    assert_eq!(desired.as_slice(), std::slice::from_ref(&title));
     let copied = memo_copy_payload(&BoardMemoEditor {
         artifact_id: "a1".into(),
         revision: 1,

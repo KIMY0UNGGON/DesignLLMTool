@@ -45,7 +45,7 @@ pub(super) fn apply(
     columns: &[TextColumnFormat],
 ) -> DltResult<BTreeSet<String>> {
     if let TextSplit::Fixed { breaks } = split {
-        if breaks.iter().any(|b| *b == 0) {
+        if breaks.contains(&0) {
             return Err(invalid("a fixed-width break must be after at least one character"));
         }
     }

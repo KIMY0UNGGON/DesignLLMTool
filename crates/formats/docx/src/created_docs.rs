@@ -101,9 +101,7 @@ fn head_cell(text: &str, fill: &str) -> TableCell {
 }
 
 fn table(id: &str, widths_mm: &[i64], rows: Vec<Vec<TableCell>>) -> Table {
-    let mut style = Style::default();
-    style.stroke = "#000000".into();
-    style.stroke_width = EMU_PER_PT / 2;
+    let style = Style { stroke: "#000000".into(), stroke_width: EMU_PER_PT / 2, ..Style::default() };
     Table { id: id.into(), column_widths: widths_mm.iter().map(|w| w * EMU_PER_MM).collect(), rows, style }
 }
 
@@ -1365,7 +1363,8 @@ fn created_docs() {
     std::fs::create_dir_all(&out).unwrap();
     let only = std::env::var("DLT_CREATED_ONLY").ok();
     let product = Product::new();
-    let cases: [(&str, fn(&Product, &std::path::Path)); 27] = [
+    type Create = fn(&Product, &std::path::Path);
+    let cases: [(&str, Create); 27] = [
         ("01", report_ko), ("02", gongmun_tables), ("03", images_captions), ("04", header_footer), ("05", footnotes),
         ("06", landscape_sections), ("07", two_columns), ("08", styles_changed), ("09", page_breaks), ("10", long_doc),
         ("11", run_formatting), ("12", edit_ops), ("13", lists_nested), ("14", nested_table), ("15", page_setup), ("16", footnotes_added),

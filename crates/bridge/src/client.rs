@@ -95,8 +95,8 @@ pub struct Client {
 
 #[derive(Default)]
 struct EventHub {
-    sender: Mutex<Option<Sender<CoreEvent>>>,
-    last_seq: std::sync::atomic::AtomicU64,
+    sender: Option<Sender<CoreEvent>>,
+    last_seq: u64,
 }
 
 /// The MCP client's name and version, sent in `system.hello` of every connection this client opens.
@@ -111,8 +111,7 @@ struct ClientInner {
     options: ClientOptions,
     pipe_name: Result<String, DltError>,
     connection: Mutex<Option<Arc<Connection>>>,
-    events: Arc<EventHub>,
-    subscribe: AtomicBool,
+    events: Arc<Mutex<EventHub>>,
     identity: Mutex<Option<ClientIdentity>>,
 }
 
@@ -191,8 +190,7 @@ impl Client {
                 options,
                 pipe_name,
                 connection: Mutex::new(None),
-                events: Arc::new(EventHub::default()),
-                subscribe: AtomicBool::new(false),
+                events: Arc::default(),
                 identity: Mutex::new(None),
             }),
         }
@@ -261,13 +259,12 @@ impl Client {
     /// calls return `None`. Events arrive in `event_seq` order. After a gap or a host restart, the host
     /// sends an event named `resync_required`; re-read the context in that case.
     pub fn take_events(&self) -> Option<Receiver<CoreEvent>> {
-        let mut slot = lock(&self.inner.events.sender);
-        if slot.is_some() {
+        let mut events = lock(&self.inner.events);
+        if events.sender.is_some() {
             return None;
         }
         let (tx, rx) = mpsc::channel();
-        *slot = Some(tx);
-        self.inner.subscribe.store(true, Ordering::SeqCst);
+        events.sender = Some(tx);
         Some(rx)
     }
 
@@ -294,7 +291,6 @@ impl ClientInner {
             &name,
             &self.options,
             Arc::clone(&self.events),
-            self.subscribe.load(Ordering::SeqCst),
             identity,
         )?;
         *slot = Some(Arc::clone(&conn));
@@ -316,8 +312,7 @@ impl Connection {
     fn establish(
         pipe_name: &str,
         options: &ClientOptions,
-        events: Arc<EventHub>,
-        subscribe: bool,
+        events: Arc<Mutex<EventHub>>,
         identity: Option<ClientIdentity>,
     ) -> DltResult<Arc<Connection>> {
         let pipe = match pipe::connect_client(pipe_name, CONNECT_WAIT) {
@@ -365,8 +360,11 @@ impl Connection {
                 return Err(failure_error(f));
             }
         }
-        if subscribe {
-            let after = events.last_seq.load(Ordering::SeqCst);
+        let after = {
+            let hub = lock(&events);
+            hub.sender.as_ref().map(|_| hub.last_seq)
+        };
+        if let Some(after) = after {
             if let Err(f) = conn.request(METHOD_EVENTS_SUBSCRIBE, json!({ "after_seq": after }), HANDSHAKE_DEADLINE) {
                 conn.shutdown();
                 return Err(failure_error(f));
@@ -375,7 +373,7 @@ impl Connection {
         Ok(conn)
     }
 
-    fn spawn_threads(self: &Arc<Self>, events: Arc<EventHub>, allow_binary: bool) -> DltResult<()> {
+    fn spawn_threads(self: &Arc<Self>, events: Arc<Mutex<EventHub>>, allow_binary: bool) -> DltResult<()> {
         let reader = Arc::clone(self);
         thread::Builder::new()
             .name("designllm-client-reader".into())
@@ -466,9 +464,14 @@ fn failure_error(f: Failure) -> DltError {
     }
 }
 
-fn deliver_event(events: &EventHub, event: CoreEvent) {
-    events.last_seq.fetch_max(event.event_seq, Ordering::SeqCst);
-    if let Some(tx) = lock(&events.sender).as_ref() {
+fn deliver_event(events: &Mutex<EventHub>, alive: &AtomicBool, event: CoreEvent) {
+    let mut hub = lock(events);
+    // A reader from a closed connection can still have decoded frames when a new connection subscribes.
+    if !alive.load(Ordering::SeqCst) {
+        return;
+    }
+    hub.last_seq = if event.event == "resync_required" { event.event_seq } else { hub.last_seq.max(event.event_seq) };
+    if let Some(tx) = &hub.sender {
         let _ = tx.send(event);
     }
 }
@@ -493,7 +496,7 @@ fn fail_mismatched_response(conn: &Connection, payload: &[u8], error: DltError) 
     }
 }
 
-fn reader_loop(conn: Arc<Connection>, events: Arc<EventHub>, allow_binary: bool) {
+fn reader_loop(conn: Arc<Connection>, events: Arc<Mutex<EventHub>>, allow_binary: bool) {
     let mut decoder = if allow_binary { FrameDecoder::with_binary() } else { FrameDecoder::new() };
     let mut buffer = vec![0u8; 64 * 1024];
     // Binary frames go with the next response: the host writes them and that response under one hold of its write lock (68i).
@@ -528,7 +531,7 @@ fn reader_loop(conn: Arc<Connection>, events: Arc<EventHub>, allow_binary: bool)
                                 let _ = tx.send((resp, attached));
                             }
                         }
-                        Ok(IpcMessage::Event(event)) => deliver_event(&events, event),
+                        Ok(IpcMessage::Event(event)) => deliver_event(&events, &conn.alive, event),
                         Ok(IpcMessage::Request(_)) => {
                             binary.clear();
                             binary_bytes = 0;
@@ -602,5 +605,21 @@ mod tests {
         let client = Client::new(&std::env::temp_dir());
         assert!(client.take_events().is_some());
         assert!(client.take_events().is_none());
+    }
+
+    #[test]
+    fn scale_audit_reconnect_uses_resynced_position() {
+        let client = Client::new(&std::env::temp_dir());
+        let rx = client.take_events().unwrap();
+        let events = &client.inner.events;
+        let alive = AtomicBool::new(true);
+        for (seq, name) in [(100, "asset.imported"), (3, "resync_required"), (4, "asset.imported")] {
+            deliver_event(events, &alive, protocol::event(seq, name, None, json!({})));
+        }
+        let closed = AtomicBool::new(false);
+        deliver_event(events, &closed, protocol::event(101, "asset.imported", None, json!({})));
+        deliver_event(events, &closed, protocol::event(1, "resync_required", None, json!({})));
+        assert_eq!(lock(events).last_seq, 4);
+        assert_eq!(rx.try_iter().map(|e| e.event_seq).collect::<Vec<_>>(), [100, 3, 4]);
     }
 }

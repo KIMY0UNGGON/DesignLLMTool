@@ -224,7 +224,8 @@ impl Reader<'_, '_, '_> {
 
     /// The frames of the paragraphs of `blocks` and of the table cells in them.
     fn blocks(&self, blocks: &[FlowBlock], out: &mut flow::Frames) {
-        let mut read: Vec<Option<(&Paragraph, Frame, (i64, i64))>> = Vec::with_capacity(blocks.len());
+        type FramedParagraph<'a> = (&'a Paragraph, Frame, (i64, i64));
+        let mut read: Vec<Option<FramedParagraph<'_>>> = Vec::with_capacity(blocks.len());
         for block in blocks {
             match block {
                 FlowBlock::Paragraph(p) => {
@@ -241,7 +242,7 @@ impl Reader<'_, '_, '_> {
                 _ => read.push(None),
             }
         }
-        let same = |a: Option<&Option<(&Paragraph, Frame, (i64, i64))>>, frame: &Frame, indents: (i64, i64)| {
+        let same = |a: Option<&Option<FramedParagraph<'_>>>, frame: &Frame, indents: (i64, i64)| {
             matches!(a, Some(Some((_, f, i))) if f == frame && *i == indents)
         };
         for (k, entry) in read.iter().enumerate() {

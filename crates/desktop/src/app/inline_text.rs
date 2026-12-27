@@ -673,7 +673,7 @@ impl DesktopApp {
                 session.queue.push_front(edit);
             }
             session.conflict = Some(user_error(error));
-            session.retry_same_request = super::messages::change_result_unknown(&error);
+            session.retry_same_request = super::messages::change_result_unknown(error);
             session.retry_expected = matches!(error.code, ErrorCode::TargetBusy | ErrorCode::RevisionConflict);
             session.retry_allowed = session.retry_same_request;
             session.composing = false;

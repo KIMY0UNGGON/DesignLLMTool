@@ -144,7 +144,7 @@ impl Workspace {
         let missing: Vec<String> = refs.into_iter().filter(|h| !staging.contains(h)).collect();
         if !missing.is_empty() { return Err(err(ErrorCode::Internal, "engine produced references to assets it did not store").ids(missing)); }
         let persisted_features = persisted_features(engine, &artifact)?;
-        let (bytes, hash) = Workspace::snapshot_of(engine, &artifact)?;
+        let (bytes, hash) = Workspace::snapshot_of(engine, &mut artifact)?;
         let staged = staging.take_staged();
         let mut promoted = Vec::new();
         for (r, data) in &staged { self.base.blobs.put(data)?; promoted.push(r.clone()); }

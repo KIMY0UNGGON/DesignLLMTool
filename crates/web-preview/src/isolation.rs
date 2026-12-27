@@ -30,6 +30,7 @@ base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 ///   WebRTC may not send UDP and may use TCP only through the (dead) proxy, so STUN/TURN reach no address. Measured on
 ///   runtime 157.0.4341.60: without it a page sent 12 STUN/TURN UDP packets and opened 1 TURN TCP connection to local
 ///   listeners; with it, none. The `--force-webrtc-ip-handling-policy` spelling had no effect on that runtime.
+///
 /// WebView2 warns that browser flags can change between runtime versions; `session_tests` checks their effect with the
 /// runtime the tests run against. Same-origin pages, inline scripts and the host's own responses do not use them.
 pub(crate) const PREVIEW_BROWSER_ARGUMENTS: &str = "--proxy-server=http://127.0.0.1:9 --proxy-bypass-list=<-loopback> \

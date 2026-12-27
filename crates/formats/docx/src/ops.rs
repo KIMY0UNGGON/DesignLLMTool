@@ -22,7 +22,7 @@ use crate::footnote::NoteKind;
 use crate::model::{self, Rec, Records, Revision};
 use crate::png;
 use crate::props::{ParaProps, RunProps, PARA_NAMES};
-use crate::styles::{table_places, CellStyle, Overrides, StyleOverride, StyleTable, TableLook};
+use crate::styles::{table_places, CellStyle, Overrides, StyleTable, TableLook};
 use crate::units;
 
 /// Mutable native state of one artifact during a change.
@@ -182,7 +182,7 @@ fn apply_one(
             set_table_dimensions(work, table_id, column_widths, changed, diagnostics)
         }
         Operation::InsertFlowBlock { section_id, index, block } => {
-            insert_block(work, section_id, *index, block, styles, assets, changed, diagnostics)
+            insert_block(work, (section_id, *index), block, styles, assets, changed, diagnostics)
         }
         Operation::RemoveNode { node_id } => remove_node(work, node_id, changed),
         Operation::InsertSectionBreak { section_id, index } => {
@@ -223,9 +223,9 @@ fn apply_one(
 // ----------------------------------------------------------------------------------------------
 // Record helpers
 
-fn run_rec_mut<'a>(records: &'a mut Records, id: &str) -> DltResult<(&'a mut BTreeSet<String>, &'a mut Option<String>, &'a mut Vec<usize>, &'a mut Option<usize>)> {
+fn run_direct_mut<'a>(records: &'a mut Records, id: &str) -> DltResult<&'a mut BTreeSet<String>> {
     match records.get_mut(id) {
-        Some(Rec::Run { direct, rstyle, lead, origin, .. }) => Ok((direct, rstyle, lead, origin)),
+        Some(Rec::Run { direct, .. }) => Ok(direct),
         _ => Err(DltError::new(ErrorCode::IntegrityError, format!("run {id} has no native record"))),
     }
 }
@@ -237,7 +237,9 @@ fn para_rec_mut<'a>(records: &'a mut Records, id: &str) -> DltResult<(&'a mut BT
     }
 }
 
-fn run_record(records: &Records, id: &str) -> Option<(BTreeSet<String>, Option<String>, Option<usize>, bool)> {
+type RunRecord = (BTreeSet<String>, Option<String>, Option<usize>, bool);
+
+fn run_record(records: &Records, id: &str) -> Option<RunRecord> {
     match records.get(id) {
         Some(Rec::Run { direct, rstyle, origin, atom, .. }) => Some((direct.clone(), rstyle.clone(), *origin, *atom)),
         _ => None,
@@ -458,7 +460,7 @@ fn replace_text(work: &mut State, range: &TextRange, text: &str, changed: &mut C
     }
     let (mut spans, mut target, new_run_at) = {
         let lp = LogicalParagraph::new(p);
-        lp.check_range(range.start, range.end).map_err(|e| e)?;
+        lp.check_range(range.start, range.end)?;
         if lp.range_has_protected(range.start, range.end) {
             return Err(unsupported_with(
                 diag::PROTECTED_INLINE,
@@ -744,7 +746,7 @@ fn replace_text_tracked(work: &mut State, range: &TextRange, text: &str, changed
     // `tracked_field_forms.py`): the field's characters are marked here, and the save writes the link as a field. What Word does
     // to a range that only crosses a field's edge and to a field or link that already holds a tracked change is not measured;
     // those are refused and nothing changes. Text typed over a range that takes a field or link whole is an insertion beside
-    // that one deletion; typed over exactly a link it stays in the link (word-oracle/tracked_note_and_replace_cases.py).
+    // that one deletion; typed over exactly a link it stays in the link (office tracked_note_and_replace_cases).
     let fields = crate::field_keys::covered_fields(p, &work.records, range.start, range.end);
     let links = links_taken(p, &work.records, range.start, range.end);
     let refused = if crate::field_keys::deletion_cuts_field(p, &work.records, range.start, range.end) {
@@ -1247,7 +1249,7 @@ fn apply_run_patch(
     if cleared.contains(&"highlight") {
         run.style.fill = designllm_contracts::Style::default().fill;
     }
-    let (direct, _, _, _) = run_rec_mut(&mut work.records, &run_id)?;
+    let direct = run_direct_mut(&mut work.records, &run_id)?;
     for name in cleared {
         direct.remove(name);
     }
@@ -1414,7 +1416,7 @@ fn set_named_style(
     }
     // Effective bold and italic before this edit, from the table that the earlier operations of this change left.
     let before = styles.model_style(&id);
-    let entry = work.overrides.entry(id.clone()).or_insert_with(StyleOverride::default);
+    let entry = work.overrides.entry(id.clone()).or_default();
     if let Some(v) = &patch.font_family {
         entry.rpr.font_family = Some(v.clone());
     }
@@ -1696,7 +1698,8 @@ mod new_paragraph_tests {
         let mut records = Records::new();
         let mut changed = Vec::new();
         let mut diagnostics = Vec::new();
-        prepare_new_block(block, styles, &NoAssets, &BTreeSet::new(), &mut records, &mut changed, &mut diagnostics, None, &DocumentLists::default(), None).unwrap();
+        let context = BlockContext { styles, assets: &NoAssets, existing: &BTreeSet::new(), lists: &DocumentLists::default() };
+        prepare_new_block(block, &context, &mut records, &mut changed, &mut diagnostics, None, None).unwrap();
         records
     }
 
@@ -2021,7 +2024,7 @@ fn clear_direct_for_style(
                         false
                     };
                     if matches {
-                        let (direct, _, _, _) = run_rec_mut(records, &run.id)?;
+                        let direct = run_direct_mut(records, &run.id)?;
                         direct.clear();
                         changed.add(&run.id);
                     }
@@ -2836,7 +2839,6 @@ fn invalid_with_id(message: impl Into<String>, id: &Id) -> DltError {
 
 const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/bmp"];
 
-#[allow(clippy::too_many_arguments)]
 /// `block` made ready to go into the document as `InsertFlowBlock` makes a new block, for a place outside the body's blocks (a
 /// table cell): its ids, and the records of its paragraphs and runs, which the caller adds once it has placed the block (record 441).
 pub(crate) fn prepare_block(work: &State, block: &FlowBlock, styles: &StyleTable, assets: &dyn AssetStore) -> DltResult<(FlowBlock, Records)> {
@@ -2844,14 +2846,14 @@ pub(crate) fn prepare_block(work: &State, block: &FlowBlock, styles: &StyleTable
     let lists = DocumentLists::of(work);
     let mut records = Records::new();
     let mut prepared = block.clone();
-    prepare_new_block(&mut prepared, styles, assets, &existing, &mut records, &mut Vec::new(), &mut Vec::new(), None, &lists, None)?;
+    let context = BlockContext { styles, assets, existing: &existing, lists: &lists };
+    prepare_new_block(&mut prepared, &context, &mut records, &mut Vec::new(), &mut Vec::new(), None, None)?;
     Ok((prepared, records))
 }
 
 fn insert_block(
     work: &mut State,
-    section_id: &str,
-    index: u32,
+    (section_id, index): (&str, u32),
     block: &FlowBlock,
     styles: &StyleTable,
     assets: &dyn AssetStore,
@@ -2867,7 +2869,8 @@ fn insert_block(
     let mut new_changed = Vec::new();
     let mut prepared = block.clone();
     let before_ref = before.as_ref().map(|(reference, list)| (reference, list));
-    prepare_new_block(&mut prepared, styles, assets, &existing, &mut new_records, &mut new_changed, diagnostics, before_ref, &lists, None)?;
+    let context = BlockContext { styles, assets, existing: &existing, lists: &lists };
+    prepare_new_block(&mut prepared, &context, &mut new_records, &mut new_changed, diagnostics, before_ref, None)?;
     if work.track_revisions {
         let date = mark_inserted(&mut new_records);
         // Word inserts a paragraph by ending the paragraph before it with a new mark: the inserted mark is the one of the
@@ -2986,7 +2989,8 @@ fn insert_section_break(
     if !matches!(section.blocks.last(), Some(FlowBlock::Paragraph(_))) {
         let format = styles.para_format_in(None, &ParaProps::default(), None);
         let mut mark = FlowBlock::Paragraph(Paragraph { id: String::new(), runs: Vec::new(), style_ref: None, format });
-        prepare_new_block(&mut mark, styles, assets, &existing, &mut work.records, &mut new_changed, diagnostics, None, &lists, None)?;
+        let context = BlockContext { styles, assets, existing: &existing, lists: &lists };
+        prepare_new_block(&mut mark, &context, &mut work.records, &mut new_changed, diagnostics, None, None)?;
         section.blocks.push(mark);
     }
     let setup = section.setup.clone();
@@ -3001,18 +3005,23 @@ fn insert_section_break(
     Ok(())
 }
 
+struct BlockContext<'a> {
+    styles: &'a StyleTable,
+    assets: &'a dyn AssetStore,
+    existing: &'a BTreeSet<Id>,
+    lists: &'a DocumentLists,
+}
+
 fn prepare_new_block(
     block: &mut FlowBlock,
-    styles: &StyleTable,
-    assets: &dyn AssetStore,
-    existing: &BTreeSet<Id>,
+    context: &BlockContext<'_>,
     records: &mut Records,
     changed: &mut Vec<Id>,
     diagnostics: &mut Vec<designllm_contracts::Diagnostic>,
     before: Option<(&model::ListRef, &designllm_contracts::ParagraphList)>,
-    lists: &DocumentLists,
     table: Option<&CellStyle<'_>>,
 ) -> DltResult<()> {
+    let BlockContext { styles, assets, existing, lists } = *context;
     let mut fresh = BTreeSet::new();
     let mut check_id = |id: &mut Id| -> DltResult<()> {
         if id.is_empty() {
@@ -3265,7 +3274,7 @@ fn prepare_new_block(
                                 return Err(cell_page_break_refusal(&cp.id));
                             }
                         }
-                        prepare_new_block(child, styles, assets, existing, records, changed, diagnostics, None, lists, Some(&table_style))?;
+                        prepare_new_block(child, context, records, changed, diagnostics, None, Some(&table_style))?;
                     }
                     if cell.blocks.is_empty() {
                         return Err(DltError::invalid("a table cell needs at least one block"));
@@ -3283,7 +3292,7 @@ fn prepare_new_block(
                         format.list = None;
                         format.page_break_before = false;
                         let mut mark = FlowBlock::Paragraph(Paragraph { id: String::new(), runs: Vec::new(), style_ref, format });
-                        prepare_new_block(&mut mark, styles, assets, existing, records, changed, diagnostics, None, lists, Some(&table_style))?;
+                        prepare_new_block(&mut mark, context, records, changed, diagnostics, None, Some(&table_style))?;
                         cell.blocks.push(mark);
                     }
                     check_cell_format(cell)?;

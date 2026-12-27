@@ -28,6 +28,22 @@ fn text_center(output: &eframe::egui::FullOutput, expected: &str) -> Pos2 {
 }
 
 #[test]
+fn flow_styles_keep_the_default_and_used_custom_styles_in_order() {
+    use designllm_contracts::{FlowBlock, Paragraph};
+    let blocks = [Some("나"), None, Some("가"), Some("나")].into_iter().enumerate()
+        .map(|(i, style)| FlowBlock::Paragraph(Paragraph {
+            id: i.to_string(), runs: vec![], style_ref: style.map(str::to_owned), format: Default::default(),
+        }))
+        .collect();
+    let document = FlowDocument {
+        sections: vec![Section { id: "s".into(), setup: PageSetup::default(), blocks }],
+        styles: ["Normal", "가", "나", "다"].map(|id| (id.to_owned(), Default::default())).into(),
+    };
+    let styles = super::doc_style_list(&document, ArtifactKind::Docx, None);
+    assert_eq!(styles.iter().map(|entry| entry.label.as_str()).collect::<Vec<_>>(), ["본문", "가", "나"]);
+}
+
+#[test]
 fn flow_print_button_queues_the_pdf_all_export_menu_without_sending_an_export() {
     let (rpc, _replies, work) = RpcWorker::detached();
     let mut app = DesktopApp::new(rpc, "작업공간".into(), None, None);

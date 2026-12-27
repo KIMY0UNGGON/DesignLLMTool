@@ -124,7 +124,7 @@ fn fan_out(factor: usize, levels: usize) -> (Document, ObjectId) {
 fn a_form_run_budget_stops_a_fan_out_at_its_limit() {
     // 3^0 + ... + 3^5 = 364 form runs in all. A limit of 50 stops the page before the tree is walked.
     let (loaded, page) = fan_out(3, 6);
-    let code = read(&loaded, page, with_form_runs(50)).err().expect("the budget trips").code();
+    let code = read(&loaded, page, with_form_runs(50)).expect_err("the budget trips").code();
     assert_eq!(code, "PDF_FORM_BUDGET");
     assert!(read(&loaded, page, with_form_runs(1_000)).is_ok(), "the same page is read within a larger budget");
 }
@@ -135,7 +135,7 @@ fn a_form_that_calls_itself_is_refused_by_the_depth_limit_before_the_budget() {
     let form = doc.reserve();
     doc.stream(form, &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << /XObject << /Self {form} 0 R >> >>"), b"/Self Do");
     let (loaded, page) = one_page(&mut doc, &format!("<< /XObject << /Self {form} 0 R >> >>"), b"/Self Do");
-    assert_eq!(read(&loaded, page, PAGE_BUDGET).err().expect("the depth limit trips").code(), "PDF_FORM_DEPTH");
+    assert_eq!(read(&loaded, page, PAGE_BUDGET).expect_err("the depth limit trips").code(), "PDF_FORM_DEPTH");
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn an_operator_budget_stops_a_page_with_too_many_operators() {
     let content = "q Q ".repeat(1_000);
     let (loaded, page) = one_page(&mut doc, "<< >>", content.as_bytes());
     let tight = Budget { work: 100, ..PAGE_BUDGET };
-    assert_eq!(read(&loaded, page, tight).err().expect("the budget trips").code(), "PDF_CONTENT_BUDGET");
+    assert_eq!(read(&loaded, page, tight).expect_err("the budget trips").code(), "PDF_CONTENT_BUDGET");
     assert!(read(&loaded, page, PAGE_BUDGET).is_ok());
 }
 
@@ -155,7 +155,7 @@ fn a_glyph_budget_stops_a_page_with_too_much_text() {
     let text = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnop";
     let (loaded, page) = one_page(&mut doc, &format!("<< /Font << /F1 {font} 0 R >> >>"), format!("BT /F1 10 Tf ({text}) Tj ET").as_bytes());
     let tight = Budget { glyphs: 10, ..PAGE_BUDGET };
-    assert_eq!(read(&loaded, page, tight).err().expect("the budget trips").code(), "PDF_CONTENT_BUDGET");
+    assert_eq!(read(&loaded, page, tight).expect_err("the budget trips").code(), "PDF_CONTENT_BUDGET");
     let interpreted = read(&loaded, page, PAGE_BUDGET).expect("the page reads within the production budget");
     assert_eq!(interpreted.glyphs.len(), text.len());
 }
@@ -202,7 +202,7 @@ fn a_content_stream_listed_twice_in_contents_is_decoded_and_counted_twice() {
     let loaded = Document::load_mem(&doc.finish(catalog)).expect("parses");
     let page_id = *loaded.get_pages().values().next().expect("one page");
     // The stream is 400 bytes. Two decodes need 800, so a budget of 600 refuses the second one.
-    assert_eq!(read(&loaded, page_id, Budget { decoded: 600, ..PAGE_BUDGET }).err().expect("refused").code(), "PDF_DECODE_BUDGET");
+    assert_eq!(read(&loaded, page_id, Budget { decoded: 600, ..PAGE_BUDGET }).expect_err("refused").code(), "PDF_DECODE_BUDGET");
     assert!(read(&loaded, page_id, Budget { decoded: 900, ..PAGE_BUDGET }).is_ok());
 }
 
@@ -215,7 +215,7 @@ fn a_form_run_many_times_is_decoded_once_so_its_bytes_are_counted_once() {
     doc.stream(form, "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Resources << >>", body.as_bytes());
     let (loaded, page) = one_page(&mut doc, &format!("<< /XObject << /F1 {form} 0 R >> >>"), b"/F1 Do /F1 Do /F1 Do");
     assert!(read(&loaded, page, Budget { decoded: 1030, ..PAGE_BUDGET }).is_ok());
-    assert_eq!(read(&loaded, page, Budget { decoded: 1000, ..PAGE_BUDGET }).err().expect("refused").code(), "PDF_DECODE_BUDGET");
+    assert_eq!(read(&loaded, page, Budget { decoded: 1000, ..PAGE_BUDGET }).expect_err("refused").code(), "PDF_DECODE_BUDGET");
 }
 
 #[test]
@@ -226,7 +226,7 @@ fn each_tj_item_is_one_unit_of_work() {
     let items: String = "(a) 1 ".repeat(50);
     let content = format!("BT /F1 10 Tf [{items}] TJ ET");
     let (loaded, page) = one_page(&mut doc, &format!("<< /Font << /F1 {font} 0 R >> >>"), content.as_bytes());
-    assert_eq!(read(&loaded, page, Budget { work: 40, ..PAGE_BUDGET }).err().expect("refused").code(), "PDF_CONTENT_BUDGET");
+    assert_eq!(read(&loaded, page, Budget { work: 40, ..PAGE_BUDGET }).expect_err("refused").code(), "PDF_CONTENT_BUDGET");
     assert!(read(&loaded, page, PAGE_BUDGET).is_ok());
 }
 
@@ -238,7 +238,7 @@ fn a_content_stream_over_the_token_limit_is_refused_before_it_is_parsed() {
     let content = "q Q ".repeat(2_000);
     let (loaded, page) = one_page(&mut doc, "<< >>", content.as_bytes());
     let tight = Budget { tokens: 1_000, work: u64::MAX, ..PAGE_BUDGET };
-    assert_eq!(read(&loaded, page, tight).err().expect("refused").code(), "PDF_CONTENT_BUDGET");
+    assert_eq!(read(&loaded, page, tight).expect_err("refused").code(), "PDF_CONTENT_BUDGET");
     assert!(read(&loaded, page, PAGE_BUDGET).is_ok());
 }
 
@@ -262,7 +262,7 @@ fn the_pages_of_one_request_share_one_work_budget() {
     let (loaded, ids) = pages(&mut doc, &[("<< >>".to_string(), content.clone().into_bytes()), ("<< >>".to_string(), content.into_bytes())]);
     let request = Request::with_budget(Budget { work: 100, ..REQUEST_BUDGET });
     assert!(interpret_with_budget(&loaded, ids[0], PAGE_BUDGET, &request).is_ok());
-    let error = interpret_with_budget(&loaded, ids[1], PAGE_BUDGET, &request).err().expect("the request limit trips");
+    let error = interpret_with_budget(&loaded, ids[1], PAGE_BUDGET, &request).expect_err("the request limit trips");
     assert_eq!(error.code(), "PDF_REQUEST_BUDGET");
     let fresh = Request::with_budget(Budget { work: 100, ..REQUEST_BUDGET });
     assert!(interpret_with_budget(&loaded, ids[1], PAGE_BUDGET, &fresh).is_ok());
@@ -301,7 +301,7 @@ fn a_request_past_its_deadline_fails_at_its_next_charge() {
     let mut doc = Doc::new();
     let (loaded, page) = one_page(&mut doc, "<< >>", b"q Q");
     let request = Request::with_limits(REQUEST_BUDGET, std::time::Instant::now());
-    let error = interpret_with_budget(&loaded, page, PAGE_BUDGET, &request).err().expect("the deadline has passed");
+    let error = interpret_with_budget(&loaded, page, PAGE_BUDGET, &request).expect_err("the deadline has passed");
     assert_eq!(error.code(), "PDF_REQUEST_BUDGET");
     assert!(interpret_with_budget(&loaded, page, PAGE_BUDGET, &Request::new()).is_ok());
 }
@@ -350,7 +350,7 @@ fn a_form_with_fonts_of_its_own_builds_its_font_map_once_for_all_its_runs() {
     let (loaded, page) = one_page(&mut doc, &format!("<< /XObject << /F1 {form} 0 R >> >>"), "/F1 Do ".repeat(100).as_bytes());
     assert!(read(&loaded, page, Budget { work: 2_000, ..PAGE_BUDGET }).is_ok());
     // The first build alone is 1,000 units, so a smaller page limit refuses it. The build is charged.
-    assert_eq!(read(&loaded, page, Budget { work: 500, ..PAGE_BUDGET }).err().expect("refused").code(), "PDF_CONTENT_BUDGET");
+    assert_eq!(read(&loaded, page, Budget { work: 500, ..PAGE_BUDGET }).expect_err("refused").code(), "PDF_CONTENT_BUDGET");
 }
 
 #[test]
@@ -360,7 +360,7 @@ fn nesting_graphics_states_past_the_limit_fails_the_page() {
     let (loaded, page) = one_page(&mut doc, "<< >>", "q ".repeat(28).as_bytes());
     assert!(read(&loaded, page, PAGE_BUDGET).is_ok());
     let (loaded, page) = one_page(&mut doc, "<< >>", "q ".repeat(29).as_bytes());
-    assert_eq!(read(&loaded, page, PAGE_BUDGET).err().expect("refused").code(), "PDF_GSTATE_DEPTH");
+    assert_eq!(read(&loaded, page, PAGE_BUDGET).expect_err("refused").code(), "PDF_GSTATE_DEPTH");
     let (loaded, page) = one_page(&mut doc, "<< >>", "q Q ".repeat(1_000).as_bytes());
     assert!(read(&loaded, page, PAGE_BUDGET).is_ok());
 }
@@ -378,7 +378,7 @@ fn a_contents_array_with_more_entries_than_one_page_may_list_fails_the_page() {
     let catalog = doc.add(&format!("<< /Type /Catalog /Pages {root} 0 R >>"));
     let loaded = Document::load_mem(&doc.finish(catalog)).expect("the synthetic document parses");
     let page_id = *loaded.get_pages().values().next().expect("one page");
-    assert_eq!(read(&loaded, page_id, PAGE_BUDGET).err().expect("refused").code(), "PDF_CONTENT_BUDGET");
+    assert_eq!(read(&loaded, page_id, PAGE_BUDGET).expect_err("refused").code(), "PDF_CONTENT_BUDGET");
 }
 
 #[test]
@@ -392,7 +392,7 @@ fn a_direct_entry_in_contents_fails_the_page_instead_of_being_skipped() {
     let catalog = doc.add(&format!("<< /Type /Catalog /Pages {root} 0 R >>"));
     let loaded = Document::load_mem(&doc.finish(catalog)).expect("the synthetic document parses");
     let page_id = *loaded.get_pages().values().next().expect("one page");
-    assert_eq!(read(&loaded, page_id, PAGE_BUDGET).err().expect("refused").code(), "PDF_CONTENTS_INVALID");
+    assert_eq!(read(&loaded, page_id, PAGE_BUDGET).expect_err("refused").code(), "PDF_CONTENTS_INVALID");
 }
 
 #[test]
@@ -402,6 +402,6 @@ fn a_text_or_xobject_operator_with_an_operand_of_the_wrong_type_fails_the_page()
     let font = doc.add(FONT);
     for content in ["BT /F1 10 Tf 1 Tj ET", "BT /F1 10 Tf [(A) /B] TJ ET", "1 Do"] {
         let (loaded, page) = one_page(&mut doc, &format!("<< /Font << /F1 {font} 0 R >> >>"), content.as_bytes());
-        assert_eq!(read(&loaded, page, PAGE_BUDGET).err().expect("refused").code(), "PDF_CONTENT_OPERAND", "{content}");
+        assert_eq!(read(&loaded, page, PAGE_BUDGET).expect_err("refused").code(), "PDF_CONTENT_OPERAND", "{content}");
     }
 }

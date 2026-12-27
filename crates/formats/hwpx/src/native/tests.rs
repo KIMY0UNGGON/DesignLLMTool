@@ -167,6 +167,24 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 #[test]
+fn memory_audit_mixed_hwpx_edits_preserve_order_and_identity() {
+    let mut doc = Doc::of(&["가나다라", "둘째"]);
+    let (first, second) = (doc.id(0), doc.id(1));
+    let id = doc.artifact.id.clone();
+    let change = doc.apply(vec![
+        replace(&first, 0, 1, "첫"),
+        Operation::InsertFootnote { paragraph_id: first.clone(), offset: 2, text: "각주".into() },
+        replace(&second, 0, 2, "마지막"),
+    ]);
+    assert_eq!(doc.artifact.id, id);
+    assert_eq!(change.changed_ids.iter().filter(|value| **value == first).count(), 1);
+    assert!(change.changed_ids.contains(&second));
+    assert_eq!(text_of(&doc, 0), "첫나다라");
+    assert_eq!(text_of(&doc, 1), "마지막");
+    assert!(doc.xml().contains("각주"));
+}
+
+#[test]
 fn notes_go_into_the_text_and_are_drawn() {
     let mut doc = Doc::of(&["가나다라", "둘째"]);
     let (first, second) = (doc.id(0), doc.id(1));
@@ -760,7 +778,7 @@ fn lines_of(note: &str) -> usize {
     note.find("<hp:linesegarray>").map_or(0, |from| note[from..].find(end).unwrap() + end.len())
 }
 
-/// Writes a saved file for a look with Hangul (`tests/oracle/floating_edits.py --open`).
+/// Writes a saved file for a look with Hangul (`office floating_edits --open`).
 fn dump(name: &str, bytes: &[u8]) {
     if let Some(dir) = std::env::var_os("DLT_FLOAT_DUMP") {
         std::fs::write(std::path::Path::new(&dir).join(format!("note_{name}")), bytes).unwrap();

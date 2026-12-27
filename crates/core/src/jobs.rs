@@ -210,12 +210,11 @@ impl Workspace {
     /// their artifacts. An artifact that cannot be read leaves its jobs on their literal targets; the next commit recomputes them.
     pub(crate) fn restore_job_reservations(&mut self) -> DltResult<()> {
         let mut artifacts = BTreeSet::new();
-        for id in store::job_ids_with_status(&self.conn, &["queued", "running", "validating"])? {
-            let row = store::job_row(&self.conn, &id)?;
-            if row.request.target_ids.is_empty() { continue; }
-            let targets: BTreeSet<String> = row.request.target_ids.iter().cloned().collect();
-            self.views.reserve_job(new_id(), &row.artifact_id, &row.job_id, job_owner(&row.job_id, &row.request.runtime), targets.clone(), targets);
-            artifacts.insert(row.artifact_id.clone());
+        for job in self.active_jobs()? {
+            if job.target_ids.is_empty() { continue; }
+            let targets: BTreeSet<String> = job.target_ids.into_iter().collect();
+            self.views.reserve_job(new_id(), &job.artifact_id, &job.id, job_owner(&job.id, &job.runtime), targets.clone(), targets);
+            artifacts.insert(job.artifact_id);
         }
         for artifact_id in artifacts {
             self.refresh_holds(&artifact_id);

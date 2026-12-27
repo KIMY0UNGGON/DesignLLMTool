@@ -23,7 +23,8 @@ pub(crate) fn pt(emu: i64) -> f64 {
 
 /// The text lines of a page as the oracle reads them: one for each baseline, cut where a gap is wider than two em.
 pub(crate) fn drawn_lines(page: &RenderPage) -> Vec<Line> {
-    let mut pieces: Vec<(f64, f64, f64, f64, String)> = page
+    type Piece = (f64, f64, f64, f64, String);
+    let mut pieces: Vec<Piece> = page
         .primitives
         .iter()
         .filter_map(|p| match p {
@@ -34,7 +35,7 @@ pub(crate) fn drawn_lines(page: &RenderPage) -> Vec<Line> {
         })
         .collect();
     pieces.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    let mut rows: Vec<Vec<(f64, f64, f64, f64, String)>> = Vec::new();
+    let mut rows: Vec<Vec<Piece>> = Vec::new();
     for piece in pieces {
         match rows.last_mut() {
             Some(row) if (row[0].0 - piece.0).abs() < 0.3 => row.push(piece),

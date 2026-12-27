@@ -1,5 +1,5 @@
 //! A footnote or endnote reference deleted, and text typed over fields, links and note references, with Track Changes on (record
-//! 414). Word 16's results are from `word-oracle/tracked_note_and_replace_cases.py`.
+//! 414). Word 16's results are from `office tracked_note_and_replace_cases`.
 
 use designllm_contracts::{Operation, TextRange};
 use designllm_package::Package;

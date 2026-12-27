@@ -95,7 +95,7 @@ impl DesktopApp {
     pub(super) fn hangul_home(&mut self, ui: &mut Ui, p: &theme::Palette, kind: ArtifactKind, available: f32, ready: bool) {
         let live: Vec<&'static str> =
             HANGUL_HOME_COMMANDS.iter().copied().filter(|id| ready && self.command_enabled_for_current_kind(id)).collect();
-        let on = |id: &str| live.iter().any(|live_id| *live_id == id);
+        let on = |id: &str| live.contains(&id);
         let selection = self.context.as_ref().and_then(|c| c.selection.text_range.clone());
         // A paragraph selection supplies the first paragraph's format, without selecting its text for Cut.
         let first = self.context.as_ref().filter(|_| self.story_selected()).and_then(|c| c.selection.node_ids.first())
@@ -786,7 +786,7 @@ pub(super) mod tests {
             window.settle(&mut host);
             let reopened = save_and_reopen(&mut host, &id, kind, &dir);
             let para = reopened.sections[0].blocks.iter().find_map(|block| match block {
-                FlowBlock::Paragraph(p) if crate::app::doc_tree::paragraph_text(&p) == "첫째 문단" => Some(p.clone()),
+                FlowBlock::Paragraph(p) if crate::app::doc_tree::paragraph_text(p) == "첫째 문단" => Some(p.clone()),
                 _ => None,
             });
             let para = para.unwrap_or_else(|| panic!("{kind}: the first paragraph is saved"));

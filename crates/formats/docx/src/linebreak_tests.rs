@@ -79,7 +79,7 @@ fn first_line(bytes: &[u8]) -> Option<String> {
 #[test]
 fn word_16_line_breaks_after_a_dash_before_a_digit() {
     // (experiment, target, its part before the break, words of the prefix, font, size, compatibility mode, line end, Word breaks)
-    let cases: [(&str, &str, &str, usize, &str, u32, u32, f64, bool); 10] = [
+    let cases: [_; 10] = [
         ("hy_dd", "1234567-1234567", "1234567-", 22, "Calibri", 11, 15, 554.2, true), // Word cut 535.2-573.2
         ("hy_dl", "1234567-abcdefg", "1234567-", 22, "Calibri", 11, 15, 552.7, true), // 535.2-570.2
         ("hy_ld", "abcdefg-1234567", "abcdefg-", 22, "Calibri", 11, 15, 550.7, true), // 531.7-569.7
@@ -143,7 +143,7 @@ fn mark_document(word: &str, mark: &str, hangul: bool, jc: Option<&str>, compat:
 #[test]
 fn word_16_line_hangs_a_closing_mark_before_compatibility_mode_15() {
     // (experiment, word, mark, Hangul word, w:jc, mode, line end where Word moved the word, line end where it kept it)
-    let cases: [(&str, &str, &str, bool, Option<&str>, u32, f64, f64); 17] = [
+    let cases: [_; 17] = [
         ("pu_comma", "lists", ",", false, None, 14, 509.78, 510.58), // Word: moved <= 509.98, kept >= 510.18
         ("pu_period", "lists", ".", false, None, 14, 509.78, 510.58),
         ("pu_semi", "lists", ";", false, None, 14, 509.78, 510.58),

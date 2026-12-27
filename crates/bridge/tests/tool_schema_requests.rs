@@ -250,7 +250,7 @@ impl Session {
         let renderer = Arc::new(designllm_render::Renderer::bundled_only(&fonts).expect("the bundled fonts"));
         let engines: Vec<Arc<dyn designllm_contracts::EngineAdapter>> = vec![
             Arc::new(designllm_canvas::CanvasEngine),
-            Arc::new(designllm_slides::SlidesEngine::default()),
+            Arc::new(designllm_slides::SlidesEngine),
             Arc::new(designllm_xlsx::WorkbookEngine),
             Arc::new(designllm_docx::DocxEngine),
         ];

@@ -87,9 +87,9 @@ impl<'t> TableXml<'t> {
             }
         }
         let stripes = self.first_column_stripes();
-        for index in row..row + height {
+        for (index, row_widths) in widths.iter_mut().enumerate().skip(row).take(height) {
             let place = self.rows[index].cells.iter().position(|c| c.start == start).ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "a merged cell has no cell in one of its rows"))?;
-            self.split_across(index, place, columns, &mut widths[index])?;
+            self.split_across(index, place, columns, row_widths)?;
         }
         let grid = self.regrid(&widths)?;
         self.set_grid(&grid, None);
@@ -105,7 +105,7 @@ impl<'t> TableXml<'t> {
         let body = std::mem::take(&mut source.body);
         // A cell without a paragraph of its own gets an empty one with the last paragraph's properties.
         let empty = match source.node {
-            Some(node) => empty_paragraph(self.tree, elements(node).into_iter().filter(|n| is_w(*n, "p")).last(), true, true, None),
+            Some(node) => empty_paragraph(self.tree, elements(node).into_iter().rfind(|n| is_w(*n, "p")), true, true, None),
             None => body.iter().map(|p| p.markup.as_str()).collect(),
         };
         let edge = |k: usize| whole * k as i64 / columns as i64;

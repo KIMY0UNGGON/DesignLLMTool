@@ -796,7 +796,7 @@ impl DesktopApp {
         egui::Grid::new(("r07-transform-crop", panel_id)).num_columns(4).show(ui, |ui| {
             let fields = [("x", &mut draft.x), ("y", &mut draft.y), ("너비", &mut draft.width), ("높이", &mut draft.height)];
             for (index, (label, field)) in fields.into_iter().enumerate() {
-                ui.label(crate::i18n::tr(&label));
+                ui.label(crate::i18n::tr(label));
                 widgets::edit_line(ui, &palette, field, widgets::Field { width: NUMBER_WIDTH, enabled: on, ..Default::default() });
                 if index % 2 == 1 {
                     ui.end_row();
@@ -925,7 +925,7 @@ impl DesktopApp {
         ui.label(RichText::new(crate::i18n::tr("시각 검토")).strong());
         let stale = review_status_message(figure.visual_review.as_ref(), self.r07_diagnostics());
         if let Some(message) = stale {
-            ui.label(RichText::new(crate::i18n::tr(&message)).color(theme::RED));
+            ui.label(RichText::new(crate::i18n::tr(message)).color(theme::RED));
         }
         let state_options: Vec<&str> = REVIEW_STATES.iter().map(|(_, label)| *label).collect();
         let state_current = REVIEW_STATES.iter().position(|(value, _)| *value == draft.state);

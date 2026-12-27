@@ -62,8 +62,10 @@ fn replace(id: &str, start: u32, end: u32, text: &str) -> Operation {
     Operation::ReplaceText { range: TextRange { paragraph_id: id.into(), start, end }, text: text.into() }
 }
 
+type Replacement<'a> = (u32, u32, &'a str);
+
 /// Saves `source` with the edits, each a replacement in the first paragraph.
-fn edited(product: &Product, source: &[u8], edits: &[(u32, u32, &str)]) -> Vec<u8> {
+fn edited(product: &Product, source: &[u8], edits: &[Replacement<'_>]) -> Vec<u8> {
     product.change(source, |doc| {
         let id = first_id(doc);
         edits.iter().map(|(start, end, text)| replace(&id, *start, *end, text)).collect()
@@ -75,7 +77,7 @@ fn a_footnote_keeps_its_place_when_the_text_is_edited() {
     let product = Product::new();
     let source = fixture("fn_mid-text.hwpx");
     assert_eq!(body(&source)[0], "P00 앞 글[3106] 뒤 글 이어짐");
-    let cases: &[(&[(u32, u32, &str)], &str)] = &[
+    let cases: &[(&[Replacement<'_>], &str)] = &[
         // Text before the note, after it, and at both ends.
         (&[(4, 5, "바로 앞의")], "P00 바로 앞의 글[3106] 뒤 글 이어짐"),
         (&[(8, 9, "다음")], "P00 앞 글[3106] 다음 글 이어짐"),
@@ -103,8 +105,10 @@ fn a_footnote_keeps_its_place_when_the_text_is_edited() {
     }
 }
 
+type Change<'a> = &'a dyn Fn(&[String]) -> Operation;
+
 /// Makes the changes one after another in the open document, each from the paragraph ids it has then, and saves once.
-fn changed(product: &Product, source: &[u8], changes: &[&dyn Fn(&[String]) -> Operation]) -> Vec<u8> {
+fn changed(product: &Product, source: &[u8], changes: &[Change<'_>]) -> Vec<u8> {
     let mut artifact = product.open(source).unwrap();
     for change in changes {
         let ids = ids(crate::body(&artifact).unwrap());

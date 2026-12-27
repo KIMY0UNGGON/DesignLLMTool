@@ -383,7 +383,7 @@ fn fit_table_row_minimums(kids: &[&Node], cols: usize, heights: &mut [i64]) {
 /// Splits custom width weights into EMU tracks. Remainder EMUs go to the largest fractional
 /// tracks, with column index breaking ties; the result always totals exactly `width`.
 fn weighted_column_tracks(width: i64, weights: &[u32]) -> DltResult<(Vec<i64>, Vec<i64>)> {
-    if weights.is_empty() || weights.iter().any(|weight| *weight == 0) {
+    if weights.is_empty() || weights.contains(&0) {
         return Err(DltError::invalid("custom Canvas table column weights must be positive"));
     }
     if width < weights.len() as i64 {
@@ -438,18 +438,6 @@ pub(crate) fn font_fingerprint(faces: &BTreeMap<String, FontFaceRef>) -> DltResu
     json_hash(&list)
 }
 
-fn trimmed_width(renderer: &dyn RenderProvider, style: &Style, g: &[&str], start: usize, end: usize) -> DltResult<i64> {
-    let mut e = end;
-    while e > start && is_space(g[e - 1]) {
-        e -= 1;
-    }
-    if e == start {
-        return Ok(0);
-    }
-    let text = g[start..e].concat();
-    Ok(renderer.shape_text(&text, style)?.size.width)
-}
-
 /// Breaks one hard-line paragraph `[ps, pe)` into rendered ranges. Each range excludes trailing spaces.
 fn wrap_paragraph(
     renderer: &dyn RenderProvider,
@@ -475,15 +463,16 @@ fn wrap_paragraph(
         }
         // Largest end whose trimmed width fits. The first grapheme is always taken, even when it overflows.
         let mut fit = s + 1;
-        let mut e = s + 1;
-        while e <= pe {
-            let width = trimmed_width(renderer, style, g, s, e)?;
-            if width <= max_w || e == s + 1 {
-                fit = e;
-                e += 1;
-            } else {
+        let mut width = 0;
+        for e in s + 1..=pe {
+            // Trailing spaces only contribute to width once another grapheme follows.
+            if !is_space(g[e - 1]) {
+                width = renderer.shape_text(&g[s..e].concat(), style)?.size.width;
+            }
+            if width > max_w && e > s + 1 {
                 break;
             }
+            fit = e;
         }
         // Prefer the last break opportunity at or before the fit point.
         let line_end = if fit == pe {
@@ -1913,8 +1902,7 @@ mod tests {
         table_height_mode: &str,
     ) -> CanvasDocument {
         use designllm_contracts::{CanvasTable, CanvasTableRow, CanvasTableSpan, NodeExt, Page};
-        let mut covered_style = Style::default();
-        covered_style.color = "#CC0000".into();
+        let covered_style = Style { color: "#CC0000".into(), ..Style::default() };
         let cell = |id: &str, text: &str, style: Style| Node {
             id: id.into(), kind: NodeKind::Rectangle, bounds: Rect { x: 0, y: 0, width: table_width / 2, height: 36 },
             text: text.into(), style, asset: None, children: vec![],
@@ -2168,8 +2156,28 @@ mod tests {
     /// Renderer for unit tests: each grapheme is 1000 EMU wide and each line 1200 EMU tall. Nothing is encoded.
     struct UnitRenderer;
 
+    thread_local! {
+        static SHAPE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn scale_audit_wrap_skips_repeated_trailing_spaces() {
+        let mut g = vec![" "; 10_001];
+        g[0] = "a";
+        SHAPE_CALLS.set(0);
+        let lines = wrap_paragraph(&UnitRenderer, &Style::default(), &g, 0, g.len(), 1000).unwrap();
+        assert_eq!(lines, [(0, 1)]);
+        assert_eq!(SHAPE_CALLS.get(), 1);
+        let mixed = ["a", "\t", " ", "\u{3000}", "b"];
+        let wrap = |w| wrap_paragraph(&UnitRenderer, &Style::default(), &mixed, 0, mixed.len(), w).unwrap();
+        assert_eq!(wrap(1000), [(0, 1), (4, 5)]);
+        assert_eq!(wrap(2000), [(0, 1), (4, 5)]);
+        assert_eq!(wrap(5000), [(0, 5)]);
+    }
+
     impl RenderProvider for UnitRenderer {
         fn shape_text(&self, text: &str, _style: &Style) -> DltResult<ShapedText> {
+            SHAPE_CALLS.set(SHAPE_CALLS.get() + 1);
             let count = text.graphemes(true).count() as i64;
             Ok(ShapedText { win_descent: 0, east_asian_line: 0, east_asian_depth: 0, scripts: None, east_asian_spacing: Vec::new(),
                 size: designllm_contracts::Size { width: count * 1000, height: 1200 },

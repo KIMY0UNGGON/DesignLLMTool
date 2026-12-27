@@ -11,7 +11,7 @@
 //! Backspace at a paragraph's start and Delete at its end (`MergeParagraphs`) join it with the paragraph before or after it.
 //! Hangul's rule (measured: `paragraph_keys.py --join`) is Word's: the joined paragraph has the first paragraph's shape, or
 //! the second's when the first has no text; the characters keep their character shapes. A floating table or picture counts as text
-//! here (measured: `tests/oracle/floating_edits.py`), and one that the second paragraph holds comes with its text. The paragraph
+//! here (measured: `office floating_edits`), and one that the second paragraph holds comes with its text. The paragraph
 //! that does not keep its shape goes. Next paragraphs of a section's body or of one table cell are joined; the second one's tabs, line breaks and
 //! inline objects move to the first with its text, written as the file had them.
 

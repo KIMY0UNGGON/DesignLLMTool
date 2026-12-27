@@ -1,6 +1,6 @@
 //! Host-session state that is not part of the durable document: views (selection, visible
 //! page, client transform), target reservations, cached layouts and render snapshots.
-use crate::blobs::StagingAssets;
+use crate::blobs::{StagedAsset, StagingAssets};
 use crate::errors::{err, invalid};
 use crate::scope::WorkbookRange;
 use designllm_contracts::*;
@@ -184,8 +184,7 @@ impl Views {
 }
 
 pub struct SceneEntry { pub scene: Arc<RenderScene>, pub assets: Arc<StagingAssets> }
-#[derive(Clone)]
-pub struct SnapshotEntry { pub snapshot: RenderSnapshot, pub key: SnapshotKey }
+pub struct SnapshotEntry { pub snapshot: Arc<RenderSnapshot>, pub key: SnapshotKey }
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct SnapshotKey { pub artifact_id: String, pub revision: Revision, pub page_index: u32, pub dpi: u32, pub transparent: bool, pub region: Option<[i64; 4]>, pub node_frames: bool, pub pixels: bool }
 impl SnapshotKey {
@@ -219,9 +218,9 @@ impl RenderCache {
         self.scenes.push_back(((artifact_id.to_string(), revision, node_frames), entry));
         while self.scenes.len() > SCENE_CACHE { self.scenes.pop_front(); }
     }
-    pub fn by_key(&self, key: &SnapshotKey) -> Option<RenderSnapshot> { self.by_key.get(key).and_then(|id| self.snapshots.get(id)).map(|e| e.snapshot.clone()) }
+    pub fn by_key(&self, key: &SnapshotKey) -> Option<Arc<RenderSnapshot>> { self.by_key.get(key).and_then(|id| self.snapshots.get(id)).map(|e| e.snapshot.clone()) }
     pub fn snapshot(&self, id: &str) -> Option<&SnapshotEntry> { self.snapshots.get(id) }
-    pub fn insert(&mut self, snapshot: RenderSnapshot, key: SnapshotKey, preview: Option<(AssetRef, Arc<Vec<u8>>)>) {
+    pub fn insert(&mut self, snapshot: Arc<RenderSnapshot>, key: SnapshotKey, preview: Option<StagedAsset>) {
         if let Some((r, bytes)) = preview { self.previews.insert(r.sha256.clone(), (r.mime, bytes)); }
         let id = snapshot.id.clone();
         self.by_key.insert(key.clone(), id.clone());
@@ -232,7 +231,7 @@ impl RenderCache {
                 self.pixels.retain(|(id, _)| *id != old);
                 if let Some(e) = self.snapshots.remove(&old) {
                     if self.by_key.get(&e.key) == Some(&old) { self.by_key.remove(&e.key); }
-                    if let Some(p) = e.snapshot.preview { if !self.snapshots.values().any(|s| s.snapshot.preview.as_ref().map(|x| &x.sha256) == Some(&p.sha256)) { self.previews.remove(&p.sha256); } }
+                    if let Some(p) = &e.snapshot.preview { if !self.snapshots.values().any(|s| s.snapshot.preview.as_ref().map(|x| &x.sha256) == Some(&p.sha256)) { self.previews.remove(&p.sha256); } }
                 }
             }
         }
@@ -377,6 +376,28 @@ mod tests {
         assert_eq!(div_round(-5, 2), -3);
         assert!(check_transform(&t(0, 1000, 0, 0, None)).is_err());
         assert!(check_transform(&t(96, 0, 0, 0, None)).is_err());
+    }
+
+    #[test]
+    fn memory_audit_render_cache_shares_a_snapshot_until_eviction() {
+        let mut cache = RenderCache::default();
+        let key = SnapshotKey { artifact_id: "doc".into(), revision: 0, page_index: 0, dpi: 96, transparent: false, region: None, node_frames: false, pixels: false };
+        let insert = |cache: &mut RenderCache, revision: u64| {
+            let scene = RenderScene { pages: vec![], font_fingerprint: "fonts".into(), diagnostics: vec![], metadata: BTreeMap::new(), links: vec![] };
+            let snapshot = RenderSnapshot {
+                id: revision.to_string(), artifact_id: key.artifact_id.clone(), revision,
+                profile: RenderProfile::default(), scene, preview: None, preview_transform: None,
+            };
+            cache.insert(Arc::new(snapshot), SnapshotKey { revision, ..key.clone() }, None);
+        };
+        insert(&mut cache, 0);
+        let held = cache.by_key(&key).unwrap();
+        assert!(Arc::ptr_eq(&held, &cache.by_key(&key).unwrap()));
+        assert!(Arc::ptr_eq(&held, &cache.snapshot("0").unwrap().snapshot));
+        for i in 1..=SNAPSHOT_CACHE { insert(&mut cache, i as u64); }
+        assert!(cache.by_key(&key).is_none() && cache.snapshot("0").is_none());
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(held.scene.font_fingerprint, "fonts");
     }
 
     #[test]

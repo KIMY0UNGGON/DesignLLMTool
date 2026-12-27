@@ -22,7 +22,7 @@ pub(crate) type Measure<'m> = dyn FnMut(&str, &Style) -> DltResult<ShapedText> +
 /// One drawn part of a formula. `x` and `y` are relative to the formula's left edge and baseline; y grows downwards.
 pub(crate) enum Piece {
     /// One visual line whose baseline starts at (`x`, `baseline`).
-    Text { x: i64, baseline: i64, text: String, style: Style, shaped: ShapedText },
+    Text { x: i64, baseline: i64, text: String, font_size: i64, shaped: ShapedText },
     /// A horizontal rule along its centre line.
     Rule { from: Point, to: Point, style: Style },
     /// A radical sign: `path.view_box` is the size of `bounds`, so its commands are EMU offsets inside `bounds`.
@@ -47,7 +47,7 @@ pub(crate) fn typeset(items: &[MathItem], style: &Style, measure: &mut Measure<'
     if style.font_size <= 0 {
         return Err(DltError::invalid(format!("font size {} EMU of a formula must be positive", style.font_size)));
     }
-    let mut setter = Setter { style, measure };
+    let mut setter = Setter { base_size: style.font_size, style: style.clone(), measure };
     setter.metrics(0)?;
     let row = setter.list(items, 0)?;
     Ok(Formula { width: row.width, ascent: row.over, descent: row.under, pieces: row.pieces })
@@ -138,8 +138,8 @@ fn shift(point: Point, dx: i64, dy: i64) -> Point {
 impl Piece {
     fn moved(self, dx: i64, dy: i64) -> Piece {
         match self {
-            Piece::Text { x, baseline, text, style, shaped } => {
-                Piece::Text { x: x.saturating_add(dx), baseline: baseline.saturating_add(dy), text, style, shaped }
+            Piece::Text { x, baseline, text, font_size, shaped } => {
+                Piece::Text { x: x.saturating_add(dx), baseline: baseline.saturating_add(dy), text, font_size, shaped }
             }
             Piece::Rule { from, to, style } => Piece::Rule { from: shift(from, dx, dy), to: shift(to, dx, dy), style },
             Piece::Radical { bounds, path, style } => {
@@ -178,7 +178,8 @@ impl Row {
 }
 
 struct Setter<'s, 'm> {
-    style: &'s Style,
+    base_size: i64,
+    style: Style,
     measure: &'s mut Measure<'m>,
 }
 
@@ -204,14 +205,15 @@ impl Metrics {
 }
 
 impl Setter<'_, '_> {
-    fn style_at(&self, level: u8) -> Style {
-        Style { font_size: size_at(self.style.font_size, level), ..self.style.clone() }
+    // Every script shares the node's style except for its size.
+    fn measure_at(&mut self, text: &str, level: u8) -> DltResult<(i64, ShapedText)> {
+        let size = size_at(self.base_size, level);
+        self.style.font_size = size;
+        Ok((size, (self.measure)(text, &self.style)?))
     }
 
     fn metrics(&mut self, level: u8) -> DltResult<Metrics> {
-        let style = self.style_at(level);
-        let shaped = (self.measure)("+", &style)?;
-        let size = style.font_size;
+        let (size, shaped) = self.measure_at("+", level)?;
         let cap = if shaped.cap_height > 0 { shaped.cap_height } else { part(size, 7, 10) };
         // 0.05 em; one and a half times that for bold text, so the strokes keep the weight of the characters.
         let thin = (size / 20).max(1);
@@ -232,9 +234,8 @@ impl Setter<'_, '_> {
 
     /// One run of characters at a script level.
     fn text(&mut self, text: String, level: u8) -> DltResult<Row> {
-        let style = self.style_at(level);
-        let shaped = (self.measure)(&text, &style)?;
-        let cap = if shaped.cap_height > 0 { shaped.cap_height } else { part(style.font_size, 7, 10) };
+        let (font_size, shaped) = self.measure_at(&text, level)?;
+        let cap = if shaped.cap_height > 0 { shaped.cap_height } else { part(font_size, 7, 10) };
         Ok(Row {
             width: shaped.size.width,
             // Ascenders and round letters reach a little above the cap height.
@@ -243,13 +244,13 @@ impl Setter<'_, '_> {
             over: shaped.baseline,
             under: shaped.size.height.saturating_sub(shaped.baseline),
             simple: true,
-            pieces: vec![Piece::Text { x: 0, baseline: 0, text, style, shaped }],
+            pieces: vec![Piece::Text { x: 0, baseline: 0, text, font_size, shaped }],
         })
     }
 
     /// A list of items set side by side at a script level, with TeX's spacing on the main line.
     fn list(&mut self, items: &[MathItem], level: u8) -> DltResult<Row> {
-        let size = size_at(self.style.font_size, level);
+        let size = size_at(self.base_size, level);
         let mut row = Row::default();
         let mut run = String::new();
         let mut previous: Option<Class> = None;
@@ -306,7 +307,7 @@ impl Setter<'_, '_> {
     fn item(&mut self, item: &MathItem, level: u8) -> DltResult<Row> {
         match item {
             MathItem::Glyph(c) => self.text(c.to_string(), level),
-            MathItem::ThinSpace => Ok(Row { width: mu(size_at(self.style.font_size, level), 3), ..Row::default() }),
+            MathItem::ThinSpace => Ok(Row { width: mu(size_at(self.base_size, level), 3), ..Row::default() }),
             MathItem::Group(items) => {
                 let mut row = self.list(items, level)?;
                 // A script on a group is placed by the group's height.
@@ -324,7 +325,7 @@ impl Setter<'_, '_> {
         let base = self.item(base, level)?;
         let m = self.metrics(level)?;
         let inner = level.saturating_add(1);
-        let script_size = size_at(self.style.font_size, inner);
+        let script_size = size_at(self.base_size, inner);
         let (mut up, mut down) = if base.simple {
             (0, 0)
         } else {
@@ -452,6 +453,23 @@ mod tests {
         assert_eq!(size_at(1000, 1), 700);
         assert_eq!(size_at(1000, 2), 490);
         assert_eq!(size_at(1000, 8), 490);
+    }
+
+    #[test]
+    fn text_after_nested_scripts_uses_the_original_size() {
+        use designllm_contracts::{figure_math::parse, RenderProvider};
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = designllm_render::Renderer::bundled_only(&fonts).unwrap();
+        let style = Style { font_size: 200_000, bold: true, ..Style::default() };
+        let formula = typeset(&parse("x^{a_2}z").unwrap(), &style, &mut |text, run| {
+            assert!(run.bold);
+            renderer.shape_text(text, run)
+        }).unwrap();
+        let sizes: Vec<_> = formula.pieces.iter().map(|piece| {
+            let Piece::Text { text, font_size, .. } = piece else { panic!("expected text") };
+            (text.as_str(), *font_size)
+        }).collect();
+        assert_eq!(sizes, [("x", 200_000), ("a", 140_000), ("2", 98_000), ("z", 200_000)]);
     }
 
     #[test]

@@ -250,9 +250,23 @@ pub fn to_value<T: Serialize>(value: &T) -> DltResult<Value> {
 
 /// Reads a mapping record from JSON, reporting the id when it is malformed.
 pub fn from_value<T: for<'de> Deserialize<'de>>(id: &str, value: &Value) -> DltResult<T> {
-    serde_json::from_value(value.clone())
+    T::deserialize(value)
         .map_err(|e| DltError::new(ErrorCode::IntegrityError, format!("mapping {id} is malformed: {e}")))
 }
 
 /// Mapping table: model id to record JSON. Keys are page ids and node ids.
 pub type Mappings = BTreeMap<String, Value>;
+
+#[test]
+fn scale_audit_page_mapping_preserves_defaults_and_error_id() {
+    let mut value = serde_json::json!({
+        "kind": "page", "origin": "source", "part": "ppt/slides/slide1.xml",
+        "sld_id": 256, "rel_id": "rId1", "notes_part": null, "max_shape_id": 3
+    });
+    let page: PageMap = from_value("p1", &value).unwrap();
+    assert_eq!(to_value(&page).unwrap(), value);
+    value["sld_id"] = Value::Null;
+    let err = from_value::<PageMap>("p1", &value).unwrap_err();
+    assert_eq!(err.code, ErrorCode::IntegrityError);
+    assert!(err.message.contains("mapping p1 is malformed"));
+}

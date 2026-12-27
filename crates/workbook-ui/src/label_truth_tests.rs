@@ -98,7 +98,8 @@ fn smart_tag_menus_list_the_excel_items_of_each_rule() {
     let truth = truth();
     let excel = excel_texts(&truth, "smart_tag");
     let formula_error = |header: &'static str| vec![header, "계산 단계 표시...", "오류 무시", "수식 입력줄에서 편집", "오류 검사 옵션..."];
-    let cases: Vec<(&str, usize, &str, Option<error_check::CopyFrom>, Vec<&str>)> = vec![
+    type ErrorCase<'a> = (&'a str, usize, &'a str, Option<error_check::CopyFrom>, Vec<&'a str>);
+    let cases: Vec<ErrorCase<'_>> = vec![
         ("R1_DIV", 0, "#DIV/0!", None, formula_error("0으로 나누기 오류")),
         ("R1_VALUE", 0, "#VALUE!", None, formula_error("값 오류")),
         ("E_REF", 0, "#REF!", None, formula_error("잘못된 셀 참조 오류")),

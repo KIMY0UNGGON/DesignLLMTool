@@ -238,7 +238,7 @@ impl DesktopApp {
                 self.start_cell_text_drag(page_index, screen, ui.ctx().pixels_per_point());
             } else {
                 let target = self.drag_target(node_id);
-                self.start_drag_at_scale(target, page_index, bounds, page_size, page_rect, screen, ui.ctx().pixels_per_point());
+                self.start_drag_at_scale(target, page_index, bounds, (page_size, page_rect), screen, ui.ctx().pixels_per_point());
             }
         }
         let dragging_here = |app: &Self| app.drag.as_ref().is_some_and(|drag| drag.node_id == app.drag_target(node_id));

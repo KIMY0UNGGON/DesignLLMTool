@@ -15,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use designllm_quality::{self as design_quality, QualityWaiver};
 use designllm_contracts::{ArtifactKind, Diagnostic, DltError, DltResult, ErrorCode, JobRef, Node, Page, Rect, RenderScene, MAX_FRAME_BYTES};
@@ -1727,9 +1727,9 @@ impl McpServer {
         Ok(tool_success(json!({ "artifact_id": artifact_id, "action": action, "waivers": list }), vec![]))
     }
 
-    /// `raw` after the artifact's waivers, and how many of them matched. A waiver is stale (`UNUSED_WAIVER`) only when its rule
+    /// Filtered findings, the match count and the waivers used. A waiver is stale (`UNUSED_WAIVER`) only when its rule
     /// ran: not in a revision that was not checked, and not for a taste rule that was not asked for.
-    fn after_waivers(&self, artifact_id: &str, raw: Vec<Diagnostic>, checked: bool, taste: bool) -> (Vec<Diagnostic>, usize) {
+    fn after_waivers(&self, artifact_id: &str, raw: Vec<Diagnostic>, checked: bool, taste: bool) -> (Vec<Diagnostic>, usize, Vec<QualityWaiver>) {
         let waivers = lock(&self.waivers).get(artifact_id).cloned().unwrap_or_default();
         let (mut kept, waived) = design_quality::apply_waivers(raw, &waivers);
         // Canvas and Slides run the taste rules only on request; other kinds have their own use of these codes.
@@ -1738,13 +1738,13 @@ impl McpServer {
             let rule = d.params.get("waived_rule").and_then(Value::as_str).unwrap_or_default();
             d.code != design_quality::UNUSED_WAIVER || (checked && (taste || !opt_in || !design_quality::TASTE_ADVISORY_CODES.contains(&rule)))
         });
-        (kept, waived)
+        (kept, waived, waivers)
     }
 
     /// Records the diagnostics a call answered for a revision, applies the artifact's waivers to `value["diagnostics"]`, and
     /// returns `(waived_count, stale_waiver_count, counts_by_severity)` when the revision was checked (`MCP-03`). A result that
     /// says nothing about its revision (undo, redo, no diagnostics) is recorded as unchecked and its waivers are left alone.
-    fn record_check(&self, artifact_id: &str, method: &str, taste: bool, value: &mut Value) -> Option<(usize, usize, design_quality::SeverityCounts)> {
+    fn record_check(&self, artifact_id: &str, method: &str, taste: bool, compare_revision: Option<u64>, value: &mut Value) -> Option<(usize, usize, design_quality::SeverityCounts)> {
         let from_either = |key: &str| value.get(key).or_else(|| value.get("receipt").and_then(|receipt| receipt.get(key)));
         let revision = from_either("revision").and_then(Value::as_u64);
         let parsed: Option<Vec<Diagnostic>> =
@@ -1760,14 +1760,18 @@ impl McpServer {
             return None;
         };
         self.refresh_waivers(false);
-        let (filtered, waived_count) = self.after_waivers(artifact_id, raw.clone(), true, taste);
+        let (filtered, waived_count, waivers) = self.after_waivers(artifact_id, raw.clone(), true, taste);
         let stale_count = filtered.iter().filter(|d| d.code == design_quality::UNUSED_WAIVER).count();
         let counts = design_quality::counts_by_severity(&filtered);
-        if value.get("diagnostics").is_some() && lock(&self.waivers).contains_key(artifact_id) {
+        if value.get("diagnostics").is_some() && !waivers.is_empty() {
             value["diagnostics"] = json!(filtered);
         }
         let check = RevisionCheck { state: DiagnosticState::Checked(raw), full: method == "artifact.validate", taste };
         lock(&self.checks).entry(artifact_id.to_owned()).or_default().insert(revision, check);
+        if let Some(earlier) = compare_revision {
+            // Newer checks can evict this answer immediately. Compare the findings we just counted.
+            value["comparison"] = self.comparison(artifact_id, filtered, taste, earlier, &waivers);
+        }
         Some((waived_count, stale_count, counts))
     }
 
@@ -1827,7 +1831,7 @@ impl McpServer {
 
     /// `artifact_validate(compare_revision)`: what the findings of `now`, the revision just validated, add to and resolve from
     /// an earlier one's (`taste`: with the taste rules). Both sides are read after the waivers of now. A finding is unchanged when its rule, node and severity agree.
-    fn comparison(&self, artifact_id: &str, now: &RevisionCheck, taste: bool, compare_revision: u64) -> Value {
+    fn comparison(&self, artifact_id: &str, now: Vec<Diagnostic>, taste: bool, compare_revision: u64, waivers: &[QualityWaiver]) -> Value {
         let before = match self.full_check(artifact_id, compare_revision, taste) {
             Ok(before) => before,
             Err(why) => {
@@ -1837,22 +1841,33 @@ impl McpServer {
                 });
             }
         };
-        let findings = |check: &RevisionCheck| -> Vec<Diagnostic> {
-            let (mut kept, _) = self.after_waivers(artifact_id, check.raw().unwrap_or_default().to_vec(), true, check.taste);
+        let findings = |mut kept: Vec<Diagnostic>, unasked: bool| {
             // A stored check may hold taste findings that this call did not ask for.
-            let unasked = check.taste && !taste;
             kept.retain(|d| d.code != design_quality::UNUSED_WAIVER && !(unasked && design_quality::TASTE_ADVISORY_CODES.contains(&d.code.as_str())));
             design_quality::dedup_diagnostics(kept)
         };
-        let mut earlier = findings(&before);
+        let DiagnosticState::Checked(raw) = before.state else {
+            return json!({ "compare_revision": compare_revision, "unavailable": "the earlier revision was not checked" });
+        };
+        let (kept, _) = design_quality::apply_waivers(raw, waivers);
+        let earlier = findings(kept, before.taste && !taste);
+        let current = findings(now, false);
+        // Different messages can share a rule and node. Match them in their original order.
+        let mut positions = BTreeMap::<_, VecDeque<_>>::new();
+        for (index, d) in earlier.iter().enumerate() {
+            positions.entry((d.code.as_str(), d.node_id.as_deref())).or_default().push_back(index);
+        }
+        let mut matched = vec![false; earlier.len()];
         let (mut added, mut changed, mut unchanged) = (Vec::new(), Vec::new(), Vec::new());
         let compact = |d: &Diagnostic| json!({ "code": d.code, "node_id": d.node_id, "severity": design_quality::severity_of(d).as_str(), "message": d.message });
-        for finding in findings(now) {
-            let mut item = compact(&finding);
-            match earlier.iter().position(|d| d.code == finding.code && d.node_id == finding.node_id) {
+        for finding in &current {
+            let mut item = compact(finding);
+            let key = (finding.code.as_str(), finding.node_id.as_deref());
+            match positions.get_mut(&key).and_then(VecDeque::pop_front) {
                 Some(at) => {
-                    let prior = design_quality::severity_of(&earlier.remove(at));
-                    if prior == design_quality::severity_of(&finding) {
+                    matched[at] = true;
+                    let prior = design_quality::severity_of(&earlier[at]);
+                    if prior == design_quality::severity_of(finding) {
                         unchanged.push(item);
                     } else {
                         item["previous_severity"] = json!(prior.as_str());
@@ -1862,8 +1877,13 @@ impl McpServer {
                 None => added.push(item),
             }
         }
-        let resolved: Vec<_> = earlier.iter().map(compact).collect();
-        json!({ "compare_revision": compare_revision, "added": added, "resolved": resolved, "changed": changed, "unchanged": unchanged })
+        let resolved: Vec<_> = earlier.iter().zip(matched).filter(|(_, used)| !used).map(|(d, _)| compact(d)).collect();
+        let mut result = json!({ "compare_revision": compare_revision });
+        result["added"] = Value::Array(added);
+        result["resolved"] = Value::Array(resolved);
+        result["changed"] = Value::Array(changed);
+        result["unchanged"] = Value::Array(unchanged);
+        result
     }
 
     /// Unwaived diagnostics of the revision an export names, for the strict export gate: this connection's
@@ -1912,7 +1932,7 @@ impl McpServer {
         };
         // Read right before the verdict: another bridge of the workspace may have added or removed a waiver.
         self.refresh_waivers(check);
-        let (diags, _) = self.after_waivers(artifact_id, raw, true, false);
+        let (diags, _, _) = self.after_waivers(artifact_id, raw, true, false);
         ExportCheck::Checked(
             diags
                 .iter()
@@ -2016,7 +2036,7 @@ impl McpServer {
         let checked = check.raw().is_some();
         let raw = design_quality::dedup_diagnostics(scene.diagnostics.iter().chain(check.raw().unwrap_or_default()).cloned());
         self.refresh_waivers(false);
-        let (mut found, _) = self.after_waivers(artifact_id, raw, checked, check.taste);
+        let (mut found, _, _) = self.after_waivers(artifact_id, raw, checked, check.taste);
         let total = scene.metadata.get("total_pages").and_then(Value::as_u64).unwrap_or(0);
         let [page] = scene.pages.as_slice() else { return (found, 0, checked) };
         if total <= 1 {
@@ -2148,7 +2168,7 @@ impl McpServer {
                         if let (Some(Ok(Some(found))), Some(diagnostics)) = (&taste, value.get_mut("diagnostics").and_then(Value::as_array_mut)) {
                             diagnostics.extend(found.iter().map(|d| json!(d)));
                         }
-                        let summary = self.record_check(&artifact_id, call.tool.method, taste_ran, &mut value);
+                        let summary = self.record_check(&artifact_id, call.tool.method, taste_ran, compare_revision, &mut value);
                         if let Some((waived_count, stale_waivers, counts)) = summary.filter(|_| call.tool.method == "artifact.validate") {
                             value["quality_summary"] = json!({
                                 "counts_by_severity": counts,
@@ -2160,11 +2180,6 @@ impl McpServer {
                                 Some(Ok(Some(_))) => value["quality_summary"]["taste_advisories"] = json!({ "checked": true }),
                                 Some(Ok(None)) => value["quality_summary"]["taste_advisories"] = json!({ "checked": false, "reason": "the taste rules cover Canvas and Slides only" }),
                                 Some(Err(error)) => value["quality_summary"]["taste_advisories"] = json!({ "checked": false, "reason": error.message }),
-                            }
-                            if let Some(compare_revision) = compare_revision {
-                                let revision = value.get("revision").and_then(Value::as_u64);
-                                let now = lock(&self.checks).get(&artifact_id).and_then(|checks| checks.get(revision)).cloned();
-                                value["comparison"] = self.comparison(&artifact_id, &now.unwrap_or_else(RevisionCheck::unchecked), taste_ran, compare_revision);
                             }
                         }
                         if call.tool.method == "changes.apply" {
@@ -2637,7 +2652,6 @@ mod tests {
     use crate::assets::ASSET_CHUNK_BYTES;
     use base64::Engine;
     use designllm_contracts::{sha256, ErrorCode};
-    use std::collections::VecDeque;
 
     /// In-memory backend: records calls and answers from a queue of canned results.
     #[derive(Default)]
@@ -3317,7 +3331,7 @@ mod tests {
             let text: String = answer["content"].as_array().unwrap().iter().filter_map(|c| c["text"].as_str()).collect();
             assert_eq!(text.contains("subject_fit"), matched, "{subject}: {text}");
             assert_eq!(text.contains("Contrast pick"), !matched, "{subject}: {text}");
-            assert_eq!(third["reason"].as_str().is_some_and(|r| text.contains(r)), true, "{subject}: {text}");
+            assert!(third["reason"].as_str().is_some_and(|r| text.contains(r)), "{subject}: {text}");
         }
     }
 
@@ -5022,6 +5036,60 @@ mod tests {
         let other = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "include_taste_advisories": true }));
         assert_eq!(other["quality_summary"]["taste_advisories"]["checked"], false, "{other}");
         assert_eq!(run_tool(&s, "artifact_validate", json!({ "artifact_id": "a1", "include_taste_advisories": "yes" }))["isError"], true);
+    }
+
+    #[test]
+    fn scale_audit_compares_a_late_answer_even_if_newer_checks_fill_the_cache() {
+        let issue = finding("TEXT_TINY", Some("p1.title"), "warning");
+        let state = HostState { revision: 2, findings: [(1, vec![issue.clone()]), (2, vec![issue])].into(), ..Default::default() };
+        let (host, s) = host_server(state, None, false);
+        // Model other workers recording newer edits while this validation is in flight.
+        for revision in 3..3 + ArtifactChecks::KEPT as u64 {
+            lock(&s.checks).entry("a1".into()).or_default().insert(Some(revision), RevisionCheck::unchecked());
+        }
+        let checked = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "compare_revision": 1 }));
+        assert_eq!(codes_in(&checked["comparison"]["unchanged"]), ["TEXT_TINY"]);
+        assert_eq!(checked["comparison"]["resolved"], json!([]));
+        assert_eq!(lock(&host.0).calls.iter().filter(|(method, _)| method == "artifact.validate").count(), 2);
+    }
+
+    #[test]
+    fn scale_audit_compares_many_unchanged_findings_in_order() {
+        let (_, s) = server_with(Fake::default(), Scope::Workspace);
+        let raw = (0..10_000).map(|index| Diagnostic {
+            code: "TEXT_TINY".into(), node_id: Some(index.to_string()), message: "Small text".into(), blocking: false, params: BTreeMap::new(),
+        }).collect();
+        let check = RevisionCheck { state: DiagnosticState::Checked(raw), full: true, taste: false };
+        lock(&s.checks).entry("a1".into()).or_default().insert(Some(1), check.clone());
+        // A waiver arriving after this answer's empty snapshot must not affect just one side.
+        lock(&s.waivers).insert("a1".into(), vec![QualityWaiver { rule_code: "TEXT_TINY".into(), target_id: None, reason: "sample".into() }]);
+        let comparison = s.comparison("a1", check.raw().unwrap().to_vec(), false, 1, &[]);
+        let unchanged = comparison["unchanged"].as_array().unwrap();
+        assert_eq!(unchanged.len(), 10_000);
+        for (item, expected) in unchanged.iter().zip(check.raw().unwrap()) {
+            assert_eq!(item["node_id"].as_str(), expected.node_id.as_deref());
+        }
+    }
+
+    #[test]
+    fn scale_audit_repeated_rule_matches_first_and_preserves_resolved_order() {
+        let first = finding("TEXT_TINY", None, "warning");
+        let mut second = finding("TEXT_TINY", None, "error");
+        second["message"] = json!("Second instance");
+        let state = HostState {
+            revision: 2,
+            findings: [
+                (1, vec![first.clone(), finding("TEXT_PLACEHOLDER", None, "error"), second, finding("CONTRAST_LOW", None, "error")]),
+                (2, vec![first]),
+            ].into(),
+            ..Default::default()
+        };
+        let (_, s) = host_server(state, None, false);
+        let checked = answer(&s, "artifact_validate", json!({ "artifact_id": "a1", "compare_revision": 1 }));
+        let comparison = &checked["comparison"];
+        assert_eq!(codes_in(&comparison["unchanged"]), ["TEXT_TINY"]);
+        assert_eq!(codes_in(&comparison["resolved"]), ["TEXT_PLACEHOLDER", "TEXT_TINY", "CONTRAST_LOW"]);
+        assert_eq!(comparison["resolved"][1]["message"], "Second instance");
     }
 
     #[test]

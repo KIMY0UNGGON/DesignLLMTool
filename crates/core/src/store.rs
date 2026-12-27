@@ -101,7 +101,7 @@ CREATE TABLE pending_saves (
 
 /// Tables added after schema v1 without a version change: created on every open when missing.
 /// Builds that do not know them leave them alone, and a missing row means "not reported".
-/// `jobs_by_status` keeps the active-job list (`active_jobs_by_artifact`) off the finished history.
+/// `jobs_by_status` keeps the supervisor and active-job list off the finished history.
 const SCHEMA_V1_ADDITIONS: &str = r#"
 CREATE TABLE IF NOT EXISTS job_clients (
     job_id TEXT NOT NULL, attempt_id TEXT NOT NULL, client_name TEXT NOT NULL, client_version TEXT,
@@ -121,6 +121,7 @@ CREATE TABLE IF NOT EXISTS design_system_refs (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS design_system_refs_by_system ON design_system_refs(system_id) WHERE system_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS jobs_by_status ON jobs(status);
+CREATE INDEX IF NOT EXISTS undo_log_undone ON undo_log(artifact_id, seq) WHERE state = 'undone';
 "#;
 
 /// Store-v2 backup metadata. Blob rows keep every hash needed by a retained schema backup alive.
@@ -564,10 +565,12 @@ pub(crate) fn open_db_with_engines_for_backup_restore(
     open_db_inner(root, open_recovery, Some((engines, supported)), true)
 }
 
+type EngineContextRef<'a> = (&'a [std::sync::Arc<dyn EngineAdapter>], &'a BTreeSet<String>);
+
 fn open_db_inner(
     root: &Path,
     open_recovery: &mut crate::RecoveryReport,
-    engine_context: Option<(&[std::sync::Arc<dyn EngineAdapter>], &BTreeSet<String>)>,
+    engine_context: Option<EngineContextRef<'_>>,
     allow_backup_restore: bool,
 ) -> DltResult<(Connection, String)> {
     let database_path = root.join(DB_FILE);
@@ -744,9 +747,10 @@ fn init_schema(
     if feature_meta_rows != 2 {
         return Err(integrity("store-v3 feature metadata is missing"));
     }
-    if version == STORE_SCHEMA_VERSION && preflight_features.is_some() && !store_features_backfilled(conn)? {
+    if let Some(features) = preflight_features.filter(|_| version == STORE_SCHEMA_VERSION) {
+        if store_features_backfilled(conn)? { return Ok(workspace_id); }
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(sql)?;
-        merge_store_features(&tx, preflight_features.unwrap())?;
+        merge_store_features(&tx, features)?;
         let changed = tx.execute("UPDATE meta SET value='1' WHERE key='store_features_backfilled' AND value='0'", []).map_err(sql)?;
         if changed != 1 { return Err(integrity("preflighted store feature manifest was not committed")); }
         tx.commit().map_err(sql)?;
@@ -2348,7 +2352,7 @@ fn finalize_registered_backups(root: &Path, conn: &mut Connection, report: &mut 
                 }
             }
             "publishing" => {
-                if let Some(_) = manifest { validate_stage_entries(&stage_path, candidate_path.exists())?; }
+                if manifest.is_some() { validate_stage_entries(&stage_path, candidate_path.exists())?; }
                 let candidate_exists = candidate_path.is_file();
                 let final_exists = final_path.is_file();
                 match (candidate_exists, final_exists) {
@@ -2539,11 +2543,11 @@ pub struct JobRow {
     pub legacy_proposal: bool,
 }
 impl JobRow {
-    pub fn job(&self) -> Job {
+    pub fn job(self) -> Job {
         Job {
-            id: self.job_id.clone(), attempt_id: self.current_attempt.clone(), artifact_id: self.artifact_id.clone(), base_revision: self.base_revision,
-            status: self.status, allowed_intents: self.allowed.clone(), model: self.request.model.clone(), effort: self.request.effort.clone(), error: self.error.clone(),
-            runtime: self.request.runtime.clone(), target_ids: self.request.target_ids.clone(), client_name: self.client_name.clone(),
+            id: self.job_id, attempt_id: self.current_attempt, artifact_id: self.artifact_id, base_revision: self.base_revision,
+            status: self.status, allowed_intents: self.allowed, model: self.request.model, effort: self.request.effort, error: self.error,
+            runtime: self.request.runtime, target_ids: self.request.target_ids, client_name: self.client_name,
             attempt_seq: u64::try_from(self.attempt_count).ok(),
         }
     }
@@ -2556,30 +2560,37 @@ pub fn set_job_client(conn: &Connection, job: &JobRef, name: &str, version: Opti
     ).map_err(sql)?;
     Ok(())
 }
-pub fn job_row(conn: &Connection, job_id: &str) -> DltResult<JobRow> {
-    let row: Option<(String, i64, String, String, String, i64, String, Option<String>)> = conn
-        .query_row(
-            "SELECT artifact_id, base_revision, allowed_intents, status, current_attempt, attempt_count, request_json, error_json FROM jobs WHERE job_id = ?1",
-            params![job_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
-        ).optional().map_err(sql)?;
-    let (artifact_id, base, allowed, status, current_attempt, attempt_count, request, error) = row.ok_or_else(|| not_found(format!("job {job_id} not found")))?;
-    let client_name: Option<String> = conn
-        .query_row("SELECT client_name FROM job_clients WHERE job_id = ?1 AND attempt_id = ?2", params![job_id, current_attempt], |r| r.get(0))
-        .optional().map_err(sql)?;
+const JOB_WITH_CLIENT: &str = "SELECT j.job_id, j.artifact_id, j.base_revision, j.allowed_intents, j.status, j.current_attempt, \
+    j.attempt_count, j.request_json, j.error_json, c.client_name FROM jobs j \
+    LEFT JOIN job_clients c ON c.job_id = j.job_id AND c.attempt_id = j.current_attempt";
+// Sort only the active rowids: sorting joined rows would copy each prompt (up to 1 MiB) into SQLite's sorter.
+const ACTIVE_JOB_FILTER: &str = "WHERE j.rowid IN (SELECT rowid FROM jobs WHERE status IN ('queued', 'running', 'validating')) ORDER BY j.rowid";
+
+fn read_job(row: &rusqlite::Row<'_>) -> DltResult<JobRow> {
+    let allowed: String = row.get(3).map_err(sql)?;
+    let status: String = row.get(4).map_err(sql)?;
+    let request: String = row.get(7).map_err(sql)?;
+    let error: Option<String> = row.get(8).map_err(sql)?;
     let raw: Value = from_json(&request, "job request")?;
     let legacy_proposal = raw.get("deliver_as").and_then(Value::as_str) == Some("proposal");
     Ok(JobRow {
-        job_id: job_id.to_string(), artifact_id, base_revision: base as u64, allowed: from_json(&allowed, "job intents")?, status: parse_status(&status)?,
-        current_attempt, attempt_count, request: serde_json::from_value(raw).map_err(|e| integrity(format!("stored job request is unreadable: {e}")))?,
-        error: error.map(|e| from_json(&e, "job error")).transpose()?, client_name, legacy_proposal,
+        job_id: row.get(0).map_err(sql)?, artifact_id: row.get(1).map_err(sql)?, base_revision: row.get::<_, i64>(2).map_err(sql)? as u64,
+        allowed: from_json(&allowed, "job intents")?, status: parse_status(&status)?,
+        current_attempt: row.get(5).map_err(sql)?, attempt_count: row.get(6).map_err(sql)?,
+        request: serde_json::from_value(raw).map_err(|e| integrity(format!("stored job request is unreadable: {e}")))?,
+        error: error.map(|e| from_json(&e, "job error")).transpose()?, client_name: row.get(9).map_err(sql)?, legacy_proposal,
     })
 }
-pub fn job_ids_with_status(conn: &Connection, statuses: &[&str]) -> DltResult<Vec<String>> {
-    let mut st = conn.prepare("SELECT job_id, status FROM jobs ORDER BY rowid").map_err(sql)?;
-    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(sql)?;
+pub fn job_row(conn: &Connection, job_id: &str) -> DltResult<JobRow> {
+    let mut st = conn.prepare(&format!("{JOB_WITH_CLIENT} WHERE j.job_id = ?1")).map_err(sql)?;
+    let mut rows = st.query([job_id]).map_err(sql)?;
+    read_job(rows.next().map_err(sql)?.ok_or_else(|| not_found(format!("job {job_id} not found")))?)
+}
+pub fn active_jobs(conn: &Connection) -> DltResult<Vec<Job>> {
+    let mut st = conn.prepare(&format!("{JOB_WITH_CLIENT} {ACTIVE_JOB_FILTER}")).map_err(sql)?;
+    let mut rows = st.query([]).map_err(sql)?;
     let mut out = Vec::new();
-    for row in rows { let (id, s) = row.map_err(sql)?; if statuses.contains(&s.as_str()) { out.push(id); } }
+    while let Some(row) = rows.next().map_err(sql)? { out.push(read_job(row)?.job()); }
     Ok(out)
 }
 /// `workspace.list`: queued, running and validating jobs by artifact, oldest first, with the
@@ -2629,6 +2640,23 @@ mod store2_migration_draft_tests {
 
     fn hook() -> SharedHook { Arc::new(Mutex::new(None)) }
 
+    #[test]
+    fn scale_audit_blob_verification_checks_the_last_chunk_even_on_reuse() {
+        let root = TempRoot::new("verify-blob");
+        let blobs = BlobStore::open(root.0.clone(), hook()).unwrap();
+        let bytes = vec![7u8; 2 * 64 * 1024 + 1];
+        let hash = blobs.put(&bytes).unwrap();
+        assert_eq!(hash, sha256(&bytes));
+        assert_eq!(blobs.put(&bytes).unwrap(), hash);
+        let mut corrupted = bytes.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        fs::write(blobs.path_of(&hash), &corrupted).unwrap();
+        let error = blobs.put(&bytes).unwrap_err();
+        assert_eq!(error.code, ErrorCode::IntegrityError);
+        assert_eq!(error.message, blobs.get(&hash).unwrap_err().message);
+        assert_eq!(fs::read(blobs.path_of(&hash)).unwrap(), corrupted);
+    }
+
     fn has_group_id(conn: &Connection) -> bool {
         let mut stmt = conn.prepare("PRAGMA table_info(undo_log)").expect("table info");
         let names = stmt.query_map([], |row| row.get::<_, String>(1)).expect("columns")
@@ -2643,6 +2671,22 @@ mod store2_migration_draft_tests {
 
     fn scalar_string(conn: &Connection, sql: &str) -> String {
         conn.query_row(sql, [], |row| row.get(0)).expect("scalar string")
+    }
+
+    #[test]
+    fn reopening_a_store_indexes_only_undone_entries_for_discard_and_redo() {
+        let root = TempRoot::new("undone");
+        let (conn, _) = open_db(&root.0, &mut crate::RecoveryReport::default()).unwrap();
+        conn.execute_batch("DROP INDEX IF EXISTS undo_log_undone").unwrap();
+        drop(conn);
+        let (conn, _) = open_db(&root.0, &mut crate::RecoveryReport::default()).unwrap();
+        for query in [
+            "UPDATE undo_log SET state = 'discarded' WHERE artifact_id = ?1 AND state = 'undone'",
+            "SELECT group_id FROM undo_log WHERE artifact_id = ?1 AND state = 'undone' ORDER BY seq ASC LIMIT 1",
+        ] {
+            let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {query}"), ["a"], |row| row.get(3)).unwrap();
+            assert!(plan.contains("undo_log_undone"), "{plan}");
+        }
     }
 
     /// A store marked with the built-in job `feature` is refused by a build without it and opened by this one.
@@ -2931,7 +2975,9 @@ mod store2_migration_draft_tests {
         }
     }
 
-    fn seed_store1(root: &Path, pending_save: bool) -> (String, Option<(PathBuf, PathBuf, Vec<u8>, Vec<u8>)>) {
+    type PendingSaveFixture = (PathBuf, PathBuf, Vec<u8>, Vec<u8>);
+
+    fn seed_store1(root: &Path, pending_save: bool) -> (String, Option<PendingSaveFixture>) {
         fs::create_dir_all(root).expect("workspace root");
         let blob_bytes = b"schema migration fixture blob";
         let blob_store = BlobStore::open(root.join(BLOB_DIR), hook()).expect("blob store");

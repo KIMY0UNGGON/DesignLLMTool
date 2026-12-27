@@ -83,7 +83,7 @@ fn verify_package(input: &VerifyInput<'_>, package: &Package, original: Option<&
     let put = |bytes: &[u8], mime: &str| -> designllm_contracts::DltResult<AssetRef> {
         Ok(AssetRef { sha256: sha256(bytes), mime: mime.to_string(), bytes: bytes.len() as u64 })
     };
-    let (presentation, pages) = match read_presentation(&package, &put) {
+    let (presentation, pages) = match read_presentation(package, &put) {
         Ok(read) => read,
         Err(e) => {
             blocking(&mut result, "PPTX_REREAD_FAILED", format!("saved presentation cannot be read: {}", e.message));
@@ -92,7 +92,7 @@ fn verify_package(input: &VerifyInput<'_>, package: &Package, original: Option<&
     };
 
     // Immutable parts keep their payload hash.
-    check_parts(&input.manifest.parts, &package, &mut result);
+    check_parts(&input.manifest.parts, package, &mut result);
 
     // Opaque regions: same part, same anchor, same bytes.
     let mut output_regions: BTreeMap<(String, String), String> = BTreeMap::new();
@@ -121,7 +121,7 @@ fn verify_package(input: &VerifyInput<'_>, package: &Package, original: Option<&
         return result;
     }
     for (page, output) in input.pages.iter().zip(&pages) {
-        compare_page(input, page, output, &package, &mut result);
+        compare_page(input, page, output, package, &mut result);
     }
     result
 }
@@ -292,7 +292,7 @@ fn compare_page(input: &VerifyInput<'_>, page: &Page, output: &ReadPage, package
         blocking(result, "PPTX_SEMANTIC_MISMATCH", format!("page {} has no mapping", page.id));
         return;
     };
-    let Ok(map) = serde_json::from_value::<PageMap>(map_value.clone()) else {
+    let Ok(map) = crate::model::from_value::<PageMap>(&page.id, map_value) else {
         blocking(result, "PPTX_SEMANTIC_MISMATCH", format!("page {} mapping is malformed", page.id));
         return;
     };
@@ -323,7 +323,7 @@ fn compare_node(input: &VerifyInput<'_>, node: &Node, shape: &ReadShape, package
         blocking(result, "PPTX_SEMANTIC_MISMATCH", format!("node {} has no mapping", node.id));
         return;
     };
-    let Ok(expected) = serde_json::from_value::<ShapeMap>(value.clone()) else {
+    let Ok(expected) = crate::model::from_value::<ShapeMap>(&node.id, value) else {
         blocking(result, "PPTX_SEMANTIC_MISMATCH", format!("node {} mapping is malformed", node.id));
         return;
     };

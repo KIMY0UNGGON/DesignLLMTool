@@ -297,7 +297,7 @@ fn a_paragraph_is_broken_again_in_a_column_of_another_width() {
         _ => None,
     }).collect();
     let second = LEFT + 435.2 * 9000.0 / 32768.0;
-    let (narrow, wide): (Vec<(f64, f64)>, Vec<(f64, f64)>) = edges.iter().copied().partition(|line: &(f64, f64)| line.0 < second - 1.0);
+    let (narrow, wide): (Vec<_>, Vec<_>) = edges.iter().copied().partition(|line| line.0 < second - 1.0);
     assert_eq!(narrow.len(), 1, "{edges:?}");
     assert!(narrow[0].1 < LEFT + 106.5 && wide.iter().all(|line| near(line.0, second)) && wide[0].1 - wide[0].0 > 290.0, "{edges:?}");
 }

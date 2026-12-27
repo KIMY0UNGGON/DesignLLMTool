@@ -74,7 +74,9 @@ pub(super) struct CellRecords<'a> {
     pub(super) header: &'a RecNode,
     pub(super) paras: Vec<&'a RecNode>,
 }
-pub(super) fn groups<'a>(rs: &[Record], ctrl: &'a RecNode) -> DltResult<(usize, BTreeMap<(u16, u16), CellRecords<'a>>)> {
+type CellsByPosition<'a> = BTreeMap<(u16, u16), CellRecords<'a>>;
+
+pub(super) fn groups<'a>(rs: &[Record], ctrl: &'a RecNode) -> DltResult<(usize, CellsByPosition<'a>)> {
     let at = ctrl
         .children
         .iter()

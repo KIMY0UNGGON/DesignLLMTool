@@ -1,0 +1,1 @@
+# Excel 16 RATE boundary differences, docs/office/excel-rate.tsv.

@@ -182,7 +182,7 @@ pub fn declared_namespace_attributes(src: &str, start: usize, end: usize) -> Vec
 pub fn qname_at(src: &str, pos: usize) -> &str {
     let rest = &src[pos..];
     let end = rest
-        .find(|c: char| matches!(c, ' ' | '\t' | '\r' | '\n' | '/' | '>'))
+        .find([' ', '\t', '\r', '\n', '/', '>'])
         .unwrap_or(rest.len());
     &rest[..end]
 }
@@ -504,7 +504,7 @@ impl Renderer<'_, '_> {
             .collect();
         missing.sort();
         if !missing.is_empty() {
-            let insert_at = match node.attributes().last() {
+            let insert_at = match node.attributes().next_back() {
                 Some(last) => last.range_value().end + 1,
                 None => lt + 1 + self.xml.qname(node).len(),
             };
@@ -520,16 +520,16 @@ impl Renderer<'_, '_> {
             if start < cursor {
                 return Err(format!("overlapping attribute edits on {key}"));
             }
-            self.out.extend_from_slice(self.xml.src[cursor..start].as_bytes());
+            self.out.extend_from_slice(&self.xml.src.as_bytes()[cursor..start]);
             self.out.extend_from_slice(text.as_bytes());
             cursor = end;
         }
         let self_closing = self.xml.is_self_closing(node);
         if self_closing {
             // Everything up to the `/` of `/>`.
-            self.out.extend_from_slice(self.xml.src[cursor..gt - 1].as_bytes());
+            self.out.extend_from_slice(&self.xml.src.as_bytes()[cursor..gt - 1]);
         } else {
-            self.out.extend_from_slice(self.xml.src[cursor..=gt].as_bytes());
+            self.out.extend_from_slice(&self.xml.src.as_bytes()[cursor..=gt]);
         }
         Ok(self_closing)
     }
@@ -558,7 +558,7 @@ impl Renderer<'_, '_> {
         self.write_parts(&self.ov.append, key);
         if let Some(close) = self.xml.close_tag_start(node) {
             let (_, end) = self.xml.span(node);
-            self.out.extend_from_slice(self.xml.src[close..end].as_bytes());
+            self.out.extend_from_slice(&self.xml.src.as_bytes()[close..end]);
         }
         Ok(())
     }

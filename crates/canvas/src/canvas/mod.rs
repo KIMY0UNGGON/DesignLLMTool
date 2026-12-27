@@ -13,6 +13,10 @@ pub(crate) mod repeat;
 pub(crate) mod templates;
 pub(crate) mod tokens;
 
+#[cfg(test)]
+#[path = "../../tests/common/mod.rs"]
+mod test_support;
+
 use crate::common::{blocking, fail, invalid, normalize_title_text, unsupported};
 use crate::digest;
 use crate::native;
@@ -833,9 +837,7 @@ impl EngineAdapter for CanvasEngine {
         let mut links = artifact.figure_links.clone();
         let (changed_ids, component_diagnostics) = ops::apply(&mut working, &mut links, context.assets, &operations)?;
         guard::check_document(&working)?;
-        let mut next = artifact.clone();
-        next.body = ArtifactBody::Canvas(working);
-        next.figure_links = links;
+        let mut next = artifact.with_content(ArtifactBody::Canvas(working), artifact.native.clone(), links);
         next.capabilities = capability_report();
         let mut diagnostics = check_structural(canvas_doc(&next)?, &next.figure_links, context);
         diagnostics.extend(tokens::validate_artifact_state(&next));

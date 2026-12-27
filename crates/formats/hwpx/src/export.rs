@@ -424,9 +424,8 @@ fn page_element_name(code: &str) -> &'static str {
 /// [`unrendered_page_content`]).
 pub fn export_visual(
     body: &FlowDocument,
-    loaded: &Loaded,
+    (package, loaded): (&Package, &Loaded),
     stories: &Read,
-    package: &Package,
     links: &[TextLinkSpan],
     lines: &NativeLines,
     request: &ExportRequest,

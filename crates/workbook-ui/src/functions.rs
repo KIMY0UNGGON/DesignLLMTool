@@ -261,9 +261,7 @@ mod tests {
 
     #[test]
     fn arguments_keep_empty_interior_positions_and_do_not_edit_the_grid() {
-        let mut grid = GridState::default();
-        grid.input = "=1+2".into();
-        grid.formula_cursor = Some((3, 4));
+        let grid = GridState { input: "=1+2".into(), formula_cursor: Some((3, 4)), ..Default::default() };
         let mut draft = FunctionArguments::new("IF", (0, 1, 1));
         draft.values = vec!["A1>0".into(), String::new(), "3".into(), String::new()];
         assert_eq!(draft.formula(), "=IF(A1>0,,3)");

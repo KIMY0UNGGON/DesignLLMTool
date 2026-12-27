@@ -1,6 +1,6 @@
 //! Shading and borders of table cells (`Operation::SetBordersShading` on cell ids, `table_structure/cell_format.rs`) against what
-//! Word 16 wrote for the same buttons on the same cells: `word-oracle/cell-format.jsonl` (cell_format_cases.py and
-//! merged_cell_and_break_cases.py). `DLT_TABLE_OUT=DIR` writes every saved file for the check in Word.
+//! Word 16 wrote for the same buttons on the same cells: `word-oracle/cell-format.jsonl` (office cell_format_cases and
+//! office merged_cell_and_break_cases). `DLT_TABLE_OUT=DIR` writes every saved file for the check in Word.
 
 use designllm_contracts::{BorderMode, BorderSide, Primitive};
 

@@ -69,8 +69,15 @@ fn keeps_shared(source: &Source, field: usize, axis: bool) -> bool {
     axis || source.records.iter().any(|r| !matches!(r[field], Key::Number(_)))
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHARED_ITEM_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The shared items of every field (first-seen order), or None for a field stored inline.
 pub(crate) fn shared_items(source: &Source, axis: &[bool]) -> Vec<Option<Vec<Key>>> {
+    #[cfg(test)]
+    SHARED_ITEM_BUILDS.set(SHARED_ITEM_BUILDS.get() + 1);
     (0..source.fields.len())
         .map(|f| {
             if !keeps_shared(source, f, axis[f]) {

@@ -374,7 +374,7 @@ mod tests {
         let mut pkg = package(SHEET);
         let part = sheet::parts(&pkg).unwrap()[0].clone();
         let selections = PaneCells { top_right: Some((0, 1)), bottom_left: Some((2, 0)), bottom_right: Some((2, 1)) };
-        let split = WindowSplit { row: 2, column: 1, x: 1590, y: 990, view: (11, 4), active: (2, 1), selections, ..Default::default() };
+        let split = WindowSplit { row: 2, column: 1, x: 1590, y: 990, view: (11, 4), active: (2, 1), selections };
         set_window_split(&mut pkg, &part, split).unwrap();
         let text = part_text(&pkg);
         assert!(text.contains(r#"topLeftCell="E12""#), "{text}");
@@ -386,10 +386,10 @@ mod tests {
         let mut pkg = package(SHEET);
         let part = sheet::parts(&pkg).unwrap()[0].clone();
         let first = PaneCells { top_right: Some((0, 1)), bottom_left: Some((2, 0)), bottom_right: Some((2, 1)) };
-        set_window_split(&mut pkg, &part, WindowSplit { row: 2, column: 1, x: 1590, y: 990, view: (0, 0), active: (2, 1), selections: first, ..Default::default() }).unwrap();
+        set_window_split(&mut pkg, &part, WindowSplit { row: 2, column: 1, x: 1590, y: 990, view: (0, 0), active: (2, 1), selections: first }).unwrap();
         // The second edit moves the vertical bar and sends only the top-right cell: the bottom panes keep their selections.
         let second = PaneCells { top_right: Some((0, 4)), ..Default::default() };
-        set_window_split(&mut pkg, &part, WindowSplit { row: 2, column: 1, x: 2400, y: 990, view: (0, 0), active: (2, 1), selections: second, ..Default::default() }).unwrap();
+        set_window_split(&mut pkg, &part, WindowSplit { row: 2, column: 1, x: 2400, y: 990, view: (0, 0), active: (2, 1), selections: second }).unwrap();
         let text = part_text(&pkg);
         assert!(text.contains(r#"<selection pane="topRight" activeCell="E1" sqref="E1"/><selection pane="bottomLeft" activeCell="A3" sqref="A3"/><selection pane="bottomRight" activeCell="B3" sqref="B3"/>"#), "{text}");
         assert_eq!(text.matches("<selection").count(), 3, "{text}");
@@ -401,7 +401,7 @@ mod tests {
         let part = sheet::parts(&pkg).unwrap()[0].clone();
         let selections = PaneCells { bottom_left: Some((2, 0)), ..Default::default() };
         // A split on the columns only has no bottom pane.
-        let split = WindowSplit { row: 0, column: 1, x: 1520, y: 0, view: (0, 0), active: (0, 1), selections, ..Default::default() };
+        let split = WindowSplit { row: 0, column: 1, x: 1520, y: 0, view: (0, 0), active: (0, 1), selections };
         assert!(set_window_split(&mut pkg, &part, split).is_err());
         // Removing the split ignores the selections.
         set_window_split(&mut pkg, &part, WindowSplit { selections, ..Default::default() }).unwrap();

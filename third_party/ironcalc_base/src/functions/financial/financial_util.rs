@@ -11,22 +11,56 @@ use crate::expressions::token::Error;
 // RATE is calculated by iteration (using Newton-Raphson) and can have zero or more solutions.
 // If the successive results of RATE do not converge to within 0.0000001 after 20 iterations,
 // RATE returns the #NUM! error value.
-// NOTE: We need a better algorithm here
+// Zero future value follows the Excel 16 iteration measured in docs/office/excel-rate-model.md.
 pub(crate) fn compute_rate(
     pv: f64,
     fv: f64,
     nper: f64,
     pmt: f64,
     annuity_type: i32,
-    guess: f64,
+    initial: Option<f64>,
 ) -> Result<f64, (Error, String)> {
+    let guess = initial.unwrap_or(0.1);
     let mut rate = guess;
     // Excel _claims_ to do 20 iterations, but that will have tests failing
     let max_iterations = 50;
     let eps = 0.0000001;
     let annuity_type = annuity_type as f64;
     if guess <= -1.0 {
-        return Err((Error::VALUE, "Rate initial guess must be > -1".to_string()));
+        return Err((Error::VALUE, "Invalid initial rate".into()));
+    }
+    if fv == 0.0 && pv != 0.0 && nper > 0.0 && nper <= i32::MAX as f64
+        && (pmt == 0.0 || nper.fract() == 0.0)
+    {
+        return super::zero_fv_rate::solve(pv, pmt, nper, annuity_type, guess)
+            .ok_or_else(|| (Error::NUM, "Failed to converge".to_string()));
+    }
+    // Preserve the six-argument solver for regular cash flows, including a zero initial guess.
+    if let Some(mut r) = initial {
+        let (n, due) = (nper, annuity_type);
+        for _ in 0..50 {
+            if n <= 0.0 || r <= -1.0 || !r.is_finite() {
+                break;
+            }
+            let growth = (r.ln_1p() * n).exp_m1();
+            let derivative = n * (growth + 1.0) / (1.0 + r);
+            let (factor, slope) = if r.abs() < 1e-9 {
+                let slope = n * (n - 1.0) * 0.5;
+                (n + slope * r, slope)
+            } else {
+                (growth / r, (derivative - growth / r) / r)
+            };
+            let value = pv * (1.0 + growth) + pmt * (1.0 + due * r) * factor + fv;
+            if value == 0.0 {
+                return Ok(r);
+            }
+            let step = value / (pv * derivative + pmt * (due * factor + (1.0 + due * r) * slope));
+            r -= step;
+            if step.abs() < 1e-10 && r > -1.0 {
+                return Ok(r);
+            }
+        }
+        return Err((Error::NUM, "RATE did not converge".into()));
     }
     for _ in 1..=max_iterations {
         let t = (1.0 + rate).powf(nper - 1.0);

@@ -289,7 +289,7 @@ fn operator(chars: &[(usize, char)], i: usize) -> Option<(&'static str, usize)> 
     OPS.iter().find_map(|op| {
         let len = op.chars().count();
         let matches = op.chars().enumerate().all(|(k, c)| chars.get(i + k).is_some_and(|x| x.1 == c));
-        matches.then(|| (*op, len))
+        matches.then_some((*op, len))
     })
 }
 
@@ -643,11 +643,9 @@ pub(crate) fn step(model: &mut Model<'_>, request: &WorkbookEvaluateStep, input:
         end: 1 + shifted(tree.nodes[n].end, &replaced),
     });
     let mut enter = None;
-    if let Some((_, target)) = next {
-        if let Some((s, r, c)) = target {
-            if model.get_cell_formula(s, r, c).map_err(invalid)?.is_some() {
-                enter = Some(WorkbookEvaluateTarget { sheet: s + 1, cell: a1(r, c) });
-            }
+    if let Some((_, Some((s, r, c)))) = next {
+        if model.get_cell_formula(s, r, c).map_err(invalid)?.is_some() {
+            enter = Some(WorkbookEvaluateTarget { sheet: s + 1, cell: a1(r, c) });
         }
     }
     let value = if done == steps.len() {

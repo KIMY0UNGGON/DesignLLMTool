@@ -257,18 +257,17 @@ fn replace_para(bytes: &[u8], p: El, new: &str) -> DltResult<Vec<Splice>> {
     let mut edits = vec![];
     for r in runs {
         let orig = r.text().unwrap_or("");
-        let length = orig.chars().count();
         let mut text = String::new();
-        for i in offset..offset + length {
-            if i == prefix && !inserted {
+        for ch in orig.chars() {
+            if offset == prefix && !inserted {
                 text.extend(&next[prefix..next.len() - suffix]);
                 inserted = true;
             }
-            if i < prefix || i >= end {
-                text.push(old[i]);
+            if offset < prefix || offset >= end {
+                text.push(ch);
             }
+            offset += 1;
         }
-        offset += length;
         if offset == old.len() && !inserted {
             text.extend(&next[prefix..next.len() - suffix]);
             inserted = true;
@@ -753,9 +752,8 @@ pub(super) fn prepare(
     }
     state.manifest = reopened.manifest;
     guard::check_pages(&state.pages)?;
-    let mut next = with_state(artifact, &state);
+    let mut next = with_state(artifact, state);
     let native = next.native.as_mut().ok_or_else(|| unsupported("missing native presentation"))?;
     native.asset = ctx.assets.put(&pkg.encode()?, designllm_pptx::presentation_mime(&pkg)?)?;
-    native.preservation.parts = state.manifest.parts;
     Ok(PreparedChange { artifact: next, changed_ids: ids.into_iter().collect(), diagnostics })
 }

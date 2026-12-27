@@ -427,7 +427,7 @@ fn references(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Vec
             for run in p.runs.iter().filter(|r| r.protected) {
                 if let Some((kind, id)) = note_ids.get(&run.id) {
                     let key = format!("{}{id}", kind.key_prefix());
-                    out.push(NoteRef { run: run.id.clone(), key, endnote: *kind == NoteKind::Endnote, number: run.text.clone(), frame: frame.clone(), grid, cells });
+                    out.push(NoteRef { run: run.id.clone(), key, endnote: *kind == NoteKind::Endnote, number: run.text.clone(), frame, grid, cells });
                     continue;
                 }
                 let Some(Rec::Run { atom: true, .. }) = records.get(&run.id) else { continue };
@@ -447,7 +447,7 @@ fn references(artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<Vec
                     Some((endnote, format!("{}{id}", if endnote { "e" } else { "f" })))
                 });
                 let Some((endnote, key)) = reference else { continue };
-                out.push(NoteRef { run: run.id.clone(), key, endnote, number: run.text.clone(), frame: frame.clone(), grid, cells });
+                out.push(NoteRef { run: run.id.clone(), key, endnote, number: run.text.clone(), frame, grid, cells });
             }
         });
     }

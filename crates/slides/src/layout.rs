@@ -232,7 +232,7 @@ fn layout_node(node: &Node, map: &ShapeMap, renderer: &dyn RenderProvider, out: 
         NodeKind::Video => return Err(DltError::unsupported("NodeKind::Video is not supported by the slides layout yet")),
         NodeKind::Image => {
             let asset = node.asset.clone().ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "picture without asset"))?;
-            out.primitives.push(Primitive::Image { node_id: node.id.clone(), bounds: node.bounds, asset, fit: None, image_crop_pixel_rect: node.ext.image_crop_pixel_rect.clone(), style: None });
+            out.primitives.push(Primitive::Image { node_id: node.id.clone(), bounds: node.bounds, asset, fit: None, image_crop_pixel_rect: node.ext.image_crop_pixel_rect, style: None });
             out.regions.push(SourceRegion { node_id: node.id.clone(), bounds: node.bounds, logical_range: None, grapheme_rects: vec![] });
         }
         NodeKind::Line => {

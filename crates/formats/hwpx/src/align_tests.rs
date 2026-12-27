@@ -160,7 +160,7 @@ fn a_paragraph_is_distributed_and_put_back() {
     assert_eq!(aligned(&back), ["LEFT", "LEFT", "RIGHT", "CENTER", "DISTRIBUTE_SPACE", "JUSTIFY"]);
 }
 
-/// Writes a saved file for a look with Hangul (`floating_edits.py --open`).
+/// Writes a saved file for a look with Hangul (`office floating_edits --open`).
 fn dump(name: &str, bytes: &[u8]) {
     if let Some(dir) = std::env::var_os("DLT_FLOAT_DUMP") {
         std::fs::write(std::path::Path::new(&dir).join(format!("{name}.hwpx")), bytes).unwrap();

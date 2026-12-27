@@ -176,7 +176,7 @@ mod tests {
                 let offset = params["offset"].as_u64().unwrap();
                 Ok(json!({
                     "mime": "image/png",
-                    "base64": base64_encode(&vec![0xABu8; 64]),
+                    "base64": base64_encode(&[0xABu8; 64]),
                     "offset": offset,
                     "eof": false,
                     "total_bytes": 100,

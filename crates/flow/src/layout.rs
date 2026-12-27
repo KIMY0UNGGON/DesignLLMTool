@@ -4,8 +4,8 @@
 //! - `TextRun::style` is the effective run style; `Paragraph::style_ref` names the paragraph
 //!   style used for named-style propagation only.
 //! - `ParagraphFormat.line_spacing`: 0 = single (font ascent+descent+line gap);
-//!   > 0 = exact baseline-to-baseline pitch in EMU. With `line_spacing_percent` it is the pitch derived from the
-//!   percentage (`line_spacing::refresh_pitch`); a proportional paragraph without one gets it here
+//!   positive values give an exact baseline-to-baseline pitch in EMU. With `line_spacing_percent` it is the pitch derived
+//!   from the percentage (`line_spacing::refresh_pitch`). A proportional paragraph without one gets it here
 //!   (`line_spacing::layout_pitch`).
 //! - `ParagraphFormat.indent`: first-line indent in EMU; negative = hanging indent
 //!   (first line at the left edge, following lines indented by |indent|).
@@ -72,7 +72,7 @@ pub fn layout_flow(document: &FlowDocument, context: &EngineContext<'_>) -> DltR
 /// [`layout_flow`] with the hyperlinks of text ranges (see `text_links`). A span with an empty range or with a URL that
 /// `check_interaction_url` refuses gives no link region.
 pub fn layout_flow_with_links(document: &FlowDocument, links: &[TextLinkSpan], context: &EngineContext<'_>) -> DltResult<RenderScene> {
-    layout_flow_folding(document, links, Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default(), context).map(|(scene, _)| scene)
+    layout_flow_with_options(document, links, LayoutOptions::default(), context)
 }
 
 /// The interval of the default tab stops (EMU) of [`LayoutOptions::default_tab_stop`]: the given value when it is positive, else
@@ -569,44 +569,8 @@ pub fn lines_of(blocks: &[FlowBlock], width: i64, options: &LayoutOptions<'_>, c
 
 /// [`lines_of`] with the diagnostics of the layout (such as `DOC_CONTENT_CLIPPED` for a note's exact row that hides its text).
 pub fn lines_and_diagnostics_of(blocks: &[FlowBlock], width: i64, options: &LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<(Vec<LaidLine>, Vec<Diagnostic>)> {
-    let mut layouter = Layouter::blank(context.renderer, if options.hangul_lines { LayoutModel::Legacy } else { LayoutModel::Word });
-    layouter.hangul_lines = options.hangul_lines;
-    layouter.hangul = options.hangul.cloned().unwrap_or_default();
-    layouter.frames = options.frames.cloned().unwrap_or_default();
-    if let Some(table_rows) = options.table_rows {
-        layouter.table_rows = table_rows.clone();
-    }
-    if let Some(table_insets) = options.table_insets {
-        layouter.table_insets = table_insets.clone();
-    }
-    if let Some(mark_styles) = options.mark_styles {
-        layouter.mark_styles = mark_styles.clone();
-    }
-    if let Some(left_indents) = options.left_indents {
-        layouter.left_indents = left_indents.clone();
-    }
-    if let Some(list_markers) = options.list_markers {
-        layouter.list_markers = drawn_markers(list_markers);
-    }
-    if let Some(list_layouts) = options.list_layouts {
-        layouter.list_layouts = list_layouts.clone();
-    }
-    layouter.tab_stop = tab_interval(options.default_tab_stop);
-    if let Some(tab_sets) = options.tab_sets {
-        layouter.tab_sets = tab_sets.clone();
-    }
-    if let Some(line_grid) = options.line_grid {
-        layouter.line_grid = line_grid.clone();
-    }
-    layouter.line_units = options.line_units.cloned().unwrap_or_default();
-    layouter.squeeze = options.justify_squeeze;
-    layouter.distributed = options.distributed.cloned().unwrap_or_default();
-    layouter.char_cells = options.char_cells.cloned().unwrap_or_default();
-    layouter.word_breaks = options.word_breaks.cloned().unwrap_or_default();
-    layouter.east_asian_langs = options.east_asian_langs.cloned().unwrap_or_default();
-    if let Some(hidden) = options.hidden {
-        layouter.hidden = hidden.clone();
-    }
+    let model = if options.hangul_lines { LayoutModel::Legacy } else { LayoutModel::Word };
+    let mut layouter = Layouter::for_lines(context.renderer, model, options);
     let mut lines: Vec<LaidLine> = Vec::new();
     let mut bottom = 0;
     let mut pending = 0;
@@ -666,67 +630,28 @@ pub fn layout_flow_with_notes(document: &FlowDocument, links: &[TextLinkSpan], o
 
 /// [`layout_flow_with_options`] that also returns the note lines and the text bottom of each page.
 pub fn layout_flow_pages(document: &FlowDocument, links: &[TextLinkSpan], options: LayoutOptions<'_>, context: &EngineContext<'_>) -> DltResult<(RenderScene, LaidPages)> {
-    let folding = options.page_break_carriers.map_or(Folding::Off, Folding::Listed);
-    let no_indents = BTreeMap::new();
-    let no_pictures = BTreeMap::new();
-    let no_anchors = BTreeSet::new();
-    let no_markers = BTreeMap::new();
-    let no_list_layouts = BTreeMap::new();
-    let no_tab_sets = BTreeMap::new();
-    let no_line_grid = BTreeMap::new();
-    let no_insets = BTreeMap::new();
-    let no_rows = BTreeMap::new();
-    let no_tops = BTreeMap::new();
-    let no_bottoms = BTreeMap::new();
-    let no_notes = BTreeMap::new();
-    let no_hangul = HangulLayout::default();
-    let no_widows = BTreeSet::new();
-    let no_distributed = BTreeSet::new();
-    let no_cells = BTreeMap::new();
-    let no_breaks = BTreeMap::new();
-    let no_langs = BTreeMap::new();
-    let no_keeps = BTreeSet::new();
-    let no_marks = BTreeMap::new();
-    let no_hidden = HiddenText::default();
-    let no_frames = Frames::default();
-    let edges = wrap::EdgeFrames { sections: options.edge_frames.cloned().unwrap_or_default(), min_side: options.edge_frame_side, body: options.body_frames.cloned().unwrap_or_default() };
-    layout_flow_folding(document, links, folding, options.left_indents.unwrap_or(&no_indents), options.inline_pictures.unwrap_or(&no_pictures), options.zero_advance.unwrap_or(&no_anchors), options.list_markers.unwrap_or(&no_markers), options.list_layouts.unwrap_or(&no_list_layouts), options.hangul_lines, options.model, options.table_insets.unwrap_or(&no_insets), options.table_rows.unwrap_or(&no_rows), options.first_page_tops.unwrap_or(&no_tops), options.first_page_bottoms.unwrap_or(&no_bottoms), options.note_lines.unwrap_or(&no_notes), options.note_separator, options.note_continuation, options.hangul.unwrap_or(&no_hangul), options.widow_control.unwrap_or(&no_widows), options.keep_next.unwrap_or(&no_keeps), options.floats.unwrap_or(&[]), options.mark_styles.unwrap_or(&no_marks), options.hidden.unwrap_or(&no_hidden), tab_interval(options.default_tab_stop), options.tab_sets.unwrap_or(&no_tab_sets), options.line_grid.unwrap_or(&no_line_grid), options.line_units.unwrap_or(&no_line_grid), options.justify_squeeze, options.distributed.unwrap_or(&no_distributed), options.char_cells.unwrap_or(&no_cells), options.word_breaks.unwrap_or(&no_breaks), options.east_asian_langs.unwrap_or(&no_langs), options.no_column_balance, options.balance_keeps_widows, options.frames.unwrap_or(&no_frames), &edges, context)
-}
-
-/// HWPX: [`layout_flow_with_links`] where the page-break carriers in `folded` take no line
-/// ([`LayoutOptions::page_break_carriers`]).
-pub fn layout_flow_with_carriers(document: &FlowDocument, links: &[TextLinkSpan], folded: &HashSet<&str>, context: &EngineContext<'_>) -> DltResult<RenderScene> {
-    layout_flow_folding(document, links, Folding::Listed(folded), &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default(), context).map(|(scene, _)| scene)
-}
-
-fn layout_flow_folding(document: &FlowDocument, links: &[TextLinkSpan], folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, hangul: &HangulLayout, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, line_units: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames, context: &EngineContext<'_>) -> DltResult<(RenderScene, LaidPages)> {
     // Contract v1.2 content is refused, not laid out without it (P0).
     crate::guard::refuse_v12("Flow layouts", crate::guard::document_v12_except_run_decorations(document).into_iter().map(|f| (None, f)).collect())?;
     let mut text_links: BTreeMap<Id, Vec<TextLinkSpan>> = BTreeMap::new();
     for span in links.iter().filter(|s| s.start < s.end && check_interaction_url(&s.url).is_ok()) {
         text_links.entry(span.paragraph_id.clone()).or_default().push(span.clone());
     }
-    layout_document_tabbed(document, context.renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, hangul, widow_control, keep_next, floats, mark_styles, hidden, tab_stop, tab_sets, line_grid, line_units, squeeze, distributed, char_cells, word_breaks, east_asian_langs, no_column_balance, balance_keeps_widows, frames, edges)
+    layout_document_tabbed(document, context.renderer, text_links, &options)
 }
 
-/// The layout of `document` after its v1.2 content has been refused (see [`layout_flow`]). The tests use it; the
-/// layout itself goes through [`layout_document_with`].
-#[cfg(test)]
-fn layout_document(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>) -> DltResult<RenderScene> {
-    layout_document_with(document, renderer, text_links, folding, left_indents, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new())
+/// HWPX: [`layout_flow_with_links`] where the page-break carriers in `folded` take no line.
+pub fn layout_flow_with_carriers(document: &FlowDocument, links: &[TextLinkSpan], folded: &HashSet<&str>, context: &EngineContext<'_>) -> DltResult<RenderScene> {
+    layout_flow_with_options(document, links, LayoutOptions { page_break_carriers: Some(folded), ..Default::default() }, context)
 }
 
-/// [`layout_document`] with the pictures inside text lines ([`LayoutOptions::inline_pictures`]).
 #[cfg(test)]
-fn layout_document_with(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>) -> DltResult<RenderScene> {
-    layout_document_lines(document, renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default()).map(|(scene, _)| scene)
+fn layout_document(document: &FlowDocument, renderer: &dyn RenderProvider, options: LayoutOptions<'_>) -> DltResult<RenderScene> {
+    layout_document_lines(document, renderer, options).map(|(scene, _)| scene)
 }
 
-/// [`layout_document_with`] with the Hangul line model on or off ([`LayoutOptions::hangul_lines`]), and the note lines of each page.
-/// The default tab stops take [`DEFAULT_TAB_STOP`] (see [`layout_document_tabbed`]).
 #[cfg(test)]
-fn layout_document_lines(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText) -> DltResult<(RenderScene, Vec<Vec<NoteSlice>>)> {
-    layout_document_tabbed(document, renderer, text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, &HangulLayout::default(), widow_control, keep_next, floats, mark_styles, hidden, DEFAULT_TAB_STOP, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).map(|(scene, pages)| (scene, pages.notes))
+fn layout_document_lines(document: &FlowDocument, renderer: &dyn RenderProvider, options: LayoutOptions<'_>) -> DltResult<(RenderScene, Vec<Vec<NoteSlice>>)> {
+    layout_document_tabbed(document, renderer, BTreeMap::new(), &options).map(|(scene, pages)| (scene, pages.notes))
 }
 
 /// The layout of `document` with the readings of [`LayoutOptions`], its default tab stops every `tab_stop` EMU
@@ -734,7 +659,9 @@ fn layout_document_lines(document: &FlowDocument, renderer: &dyn RenderProvider,
 /// The floating objects ([`LayoutOptions::floats`]) take one pass each: an object relative to the page or margin is shown on the page
 /// its anchor landed on in the pass before (`hints`), and when an anchor lands on another page the next pass shows the object there.
 /// The last pass is the layout.
-fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, hangul: &HangulLayout, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, line_units: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames) -> DltResult<(RenderScene, LaidPages)> {
+fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider, text_links: BTreeMap<Id, Vec<TextLinkSpan>>, options: &LayoutOptions<'_>) -> DltResult<(RenderScene, LaidPages)> {
+    let edges = wrap::EdgeFrames { sections: options.edge_frames.cloned().unwrap_or_default(), min_side: options.edge_frame_side, body: options.body_frames.cloned().unwrap_or_default() };
+    let floats = options.floats.unwrap_or_default();
     let mut link_targets = BTreeMap::new();
     for section in &document.sections { open_url_targets(&section.blocks, &mut link_targets)?; }
     let mut hints: Vec<Option<usize>> = vec![None; floats.len()];
@@ -743,7 +670,26 @@ fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider
     let mut hangul_hints: BTreeMap<Id, usize> = BTreeMap::new();
     let mut pass = 0;
     loop {
-        let (scene, laid, anchored, objects, found) = layout_pass(document, renderer, &link_targets, &text_links, folding, left_indents, inline_pictures, zero_advance, list_markers, list_layouts, hangul_lines, model, table_insets, table_rows, first_page_tops, first_page_bottoms, note_lines, note_separator, note_continuation, hangul, widow_control, keep_next, floats, mark_styles, hidden, tab_stop, tab_sets, line_grid, line_units, squeeze, distributed, char_cells, word_breaks, east_asian_langs, no_column_balance, balance_keeps_widows, frames, edges, &hints, &previous, &hangul_hints)?;
+        let mut layout = Layouter::for_lines(renderer, options.model, options);
+        layout.link_targets = link_targets.clone();
+        layout.text_links = text_links.clone();
+        layout.folding = options.page_break_carriers.map_or(Folding::Off, Folding::Listed);
+        layout.inline_pictures = options.inline_pictures.cloned().unwrap_or_default();
+        layout.zero_advance = options.zero_advance.cloned().unwrap_or_default();
+        layout.first_page_tops = options.first_page_tops.cloned().unwrap_or_default();
+        layout.first_page_bottoms = options.first_page_bottoms.cloned().unwrap_or_default();
+        if let Some(notes) = options.note_lines {
+            layout.note_lines = notes.iter().map(|(run, lines)| (run.clone(), lines.iter().map(|line| (line.top, line.box_bottom)).collect())).collect();
+        }
+        layout.note_separator = options.note_separator;
+        layout.note_continuation = options.note_continuation;
+        layout.hangul_floats = hangul_floats::HangulFloats::new(document.sections.iter().map(|section| section.blocks.as_slice()), &layout.hangul, &hangul_hints);
+        layout.widow_control = options.widow_control.cloned().unwrap_or_default();
+        layout.keep_next = options.keep_next.cloned().unwrap_or_default();
+        layout.floats = wrap::Floats::new(floats, hints.clone()).with_edges(&edges).with_body(&edges.body, &previous);
+        layout.no_column_balance = options.no_column_balance;
+        layout.balance_keeps_widows = options.balance_keeps_widows;
+        let (scene, laid, anchored, objects, found) = layout_pass(document, layout)?;
         pass += 1;
         let mut changed = false;
         hints.resize(objects.len(), None);
@@ -768,7 +714,7 @@ fn layout_document_tabbed(document: &FlowDocument, renderer: &dyn RenderProvider
     }
 }
 
-/// The most passes a layout runs to settle the pages of the floating objects (see `layout_document_lines`).
+/// The most passes a layout runs to settle the pages of the floating objects (see `layout_document_tabbed`).
 const MAX_FLOAT_PASSES: usize = 6;
 
 /// The result of one pass: the scene, the note slices and text bottom of each page, the page each floating object's anchor landed on, and the
@@ -776,12 +722,8 @@ const MAX_FLOAT_PASSES: usize = 6;
 /// document relative to the page or the paper.
 type PassResult = (RenderScene, LaidPages, Vec<Option<usize>>, Vec<FloatWrap>, BTreeMap<Id, usize>);
 
-/// One pass of [`layout_document_lines`]: the layout with the objects shown on the pages `hints` give, the note lines of each page, and
-/// the page each object's anchor landed on.
-#[allow(clippy::too_many_arguments)]
-fn layout_pass(document: &FlowDocument, renderer: &dyn RenderProvider, link_targets: &BTreeMap<Id, String>, text_links: &BTreeMap<Id, Vec<TextLinkSpan>>, folding: Folding<'_>, left_indents: &BTreeMap<Id, i64>, inline_pictures: &BTreeMap<Id, InlinePicture>, zero_advance: &BTreeSet<Id>, list_markers: &BTreeMap<Id, ListMarker>, list_layouts: &BTreeMap<Id, ListLayout>, hangul_lines: bool, model: LayoutModel, table_insets: &BTreeMap<Id, TableInsets>, table_rows: &BTreeMap<Id, TableRowFlags>, first_page_tops: &BTreeMap<Id, i64>, first_page_bottoms: &BTreeMap<Id, i64>, note_lines: &BTreeMap<Id, Vec<LaidLine>>, note_separator: i64, note_continuation: i64, hangul: &HangulLayout, widow_control: &BTreeSet<Id>, keep_next: &BTreeSet<Id>, floats: &[FloatWrap], mark_styles: &BTreeMap<Id, Style>, hidden: &HiddenText, tab_stop: i64, tab_sets: &BTreeMap<Id, TabSet>, line_grid: &BTreeMap<Id, i64>, line_units: &BTreeMap<Id, i64>, squeeze: bool, distributed: &BTreeSet<Id>, char_cells: &BTreeMap<Id, CharCells>, word_breaks: &BTreeMap<Id, EastAsianBreaks>, east_asian_langs: &BTreeMap<Id, EastAsianLang>, no_column_balance: bool, balance_keeps_widows: bool, frames: &Frames, edges: &wrap::EdgeFrames, hints: &[Option<usize>], previous: &[FloatWrap], hangul_hints: &BTreeMap<Id, usize>) -> DltResult<PassResult> {
-    let note_spans = note_lines.iter().map(|(run, lines)| (run.clone(), lines.iter().map(|line| (line.top, line.box_bottom)).collect())).collect();
-    let mut l = Layouter { renderer, pages: Vec::new(), diagnostics: Vec::new(), seen: BTreeSet::new(), sections: Vec::new(), depth: 0, links: Vec::new(), link_targets: link_targets.clone(), text_links: text_links.clone(), folding, left_indents: left_indents.clone(), inline_pictures: inline_pictures.clone(), zero_advance: zero_advance.clone(), list_markers: drawn_markers(list_markers), list_layouts: list_layouts.clone(), hangul_lines, model, table_insets: table_insets.clone(), table_rows: table_rows.clone(), columns: Vec::new(), last_cursor: None, continuous_top: None, first_page_tops: first_page_tops.clone(), first_page_bottoms: first_page_bottoms.clone(), note_lines: note_spans, note_separator, note_continuation, note_between: 0, hangul: hangul.clone(), hangul_floats: hangul_floats::HangulFloats::new(document.sections.iter().map(|section| section.blocks.as_slice()), hangul, hangul_hints), page_notes: 0, page_has_notes: false, notes_split: false, first_page: None, carried: VecDeque::new(), note_slices: Vec::new(), text_bottoms: Vec::new(), carry_placed: false, frame: None, widow_control: widow_control.clone(), keep_next: keep_next.clone(), floats: wrap::Floats::new(floats, hints.to_vec()).with_edges(edges).with_body(&edges.body, previous), mark_styles: mark_styles.clone(), hidden: hidden.clone(), keep_hidden_line: false, collapse_cell_end: false, joins: BTreeMap::new(), tab_stop, tab_sets: tab_sets.clone(), line_grid: line_grid.clone(), line_units: line_units.clone(), squeeze, distributed: distributed.clone(), char_cells: char_cells.clone(), word_breaks: word_breaks.clone(), east_asian_langs: east_asian_langs.clone(), no_column_balance, balance_keeps_widows, frames: frames.clone(), balance: None, deepest: None, balance_overrun: false, zone: Default::default(), column_ends: BTreeMap::new() };
+/// Places the sections and reports where each floating object landed for the next pass.
+fn layout_pass(document: &FlowDocument, mut l: Layouter<'_>) -> DltResult<PassResult> {
     if document.sections.is_empty() {
         l.diag("empty_document", "The document has no sections; one blank page is shown", None, false);
         let setup = PageSetup::default();
@@ -805,7 +747,7 @@ fn layout_pass(document: &FlowDocument, renderer: &dyn RenderProvider, link_targ
 }
 
 /// The number of page breaks of a paragraph that holds nothing else: each form feed (U+000C) is one. The flow layout breaks the
-/// page for each one, after an empty line (see `Layouter::place_page_breaks`). `None` for any other block.
+/// page for each one, after an empty line (see `Layouter::place_break_line`). `None` for any other block.
 fn page_break_count(block: &FlowBlock) -> Option<usize> {
     let FlowBlock::Paragraph(paragraph) = block else { return None };
     let mut breaks = 0;
@@ -1118,17 +1060,16 @@ fn cut_unit(mut unit: Unit, cut: i64) -> (Unit, Unit) {
 /// of the rows below moves with them; a merged cell from above that goes on is cut with the row. None when a cell of the row keeps no
 /// line but has lines that go on (the row moves whole, as an ordinary row does), when no line goes on, or when a cell of the row holds
 /// more than text.
-fn line_cut_unit(unit: Unit, start: i64, end: i64, limit: i64, word: WordSplit) -> Result<(Unit, Unit), Unit> {
-    let Some(split) = unit.merge_cuts.as_deref().cloned() else { return Err(unit) };
-    let Some(ranges) = merge_cell_slices(&split, &unit) else { return Err(unit) };
+fn line_cut_unit(unit: &mut Unit, start: i64, end: i64, limit: i64, word: WordSplit) -> Option<(Unit, Unit)> {
+    let split = unit.merge_cuts.as_deref()?.clone();
+    let ranges = merge_cell_slices(&split, unit)?;
     #[derive(Clone, Copy, PartialEq)]
     enum Place { Head, Tail, Across }
     let place = |r: Rect| if r.y + r.height <= start { Place::Head } else if r.y >= end { Place::Tail } else { Place::Across };
-    let Some(first_plan) = plan_line_cut(&unit, &split, &ranges, start, end, limit) else { return Err(unit) };
+    let mut plan = plan_line_cut(unit, &split, &ranges, start, end, limit)?;
     // A centred or bottom merged cell from above aligns its text in its part above the break (§4.38): the part ends where the
     // row's first piece ends, which its own cells decide.
-    let (_, _, _, _, first_lowest) = first_plan;
-    let cell_bottom_at = first_lowest.max(start + word.top_in + word.least) + word.bottom_in;
+    let cell_bottom_at = plan.own_lowest.max(start + word.top_in + word.least) + word.bottom_in;
     let mut moved = unit.clone();
     let mut any = false;
     for (index, range) in ranges.iter().enumerate() {
@@ -1139,18 +1080,14 @@ fn line_cut_unit(unit: Unit, start: i64, end: i64, limit: i64, word: WordSplit) 
             any |= realign_cell(&mut moved, range, align, cell_bottom_at - align.2);
         }
     }
-    let (unit, (plans, kept, lowest, rest_span, _)) = if any {
-        match plan_line_cut(&moved, &split, &ranges, start, end, limit) {
-            Some(plan) => (moved, plan),
-            None => return Err(unit),
-        }
-    } else {
-        (unit, first_plan)
-    };
-    if !kept || plans.iter().flatten().all(|(_, first, _, _)| first.is_none()) {
-        return Err(unit);
+    if any {
+        plan = plan_line_cut(&moved, &split, &ranges, start, end, limit)?;
+        *unit = moved;
     }
-    line_cut_pieces(unit, split, plans, lowest, rest_span, start, end, limit, word)
+    if !plan.kept || plan.plans.iter().flatten().all(|(_, first, _, _)| first.is_none()) {
+        return None;
+    }
+    Some(line_cut_pieces(std::mem::take(unit), split, plan, start, end, limit, word))
 }
 
 /// One cell's plan in [`line_cut_unit`]: its rectangle, the top of its first line that goes on, how far its lines lie below its
@@ -1160,7 +1097,15 @@ type LinePlan = (Rect, Option<i64>, i64, Option<i64>);
 /// The plan of [`line_cut_unit`] for each cell, whether a cell of the row keeps a line, the lowest kept line of the row and the
 /// span of the row's rest. None when the row cannot be split there.
 /// The plan also gives the lowest kept line of the row's own cells, where the row's first piece ends.
-fn plan_line_cut(unit: &Unit, split: &MergeCuts, ranges: &[[std::ops::Range<usize>; 4]], start: i64, end: i64, limit: i64) -> Option<(Vec<Option<LinePlan>>, bool, i64, i64, i64)> {
+struct LineCut {
+    plans: Vec<Option<LinePlan>>,
+    kept: bool,
+    lowest: i64,
+    rest_span: i64,
+    own_lowest: i64,
+}
+
+fn plan_line_cut(unit: &Unit, split: &MergeCuts, ranges: &[[std::ops::Range<usize>; 4]], start: i64, end: i64, limit: i64) -> Option<LineCut> {
     let place_across = |r: Rect| r.y + r.height > start && r.y < end;
     // The lines of each cell across the row (line regions, `cell_lines`) and the first one that goes on.
     let mut plans = Vec::with_capacity(ranges.len());
@@ -1206,12 +1151,12 @@ fn plan_line_cut(unit: &Unit, split: &MergeCuts, ranges: &[[std::ops::Range<usiz
         let kept_span = (stay > 0).then(|| lines[stay - 1].1 - lines[0].0);
         plans.push(Some((rect, first, lift, kept_span)));
     }
-    Some((plans, kept, lowest, rest_span, own_lowest))
+    Some(LineCut { plans, kept, lowest, rest_span, own_lowest })
 }
 
 /// The two pieces of [`line_cut_unit`] from its plan.
-#[allow(clippy::too_many_arguments)]
-fn line_cut_pieces(unit: Unit, split: MergeCuts, plans: Vec<Option<LinePlan>>, lowest: i64, rest_span: i64, start: i64, end: i64, limit: i64, word: WordSplit) -> Result<(Unit, Unit), Unit> {
+fn line_cut_pieces(unit: Unit, split: MergeCuts, plan: LineCut, start: i64, end: i64, limit: i64, word: WordSplit) -> (Unit, Unit) {
+    let LineCut { plans, lowest, rest_span, .. } = plan;
     #[derive(Clone, Copy, PartialEq)]
     enum Place { Head, Tail, Across }
     let place = |r: Rect| if r.y + r.height <= start { Place::Head } else if r.y >= end { Place::Tail } else { Place::Across };
@@ -1350,7 +1295,7 @@ fn line_cut_pieces(unit: Unit, split: MergeCuts, plans: Vec<Option<LinePlan>>, l
     splits.extend(split.splits.get(first.min(split.splits.len())..).unwrap_or_default().iter().copied());
     let cuts: Vec<i64> = split.cuts.iter().filter(|c| **c >= end).map(|c| c + shift).collect();
     tail.merge_cuts = Some(Box::new(MergeCuts { cuts, cells: tail_cells, page_top: split.page_top, splits, aligns: tail_aligns }));
-    Ok((head, tail))
+    (head, tail)
 }
 
 /// A paragraph shaped once for its line breaks (see `shape_paragraph`).
@@ -1372,7 +1317,7 @@ struct TableOutline { width: i64, stroke: i64 }
 /// A table row taller than the page, kept whole until it is placed: where it starts decides how much of it fits the first fragment.
 /// `page_top` is the border part a fragment adds at a page top (`Unit::page_top`): the first fragment's for a row after the first,
 /// `word.page_top` for the fragments it continues on.
-struct RowSplit { table_id: String, style: Style, cells: Vec<CellLayout>, height: i64, outline: TableOutline, inset: i64, repeat: Vec<Unit>, cant_split: bool, page_top: i64, word: Option<WordSplit>, ends_table: bool }
+struct RowSplit<'t> { table_id: &'t str, style: &'t Style, cells: Vec<CellLayout>, height: i64, outline: TableOutline, inset: i64, repeat: Vec<Unit>, cant_split: bool, page_top: i64, word: Option<WordSplit>, ends_table: bool }
 
 /// DOCX: the fragment geometry of a split row (word-layout-model.md §4.3, BRD and BRD2). The first fragment keeps the row's top as
 /// laid out (with the table's top band above the first row). Every fragment then ends below its last line with the row's bottom
@@ -1388,8 +1333,8 @@ struct RowSplit { table_id: String, style: Style, cells: Vec<CellLayout>, height
 #[derive(Clone, Copy)]
 struct WordSplit { top_in: i64, bottom_in: i64, below_outer: i64, band_bottom: i64, page_top: i64, least: i64 }
 
-impl RowSplit {
-    fn into_unit(self) -> Unit { let mut unit = row_unit(&self.table_id, &self.style, self.cells, self.height, self.outline); unit.repeat = self.repeat; unit.page_top = self.page_top; unit.ends_table = self.ends_table; unit }
+impl RowSplit<'_> {
+    fn into_unit(self) -> Unit { let mut unit = row_unit(self.table_id, self.style, self.cells, self.height, self.outline); unit.repeat = self.repeat; unit.page_top = self.page_top; unit.ends_table = self.ends_table; unit }
 
     /// The room a fragment on a later page has for its lines: the page body `room` less its insets, and, at a page top without
     /// repeated header rows, less the top line it adds there.
@@ -1405,7 +1350,7 @@ struct Placed<'t> { row: usize, col: usize, rs: usize, cs: usize, cell: &'t Tabl
 struct TableGrid<'t> { cols: Vec<i64>, placed: Vec<Placed<'t>> }
 
 /// What a block is for the page placement: a unit, or a tall table row that is split where it is placed.
-enum Piece { Unit(Unit), Row(RowSplit) }
+enum Piece<'t> { Unit(Unit), Row(RowSplit<'t>) }
 
 /// The unit of a table row that is not split: its cell borders and the cell content, in row coordinates.
 fn row_unit(table_id: &str, style: &Style, cells: Vec<CellLayout>, height: i64, outline: TableOutline) -> Unit {
@@ -1895,7 +1840,7 @@ fn span_of(ranges: &[(i64, i64)], y: i64) -> usize {
 /// line, or an exact spacing below the glyph height), so its middle does not show the line. A line region goes to the span that
 /// holds it. The cell borders are drawn on every fragment.
 /// `alone[p - 1]` (DOCX) says that fragment `p` starts a page that repeats no header rows (`Unit::page_alone`).
-fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> Vec<(Unit, bool)> {
+fn split_table_row(row: RowSplit<'_>, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> Vec<(Unit, bool)> {
     let RowSplit { table_id, style, cells, outline, inset, page_top, word, ends_table, .. } = row;
     let count = parts.iter().map(Vec::len).max().unwrap_or(0);
     let span = |page: usize| parts.iter().filter_map(|ranges| ranges.get(page)).map(|(start, end)| end - start).max().unwrap_or(0);
@@ -1927,7 +1872,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
             let page_top = match word { Some(word) if page > 0 => word.page_top, _ => page_top };
             // A DOCX fragment's height already holds its top inset: only its position moves by the top line at a page top.
             let page_alone = page > 0 && alone.get(page - 1).copied().unwrap_or(false);
-            Unit { height, blocks: vec![table_id.clone()], outline: Some(outline), page_top, page_top_grows: word.is_none(), page_alone, ..Default::default() }
+            Unit { height, blocks: vec![table_id.to_owned()], outline: Some(outline), page_top, page_top_grows: word.is_none(), page_alone, ..Default::default() }
         })
         .collect();
     if let Some(last) = units.last_mut() {
@@ -2018,7 +1963,7 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
             link_parts[page].push(link);
         }
 
-        let cell_style = table_cell_style(&style, cell.fill.as_deref());
+        let cell_style = table_cell_style(style, cell.fill.as_deref());
         for (page, unit) in units.iter_mut().enumerate() {
             let top = rect_top(page);
             let bounds = Rect { x: cell.bounds.x, y: top, width: cell.bounds.width, height: unit.height - top - below(page) };
@@ -2035,21 +1980,14 @@ fn split_table_row(row: RowSplit, parts: &[Vec<(i64, i64)>], alone: &[bool]) -> 
     units.into_iter().zip(clipped).collect()
 }
 
-/// Splits a row whose first fragment has `first_room` of the page and whose others have `room`. A row that cannot be split is given
-/// back unchanged.
+/// Plans a split whose first fragment has `first_room` of the page and whose others have `room`.
 /// `head` is the height of the header rows the row's later pages repeat (`room` is the page body below them).
 /// `widow` and `may_move` are those of [`word_row_breaks`].
-fn split_row(row: RowSplit, first_room: i64, room: i64, fit_first: bool, head: i64, widow: &BTreeSet<Id>, may_move: bool) -> Result<Vec<(Unit, bool)>, RowSplit> {
+fn row_breaks(row: &RowSplit<'_>, first_room: i64, room: i64, fit_first: bool, head: i64, widow: &BTreeSet<Id>, may_move: bool) -> Option<WordBreaks> {
     if let Some(word) = row.word {
-        return match word_row_breaks(&row.cells, row.height, first_room, room + head, head, word, row.cant_split, widow, may_move) {
-            Some((parts, alone)) => Ok(split_table_row(row, &parts, &alone)),
-            None => Err(row),
-        };
+        return word_row_breaks(&row.cells, row.height, first_room, room + head, head, word, row.cant_split, widow, may_move);
     }
-    match table_row_breaks(&row.cells, row.height, row.inset, first_room, room, fit_first) {
-        Some(parts) => Ok(split_table_row(row, &parts, &[])),
-        None => Err(row),
-    }
+    table_row_breaks(&row.cells, row.height, row.inset, first_room, room, fit_first).map(|parts| (parts, Vec::new()))
 }
 
 /// DOCX: the header block of a table (its first `head` pieces, all whole units) keeps with the first body row, as Word does
@@ -2059,7 +1997,7 @@ fn split_row(row: RowSplit, first_room: i64, room: i64, fit_first: bool, head: i
 ///   start on the same page, unless the block is already at the top of a page.
 /// - `S > body` (b), and a row taller than the page too: the block starts at a page top on its own and the row starts the next
 ///   page, which repeats no header rows (the pages the row continues on do). A table of header rows only is its own block.
-fn keep_header_block(pieces: &mut [Piece], head: usize, body: Option<i64>) {
+fn keep_header_block(pieces: &mut [Piece<'_>], head: usize, body: Option<i64>) {
     if head == 0 { return; }
     let mut head_height = 0;
     for piece in pieces.iter().take(head) {
@@ -2781,7 +2719,32 @@ impl<'r> Layouter<'r> {
         self.model == LayoutModel::Word
     }
 
-    /// A layouter with no sections, pages or options: [`lines_of`] lays out its blocks with it.
+    fn for_lines(renderer: &'r dyn RenderProvider, model: LayoutModel, options: &LayoutOptions<'_>) -> Self {
+        Self {
+            hangul_lines: options.hangul_lines,
+            hangul: options.hangul.cloned().unwrap_or_default(),
+            frames: options.frames.cloned().unwrap_or_default(),
+            table_rows: options.table_rows.cloned().unwrap_or_default(),
+            table_insets: options.table_insets.cloned().unwrap_or_default(),
+            mark_styles: options.mark_styles.cloned().unwrap_or_default(),
+            left_indents: options.left_indents.cloned().unwrap_or_default(),
+            list_markers: options.list_markers.map(drawn_markers).unwrap_or_default(),
+            list_layouts: options.list_layouts.cloned().unwrap_or_default(),
+            tab_stop: tab_interval(options.default_tab_stop),
+            tab_sets: options.tab_sets.cloned().unwrap_or_default(),
+            line_grid: options.line_grid.cloned().unwrap_or_default(),
+            line_units: options.line_units.cloned().unwrap_or_default(),
+            squeeze: options.justify_squeeze,
+            distributed: options.distributed.cloned().unwrap_or_default(),
+            char_cells: options.char_cells.cloned().unwrap_or_default(),
+            word_breaks: options.word_breaks.cloned().unwrap_or_default(),
+            east_asian_langs: options.east_asian_langs.cloned().unwrap_or_default(),
+            hidden: options.hidden.cloned().unwrap_or_default(),
+            ..Self::blank(renderer, model)
+        }
+    }
+
+    /// A layouter with no sections, pages or options.
     fn blank(renderer: &'r dyn RenderProvider, model: LayoutModel) -> Self {
         Layouter {
             renderer,
@@ -3092,13 +3055,16 @@ impl<'r> Layouter<'r> {
                 self.hangul_column_break(cursor, content, section_id, size);
             }
             if let Some(breaks) = page_break_count(block) {
-                self.place_page_breaks(block, breaks, cursor, content, section_id, size, extents)?;
+                self.place_break_line(block, cursor, content, section_id, size, extents)?;
+                for _ in 0..breaks {
+                    self.force_break(cursor, content, section_id, size);
+                }
                 continue;
             }
             let starts_page = matches!(block, FlowBlock::Paragraph(p) if p.format.page_break_before);
             let carrier = match (self.folding, block) {
-                (_, FlowBlock::Paragraph(p)) if self.hangul.object_hosts.contains(&p.id) => is_beside_its_object(&blocks, block_index),
-                (Folding::Listed(ids), FlowBlock::Paragraph(p)) => ids.contains(p.id.as_str()) && is_page_break_carrier(&blocks, block_index),
+                (_, FlowBlock::Paragraph(p)) if self.hangul.object_hosts.contains(&p.id) => is_beside_its_object(blocks, block_index),
+                (Folding::Listed(ids), FlowBlock::Paragraph(p)) => ids.contains(p.id.as_str()) && is_page_break_carrier(blocks, block_index),
                 _ => false,
             };
             let vanishing = next_continuous && block_index + 1 == blocks.len() && is_empty_paragraph(block);
@@ -3113,7 +3079,7 @@ impl<'r> Layouter<'r> {
                 }
                 continue;
             }
-            if !vanishing && !carrier && self.keep_moves(&blocks, block_index, next_continuous, cursor, content, section_id, size)? {
+            if !vanishing && !carrier && self.keep_moves(blocks, block_index, next_continuous, cursor, content, section_id, size)? {
                 self.keep_move(cursor, content, section_id, size);
             }
             if let FlowBlock::Paragraph(p) = block {
@@ -3251,7 +3217,7 @@ impl<'r> Layouter<'r> {
             SectionBreak::NextPage | SectionBreak::Continuous => return,
         };
         // `pages.len()` is the 1-based number of the page just started.
-        if had_pages && (self.pages.len() % 2 == 0) != even {
+        if had_pages && self.pages.len().is_multiple_of(2) != even {
             self.new_page(section_id, size);
         }
     }
@@ -3276,8 +3242,8 @@ impl<'r> Layouter<'r> {
         }
     }
 
-    /// Lays out a paragraph of form feeds (see `page_break_count`): its empty line, then a new page for each break.
-    fn place_page_breaks(&mut self, block: &FlowBlock, breaks: usize, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) -> DltResult<()> {
+    /// Lays out the empty line of a paragraph of form feeds (see `page_break_count`).
+    fn place_break_line(&mut self, block: &FlowBlock, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) -> DltResult<()> {
         let FlowBlock::Paragraph(paragraph) = block else { return Ok(()) };
         let empty = FlowBlock::Paragraph(Paragraph {
             runs: paragraph.runs.iter().map(|run| TextRun { text: String::new(), ..run.clone() }).collect(),
@@ -3289,9 +3255,6 @@ impl<'r> Layouter<'r> {
                 Piece::Unit(unit) => self.place(unit, cur, content, section_id, size, extents),
                 Piece::Row(row) => self.place_row(row, cur, content, section_id, size, extents),
             }
-        }
-        for _ in 0..breaks {
-            self.force_break(cur, content, section_id, size);
         }
         Ok(())
     }
@@ -3401,16 +3364,13 @@ impl<'r> Layouter<'r> {
                     // A row whose at-least height does not fit below its top moves whole (§4.37).
                     let least_fits = word.least == 0 || top + start + word.top_in + word.least + word.bottom_in + word.below_outer <= bottom;
                     if limit > start && least_fits {
-                        match line_cut_unit(unit, start, end, limit, word) {
-                            Ok((head, tail)) => {
-                                self.place(head, cur, page_content, section_id, size, extents);
-                                // The rest starts the next page.
-                                let rect = self.current_content(page_content);
-                                self.break_page(cur, rect, section_id, size);
-                                self.place(tail, cur, page_content, section_id, size, extents);
-                                return;
-                            }
-                            Err(back) => unit = back,
+                        if let Some((head, tail)) = line_cut_unit(&mut unit, start, end, limit, word) {
+                            self.place(head, cur, page_content, section_id, size, extents);
+                            // The rest starts the next page.
+                            let rect = self.current_content(page_content);
+                            self.break_page(cur, rect, section_id, size);
+                            self.place(tail, cur, page_content, section_id, size, extents);
+                            return;
                         }
                     }
                 }
@@ -3544,9 +3504,7 @@ impl<'r> Layouter<'r> {
             self.overflow("content_overflow", "Content taller than the page content area is cut at the page edge", node, true, "height", unit.height, page_height);
         }
         if let Some(outline) = unit.outline {
-            let node = unit.blocks.first().cloned();
-            let page = self.pages.len() - 1;
-            self.table_border_check(outline, top, unit.height, content, size, node, page);
+            self.table_border_check(outline, top, unit.height, content, size, unit.blocks.first());
         }
         translate_all(&mut unit.items, &mut unit.regions, &mut unit.text_links, &mut unit.clips, content.x, top);
         let page_index = self.pages.len() - 1;
@@ -3957,7 +3915,7 @@ impl<'r> Layouter<'r> {
         }
     }
 
-    fn place_row(&mut self, row: RowSplit, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
+    fn place_row(&mut self, row: RowSplit<'_>, cur: &mut Cursor, content: Rect, section_id: &str, size: Size, extents: &mut Extents) {
         let page_content = content;
         let content = self.current_content(content);
         let repeat = row.repeat.clone();
@@ -3973,18 +3931,19 @@ impl<'r> Layouter<'r> {
         let head = content.height - page_body;
         let gap = if cur.has_content { cur.pending_gap } else { 0 };
         // A DOCX row that starts a page adds its top line there (`Unit::page_top`), unless it follows repeated header rows.
-        let at_top = |row: &RowSplit| if row.word.is_some() { row.page_top } else { 0 };
-        let room = (content.y + content.height).saturating_sub(cur.y + gap) - if cur.has_content { 0 } else { at_top(&row) };
-        let table_id = row.table_id.clone();
-        let split = match split_row(row, room, page_body, self.word(), head, &self.widow_control, cur.has_content) {
-            Err(row) if cur.has_content => {
-                let first = page_body - if repeat.is_empty() { at_top(&row) } else { 0 };
-                split_row(row, first, page_body, self.word(), head, &self.widow_control, false)
+        let at_top = if row.word.is_some() { row.page_top } else { 0 };
+        let room = (content.y + content.height).saturating_sub(cur.y + gap) - if cur.has_content { 0 } else { at_top };
+        let table_id = row.table_id;
+        let split = match row_breaks(&row, room, page_body, self.word(), head, &self.widow_control, cur.has_content) {
+            None if cur.has_content => {
+                let first = page_body - if repeat.is_empty() { at_top } else { 0 };
+                row_breaks(&row, first, page_body, self.word(), head, &self.widow_control, false)
             }
             split => split,
         };
         match split {
-            Ok(fragments) => {
+            Some((parts, alone)) => {
+                let fragments = split_table_row(row, &parts, &alone);
                 for (index, (mut unit, clipped)) in fragments.into_iter().enumerate() {
                     // A page that repeats no header rows (a cantSplit row's own page) is recorded for what follows the table.
                     unit.page_alone |= index == 0 && forced && self.word();
@@ -3995,18 +3954,18 @@ impl<'r> Layouter<'r> {
                     if clipped {
                         let page = self.pages.len() - 1;
                         let message = format!("Text in a split table row on page {} extends past its cell: the line spacing is smaller than the text height", page + 1);
-                        self.diag("table_text_overflow", message, Some(table_id.clone()), true);
+                        self.diag("table_text_overflow", message, Some(table_id.to_owned()), true);
                     }
                 }
             }
-            Err(row) => self.place(row.into_unit(), cur, page_content, section_id, size, extents),
+            None => self.place(row.into_unit(), cur, page_content, section_id, size, extents),
         }
     }
 
     /// Blocking `table_border_overflow` for each page edge that cuts half of a table's stroke. The stroke is painted on
     /// both sides of a cell edge, so its outer half lies outside the page where the edge touches the page edge. Nested
     /// tables are laid out inside their cells and are not checked here.
-    fn table_border_check(&mut self, outline: TableOutline, top: i64, height: i64, content: Rect, size: Size, node: Option<Id>, page: usize) {
+    fn table_border_check(&mut self, outline: TableOutline, top: i64, height: i64, content: Rect, size: Size, node: Option<&Id>) {
         let half = outline.stroke.saturating_add(1) / 2;
         let rooms = [
             ("top", "height", top),
@@ -4016,14 +3975,14 @@ impl<'r> Layouter<'r> {
         ];
         for (side, axis, room) in rooms {
             if half > room {
-                let what = format!("Table border on the {side} page edge is cut on page {}: half of its stroke lies outside the page", page + 1);
-                self.overflow("table_border_overflow", &what, node.clone(), true, axis, half, room);
+                let what = format!("Table border on the {side} page edge is cut on page {}: half of its stroke lies outside the page", self.pages.len());
+                self.overflow("table_border_overflow", &what, node.cloned(), true, axis, half, room);
             }
         }
     }
 
     /// The pieces of a block as the page placement takes them: a table keeps its tall rows whole until they are placed.
-    fn block_pieces(&mut self, block: &FlowBlock, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece>> {
+    fn block_pieces<'t>(&mut self, block: &'t FlowBlock, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece<'t>>> {
         match block {
             FlowBlock::Table(t) => self.table_pieces(t, width, max_height),
             _ => Ok(self.block_units(block, width, max_height)?.into_iter().map(Piece::Unit).collect()),
@@ -5499,7 +5458,7 @@ impl<'r> Layouter<'r> {
                     cols.push(w);
                     for o in occupied.iter_mut() { o.push(false); }
                 }
-                for rr in r..r + rs { for cc in c..c + cs { occupied[rr][cc] = true; } }
+                for row in &mut occupied[r..r + rs] { row[c..c + cs].fill(true); }
                 placed.push(Placed { row: r, col: c, rs, cs, cell });
                 c += cs;
             }
@@ -5510,7 +5469,7 @@ impl<'r> Layouter<'r> {
         Ok(TableGrid { cols, placed })
     }
 
-    fn table_pieces(&mut self, t: &Table, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece>> {
+    fn table_pieces<'t>(&mut self, t: &'t Table, width: i64, max_height: Option<i64>) -> DltResult<Vec<Piece<'t>>> {
         let table_padding = self.table_insets.get(&t.id).map_or(CELL_PADDING, |frame| frame.cell_padding);
         let frame = self.table_insets.get(&t.id).copied().unwrap_or_default();
         if self.depth >= MAX_NESTING { return Err(DltError::unsupported(format!("Tables nested deeper than {MAX_NESTING} levels are not supported"))); }
@@ -5747,7 +5706,7 @@ impl<'r> Layouter<'r> {
                             let band_bottom = if end == nrows { frame.outside_bottom + outer_bottom } else { 0 };
                             WordSplit { top_in, bottom_in, below_outer: line_above(r + 1) / 2, band_bottom, page_top: outer_top, least: at_least(r) }
                         });
-                        pieces.push(Piece::Row(RowSplit { table_id: t.id.clone(), style: t.style.clone(), cells, height, outline, inset, repeat, cant_split, page_top: if r > 0 { outer_top } else { 0 }, word, ends_table: false }));
+                        pieces.push(Piece::Row(RowSplit { table_id: &t.id, style: &t.style, cells, height, outline, inset, repeat, cant_split, page_top: if r > 0 { outer_top } else { 0 }, word, ends_table: false }));
                         r = end;
                         continue;
                     }
@@ -6123,7 +6082,7 @@ mod link_tests {
     #[test]
     fn a_form_feed_inside_a_paragraph_breaks_the_page_after_its_line() {
         let text = |runs: &str| FlowBlock::Paragraph(Paragraph { id: "b".into(), runs: vec![TextRun::new("b-r", runs)], style_ref: None, format: ParagraphFormat::default() });
-        let pages = |block: FlowBlock| layout_document(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).expect("laid out").pages.len();
+        let pages = |block: FlowBlock| layout_document(&document(vec![block]), &renderer(), LayoutOptions::default()).expect("laid out").pages.len();
         assert_eq!(pages(text("a\u{000C}b")), 2, "the text after a form feed starts the next page");
         assert_eq!(pages(text("a\u{000C}")), 2, "a trailing form feed ends its line and starts the next page");
         assert_eq!(pages(text("\u{000C}b")), 2, "a leading form feed ends its own line, and the text starts the next page");
@@ -6151,7 +6110,7 @@ mod link_tests {
                 format: ParagraphFormat { page_break_before, ..ParagraphFormat::default() },
             })
         };
-        let layout = |blocks: Vec<FlowBlock>| layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).expect("laid out");
+        let layout = |blocks: Vec<FlowBlock>| layout_document(&document(blocks), &renderer(), LayoutOptions::default()).expect("laid out");
         let top = PageSetup::default().margin_top;
 
         let scene = layout(vec![paragraph_with("a", "a\u{000C}", false), paragraph_with("c", "c", false)]);
@@ -6175,7 +6134,7 @@ mod link_tests {
     #[test]
     fn a_paragraph_of_form_feeds_breaks_the_page_after_its_empty_line_for_each_break() {
         let pages = |blocks: Vec<FlowBlock>| {
-            layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).expect("laid out").pages.len()
+            layout_document(&document(blocks), &renderer(), LayoutOptions::default()).expect("laid out").pages.len()
         };
         assert_eq!(pages(vec![paragraph("a"), page_breaks("b", 1), paragraph("c")]), 2, "the text after a break starts the next page");
         assert_eq!(pages(vec![paragraph("a"), page_breaks("b", 2), paragraph("c")]), 3, "two breaks in a row leave a blank page");
@@ -6196,7 +6155,7 @@ mod link_tests {
     fn a_linked_image_gets_one_region_where_it_is_drawn() {
         let assets = Assets::default();
         let blocks = vec![paragraph("p1"), image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, Some(picture(&assets)), Some(URL)), paragraph("p2")];
-        let scene = layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(blocks), &renderer(), LayoutOptions::default()).unwrap();
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         let link = &scene.links[0];
         assert_eq!((link.page_id.as_str(), link.node_id.as_str(), link.url.as_str()), ("s1/page/0", "img", URL));
@@ -6212,7 +6171,7 @@ mod link_tests {
             image("tall", 40 * EMU_PER_MM, 200 * EMU_PER_MM, Some(picture(&assets)), None),
             image("linked", 40 * EMU_PER_MM, 100 * EMU_PER_MM, Some(picture(&assets)), Some(URL)),
         ];
-        let scene = layout_document(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(blocks), &renderer(), LayoutOptions::default()).unwrap();
         assert_eq!(scene.pages.len(), 2);
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         assert_eq!(scene.links[0].page_id, "s1/page/1");
@@ -6225,7 +6184,7 @@ mod link_tests {
         let assets = Assets::default();
         let cell = TableCell { fill: None, vertical_align: None, padding: Default::default(),  id: "cell".into(), blocks: vec![image("cell-img", 30 * EMU_PER_MM, 20 * EMU_PER_MM, Some(picture(&assets)), Some(URL))], column_span: 1, row_span: 1 };
         let table = Table { id: "t".into(), column_widths: vec![170 * EMU_PER_MM], rows: vec![vec![cell]], style: Style::default() };
-        let scene = layout_document(&document(vec![FlowBlock::Table(table)]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(vec![FlowBlock::Table(table)]), &renderer(), LayoutOptions::default()).unwrap();
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         assert_eq!((scene.links[0].page_id.as_str(), scene.links[0].node_id.as_str()), ("s1/page/0", "cell-img"));
         assert_eq!(scene.links[0].bounds, drawn(&scene, 0, "cell-img"));
@@ -6234,7 +6193,7 @@ mod link_tests {
 
     #[test]
     fn a_linked_image_without_an_asset_links_its_placeholder() {
-        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, None, Some(URL))]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, None, Some(URL))]), &renderer(), LayoutOptions::default()).unwrap();
         assert_eq!(scene.links.len(), 1, "{:?}", scene.links);
         assert_eq!(scene.links[0].bounds, drawn(&scene, 0, "img"));
     }
@@ -6243,7 +6202,7 @@ mod link_tests {
     fn a_linked_scene_writes_uri_annotations_into_the_pdf() {
         let assets = Assets::default();
         let renderer = renderer();
-        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, Some(picture(&assets)), Some(URL))]), &renderer, BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(vec![image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, Some(picture(&assets)), Some(URL))]), &renderer, LayoutOptions::default()).unwrap();
         let output = renderer.encode(&scene, "pdf", &RenderProfile::default(), &assets).unwrap();
         for needle in ["/Annots", "/Link", "/URI", URL] {
             assert!(output.bytes.windows(needle.len()).any(|window| window == needle.as_bytes()), "the PDF lacks {needle}");
@@ -6254,7 +6213,7 @@ mod link_tests {
     fn two_open_urls_on_one_image_are_refused() {
         let FlowBlock::Image(mut node) = image("img", 40 * EMU_PER_MM, 30 * EMU_PER_MM, None, Some(URL)) else { unreachable!() };
         node.interactions.push(Interaction::OpenUrl { url: "mailto:a@example.com".into() });
-        let error = layout_document(&document(vec![FlowBlock::Image(node)]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap_err();
+        let error = layout_document(&document(vec![FlowBlock::Image(node)]), &renderer(), LayoutOptions::default()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidArgument, "{}", error.message);
     }
 
@@ -6269,7 +6228,7 @@ mod link_tests {
         });
         let mut pictures = BTreeMap::new();
         pictures.insert("p1-pic".to_string(), picture);
-        let scene = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &pictures, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(vec![block]), &renderer(), LayoutOptions { inline_pictures: Some(&pictures), ..Default::default() }).unwrap();
         let margin = PageSetup::default().margin_left;
         let drawn: Vec<Rect> = scene.pages[0].primitives.iter().filter_map(|p| match p {
             Primitive::Image { node_id, bounds, .. } if node_id.as_str() == "p1-pic" => Some(*bounds),
@@ -6309,7 +6268,7 @@ mod link_tests {
         let blocks = vec![paragraph("p0"), picture_paragraph("p1", ParagraphFormat::default()), paragraph("p2")];
         let mut pictures = BTreeMap::new();
         pictures.insert("p1-pic".to_string(), inline_picture(height));
-        let scene = layout_document_with(&document(blocks), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &pictures, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(blocks), &renderer(), LayoutOptions { inline_pictures: Some(&pictures), ..Default::default() }).unwrap();
         let drawn = scene.pages[0].primitives.iter().find_map(|p| match p {
             Primitive::Image { node_id, bounds, .. } if node_id.as_str() == "p1-pic" => Some(*bounds),
             _ => None,
@@ -6334,7 +6293,7 @@ mod link_tests {
             let middle = if with_picture { picture_paragraph("p1", format.clone()) } else { FlowBlock::Paragraph(Paragraph { id: "p1".into(), runs: vec![TextRun::new("p1-b", "Before after")], style_ref: None, format: format.clone() }) };
             let mut pictures = BTreeMap::new();
             pictures.insert("p1-pic".to_string(), inline_picture(72 * EMU_PER_PT));
-            let scene = layout_document_with(&document(vec![middle, paragraph("p2")]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &pictures, &BTreeSet::new(), &BTreeMap::new()).unwrap();
+            let scene = layout_document(&document(vec![middle, paragraph("p2")]), &renderer(), LayoutOptions { inline_pictures: Some(&pictures), ..Default::default() }).unwrap();
             scene.pages[0].source_map.iter().find(|r| r.node_id.as_str() == "p2").unwrap().bounds.y
         };
         let plain_extra = next_top(false, Some(150)) - next_top(false, None);
@@ -6354,7 +6313,7 @@ mod link_tests {
         };
         // The lines of the paragraph over all pages: one text primitive per line.
         let lines = |right_indent: i64| -> usize {
-            let scene = layout_document(&document(vec![block(right_indent)]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap();
+            let scene = layout_document(&document(vec![block(right_indent)]), &renderer(), LayoutOptions::default()).unwrap();
             scene
                 .pages
                 .iter()
@@ -6381,7 +6340,7 @@ mod link_tests {
             if let Some(left) = left {
                 indents.insert("p1".to_string(), left);
             }
-            let scene = layout_document(&document(vec![block.clone()]), &renderer(), BTreeMap::new(), Folding::Off, &indents).unwrap();
+            let scene = layout_document(&document(vec![block.clone()]), &renderer(), LayoutOptions { left_indents: Some(&indents), ..Default::default() }).unwrap();
             scene.pages[0]
                 .primitives
                 .iter()
@@ -6411,8 +6370,8 @@ mod link_tests {
             format: ParagraphFormat::default(),
         });
         let anchors: BTreeSet<Id> = ["p1-anchor".to_string()].into_iter().collect();
-        let plain = layout_document_with(&document(vec![block.clone()]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
-        let anchored = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &anchors, &BTreeMap::new()).unwrap();
+        let plain = layout_document(&document(vec![block.clone()]), &renderer(), LayoutOptions::default()).unwrap();
+        let anchored = layout_document(&document(vec![block]), &renderer(), LayoutOptions { zero_advance: Some(&anchors), ..Default::default() }).unwrap();
         let text_x = |scene: &RenderScene, id: &str| scene.pages[0].primitives.iter().find_map(|p| match p {
             Primitive::Text { node_id, origin, .. } if node_id.as_str() == id => Some(origin.x),
             _ => None,
@@ -6442,7 +6401,7 @@ mod link_tests {
             style_ref: None,
             format: ParagraphFormat::default(),
         });
-        let scene = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        let scene = layout_document(&document(vec![block]), &renderer(), LayoutOptions::default()).unwrap();
         let text_of = |id: &str| {
             scene.pages[0].primitives.iter().find_map(|p| match p {
                 Primitive::Text { node_id, origin, style, .. } if node_id.as_str() == id => Some((origin.y, style.clone())),
@@ -6478,7 +6437,7 @@ mod link_tests {
             ]
         };
         let next_top = |with_sup: bool| {
-            let scene = layout_document_lines(&document(paragraphs(with_sup)), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default()).unwrap().0;
+            let scene = layout_document_lines(&document(paragraphs(with_sup)), &renderer(), LayoutOptions { model: LayoutModel::Word, ..Default::default() }).unwrap().0;
             scene.pages[0].primitives.iter().find_map(|p| match p {
                 Primitive::Text { node_id, origin, .. } if node_id.as_str() == "p2-a" => Some(origin.y),
                 _ => None,
@@ -6500,7 +6459,7 @@ mod link_tests {
         indents.insert("p1".to_string(), 20 * EMU_PER_MM);
         let mut markers = BTreeMap::new();
         markers.insert("p1".to_string(), ListMarker { text: "1.".into(), style: Style::default(), line_font: None });
-        let scene = layout_document_with(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &markers).unwrap();
+        let scene = layout_document(&document(vec![block]), &renderer(), LayoutOptions { left_indents: Some(&indents), list_markers: Some(&markers), ..Default::default() }).unwrap();
         let margin = PageSetup::default().margin_left;
         let marker_x = scene.pages[0].primitives.iter().find_map(|p| match p {
             Primitive::Text { node_id, origin, .. } if node_id.as_str() == "p1#marker" => Some(origin.x),
@@ -6513,12 +6472,12 @@ mod link_tests {
         }).collect();
         assert!(starts.len() >= 2, "the item wraps: {starts:?}");
         assert!(starts.iter().all(|x| *x == margin + 20 * EMU_PER_MM), "the first and the following lines start at the left indent: {starts:?}");
-        let without = layout_document_with(&document(vec![FlowBlock::Paragraph(Paragraph {
+        let without = layout_document(&document(vec![FlowBlock::Paragraph(Paragraph {
             id: "p1".into(),
             runs: vec![TextRun::new("p1-a", "Plain")],
             style_ref: None,
             format: ParagraphFormat::default(),
-        })]), &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new()).unwrap();
+        })]), &renderer(), LayoutOptions::default()).unwrap();
         assert!(without.pages[0].primitives.iter().all(|p| !matches!(p, Primitive::Text { node_id, .. } if node_id.as_str().ends_with("#marker"))), "no marker without one");
     }
 
@@ -6537,7 +6496,7 @@ mod link_tests {
                 format: ParagraphFormat::default(),
             });
             let markers = BTreeMap::from([("p1".to_string(), ListMarker { text: "1.".into(), style: raised, line_font: None })]);
-            let scene = layout_document_with(&document(vec![block]), &renderer, BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &markers).unwrap();
+            let scene = layout_document(&document(vec![block]), &renderer, LayoutOptions { list_markers: Some(&markers), ..Default::default() }).unwrap();
             let texts = |id: &str| scene.pages[0].primitives.iter().find_map(|p| match p {
                 Primitive::Text { node_id, origin, style, .. } if node_id.as_str() == id => Some((origin.y, style.font_size, style.baseline)),
                 _ => None,
@@ -6567,7 +6526,7 @@ mod link_tests {
         let markers = BTreeMap::from([("p1".to_string(), ListMarker { text: "1.".into(), style, line_font: None })]);
         let layouts = BTreeMap::from([("p1".to_string(), layout)]);
         let no_marks = BTreeMap::new();
-        let scene = layout_document_tabbed(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &markers, &layouts, false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &no_marks, &HiddenText::default(), tab_stop, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).unwrap().0;
+        let scene = layout_document_lines(&document(vec![block]), &renderer(), LayoutOptions { left_indents: Some(&indents), list_markers: Some(&markers), list_layouts: Some(&layouts), model: LayoutModel::Word, mark_styles: Some(&no_marks), default_tab_stop: Some(tab_stop), ..Default::default() }).unwrap().0;
         let margin = PageSetup::default().margin_left;
         let xs = |id: &str| -> Vec<i64> {
             scene.pages[0].primitives.iter().filter_map(|p| match p {
@@ -6653,7 +6612,7 @@ mod link_tests {
                 format: ParagraphFormat { left_indent: -72 * pt, ..ParagraphFormat::default() },
             });
             let indents = BTreeMap::from([("p1".to_string(), -72 * pt)]);
-            let scene = layout_document_tabbed(&document(vec![block]), &renderer(), BTreeMap::new(), Folding::Off, &indents, &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Word, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &HangulLayout::default(), &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default(), interval, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), false, false, &Frames::default(), &wrap::EdgeFrames::default()).unwrap().0;
+            let scene = layout_document_lines(&document(vec![block]), &renderer(), LayoutOptions { left_indents: Some(&indents), model: LayoutModel::Word, default_tab_stop: Some(interval), ..Default::default() }).unwrap().0;
             let margin = PageSetup::default().margin_left;
             let x_of = |id: &str| scene.pages[0].primitives.iter().find_map(|p| match p {
                 Primitive::Text { node_id, origin, .. } if node_id.as_str() == id => Some(origin.x - margin),
@@ -6687,7 +6646,7 @@ mod section_tests {
     }
 
     fn lay_out(sections: Vec<Section>) -> RenderScene {
-        layout_document(&FlowDocument { sections, styles: Default::default() }, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new()).unwrap()
+        layout_document(&FlowDocument { sections, styles: Default::default() }, &renderer(), LayoutOptions::default()).unwrap()
     }
 
     /// A paragraph whose one run is a note reference: the run's id is the id of its note.
@@ -6704,7 +6663,7 @@ mod section_tests {
         // A note of 100 lines, more than the page holds beside its reference.
         let note: Vec<LaidLine> = (0..100).map(|index| LaidLine { top: index * LINE, box_top: index * LINE, box_bottom: (index + 1) * LINE, primitives: Vec::new(), clips: Vec::new() }).collect();
         let note_lines: BTreeMap<Id, Vec<LaidLine>> = [("ref-1".into(), note)].into_iter().collect();
-        let (scene, slices) = layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &note_lines, SEPARATOR, CONTINUATION, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default()).unwrap();
+        let (scene, slices) = layout_document_lines(&document, &renderer(), LayoutOptions { note_lines: Some(&note_lines), note_separator: SEPARATOR, note_continuation: CONTINUATION, ..Default::default() }).unwrap();
         let on_page = |page: usize, id: &str| scene.pages[page].source_map.iter().any(|r| r.node_id.as_str() == id);
         assert!(on_page(0, "ref") && !on_page(1, "ref"), "the reference stays on the first page");
         // The first page takes the first lines of the note, and the next page the rest, from the line the first page ends on.
@@ -6793,7 +6752,7 @@ mod section_tests {
     /// [`lay_out_with_notes`] in the layout `model`.
     fn lay_out_notes_in(sections: Vec<Section>, notes: &BTreeMap<Id, Vec<LaidLine>>, separator: i64, model: LayoutModel) -> RenderScene {
         let document = FlowDocument { sections, styles: Default::default() };
-        layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, model, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), notes, separator, 0, &BTreeSet::new(), &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default()).unwrap().0
+        layout_document_lines(&document, &renderer(), LayoutOptions { model, note_lines: Some(notes), note_separator: separator, ..Default::default() }).unwrap().0
     }
 
     #[test]
@@ -6956,7 +6915,7 @@ mod section_tests {
     fn lay_out_with_floats(blocks: Vec<FlowBlock>, floats: &[FloatWrap]) -> RenderScene {
         let anchors: BTreeSet<Id> = floats.iter().map(|f| f.run.clone()).collect();
         let document = FlowDocument { sections: vec![section("s1", SectionBreak::NextPage, Columns::default(), blocks)], styles: Default::default() };
-        layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &anchors, &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, &BTreeSet::new(), &BTreeSet::new(), floats, &BTreeMap::new(), &HiddenText::default()).unwrap().0
+        layout_document_lines(&document, &renderer(), LayoutOptions { zero_advance: Some(&anchors), floats: Some(floats), ..Default::default() }).unwrap().0
     }
 
     #[test]
@@ -7131,7 +7090,7 @@ mod widow_tests {
     fn lay_out_noted(blocks: Vec<FlowBlock>, columns: Columns, notes: &BTreeMap<Id, Vec<LaidLine>>, widow: &BTreeSet<Id>) -> (RenderScene, Vec<Vec<NoteSlice>>) {
         let setup = PageSetup { size: Size { width: 210 * EMU_PER_MM, height: 225 * EMU_PER_PT }, margin_top: 72 * EMU_PER_PT, margin_bottom: 72 * EMU_PER_PT, columns, ..Default::default() };
         let document = FlowDocument { sections: vec![Section { id: "s1".into(), setup, blocks }], styles: Default::default() };
-        layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &BTreeSet::new(), &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), notes, 0, 0, widow, &BTreeSet::new(), &[], &BTreeMap::new(), &HiddenText::default()).unwrap()
+        layout_document_lines(&document, &renderer(), LayoutOptions { note_lines: Some(notes), widow_control: Some(widow), ..Default::default() }).unwrap()
     }
 
     /// The pages of paragraph `target` that hold lines, with the number of lines on each. A line is one distinct position of its regions.
@@ -7224,7 +7183,7 @@ mod widow_tests {
     /// The paragraph `filler` of two lines, with the placeholder run `anchor` (zero advance) at its end.
     fn filler_with_anchor(anchor: &str) -> FlowBlock {
         let placeholder = TextRun { protected: true, ..TextRun::new(anchor, "\u{FFFC}") };
-        let text = vec!["가"; 2].join("\u{000B}");
+        let text = ["가"; 2].join("\u{000B}");
         FlowBlock::Paragraph(Paragraph { id: "filler".into(), runs: vec![TextRun::new("filler-r", text), placeholder], style_ref: None, format: ParagraphFormat { line_spacing: PITCH, ..Default::default() } })
     }
 
@@ -7233,7 +7192,7 @@ mod widow_tests {
         let setup = PageSetup { size: Size { width: 210 * EMU_PER_MM, height: 225 * EMU_PER_PT }, margin_top: 72 * EMU_PER_PT, margin_bottom: 72 * EMU_PER_PT, ..Default::default() };
         let document = FlowDocument { sections: vec![Section { id: "s1".into(), setup, blocks }], styles: Default::default() };
         let anchors: BTreeSet<Id> = floats.iter().map(|f| f.run.clone()).collect();
-        layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &anchors, &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), notes, 0, 0, widow, &BTreeSet::new(), floats, &BTreeMap::new(), &HiddenText::default()).unwrap()
+        layout_document_lines(&document, &renderer(), LayoutOptions { zero_advance: Some(&anchors), note_lines: Some(notes), widow_control: Some(widow), floats: Some(floats), ..Default::default() }).unwrap()
     }
 
     #[test]
@@ -7282,7 +7241,7 @@ mod keep_tests {
         let setup = PageSetup { size: Size { width: 210 * EMU_PER_MM, height: 225 * EMU_PER_PT }, margin_top: 72 * EMU_PER_PT, margin_bottom: 72 * EMU_PER_PT, columns, ..Default::default() };
         let document = FlowDocument { sections: vec![Section { id: "s1".into(), setup, blocks }], styles: Default::default() };
         let anchors: BTreeSet<Id> = floats.iter().map(|f| f.run.clone()).collect();
-        layout_document_lines(&document, &renderer(), BTreeMap::new(), Folding::Off, &BTreeMap::new(), &BTreeMap::new(), &anchors, &BTreeMap::new(), &BTreeMap::new(), false, LayoutModel::Legacy, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), 0, 0, widow, keep, floats, &BTreeMap::new(), &HiddenText::default()).unwrap().0
+        layout_document_lines(&document, &renderer(), LayoutOptions { zero_advance: Some(&anchors), widow_control: Some(widow), keep_next: Some(keep), floats: Some(floats), ..Default::default() }).unwrap().0
     }
 
     /// The page, top and left (in pt) of the first line of paragraph `target`.

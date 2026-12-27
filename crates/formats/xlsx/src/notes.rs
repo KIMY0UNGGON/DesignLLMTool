@@ -198,6 +198,42 @@ pub(super) fn set(pkg: &mut Package, sheet_part: &str, cell: &str, author: &str,
     Ok(())
 }
 
+pub(super) fn delete(pkg: &mut Package, sheet_part: &str, cell: &str) -> DltResult<()> {
+    check_protection(pkg, sheet_part)?;
+    let (row, col) = sheet::coordinate(cell)?;
+    check_thread(pkg, sheet_part, cell)?;
+    let part = target(pkg, sheet_part, COMMENTS)?.ok_or_else(|| invalid("note does not exist"))?;
+    let bytes = pkg.part(&part)?.to_vec();
+    let doc = parse(&bytes)?;
+    let matching = doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "comment" && n.attribute("ref").is_some_and(|r| r.eq_ignore_ascii_case(cell))).collect::<Vec<_>>();
+    if matching.len() > 1 { return Err(invalid("multiple notes occupy this cell")); }
+    let note = matching.first().copied().ok_or_else(|| invalid("note does not exist"))?;
+    let index = note.attribute("authorId").and_then(|v| v.parse::<usize>().ok());
+    if index.and_then(|i| child(doc.root_element(), "authors")?.children().filter(|n| n.is_element() && n.tag_name().name() == "author").nth(i))
+        .and_then(|n| n.text()).is_some_and(|name| name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("tc="))) {
+        return Err(invalid("threaded comment fallback cannot be deleted as a note"));
+    }
+    pkg.set_part(&part, xml::apply_checked(&bytes, vec![xml::remove_element(&note.range())])?)?;
+    if let Some(vml) = vml_target(pkg, sheet_part)? {
+        let bytes = pkg.part(&vml)?.to_vec();
+        let doc = parse(&bytes)?;
+        let edits = doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "shape" && note_shape(*n, row, col)).map(|n| xml::remove_element(&n.range())).collect();
+        pkg.set_part(&vml, xml::apply_checked(&bytes, edits)?)?;
+    }
+    Ok(())
+}
+
+pub(super) fn clear_range(pkg: &mut Package, sheet_part: &str, bounds: ((i32, i32), (i32, i32))) -> DltResult<()> {
+    let notes = view(pkg, sheet_part)?;
+    for cell in notes.keys() {
+        let (row, col) = sheet::coordinate(cell)?;
+        if (bounds.0.0..=bounds.1.0).contains(&row) && (bounds.0.1..=bounds.1.1).contains(&col) {
+            delete(pkg, sheet_part, cell)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -416,40 +452,4 @@ mod tests {
         std::fs::create_dir_all(out).unwrap();
         std::fs::write(out.join("notes_generated.xlsx"), pkg.encode().unwrap()).unwrap();
     }
-}
-
-pub(super) fn delete(pkg: &mut Package, sheet_part: &str, cell: &str) -> DltResult<()> {
-    check_protection(pkg, sheet_part)?;
-    let (row, col) = sheet::coordinate(cell)?;
-    check_thread(pkg, sheet_part, cell)?;
-    let part = target(pkg, sheet_part, COMMENTS)?.ok_or_else(|| invalid("note does not exist"))?;
-    let bytes = pkg.part(&part)?.to_vec();
-    let doc = parse(&bytes)?;
-    let matching = doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "comment" && n.attribute("ref").is_some_and(|r| r.eq_ignore_ascii_case(cell))).collect::<Vec<_>>();
-    if matching.len() > 1 { return Err(invalid("multiple notes occupy this cell")); }
-    let note = matching.first().copied().ok_or_else(|| invalid("note does not exist"))?;
-    let index = note.attribute("authorId").and_then(|v| v.parse::<usize>().ok());
-    if index.and_then(|i| child(doc.root_element(), "authors")?.children().filter(|n| n.is_element() && n.tag_name().name() == "author").nth(i))
-        .and_then(|n| n.text()).is_some_and(|name| name.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case("tc="))) {
-        return Err(invalid("threaded comment fallback cannot be deleted as a note"));
-    }
-    pkg.set_part(&part, xml::apply_checked(&bytes, vec![xml::remove_element(&note.range())])?)?;
-    if let Some(vml) = vml_target(pkg, sheet_part)? {
-        let bytes = pkg.part(&vml)?.to_vec();
-        let doc = parse(&bytes)?;
-        let edits = doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "shape" && note_shape(*n, row, col)).map(|n| xml::remove_element(&n.range())).collect();
-        pkg.set_part(&vml, xml::apply_checked(&bytes, edits)?)?;
-    }
-    Ok(())
-}
-
-pub(super) fn clear_range(pkg: &mut Package, sheet_part: &str, bounds: ((i32, i32), (i32, i32))) -> DltResult<()> {
-    let notes = view(pkg, sheet_part)?;
-    for cell in notes.keys() {
-        let (row, col) = sheet::coordinate(cell)?;
-        if (bounds.0.0..=bounds.1.0).contains(&row) && (bounds.0.1..=bounds.1.1).contains(&col) {
-            delete(pkg, sheet_part, cell)?;
-        }
-    }
-    Ok(())
 }

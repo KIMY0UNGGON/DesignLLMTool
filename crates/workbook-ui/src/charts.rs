@@ -226,7 +226,8 @@ pub fn draw_chart_sheet(ui: &mut Ui, ws: &Worksheet, grid: &mut GridState, revis
     let Some(texture) = picture.texture.clone() else { return false };
     let natural = egui::vec2((size_emu.0 as f32 / EMU_PER_POINT).max(1.0), (size_emu.1 as f32 / EMU_PER_POINT).max(1.0));
     let area = ui.available_rect_before_wrap();
-    let scale = (area.width() / natural.x).min(area.height() / natural.y).min(1.0).max(0.0);
+    let fit = (area.width() / natural.x).min(area.height() / natural.y);
+    let scale = if fit.is_nan() { 1.0 } else { fit.clamp(0.0, 1.0) };
     let rect = Rect::from_center_size(area.center(), natural * scale);
     let response = ui.allocate_rect(area, Sense::click());
     ui.painter().image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
@@ -293,7 +294,7 @@ pub fn draw_charts(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut G
             let press = response.interact_pointer_pos().unwrap_or(rect.center());
             let mode = if selected && handle_of(rect).contains(press) { Mode::Resize } else { Mode::Move };
             grid.charts.selected = Some(key);
-            grid.charts.drag = Some(Drag { sheet, drawing: index, mode, press, base, from: drawing.from.clone() });
+            grid.charts.drag = Some(Drag { sheet, drawing: index, mode, press, base, from: drawing.from });
         }
         if response.drag_stopped() {
             if let Some(drag) = grid.charts.drag.take().filter(|d| d.sheet == sheet && d.drawing == index) {

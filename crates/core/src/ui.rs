@@ -464,7 +464,7 @@ impl Workspace {
         if stored != asset { return Err(invalid(format!("screenshot asset {} metadata differs from the stored asset", asset.sha256))); }
         if stored.mime != "image/png" { return Err(invalid(format!("a screenshot is image/png, not {}", stored.mime))); }
         for key in ["width_px", "height_px"] {
-            if !result.get(key).and_then(Value::as_u64).is_some_and(|v| v > 0) { return Err(shape()); }
+            if result.get(key).and_then(Value::as_u64).is_none_or(|v| v == 0) { return Err(shape()); }
         }
         Ok(())
     }

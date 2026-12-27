@@ -41,8 +41,8 @@ fn date_system_1904_and_1900_survive_calculation_and_save() {
             }
             let edited = sheet::set_cell(&pkg, &parts[0], "F1", 1, 6, "17").unwrap();
             pkg.set_part(&parts[0], edited).unwrap();
-            let (model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
-            sheet::refresh_calculation(&mut pkg, &parts, &model).unwrap();
+            let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+            sheet::refresh_calculation(&mut pkg, &parts, &model, &state.surrogates).unwrap();
             let saved = pkg.encode().unwrap();
             let reopened = Package::open(&saved).unwrap();
             let doc = sheet::document(reopened.part(&parts[0]).unwrap()).unwrap();

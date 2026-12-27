@@ -49,7 +49,7 @@ pub(crate) fn add_trailers(file: Vec<u8>) -> io::Result<Vec<u8>> {
     let mut header = Vec::new();
     cfb.open_stream("/FileHeader")?.take(1024).read_to_end(&mut header)?;
     // FileHeader flags (4 bytes at offset 36, little-endian): bit 0 is set for compressed sections.
-    if !header.get(36).is_some_and(|flags| flags & 1 != 0) {
+    if header.get(36).is_none_or(|flags| flags & 1 == 0) {
         return Ok(cfb.into_inner().into_inner());
     }
     // On Windows the path of a stream inside a storage is built with a backslash (`/BodyText\Section0`); the names are

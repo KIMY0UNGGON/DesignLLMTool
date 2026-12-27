@@ -64,8 +64,8 @@ fn assert_same_source(original: &Evidence, stored: &Evidence) {
     assert_eq!(original.physical_page_index, stored.physical_page_index);
     assert_eq!(original.text, stored.text);
     assert_eq!(
-        serde_json::to_value(&original.region).expect("region"),
-        serde_json::to_value(&stored.region).expect("region")
+        serde_json::to_value(original.region).expect("region"),
+        serde_json::to_value(stored.region).expect("region")
     );
     assert_eq!(
         serde_json::to_value(&original.pdf_geometry).expect("geometry"),

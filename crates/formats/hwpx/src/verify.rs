@@ -1091,11 +1091,11 @@ pub fn verify(
         }
     }
     let mut orig_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for ((part, anchor), _) in &orig_regions {
+    for (part, anchor) in orig_regions.keys() {
         *orig_counts.entry((part.clone(), base_anchor(anchor).to_string())).or_default() += 1;
     }
     let mut out_counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for ((part, anchor), _) in &out_regions {
+    for (part, anchor) in out_regions.keys() {
         let base = base_anchor(anchor).to_string();
         if orig_counts.contains_key(&(part.clone(), base.clone())) {
             *out_counts.entry((part.clone(), base)).or_default() += 1;

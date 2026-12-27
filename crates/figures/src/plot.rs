@@ -308,7 +308,7 @@ pub fn build(doc: &FigureDocument, panel: &FigurePanel, spec: &PlotSpec) -> Plot
     };
 
     // The numeric x axis has its own scale, range, unit and step. A category x axis takes none of these.
-    let mut x_spec: Option<(Scale, Option<(Exact, Exact)>, Option<Exact>, String)> = None;
+    let mut x_spec = None;
     if x_numeric {
         let Some(xs) = Scale::parse(&spec.x_axis.scale) else {
             d.push(diag::blocking(code::AXIS_SCALE_INVALID, Some(pid), format!("x scale \"{}\" is not linear or log10", spec.x_axis.scale)));
@@ -600,16 +600,16 @@ pub fn build(doc: &FigureDocument, panel: &FigurePanel, spec: &PlotSpec) -> Plot
 
     // Duplicate categories are kept, reported, and never averaged.
     if !x_numeric {
-        let mut seen: Vec<(String, usize)> = Vec::new();
+        let mut counts = std::collections::HashMap::new();
         for r in &rows {
             if let XVal::Category(c) = &r.x {
-                match seen.iter_mut().find(|(k, _)| k == c) {
-                    Some(entry) => entry.1 += 1,
-                    None => seen.push((c.clone(), 1)),
-                }
+                *counts.entry(c).or_insert(0usize) += 1;
             }
         }
-        for (c, n) in seen.iter().filter(|(_, n)| *n > 1) {
+        // Report each repeated category once, in source order.
+        for r in &rows {
+            let XVal::Category(c) = &r.x else { continue };
+            let Some(n) = counts.remove(c).filter(|&n| n > 1) else { continue };
             d.push(diag::blocking(
                 code::DUPLICATE_SERIES_ROW,
                 Some(pid),
@@ -715,5 +715,48 @@ fn bound_value(cell: &DataCell, which: &str, node: &str, d: &mut Vec<Diagnostic>
             d.push(diag::blocking(code::DATA_MALFORMED, Some(node), format!("{which} bound \"{}\" is malformed", cell.original)));
             None
         }
+    }
+}
+
+#[test]
+fn scale_audit_category_counts_keep_first_seen_order() {
+    use crate::ColumnDecl;
+    use designllm_contracts::PanelBody;
+    use serde_json::json;
+    use std::fmt::Write;
+
+    let mut csv = String::from("x,y\nz,1\na,2\n");
+    for i in 0..10_000 {
+        writeln!(csv, "row{i},1").unwrap();
+    }
+    csv.push_str("a,3\nz,1\na,1\n");
+    let columns = [
+        ColumnDecl { name: "x".into(), data_type: "category".into(), unit: None },
+        ColumnDecl { name: "y".into(), data_type: "numeric".into(), unit: Some("m".into()) },
+    ];
+    let ds = crate::import_dataset("d", "example", csv.as_bytes(), &columns).unwrap();
+    let mut doc: FigureDocument = serde_json::from_value(json!({
+        "size": {"width": 3_060_000, "height": 2_340_000},
+        "panels": [{
+            "id": "p", "bounds": {"x": 0, "y": 0, "width": 3_060_000, "height": 2_340_000}, "label": "a",
+            "body": {"type": "plot", "value": {
+                "kind": "bar", "dataset_ref": {"dataset_id": "d", "version_hash": ds.version_hash},
+                "x_column": "x", "y_columns": ["y"], "error": null,
+                "x_axis": {"label": "x", "unit": null, "scale": "linear", "minimum": null, "maximum": null},
+                "y_axis": {"label": "y", "unit": "m", "scale": "linear", "minimum": null, "maximum": null}
+            }},
+            "style": {"fill": "#1F4E79"}
+        }],
+        "caption": "", "datasets": [], "evidence": []
+    })).unwrap();
+    doc.datasets.push(ds);
+    let panel = &doc.panels[0];
+    let PanelBody::Plot(spec) = &panel.body else { unreachable!() };
+    let result = build(&doc, panel, spec);
+    assert!(result.data.is_none());
+    assert_eq!(result.diagnostics.len(), 2, "{:?}", result.diagnostics);
+    for (diag, expected) in result.diagnostics.iter().zip(["\"z\" appears 2 times", "\"a\" appears 3 times"]) {
+        assert_eq!(diag.code, code::DUPLICATE_SERIES_ROW);
+        assert!(diag.blocking && diag.message.contains(expected));
     }
 }

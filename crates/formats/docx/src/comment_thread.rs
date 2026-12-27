@@ -252,7 +252,7 @@ pub(crate) fn set_done(bytes: &[u8], comment_id: &str, done: bool) -> DltResult<
 /// start of the comments `thread` and ends after their last reference, as Word writes a reply.
 fn reply_marks(tree: &Tree<'_>, thread: &BTreeSet<String>, id: i64, reference: &str) -> DltResult<Vec<bx::Splice>> {
     let of_thread = |node: &Node<'_, '_>| w_attr(*node, "id").is_some_and(|id| thread.contains(id));
-    let last = |name: &str| tree.root().descendants().filter(|n| is_w(*n, name)).filter(of_thread).last();
+    let last = |name: &str| tree.root().descendants().filter(|n| is_w(*n, name)).rfind(of_thread);
     let Some(mark) = last("commentReference") else { return Ok(Vec::new()) };
     // A reference stands in a run; the reply's marks go after the run.
     let after = mark.parent().filter(|p| is_w(*p, "r")).ok_or_else(|| DltError::unsupported("a comment reference outside a run"))?;

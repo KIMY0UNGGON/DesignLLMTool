@@ -279,8 +279,8 @@ impl<'a> LineContext<'a> {
         Ok(line)
     }
 
-    fn settle(&self, blocks: &mut [FlowBlock], mut preceding: NativeLine, top_level: bool, original: &HashSet<String>,
-              explicit: &HashSet<&str>, lines: &mut NativeLines, diagnostics: &mut Vec<Diagnostic>) -> DltResult<()> {
+    fn settle(&self, blocks: &mut [FlowBlock], mut preceding: NativeLine, top_level: bool,
+              (original, explicit): (&HashSet<String>, &HashSet<&str>), lines: &mut NativeLines, diagnostics: &mut Vec<Diagnostic>) -> DltResult<()> {
         let mut carrier = false;
         for block in blocks {
             let id = block_id(block);
@@ -293,7 +293,7 @@ impl<'a> LineContext<'a> {
             }
             if let FlowBlock::Table(t) = block {
                 for cell in t.rows.iter_mut().flatten() {
-                    self.settle(&mut cell.blocks, preceding.clone(), false, original, explicit, lines, diagnostics)?;
+                    self.settle(&mut cell.blocks, preceding.clone(), false, (original, explicit), lines, diagnostics)?;
                 }
             }
             let id = block_id(block);
@@ -328,7 +328,7 @@ fn settle_line_spacing(doc: &mut FlowDocument, original: &HashSet<String>, conte
     }).collect();
     let default = context.header.default_para().ok_or_else(|| diag::malformed("header has no paragraph shape"))?;
     for section in &mut doc.sections {
-        context.settle(&mut section.blocks, default.line.clone(), true, original, &explicit, lines, diagnostics)?;
+        context.settle(&mut section.blocks, default.line.clone(), true, (original, &explicit), lines, diagnostics)?;
     }
     Ok(())
 }
@@ -445,9 +445,7 @@ fn check_grid(table: &Table) -> DltResult<()> {
                 while occupied.len() <= rr {
                     occupied.push(vec![false; cols]);
                 }
-                for cc in c..c + cs {
-                    occupied[rr][cc] = true;
-                }
+                occupied[rr][c..c + cs].fill(true);
             }
             starts[c] = true;
             c += cs;
@@ -984,11 +982,11 @@ fn apply_style(doc: &mut FlowDocument, id: &str, style: &str, inputs: &ChangeInp
     let styles = doc.styles.clone();
     let p = designllm_flow::tree::find_paragraph_mut(doc, id).ok_or_else(|| DltError::new(ErrorCode::NotFound, format!("paragraph {id} not found")))?;
     // Both shapes are there (`has_shapes`).
-    let shapes = |r: crate::header::Restyle<'_>| Some((header.para_pr(r.from.para_pr)?.clone(), header.para_pr(r.to.para_pr)?.clone(), r.from.id == r.to.id));
+    let shapes = |r: crate::header::Restyle<'_>| Some((header.para_pr(r.from.para_pr)?, header.para_pr(r.to.para_pr)?, r.from.id == r.to.id));
     let change = header.restyle(p.style_ref.as_deref(), Some(&to.name), true).and_then(shapes);
     restyle_paragraph(p, &styles, header, shape, to, lines)?;
-    if let Some((from, to, again)) = change {
-        crate::lists::restyle_head(header, source, p, &head, &from, &to, again, lines);
+    if let Some(change) = change {
+        crate::lists::restyle_head(header, source, p, &head, change, lines);
     }
     Ok(())
 }

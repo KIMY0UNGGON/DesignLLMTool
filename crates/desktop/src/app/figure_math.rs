@@ -18,7 +18,7 @@ fn grouped(count: usize) -> String {
     let digits = count.to_string();
     let mut text = String::with_capacity(digits.len() + digits.len() / 3);
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             text.push(',');
         }
         text.push(digit);
@@ -162,7 +162,7 @@ impl DesktopApp {
                 self.invoke_ui("text.set", json!({ "node_id": node_id, "text": draft.text.clone() }));
             }
             if let Some(message) = &refusal {
-                ui.label(RichText::new(crate::i18n::tr(&message)).color(theme::RED));
+                ui.label(RichText::new(crate::i18n::tr(message)).color(theme::RED));
             }
         });
         ui.data_mut(|data| data.insert_temp(key, draft));
@@ -187,7 +187,7 @@ impl DesktopApp {
                 }
             }
             if let Some(message) = &refusal {
-                ui.label(RichText::new(crate::i18n::tr(&message)).color(theme::RED));
+                ui.label(RichText::new(crate::i18n::tr(message)).color(theme::RED));
             }
         });
         ui.data_mut(|data| data.insert_temp(key, draft));

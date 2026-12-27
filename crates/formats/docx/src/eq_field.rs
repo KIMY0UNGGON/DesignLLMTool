@@ -24,7 +24,7 @@ const RULE: f64 = 0.72;
 /// One part of a field's box, relative to its origin (left end of its baseline; y grows down), in points.
 #[derive(Debug, Clone)]
 enum Item {
-    Text { x: f64, y: f64, text: String, style: Style, shaped: ShapedText },
+    Text { x: f64, y: f64, text: String, layout: Box<(Style, ShapedText)> },
     /// A stroked polyline.
     Line { points: Vec<(f64, f64)> },
 }
@@ -42,7 +42,7 @@ impl Bx {
     fn place(&mut self, other: Bx, dx: f64, up: f64) {
         for item in other.items {
             self.items.push(match item {
-                Item::Text { x, y, text, style, shaped } => Item::Text { x: x + dx, y: y - up, text, style, shaped },
+                Item::Text { x, y, text, layout } => Item::Text { x: x + dx, y: y - up, text, layout },
                 Item::Line { points } => Item::Line { points: points.into_iter().map(|(x, y)| (x + dx, y - up)).collect() },
             });
         }
@@ -205,7 +205,7 @@ impl Parser<'_> {
             }
             "s" => {
                 // `\s(x)` alone raises x 3 pt (s); `\upN` raises, `\doN` lowers N pt.
-                let up = opt("up").map(|v| v).or(opt("do").map(|v| -v)).unwrap_or(3.0);
+                let up = opt("up").or(opt("do").map(|v| -v)).unwrap_or(3.0);
                 Eq::Script { up, args }
             }
             "d" => Eq::Move(opt("fo").unwrap_or(0.0) - opt("ba").unwrap_or(0.0)),
@@ -269,7 +269,7 @@ impl Ctx<'_> {
     fn text(&self, text: &str) -> Bx {
         let Some((shaped, style)) = self.shaped(text, 1.0) else { return Bx::default() };
         let w = shaped.size.width as f64 / PT;
-        Bx { w, a: self.la, d: self.ld, items: vec![Item::Text { x: 0.0, y: 0.0, text: text.to_string(), style, shaped }] }
+        Bx { w, a: self.la, d: self.ld, items: vec![Item::Text { x: 0.0, y: 0.0, text: text.to_string(), layout: Box::new((style, shaped)) }] }
     }
 
     /// A text part in instruction run style `k`: Word draws each character of the field in its own instruction run's format (size,
@@ -296,14 +296,14 @@ impl Ctx<'_> {
             ((shaped.ascent + shaped.line_gap) as f64 / PT + raise, shaped.descent as f64 / PT - raise)
         };
         let w = shaped.size.width as f64 / PT;
-        Bx { w, a: la.max(a), d: ld.max(d), items: vec![Item::Text { x: 0.0, y: -raise, text: text.to_string(), style, shaped }] }
+        Bx { w, a: la.max(a), d: ld.max(d), items: vec![Item::Text { x: 0.0, y: -raise, text: text.to_string(), layout: Box::new((style, shaped)) }] }
     }
 
     /// A glyph at `scale` times the run's size with the glyph's own ascent and descent, its baseline `down` below the origin.
     fn glyph(&self, text: &str, scale: f64, down: f64) -> Bx {
         let Some((shaped, style)) = self.shaped(text, scale) else { return Bx::default() };
         let (w, a, d) = (shaped.size.width as f64 / PT, shaped.ascent as f64 / PT, shaped.descent as f64 / PT);
-        Bx { w, a: a - down, d: d + down, items: vec![Item::Text { x: 0.0, y: down, text: text.to_string(), style, shaped }] }
+        Bx { w, a: a - down, d: d + down, items: vec![Item::Text { x: 0.0, y: down, text: text.to_string(), layout: Box::new((style, shaped)) }] }
     }
 
     fn row(&self, parts: &[Eq]) -> Bx {
@@ -379,7 +379,8 @@ impl Ctx<'_> {
                 if let Some(index) = index {
                     // Measured once (r_idx, 12 pt): the index at 1.02, 8.16 up; the sign 2.82 right; room 4.33 over the index.
                     let i = self.row(index);
-                    sign_x = 2.82 * f * (i.w / (6.67 * f)).max(0.0).min(3.0);
+                    let ratio = i.w / (6.67 * f);
+                    sign_x = 2.82 * f * if ratio.is_nan() { 0.0 } else { ratio.clamp(0.0, 3.0) };
                     let top = i.a + 8.16 * f;
                     out.place(i, 1.02 * f, 8.16 * f);
                     out.a = out.a.max(top + 4.33 * f);
@@ -581,11 +582,13 @@ pub(crate) fn fields(artifact: &Artifact, context: &EngineContext<'_>) -> DltRes
     Ok(out)
 }
 
+type InstructionRuns<'a, 'i> = Vec<(String, Option<Node<'a, 'i>>)>;
+
 /// The EQ fields among a paragraph's children that store no result: the index of the begin run and the instruction's pieces, each
 /// with its run's `w:rPr`.
-fn eq_fields<'a, 'i>(kids: &[Node<'a, 'i>]) -> Vec<(usize, Vec<(String, Option<Node<'a, 'i>>)>)> {
+fn eq_fields<'a, 'i>(kids: &[Node<'a, 'i>]) -> Vec<(usize, InstructionRuns<'a, 'i>)> {
     let mut out = Vec::new();
-    let mut open: Option<(usize, Vec<(String, Option<Node<'a, 'i>>)>, bool)> = None;
+    let mut open: Option<(usize, InstructionRuns<'a, 'i>, bool)> = None;
     for (index, kid) in kids.iter().enumerate() {
         if !is_w(*kid, "r") {
             continue;
@@ -696,7 +699,8 @@ fn primitives(field: &Field, node_id: &str, origin: Point) -> Vec<Primitive> {
     let mut out = Vec::new();
     for item in &field.items {
         match item {
-            Item::Text { x, y, text, style, shaped } => {
+            Item::Text { x, y, text, layout } => {
+                let (style, shaped) = layout.as_ref();
                 let p = at(*x, *y);
                 let bounds = Rect { x: p.x, y: p.y - shaped.ascent, width: shaped.size.width.max(1), height: (shaped.ascent + shaped.descent).max(1) };
                 out.push(Primitive::Text { node_id: node_id.to_string(), bounds, origin: p, text: text.clone(), style: style.clone(), shaped: shaped.clone() });
@@ -805,7 +809,8 @@ mod tests {
         use designllm_contracts::{Primitive, EMU_PER_PT};
         const SUP: &str = r#"<w:vertAlign w:val="superscript"/>"#;
         const BIG: &str = r#"<w:sz w:val="40"/>"#;
-        let cases: [(&str, &[(&str, &str)], &str, f64, f64, f64); 5] = [
+        type InstructionCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, f64, f64, f64);
+        let cases: [InstructionCase<'_>; 5] = [
             ("c03_sup", &[("", r"eq x = -b + \f(\r(b"), (SUP, "2 "), ("", r"- 4ac),2a)")], "", 172.85, 24.00, 20.64),
             ("sup", &[("", "eq b"), (SUP, "2")], "", 91.22, 13.80, 13.80),
             ("own_big", &[(BIG, "eq x")], "", 90.02, 21.36, 15.48),

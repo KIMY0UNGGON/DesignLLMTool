@@ -210,7 +210,7 @@ fn a_warning_or_information_alert_keeps_a_grid_entry_until_it_is_confirmed() {
     .artifact;
     let typed = |cell: &str, text: &str, confirmed: bool| edit(OfficeEdit::SetCellText { cell: cell.into(), text: text.into(), confirmed });
     // A warning asks first: the refusal names its style, title and text and says that the user must answer.
-    let err = change(&book, &assets, vec![typed("C1", "-3", false)]).err().expect("refused until confirmed");
+    let err = change(&book, &assets, vec![typed("C1", "-3", false)]).expect_err("refused until confirmed");
     let found = &err.diagnostics[0];
     assert_eq!((found.code.as_str(), found.blocking), ("DATA_VALIDATION", true));
     assert_eq!(found.params["style"], json!("warning"));
@@ -222,11 +222,11 @@ fn a_warning_or_information_alert_keeps_a_grid_entry_until_it_is_confirmed() {
     assert!(kept.diagnostics.is_empty());
     assert_eq!(sheet(&kept.artifact).cells.get("C1").map(|c| c.input.as_str()), Some("-3"));
     // Information asks too, and without a title of its own it has none.
-    let err = change(&book, &assets, vec![typed("D1", "0", false)]).err().expect("refused until confirmed");
+    let err = change(&book, &assets, vec![typed("D1", "0", false)]).expect_err("refused until confirmed");
     assert_eq!((err.diagnostics[0].params["style"].clone(), err.diagnostics[0].params["needs_confirmation"].clone()), (json!("information"), json!(true)));
     assert_eq!(err.diagnostics[0].params["title"], json!(""));
     // A Stop alert is never overridden by confirmation.
-    let err = change(&book, &assets, vec![typed("B1", "50", true)]).err().expect("a stop alert refuses");
+    let err = change(&book, &assets, vec![typed("B1", "50", true)]).expect_err("a stop alert refuses");
     assert_eq!((err.diagnostics[0].params["style"].clone(), err.diagnostics[0].params["needs_confirmation"].clone()), (json!("stop"), json!(false)));
     // The SetText path keeps its behaviour: a warning is reported as a diagnostic and the entry is written.
     assert_eq!(change(&book, &assets, vec![set_text("1!C2", "-4")]).unwrap().diagnostics.len(), 1);

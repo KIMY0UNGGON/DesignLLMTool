@@ -802,10 +802,10 @@ impl Connection {
     fn subscribe(&mut self, req: RpcRequest) -> (RpcResponse, Flow) {
         let after = req.params.get("after_seq").and_then(Value::as_u64).unwrap_or(0);
         let sub = Subscriber::new(after);
-        // Registered before the backfill so an event pumped meanwhile is not lost.
-        self.shared.register_subscriber(&sub);
-        self.subscriber = Some(Arc::clone(&sub));
-        self.shared.backfill(&sub);
+        if let Err(error) = self.shared.register_subscriber(&sub) {
+            return (protocol::response_err(&req.id, error), Flow::Continue);
+        }
+        self.subscriber = Some(sub);
         let result = json!({ "subscribed": true, "after_seq": after });
         (protocol::response_ok(&req.id, result), Flow::Continue)
     }
@@ -924,6 +924,11 @@ fn mode_name(mode: HostMode) -> &'static str {
         HostMode::Managed => "managed",
     }
 }
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/support/engine.rs"]
+mod engine;
 
 #[cfg(test)]
 #[path = "conn_exposure_tests.rs"]

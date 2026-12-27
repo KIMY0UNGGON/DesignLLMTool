@@ -182,9 +182,9 @@ pub fn webm_has_video_track(bytes: &[u8]) -> bool {
 /// brands in whole 4-byte entries) whose major brand is not one of the audio-only, QuickTime, or HEIF/AVIF
 /// brands that share ISO-BMFF.
 pub fn is_mp4_container(bytes: &[u8]) -> bool {
-    if bytes.len() < 16 || !bytes.get(4..8).is_some_and(|box_type| box_type == b"ftyp") { return false; }
+    if bytes.len() < 16 || bytes.get(4..8).is_none_or(|box_type| box_type != b"ftyp") { return false; }
     let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
-    if box_size < 16 || box_size > bytes.len() || (box_size - 16) % 4 != 0 { return false; }
+    if box_size < 16 || box_size > bytes.len() || !(box_size - 16).is_multiple_of(4) { return false; }
     let major_brand = std::str::from_utf8(&bytes[8..12]).ok();
     !major_brand.is_some_and(|brand| matches!(brand, "M4A " | "M4B " | "M4P " | "F4A " | "F4B " | "qt  " | "heic" | "heix" | "hevc" | "hevx" | "mif1" | "msf1" | "avif" | "avis"))
 }

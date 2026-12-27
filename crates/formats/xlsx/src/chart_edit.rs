@@ -63,7 +63,7 @@ pub(crate) fn edit(package: &mut Package, model: &Model, sheet_part: &str, index
 /// the y axis of a scatter).
 fn value_axis_of<'a>(plot: Node<'a, 'a>) -> Option<Node<'a, 'a>> {
     let group = plot.children().find(|n| n.is_element() && n.tag_name().namespace() == Some(NS_C) && n.tag_name().name().ends_with("Chart"))?;
-    let id = group.children().filter(|n| n.has_tag_name((NS_C, "axId"))).last()?.attribute("val")?;
+    let id = group.children().rfind(|n| n.has_tag_name((NS_C, "axId")))?.attribute("val")?;
     plot.children().find(|n| n.has_tag_name((NS_C, "valAx")) && chart_child(*n, "axId").and_then(|a| a.attribute("val")) == Some(id))
 }
 

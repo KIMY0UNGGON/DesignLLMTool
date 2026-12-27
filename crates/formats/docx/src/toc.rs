@@ -155,8 +155,7 @@ pub(crate) fn insert(
     let place = Paragraph { id: designllm_contracts::new_id(), runs: vec![TextRun::new(designllm_contracts::new_id(), TOC_MARK.to_string())], style_ref: None, format: Default::default() };
     let insert = Operation::InsertFlowBlock { section_id: section_id.clone(), index, block: FlowBlock::Paragraph(place) };
     ops::apply_operations(&mut state, &[insert], &original.styles, context.assets)?;
-    let mut marked = artifact.clone();
-    engine::store_state(&mut marked, state)?;
+    let marked = engine::with_state(artifact, state)?;
     let bytes = engine.encode_with_released(&marked, context)?.0.bytes;
     let id = (u32::from_str_radix(&designllm_contracts::new_id().replace('-', "")[..8], 16).unwrap_or(1) & 0x3FFF_FFFF) as i32;
 

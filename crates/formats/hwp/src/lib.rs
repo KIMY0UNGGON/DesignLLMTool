@@ -66,6 +66,7 @@ use edit::{Core, NativeEdit};
 use project::{Assets, IdMap, LocKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rhwp::model::control::{Control, FieldType};
@@ -136,12 +137,17 @@ struct Snapshot {
     original: std::sync::Arc<inspect::Hwp5>,
 }
 
-struct Session {
+type LayoutInputs = (
+    BTreeMap<Id, designllm_flow::ListMarker>, BTreeMap<Id, designllm_flow::TableInsets>, BTreeMap<Id, i64>,
+    designllm_flow::HangulLayout, designllm_flow::page_stories::PageStories, FlowDocument,
+);
+
+struct Session<'a> {
     core: Core,
     plan: guard::Plan,
     original: std::sync::Arc<inspect::Hwp5>,
     ids: IdMap,
-    body: FlowDocument,
+    body: Cow<'a, FlowDocument>,
     state: HwpState,
     /// Pictures already stored by this session's projections.
     pictures: bin_data::Memo,
@@ -150,7 +156,7 @@ struct Session {
 fn state_of(artifact: &Artifact) -> DltResult<HwpState> {
     let native = artifact.native.as_ref().ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "HWP artifact has no native source"))?;
     match native.preserved.get(STATE_KEY) {
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| DltError::new(ErrorCode::IntegrityError, format!("HWP edit state is invalid: {e}"))),
+        Some(v) => HwpState::deserialize(v).map_err(|e| DltError::new(ErrorCode::IntegrityError, format!("HWP edit state is invalid: {e}"))),
         None => Err(DltError::new(ErrorCode::IntegrityError, "HWP edit state is missing")),
     }
 }
@@ -386,7 +392,7 @@ impl HwpEngine {
         Ok(artifact)
     }
 
-    fn session(&self, artifact: &Artifact, ctx: &EngineContext<'_>) -> DltResult<Session> { self.session_with(artifact, ctx, false) }
+    fn session<'a>(&self, artifact: &'a Artifact, ctx: &EngineContext<'_>) -> DltResult<Session<'a>> { self.session_with(artifact, ctx, false) }
 
     fn cached(&self, artifact: &Artifact, state: &HwpState) -> Option<Snapshot> {
         let key = state_key(artifact, state);
@@ -395,7 +401,7 @@ impl HwpEngine {
 
     /// Native model for the artifact state. With `use_cache`, a state verified earlier in this
     /// process is restored from its edited Document instead of replaying the whole log.
-    fn session_with(&self, artifact: &Artifact, ctx: &EngineContext<'_>, use_cache: bool) -> DltResult<Session> {
+    fn session_with<'a>(&self, artifact: &'a Artifact, ctx: &EngineContext<'_>, use_cache: bool) -> DltResult<Session<'a>> {
         let native = artifact.native.as_ref().ok_or_else(|| DltError::new(ErrorCode::IntegrityError, "HWP artifact has no native source"))?;
         let state = state_of(artifact)?;
         let (bytes, original) = self.checked_source(artifact, ctx)?;
@@ -405,7 +411,7 @@ impl HwpEngine {
                 let mut core = Core::new_empty();
                 core.set_document(doc);
                 let ids = IdMap::from_mappings(&native.mappings)?;
-                return Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state, pictures: Default::default() });
+                return Ok(Session { core, plan, original, ids, body: Cow::Borrowed(flow(artifact)?), state, pictures: Default::default() });
             }
         }
         let opened = self.opened.lock().ok().and_then(|mut slot| slot.take_if(|(hash, _)| use_cache && state.edits.is_empty() && hash == &native.asset.sha256));
@@ -414,7 +420,7 @@ impl HwpEngine {
         // Mappings describe the current state; replay only rebuilds the native model and plan.
         let ids = IdMap::from_mappings(&native.mappings)?;
         for e in &state.edits { edit::apply_native(&mut core, e, ctx.assets, &mut plan)?; }
-        Ok(Session { core, plan, original, ids, body: flow(artifact)?.clone(), state, pictures: Default::default() })
+        Ok(Session { core, plan, original, ids, body: Cow::Borrowed(flow(artifact)?), state, pictures: Default::default() })
     }
 
     // Saving only reads the verified model and adds previews to its private copy. A full editor
@@ -820,7 +826,7 @@ impl EngineAdapter for HwpEngine {
     fn inspect(&self, artifact: &Artifact, node_ids: &[Id]) -> DltResult<Value> {
         let state = state_of(artifact)?;
         let doc = flow(artifact)?;
-        let ids = IdMap::from_mappings(&artifact.native.as_ref().map(|n| n.mappings.clone()).unwrap_or_default())?;
+        let ids = artifact.native.as_ref().map(|n| IdMap::from_mappings(&n.mappings)).transpose()?.unwrap_or_default();
         if node_ids.is_empty() {
             let paragraphs = { let mut n = 0; designllm_flow::tree::for_each_paragraph(doc, |_| n += 1); n };
             return Ok(json!({"format": state.format, "version": state.version, "sections": doc.sections.len(), "paragraphs": paragraphs,
@@ -866,15 +872,15 @@ impl EngineAdapter for HwpEngine {
         }
         let body = flow(artifact)?;
         if operations.iter().any(|op|matches!(op,Operation::EditOfficeObject{..})||alignment(op).is_some()||author::handles(op, body)){
-            let mut next=artifact.clone();let mut changed=BTreeSet::new();let mut diagnostics=vec![];
+            let mut next=Cow::Borrowed(artifact);let mut changed=BTreeSet::new();let mut diagnostics=vec![];
             for op in operations {
                 let result=if let Operation::EditOfficeObject{object_id,edit}=op {
                     edit.refuse_docx_options()?;
                     table_edit::apply(self,&next,object_id,edit,context)?
                 }else{self.prepare_change(&next,std::slice::from_ref(op),context)?};
-                changed.extend(result.changed_ids);diagnostics.extend(result.diagnostics);next=result.artifact;
+                changed.extend(result.changed_ids);diagnostics.extend(result.diagnostics);next=Cow::Owned(result.artifact);
             }
-            return Ok(PreparedChange{artifact:next,changed_ids:changed.into_iter().collect(),diagnostics});
+            return Ok(PreparedChange{artifact:next.into_owned(),changed_ids:changed.into_iter().collect(),diagnostics});
         }
         // Contract v1.2 content is refused by name before anything is read or changed (P0, R09).
         designllm_flow::guard::refuse_v12_operations_with("HWP documents", operations, edit::SUPPORT)?;
@@ -959,7 +965,7 @@ impl HwpEngine {
             // The section of an inserted block changes its block list (`changed_between` keys a section by its setup only).
             if let Operation::InsertFlowBlock { section_id, .. } = op { if !changed.contains(section_id) { changed.push(section_id.clone()); } }
             let proj = project::project(s.core.document(), Some(&s.ids), false, Assets::Session(context.assets, &s.pictures))?;
-            s.body = proj.document;
+            s.body = Cow::Owned(proj.document);
             s.ids = proj.ids;
             projected = Some(proj.diagnostics);
             diags.extend(tr.diagnostics);
@@ -979,18 +985,21 @@ impl HwpEngine {
         diags.extend(check_diags);
         diags.push(Diagnostic { code: "hwp_save_verified".into(), message: format!("Candidate HWP verified: {} parts, {} paragraph regions compared", report.checked_parts, report.checked_regions), node_id: None, blocking: false, params: Default::default() });
         for id in changed_between(old_body, &s.body) { if !changed.contains(&id) { changed.push(id); } }
-        let mut next = artifact.clone();
-        next.body = ArtifactBody::Flow(s.body);
-        next.figure_links = links;
-        let native = next.native.as_mut().ok_or_else(|| DltError::new(ErrorCode::Internal, "native source vanished"))?;
-        native.mappings = s.ids.to_mappings();
+        let source = artifact.native.as_ref().ok_or_else(|| DltError::new(ErrorCode::Internal, "native source vanished"))?;
+        let mut native = NativeSource {
+            asset: source.asset.clone(),
+            mappings: s.ids.to_mappings(),
+            preserved: source.preserved.iter().filter(|(key, _)| key.as_str() != STATE_KEY).map(|(key, value)| (key.clone(), value.clone())).collect(),
+            preservation: source.preservation.clone(),
+        };
         if !s.plan.summary.is_empty() {
             if let Some(part) = native.preservation.parts.get_mut(summary::PATH) { part.immutable = false; }
         }
         native.preserved.insert(STATE_KEY.into(), serde_json::to_value(&s.state).map_err(|e| DltError::new(ErrorCode::Internal, e.to_string()))?);
+        let mut next = artifact.with_content(ArtifactBody::Flow(s.body.into_owned()), Some(native), links);
         // Without case: an artifact stored before the code was upper case carries `native_unit_rounding`.
         let rounding = |code: &str| code.get(..diag_codes::NATIVE_UNIT_ROUNDING.len()).is_some_and(|head| head.eq_ignore_ascii_case(diag_codes::NATIVE_UNIT_ROUNDING));
-        next.diagnostics = artifact.diagnostics.iter().filter(|d| !rounding(&d.code)).cloned().collect();
+        next.diagnostics.retain(|d| !rounding(&d.code));
         // The unrendered-content losses describe the document as it is now: those of the last projection replace the
         // ones the artifact had (a removed drawing object takes its loss with it).
         if let Some(projected) = projected {
@@ -1052,13 +1061,13 @@ impl HwpEngine {
 
     /// The numbering and bullet markers of the paragraphs, table cells included (`designllm_flow::LayoutOptions::list_markers`), by the flow
     /// paragraph id. Read from the native document, so an edit that changes a number changes its marker.
-    fn layout_side(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<(BTreeMap<Id, designllm_flow::ListMarker>, BTreeMap<Id, designllm_flow::TableInsets>, BTreeMap<Id, i64>, designllm_flow::HangulLayout, designllm_flow::page_stories::PageStories, FlowDocument)> {
+    fn layout_side(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<LayoutInputs> {
         let mut session = self.session(artifact, context)?;
         let document = session.core.document();
         let mut items = Vec::new();
         let mut keep_words = BTreeSet::new();
         let mut char_shapes = BTreeMap::new();
-        designllm_flow::tree::for_each_paragraph_mut(&mut session.body, |p| {
+        designllm_flow::tree::for_each_paragraph_mut(session.body.to_mut(), |p| {
             let Some(loc) = session.ids.loc(&p.id) else { return };
             if !matches!(loc.kind, LocKind::Paragraph) { return; }
             let native = loc.path.split_first().and_then(|(&section, path)| stories::paragraph_in(&document.sections.get(section)?.paragraphs, path));
@@ -1077,7 +1086,7 @@ impl HwpEngine {
         // The left margin of each paragraph (왼쪽 여백). The flow applies the first line's indent on top of it.
         hangul.right_indents = items.iter().filter_map(|(id, _, native)| stories::right_indent(document, native).map(|right| (id.clone(), right))).collect();
         let lefts = items.iter().filter_map(|(id, _, native)| stories::left_indent(document, native).map(|left| (id.clone(), left))).collect();
-        Ok((lists::markers(document, &items), insets, lefts, hangul, stories::read(document, &session.body, &session.ids, context.assets)?, session.body))
+        Ok((lists::markers(document, &items), insets, lefts, hangul, stories::read(document, &session.body, &session.ids, context.assets)?, session.body.into_owned()))
     }
 
     fn layout_inner(&self, artifact: &Artifact, context: &EngineContext<'_>) -> DltResult<RenderScene> {
@@ -1297,13 +1306,15 @@ mod link_span_tests {
 
     /// The paragraph "a" with an inline atom (an auto number) in front of it and a HYPERLINK field over `start..end`.
     fn native_and_flow(start: usize, end: usize) -> (Paragraph, RParagraph) {
-        let mut native = RParagraph::default();
-        native.text = "a".into();
-        native.controls = vec![
-            Control::AutoNumber(AutoNumber::default()),
-            Control::Field(Field { field_type: FieldType::Hyperlink, command: "https://example.com/hwp;1;0;0;".into(), ..Default::default() }),
-        ];
-        native.field_ranges = vec![FieldRange { start_char_idx: start, end_char_idx: end, control_idx: 1, ..Default::default() }];
+        let native = RParagraph {
+            text: "a".into(),
+            controls: vec![
+                Control::AutoNumber(AutoNumber::default()),
+                Control::Field(Field { field_type: FieldType::Hyperlink, command: "https://example.com/hwp;1;0;0;".into(), ..Default::default() }),
+            ],
+            field_ranges: vec![FieldRange { start_char_idx: start, end_char_idx: end, control_idx: 1, ..Default::default() }],
+            ..Default::default()
+        };
         // The flow paragraph of the same text: the atom is a protected run (one U+FFFC), then "a".
         let runs = vec![TextRun { protected: true, ..TextRun::new("p.a0", "") }, TextRun::new("p.r0", "a")];
         (Paragraph { id: "p".into(), runs, style_ref: None, format: ParagraphFormat::default() }, native)

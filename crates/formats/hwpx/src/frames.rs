@@ -1,5 +1,5 @@
 //! Paragraph borders and background (`hh:paraPr/hh:border`), drawn as Hangul 11 draws them (measured:
-//! `tests/oracle/paragraph_borders.py`).
+//! `office paragraph_borders`).
 //!
 //! 1. The frame takes no room: no line of text moves for it.
 //! 2. It spans the whole column or cell, whatever the paragraph's margins, and from the space above the paragraph to the spacing below

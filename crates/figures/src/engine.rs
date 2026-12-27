@@ -419,8 +419,7 @@ impl EngineAdapter for FigureEngine {
         }
         changed.sort();
         changed.dedup();
-        let mut out = artifact.clone();
-        out.body = ArtifactBody::Figure(next);
+        let mut out = artifact.with_content(ArtifactBody::Figure(next), artifact.native.clone(), artifact.figure_links.clone());
         out.capabilities = capability_report();
         Ok(PreparedChange { artifact: out, changed_ids: changed, diagnostics: non_blocking(full.diagnostics) })
     }

@@ -330,7 +330,7 @@ pub(crate) fn encode_pdf(glyphs: &GlyphSource<'_>, scene: &RenderScene, assets: 
                 }
                 Primitive::Line { node_id, from, to, style, arrow } if crate::v12::has_effects(style) => {
                     let mut fx = Fx { pdf: &mut pdf, alloc: &mut alloc, gstates: &mut gstates, page_gstates: &mut page_gstates[pi], shadings: &mut page_shadings[pi], xobjects: &mut page_xobjects[pi], counter: &mut fx_counter, page };
-                    fx.line(&mut c, diags, node_id, *from, *to, style, *arrow);
+                    fx.line(&mut c, diags, node_id, (*from, *to), style, *arrow);
                 }
                 Primitive::Shape { node_id, bounds, shape, style } => {
                     let kind = ShapeKind::parse(shape);
@@ -699,7 +699,7 @@ impl Fx<'_> {
     }
 
     /// CSS outer shadows of a box, as images (solid colour + SMask) rasterized at PDF_SHADOW_DPI.
-    fn shadows(&mut self, c: &mut Content, diags: &mut Diags, node: &str, style: &Style, kind: ShapeKind, bounds: Rect, radius: i64) -> DltResult<()> {
+    fn shadows(&mut self, c: &mut Content, diags: &mut Diags, node: &str, style: &Style, kind: ShapeKind, (bounds, radius): (Rect, i64)) -> DltResult<()> {
         let k = PDF_SHADOW_DPI as f32 / EMU_PER_INCH as f32;
         let shape = |dx: f32, dy: f32, out: f32| crate::raster::box_path(kind, bounds, radius, k, dx, dy, out);
         self.shadow_images(c, diags, node, style, &shape)
@@ -769,7 +769,7 @@ impl Fx<'_> {
         crop: Option<PixelRect>,
     ) -> DltResult<()> {
         let radius = style.map(|s| effects::corner_radius(s, bounds, false)).unwrap_or(0);
-        if let Some(s) = style { self.shadows(c, diags, node, s, ShapeKind::Rect, bounds, radius)?; }
+        if let Some(s) = style { self.shadows(c, diags, node, s, ShapeKind::Rect, (bounds, radius))?; }
         let h = self.h();
         let (x, y, w, hh) = (pt(bounds.x), h - pt(bounds.y + bounds.height), pt(bounds.width), pt(bounds.height));
         let r = pt(radius);
@@ -820,7 +820,7 @@ impl Fx<'_> {
 
     pub fn shape(&mut self, c: &mut Content, diags: &mut Diags, node: &str, bounds: Rect, kind: ShapeKind, style: &Style) -> DltResult<()> {
         let radius = if kind == ShapeKind::Ellipse { 0 } else { effects::corner_radius(style, bounds, kind == ShapeKind::RoundRect) };
-        self.shadows(c, diags, node, style, kind, bounds, radius)?;
+        self.shadows(c, diags, node, style, kind, (bounds, radius))?;
         let h = self.h();
         let (x, y, w, hh) = (pt(bounds.x), h - pt(bounds.y + bounds.height), pt(bounds.width), pt(bounds.height));
         let r = pt(radius);
@@ -833,7 +833,7 @@ impl Fx<'_> {
         Ok(())
     }
 
-    pub fn line(&mut self, c: &mut Content, diags: &mut Diags, node: &str, from: Point, to: Point, style: &Style, arrow: bool) {
+    pub fn line(&mut self, c: &mut Content, diags: &mut Diags, node: &str, (from, to): (Point, Point), style: &Style, arrow: bool) {
         let Some(s) = diags.color(&style.stroke, node).map(|s| faded(s, effects::opacity(style))) else { return };
         let h = self.h();
         let [r, g, b] = rgb(s);

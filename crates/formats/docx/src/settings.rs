@@ -92,8 +92,7 @@ fn settings_with_track_changes(bytes: &[u8], on: bool) -> DltResult<Option<Vec<u
         let before = children
             .iter()
             .copied()
-            .filter(|n| n.tag_name().namespace() == Some(W_NS) && BEFORE_TRACK_REVISIONS.contains(&n.tag_name().name()))
-            .last();
+            .rfind(|n| n.tag_name().namespace() == Some(W_NS) && BEFORE_TRACK_REVISIONS.contains(&n.tag_name().name()));
         Some(match (before, children.first()) {
             (Some(node), _) => tree.span(node).end,
             (None, Some(first)) => tree.span(*first).start,

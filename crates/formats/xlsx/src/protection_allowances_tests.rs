@@ -66,7 +66,7 @@ fn unlocked_cells_remain_editable_for_all_apply_protection_flags() {
             let mut pkg = package_of(&book, &assets);
             let styles = pkg.part("xl/styles.xml").unwrap().to_vec();
             let doc = sheet::document(&styles).unwrap();
-            let xf = doc.descendants().find(|n| n.tag_name().name() == "cellXfs").unwrap().children().filter(|n| n.tag_name().name() == "xf").last().unwrap();
+            let xf = doc.descendants().find(|n| n.tag_name().name() == "cellXfs").unwrap().children().rfind(|n| n.tag_name().name() == "xf").unwrap();
             let edit = match value {
                 Some(value) => Some(designllm_package::xml::set_attribute(&styles, &xf.range(), "applyProtection", value).unwrap()),
                 None => filter::remove_attribute(&styles, &xf.range(), "applyProtection").unwrap(),

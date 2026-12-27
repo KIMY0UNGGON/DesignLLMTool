@@ -42,10 +42,10 @@ fn family_key(family: &str) -> Option<&'static str> {
 /// The print metrics of a Normal-style font. `screen_row_pt` is the sheet's `defaultRowHeight` when the file has one.
 pub fn print_metrics(family: &str, size_pt: f64, screen_row_pt: Option<f64>) -> PrintMetrics {
     let measured = match (family_key(family), size_pt) {
-        (Some("malgun"), s) if s == 11.0 => Some((51, 149.0 / 256.0, 8.08, 139.0, 17.0)),
-        (Some("calibri"), s) if s == 11.0 => Some((47, 162.0 / 256.0, 8.09, 121.0, 14.5)),
-        (Some("arial"), s) if s == 10.0 => Some((46, 162.0 / 256.0, 8.09, 103.0, 12.5)),
-        (Some("gulim"), s) if s == 9.0 => Some((43, 179.0 / 256.0, 8.1, 94.0, 12.0)),
+        (Some("malgun"), 11.0) => Some((51, 149.0 / 256.0, 8.08, 139.0, 17.0)),
+        (Some("calibri"), 11.0) => Some((47, 162.0 / 256.0, 8.09, 121.0, 14.5)),
+        (Some("arial"), 10.0) => Some((46, 162.0 / 256.0, 8.09, 103.0, 12.5)),
+        (Some("gulim"), 9.0) => Some((43, 179.0 / 256.0, 8.1, 94.0, 12.0)),
         _ => None,
     };
     if let Some((digit_px, padding, default_width, default_row_px, table_screen_pt)) = measured {

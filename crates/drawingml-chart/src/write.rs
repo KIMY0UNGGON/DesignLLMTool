@@ -78,10 +78,12 @@ pub fn write_with_title(spec: &WorkbookChartSpec, cache: &ChartCache, automatic:
 /// The types a combination chart mixes on its one pair of axes (X10), in the order its plot groups are written and drawn.
 const COMBINABLE: [WorkbookChartType; 3] = [WorkbookChartType::Area, WorkbookChartType::ColumnClustered, WorkbookChartType::Line];
 
+type PlotGroup = (WorkbookChartType, Vec<usize>);
+
 /// The plot groups of a combination chart (X10): each type with the positions of its series, areas first, then columns, then
 /// lines. None when every series takes the chart's type. `Err` when a series type cannot combine: only clustered columns, lines
 /// and areas share one pair of axes (a secondary axis is not written).
-pub fn combo_groups(spec: &WorkbookChartSpec) -> Result<Option<Vec<(WorkbookChartType, Vec<usize>)>>, &'static str> {
+pub fn combo_groups(spec: &WorkbookChartSpec) -> Result<Option<Vec<PlotGroup>>, &'static str> {
     let own = |series: &WorkbookChartSeries| series.chart_type.unwrap_or(spec.chart_type);
     if spec.series.iter().all(|series| own(series) == spec.chart_type) {
         return Ok(None);
@@ -102,7 +104,7 @@ pub fn combo_groups(spec: &WorkbookChartSpec) -> Result<Option<Vec<(WorkbookChar
 
 /// The plot groups of a combination chart on one category and one value axis (X10). Each series keeps its position as its index,
 /// so it keeps its automatic colour.
-fn combo(out: &mut String, spec: &WorkbookChartSpec, cache: &ChartCache, groups: &[(WorkbookChartType, Vec<usize>)]) {
+fn combo(out: &mut String, spec: &WorkbookChartSpec, cache: &ChartCache, groups: &[PlotGroup]) {
     let cached_of = |index: usize| cache.series.get(index).cloned().unwrap_or_default();
     for (kind, positions) in groups {
         match kind {

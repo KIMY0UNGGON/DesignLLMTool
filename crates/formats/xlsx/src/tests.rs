@@ -76,7 +76,7 @@ fn macro_table_bounds_reject_malformed_ref_and_preserve_vba_on_edit() {
     };
     let original = open(source);
     let ops = [set_text("1!B2", "17")];
-    let error = WorkbookEngine.prepare_change(&original, &ops, &ctx).err().expect("malformed table");
+    let error = WorkbookEngine.prepare_change(&original, &ops, &ctx).expect_err("malformed table");
     let part = "xl/tables/table1.xml";
     assert!(error.message.contains(part) && error.message.contains("A1:C3'"), "{}", error.message);
     assert_eq!(sheets(&original).unwrap()[0].cells["B2"].display, "20");
@@ -612,15 +612,15 @@ fn cell_styles_clone_records_and_create_range_cells() {
         assert_eq!(current.len(), old.len() + 1, "{group}");
         for (item, prior) in current.iter().zip(old) { assert_eq!(&pkg.part("xl/styles.xml").unwrap()[item.range()], prior); }
     }
-    let font = styles.descendants().filter(|n| n.has_tag_name((ns, "font"))).last().unwrap();
+    let font = styles.descendants().rfind(|n| n.has_tag_name((ns, "font"))).unwrap();
     for tag in ["b", "i", "u", "strike"] { assert!(font.children().any(|n| n.has_tag_name((ns, tag)))); }
     assert_eq!(font.children().find(|n| n.has_tag_name((ns, "sz"))).unwrap().attribute("val"), Some("15"));
     assert_eq!(font.children().find(|n| n.has_tag_name((ns, "name"))).unwrap().attribute("val"), Some("Test & Font"));
     assert_eq!(font.children().find(|n| n.has_tag_name((ns, "color"))).unwrap().attribute("rgb"), Some("FF123456"));
-    let xf = styles.descendants().filter(|n| n.has_tag_name((ns, "cellXfs"))).next().unwrap().children().filter(|n| n.is_element()).last().unwrap();
+    let xf = styles.descendants().find(|n| n.has_tag_name((ns, "cellXfs"))).unwrap().children().rfind(|n| n.is_element()).unwrap();
     let alignment = xf.children().find(|n| n.has_tag_name((ns, "alignment"))).unwrap();
     assert_eq!((alignment.attribute("horizontal"), alignment.attribute("vertical")), (Some("center"), Some("center")));
-    let border = styles.descendants().filter(|n| n.has_tag_name((ns, "border"))).last().unwrap();
+    let border = styles.descendants().rfind(|n| n.has_tag_name((ns, "border"))).unwrap();
     for tag in ["left", "right", "top", "bottom"] { assert_eq!(border.children().find(|n| n.has_tag_name((ns, tag))).unwrap().attribute("style"), Some("medium")); }
     let sheet = roxmltree::Document::parse(std::str::from_utf8(pkg.part(&part).unwrap()).unwrap()).unwrap();
     let cells: Vec<_> = sheet.descendants().filter(|n| n.has_tag_name((ns, "c"))).collect();
@@ -642,7 +642,7 @@ fn style_clear_and_partial_border_edits_preserve_other_properties() {
     style::apply(&mut pkg, &part, range, &StylePatch { clear: [StyleField::Bold].into(), stroke_width: Some(EMU_PER_PT), ..Default::default() }).unwrap();
     let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
     let styles = roxmltree::Document::parse(std::str::from_utf8(pkg.part("xl/styles.xml").unwrap()).unwrap()).unwrap();
-    let border = styles.descendants().filter(|n| n.has_tag_name((ns, "border"))).last().unwrap();
+    let border = styles.descendants().rfind(|n| n.has_tag_name((ns, "border"))).unwrap();
     let left = border.children().find(|n| n.has_tag_name((ns, "left"))).unwrap();
     assert_eq!(left.attribute("style"), Some("thin"));
     assert_eq!(left.children().find(|n| n.has_tag_name((ns, "color"))).unwrap().attribute("rgb"), Some("FF112233"));
@@ -894,8 +894,8 @@ fn workbook_reopens_with_calculated_values_and_original_styles_and_parts() {
         let changed = sheet::set_cell(&pkg, &parts[0], addr, row, col, value).unwrap();
         pkg.set_part(&parts[0], changed).unwrap();
     }
-    let m = read_model(&pkg.encode().unwrap()).unwrap();
-    sheet::refresh_calculation(&mut pkg, &parts, &m).unwrap();
+    let (m, state) = read_calc(&pkg.encode().unwrap(), Some(&BTreeSet::new())).unwrap();
+    sheet::refresh_calculation(&mut pkg, &parts, &m, &state.surrogates).unwrap();
     let saved = pkg.encode().unwrap();
     let reopened = Package::open(&saved).unwrap();
     assert_eq!(reopened.part("customXml/item1.xml").unwrap(), b"<preserved/>");
@@ -1254,7 +1254,15 @@ fn recalculation_prefixes_future_functions_in_existing_formulas() {
         let assets = TestAssets::default();
         let mut pkg = package_of(&new_book_of_kind(&assets, kind), &assets);
         let part = sheet::parts(&pkg).unwrap().remove(0);
-        let xml = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>2</v></c><c r="B1"><f>AGGREGATE(9,4,A1)</f><v>0</v></c><c r="C1" t="str"><f>"AGGREGATE(1)"</f><v>AGGREGATE(1)</v></c><c r="D1"><f><![CDATA[AGGREGATE(9,4,A1)]]></f><v>0</v></c></row></sheetData></worksheet>"#;
+        let xml = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">
+            <c r="A1"><v>2</v></c><c r="B1"><f>AGGREGATE(9,4,A1)</f><v>0</v></c>
+            <c r="C1" t="str"><f>"AGGREGATE(1)"</f><v>AGGREGATE(1)</v></c>
+            <c r="D1"><f><![CDATA[AGGREGATE(9,4,A1)]]></f><v>0</v></c>
+            <c r="E1"><f><![CDATA[_xlfn.AGGREGATE(9,4,A1)]]></f><v>0</v></c>
+            <c r="F1"><f><![CDATA[IF(A1<4,AGGREGATE(9,4,A1),"A&B")]]></f><v>0</v></c>
+            <c r="G1"><f><![CDATA[AGGREGATE(9,4,A1)]]><!--keep--></f><v>0</v></c>
+            <c r="H1"><f><![CDATA[AGGREGATE(9,4,A1)]]><![CDATA[+1]]></f><v>0</v></c>
+        </row></sheetData></worksheet>"#;
         pkg.set_part(&part, xml.to_vec()).unwrap();
         let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
         let asset = assets.put(&pkg.encode().unwrap(), MIME).unwrap();
@@ -1265,9 +1273,17 @@ fn recalculation_prefixes_future_functions_in_existing_formulas() {
         let formula = |addr| doc.descendants().find(|n| n.attribute("r") == Some(addr) && n.has_tag_name("c")).and_then(|c| sheet::child(c, "f")).and_then(|f| f.text());
         assert_eq!(formula("B1"), Some("_xlfn.AGGREGATE(9,4,A1)"));
         assert_eq!(formula("C1"), Some("\"AGGREGATE(1)\""));
-        let d1 = doc.descendants().find(|n| n.attribute("r") == Some("D1") && n.has_tag_name("c")).unwrap();
-        let raw = &pkg.part(&part).unwrap()[sheet::child(d1, "f").unwrap().range()];
-        assert_eq!(raw, br#"<f><![CDATA[AGGREGATE(9,4,A1)]]></f>"#);
+        for (address, expected) in [
+            ("D1", "<![CDATA[_xlfn.AGGREGATE(9,4,A1)]]>"),
+            ("E1", "<![CDATA[_xlfn.AGGREGATE(9,4,A1)]]>"),
+            ("F1", r#"<![CDATA[IF(A1<4,_xlfn.AGGREGATE(9,4,A1),"A&B")]]>"#),
+            ("G1", "<![CDATA[AGGREGATE(9,4,A1)]]><!--keep-->"),
+            ("H1", "<![CDATA[AGGREGATE(9,4,A1)]]><![CDATA[+1]]>"),
+        ] {
+            let cell = doc.descendants().find(|n| n.attribute("r") == Some(address) && n.has_tag_name("c")).unwrap();
+            let raw = &doc.input_text()[sheet::child(cell, "f").unwrap().range()];
+            assert_eq!(raw, format!("<f>{expected}</f>"), "{kind:?} {address}");
+        }
     }
 }
 
@@ -1390,13 +1406,15 @@ fn structural_edits_move_cells_styles_merges_and_cross_sheet_formulas() {
 #[test]
 fn structural_edits_refuse_unsupported_features_and_overflow() {
     let ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-    for feature in ["sheetProtection"] {
+    {
+        let feature = "sheetProtection";
         let mut pkg = Package::open(&blank().unwrap()).unwrap();
         let part = sheet::parts(&pkg).unwrap().remove(0);
         pkg.set_part(&part,format!(r#"<worksheet xmlns="{ns}"><sheetData/><{feature}/></worksheet>"#).into_bytes()).unwrap();
         assert_eq!(structural::apply(&mut pkg,0,refshift::Axis::Row,0,1,true).unwrap_err().code,ErrorCode::UnsupportedOperation,"{feature}");
     }
-    for formula in [r#"<f t="dataTable" ref="A1:B2"/>"#] {
+    {
+        let formula = r#"<f t="dataTable" ref="A1:B2"/>"#;
         let mut pkg = Package::open(&blank().unwrap()).unwrap();
         let part = sheet::parts(&pkg).unwrap().remove(0);
         pkg.set_part(&part,format!(r#"<worksheet xmlns="{ns}"><sheetData><row r="1"><c r="A1">{formula}</c></row></sheetData></worksheet>"#).into_bytes()).unwrap();
@@ -3170,7 +3188,7 @@ fn x5f_com_fixtures() {
         cells.push((format!("1!B{row}"), a.to_string()));
         cells.push((format!("1!C{row}"), b.to_string()));
     }
-    let ops: Vec<Operation> = cells.into_iter().map(|(node_id, text)| Operation::SetText { node_id: node_id.into(), text }).collect();
+    let ops: Vec<Operation> = cells.into_iter().map(|(node_id, text)| Operation::SetText { node_id, text }).collect();
     artifact = WorkbookEngine.prepare_change(&artifact, &ops, &ctx).unwrap().artifact;
     let kinds = [
         WorkbookChartType::ColumnClustered,

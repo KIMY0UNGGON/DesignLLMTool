@@ -316,7 +316,7 @@ fn insert_rule(sheet: &[u8], key: &str, xml_rule: &str) -> DltResult<Vec<u8>> {
     let block_xml = format!(r#"<conditionalFormatting sqref="{}">{xml_rule}</conditionalFormatting>"#, xml::escape_attr(key)?);
     let doc = document(sheet)?;
     let root = doc.root_element();
-    let last = root.children().filter(|n| n.has_tag_name((MAIN, "conditionalFormatting"))).last().map(|n| n.range().end);
+    let last = root.children().rfind(|n| n.has_tag_name((MAIN, "conditionalFormatting"))).map(|n| n.range().end);
     let splice = match last {
         Some(end) => xml::insert_at(end, &block_xml),
         None => {

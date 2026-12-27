@@ -821,7 +821,7 @@ const PICKER_MAX: f32 = 140.0;
 /// width is the house dialog button's (`dialog_button_width`), so the row never runs past the panel.
 pub(super) fn connect_row_layout(ui: &Ui) -> (f32, bool) {
     let spacing = ui.spacing().item_spacing.x;
-    let arrow = ui.painter().layout_no_wrap(crate::i18n::tr(&CONNECT_ARROW).into_owned(), egui::TextStyle::Body.resolve(ui.style()), theme::INK).size().x;
+    let arrow = ui.painter().layout_no_wrap(crate::i18n::tr(CONNECT_ARROW).into_owned(), egui::TextStyle::Body.resolve(ui.style()), theme::INK).size().x;
     let button = widgets::dialog_button_width(ui, CONNECT_LABEL, DialogButton::Plain);
     let room = ui.available_width();
     let beside = (room - arrow - button - 3.0 * spacing) / 2.0;
@@ -1346,7 +1346,7 @@ impl DesktopApp {
             let has_toggle = figure.evidence.iter().any(|evidence| review_target(evidence).is_some());
             if has_toggle && self.feature_edit_supported(Feature::Evidence) {
                 if let Some(reason) = self.review_wait_reason() {
-                    ui.label(RichText::new(crate::i18n::tr(&reason)).color(theme::MUTED));
+                    ui.label(RichText::new(crate::i18n::tr(reason)).color(theme::MUTED));
                 }
             }
             let mut review = None;
@@ -1358,7 +1358,7 @@ impl DesktopApp {
                 let target = review_target(evidence);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(crate::i18n::tr(&page)).color(theme::TEAL));
-                    ui.label(crate::i18n::tr(&review_state_label(&evidence.review_state)));
+                    ui.label(crate::i18n::tr(review_state_label(&evidence.review_state)));
                     if let Some(reviewed) = target {
                         let label = if reviewed { "검토 완료로 표시" } else { "검토 해제" };
                         if widgets::dialog_button(ui, &palette, label, DialogButton::Plain, can_review).clicked() {
@@ -1482,7 +1482,7 @@ impl DesktopApp {
                 None => held.message.as_str(),
             };
             if !line.is_empty() {
-                ui.label(RichText::new(crate::i18n::tr(&line)).color(theme::MUTED));
+                ui.label(RichText::new(crate::i18n::tr(line)).color(theme::MUTED));
             }
             ui.horizontal_wrapped(|ui| {
                 if widgets::dialog_button(ui, &palette, "다시 넣기", DialogButton::Plain, wait.is_none()).clicked() {
@@ -1559,7 +1559,7 @@ impl DesktopApp {
                     }
                 }
                 if choice {
-                    ui.label(crate::i18n::tr(&CONNECT_ARROW));
+                    ui.label(crate::i18n::tr(CONNECT_ARROW));
                 }
             }
             if !button_below {
@@ -1743,7 +1743,7 @@ impl DesktopApp {
         let wait = figure_wait_reason(self.requests_on_their_way());
         let ready = page_ok && !self.pdf_path.trim().is_empty() && wait.is_none();
         if let Some(reason) = wait {
-            ui.label(RichText::new(crate::i18n::tr(&reason)).color(theme::MUTED));
+            ui.label(RichText::new(crate::i18n::tr(reason)).color(theme::MUTED));
         }
         FormAnswer::of(
             vec![DialogChoice::new("취소", DialogButton::Plain), DialogChoice::new("근거 추가", DialogButton::Primary).enabled(ready)],
@@ -1871,7 +1871,7 @@ impl DesktopApp {
         }
         draft.sync_units(&before.1, &before.2);
         if let Some(reason) = draft.blocker() {
-            ui.label(RichText::new(crate::i18n::tr(&reason)).color(theme::MUTED));
+            ui.label(RichText::new(crate::i18n::tr(reason)).color(theme::MUTED));
         }
         let can_plot = draft.plot_spec(dataset_ref).is_some();
         self.csv_draft = Some(draft);
@@ -1988,7 +1988,7 @@ mod tests {
             }
         }
         let (picker, below) = connect_layout_at(beside);
-        assert!(!below && picker >= PICKER_MIN && picker < PICKER_MIN + 0.1, "at {beside} the pickers are {picker} wide and the button stays beside them");
+        assert!(!below && (PICKER_MIN..PICKER_MIN + 0.1).contains(&picker), "at {beside} the pickers are {picker} wide and the button stays beside them");
         assert!(connect_layout_at(beside - 0.5).1, "half a point narrower the button goes under the pickers");
     }
 

@@ -2,6 +2,29 @@ use super::*;
 use designllm_contracts::{FindLookIn, FindOptions};
 
 #[test]
+fn scale_audit_shared_strings_in_formula_preparation_and_replace() {
+    const NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    let mut pkg = Package::open(&blank().unwrap()).unwrap();
+    let part = sheet::parts(&pkg).unwrap().remove(0);
+    let mut strings = format!(r#"<sst xmlns="{NS}">"#);
+    let mut rows = format!(r#"<worksheet xmlns="{NS}"><sheetData>"#);
+    for i in 1..=512 {
+        strings.push_str(&format!("<si><t>문자{i}</t></si>"));
+        rows.push_str(&format!(r#"<row r="{i}"><c r="A{i}" t="s"><v>{}</v></c><c r="B{i}"><f>LEN(A{i})</f><v>0</v></c></row>"#, 512 - i));
+    }
+    strings.push_str("</sst>");
+    rows.push_str("</sheetData></worksheet>");
+    pkg.set_part("xl/sharedStrings.xml", strings.as_bytes().to_vec()).unwrap();
+    pkg.set_part(&part, rows.as_bytes().to_vec()).unwrap();
+
+    sheet::SHARED_PARSES.set(0);
+    assert_eq!(replace::replace(&mut pkg, &part, None, "absent", "new", &FindOptions::default()).unwrap(), 0);
+    assert_eq!(pkg.part(&part).unwrap(), rows.as_bytes());
+    assert_eq!(pkg.part("xl/sharedStrings.xml").unwrap(), strings.as_bytes());
+    assert_eq!(sheet::SHARED_PARSES.get(), 2, "one per formula preparation and search");
+}
+
+#[test]
 fn replace_displayed_formatted_numbers_and_future_formulas() {
     for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
         let assets = TestAssets::default();

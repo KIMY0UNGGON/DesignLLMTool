@@ -9,6 +9,8 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 T="$(mktemp -d)"
+# Match install.sh's absolute paths even when TMPDIR contains a relative component.
+T="$(CDPATH= cd -- "$T" && pwd -P)"
 trap 'chmod -R u+w "$T" 2>/dev/null; rm -rf "$T"' EXIT
 mkdir -p "$T/root/release/DesignLLMTool-9.9.9-mcp-linux-x64" "$T/bin"
 cp "$repo/install.sh" "$T/root/install.sh"

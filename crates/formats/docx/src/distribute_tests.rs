@@ -79,9 +79,7 @@ fn lines_of(scene: &RenderScene, text: &str) -> Vec<Vec<Value>> {
             let Primitive::Text { text: t, .. } = primitive else { continue };
             let mut value = serde_json::to_value(primitive).unwrap();
             let y = (value["origin"]["y"].as_f64().unwrap() * 100.0).round() as i64;
-            for key in ["node_id"] {
-                value.as_object_mut().unwrap().remove(key);
-            }
+            value.as_object_mut().unwrap().remove("node_id");
             value["origin"]["y"] = Value::Null;
             value["bounds"]["y"] = Value::Null;
             match lines.iter_mut().find(|line| line.0 == y) {
@@ -173,6 +171,6 @@ fn distribute_set_on_a_paragraph_is_written_and_laid_out_as_word_does() {
 
     let bad = Operation::SetParagraphFormat { paragraph_id: all[3].id.clone(), format: format(&all[3], "spread") };
     let ctx = EngineContext { assets: &assets, renderer: &product.renderer };
-    let error = DocxEngine.prepare_change(&artifact, &[bad], &ctx).err().expect("an unknown alignment is refused");
+    let error = DocxEngine.prepare_change(&artifact, &[bad], &ctx).expect_err("an unknown alignment is refused");
     assert!(error.message.contains("justify or distribute"), "{}", error.message);
 }

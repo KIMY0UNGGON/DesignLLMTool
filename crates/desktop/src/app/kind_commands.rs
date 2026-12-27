@@ -235,7 +235,7 @@ pub(super) fn canvas_table_size(page: designllm_contracts::Size, rows: usize) ->
 fn thousands(value: usize) -> String {
     let digits = value.to_string();
     digits.char_indices().fold(String::new(), |mut out, (index, digit)| {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -273,7 +273,7 @@ fn requested_canvas_table_widths(args: &Value, columns: usize) -> Result<Option<
 
 fn canvas_table_widths_after_add(widths: Option<&[u32]>, columns: usize, index: usize) -> Result<Option<Vec<u32>>, String> {
     let Some(widths) = widths else { return Ok(None) };
-    if widths.len() != columns || widths.iter().any(|width| *width == 0) || columns == 0 || index > columns {
+    if widths.len() != columns || widths.contains(&0) || columns == 0 || index > columns {
         return Err("표의 열 너비 비율을 읽을 수 없습니다".into());
     }
     let source = index.saturating_sub(1).min(columns - 1);
@@ -303,7 +303,7 @@ fn canvas_table_widths_after_add(widths: Option<&[u32]>, columns: usize, index: 
 
 fn canvas_table_widths_after_remove(widths: Option<&[u32]>, columns: usize, index: usize) -> Result<Option<Vec<u32>>, String> {
     let Some(widths) = widths else { return Ok(None) };
-    if widths.len() != columns || widths.iter().any(|width| *width == 0) || columns <= 1 || index >= columns {
+    if widths.len() != columns || widths.contains(&0) || columns <= 1 || index >= columns {
         return Err("표의 열 너비 비율을 읽을 수 없습니다".into());
     }
     let removed = widths[index];
@@ -1522,7 +1522,7 @@ impl DesktopApp {
             let paragraph = self.target_paragraph_anywhere(args)?;
             return Ok((paragraph.id, 0, false));
         };
-        if let Some(table) = caption_table(&document, &range.paragraph_id) {
+        if let Some(table) = caption_table(document, &range.paragraph_id) {
             return Ok((table, 0, true));
         }
         Ok((range.paragraph_id, range.end, false))
@@ -1829,7 +1829,7 @@ impl DesktopApp {
                 let patch = if hangul {
                     let mut patch = patch;
                     patch.fill = None;
-                    patch.clear = patch.clear.into_iter().filter(|field| *field == designllm_contracts::StyleField::Baseline).collect();
+                    patch.clear.retain(|field| *field == designllm_contracts::StyleField::Baseline);
                     patch
                 } else {
                     patch
@@ -2742,6 +2742,30 @@ fn axis_bound(value: &Value) -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+/// Whether `id` is a picture block of `sections`, at any depth of table cells.
+fn image_in(sections: &[designllm_contracts::Section], id: &str) -> bool {
+    fn within(blocks: &[FlowBlock], id: &str) -> bool {
+        blocks.iter().any(|block| match block {
+            FlowBlock::Image(node) => node.id == id,
+            FlowBlock::Table(table) => table.rows.iter().flatten().any(|cell| within(&cell.blocks, id)),
+            _ => false,
+        })
+    }
+    sections.iter().any(|section| within(&section.blocks, id))
+}
+
+/// The table of the body of `document` that holds the paragraph `paragraph_id`, for Insert Caption.
+pub(super) fn caption_table(document: &designllm_contracts::FlowDocument, paragraph_id: &str) -> Option<String> {
+    document.sections.iter().flat_map(|section| &section.blocks).find_map(|block| match block {
+        FlowBlock::Table(table) => {
+            let mut ids = Vec::new();
+            designllm_flow::tree::collect_block_ids(std::slice::from_ref(block), &mut ids);
+            ids.iter().any(|id| id == paragraph_id).then(|| table.id.clone())
+        }
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2791,28 +2815,4 @@ mod tests {
         assert_eq!(patch.italic, None);
         assert_eq!(patch.color, None);
     }
-}
-
-/// The table of the body of `document` that holds the paragraph `paragraph_id`, for Insert Caption.
-/// Whether `id` is a picture block of `sections`, at any depth of table cells.
-fn image_in(sections: &[designllm_contracts::Section], id: &str) -> bool {
-    fn within(blocks: &[FlowBlock], id: &str) -> bool {
-        blocks.iter().any(|block| match block {
-            FlowBlock::Image(node) => node.id == id,
-            FlowBlock::Table(table) => table.rows.iter().flatten().any(|cell| within(&cell.blocks, id)),
-            _ => false,
-        })
-    }
-    sections.iter().any(|section| within(&section.blocks, id))
-}
-
-pub(super) fn caption_table(document: &designllm_contracts::FlowDocument, paragraph_id: &str) -> Option<String> {
-    document.sections.iter().flat_map(|section| &section.blocks).find_map(|block| match block {
-        FlowBlock::Table(table) => {
-            let mut ids = Vec::new();
-            designllm_flow::tree::collect_block_ids(std::slice::from_ref(block), &mut ids);
-            ids.iter().any(|id| id == paragraph_id).then(|| table.id.clone())
-        }
-        _ => None,
-    })
 }

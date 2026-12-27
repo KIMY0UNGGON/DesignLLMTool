@@ -31,7 +31,7 @@ pub const WHOLE_DOCUMENT_LOSSES: &[&str] = &[
 /// `allowed_losses`) holds its code. The other diagnostics are unchanged.
 pub fn release_allowed(diagnostics: &mut [crate::Diagnostic], allowed: &[String], is_loss: impl Fn(&str) -> bool) {
     for diagnostic in diagnostics.iter_mut().filter(|d| d.blocking && is_loss(&d.code)) {
-        if allowed.iter().any(|code| *code == diagnostic.code) {
+        if allowed.contains(&diagnostic.code) {
             diagnostic.blocking = false;
         }
     }

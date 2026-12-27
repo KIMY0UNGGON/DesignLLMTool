@@ -96,7 +96,7 @@ fn a_tracked_replace_of_a_picture_writes_the_insertion_first() {
     let (mut doc, id) = open(&picture(1));
     replace(&mut doc, &id, 1, 2, "X").expect("replaced");
     let saved = paragraph(&doc);
-    assert!(saved.find("<w:ins ") < saved.find("<w:del ") && saved.find(">X<").is_some(), "{saved}");
+    assert!(saved.find("<w:ins ") < saved.find("<w:del ") && saved.contains(">X<"), "{saved}");
     assert_eq!(doc.texts(), ["AXB"]);
 }
 
@@ -363,7 +363,7 @@ fn a_link_with_another_authors_insertion_is_edited_inside_it() {
     replace(&mut doc, &id, 2, 3, "").expect("M inside the other author's insertion");
     assert_eq!(doc.texts(), ["ALNB"]);
     let saved = paragraph(&doc);
-    let own_del = format!(r#"<w:del w:id="#);
+    let own_del = r#"<w:del w:id="#.to_string();
     assert!(saved.contains(&format!(r#"<w:hyperlink w:anchor="mark">{other}<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">L</w:t></w:r>{own_del}"#)), "{saved}");
     assert!(saved.contains(r#"w:author="DesignLLMTool""#) && saved.contains(">M</w:delText></w:r></w:del><w:r>") && saved.contains(">N</w:t></w:r></w:ins></w:hyperlink>"), "{saved}");
     assert_eq!((saved.matches("<w:hyperlink ").count(), saved.matches("<w:ins ").count()), (1, 1), "{saved}");

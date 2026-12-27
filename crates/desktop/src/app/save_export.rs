@@ -349,7 +349,7 @@ impl DesktopApp {
         if args.get("expected_target_hash").is_some_and(|hash| !hash.is_string()) {
             return Err("expected_target_hash는 문자열이어야 합니다".into());
         }
-        if args.get("scale").is_some_and(|scale| !matches!(scale.as_u64(), Some(1 | 2 | 3))) {
+        if args.get("scale").is_some_and(|scale| !matches!(scale.as_u64(), Some(1..=3))) {
             return Err("scale은 1, 2 또는 3이어야 합니다".into());
         }
         if args.get("dpi").is_some_and(|dpi| !dpi.as_u64().is_some_and(|dpi| (72..=1200).contains(&dpi))) {
@@ -507,7 +507,7 @@ impl DesktopApp {
                 .and_then(|options| options.get("background").and_then(Value::as_str))
                 .map_or(if explicit { false } else { self.export_transparent }, |background| background == "transparent");
             let dpi = options.and_then(|options| options.get("dpi")).and_then(Value::as_u64).map(|dpi| dpi as u32)
-                .unwrap_or_else(|| if active.kind == ArtifactKind::Figure && !options.is_some_and(|options| options.get("scale").is_some()) { self.view_ref().figure_export_dpi } else { 96 * scale });
+                .unwrap_or_else(|| if active.kind == ArtifactKind::Figure && options.is_none_or(|options| options.get("scale").is_none()) { self.view_ref().figure_export_dpi } else { 96 * scale });
             RenderProfile { dpi, transparent }
         } else {
             RenderProfile::default()

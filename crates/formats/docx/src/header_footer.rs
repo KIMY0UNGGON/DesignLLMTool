@@ -116,7 +116,7 @@ enum PageKind {
 fn page_kind(title_page: bool, even_and_odd: bool, first_of_section: bool, page_number: u32) -> PageKind {
     if title_page && first_of_section {
         PageKind::First
-    } else if even_and_odd && page_number % 2 == 0 {
+    } else if even_and_odd && page_number.is_multiple_of(2) {
         PageKind::Even
     } else {
         PageKind::Default
@@ -398,12 +398,12 @@ fn load_part(package: &Package, rels: &BTreeMap<String, String>, styles: &StyleT
     // A hidden paragraph takes no room, its spacing included (§4.12, `flow::HiddenText`).
     let shown = |p: &&Paragraph| !(hidden.marks.contains(&p.id) && p.runs.iter().all(|run| hidden.runs.contains(&run.id)));
     // The flow's first and last blocks: a framed paragraph is not in the flow (§4.20).
-    let mut flow_blocks = blocks.iter().enumerate().filter(|(index, _)| !parsed.frames.get(index).is_some_and(|f| f.drop_cap.is_none())).map(|(_, b)| b);
+    let mut flow_blocks = blocks.iter().enumerate().filter(|(index, _)| parsed.frames.get(index).is_none_or(|f| f.drop_cap.is_some())).map(|(_, b)| b);
     let first_space_before = match flow_blocks.next() {
         Some(FlowBlock::Paragraph(p)) => Some(p).filter(shown).map_or(0, |p| p.format.space_before),
         _ => 0,
     };
-    let last_space_after = match blocks.iter().enumerate().rev().find(|(index, _)| !parsed.frames.get(index).is_some_and(|f| f.drop_cap.is_none())).map(|(_, b)| b) {
+    let last_space_after = match blocks.iter().enumerate().rev().find(|(index, _)| parsed.frames.get(index).is_none_or(|f| f.drop_cap.is_some())).map(|(_, b)| b) {
         Some(FlowBlock::Paragraph(p)) => Some(p).filter(shown).map_or(0, |p| p.format.space_after),
         _ => 0,
     };
@@ -587,7 +587,7 @@ fn place_anchors(content: &PartContent, primitives: &mut Vec<Primitive>, page: &
     primitives.retain(|primitive| {
         let Primitive::Shape { node_id, bounds, .. } = primitive else { return true };
         let Some(anchor) = content.anchors.get(node_id) else { return true };
-        let rect = flow::float_frame(&anchor.wrap, page.clone(), margins, (bounds.x, bounds.y));
+        let rect = flow::float_frame(&anchor.wrap, *page, margins, (bounds.x, bounds.y));
         let drawn = match &anchor.drawing {
             crate::drawing::PartDrawing::Picture(asset) => {
                 Some(Primitive::Image { node_id: node_id.clone(), bounds: rect, asset: asset.clone(), fit: None, image_crop_pixel_rect: None, style: anchor.style.clone() })
@@ -618,7 +618,7 @@ struct LaidPart {
 
 fn lay_part(content: &PartContent, blocks: Vec<FlowBlock>, page: &Size, left: i64, width: i64, styles: &BTreeMap<String, Style>, context: &EngineContext<'_>) -> DltResult<LaidPart> {
     let frame = PageSetup {
-        size: page.clone(),
+        size: *page,
         margin_left: left,
         margin_top: 0,
         margin_right: (page.width - left - width).max(0),
@@ -670,13 +670,10 @@ fn lay_part(content: &PartContent, blocks: Vec<FlowBlock>, page: &Size, left: i6
 /// else the top of the flow.
 fn anchor_top(regions: &[SourceRegion], ids: &[Id], spacing: &[(i64, i64)], next: usize) -> i64 {
     let extent = |id: &Id| line_box_extent(&regions.iter().filter(|r| &r.node_id == id).cloned().collect::<Vec<_>>());
-    if let Some((top, _)) = ids.get(next).and_then(|id| extent(id)) {
+    if let Some((top, _)) = ids.get(next).and_then(&extent) {
         return top - spacing[next].0;
     }
-    match next.checked_sub(1).and_then(|before| ids.get(before).and_then(|id| extent(id)).map(|(_, bottom)| bottom + spacing[before].1)) {
-        Some(bottom) => bottom,
-        None => 0,
-    }
+    next.checked_sub(1).and_then(|before| ids.get(before).and_then(extent).map(|(_, bottom)| bottom + spacing[before].1)).unwrap_or_default()
 }
 
 /// The top and bottom of the line boxes of a laid-out block (the regions of its blocks), or None when it has none.

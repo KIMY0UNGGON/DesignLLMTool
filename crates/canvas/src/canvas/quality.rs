@@ -6,10 +6,6 @@ use designllm_contracts::{CanvasDocument, Diagnostic, Rect};
 use designllm_quality as design_quality;
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-#[path = "../../tests/common/mod.rs"]
-mod test_support;
-
 /// The design-quality warnings of a Canvas document. `frames` are its laid-out frames by node ID.
 pub(crate) fn warnings(doc: &CanvasDocument, frames: &BTreeMap<String, Rect>) -> Vec<Diagnostic> {
     design_quality::design_quality_warnings(&doc.pages, frames)
@@ -17,7 +13,7 @@ pub(crate) fn warnings(doc: &CanvasDocument, frames: &BTreeMap<String, Rect>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::super::{layout, templates};
+    use super::super::{layout, templates, test_support};
     use super::*;
     use designllm_contracts::{Artifact, ArtifactBody, ArtifactKind, EngineAdapter, EngineContext, Gradient, GradientStop, Node, NodeExt, NodeKind, Page, RenderScene, Shadow, Size, Style, EMU_PER_CSS_PX};
 

@@ -367,7 +367,7 @@ impl DesktopApp {
         ui.painter().text(Pos2::new(x, rect.center().y), egui::Align2::LEFT_CENTER, shown, title_font, palette.ink);
         x += title_width;
         if !extension.is_empty() {
-            ui.painter().text(Pos2::new(x + 2.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr(&extension), extension_font, palette.ink_3);
+            ui.painter().text(Pos2::new(x + 2.0, rect.center().y), egui::Align2::LEFT_CENTER, crate::i18n::tr(extension), extension_font, palette.ink_3);
         }
         let chevron = Rect::from_min_size(Pos2::new(rect.right() - 6.0 - 16.0, rect.center().y - 8.0), Vec2::splat(16.0));
         icons::paint(ui, chevron, "chev-down", palette.ink_2);

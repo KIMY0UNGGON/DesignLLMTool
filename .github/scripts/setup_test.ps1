@@ -19,7 +19,8 @@
     of those are left out.
 
 .EXAMPLE
-    pwsh .github/scripts/setup_test.ps1 -Phase install -Setup dist\DesignLLMTool-0.1.9-setup-win-x64.exe -Package dist\DesignLLMTool-0.1.9-mcp-win-x64 -Root $env:RUNNER_TEMP -Logs probe
+    cargo +1.93.1 build --manifest-path tools/ci/Cargo.toml --locked --release --bin mcp_probe
+    pwsh .github/scripts/setup_test.ps1 -Phase install -Setup dist\DesignLLMTool-0.2.0-setup-win-x64.exe -Package dist\DesignLLMTool-0.2.0-mcp-win-x64 -Root $env:RUNNER_TEMP -Logs probe
 #>
 param(
     [Parameter(Mandatory = $true)][ValidateSet("install", "probe", "stop", "upgrade", "uninstall", "cleanup")][string]$Phase,
@@ -31,7 +32,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Root,
     # Logs folder (uploaded by build.yml whatever the result).
     [Parameter(Mandatory = $true)][string]$Logs,
-    [string]$Python = "python",
+    [string]$McpProbe = "$PSScriptRoot\..\..\tools\ci\target\release\mcp_probe.exe",
     [int]$TimeoutSeconds = 180,
     [switch]$Local
 )
@@ -258,7 +259,7 @@ try {
             Wait-NoInstalledProcess "the install"
         }
         "probe" {
-            $code = Invoke-Program "MCP probe" $Python "`"$PSScriptRoot\mcp_probe.py`" `"$exe`" `"$workspace`" `"$(Join-Path $Logs 'render-setup.png')`"" -output (Join-Path $Logs "setup-probe.out.txt") -errorOutput (Join-Path $Logs "setup-probe.err.txt")
+            $code = Invoke-Program "MCP probe" $McpProbe "`"$exe`" `"$workspace`" `"$(Join-Path $Logs 'render-setup.png')`"" -output (Join-Path $Logs "setup-probe.out.txt") -errorOutput (Join-Path $Logs "setup-probe.err.txt")
             Show-File (Join-Path $Logs "setup-probe.out.txt")
             Show-File (Join-Path $Logs "setup-probe.err.txt")
             if ($code -ne 0) { throw "the MCP probe of the installed executable failed" }

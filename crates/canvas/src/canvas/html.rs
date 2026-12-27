@@ -41,6 +41,12 @@ struct ParentRef<'a> {
     height: i64,
 }
 
+struct TableCell<'a> {
+    header: bool,
+    span: Option<CanvasTableSpan>,
+    merged_text: Option<&'a [&'a Node]>,
+}
+
 struct Exporter<'a> {
     assets: &'a dyn AssetStore,
     renderer: Option<&'a dyn RenderProvider>,
@@ -565,9 +571,7 @@ impl<'a> Exporter<'a> {
         parent: ParentRef<'_>,
         ancestors: &[u32],
         ancestor_hidden: bool,
-        table_header: Option<bool>,
-        table_span: Option<CanvasTableSpan>,
-        merged_text_cells: Option<&[&Node]>,
+        cell: Option<TableCell<'_>>,
         out: &mut String,
     ) -> DltResult<()> {
         let k = self.next_class;
@@ -638,7 +642,7 @@ impl<'a> Exporter<'a> {
             let hi = starts.get(i + 1).copied();
             let parent_eff = parent.spec.map(|s| effective(s, *lo)).unwrap_or_else(absolute_default);
             let own = own_spec.map(|s| effective(s, *lo));
-            let decls = if table_header.is_some() { "position:relative;".to_string() } else { self.state_decls(node, parent, parent_eff, own) };
+            let decls = if cell.is_some() { "position:relative;".to_string() } else { self.state_decls(node, parent, parent_eff, own) };
             let rule = match (single, interval_condition(*lo, hi)) {
                 (true, _) | (false, None) => format!(".{class} {{ {decls} }}\n"),
                 (false, Some(cond)) => format!("@container {cond} {{ .{class} {{ {decls} }} }}\n"),
@@ -649,7 +653,7 @@ impl<'a> Exporter<'a> {
             self.state_css.push_str(&format!(".{class} {{ display:block; }}\n"));
         }
         let mut base_decls = style_decls(&node.style, node.kind, &node.text, node.ext.image_fit);
-        if table_header.is_some() {
+        if cell.is_some() {
             base_decls.push_str("display:table-cell;position:relative;");
             if let Some(vertical) = node.style.vertical_align {
                 base_decls.push_str(&format!("vertical-align:{};", match vertical {
@@ -771,7 +775,7 @@ impl<'a> Exporter<'a> {
                         .map(|label| format!(" aria-label=\"{label}\"")).unwrap_or_default();
                     out.push_str(&format!("<table class=\"{class}\" aria-rowcount=\"{}\" aria-colcount=\"{columns}\"{table_label}>", table.rows.len()));
                     if let Some(widths) = table.column_widths.as_ref() {
-                        if widths.len() != columns || widths.iter().any(|width| *width == 0) {
+                        if widths.len() != columns || widths.contains(&0) {
                             return Err(DltError::invalid(format!("table {} has invalid column width weights", node.id)));
                         }
                         let total = widths.iter().try_fold(0u64, |sum, width| sum.checked_add(u64::from(*width)))
@@ -820,9 +824,7 @@ impl<'a> Exporter<'a> {
                                 cell_parent,
                                 &inner,
                                 ancestor_hidden || node.ext.hidden == Some(true),
-                                Some(header),
-                                table_span,
-                                merged_text_cells.as_deref(),
+                                Some(TableCell { header, span: table_span, merged_text: merged_text_cells.as_deref() }),
                                 out,
                             )?;
                         }
@@ -848,21 +850,21 @@ impl<'a> Exporter<'a> {
                 } else {
                     let child_parent = ParentRef { spec: own_spec, width: node.bounds.width, height: node.bounds.height };
                     for child in &node.children {
-                        self.emit(child, child_parent, &inner, ancestor_hidden || node.ext.hidden == Some(true), None, None, None, out)?;
+                        self.emit(child, child_parent, &inner, ancestor_hidden || node.ext.hidden == Some(true), None, out)?;
                     }
                 }
                 out.push_str("</div>");
             }
             NodeKind::Rectangle => {
                 let aria = alt.as_ref().map(|a| format!(" aria-label=\"{a}\"")).unwrap_or_default();
-                let (tag, scope) = match table_header {
+                let (tag, scope) = match cell.as_ref().map(|c| c.header) {
                     Some(true) => ("th", " scope=\"col\""),
                     Some(false) => ("td", ""),
                     None => ("div", ""),
                 };
-                let table_span = table_span.map(|span| format!(" rowspan=\"{}\" colspan=\"{}\"", span.row_span, span.column_span)).unwrap_or_default();
+                let table_span = cell.as_ref().and_then(|c| c.span.as_ref()).map(|span| format!(" rowspan=\"{}\" colspan=\"{}\"", span.row_span, span.column_span)).unwrap_or_default();
                 out.push_str(&format!("<{tag} {attrs}{scope}{aria}{table_span}>"));
-                if let Some(text_cells) = merged_text_cells {
+                if let Some(text_cells) = cell.and_then(|c| c.merged_text) {
                     for text_cell in text_cells {
                         if text_cell.id == node.id {
                             out.push_str(&escape_text_with_breaks(&text_cell.text));
@@ -889,7 +891,7 @@ impl<'a> Exporter<'a> {
                 }
                 let child_parent = ParentRef { spec: own_spec, width: node.bounds.width, height: node.bounds.height };
                 for child in &node.children {
-                    self.emit(child, child_parent, &inner, ancestor_hidden || node.ext.hidden == Some(true), None, None, None, out)?;
+                    self.emit(child, child_parent, &inner, ancestor_hidden || node.ext.hidden == Some(true), None, out)?;
                 }
                 out.push_str(&format!("</{tag}>"));
             }
@@ -1202,7 +1204,7 @@ pub(crate) fn export_html<'a>(
         ));
         let parent = ParentRef { spec: None, width: page.size.width, height: page.size.height };
         for node in &page.nodes {
-            exporter.emit(node, parent, &[], false, None, None, None, &mut body)?;
+            exporter.emit(node, parent, &[], false, None, &mut body)?;
         }
         body.push_str("</section>\n");
         if !page.notes.is_empty() {
@@ -1486,8 +1488,7 @@ mod tests {
     fn private_html_keeps_populated_covered_text_in_row_major_blocks() {
         use designllm_contracts::{CanvasTable, CanvasTableRow, CanvasTableSpan, NodeExt, NodeKind, Page, Rect, Style};
 
-        let mut covered_style = Style::default();
-        covered_style.color = "#CC0000".into();
+        let covered_style = Style { color: "#CC0000".into(), ..Style::default() };
         let cell = |id: &str, text: &str, style: Style| Node {
             id: id.into(), kind: NodeKind::Rectangle, bounds: Rect { x: 0, y: 0, width: 200, height: 36 },
             text: text.into(), style, asset: None, children: vec![],

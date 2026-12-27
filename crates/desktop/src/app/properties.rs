@@ -17,6 +17,15 @@ use crate::{icons, theme, widgets};
 
 const TABLE_SPANS_UI_ENABLED: bool = true;
 
+struct TableControls {
+    table_id: String,
+    header: bool,
+    rows: usize,
+    columns: usize,
+    column_widths: Option<Vec<u32>>,
+    has_spans: bool,
+}
+
 #[derive(Debug)]
 pub(super) struct TokenPanelState {
     token_id: String,
@@ -606,10 +615,8 @@ fn interaction_add_menu(ui: &mut Ui, palette: &theme::Palette, items: &[(&str, &
 fn interaction_url_row(
     ui: &mut Ui,
     palette: &theme::Palette,
-    artifact_id: &str,
-    revision: u64,
-    selection_key: &str,
-    index: usize,
+    (artifact_id, revision): (&str, u64),
+    (selection_key, index): (&str, usize),
     current: Option<&str>,
     mixed: bool,
     has_url: bool,
@@ -620,7 +627,7 @@ fn interaction_url_row(
     row(ui, palette, Some("URL"), |ui| {
         let width = ui.available_width() - 24.0 - 8.0 - if has_url { 36.0 } else { 0.0 };
         let hint = if mixed { "여러 값" } else { "https://…" };
-        let (draft, enter) = text_line_draft(ui, palette, id, &state_key, revision, width, value, hint);
+        let (draft, enter) = text_line_draft(ui, palette, id, (&state_key, revision), width, value, hint);
         let changed = draft != value;
         let apply_clicked = ui.add_enabled_ui(changed, |ui| widgets::mini_button(ui, palette, "check", "적용")).inner.clicked();
         let apply = if (apply_clicked || enter) && changed { Some(draft) } else { None };
@@ -703,7 +710,7 @@ impl DesktopApp {
                 self.draw_web_element_section(ui, palette, &mut first);
                 self.design_theme_section(ui, palette, &mut first);
                 if let Some(editor) = self.image_crop_editor.as_ref().filter(|editor| {
-                    !self.active.as_ref().is_some_and(|active| active.id == editor.intent.artifact_id)
+                    self.active.as_ref().is_none_or(|active| active.id != editor.intent.artifact_id)
                         || node.as_ref().is_none_or(|node| node.id != editor.intent.node_id)
                 }) {
                     section_head(ui, palette, &mut first, "이미지 자르기 초안", None);
@@ -718,23 +725,7 @@ impl DesktopApp {
                 }
                 let token_editable = self.canvas_token_support().is_some_and(|(_, edit)| feature_editable(Some(edit)));
                 if token_editable {
-                    if let (Some(active), Some(artifact)) = (self.active.as_ref(), self.artifact.as_ref()) {
-                        if let ArtifactBody::Canvas(document) = &artifact.body {
-                            token_action = draw_local_token_section(
-                                ui,
-                                palette,
-                                active.id.as_str(),
-                                artifact.revision,
-                                self.canvas_token_snapshot_current(),
-                                document,
-                                artifact.design_system.as_ref(),
-                                artifact.publishes_design_system,
-                                &mut self.token_panel,
-                                &self.selected_nodes,
-                                &mut first,
-                            );
-                        }
-                    }
+                    token_action = draw_local_token_section(self, ui, palette, &mut first);
                 }
                 match node {
                     Some(node) => {
@@ -746,8 +737,8 @@ impl DesktopApp {
                             self.draw_figure_link(ui);
                         });
                         self.node_sections(ui, palette, &node, &mut first);
-                        if let Some((table_id, header, rows, columns, column_widths, has_spans)) = selected_table {
-                            table_action = self.draw_canvas_table_controls(ui, palette, &table_id, header, rows, columns, column_widths, has_spans, &mut first);
+                        if let Some(table) = selected_table {
+                            table_action = self.draw_canvas_table_controls(ui, palette, table, &mut first);
                         }
                         repeat_action = self.draw_repeat_controls(ui, palette, &mut first);
                     }
@@ -786,10 +777,17 @@ impl DesktopApp {
         if discard_crop_draft { self.discard_canvas_image_crop(); }
     }
 
-    fn selected_canvas_table(&self) -> Option<(String, bool, usize, usize, Option<Vec<u32>>, bool)> {
+    fn selected_canvas_table(&self) -> Option<TableControls> {
         let node = self.selected_canvas_table_node()?;
         let table = node.ext.table.as_ref()?;
-        Some((node.id.clone(), table.header_row_id.is_some(), table.rows.len(), table.rows.first().map_or(0, |row| row.cell_ids.len()), table.column_widths.clone(), !table.cell_spans.is_empty()))
+        Some(TableControls {
+            table_id: node.id.clone(),
+            header: table.header_row_id.is_some(),
+            rows: table.rows.len(),
+            columns: table.rows.first().map_or(0, |row| row.cell_ids.len()),
+            column_widths: table.column_widths.clone(),
+            has_spans: !table.cell_spans.is_empty(),
+        })
     }
 
     pub(super) fn selected_canvas_table_node(&self) -> Option<&Node> {
@@ -849,14 +847,14 @@ impl DesktopApp {
                         // wide, with a 4 px margin so that five digits fit.
                         let crop_field_width = |ui: &Ui, labels: [&str; 2]| {
                             let font = egui::TextStyle::Small.resolve(ui.style());
-                            let taken: f32 = labels.iter().map(|label| ui.painter().layout_no_wrap(crate::i18n::tr(&(*label)).into_owned(), font.clone(), palette.ink).size().x).sum();
+                            let taken: f32 = labels.iter().map(|label| ui.painter().layout_no_wrap(crate::i18n::tr(label).into_owned(), font.clone(), palette.ink).size().x).sum();
                             ((ui.available_width() - taken - 3.0 * ui.spacing().item_spacing.x) / 2.0).clamp(40.0, 64.0)
                         };
                         row(ui, palette, Some("원점 (px)"), |ui| {
                             ui.horizontal(|ui| {
                                 let width = crop_field_width(ui, ["X", "Y"]);
                                 for (label, index) in [("X", 0usize), ("Y", 1usize)] {
-                                    ui.small(crate::i18n::tr(&label));
+                                    ui.small(crate::i18n::tr(label));
                                     changed |= widgets::edit_line(ui, palette, &mut fields[index], widgets::Field {
                                         width,
                                         margin: Some(egui::Margin::symmetric(4, 4)),
@@ -871,7 +869,7 @@ impl DesktopApp {
                             ui.horizontal(|ui| {
                                 let width = crop_field_width(ui, ["폭", "높이"]);
                                 for (label, index) in [("폭", 2usize), ("높이", 3usize)] {
-                                    ui.small(crate::i18n::tr(&label));
+                                    ui.small(crate::i18n::tr(label));
                                     changed |= widgets::edit_line(ui, palette, &mut fields[index], widgets::Field {
                                         width,
                                         margin: Some(egui::Margin::symmetric(4, 4)),
@@ -897,9 +895,8 @@ impl DesktopApp {
                                 apply_crop = parsed;
                             }
                         });
-                        if editor.requested_crop.is_some() && !editor.outcome_uncertain && current {
-                            if widgets::labeled_button(ui, palette, None, "보존한 요청 다시 적용", false).clicked() { retry = editor.requested_crop; }
-                        }
+                        if editor.requested_crop.is_some() && !editor.outcome_uncertain && current
+                            && widgets::labeled_button(ui, palette, None, "보존한 요청 다시 적용", false).clicked() { retry = editor.requested_crop; }
                         if changed { changed_fields = Some(fields); }
                     } else {
                         ui.small(crate::i18n::tr("원본 픽셀 크기를 확인하지 못했습니다"));
@@ -913,9 +910,8 @@ impl DesktopApp {
                             if widgets::labeled_button(ui, palette, None, "최신 이미지 상태 확인", false).clicked() { rebase = true; }
                             if widgets::labeled_button(ui, palette, None, "초안 버리기", false).clicked() { discard = true; }
                         });
-                    } else if editor.draft.is_some() {
-                        if widgets::labeled_button(ui, palette, None, "초안 버리기", false).clicked() { discard = true; }
-                    }
+                    } else if editor.draft.is_some()
+                        && widgets::labeled_button(ui, palette, None, "초안 버리기", false).clicked() { discard = true; }
                 }
             }
         } else if self.image_crop_editor.is_none() {
@@ -958,15 +954,12 @@ impl DesktopApp {
         &self,
         ui: &mut Ui,
         palette: &theme::Palette,
-        table_id: &str,
-        header: bool,
-        rows: usize,
-        columns: usize,
-        column_widths: Option<Vec<u32>>,
-        has_spans: bool,
+        table: TableControls,
         first: &mut bool,
     ) -> Option<(&'static str, serde_json::Value)> {
         if !self.feature_edit_supported(Feature::Tables) { return None; }
+        let TableControls { table_id, header, rows, columns, column_widths, has_spans } = table;
+        let table_id = table_id.as_str();
         let header_label = if header { "머리글 해제" } else { "첫 행 머리글" };
         if !has_spans && section_head(ui, palette, first, "표", Some(("check", header_label))) {
             return Some(("canvas.table.set_header", json!({ "table_id": table_id, "enabled": !header })));
@@ -977,7 +970,8 @@ impl DesktopApp {
         }
         ui.small(crate::i18n::tr(&format!("{rows}행 × {columns}열")));
         let mut action = None;
-        let current_widths = column_widths.clone().unwrap_or_else(|| vec![1; columns]);
+        let custom_widths = column_widths.is_some();
+        let current_widths = column_widths.unwrap_or_else(|| vec![1; columns]);
         let mut invalid_width = false;
         ui.horizontal_wrapped(|ui| {
             ui.small(crate::i18n::tr("열 비율"));
@@ -997,7 +991,7 @@ impl DesktopApp {
                     }
                 }
             }
-            if column_widths.is_some() && widgets::mini_button(ui, palette, "check", "균등").clicked() {
+            if custom_widths && widgets::mini_button(ui, palette, "check", "균등").clicked() {
                 action = Some(("canvas.table.set_column_widths", json!({ "table_id": table_id, "column_widths": null })));
             }
         });
@@ -1286,19 +1280,22 @@ fn panel_bind_target(state: &TokenPanelState) -> Option<BindTarget> {
 }
 
 fn draw_local_token_section(
+    app: &mut DesktopApp,
     ui: &mut Ui,
     palette: &theme::Palette,
-    artifact_id: &str,
-    revision: u64,
-    snapshot_current: bool,
-    document: &CanvasDocument,
-    design_system: Option<&designllm_contracts::DesignSystemRef>,
-    publishes_design_system: bool,
-    state: &mut TokenPanelState,
-    selected_nodes: &[String],
     first: &mut bool,
 ) -> Option<(&'static str, serde_json::Value)> {
     use serde_json::json;
+
+    let artifact_id = app.active.as_ref()?.id.as_str();
+    let artifact = app.artifact.as_ref()?;
+    let ArtifactBody::Canvas(document) = &artifact.body else { return None };
+    let revision = artifact.revision;
+    let design_system = artifact.design_system.as_ref();
+    let publishes_design_system = artifact.publishes_design_system;
+    let snapshot_current = app.canvas_token_snapshot_current();
+    let selected_nodes = app.selected_nodes.as_slice();
+    let state = &mut app.token_panel;
 
     section_head(ui, palette, first, "디자인 토큰", None);
     let mut action = None;
@@ -1490,7 +1487,7 @@ fn draw_local_token_section(
 
     if stale {
         let message = if snapshot_current { "작업물이 바뀌었습니다. 저장 전에 최신 토큰을 불러오세요" } else { "최신 작업물 상태를 읽는 중입니다" };
-        ui.small(egui::RichText::new(crate::i18n::tr(&message)).color(palette.danger));
+        ui.small(egui::RichText::new(crate::i18n::tr(message)).color(palette.danger));
         let id_conflict = state.selected_token.is_none() && document.tokens.contains_key(&state.token_id);
         let label = if state.selected_token.as_deref().is_some_and(|id| document.tokens.contains_key(id)) || id_conflict {
             "최신 토큰 불러오기"
@@ -1639,7 +1636,7 @@ fn draw_local_token_section(
         ui.small(egui::RichText::new(crate::i18n::tr(&format!("{}개 선택 · {bound_count}개 연결", selected_nodes.len()))).color(palette.ink_3));
         let binding_token_id = match state.binding_source {
             TokenSource::Local => existing_id.as_deref(),
-            TokenSource::Shared => selected_shared.map(|_| state.selected_shared_token.as_deref()).flatten(),
+            TokenSource::Shared => selected_shared.and(state.selected_shared_token.as_deref()),
         };
         let can_bind = action.is_none()
             && snapshot_current
@@ -1743,10 +1740,7 @@ mod local_token_panel_tests {
 
     #[test]
     fn numeric_token_inputs_convert_canvas_pixels_to_emu() {
-        let mut state = TokenPanelState::default();
-        state.kind = String::from("font_size");
-        state.light = String::from("16");
-        state.dark = String::from("20");
+        let state = TokenPanelState { kind: "font_size".into(), light: "16".into(), dark: "20".into(), ..Default::default() };
 
         assert_eq!(token_values(&state), Some(TokenValues::FontSize { light: 152_400, dark: 190_500 }));
     }
@@ -2035,7 +2029,7 @@ impl DesktopApp {
             if let Some(stage) = replacement_stage {
                 let cancel = row(ui, palette, Some("교체"), |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(crate::i18n::tr(&match stage {
+                        ui.label(crate::i18n::tr(match stage {
                             super::ImageReplacementStage::Importing => "이미지를 가져오는 중",
                             super::ImageReplacementStage::Applying => "교체를 적용하는 중",
                         }));
@@ -2076,7 +2070,7 @@ impl DesktopApp {
             self.path_section(ui, palette, node, first);
         }
         if !many && frame && feature_editable(self.feature_support(Feature::CanvasLayout)) {
-            self.layout_section(ui, palette, node, &layout, first);
+            self.layout_section(ui, palette, node, layout, first);
         }
         let all_text = node.kind == NodeKind::Text && group.iter().all(|other| other.kind == NodeKind::Text);
         if all_text && feature_shown(self.feature_support(Feature::TextStyle)) {
@@ -2371,7 +2365,7 @@ impl DesktopApp {
         section_head(ui, palette, first, "클릭 동작", None);
         if many {
             let (apply, remove) = interaction_url_row(
-                ui, palette, &artifact_id, revision, &selection_key, 0,
+                ui, palette, (&artifact_id, revision), (&selection_key, 0),
                 first_url, mixed_url, has_url,
             );
             if remove {
@@ -2390,7 +2384,7 @@ impl DesktopApp {
         for (index, interaction) in interactions.iter().enumerate() {
             if let Interaction::OpenUrl { url } = interaction {
                 let (apply, remove) = interaction_url_row(
-                    ui, palette, &artifact_id, revision, &selection_key, index,
+                    ui, palette, (&artifact_id, revision), (&selection_key, index),
                     Some(url), false, true,
                 );
                 if remove {
@@ -2482,7 +2476,7 @@ impl DesktopApp {
 
         if !has_single_url {
             let (apply, _) = interaction_url_row(
-                ui, palette, &artifact_id, revision, &selection_key, interactions.len(),
+                ui, palette, (&artifact_id, revision), (&selection_key, interactions.len()),
                 None, false, false,
             );
             if let Some(url) = apply {
@@ -2865,8 +2859,6 @@ impl DesktopApp {
         let Some(kind) = self.artifact.as_ref().map(|artifact| artifact.kind) else {
             return;
         };
-        let page_index = self.view_ref().page_index;
-        let size = self.page_sizes().get(page_index as usize).copied();
         if matches!(kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp) {
             self.flow_sections(ui, palette, first);
             if self.export_format_supported("pdf")
@@ -2883,7 +2875,8 @@ impl DesktopApp {
         if !matches!(kind, ArtifactKind::Canvas | ArtifactKind::Slides) {
             return;
         }
-        let Some(size) = size else {
+        let page_index = self.view_ref().page_index;
+        let Some(size) = self.page_sizes().get(page_index as usize).copied() else {
             return;
         };
         section_head(ui, palette, first, if kind == ArtifactKind::Slides { "슬라이드" } else { "페이지" }, None);
@@ -2952,13 +2945,13 @@ impl DesktopApp {
                 let fill = if resizable && response.hovered() { palette.surface_2 } else { palette.field };
                 ui.painter().rect(rect, corner, fill, Stroke::new(1.0, if resizable { palette.line_strong } else { palette.line }), StrokeKind::Inside);
                 icons::paint(ui, Rect::from_min_size(Pos2::new(rect.left() + 8.0, rect.center().y - 8.0), Vec2::splat(16.0)), "preset-slide", palette.ink_2);
-                ui.painter().text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&ratio), theme::display_font(false, 13.0), palette.ink);
+                ui.painter().text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(ratio), theme::display_font(false, 13.0), palette.ink);
                 ui.painter().text(Pos2::new(rect.right() - if resizable { 30.0 } else { 8.0 }, rect.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(&measure), theme::display_font(false, 13.0), palette.ink_3);
                 let mut choice = None;
                 if !resizable {
                     return choice;
                 }
-                widgets::control_info(&response, &format!("{} {measure}", crate::i18n::tr(&ratio)), egui::accesskit::Role::ComboBox, None);
+                widgets::control_info(&response, &format!("{} {measure}", crate::i18n::tr(ratio)), egui::accesskit::Role::ComboBox, None);
                 widgets::focus_ring(ui, &response, palette);
                 icons::paint(ui, Rect::from_min_size(Pos2::new(rect.right() - 24.0, rect.center().y - 8.0), Vec2::splat(16.0)), "chev-down", palette.ink_3);
                 egui::Popup::from_toggle_button_response(&response)
@@ -3063,10 +3056,9 @@ impl DesktopApp {
 
     /// Sections of a text document with nothing selected (§9.2 선택 없음): its named styles and `쪽 ›`.
     fn flow_sections(&mut self, ui: &mut Ui, palette: &theme::Palette, first: &mut bool) {
-        let Some(ArtifactBody::Flow(document)) = self.artifact.as_ref().map(|artifact| artifact.body.clone()) else {
+        if !matches!(self.artifact.as_ref().map(|artifact| &artifact.body), Some(ArtifactBody::Flow(_))) {
             return;
-        };
-        let kind = self.active.as_ref().map_or(ArtifactKind::Docx, |item| item.kind);
+        }
         // The engine's style list (`flow.styles`) for this revision, asked for once; until it answers, or when the
         // engine has none, the model's styles stand in.
         if let Some((artifact_id, revision)) = self.active.as_ref().map(|item| (item.id.clone(), item.revision)) {
@@ -3076,9 +3068,25 @@ impl DesktopApp {
                 self.call("flow.styles", json!({ "artifact_id": artifact_id }), super::PendingAction::FlowStyles { artifact_id, revision });
             }
         }
-        let engine_styles = self.flow_styles.as_ref().and_then(|(_, _, styles)| styles.clone());
-        let listed = doc_style_list(&document, kind, engine_styles.as_deref());
-        if feature_shown(self.feature_support(Feature::NamedStyles)) && !listed.is_empty() {
+        let mut actions = Vec::new();
+        self.flow_controls(ui, palette, first, &mut actions);
+        for (command, args) in actions {
+            self.invoke_ui(command, args);
+        }
+    }
+
+    fn flow_controls(&self, ui: &mut Ui, palette: &theme::Palette, first: &mut bool, actions: &mut Vec<(&'static str, serde_json::Value)>) {
+        let Some(ArtifactBody::Flow(document)) = self.artifact.as_ref().map(|artifact| &artifact.body) else {
+            return;
+        };
+        let kind = self.active.as_ref().map_or(ArtifactKind::Docx, |item| item.kind);
+        let listed = if feature_shown(self.feature_support(Feature::NamedStyles)) {
+            let engine_styles = self.flow_styles.as_ref().and_then(|(_, _, styles)| styles.as_deref());
+            doc_style_list(document, kind, engine_styles)
+        } else {
+            Vec::new()
+        };
+        if !listed.is_empty() {
             let editable = feature_editable(self.feature_support(Feature::NamedStyles));
             section_head(ui, palette, first, "스타일", None);
             let open_id = Id::new("doc-style-open");
@@ -3118,17 +3126,17 @@ impl DesktopApp {
                     let width = ui.available_width();
                     text_line(ui, palette, Id::new(("named-style", name, "font")), width, &style.font_family, editable)
                 }) {
-                    self.invoke_ui("doc.named_style", json!({ "name": name, "font_family": family }));
+                    actions.push(("doc.named_style", json!({ "name": name, "font_family": family })));
                 }
                 if let Some(new) = row(ui, palette, Some("크기"), |ui| {
                     let width = ui.available_width();
                     field(ui, palette, Id::new(("named-style", name, "size")), width, "", Some(size), "pt", 1, editable)
                 }) {
-                    self.invoke_ui("doc.named_style", json!({ "name": name, "font_size": new.max(1.0) }));
+                    actions.push(("doc.named_style", json!({ "name": name, "font_size": new.max(1.0) })));
                 }
                 if let Some(chosen) = row(ui, palette, Some("모양"), |ui| ui.add_enabled_ui(editable, |ui| seg(ui, palette, &[("bold", "굵게"), ("italic", "기울임")], &[style.bold, style.italic])).inner) {
                     if editable {
-                        self.invoke_ui("doc.named_style", if chosen == 0 { json!({ "name": name, "bold": !style.bold }) } else { json!({ "name": name, "italic": !style.italic }) });
+                        actions.push(("doc.named_style", if chosen == 0 { json!({ "name": name, "bold": !style.bold }) } else { json!({ "name": name, "italic": !style.italic }) }));
                     }
                 }
                 if let Some(colour) = row(ui, palette, Some("색"), |ui| {
@@ -3136,7 +3144,7 @@ impl DesktopApp {
                     ui.add_enabled_ui(editable, |ui| colour_field(ui, palette, Id::new(("named-style", name, "color")), width, Some(&style.color))).inner
                 }) {
                     if editable {
-                        self.invoke_ui("doc.named_style", json!({ "name": name, "color": colour }));
+                        actions.push(("doc.named_style", json!({ "name": name, "color": colour })));
                     }
                 }
             }
@@ -3213,13 +3221,13 @@ impl DesktopApp {
         let paper = if (setup.size.width - a4.width).abs() < mm as i64 || (setup.size.height - a4.width).abs() < mm as i64 { 0 } else { 1 };
         if let Some(chosen) = row(ui, palette, Some("용지"), |ui| ui.add_enabled_ui(editable, |ui| seg(ui, palette, &[("preset-paper", "A4"), ("preset-paper", "Letter")], &[paper == 0, paper == 1])).inner) {
             if editable && chosen != paper {
-                self.invoke_ui("doc.page_setup", json!({ "section_id": section.id, "paper": (["a4", "letter"][chosen]) }));
+                actions.push(("doc.page_setup", json!({ "section_id": section.id, "paper": (["a4", "letter"][chosen]) })));
             }
         }
         let landscape = setup.size.width > setup.size.height;
         if let Some(chosen) = row(ui, palette, Some("방향"), |ui| ui.add_enabled_ui(editable, |ui| seg(ui, palette, &[("orient-portrait", "세로"), ("orient-landscape", "가로")], &[!landscape, landscape])).inner) {
             if editable && (chosen == 1) != landscape {
-                self.invoke_ui("doc.page_setup", json!({ "section_id": section.id, "orientation": (["portrait", "landscape"][chosen]) }));
+                actions.push(("doc.page_setup", json!({ "section_id": section.id, "orientation": (["portrait", "landscape"][chosen]) })));
             }
         }
         for (label, pair) in [("여백", [("위", "margin_top", setup.margin_top), ("아래", "margin_bottom", setup.margin_bottom)]), ("", [("왼쪽", "margin_left", setup.margin_left), ("오른쪽", "margin_right", setup.margin_right)])] {
@@ -3233,7 +3241,7 @@ impl DesktopApp {
                     let mut change = serde_json::Map::new();
                     change.insert("section_id".into(), json!(section.id));
                     change.insert(key.into(), json!(value.max(0.0)));
-                    self.invoke_ui("doc.page_setup", serde_json::Value::Object(change));
+                    actions.push(("doc.page_setup", serde_json::Value::Object(change)));
                 }
             }
         }
@@ -3409,7 +3417,7 @@ impl DesktopApp {
         let Some(figure) = self.figure_document() else {
             return;
         };
-        let Some(panel) = super::figure_tools::owning_panel(&figure, &panel_id).cloned() else {
+        let Some(panel) = super::figure_tools::owning_panel(&figure, &panel_id) else {
             return;
         };
         let palette = theme::palette(ui.ctx());
@@ -3466,7 +3474,7 @@ impl DesktopApp {
             }
             if let designllm_contracts::PanelBody::Plot(plot) = &panel.body {
                 if feature_shown(self.feature_support(Feature::Plot)) {
-                    self.plot_sections(ui, &palette, &figure, &panel.id, plot, &panel.style, &mut first);
+                    self.plot_sections(ui, &palette, &figure, panel, plot, &mut first);
                 }
             } else {
                 self.panel_style_section(ui, &palette, &panel.id, &panel.style, &mut first);
@@ -3481,11 +3489,12 @@ impl DesktopApp {
         ui: &mut Ui,
         palette: &theme::Palette,
         figure: &designllm_contracts::FigureDocument,
-        panel_id: &str,
+        panel: &designllm_contracts::FigurePanel,
         plot: &designllm_contracts::PlotSpec,
-        style: &designllm_contracts::Style,
         first: &mut bool,
     ) {
+        let panel_id = panel.id.as_str();
+        let style = &panel.style;
         let editable = feature_editable(self.feature_support(Feature::Plot));
         let columns: Vec<designllm_contracts::DataColumn> = figure
             .datasets
@@ -4092,7 +4101,7 @@ fn text_width(ui: &Ui, text: &str, font: egui::FontId) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    ui.painter().layout_no_wrap(crate::i18n::tr(&text).into_owned(), font, Color32::BLACK).size().x
+    ui.painter().layout_no_wrap(crate::i18n::tr(text).into_owned(), font, Color32::BLACK).size().x
 }
 
 /// A section head (mockup `.sh`): a 1 px `line` across the panel above every section but the first, then a 34 px
@@ -4109,7 +4118,7 @@ pub(super) fn section_head(ui: &mut Ui, palette: &theme::Palette, first: &mut bo
     }
     *first = false;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), section_height(ui)), Sense::hover());
-    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(&title), theme::display_font(true, 13.0), palette.ink);
+    ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(title), theme::display_font(true, 13.0), palette.ink);
     let Some((icon, label)) = action else {
         return false;
     };
@@ -4121,7 +4130,7 @@ pub(super) fn section_head(ui: &mut Ui, palette: &theme::Palette, first: &mut bo
         ui.painter().rect_filled(button, CornerRadius::same(theme::RADIUS_CONTROL), palette.surface_2);
     }
     icons::paint(ui, Rect::from_min_size(Pos2::new(button.left() + 4.0, button.center().y - 8.0), Vec2::splat(16.0)), icon, palette.ink_2);
-    ui.painter().text(Pos2::new(button.left() + 24.0, button.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink_2);
+    ui.painter().text(Pos2::new(button.left() + 24.0, button.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), font, palette.ink_2);
     widgets::button_info(&response, &crate::i18n::tr(label));
     widgets::focus_ring(ui, &response, palette);
     response.clicked()
@@ -4141,7 +4150,7 @@ pub(super) fn row_with<R>(ui: &mut Ui, palette: &theme::Palette, label: Option<&
         ui.spacing_mut().item_spacing.x = 8.0;
         if let Some(label) = label {
             let (rect, _) = ui.allocate_exact_size(vec2(column - 8.0, theme::PROPERTY_ROW), Sense::hover());
-            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(&label), theme::display_font(false, 12.0), palette.ink_2);
+            ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(label), theme::display_font(false, 12.0), palette.ink_2);
         }
         add(ui)
     })
@@ -4179,10 +4188,10 @@ fn field_with_hint(ui: &mut Ui, palette: &theme::Palette, id: Id, width: f32, pr
     }
     let rect = response.rect;
     if !prefix.is_empty() {
-        ui.painter().text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&prefix), small.clone(), palette.ink_3);
+        ui.painter().text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(prefix), small.clone(), palette.ink_3);
     }
     if !unit.is_empty() {
-        ui.painter().text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(&unit), small, palette.ink_3);
+        ui.painter().text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(unit), small, palette.ink_3);
     }
     if response.has_focus() {
         ui.data_mut(|data| data.insert_temp(draft_id, draft.clone()));
@@ -4229,8 +4238,7 @@ fn text_line_draft(
     ui: &mut Ui,
     palette: &theme::Palette,
     id: Id,
-    state_key: &str,
-    revision: u64,
+    (state_key, revision): (&str, u64),
     width: f32,
     value: &str,
     hint: &str,
@@ -4334,11 +4342,11 @@ fn doc_style_list(
     kind: ArtifactKind,
     engine: Option<&[designllm_contracts::FlowStyleInfo]>,
 ) -> Vec<DocStyleEntry> {
-    fn collect(blocks: &[designllm_contracts::FlowBlock], used: &mut std::collections::BTreeSet<String>) {
+    fn collect<'a>(blocks: &'a [designllm_contracts::FlowBlock], used: &mut std::collections::BTreeSet<&'a str>) {
         for block in blocks {
             match block {
                 designllm_contracts::FlowBlock::Paragraph(paragraph) => {
-                    used.insert(paragraph.style_ref.clone().unwrap_or_else(|| String::from("Normal")));
+                    used.insert(paragraph.style_ref.as_deref().unwrap_or("Normal"));
                 }
                 designllm_contracts::FlowBlock::Table(table) => {
                     for cell in table.rows.iter().flatten() {
@@ -4360,7 +4368,7 @@ fn doc_style_list(
         return document
             .styles
             .keys()
-            .filter(|id| used.contains(*id) || document.styles.len() <= 12)
+            .filter(|id| used.contains(id.as_str()) || document.styles.len() <= 12)
             .map(|id| DocStyleEntry { id: id.clone(), label: id.clone(), user: false })
             .collect();
     }
@@ -4370,9 +4378,9 @@ fn doc_style_list(
         .map(|(id, label)| DocStyleEntry { id: (*id).to_owned(), label: (*label).to_owned(), user: false })
         .collect();
     let mut users: Vec<DocStyleEntry> = used
-        .iter()
+        .into_iter()
         .filter(|id| document.styles.contains_key(*id) && !DOCX_STYLE_NAMES.iter().any(|(known, _)| known == id))
-        .map(|id| DocStyleEntry { id: id.clone(), label: id.clone(), user: true })
+        .map(|id| DocStyleEntry { id: id.to_owned(), label: id.to_owned(), user: true })
         .collect();
     users.sort_by(|a, b| a.label.cmp(&b.label));
     entries.extend(users);
@@ -4383,12 +4391,12 @@ fn doc_style_list(
 /// uses or that are quick built-ins. Built-ins take the Korean names of the table (DOCX) in its order, then the other
 /// built-ins in document order; user styles follow after a divider by their display name in 가나다 order. HWPX and
 /// HWP keep the document's names.
-fn engine_style_list(engine: &[designllm_contracts::FlowStyleInfo], used: &std::collections::BTreeSet<String>, kind: ArtifactKind) -> Vec<DocStyleEntry> {
+fn engine_style_list(engine: &[designllm_contracts::FlowStyleInfo], used: &std::collections::BTreeSet<&str>, kind: ArtifactKind) -> Vec<DocStyleEntry> {
     let picked: Vec<&designllm_contracts::FlowStyleInfo> = engine
         .iter()
         .filter(|style| style.kind == designllm_contracts::FlowStyleKind::Paragraph && !style.hidden)
         // "쓰인 것 + 빠른 스타일(w:qFormat)": a quick style is listed whether built-in or the document's own.
-        .filter(|style| used.contains(&style.id) || style.quick)
+        .filter(|style| used.contains(style.id.as_str()) || style.quick)
         .collect();
     let shown = |style: &designllm_contracts::FlowStyleInfo| style.display_name.clone().filter(|name| !name.is_empty()).unwrap_or_else(|| style.id.clone());
     let korean = |id: &str| if kind == ArtifactKind::Docx { DOCX_STYLE_NAMES.iter().position(|(known, _)| *known == id) } else { None };
@@ -4459,12 +4467,14 @@ fn breakpoint_row_ids(node_id: &str, width: u32) -> (Id, Id) {
     (Id::new(("breakpoint-width", node_id, width)), Id::new(("breakpoint-columns", node_id, width)))
 }
 
+type BreakpointLayout = (Option<String>, Option<i64>, Option<i64>, Option<String>, Option<Justify>);
+
 /// One breakpoint row as the focus follow compares it: the width, the columns it shows and every other value of the breakpoint.
 #[derive(Clone, PartialEq)]
 struct BreakpointRow {
     width: u32,
     columns: u32,
-    rest: (Option<String>, Option<i64>, Option<i64>, Option<String>, Option<Justify>),
+    rest: BreakpointLayout,
 }
 
 impl BreakpointRow {
@@ -4768,7 +4778,7 @@ fn paint_icon_label(ui: &Ui, rect: Rect, icon: &str, label: &str, ink: Color32) 
     let total = 16.0 + 4.0 + text_width(ui, label, font.clone());
     let left = rect.center().x - total / 2.0;
     icons::paint(ui, Rect::from_min_size(Pos2::new(left, rect.center().y - 8.0), Vec2::splat(16.0)), icon, ink);
-    ui.painter().text(Pos2::new(left + 20.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, ink);
+    ui.painter().text(Pos2::new(left + 20.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), font, ink);
 }
 
 /// A row of equal action buttons across the section (mockup `.acts`): 28 px, icon + label in `ink-2`, a `surface-2`
@@ -4806,7 +4816,7 @@ fn remove_button(ui: &mut Ui, palette: &theme::Palette, hint: &str) -> bool {
     icons::paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(16.0)), "minus", palette.ink_2);
     widgets::button_info(&response, &crate::i18n::tr(hint));
     widgets::focus_ring(ui, &response, palette);
-    response.on_hover_text(crate::i18n::tr(&hint)).clicked()
+    response.on_hover_text(crate::i18n::tr(hint)).clicked()
 }
 
 /// A field-like menu button filling the row (mockup `.fld` with an icon and `chev-down`) and its menu. `items` are

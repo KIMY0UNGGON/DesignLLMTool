@@ -164,7 +164,7 @@ pub(crate) fn float_of(frame: &TextFrame, rect: Rect, id: String) -> Option<desi
     };
     let at = |offset: i64| designllm_flow::FloatAxis { from: "page".to_string(), offset, align: None };
     Some(designllm_flow::FloatWrap {
-        run: id.into(),
+        run: id,
         width: rect.width,
         height: rect.height,
         horizontal: at(rect.x),
@@ -211,7 +211,7 @@ pub(crate) fn body_float(p: Node<'_, '_>, id: &str) -> Option<designllm_flow::Fl
         // `flow::LayoutOptions::body_frames`: the alignment of a drop cap in the margin.
         let align = (kind == "margin").then(|| "dropMargin".to_string());
         return Some(designllm_flow::FloatWrap {
-            run: format!("{id}#frame").into(),
+            run: format!("{id}#frame"),
             width: 0,
             height: 0,
             horizontal: designllm_flow::FloatAxis { from: "column".to_string(), offset: 0, align },
@@ -227,7 +227,7 @@ pub(crate) fn body_float(p: Node<'_, '_>, id: &str) -> Option<designllm_flow::Fl
         _ => 0,
     };
     Some(designllm_flow::FloatWrap {
-        run: format!("{id}#frame").into(),
+        run: format!("{id}#frame"),
         width: frame.width.unwrap_or(0),
         height,
         horizontal,
@@ -265,7 +265,7 @@ pub(crate) fn table_float(tbl: Node<'_, '_>, id: &str) -> Option<designllm_flow:
     };
     let dist = |name: &str| emu(given, name).unwrap_or(0);
     Some(designllm_flow::FloatWrap {
-        run: format!("{id}#frame").into(),
+        run: format!("{id}#frame"),
         width: 0,
         height: 0,
         horizontal,

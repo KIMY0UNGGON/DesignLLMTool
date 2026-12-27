@@ -419,7 +419,7 @@ mod tests {
             OPERATIONS.iter().filter(|(_, exposure)| *exposure == Exposure::Hidden).map(|(tag, _)| *tag).collect();
         let paths: Vec<String> = INDIRECT_PATHS.iter().map(|(method, how)| format!("  - {method}: {how}")).collect();
         assert!(
-            HIDDEN_COUNT == 0,
+            hidden.is_empty(),
             "{hidden:?} is hidden, but only change sets an agent sends are judged. Make each of these refuse it too, then update \
              this test and INDIRECT_PATHS:\n{}",
             paths.join("\n")

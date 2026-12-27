@@ -230,7 +230,7 @@ fn the_runs_of_a_new_paragraph_keep_their_own_format() {
         (Style { fill: "#FFFF00".into(), ..plain.clone() }, "글", "style.fill"),
         (marked, "", "style.font_size"),
     ] {
-        let error = product.apply(&artifact, vec![insert_after(&artifact, like, None, &[(text, style)])]).err().expect("refused");
+        let error = product.apply(&artifact, vec![insert_after(&artifact, like, None, &[(text, style)])]).expect_err("refused");
         assert!(error.message.contains(name), "{}", error.message);
     }
 }

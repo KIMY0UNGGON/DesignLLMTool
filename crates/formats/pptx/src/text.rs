@@ -192,6 +192,7 @@ pub struct RichText {
 /// Flat editing unit: a character position, or a paragraph separator that carries the properties of the
 /// paragraph that starts after it.
 #[derive(Clone, Debug)]
+#[expect(clippy::large_enum_variant, reason = "Most entries are characters. Boxing Unit would allocate for every character on every edit.")]
 enum Flat {
     Unit(Unit),
     Sep(ParaProps),
@@ -753,7 +754,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert!(underline_of(&rich.paragraphs[0]).iter().all(|u| *u == None), "{:?}", rich.paragraphs[0]);
+        assert!(underline_of(&rich.paragraphs[0]).iter().all(|u| u.is_none()), "{:?}", rich.paragraphs[0]);
         assert!(underline_of(&rich.paragraphs[1]).iter().all(|u| *u == Some(true)), "{:?}", rich.paragraphs[1]);
     }
 

@@ -142,16 +142,18 @@ fn changes(case: &Value) -> Vec<Vec<Operation>> {
 
 /// Applies the changes in turn. Ok((saved bytes, replace counts the product reported)) or Err(refusal text).
 fn apply(bytes: &[u8], kind: ArtifactKind, changes: Vec<Vec<Operation>>) -> Result<(Vec<u8>, Vec<u64>), String> {
-    let assets = Assets::default();
-    let ctx = EngineContext { assets: &assets, renderer: &Renderer };
-    let mut book = engine_open(bytes, kind, &assets);
-    let mut counts = Vec::new();
-    for ops in changes {
-        let prepared = WorkbookEngine.prepare_change(&book, &ops, &ctx).map_err(|e| e.message)?;
-        counts.extend(prepared.diagnostics.iter().filter(|d| d.code == "WORKBOOK_REPLACE_COUNT").map(|d| d.params["count"].as_u64().unwrap()));
-        book = prepared.artifact;
-    }
-    Ok((WorkbookEngine.encode_native(&book, &ctx).unwrap().bytes, counts))
+    builtin_formats::with_locale("ko-KR", || {
+        let assets = Assets::default();
+        let ctx = EngineContext { assets: &assets, renderer: &Renderer };
+        let mut book = engine_open(bytes, kind, &assets);
+        let mut counts = Vec::new();
+        for ops in changes {
+            let prepared = WorkbookEngine.prepare_change(&book, &ops, &ctx).map_err(|e| e.message)?;
+            counts.extend(prepared.diagnostics.iter().filter(|d| d.code == "WORKBOOK_REPLACE_COUNT").map(|d| d.params["count"].as_u64().unwrap()));
+            book = prepared.artifact;
+        }
+        Ok((WorkbookEngine.encode_native(&book, &ctx).unwrap().bytes, counts))
+    })
 }
 
 struct Saved {

@@ -867,7 +867,7 @@ impl<'t, 'a> Resolver<'t, 'a> {
         if in_w && change_of(name).is_some() && (self.dirty.contains(&node.id()) || node.children().any(|c| is_revision(c) && self.takes(c))) {
             return self.emit_properties(node, out);
         }
-        if !self.dirty.contains(&node.id()) && !(restore && node.descendants().any(|d| is_w(d, "delText") || is_w(d, "delInstrText"))) {
+        if !(self.dirty.contains(&node.id()) || restore && node.descendants().any(|d| is_w(d, "delText") || is_w(d, "delInstrText"))) {
             out.extend_from_slice(self.raw(node));
             return Ok(());
         }

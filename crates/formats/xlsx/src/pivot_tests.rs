@@ -597,6 +597,20 @@ fn sheet_xml(artifact: &Artifact, assets: &Assets, index: usize) -> String {
 }
 
 #[test]
+fn pivot_parts_share_one_item_list_per_write() {
+    let assets = Assets::default();
+    let mut pkg = package_of(&sales(&assets), &assets);
+    let parts = sheet::parts(&pkg).unwrap();
+    let names = structural::names(&pkg).unwrap();
+    for op in [region_sales("E3"), OfficeEdit::PivotRefresh { name: None }] {
+        let model = read_model(&pkg.encode().unwrap()).unwrap();
+        pivot_cache::SHARED_ITEM_BUILDS.set(0);
+        pivot::apply(&mut pkg, &model, &names, &parts, 0, &op).unwrap();
+        assert_eq!(pivot_cache::SHARED_ITEM_BUILDS.get(), 1);
+    }
+}
+
+#[test]
 fn create_writes_the_body_and_a_table_that_reads_back_with_its_spec() {
     let assets = Assets::default();
     let created = edit(&sales(&assets), &assets, region_sales("E3")).unwrap();

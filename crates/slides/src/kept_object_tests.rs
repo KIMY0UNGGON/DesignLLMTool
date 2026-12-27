@@ -9,6 +9,25 @@ use crate::{is_kept_object, SlidesEngine};
 const FIXTURE: &[u8] = include_bytes!("../../../fixtures/office/native-data.pptx");
 
 #[test]
+fn scale_audit_slide_edit_reuses_pages_and_mappings() {
+    use designllm_contracts::ArtifactBody;
+    let source = Env::new().open(FIXTURE).unwrap();
+    let mut state = crate::state_of(&source).unwrap();
+    state.pages[0].notes = "updated".into();
+    let id = state.pages[0].id.clone();
+    let pages = state.pages.as_ptr();
+    let mapping = state.mappings[&id]["part"].as_str().unwrap().as_ptr();
+    let mut expected = source.clone();
+    let ArtifactBody::Slides(doc) = &mut expected.body else { panic!() };
+    doc.pages[0].notes = "updated".into();
+    let edited = crate::with_state(&source, state);
+    assert_eq!(serde_json::to_vec(&edited).unwrap(), serde_json::to_vec(&expected).unwrap());
+    let ArtifactBody::Slides(doc) = &edited.body else { panic!() };
+    assert_eq!(doc.pages.as_ptr(), pages);
+    assert_eq!(edited.native.unwrap().mappings[&id]["part"].as_str().unwrap().as_ptr(), mapping);
+}
+
+#[test]
 fn chart_copy_remains_verifiable_after_removing_the_original_slide() {
     use designllm_contracts::Operation;
     let env = Env::new();

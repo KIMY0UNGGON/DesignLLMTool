@@ -321,7 +321,9 @@ pub fn table_problem(table: &Table) -> Option<String> {
             let rs = cell.row_span as usize;
             if cols > 0 && c + cs > cols { return Some(format!("Row {r} of table {} needs more than {cols} grid columns", table.id)); }
             if r + rs > rows { return Some(format!("Cell {} spans past the last row", cell.id)); }
-            for rr in r..r + rs { for cc in c..(c + cs).min(cols) { occupied[rr][cc] = true; } }
+            if cols != 0 {
+                for row in &mut occupied[r..r + rs] { row[c..c + cs].fill(true); }
+            }
             c += cs;
         }
     }

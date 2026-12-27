@@ -69,9 +69,9 @@ impl TableLooks {
         let first_body = if e.header { e.span.r0 + 1 } else { e.span.r0 };
         let k = r - first_body;
         let mut fill = if e.row_stripes {
-            if k % 2 == 0 { s.band1_fill } else { s.band2_fill }
+            if k.is_multiple_of(2) { s.band1_fill } else { s.band2_fill }
         } else if e.column_stripes {
-            if (c - e.span.c0) % 2 == 0 { s.band1_fill } else { s.band2_fill }
+            if (c - e.span.c0).is_multiple_of(2) { s.band1_fill } else { s.band2_fill }
         } else {
             None
         };

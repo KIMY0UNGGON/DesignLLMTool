@@ -120,8 +120,13 @@ pub(super) fn decode_xstring(mut text: &str) -> String {
     while let Some(index) = text.find("_x") {
         out.push_str(&text[..index]);
         text = &text[index..];
-        if let Some(ch) = xstring_code(text).and_then(char::from_u32) {
-            out.push(ch);
+        if let Some(unit) = xstring_code(text) {
+            if let Some(ch) = char::from_u32(unit) {
+                out.push(ch);
+            } else {
+                // A lone surrogate is shown as its full token, including the closing underscore.
+                out.push_str(&text[..7]);
+            }
             text = &text[7..];
         } else {
             out.push_str("_x");
@@ -133,10 +138,43 @@ pub(super) fn decode_xstring(mut text: &str) -> String {
 
 /// Escape a literal token's leading underscore before XML escaping. Never rescan generated escapes.
 pub(super) fn encode_xstring(text: &str) -> String {
+    encode_cache_text(text, &[])
+}
+
+/// Preserve token-shaped text inside literal arguments, never in a reference or a function name.
+pub(super) fn formula_literals(formula: &str, encode: bool) -> Option<String> {
+    if !formula.contains("_x") || !formula.contains('"') || !calc::text_function(formula) { return None; }
+    let (_, args) = refshift::simple_args(formula)?;
+    let mut result = String::new();
+    let mut rest = formula;
+    for arg in args {
+        if !arg.starts_with('"') || !arg.ends_with('"') || !arg.contains("_x") { continue; }
+        let (before, after) = rest.split_once(arg)?;
+        result.push_str(before);
+        if encode {
+            result.push_str(&encode_xstring(arg));
+        } else {
+            result.push_str(&arg.replace("_x005F_", "_"));
+        }
+        rest = after;
+    }
+    if result.is_empty() { return None; }
+    result.push_str(rest);
+    (result != formula).then_some(result)
+}
+
+pub(super) fn encode_cache_text(text: &str, surrogates: &[usize]) -> String {
     let mut out = String::with_capacity(text.len());
+    let mut raw_until = 0;
     for (index, ch) in text.char_indices() {
-        if ch == '_' && xstring_code(&text[index..]).is_some() {
-            out.push_str("_x005F_");
+        if ch == '_' && index >= raw_until && xstring_code(&text[index..]).is_some() {
+            if surrogates.contains(&index) {
+                // A generated token's closing underscore cannot start a literal escape.
+                raw_until = index + 7;
+                out.push('_');
+            } else {
+                out.push_str("_x005F_");
+            }
         } else if !xml::is_xml_char(ch) {
             out.push_str(&format!("_x{:04X}_", ch as u32));
         } else {
@@ -164,15 +202,27 @@ pub(super) fn date_system_offset(pkg: &Package) -> DltResult<f64> {
     Ok(if date1904 { 1462.0 } else { 0.0 })
 }
 
-/// The text of shared string `index`; empty when the workbook has no shared strings.
-pub(super) fn shared_string(pkg: &Package, index: usize) -> DltResult<String> {
-    const SHARED: &str = "xl/sharedStrings.xml";
-    if !pkg.has_part(SHARED) {
-        return Ok(String::new());
+#[cfg(test)]
+thread_local! {
+    pub(super) static SHARED_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// One index per read operation. Only worksheets referencing shared strings need the XML.
+#[derive(Default)]
+pub(super) struct SharedStrings(std::cell::OnceCell<DltResult<Vec<String>>>);
+
+impl SharedStrings {
+    pub(super) fn get(&self, pkg: &Package, index: usize) -> DltResult<String> {
+        const SHARED: &str = "xl/sharedStrings.xml";
+        if !pkg.has_part(SHARED) { return Ok(String::new()); }
+        let strings = self.0.get_or_init(|| {
+            #[cfg(test)]
+            SHARED_PARSES.set(SHARED_PARSES.get() + 1);
+            let doc = document(pkg.part(SHARED)?)?;
+            Ok(doc.root_element().children().filter(|n| n.has_tag_name((NS, "si"))).map(string_item_text).collect())
+        }).as_ref().map_err(Clone::clone)?;
+        strings.get(index).cloned().ok_or_else(|| invalid("shared string index out of range"))
     }
-    let doc = document(pkg.part(SHARED)?)?;
-    let item = doc.root_element().children().filter(|n| n.has_tag_name((NS, "si"))).nth(index);
-    Ok(string_item_text(item.ok_or_else(|| invalid("shared string index out of range"))?))
 }
 
 /// DrawingML chart workbooks often omit the optional style collections. IronCalc needs them for its calculation model.
@@ -394,8 +444,8 @@ pub(super) fn freeze_panes(pkg: &mut Package, part: &str, row: u32, column: u32,
         return Err(invalid("freeze position outside worksheet"));
     }
     // The scrolling pane starts at or after the split: a top-left cell above or left of the split is not a pane.
-    if row > view_row || column > view_column {
-        if pane.0 < row || pane.1 < column || pane.0 >= 1_048_576 || pane.1 >= 16_384 { return Err(invalid("scrolling pane must start at or after the split")); }
+    if (row > view_row || column > view_column) && (pane.0 < row || pane.1 < column || pane.0 >= 1_048_576 || pane.1 >= 16_384) {
+        return Err(invalid("scrolling pane must start at or after the split"));
     }
     let mut bytes = pkg.part(part)?.to_vec();
     let doc = document(&bytes)?;
@@ -722,7 +772,8 @@ fn cell_value(input: &str, literal: bool) -> DltResult<(&'static str, String)> {
             if formula.trim().is_empty() || formula.encode_utf16().count() > 8192 {
                 return Err(invalid("invalid formula length"));
             }
-            return Ok(("n", format!(r#"<f xmlns="{NS}">{}</f>"#, xml::escape_text(&crate::xlfn::with_prefixes(formula))?)));
+            let escaped = formula_literals(formula, true);
+            return Ok(("n", format!(r#"<f xmlns="{NS}">{}</f>"#, xml::escape_text(&crate::xlfn::with_prefixes(escaped.as_deref().unwrap_or(formula)))?)));
         }
         if input.starts_with('#') {
             let error = input.to_ascii_uppercase();
@@ -973,7 +1024,7 @@ pub(super) fn batch_cells(pkg: &Package, part: &str, cells: &[(String, i32, i32,
         let new_values: std::collections::BTreeMap<i32, _> = values.range((number, 0)..=(number, i32::MAX)).map(|((_, col), value)| (*col, value)).collect();
         let Some(row) = rows.get(&number).copied() else {
             content.push_str(&format!(r#"<row xmlns="{NS}" r="{number}">"#));
-            for (address, ty, body) in new_values.values().copied() {
+            for (address, ty, body) in new_values.values() {
                 content.push_str(&format!(r#"<c xmlns="{NS}" r="{address}" t="{ty}">{body}</c>"#));
             }
             content.push_str("</row>");
@@ -1317,7 +1368,8 @@ pub(super) fn restore_formula_inputs(
         let lookup = refshift::lookup_args(text).is_some() && target.cells.get(address).is_some_and(|c| c.input.contains(",{"));
         if (input.is_none() && target.cells.get(address).is_some_and(|c| c.input.strip_prefix('=') != Some(text)) && names::reads_name(text))
             || lookup || calc::text_function(text) || pivot::is_data_call(text) || refshift::span_aggregate(text, sheet_names, defined).is_some() {
-            input = Some(format!("={text}"));
+            let decoded = formula_literals(text, false);
+            input = Some(format!("={}", decoded.as_deref().unwrap_or(text)));
         }
         if input.is_none() {
             if let Some(names) = names {
@@ -1347,16 +1399,16 @@ pub(super) fn restore_formula_inputs(
 
 /// Writes the model's results into the cached `<v>` of the formula cells. In manual mode nothing else is written: the
 /// formulas keep their cached results (`fullCalcOnLoad` is not set either).
-pub(super) fn refresh_calculation(pkg: &mut Package, parts: &[String], model: &Model) -> DltResult<()> {
+pub(super) fn refresh_calculation(pkg: &mut Package, parts: &[String], model: &Model, surrogates: &calc::Surrogates) -> DltResult<()> {
     if calc::mode(pkg)? == WorkbookCalcMode::Manual {
-        return refresh_calculation_in(pkg, parts, model, Some(&BTreeSet::new()), false);
+        return refresh_calculation_in(pkg, parts, model, surrogates, Some(&BTreeSet::new()), false);
     }
-    refresh_calculation_in(pkg, parts, model, None, true)
+    refresh_calculation_in(pkg, parts, model, surrogates, None, true)
 }
 
 /// [`refresh_calculation`] for the formula cells in `only` (`None`: all of them). `full_calc_on_load` marks the workbook
 /// for a full recalculation when Excel opens it.
-pub(super) fn refresh_calculation_in(pkg: &mut Package, parts: &[String], model: &Model, only: Option<&BTreeSet<calc::Key>>, full_calc_on_load: bool) -> DltResult<()> {
+pub(super) fn refresh_calculation_in(pkg: &mut Package, parts: &[String], model: &Model, surrogates: &calc::Surrogates, only: Option<&BTreeSet<calc::Key>>, full_calc_on_load: bool) -> DltResult<()> {
     let book = document(pkg.part(BOOK)?)?;
     let tables = crate::table_refs::calculation_tables(pkg);
     let unsupported_names: Vec<String> = book.descendants().filter(|n| n.has_tag_name((NS, "definedName")))
@@ -1460,17 +1512,25 @@ pub(super) fn refresh_calculation_in(pkg: &mut Package, parts: &[String], model:
                     }
                     ("e", v)
                 }
-                CellValue::String(v) => ("str", encode_xstring(&v)),
+                CellValue::String(v) => ("str", encode_cache_text(&v, surrogates.get(&(s, r, c)).map_or(&[], Vec::as_slice))),
                 CellValue::None => continue,
             };
             // Excel needs compatibility prefixes on future functions when it recalculates the saved formula.
-            if let Some(formula_node) = child(cell, "f") {
-                if let Some(original) = formula_node.text() {
-                    let prefixed = crate::xlfn::with_prefixes(original);
-                    // Keep CDATA, comments and other markup verbatim rather than rejecting an otherwise valid edit.
-                    let plain = xml::content_range(bytes, &formula_node.range())?.is_some_and(|range| !bytes[range].contains(&b'<'));
-                    if prefixed != original && plain {
-                        edits.push(xml::set_text(bytes, &formula_node.range(), &prefixed)?);
+            if let Some(node) = original.filter(|f| f.text().is_some_and(|text| text.contains('('))) {
+                if let Some(range) = xml::content_range(bytes, &node.range())? {
+                    let raw = &doc.input_text()[range.clone()];
+                    // Preserve raw line endings and literal '<' and '&' inside a single CDATA section.
+                    if let Some(text) = raw.strip_prefix("<![CDATA[").and_then(|s| s.strip_suffix("]]>")).filter(|s| !s.contains("]]>")) {
+                        let prefixed = crate::xlfn::with_prefixes(text);
+                        if prefixed != text {
+                            edits.push(Splice { range, replacement: format!("<![CDATA[{prefixed}]]>").into_bytes() });
+                        }
+                    } else if !raw.contains('<') {
+                        let text = node.text().unwrap_or_default();
+                        let prefixed = crate::xlfn::with_prefixes(text);
+                        if prefixed != text {
+                            edits.push(xml::set_text(bytes, &node.range(), &prefixed)?);
+                        }
                     }
                 }
             }

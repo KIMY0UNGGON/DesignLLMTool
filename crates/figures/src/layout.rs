@@ -663,7 +663,8 @@ impl<'a> Canvas<'a> {
         let at = |p: Point| Point { x: left + p.x, y: baseline + p.y };
         for piece in formula.pieces {
             match piece {
-                Piece::Text { x, baseline: dy, text, style, shaped } => {
+                Piece::Text { x, baseline: dy, text, font_size, shaped } => {
+                    let style = Style { font_size, ..node.style.clone() };
                     let top_left = Point { x: left + x, y: baseline + dy - shaped.baseline };
                     self.push_text(&node.id, text, style, shaped, top_left, true);
                 }

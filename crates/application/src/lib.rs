@@ -32,12 +32,12 @@ fn render_provider() -> DltResult<Arc<dyn RenderProvider>> {
 
 fn engine_adapters() -> Vec<Arc<dyn EngineAdapter>> {
     vec![
-        Arc::new(designllm_canvas::CanvasEngine::default()),
-        Arc::new(designllm_canvas::WebEngine::default()),
+        Arc::new(designllm_canvas::CanvasEngine),
+        Arc::new(designllm_canvas::WebEngine),
         Arc::new(designllm_xlsx::WorkbookEngine),
-        Arc::new(designllm_slides::SlidesEngine::default()),
-        Arc::new(designllm_docx::DocxEngine::default()),
-        Arc::new(designllm_hwpx::HwpxEngine::default()),
+        Arc::new(designllm_slides::SlidesEngine),
+        Arc::new(designllm_docx::DocxEngine),
+        Arc::new(designllm_hwpx::HwpxEngine),
         Arc::new(designllm_hwp::HwpEngine::default()),
         Arc::new(designllm_figures::FigureEngine::default().with_pptx_exporter(designllm_pptx::encode_scene)),
     ]

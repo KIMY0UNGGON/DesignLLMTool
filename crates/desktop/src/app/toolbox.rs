@@ -383,7 +383,7 @@ impl DesktopApp {
         let tile_width = (width - TILE_GAP) / 2.0;
         for (group, tiles) in self.toolbox_groups() {
             let (head, _) = ui.allocate_exact_size(Vec2::new(width, theme::LAYER_ROW), Sense::hover());
-            ui.painter().text(head.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(&group), theme::display_font(false, 12.0), palette.ink_3);
+            ui.painter().text(head.left_center(), Align2::LEFT_CENTER, crate::i18n::tr(group), theme::display_font(false, 12.0), palette.ink_3);
             for (index, row) in tiles.chunks(2).enumerate() {
                 if index > 0 {
                     ui.add_space(TILE_GAP);
@@ -411,7 +411,7 @@ impl DesktopApp {
             ui.painter().rect_filled(rect, corner, palette.surface_2);
         }
         icons::paint(ui, Rect::from_center_size(Pos2::new(rect.center().x, rect.top() + 6.0 + 12.0), Vec2::splat(24.0)), tile.icon, palette.ink_2);
-        ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, crate::i18n::tr(&tile.label), theme::display_font(false, 12.0), palette.ink);
+        ui.painter().text(Pos2::new(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, crate::i18n::tr(tile.label), theme::display_font(false, 12.0), palette.ink);
         crate::ui_record::note(ui, tile.label, &response);
         crate::widgets::button_info(&response, &crate::i18n::tr(tile.label));
         crate::widgets::focus_ring(ui, &response, palette);

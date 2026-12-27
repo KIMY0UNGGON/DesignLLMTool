@@ -343,7 +343,7 @@ pub fn records_from_mappings(mappings: &BTreeMap<Id, Value>) -> DltResult<Record
     mappings
         .iter()
         .map(|(id, value)| {
-            let rec: Rec = serde_json::from_value(value.clone())
+            let rec = Rec::deserialize(value)
                 .map_err(|e| DltError::new(designllm_contracts::ErrorCode::IntegrityError, format!("native record {id}: {e}")))?;
             Ok((id.clone(), rec))
         })

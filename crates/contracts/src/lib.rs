@@ -73,8 +73,8 @@ pub fn sha256(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 pub fn is_sha256_hex(text: &str) -> bool { text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
 /// Plain text only. Format adapters must additionally map protected inline atoms.
 pub fn grapheme_to_byte(text: &str, index: u32) -> DltResult<usize> {
-    let positions: Vec<usize> = text.grapheme_indices(true).map(|(offset, _)| offset).chain(std::iter::once(text.len())).collect();
-    positions.get(index as usize).copied().ok_or_else(|| DltError::invalid("Grapheme offset is out of range"))
+    text.grapheme_indices(true).map(|(offset, _)| offset).chain(std::iter::once(text.len()))
+        .nth(index as usize).ok_or_else(|| DltError::invalid("Grapheme offset is out of range"))
 }
 pub fn grapheme_to_scalar(text: &str, index: u32) -> DltResult<usize> { Ok(text[..grapheme_to_byte(text, index)?].chars().count()) }
 pub fn json_hash<T: Serialize>(value: &T) -> DltResult<String> {
@@ -83,16 +83,35 @@ pub fn json_hash<T: Serialize>(value: &T) -> DltResult<String> {
 }
 /// v1 canonical JSON: object keys sorted by UTF-8 bytes; array order preserved; no whitespace.
 pub fn canonical_json(value: &Value) -> DltResult<String> {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<_> = map.keys().collect();
-            keys.sort_unstable();
-            let entries = keys.into_iter().map(|key| Ok(format!("{}:{}", serde_json::to_string(key).map_err(|e| DltError::invalid(e.to_string()))?, canonical_json(&map[key])?))).collect::<DltResult<Vec<_>>>()?;
-            Ok(format!("{{{}}}", entries.join(",")))
+    fn write(out: &mut Vec<u8>, value: &Value) -> serde_json::Result<()> {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                out.push(b'{');
+                for (i, (key, item)) in entries.into_iter().enumerate() {
+                    if i > 0 { out.push(b','); }
+                    serde_json::to_writer(&mut *out, key)?;
+                    out.push(b':');
+                    write(out, item)?;
+                }
+                out.push(b'}');
+            }
+            Value::Array(items) => {
+                out.push(b'[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 { out.push(b','); }
+                    write(out, item)?;
+                }
+                out.push(b']');
+            }
+            _ => serde_json::to_writer(out, value)?,
         }
-        Value::Array(items) => Ok(format!("[{}]", items.iter().map(canonical_json).collect::<DltResult<Vec<_>>>()?.join(","))),
-        _ => serde_json::to_string(value).map_err(|e| DltError::invalid(e.to_string())),
+        Ok(())
     }
+    let mut out = Vec::new();
+    write(&mut out, value).map_err(|e| DltError::invalid(e.to_string()))?;
+    String::from_utf8(out).map_err(|e| DltError::invalid(e.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -788,11 +807,25 @@ impl Artifact {
     pub fn new(kind: ArtifactKind, title: impl Into<String>, engine_id: impl Into<String>, body: ArtifactBody) -> Self {
         Self { schema_version: SCHEMA_VERSION, id: new_id(), kind, revision: 0, title: title.into(), engine_id: engine_id.into(), origin: "created".into(), body, native: None, capabilities: BTreeMap::new(), figure_links: vec![], design_system: None, publishes_design_system: false, diagnostics: vec![] }
     }
+    /// Keep the document's identity and metadata without copying the content being replaced.
+    pub fn with_content(&self, body: ArtifactBody, native: Option<NativeSource>, figure_links: Vec<FigureLink>) -> Self {
+        Self {
+            schema_version: self.schema_version, id: self.id.clone(), kind: self.kind, revision: self.revision,
+            title: self.title.clone(), engine_id: self.engine_id.clone(), origin: self.origin.clone(),
+            body, native, figure_links, capabilities: self.capabilities.clone(), design_system: self.design_system.clone(),
+            publishes_design_system: self.publishes_design_system, diagnostics: self.diagnostics.clone(),
+        }
+    }
+
     /// The artifact as `artifact.inspect` answers it: `native` keeps only what `NativeSource::public_part` keeps, see [`PUBLIC_NATIVE_KEYS`].
     pub fn public_view(&self) -> Self {
-        let mut value = self.clone();
-        value.native = self.native.as_ref().and_then(NativeSource::public_part);
-        value
+        self.with_content(self.body.clone(), self.native.as_ref().and_then(NativeSource::public_part), self.figure_links.clone())
+    }
+
+    /// Same public fields as [`Self::public_view`] when the caller owns the loaded revision.
+    pub fn into_public_view(mut self) -> Self {
+        self.native = self.native.as_ref().and_then(NativeSource::public_part);
+        self
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -2077,6 +2110,7 @@ pub struct TableCell {
 pub struct Table { pub id: Id, pub column_widths: Vec<i64>, pub rows: Vec<Vec<TableCell>>, #[serde(default)] pub style: Style }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "Boxing Image would change the public FlowBlock::Image(Node) constructor and patterns")]
 pub enum FlowBlock { Paragraph(Paragraph), Table(Table), Image(Node), Opaque { id: Id, label: String } }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Section { pub id: Id, pub setup: PageSetup, pub blocks: Vec<FlowBlock> }
@@ -2153,6 +2187,7 @@ pub struct Calibration { pub length: String, pub unit: String, pub pixel_span: S
 pub struct FigureImage { pub asset: AssetRef, pub origin: String, pub source_ref: Option<Id>, pub pixel_width: u32, pub pixel_height: u32, pub crop_pixel_rect: Option<PixelRect>, pub rotation_millidegrees: i32, pub calibration: Option<Calibration> }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "PanelBody::Plot(PlotSpec) is part of the public editor API")]
 pub enum PanelBody { Diagram(Diagram), Plot(PlotSpec), Image(FigureImage) }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FigurePanel { pub id: Id, pub bounds: Rect, pub label: String, pub body: PanelBody, #[serde(default)] pub style: Style }
@@ -2883,7 +2918,7 @@ impl OfficeEdit {
             | OfficeEdit::SetSheetView { .. } | OfficeEdit::SetWindowSplit { .. } | OfficeEdit::PaintFormats { .. }
             | OfficeEdit::ApplyCellStyle { .. } | OfficeEdit::AddCellStyle { .. } | OfficeEdit::EditCellStyle { .. }
             | OfficeEdit::DeleteCellStyle { .. } | OfficeEdit::RenameCellStyle { .. } | OfficeEdit::SetTableStyle { .. }
-            | OfficeEdit::ReplaceText { .. } | OfficeEdit::SetCellNote { .. } | OfficeEdit::DeleteCellNote { .. } | OfficeEdit::ThreadedComment { .. } | OfficeEdit::IgnoreErrors { .. } | OfficeEdit::ResetIgnoredErrors { .. }
+            | OfficeEdit::ReplaceText { .. } | OfficeEdit::SetCellNote { .. } | OfficeEdit::DeleteCellNote { .. } | OfficeEdit::ThreadedComment { .. } | OfficeEdit::IgnoreErrors { .. } | OfficeEdit::ResetIgnoredErrors
             | OfficeEdit::SetTableFilterButton { visible: false, .. } | OfficeEdit::CreateTable { header: false, .. } => &[],
         }
     }
@@ -3005,6 +3040,7 @@ pub struct TextPosition { pub paragraph_id: Id, pub grapheme_index: u32, pub tra
 pub struct HitTestResult { pub node_id: Id, pub position: Option<TextPosition> }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant, reason = "Text holds a public ShapedText and boxing it adds a heap allocation per rendered line")]
 pub enum Primitive {
     /// One visual line; origin is the aligned baseline in page EMU, shaped glyphs are relative.
     Text { node_id: Id, bounds: Rect, origin: Point, text: String, style: Style, shaped: ShapedText },
@@ -3656,7 +3692,7 @@ mod tests {
 
         let ext = NodeExt { image_crop_pixel_rect: Some(crop), ..NodeExt::default() };
         assert!(ext.set_fields().contains(&"image_crop_pixel_rect"));
-        assert_eq!(serde_json::to_value(&NodeExt::default()).unwrap(), serde_json::json!({}), "unset crop adds no legacy node JSON");
+        assert_eq!(serde_json::to_value(NodeExt::default()).unwrap(), serde_json::json!({}), "unset crop adds no legacy node JSON");
         assert_eq!(serde_json::to_value(ext).unwrap()["image_crop_pixel_rect"], serde_json::to_value(crop).unwrap());
     }
     #[test] fn canvas_video_uses_a_distinct_kind_and_an_optional_png_poster_asset() {
@@ -3701,9 +3737,19 @@ mod tests {
         assert_eq!(json_hash(&A { z: 7, a: "0.10".into() }).unwrap(), json_hash(&B { a: "0.10".into(), z: 7 }).unwrap());
         assert_eq!(canonical_json(&serde_json::json!({"z":1,"a":{"y":2,"b":3}})).unwrap(), "{\"a\":{\"b\":3,\"y\":2},\"z\":1}");
     }
+    #[test] fn scale_audit_canonical_json_preserves_escaping_and_array_order() {
+        let item = serde_json::json!({"한": [true, null, -1.25, {"z":0,"a":1}], "a\"": "\n\\"});
+        let input = Value::Array(vec![item; 2]);
+        let encoded = canonical_json(&input).unwrap();
+        let expected = r#"{"a\"":"\n\\","한":[true,null,-1.25,{"a":1,"z":0}]}"#;
+        assert_eq!(encoded, format!("[{expected},{expected}]"));
+    }
     #[test] fn unicode_version_and_grapheme_scalar_mapping_are_fixed() {
         assert_eq!(unicode_segmentation::UNICODE_VERSION, (16, 0, 0));
         let text = "A한e\u{0301}B";
+        assert_eq!(grapheme_to_byte("", 0).unwrap(), 0);
+        assert_eq!(grapheme_to_byte(text, 0).unwrap(), 0);
+        assert_eq!(grapheme_to_byte(text, 2).unwrap(), 4);
         assert_eq!(grapheme_to_scalar(text, 3).unwrap(), 4);
         assert_eq!(grapheme_to_byte(text, 4).unwrap(), text.len());
         assert!(grapheme_to_byte(text, 5).is_err());
@@ -4480,6 +4526,10 @@ mod public_view_tests {
         let text = serde_json::to_string(&view).unwrap();
         assert!(!text.contains("raw package XML") && !text.contains("pw123") && !text.contains("mapping text"));
         assert_eq!(artifact.native.as_ref().map(|native| native.preserved.len()), Some(4), "the stored artifact keeps every key");
+        let title = artifact.title.as_ptr();
+        let moved = artifact.into_public_view();
+        assert_eq!(moved.title.as_ptr(), title);
+        assert_eq!(serde_json::to_string(&moved).unwrap(), text);
     }
 
     #[test]

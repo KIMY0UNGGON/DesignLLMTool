@@ -354,6 +354,47 @@ mod turn_tests {
     }
 
     #[test]
+    fn scale_audit_word_script_clusters_use_logical_boundaries() {
+        let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
+        let renderer = Renderer::new(&fonts).unwrap();
+        let style = Style {
+            font_family: "Times New Roman".into(),
+            shaping: Some(designllm_contracts::TextShaping { word_fonts: true, ..Default::default() }),
+            ..Default::default()
+        };
+        for text in ["اللغة العربية 0123", "हिन्दी भाषा 0123", "ภาษาไทย 0123"] {
+            let shaped = renderer.shape_text(text, &style).unwrap();
+            let starts: std::collections::BTreeSet<_> = shaped.glyphs.iter().map(|g| g.grapheme_start).collect();
+            for glyph in &shaped.glyphs {
+                let next = starts.range(glyph.grapheme_start + 1..).next().copied();
+                assert_eq!(glyph.grapheme_end, next.unwrap_or(shaped.caret_x.len() as u32 - 1));
+            }
+        }
+    }
+
+    #[test]
+    fn scale_audit_long_run_preserves_cluster_positions() {
+        let renderer = renderer();
+        let text = "a".repeat(10_000);
+        let style = Style::default();
+        let shaped = renderer.shape_text(&text, &style).unwrap();
+        assert_eq!(shaped.glyphs.len(), text.len());
+        let mut x = 0;
+        for (i, glyph) in shaped.glyphs.iter().enumerate() {
+            assert_eq!((glyph.grapheme_start, glyph.grapheme_end), (i as u32, i as u32 + 1));
+            assert_eq!(shaped.caret_x[i], x);
+            x += glyph.advance_x;
+        }
+        assert_eq!(shaped.caret_x[text.len()], x);
+        assert_eq!(x, shaped.size.width);
+        let mixed = renderer.shape_text("a\tq\u{301}가", &style).unwrap();
+        assert_eq!(mixed.caret_x.len(), 5);
+        assert_eq!(mixed.caret_x[1], mixed.caret_x[2]);
+        assert!(mixed.glyphs.iter().filter(|g| g.grapheme_start == 2).count() >= 2);
+        assert!(mixed.glyphs.iter().all(|g| g.grapheme_end == g.grapheme_start + 1));
+    }
+
+    #[test]
     fn horizontal_scale_changes_ink_and_advances_once_about_each_pen() {
         let renderer = renderer();
         let origin = designllm_contracts::Point { x: EMU_PER_INCH, y: 2 * EMU_PER_INCH };

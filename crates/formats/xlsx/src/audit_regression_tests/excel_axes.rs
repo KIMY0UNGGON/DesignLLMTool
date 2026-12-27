@@ -116,11 +116,13 @@ pub(super) fn engine_open(bytes: &[u8], kind: ArtifactKind, assets: &Assets) -> 
 
 /// Applies the case's edit. Ok(saved bytes) or Err(refusal text).
 pub(super) fn run(bytes: &[u8], kind: ArtifactKind, op: Operation) -> Result<Vec<u8>, String> {
-    let assets = Assets::default();
-    let ctx = EngineContext { assets: &assets, renderer: &Renderer };
-    let book = engine_open(bytes, kind, &assets);
-    let changed = WorkbookEngine.prepare_change(&book, &[op], &ctx).map_err(|e| e.message)?.artifact;
-    Ok(WorkbookEngine.encode_native(&changed, &ctx).unwrap().bytes)
+    builtin_formats::with_locale("ko-KR", || {
+        let assets = Assets::default();
+        let ctx = EngineContext { assets: &assets, renderer: &Renderer };
+        let book = engine_open(bytes, kind, &assets);
+        let changed = WorkbookEngine.prepare_change(&book, &[op], &ctx).map_err(|e| e.message)?.artifact;
+        Ok(WorkbookEngine.encode_native(&changed, &ctx).unwrap().bytes)
+    })
 }
 
 pub(super) fn touch(text: &str) -> Operation {
@@ -381,6 +383,35 @@ fn series_ref(ser: roxmltree::Node, names: &[&str]) -> Value {
     names.iter().filter_map(|n| kid(ser, n)).flat_map(|e| e.children()).find_map(|r| kid(r, "f")).and_then(|f| f.text()).map(|t| json!(t)).unwrap_or(Value::Null)
 }
 
+/// Match excel_reopen.py's notation for lone UTF-16 units. Do not decode a literal underscore twice.
+fn reopen_text(mut text: &str) -> String {
+    let mut out = String::new();
+    while let Some(i) = text.find("_x") {
+        out.push_str(&text[..i]);
+        text = &text[i..];
+        let code = text.get(2..6).filter(|_| text.as_bytes().get(6) == Some(&b'_'))
+            .and_then(|digits| u16::from_str_radix(digits, 16).ok());
+        match code {
+            Some(0x005F) => out.push('_'),
+            Some(unit @ 0xD800..=0xDFFF) => out.push_str(&format!("<U+{unit:04X}>")),
+            _ => {
+                out.push('_');
+                text = &text[1..];
+                continue;
+            }
+        }
+        text = &text[7..];
+    }
+    out + text
+}
+
+#[test]
+fn surrogate_reopen_view_separates_literal_and_cut_units() {
+    assert_eq!(reopen_text("_x005F_xDE03__xD83D_"), "_xDE03_<U+D83D>");
+    assert_eq!(reopen_text("_xDE03__x005F_xDE03_"), "<U+DE03>_xDE03_");
+    assert_eq!(reopen_text("_xDE03__xD83D_"), "<U+DE03><U+D83D>");
+}
+
 /// The product's reading of a saved workbook, as compared with Excel's: sheets (order and state), every cell with a value or
 /// a formula as `Sheet!A1 -> {t, v, f}` (shared and inline strings are `str`), pivot table ranges, and per chart the series
 /// references in plot order.
@@ -423,6 +454,7 @@ pub(super) fn reopen_view(bytes: &[u8]) -> Value {
             if f.is_none() && value.is_none() {
                 continue;
             }
+            let value = if t == "str" { value.map(|v| if v.contains("_x") { reopen_text(&v) } else { v }) } else { value };
             let mut cell = json!({"t": t, "v": value});
             if let Some(f) = f {
                 cell["f"] = json!(f.text().unwrap_or(""));
@@ -618,7 +650,8 @@ pub(super) fn reopen_compare(module: &str, produced: &[Produced], records: &BTre
 /// The reopen comparison of the modules made here, plus the listed lines of the other modules (checked where they are made).
 fn reopen_replay() -> (BTreeMap<String, String>, BTreeMap<String, String>) {
     let records = reopen_records(REOPEN);
-    let makers: [(&str, fn() -> Vec<Produced>); 5] = [
+    type Maker = fn() -> Vec<Produced>;
+    let makers: [(&str, Maker); 5] = [
         ("axes", products),
         ("sheets", super::excel_sheets::products),
         ("pivot", super::excel_pivot::products),

@@ -324,7 +324,7 @@ impl DesktopApp {
                     ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), if response.hovered() { palette.surface_2 } else { palette.field });
                     ui.painter().rect_stroke(rect, CornerRadius::same(theme::RADIUS_CONTROL), Stroke::new(1.0, palette.derived(theme::Derived::DangerRing)), StrokeKind::Outside);
                     icon16(ui, Pos2::new(rect.left() + 8.0, rect.center().y - 8.0), default_icon, palette.ink_2);
-                    ui.painter().text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), font, palette.ink);
+                    ui.painter().text(Pos2::new(rect.left() + 30.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), font, palette.ink);
                     widgets::button_info(&response, &crate::i18n::tr(label));
                     widgets::focus_ring(ui, &response, palette);
                     back = response.clicked();
@@ -601,7 +601,7 @@ impl DesktopApp {
                 let mut prompt = self.home.prompt.clone();
                 let font = theme::display_font(false, 15.0);
                 // 2 px padding plus the half-leading of the 22 px line (egui rows are 18 high).
-                let response = widgets::edit_area(ui, &palette, &mut prompt, widgets::Field {
+                let response = widgets::edit_area(ui, palette, &mut prompt, widgets::Field {
                     hint: "무엇을 만들까요?",
                     record: Some("무엇을 만들까요?"),
                     width: inner_width,
@@ -829,11 +829,11 @@ impl DesktopApp {
             ui.painter().rect_filled(rect, CornerRadius::same(theme::RADIUS_CONTROL), palette.field);
             ui.painter().rect_stroke(rect, CornerRadius::same(theme::RADIUS_CONTROL), Stroke::new(1.0, palette.line_strong), StrokeKind::Inside);
             let small = theme::font(theme::Type::Caption);
-            ui.painter().text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&prefix), small.clone(), palette.ink_3);
-            ui.painter().text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(&unit), small, palette.ink_3);
+            ui.painter().text(Pos2::new(rect.left() + 8.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(prefix), small.clone(), palette.ink_3);
+            ui.painter().text(Pos2::new(rect.right() - 8.0, rect.center().y), Align2::RIGHT_CENTER, crate::i18n::tr(unit), small, palette.ink_3);
             let inner = Rect::from_min_max(Pos2::new(rect.left() + 24.0, rect.center().y - 9.0), Pos2::new(rect.right() - 30.0, rect.center().y + 9.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            let response = widgets::edit_line(&mut child, &palette, text, widgets::Field {
+            let response = widgets::edit_line(&mut child, palette, text, widgets::Field {
                 width: inner.width(),
                 font: Some(theme::font(theme::Type::Body)),
                 color: Some(palette.ink),
@@ -925,7 +925,7 @@ impl DesktopApp {
                 }
             }
             if !any {
-                ui.label(crate::i18n::tr(&if self.runner_models.checking() { "AI 로그인 확인 중…" } else { "로그인된 AI가 없습니다" }));
+                ui.label(crate::i18n::tr(if self.runner_models.checking() { "AI 로그인 확인 중…" } else { "로그인된 AI가 없습니다" }));
             }
             if !self.runner_models.available(&self.ai_runtime) { return; }
             crate::widgets::menu_separator(ui, palette);
@@ -1042,7 +1042,7 @@ impl DesktopApp {
             // Mockup `.tile`: 12 px padding, the 48 px icon, 8 px, then the 12/16 label.
             icons::paint(ui, Rect::from_min_size(Pos2::new(tile.center().x - 24.0, tile.top() + 12.0), Vec2::splat(48.0)), icon, palette.ink_2);
             let (font, ink) = if selected { (theme::display_font(true, 12.0), palette.accent_ink) } else { (theme::display_font(false, 12.0), palette.ink) };
-            ui.painter().text(Pos2::new(tile.center().x, tile.top() + 12.0 + 48.0 + 8.0 + 8.0), Align2::CENTER_CENTER, crate::i18n::tr(&*label), font, ink);
+            ui.painter().text(Pos2::new(tile.center().x, tile.top() + 12.0 + 48.0 + 8.0 + 8.0), Align2::CENTER_CENTER, crate::i18n::tr(label), font, ink);
             widgets::focus_ring(ui, &response, palette);
             widgets::control_info(&response, &crate::i18n::tr(label), egui::accesskit::Role::Button, Some(selected));
             if response.clicked() {
@@ -1072,7 +1072,7 @@ impl DesktopApp {
             } else if response.hovered() {
                 ui.painter().rect_filled(rect, corner, palette.surface_2);
             }
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr(&label), font, color);
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr(label), font, color);
             widgets::control_info(&response, &crate::i18n::tr(label), egui::accesskit::Role::Tab, Some(selected));
             widgets::focus_ring(ui, &response, palette);
             if response.clicked() && !selected {
@@ -1089,7 +1089,7 @@ impl DesktopApp {
             ui.painter().rect_filled(tray, CornerRadius::same(8), palette.surface_2);
             for (index, (icon, list, label)) in [("view-list", true, "목록"), ("layout-grid", false, "격자")].into_iter().enumerate() {
                 let button = Rect::from_min_size(tray.min + Vec2::new(2.0 + index as f32 * 32.0, 2.0), Vec2::new(30.0, 28.0));
-                let response = ui.interact(button, ui.id().with(("home-view", index)), Sense::click()).on_hover_text(crate::i18n::tr(&label));
+                let response = ui.interact(button, ui.id().with(("home-view", index)), Sense::click()).on_hover_text(crate::i18n::tr(label));
                 // The template tab is always a grid (lead ruling 26).
                 let shown_list = self.home.list_view && self.home.tab != HomeTab::Templates;
                 let on = list == shown_list;
@@ -1135,7 +1135,7 @@ impl DesktopApp {
         // A child ui, so that the field does not move the column's cursor (`put` would).
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
         let mut search_text = self.home.search.clone();
-        let edited = widgets::edit_line(&mut child, &palette, &mut search_text, widgets::Field {
+        let edited = widgets::edit_line(&mut child, palette, &mut search_text, widgets::Field {
             width: field.width(),
             font: Some(theme::font(theme::Type::Body)),
             color: Some(palette.ink),
@@ -1244,7 +1244,7 @@ impl DesktopApp {
         let title_width = verbatim_width(ui, &title, &font);
         ui.painter().text(left_center, Align2::LEFT_CENTER, &title, font.clone(), palette.ink);
         if !extension.is_empty() {
-            ui.painter().text(left_center + Vec2::new(title_width + 12.0, 0.0), Align2::LEFT_CENTER, crate::i18n::tr(&extension), font, palette.ink_3);
+            ui.painter().text(left_center + Vec2::new(title_width + 12.0, 0.0), Align2::LEFT_CENTER, crate::i18n::tr(extension), font, palette.ink_3);
         }
     }
 
@@ -1433,7 +1433,7 @@ fn preset_menu(ui: &mut Ui, palette: &theme::Palette, ids: &[&str], current: Opt
             };
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::hover());
             // tokens `menu.caption`: padding 6 above and 2 below a 16 px line.
-            ui.painter().text(Pos2::new(rect.left() + 8.0, rect.top() + 6.0 + 8.0), Align2::LEFT_CENTER, crate::i18n::tr(&caption), theme::font(theme::Type::Caption), palette.ink_3);
+            ui.painter().text(Pos2::new(rect.left() + 8.0, rect.top() + 6.0 + 8.0), Align2::LEFT_CENTER, crate::i18n::tr(caption), theme::font(theme::Type::Caption), palette.ink_3);
         }
         let name = match preset.id {
             "phone" => "휴대폰",
@@ -1487,8 +1487,8 @@ fn two_line_width(ui: &Ui, caption: &str, value: &str, small: &FontId, body: &Fo
 /// The caption (11/14 `ink-3`) over the value (13/17 `ink`), centred as a 31 px block, and the chevron.
 fn paint_two_line(ui: &Ui, palette: &theme::Palette, rect: Rect, caption: &str, value: &str) {
     let top = rect.center().y - 15.5;
-    ui.painter().text(Pos2::new(rect.left() + 12.0, top + 7.0), Align2::LEFT_CENTER, crate::i18n::tr(&caption), theme::display_font(false, 11.0), palette.ink_3);
-    ui.painter().text(Pos2::new(rect.left() + 12.0, top + 14.0 + 8.5), Align2::LEFT_CENTER, crate::i18n::tr(&value), theme::display_font(false, 13.0), palette.ink);
+    ui.painter().text(Pos2::new(rect.left() + 12.0, top + 7.0), Align2::LEFT_CENTER, crate::i18n::tr(caption), theme::display_font(false, 11.0), palette.ink_3);
+    ui.painter().text(Pos2::new(rect.left() + 12.0, top + 14.0 + 8.5), Align2::LEFT_CENTER, crate::i18n::tr(value), theme::display_font(false, 13.0), palette.ink);
     icon16(ui, Pos2::new(rect.right() - 26.0, rect.center().y - 8.0), "chev-down", palette.ink_3);
 }
 
@@ -1550,7 +1550,7 @@ fn paint_agent(ui: &Ui, palette: &theme::Palette, center: Pos2, mark: AgentMark,
     if glyph == "mcp" {
         icons::paint(ui, Rect::from_center_size(center, Vec2::splat(mark.mcp_icon)), "mcp", palette.on_agent);
     } else {
-        painter.text(center, Align2::CENTER_CENTER, crate::i18n::tr(&glyph), theme::font(mark.glyph_type), palette.on_agent);
+        painter.text(center, Align2::CENTER_CENTER, crate::i18n::tr(glyph), theme::font(mark.glyph_type), palette.on_agent);
     }
     let tau = std::f32::consts::TAU;
     let ring = Stroke::new(mark.ring_width, color);

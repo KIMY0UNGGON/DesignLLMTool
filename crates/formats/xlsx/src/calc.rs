@@ -19,10 +19,29 @@ const AFTER_CALC: [&str; 9] = ["oleSize", "customWorkbookViews", "pivotCaches", 
 pub(super) fn text_function(formula: &str) -> bool {
     let Some((name, _)) = formula.split_once('(') else { return false };
     ["LEN", "FIND", "SEARCH"].iter().any(|n| name.eq_ignore_ascii_case(n))
-        || (crate::builtin_formats::korean() && ["LENB", "FINDB", "SEARCHB", "LEFTB", "MIDB"].iter().any(|n| name.eq_ignore_ascii_case(n)))
+        || (crate::builtin_formats::korean() && ["LENB", "FINDB", "SEARCHB", "LEFTB", "MIDB", "MID", "LEFT", "RIGHT", "REPLACE", "REPLACEB"].iter().any(|n| name.eq_ignore_ascii_case(n)))
 }
 
-pub(super) fn text_result(formula: &str, mut lookup: impl FnMut(&str) -> Option<String>) -> Option<String> {
+fn slice_units(text: &str, start: usize, end: usize, bytes: bool, left: bool, units: &mut Vec<u16>) {
+    let mut i = 0;
+    for ch in text.chars() {
+        let width = if !bytes { ch.len_utf16() } else if ch.is_ascii() || (left && ch.len_utf16() == 2) { 1 } else { 2 };
+        let next = i + width;
+        if next > start && i < end {
+            if i >= start && next <= end {
+                units.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+            } else if ch.len_utf16() == 2 {
+                units.push(ch.encode_utf16(&mut [0; 2])[usize::from(start > i)]);
+            } else {
+                units.push(b' ' as u16);
+            }
+        }
+        i = next;
+        if i >= end { break; }
+    }
+}
+
+pub(super) fn text_result(formula: &str, surrogates: &mut Vec<usize>, mut lookup: impl FnMut(&str) -> Option<String>) -> Option<String> {
     if !text_function(formula) { return None; }
     let (name, args) = crate::refshift::simple_args(formula)?;
     let name = name.to_ascii_uppercase();
@@ -54,36 +73,61 @@ pub(super) fn text_result(formula: &str, mut lookup: impl FnMut(&str) -> Option<
             let count = if name.ends_with('B') { prefix.chars().map(width).sum() } else { prefix.encode_utf16().count() };
             Some((count + 1).to_string())
         }
-        ("LEFTB", [arg] | [arg, _]) | ("MIDB", [arg, _, _]) => {
+        ("LEFT" | "RIGHT", [arg] | [arg, _]) => {
             let text = value(arg)?;
+            if !text.chars().any(|ch| ch.len_utf16() == 2) { return None; }
+            let count = args.get(1).unwrap_or(&"1").parse::<usize>().ok()?;
+            let first = if name == "LEFT" { 0 } else { text.chars().count().saturating_sub(count) };
+            let result: String = text.chars().skip(first).take(count).collect();
+            Some(format!("\"{}\"", result.replace('"', "\"\"")))
+        }
+        ("LEFTB", [arg] | [arg, _]) | ("MIDB" | "MID", [arg, _, _]) | ("REPLACE" | "REPLACEB", [arg, _, _, _]) => {
+            let text = value(arg)?;
+            let existing = matches!(name.as_str(), "MIDB" | "LEFTB");
             let left = name == "LEFTB";
             let (start, count) = if left { (0, args.get(1).unwrap_or(&"1").parse::<usize>().ok()?) }
                 else { (args[1].parse::<usize>().ok()?.checked_sub(1)?, args[2].parse::<usize>().ok()?) };
-            if count == 0 { return Some(r#""""#.into()); }
-            let end = start.checked_add(count)?;
-            let mut units = Vec::new();
-            let mut i = 0;
-            for ch in text.chars() {
-                let next = i + if left && ch.len_utf16() == 2 { 1 } else { width(ch) };
-                if next > start && i < end {
-                    if i >= start && next <= end {
-                        units.extend(ch.encode_utf16(&mut [0; 2]).iter().copied());
-                    } else if ch.len_utf16() == 2 {
-                        units.push(ch.encode_utf16(&mut [0; 2])[usize::from(start > i)]);
-                    } else {
-                        units.push(b' ' as u16);
+            // Excel 16 treats a zero-length insertion inside a DBCS character differently at the end.
+            if name == "REPLACEB" && count == 0 {
+                let mut at = 0;
+                for (byte, ch) in text.char_indices() {
+                    if at >= start { break; }
+                    at += width(ch);
+                    if at > start && ch.len_utf16() == 1 {
+                        let mut result = if byte + ch.len_utf8() == text.len() { text.clone() } else { format!("{} ", &text[..byte]) };
+                        result.push_str(&value(args[3])?);
+                        if result.encode_utf16().count() > 32767 { return None; }
+                        return Some(format!("\"{}\"", result.replace('"', "\"\"")));
                     }
                 }
-                i = next;
-                if i >= end { break; }
+            }
+            if !existing && !text.chars().any(|ch| ch.len_utf16() == 2) { return None; }
+            let end = start.checked_add(count)?;
+            let mut units = Vec::new();
+            let bytes = name.ends_with('B');
+            if name.starts_with("REPLACE") {
+                let replacement = value(args[3])?;
+                if count == 0 && replacement.is_empty() {
+                    return Some(format!("\"{}\"", text.replace('"', "\"\"")));
+                }
+                slice_units(&text, 0, start, bytes, false, &mut units);
+                units.extend(replacement.encode_utf16());
+                slice_units(&text, end, usize::MAX, bytes, false, &mut units);
+                if units.len() > 32767 { return None; }
+            } else if count != 0 {
+                slice_units(&text, start, end, bytes, left, &mut units);
             }
             let mut result = String::new();
             for ch in char::decode_utf16(units) {
                 match ch {
                     Ok(ch) => result.push(ch),
-                    Err(err) => result.push_str(&format!("_x{:04X}_", err.unpaired_surrogate())),
+                    Err(err) => {
+                        surrogates.push(result.len());
+                        result.push_str(&format!("_x{:04X}_", err.unpaired_surrogate()));
+                    }
                 }
             }
+            if !existing && surrogates.is_empty() { return None; }
             Some(format!("\"{}\"", result.replace('"', "\"\"")))
         }
         _ => None,
@@ -92,6 +136,31 @@ pub(super) fn text_result(formula: &str, mut lookup: impl FnMut(&str) -> Option<
 
 /// A cell of a worksheet: zero-based sheet index, row and column, as the model indexes them.
 pub(crate) type Key = (usize, i32, i32);
+
+/// Byte offsets of generated UTF-16 escapes in each unquoted formula result. Literal tokens have no entry.
+pub(super) type Surrogates = BTreeMap<Key, Vec<usize>>;
+
+/// Only a bare same-sheet reference copies a value without transforming its text.
+pub(super) fn copy_surrogates(doc: &roxmltree::Document<'_>, index: usize, positions: &mut Surrogates, manual: Option<&BTreeSet<Key>>) {
+    let mut pending: Vec<_> = positions.range((index, 0, 0)..(index + 1, 0, 0)).map(|(&key, _)| key).collect();
+    if pending.is_empty() { return; }
+    let mut references = BTreeMap::<Key, Vec<Key>>::new();
+    for cell in doc.descendants().filter(|n| n.has_tag_name((NS, "c"))) {
+        let Some(f) = sheet::child(cell, "f").filter(|f| f.attribute("t").is_none()) else { continue };
+        let Some((r, c)) = f.text().and_then(crate::refshift::single_cell) else { continue };
+        let Some((row, col)) = cell.attribute("r").and_then(|v| sheet::coordinate(v).ok()) else { continue };
+        references.entry((index, r, c)).or_default().push((index, row, col));
+    }
+    while let Some(source) = pending.pop() {
+        // A partial recalculation uses retained source values, which can differ from the fresh calculation.
+        if manual.is_some_and(|keys| !keys.is_empty() && !keys.contains(&source)) { continue; }
+        let Some(targets) = references.remove(&source) else { continue };
+        for target in targets {
+            positions.insert(target, positions[&source].clone());
+            pending.push(target);
+        }
+    }
+}
 
 /// A formula cell as the file stores it: the `<f>` element (its text and attributes, to see whether the formula changed)
 /// and the cached `<v>` result. Error results are not cached here; they are evaluated again.
@@ -190,7 +259,7 @@ pub(crate) fn changed(before: &BTreeMap<Key, Formula>, after: &BTreeMap<Key, For
 
 /// The formula cells of one sheet, or of every sheet when `sheet` is `None`.
 pub(crate) fn keys(formulas: &BTreeMap<Key, Formula>, sheet: Option<usize>) -> BTreeSet<Key> {
-    formulas.keys().filter(|(s, _, _)| sheet.map_or(true, |index| *s == index)).copied().collect()
+    formulas.keys().filter(|(s, _, _)| sheet.is_none_or(|index| *s == index)).copied().collect()
 }
 
 pub(crate) fn cached_keys(formulas: &BTreeMap<Key, Formula>, recalc: &BTreeSet<Key>) -> Vec<(u32, i32, i32)> {
@@ -287,8 +356,8 @@ mod tests {
         let part = "xl/worksheets/sheet1.xml";
         pkg.set_part(part, xml.into_bytes()).unwrap();
         for _ in 0..2 {
-            let (model, _) = crate::calculate(&pkg, None, None).unwrap();
-            sheet::refresh_calculation(&mut pkg, &[part.into()], &model).unwrap();
+            let (model, state) = crate::calculate(&pkg, None, None).unwrap();
+            sheet::refresh_calculation(&mut pkg, &[part.into()], &model, &state.surrogates).unwrap();
             let encoded = pkg.encode().unwrap();
             pkg = Package::open(&encoded).unwrap();
             let doc = sheet::document(pkg.part(part).unwrap()).unwrap();
@@ -363,8 +432,8 @@ mod tests {
             </sheetData></worksheet>"#;
         let part = "xl/worksheets/sheet1.xml";
         pkg.set_part(part, xml.as_bytes().to_vec()).unwrap();
-        let (model, _) = read_calc(&pkg.encode().unwrap(), None).unwrap();
-        crate::sheet::refresh_calculation_in(&mut pkg, &[part.to_owned()], &model, None, true).unwrap();
+        let (model, state) = read_calc(&pkg.encode().unwrap(), None).unwrap();
+        crate::sheet::refresh_calculation_in(&mut pkg, &[part.to_owned()], &model, &state.surrogates, None, true).unwrap();
         let bytes = pkg.encode().unwrap();
         let reopened = Package::open(&bytes).unwrap();
         let doc = crate::sheet::document(reopened.part(part).unwrap()).unwrap();

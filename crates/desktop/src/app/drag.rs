@@ -5,7 +5,7 @@ impl DesktopApp {
     /// `start_drag_at_scale` at display scale 1, for the tests that do not snap.
     #[cfg(test)]
     pub(super) fn start_drag(&mut self, node_id: String, page_index: u32, bounds: designllm_contracts::Rect, page_size: Size, page_rect: Rect, start: Pos2) {
-        self.start_drag_at_scale(node_id, page_index, bounds, page_size, page_rect, start, 1.0);
+        self.start_drag_at_scale(node_id, page_index, bounds, (page_size, page_rect), start, 1.0);
     }
 
     /// Starts a drag of a node in a window of display scale `pixels_per_point`. The drop snaps within 8 physical pixels at
@@ -15,8 +15,7 @@ impl DesktopApp {
         node_id: String,
         page_index: u32,
         bounds: designllm_contracts::Rect,
-        page_size: Size,
-        page_rect: Rect,
+        (page_size, page_rect): (Size, Rect),
         start: Pos2,
         pixels_per_point: f32,
     ) {
@@ -245,7 +244,7 @@ impl DesktopApp {
                         }
                     }
                     multi::DragDrop::Unchanged => {}
-                    multi::DragDrop::Reorder(operation) => operations.push(operation),
+                    multi::DragDrop::Reorder(operation) => operations.push(*operation),
                 }
             }
         } else {

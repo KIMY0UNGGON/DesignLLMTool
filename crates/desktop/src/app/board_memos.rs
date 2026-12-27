@@ -3,7 +3,7 @@
 use designllm_contracts::{ArtifactBody, ArtifactKind, CanvasBoardMemo, CanvasBoardMemoKind, Rect as EmuRect, Size, CAPABILITY_EXTENSION_BOARD_TITLES, EMU_PER_CSS_PX};
 use eframe::egui::{self, Align2, Color32, Context, CornerRadius, Id, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
-use super::{board::Tool, page_to_screen, screen_to_page_emu, BoardMemoEditor, BoardMemoGesture, BoardMemoMutation, DesktopApp, PendingAction};
+use super::{board::{EditorView, Tool}, page_to_screen, screen_to_page_emu, BoardMemoEditor, BoardMemoGesture, BoardMemoMutation, DesktopApp, PendingAction};
 use crate::theme;
 
 pub(super) const DEFAULT_MEMO_WIDTH: i64 = 240 * EMU_PER_CSS_PX;
@@ -581,7 +581,7 @@ impl DesktopApp {
         let title = if pending { "메모 저장 중" } else if outcome_uncertain { "메모 결과 확인 필요" } else { "메모 변경 보존됨" };
         // A notice at the top middle of the board, stacked with the board's other notices (68d).
         crate::widgets::dialog(ctx, &palette, Id::new("board-memo-conflict"), title, crate::widgets::DialogPlace::BoardTop(board_rect), |ui| {
-                        ui.label(crate::i18n::tr(&message.as_deref().unwrap_or("작업물의 최신 상태를 확인하고 있습니다. 메모를 보존했습니다.")));
+                        ui.label(crate::i18n::tr(message.as_deref().unwrap_or("작업물의 최신 상태를 확인하고 있습니다. 메모를 보존했습니다.")));
                         ui.label(crate::i18n::tr(&format!(
                             "작업물 {} · 페이지 {} ({}) · 기준 revision {} · 페이지 메모 {}개 → {}개",
                             artifact_id,
@@ -654,7 +654,6 @@ impl DesktopApp {
         let Some(gesture) = self.board_memo_gesture.as_ref() else { return };
         let page_index = gesture.page_index;
         let current_view = self.view_ref();
-        let current_tool = current_view.tool;
         let current_page_state = self.current_memo_page_state(page_index);
         let same_target_page = current_page_state.as_ref().is_some_and(|(artifact_id, page_id, _)| {
             artifact_id == &gesture.artifact_id && page_id == &gesture.page_id
@@ -679,11 +678,9 @@ impl DesktopApp {
             }
             observe_gesture_transform(
                 gesture,
-                current_tool,
+                &current_view,
                 space_down,
                 space_changed_this_frame,
-                current_view.zoom,
-                current_view.pan,
                 same_target_page,
                 current_page_rect,
                 current_transform_id.as_deref(),
@@ -1227,21 +1224,19 @@ impl DesktopApp {
 
 fn observe_gesture_transform(
     gesture: &mut BoardMemoGesture,
-    current_tool: Tool,
+    view: &EditorView,
     space_down: bool,
     space_changed_this_frame: bool,
-    current_zoom: f32,
-    current_pan: Vec2,
     same_target_page: bool,
     current_page_rect: Option<Rect>,
     current_transform_id: Option<&str>,
 ) {
     let changed = same_target_page && (
-        current_tool != gesture.tool_at_start
+        view.tool != gesture.tool_at_start
             || space_down != gesture.space_down_at_start
             || space_changed_this_frame
-            || current_zoom.to_bits() != gesture.zoom_at_start.to_bits()
-            || current_pan != gesture.pan_at_start
+            || view.zoom.to_bits() != gesture.zoom_at_start.to_bits()
+            || view.pan != gesture.pan_at_start
             || current_page_rect != Some(gesture.page_rect)
             || current_transform_id != gesture.transform_id_at_start.as_deref()
     );
@@ -1356,7 +1351,7 @@ impl MemoBar<'_> {
                         });
                         if let Some(notice) = self.notice {
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(crate::i18n::tr(&notice)).font(theme::font(theme::Type::Caption)).color(palette.ink_2));
+                                ui.label(egui::RichText::new(crate::i18n::tr(notice)).font(theme::font(theme::Type::Caption)).color(palette.ink_2));
                                 if crate::widgets::text_button(ui, palette, "초안 복사", palette.ink_2).clicked() { actions.copy = true; }
                                 if crate::widgets::text_button(ui, palette, "초안 버리기", palette.ink_2).clicked() { actions.discard = true; }
                             });

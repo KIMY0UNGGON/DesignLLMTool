@@ -193,7 +193,7 @@ pub fn edit_chart_cell(bytes: &[u8], sheet_name: &str, addr: &str, value: &str) 
     sheet::rename_chart_header(&mut pkg, part, r, c, value.trim_start_matches('\''))?;
     let (after, state) = read_calc(&pkg.encode()?, Some(&BTreeSet::new()))?;
     if !state.special_complete || !state.array_complete || !state.source_complete { return Err(invalid("formula calculation could not be completed")); }
-    sheet::refresh_calculation(&mut pkg, &parts, &after)?;
+    sheet::refresh_calculation(&mut pkg, &parts, &after, &state.surrogates)?;
     let names = after.get_worksheets_properties();
     let mut changed = BTreeMap::new();
     for pos in after.get_all_cells() {
@@ -218,12 +218,14 @@ pub fn edit_chart_cell(bytes: &[u8], sheet_name: &str, addr: &str, value: &str) 
 /// The calculation copy with each formula cell that has no cached value holding empty text. Excel shows such a formula on a loop as
 /// empty text (measured: `testdata/06_sheet_scoped_names.xlsx`), and the engine keeps the value it is given there. Formulas that are not
 /// on a loop are calculated as before. Expand supported 3-D aggregates without changing the saved formula.
-fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo]) -> DltResult<(bool, bool)> {
+fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo], manual: Option<&BTreeSet<calc::Key>>) -> DltResult<(bool, bool, calc::Surrogates)> {
     let mut pivots_complete = true;
     let mut edited_any = false;
     let names = structural::names(package)?;
     let defined = names::list(package)?;
     let mut tables = BTreeMap::new();
+    let strings = sheet::SharedStrings::default();
+    let mut surrogates = calc::Surrogates::new();
     let mut expansion_budget = designllm_package::Limits::default().max_entry_bytes;
     for (index, part) in sheet::parts(package)?.into_iter().enumerate() {
         if sheet::part_kind(package, &part)? != "worksheet" {
@@ -248,7 +250,9 @@ fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo])
                     })
                     .or_else(|| {
                         if formula.attribute("t").is_some() { return None; }
-                        calc::text_result(text, |arg| {
+                        let mut positions = Vec::new();
+                        let decoded = sheet::formula_literals(text, false);
+                        let result = calc::text_result(decoded.as_deref().unwrap_or(text), &mut positions, |arg| {
                             let addr = arg.replace('$', "").to_ascii_uppercase();
                             sheet::coordinate(&addr).ok()?;
                             let cells = plain.get_or_insert_with(|| doc.descendants().filter(|n| n.tag_name().name() == "c" && sheet::child(*n, "f").is_none())
@@ -256,11 +260,16 @@ fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo])
                             let cell = *cells.get(addr.as_str())?;
                             match cell.attribute("t")? {
                                 "inlineStr" => Some(sheet::string_item_text(sheet::child(cell, "is")?)),
-                                "s" => sheet::shared_string(package, sheet::child(cell, "v")?.text()?.parse().ok()?).ok(),
+                                "s" => strings.get(package, sheet::child(cell, "v")?.text()?.parse().ok()?).ok(),
                                 "str" => Some(sheet::decode_xstring(sheet::child(cell, "v")?.text()?)),
                                 _ => None,
                             }
-                        }).filter(|result| result.chars().all(designllm_package::xml::is_xml_char))
+                        }).filter(|result| result.chars().all(designllm_package::xml::is_xml_char)).or(decoded)?;
+                        if !positions.is_empty() {
+                            let (row, col) = sheet::coordinate(cell.attribute("r")?).ok()?;
+                            surrogates.insert((index, row, col), positions);
+                        }
+                        Some(result)
                     }).or_else(|| {
                         if structured.is_empty() || !text.contains('[') { return None; }
                         let (row, col) = sheet::coordinate(cell.attribute("r")?).ok()?;
@@ -285,6 +294,7 @@ fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo])
                 edits.push(designllm_package::xml::set_attribute(bytes, &cell.range(), "t", "str")?);
                 edits.push(designllm_package::xml::insert_at(formula.range().end, r#"<v xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"></v>"#));
             }
+            calc::copy_surrogates(&doc, index, &mut surrogates, manual);
             edits
         };
         if !edits.is_empty() {
@@ -293,7 +303,7 @@ fn prepare_formulas(package: &mut Package, structured: &[table_refs::TableInfo])
             edited_any = true;
         }
     }
-    Ok((edited_any, pivots_complete))
+    Ok((edited_any, pivots_complete, surrogates))
 }
 
 fn blank() -> DltResult<Vec<u8>> {
@@ -317,7 +327,7 @@ fn blank() -> DltResult<Vec<u8>> {
 }
 
 /// The calculation state of a loaded workbook: its mode, and whether a manual recalculation is pending.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CalcState {
     pub(crate) mode: WorkbookCalcMode,
     pub(crate) pending: bool,
@@ -325,6 +335,7 @@ pub(crate) struct CalcState {
     array_complete: bool,
     source_complete: bool,
     safety_tracked: bool,
+    surrogates: calc::Surrogates,
 }
 
 fn incomplete_calculation() -> Diagnostic {
@@ -372,27 +383,32 @@ fn calculate(package: &Package, bytes: Option<&[u8]>, recalc: Option<&BTreeSet<c
     let mut copy = package.clone();
     let (mut changed, special_functions, array_formulas) = sheet::calculation_copy(&mut copy)?;
     let tables = table_refs::calculation_tables(&copy);
-    let (expanded, pivots_complete) = prepare_formulas(&mut copy, &tables)?;
+    let mode = calc::mode(package)?;
+    let manual = if mode == WorkbookCalcMode::Manual { recalc } else { None };
+    let (expanded, pivots_complete, surrogates) = prepare_formulas(&mut copy, &tables, manual)?;
     changed |= expanded;
     changed |= names::bind_for_calculation(&mut copy, &tables)?;
-    let encoded;
-    let prepared = match bytes {
-        Some(bytes) if !changed => bytes,
-        _ => { encoded = copy.encode()?; &encoded }
+    drop(tables);
+    let mut workbook = {
+        let encoded;
+        let prepared = match bytes {
+            Some(bytes) if !changed => bytes,
+            _ => { encoded = copy.encode()?; &encoded }
+        };
+        std::panic::catch_unwind(|| load_from_xlsx_bytes(prepared, "Workbook", "en", "UTC"))
+            .map_err(|_| invalid("unsupported workbook structure in calculation import"))?
+            .map_err(invalid)?
     };
-    let mut workbook = std::panic::catch_unwind(|| load_from_xlsx_bytes(prepared, "Workbook", "en", "UTC"))
-        .map_err(|_| invalid("unsupported workbook structure in calculation import"))?
-        .map_err(invalid)?;
     if workbook.worksheets.is_empty() {
         return Err(invalid("no worksheets"));
     }
     filter::register_tables(&copy, &mut workbook)?;
     table_create::register(&copy, &mut workbook)?;
+    drop(copy);
     let mut model = Model::from_workbook(workbook, "en").map_err(invalid)?;
     model.set_date1904(sheet::date_system_offset(package)? != 0.0);
     model.set_korean_text_format(builtin_formats::korean());
-    let mode = calc::mode(package)?;
-    let manual_formulas = if matches!((mode, recalc), (WorkbookCalcMode::Manual, Some(_))) { Some(calc::formulas(package)?) } else { None };
+    let manual_formulas = if manual.is_some() { Some(calc::formulas(package)?) } else { None };
     let snapshot = if mode == WorkbookCalcMode::Manual && recalc.is_some_and(|cells| !cells.is_empty()) {
         Some(model.get_all_cells().into_iter().filter_map(|pos| {
             let cell = model.workbook.worksheet(pos.index).ok()?.cell(pos.row, pos.column)?.into_owned();
@@ -411,7 +427,7 @@ fn calculate(package: &Package, bytes: Option<&[u8]>, recalc: Option<&BTreeSet<c
             for &(sheet, row, col) in &cached {
                 let ws = model.workbook.worksheet_mut(sheet).map_err(invalid)?;
                 if let Some(Cell::CellFormula { v: FormulaValue::Text(value), .. } | Cell::ArrayFormula { v: FormulaValue::Text(value), .. }) = ws.sheet_data.cell_mut(row, col) {
-                    if encode { *value = sheet::encode_xstring(value); }
+                    if encode { *value = sheet::encode_cache_text(value, surrogates.get(&(sheet as usize, row, col)).map_or(&[], Vec::as_slice)); }
                     else if value.contains("_x") { *value = sheet::decode_xstring(value); }
                 }
             }
@@ -445,7 +461,7 @@ fn calculate(package: &Package, bytes: Option<&[u8]>, recalc: Option<&BTreeSet<c
         safety_tracked = model.track_uncertain_formulas(&uncertain);
     }
     if !source_complete { safety_tracked = false; }
-    Ok((model, CalcState { mode, pending, special_complete, array_complete, source_complete, safety_tracked }))
+    Ok((model, CalcState { mode, pending, special_complete, array_complete, source_complete, safety_tracked, surrogates }))
 }
 
 
@@ -566,8 +582,8 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
     // Conditional formats and data validation (X5-C). A sheet part the reader cannot parse shows none, so the file still opens.
     let styles = package.part("xl/styles.xml").map(|b| b.to_vec()).unwrap_or_default();
     let parts = sheet::parts(package).unwrap_or_default();
-    let tables_by_sheet = tables::tables_by_sheet(&package).unwrap_or_default();
-    let cell_styles = cell_styles::list(&package);
+    let tables_by_sheet = tables::tables_by_sheet(package).unwrap_or_default();
+    let cell_styles = cell_styles::list(package);
     for (index, target) in sheets.iter_mut().enumerate() {
         target.tables = tables_by_sheet.get(index).cloned().unwrap_or_default();
         target.cell_styles = cell_styles.clone();
@@ -600,7 +616,7 @@ fn view(model: &Model, package: &Package) -> DltResult<Vec<Worksheet>> {
         target.visible = tab.attribute("state").unwrap_or("visible") == "visible";
     }
     // Alignment that ironcalc does not model (indent, text rotation) comes from the sheet's cell styles (X5-E).
-    let xfs = xf::cell_xfs(&package)?;
+    let xfs = xf::cell_xfs(package)?;
     let special_names = names::special_names(package)?;
     let sheet_names = structural::names(package)?;
     let defined = names::list(package)?;
@@ -1219,7 +1235,7 @@ impl WorkbookEngine {
                     OfficeEdit::EditDefinedName { name, scope, new_name, new_scope, refers_to, hidden, comment } => {
                         let model = read_model(&package.encode()?)?;
                         let stored = names::stored_formula(&package, &model, s, refers_to)?;
-                        names::edit(&mut package, name, *scope, new_name, *new_scope, &stored, *hidden, comment.as_deref())?
+                        names::edit(&mut package, (name, *scope), (new_name, *new_scope), &stored, *hidden, comment.as_deref())?
                     }
                     OfficeEdit::DeleteDefinedName { name, scope } => names::delete(&mut package, name, *scope)?,
                     OfficeEdit::CreateNamesFromSelection { range, top, left, bottom, right } => {
@@ -1301,7 +1317,7 @@ impl WorkbookEngine {
                         let (_, bounds) = style::target(&format!("{object_id}!{range}"))?;
                         let group_column = i32::try_from(*group_column).map_err(invalid)?;
                         let columns = columns.iter().map(|column| i32::try_from(*column).map_err(invalid)).collect::<DltResult<Vec<_>>>()?;
-                        changed.extend(subtotal::apply(&mut package, part, s, bounds, group_column, *function, &columns, *header)?);
+                        changed.extend(subtotal::apply(&mut package, (part, s), bounds, group_column, *function, &columns, *header)?);
                         continue;
                     }
                     OfficeEdit::TextToColumns { range, split, columns } => {
@@ -1579,7 +1595,7 @@ impl WorkbookEngine {
         }
         if !state.special_complete || !state.array_complete || !state.source_complete { diagnostics.push(incomplete_calculation()); }
         let no_cells = BTreeSet::new();
-        sheet::refresh_calculation_in(&mut package, &parts, &model, if state.safety_tracked { only } else { Some(&no_cells) }, !manual)?;
+        sheet::refresh_calculation_in(&mut package, &parts, &model, &state.surrogates, if state.safety_tracked { only } else { Some(&no_cells) }, !manual)?;
         // The new view replaces every cell. Cloning the old grid can double peak memory.
         let mut next = Artifact {
             schema_version: artifact.schema_version, id: artifact.id.clone(), kind: artifact.kind, revision: artifact.revision,

@@ -2,6 +2,7 @@
 //! 1. CR LF after `ID` has two readings. One is taken only when it is the single reading whose data end is proven.
 //! 2. A key and its abbreviation in one dictionary are one key, so giving both is refused.
 //! 3. An `EI` with no white space before it is accepted only when the data length is known from an unfiltered dictionary.
+//!
 //! A refused image fails its page as a boundary or filter error, so the page is reported as not read.
 
 use super::*;
@@ -14,7 +15,7 @@ fn operators(data: &[u8]) -> Vec<String> {
 }
 
 fn refusal(data: &[u8]) -> &'static str {
-    decode_operations(data).err().expect("the stream is refused").code()
+    decode_operations(data).expect_err("the stream is refused").code()
 }
 
 /// The bytes after the one image in `data`, which starts with `BI`. The image end must be proven.

@@ -234,12 +234,12 @@ impl Host {
         let renderer = Arc::new(designllm_render::Renderer::new(&fonts).expect("bundled fonts"));
         let engines: Vec<Arc<dyn designllm_contracts::EngineAdapter>> = vec![
             Arc::new(designllm_figures::FigureEngine::default()),
-            Arc::new(designllm_canvas::CanvasEngine::default()),
-            Arc::new(designllm_canvas::WebEngine::default()),
+            Arc::new(designllm_canvas::CanvasEngine),
+            Arc::new(designllm_canvas::WebEngine),
             Arc::new(designllm_xlsx::WorkbookEngine),
-            Arc::new(designllm_slides::SlidesEngine::default()),
-            Arc::new(designllm_docx::DocxEngine::default()),
-            Arc::new(designllm_hwpx::HwpxEngine::default()),
+            Arc::new(designllm_slides::SlidesEngine),
+            Arc::new(designllm_docx::DocxEngine),
+            Arc::new(designllm_hwpx::HwpxEngine),
             Arc::new(designllm_hwp::HwpEngine::default()),
         ];
         let mut workspace =

@@ -1,7 +1,7 @@
 //! Word's Layout > Breaks > Column (단 나누기): `Operation::ReplaceText` that puts Word's own character for the break, U+000E,
 //! at a caret.
 //!
-//! Word 16 (measured 2026-12-25, `word-oracle/merged_cell_and_break_cases.py`, `Selection.InsertBreak(8)`): the paragraph is
+//! Word 16 (measured 2026-12-25, `office merged_cell_and_break_cases`, `Selection.InsertBreak(8)`): the paragraph is
 //! split at the caret, and the paragraph after it starts with the run `<w:r><w:br w:type="column"/></w:r>`. At the start of a
 //! paragraph nothing is split; at its end the new paragraph holds the break only. One column or several makes no difference.
 

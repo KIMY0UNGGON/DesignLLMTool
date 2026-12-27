@@ -261,7 +261,7 @@ fn a_selection_takes_only_the_selected_characters() {
         doc.apply(selection(&doc, accept, &[(0, 4, 6)])).unwrap();
         assert_eq!(listed(&doc), ["format A bo", "format A  now"]);
         let xml = body(&doc);
-        assert!(xml.contains(&format!(r#"<w:r>{resolved}<w:t xml:space="preserve">ld</w:t></w:r>"#)) || xml.contains(&format!(r#"<w:r><w:rPr></w:rPr><w:t xml:space="preserve">ld</w:t></w:r>"#)), "{xml}");
+        assert!(xml.contains(&format!(r#"<w:r>{resolved}<w:t xml:space="preserve">ld</w:t></w:r>"#)) || xml.contains(&r#"<w:r><w:rPr></w:rPr><w:t xml:space="preserve">ld</w:t></w:r>"#.to_string()), "{xml}");
     }
 }
 

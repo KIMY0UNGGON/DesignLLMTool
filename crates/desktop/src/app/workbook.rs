@@ -30,8 +30,70 @@ use number_format::format_summary_number;
 
 use super::*;
 use crate::{theme, widgets};
-use designllm_contracts::{OfficeEdit};
+use designllm_contracts::{OfficeEdit, Worksheet};
 use eframe::egui::{Align2, Color32, Key, RichText, Stroke, StrokeKind};
+
+type Bounds = ((u32, u32), (u32, u32));
+
+#[derive(Default, Clone, Copy)]
+struct Totals {
+    count: usize,
+    numbers: usize,
+    sum: f64,
+}
+
+/// One sheet of the current artifact. A new inspect reply drops the cache even at the same revision.
+#[derive(Default)]
+pub(super) struct PaintCache {
+    key: (u64, usize),
+    selection: Option<(Bounds, Totals)>,
+    occupied: std::cell::OnceCell<std::collections::BTreeMap<u32, Vec<u32>>>,
+}
+
+impl PaintCache {
+    fn for_sheet(&mut self, revision: u64, sheet: usize) -> &mut Self {
+        let key = (revision, sheet);
+        if self.key != key { *self = Self { key, ..Default::default() }; }
+        self
+    }
+
+    fn totals(&mut self, ws: &Worksheet, bounds: Bounds) -> Totals {
+        if bounds.0 == bounds.1 { return Totals::default(); }
+        if let Some((_, totals)) = self.selection.filter(|(range, _)| *range == bounds) { return totals; }
+        let ((r1, c1), (r2, c2)) = bounds;
+        let mut totals = Totals::default();
+        #[cfg(test)]
+        layout_tests::SCANNED.set(layout_tests::SCANNED.get() + ws.cells.len());
+        for (address, cell) in &ws.cells {
+            if cell.input.is_empty() && cell.display.is_empty() { continue; }
+            let Some((r, col)) = parse_address(address) else { continue };
+            if !(r1..=r2).contains(&r) || !(c1..=c2).contains(&col) || ws.hidden_rows.contains(&r)
+                || ws.column_widths.iter().rev().find(|v| (v.min..=v.max).contains(&col)).is_some_and(|v| v.hidden) { continue; }
+            totals.count += 1;
+            if let Some(value) = cell.numeric_value {
+                totals.numbers += 1;
+                totals.sum += value;
+            }
+        }
+        self.selection = Some((bounds, totals));
+        totals
+    }
+
+    fn occupied(&self, ws: &Worksheet, row: u32) -> &[u32] {
+        self.occupied.get_or_init(|| {
+            let mut occupied = std::collections::BTreeMap::<u32, Vec<u32>>::new();
+            #[cfg(test)]
+            layout_tests::SCANNED.set(layout_tests::SCANNED.get() + ws.cells.len());
+            for (address, cell) in &ws.cells {
+                if (!cell.input.is_empty() || !cell.display.is_empty()) && cell.value_kind.as_deref() != Some("empty") {
+                    if let Some((r, c)) = parse_address(address) { occupied.entry(r).or_default().push(c); }
+                }
+            }
+            for columns in occupied.values_mut() { columns.sort_unstable(); }
+            occupied
+        }).get(&row).map_or(&[], Vec::as_slice)
+    }
+}
 
 impl DesktopApp {
     pub(super) fn workbook_has_clip(&self) -> bool {
@@ -359,7 +421,7 @@ impl DesktopApp {
                     }
                     if ops.is_empty() { return Err("병합된 셀이 없습니다".into()); }
                 } else {
-                    if r1 == r2 && c1 == c2 || id == "workbook.merge_across" && c1 == c2 { return Err("두 개 이상의 셀을 선택해 주세요".into()); }
+                    if c1 == c2 && (r1 == r2 || id == "workbook.merge_across") { return Err("두 개 이상의 셀을 선택해 주세요".into()); }
                     if worksheet.cells.iter().any(|(address, cell)| parse_address(address).is_some_and(|(r, c)| {
                         r1 <= r && r <= r2 && c1 <= c && c <= c2 && (c != c1 || (id != "workbook.merge_across" && r != r1)) && !cell.input.is_empty()
                     })) { return Err("병합하면 다른 셀의 내용이 사라집니다. 내용을 먼저 지워 주세요".into()); }
@@ -694,18 +756,15 @@ impl DesktopApp {
                 ui.label(text);
             }
             if let Some(ws) = sheets.get(grid.sheet) {
-                let ((r1, c1), (r2, c2)) = grid.selection_bounds();
-                let selected: Vec<_> = ws.cells.iter().filter(|(a, c)| parse_address(a).is_some_and(|(r, col)| (r1..=r2).contains(&r) && (c1..=c2).contains(&col) && !ws.hidden_rows.contains(&r) && !ws.column_widths.iter().rev().find(|v| (v.min..=v.max).contains(&col)).is_some_and(|v| v.hidden)) && (!c.input.is_empty() || !c.display.is_empty())).map(|(_, c)| c).collect();
-                if selected.len() >= 2 {
-                    let numbers: Vec<_> = selected.iter().filter_map(|c| c.numeric_value).collect();
-                    if !numbers.is_empty() {
+                let Totals { count, numbers, sum } = self.workbook_paint.for_sheet(revision, grid.sheet).totals(ws, grid.selection_bounds());
+                if count >= 2 {
+                    if numbers > 0 {
                         let address = format!("{}{}", column_name(grid.col), grid.row);
                         let code = ws.cells.get(&address).filter(|c| c.numeric_value.is_some()).map_or("General", |c| c.number_format.as_str());
-                        let sum: f64 = numbers.iter().sum();
-                        ui.label(format!("{}: {}", crate::i18n::tr("평균"), format_summary_number(sum / numbers.len() as f64, code)));
-                        ui.label(format!("{}: {}", crate::i18n::tr("개수"), selected.len()));
+                        ui.label(format!("{}: {}", crate::i18n::tr("평균"), format_summary_number(sum / numbers as f64, code)));
+                        ui.label(format!("{}: {}", crate::i18n::tr("개수"), count));
                         ui.label(format!("{}: {}", crate::i18n::tr("합계"), format_summary_number(sum, code)));
-                    } else { ui.label(format!("{}: {}", crate::i18n::tr("개수"), selected.len())); }
+                    } else { ui.label(format!("{}: {}", crate::i18n::tr("개수"), count)); }
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -933,13 +992,7 @@ impl DesktopApp {
         }
         if grid.has_edits() { grid.clip = None; }
         let merges: Vec<_> = ws.merges.iter().filter_map(|s| merge_range(s)).collect();
-        let mut occupied = std::collections::BTreeMap::<u32, Vec<u32>>::new();
-        for (address, cell) in &ws.cells {
-            if (!cell.input.is_empty() || !cell.display.is_empty()) && cell.value_kind.as_deref() != Some("empty") {
-                if let Some((r, c)) = parse_address(address) { occupied.entry(r).or_default().push(c); }
-            }
-        }
-        for columns in occupied.values_mut() { columns.sort_unstable(); }
+        let paint = self.workbook_paint.for_sheet(revision, grid.sheet);
         let merge_rows = merges.iter().map(|v| v.1.0).max().unwrap_or(0);
         let merge_cols = merges.iter().map(|v| v.1.1).max().unwrap_or(0);
         let endpoint = grid.selection.map_or((grid.row, grid.col), |v| v.1);
@@ -1209,7 +1262,7 @@ impl DesktopApp {
                     let position = Pos2::new(match horizontal { egui::Align::Min => content.left(), egui::Align::Center => content.center().x - galley.size().x / 2.0, egui::Align::Max => content.right() - galley.size().x }, match vertical { egui::Align::Min => content.top(), egui::Align::Center => content.center().y - galley.size().y / 2.0, egui::Align::Max => content.bottom() - galley.size().y });
                     let mut text_clip = egui::Rect::from_min_max(egui::pos2(content.left(), rect.top()), egui::pos2(content.right(), rect.bottom()));
                     if merged.is_none() && !wrap && (formula.is_some() || cell.is_some_and(|v| v.value_kind.as_deref() == Some("text"))) {
-                        let (mut left, mut right) = spill_columns(c, occupied.get(&r).map_or(&[], Vec::as_slice), horizontal, cols);
+                        let (mut left, mut right) = spill_columns(c, paint.occupied(ws, r), horizontal, cols);
                         for &((r0, c0), (r1, c1)) in &merges {
                             if (r0..=r1).contains(&r) {
                                 if c1 < c { left = left.max(c1 + 1); }
@@ -1635,6 +1688,63 @@ mod layout_tests {
     /// The tab row is the bottom 56 px of the 1280 x 800 test window (34 px tab row above the 22 px status bar). The sidebar
     /// also lists the sheet names, so the tab text is the one below this line.
     const TAB_ROW_TOP: f32 = 800.0 - 56.0;
+
+    thread_local! {
+        pub(super) static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn scale_audit_unchanged_grid_does_not_rescan_cells() {
+        use super::super::test_support::{Host, Window};
+        let mut host = Host::start();
+        let id = host.create("xlsx", "Repaint");
+        host.apply(&id, vec![Operation::SetText { node_id: "1!A1".into(), text: "1".into() }], [Intent::Content].into()).unwrap();
+        let mut window = Window::open(&mut host, &id);
+        let ArtifactBody::Workbook(sheets) = &mut window.app.artifact.as_mut().unwrap().body else { panic!() };
+        let mut second = sheets[0].clone();
+        second.name = "Sheet2".into();
+        sheets.push(second);
+        let cell = sheets[0].cells["A1"].clone();
+        sheets[0].rows = 10_000;
+        sheets[0].cells.extend((2..=10_000).map(|r| (format!("A{r}"), cell.clone())));
+        window.draw(&mut host, 1.0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((1, 1), (2, 1));
+        window.draw(&mut host, 1.0);
+        let occupied = |window: &Window, sheet: usize| {
+            let ArtifactBody::Workbook(sheets) = &window.app.artifact.as_ref().unwrap().body else { panic!() };
+            window.app.workbook_paint.occupied(&sheets[sheet], 2).to_vec()
+        };
+        assert_eq!(occupied(&window, 0), [1]);
+        SCANNED.set(0);
+        for _ in 0..10 { window.frame(&mut host, 1.0, Vec::new()); }
+        let has_sum = |window: &Window, sum| window.shapes.iter().any(|s| matches!(&s.shape,
+            egui::epaint::Shape::Text(t) if t.galley.text() == format!("합계: {sum}") || t.galley.text() == format!("Sum: {sum}")));
+        assert!(has_sum(&window, 2));
+        assert_eq!(occupied(&window, 0), [1]);
+        assert_eq!(SCANNED.get(), 0);
+        window.app.workbook_grids.get_mut(&id).unwrap().select_for_test((1, 1), (3, 1));
+        window.draw(&mut host, 1.0);
+        assert!(has_sum(&window, 3));
+        window.app.workbook_grids.get_mut(&id).unwrap().sheet = 1;
+        window.draw(&mut host, 1.0);
+        assert!(!has_sum(&window, 3));
+        assert!(occupied(&window, 1).is_empty());
+        let artifact = window.app.artifact.as_mut().unwrap();
+        let ArtifactBody::Workbook(sheets) = &mut artifact.body else { panic!() };
+        sheets[1].cells.insert("A2".into(), cell);
+        artifact.revision += 1;
+        window.draw(&mut host, 1.0);
+        assert!(has_sum(&window, 2));
+        assert_eq!(occupied(&window, 1), [1]);
+        let mut refreshed = host.artifact(&id);
+        refreshed.revision = window.app.artifact.as_ref().unwrap().revision;
+        window.app.handle_payload(&window.ctx, 0, PendingAction::Inspect, RpcPayload::Json(json!(refreshed)));
+        assert!(window.app.workbook_paint.selection.is_none());
+        assert!(window.app.workbook_paint.occupied.get().is_none());
+        assert!(occupied(&window, 0).is_empty());
+        window.app.show_artifact(window.app.active.clone().unwrap());
+        assert!(window.app.workbook_paint.occupied.get().is_none());
+    }
 
     #[test]
     fn split_lower_pane_click_drag_and_paint_use_visible_addresses() {

@@ -63,7 +63,7 @@ struct Layout {
 /// Excel sorts a range with merged cells only when its merges cut it into identical bands of rows: one merge per band,
 /// each spanning every column of the range. Returns the band height. A merge that crosses the range, differs in size,
 /// or leaves a row without a merge is refused.
-fn merge_band(merges: &[((i32, i32), (i32, i32))], top: i32, left: i32, bottom: i32, right: i32) -> DltResult<i32> {
+fn merge_band(merges: &[style::Bounds], top: i32, left: i32, bottom: i32, right: i32) -> DltResult<i32> {
     let refused = || DltError::unsupported("sorting a range with merged cells needs merges of one size, one per band of rows, each spanning every column of the range");
     let height = merges[0].1.0 - merges[0].0.0 + 1;
     let bands = (bottom - top + 1) / height;

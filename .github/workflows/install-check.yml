@@ -1,5 +1,5 @@
 # Installs DesignLLMTool on macOS and Linux the way a person does from a fresh clone: install.sh downloads the release
-# package for the platform (no Rust build), and an MCP session runs against the installed executable.
+# package for the platform (no application build), and an MCP session runs against the installed executable.
 # It runs after the tag build of a release has attached the packages (a `release: published` trigger fired before the
 # packages existed and every download returned 404), or by hand (Actions > install-check > Run workflow, or
 # `gh workflow run install-check`).
@@ -76,7 +76,10 @@ jobs:
           echo "EXE=$PWD/$exe" >> "$GITHUB_ENV"
 
       - name: MCP probe
+        timeout-minutes: 12
         shell: bash
         run: |
-          python3 .github/scripts/mcp_probe.py "$EXE" "$RUNNER_TEMP/probe-ws"
+          # Only the probe needs Rust. The install and version checks above run first.
+          rustup toolchain install 1.93.1 --profile minimal
+          cargo +1.93.1 run --manifest-path tools/ci/Cargo.toml --locked --bin mcp_probe -- "$EXE" "$RUNNER_TEMP/probe-ws"
           "$EXE" --command --workspace "$RUNNER_TEMP/probe-ws" <<< '{"method":"host.stop","params":{}}'

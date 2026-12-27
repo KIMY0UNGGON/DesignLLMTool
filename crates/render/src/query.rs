@@ -87,7 +87,7 @@ pub fn hit_test(page: &RenderPage, point: Point) -> DltResult<Option<HitTestResu
     }
     // 3. The smallest non-text region containing the point.
     let hit = page.source_map.iter()
-        .filter(|r| r.logical_range.is_none() && r.bounds.contains(layout(*r)))
+        .filter(|r| r.logical_range.is_none() && r.bounds.contains(layout(r)))
         .min_by_key(|r| i128::from(r.bounds.width) * i128::from(r.bounds.height));
     if let Some(r) = hit { return Ok(Some(HitTestResult { node_id: r.node_id.clone(), position: None })); }
     // 4. Primitives without regions (engines that only emit primitives). A clipped node is hit only inside its clip. A primitive

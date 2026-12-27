@@ -1089,7 +1089,7 @@ impl<'a> Interp<'a> {
                     let size = number_operand("Tf", size)?;
                     // The name is looked up now, in the resources in scope, and the font it names is fixed by this operator.
                     self.st.font = match self.fonts.get(name.as_slice()) {
-                        Some(value) => match font_ref(self.doc, *value) {
+                        Some(value) => match font_ref(self.doc, value) {
                             Some(entry) => FontSlot::Found(entry),
                             None => FontSlot::Missing,
                         },
@@ -1929,7 +1929,7 @@ mod tests {
     }
 
     fn refusal(data: &[u8]) -> &'static str {
-        decode_ops(data).err().expect("the stream is refused").code()
+        decode_ops(data).expect_err("the stream is refused").code()
     }
 
     #[test]

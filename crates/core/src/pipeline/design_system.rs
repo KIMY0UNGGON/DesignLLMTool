@@ -2,6 +2,8 @@
 //! publisher's token change that reaches its consumers as one group.
 use super::*;
 
+type DesignConsumer = (store::ArtifactRow, Arc<dyn EngineAdapter>, Artifact);
+
 impl Workspace {
     pub(super) fn design_system_tokens(&self, reference: &DesignSystemRef) -> DltResult<BTreeMap<String, TokenDef>> {
         let (row, engine, artifact, _) = self.load_revision(&reference.artifact_id, Some(reference.revision))?;
@@ -16,12 +18,12 @@ impl Workspace {
     }
 
     /// The artifacts whose current revision references `system_id`, found through `design_system_refs`: only they are restored.
-    fn current_design_system_consumers(&self, system_id: &str) -> DltResult<Vec<(store::ArtifactRow, Arc<dyn EngineAdapter>, Artifact)>> {
+    fn current_design_system_consumers(&self, system_id: &str) -> DltResult<Vec<DesignConsumer>> {
         self.record_missing_design_system_refs()?;
         let mut consumers = Vec::new();
         for id in store::design_system_consumer_ids(&self.conn, system_id)? {
             let (current, engine, artifact, _) = self.load_revision(&id, None)?;
-            if !artifact.design_system.as_ref().is_some_and(|reference| reference.artifact_id == system_id) {
+            if artifact.design_system.as_ref().is_none_or(|reference| reference.artifact_id != system_id) {
                 return Err(integrity(format!("artifact {id} is recorded as a consumer of design system {system_id}, but its snapshot does not reference it")).ids([id]));
             }
             persisted_features(&*engine, &artifact)?;
@@ -92,7 +94,7 @@ impl Workspace {
         &self,
         row: &store::ArtifactRow,
         engine: &dyn EngineAdapter,
-        artifact: &Artifact,
+        artifact: &mut Artifact,
     ) -> DltResult<()> {
         let Some(reference) = artifact.design_system.as_ref() else { return Ok(()) };
         let tokens = self.design_system_tokens(reference)?;
@@ -122,7 +124,7 @@ impl Workspace {
         staging: &StagingAssets,
         force_free: bool,
     ) -> DltResult<Candidate> {
-        let candidate = prepared.artifact;
+        let mut candidate = prepared.artifact;
         if candidate.id != base.id || candidate.kind != base.kind || candidate.revision != base.revision || candidate.engine_id != base.engine_id {
             return Err(err(ErrorCode::Internal, format!("engine {} changed artifact identity in design system synchronization", engine.id())));
         }
@@ -135,7 +137,7 @@ impl Workspace {
         let changed: Vec<String> = changed.into_iter().collect();
         let audit_job_id = audit_job.as_ref().map(|job| job.job_id.clone());
         let writer = if force_free { ("", None) } else { (actor, audit_job_id.as_deref()) };
-        let passed = self.commit_gate(engine, &row.id, base, &row.current_snapshot, &candidate, prepared.diagnostics, &changed, allowed, staging, GateSpec {
+        let passed = self.commit_gate(engine, &row.id, base, &row.current_snapshot, &mut candidate, prepared.diagnostics, &changed, allowed, staging, GateSpec {
             subject: "the design system change",
             no_effect: "the design system request did not change the artifact",
             writer: Some(writer),
@@ -191,7 +193,7 @@ impl Workspace {
         }
         let mut next = base.clone();
         next.publishes_design_system = request.publish;
-        let changed_ids = (base.publishes_design_system != request.publish).then(|| vec!["artifact:publishes_design_system".to_string()]).unwrap_or_default();
+        let changed_ids = if base.publishes_design_system != request.publish { vec!["artifact:publishes_design_system".to_string()] } else { Vec::new() };
         let prepared = PreparedChange { artifact: next, changed_ids, diagnostics: Vec::new() };
         let staging = self.staging();
         let candidate = match self.prepare_external_candidate(
@@ -309,7 +311,7 @@ impl Workspace {
             return Err(invalid("a design system publisher cannot consume another design system"));
         }
         let before_tokens = source_engine.design_tokens(&before)?;
-        let after_tokens = source_engine.design_tokens(&after)?;
+        let after_tokens = source_engine.design_tokens(after)?;
         if before_tokens == after_tokens { return Ok(None); }
         let consumers = self.current_design_system_consumers(&source.artifact_id)?;
         if consumers.is_empty() { return Ok(None); }
@@ -325,15 +327,15 @@ impl Workspace {
         let audit_job = source.job.clone().or_else(|| source.audit_job.clone());
         let renderer = self.renderer.clone();
         let mut candidates = Vec::with_capacity(consumers.len());
-        for (row, engine, consumer) in consumers {
+        for (row, engine, mut consumer) in consumers {
             let reference = consumer.design_system.as_ref()
                 .ok_or_else(|| integrity("design system consumer list lost its reference"))?;
             if reference.artifact_id != source.artifact_id {
                 return Err(integrity("design system consumer list contains another publisher").ids([consumer.id.clone()]));
             }
-            self.verify_shared_snapshot(&row, &*engine, &consumer)?;
-            let digest_before = engine.content_digest(&consumer)?;
             let mut desired_reference = reference.clone();
+            self.verify_shared_snapshot(&row, &*engine, &mut consumer)?;
+            let digest_before = engine.content_digest(&consumer)?;
             desired_reference.revision = new_revision;
             // A publisher update keeps every consumer's direct formatting: the policy is not stored, and
             // `Clear` comes only from an explicit design_system.set.

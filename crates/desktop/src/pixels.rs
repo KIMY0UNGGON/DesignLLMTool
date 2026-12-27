@@ -210,6 +210,7 @@ pub(crate) fn decode(picture: Picture) -> Result<RpcPayload, DltError> {
         Picture::Encoded { mime, bytes } => {
             let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
                 .map_err(|error| DltError::new(ErrorCode::IntegrityError, format!("Preview PNG could not be decoded: {error}")))?;
+            drop(bytes);
             let rgba = decoded.into_rgba8();
             let size = [rgba.width() as usize, rgba.height() as usize];
             Ok(RpcPayload::Image { mime, image: eframe::egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()) })
@@ -217,7 +218,7 @@ pub(crate) fn decode(picture: Picture) -> Result<RpcPayload, DltError> {
         Picture::Pixels { size, chunks } => {
             // Every chunk holds whole pixels (`take_pixels`), so the chunks are converted as they came, without joining them.
             let mut pixels = Vec::with_capacity(size[0] * size[1]);
-            for chunk in &chunks {
+            for chunk in chunks {
                 pixels.extend(chunk.chunks_exact(4).map(|p| eframe::egui::Color32::from_rgba_premultiplied(p[0], p[1], p[2], p[3])));
             }
             Ok(RpcPayload::Image { mime: PIXELS_MIME.into(), image: eframe::egui::ColorImage::new(size, pixels) })

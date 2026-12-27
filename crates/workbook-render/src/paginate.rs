@@ -195,6 +195,16 @@ pub fn page_breaks(grid: &Grid<'_>, setup: &WorkbookPageSetup) -> (Vec<u32>, Vec
     (rows.boundaries(), cols.boundaries())
 }
 
+/// Width the row headings take from the page, in points at 100 % (zero when headings do not print).
+fn heading_w(grid: &Grid<'_>) -> f64 {
+    grid.heading_pt.map_or(0.0, |(w, _)| w)
+}
+
+/// Height the column headings take from the page, in points at 100 % (zero when headings do not print).
+fn heading_h(grid: &Grid<'_>) -> f64 {
+    grid.heading_pt.map_or(0.0, |(_, h)| h)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,14 +254,4 @@ mod tests {
         assert!(out.titles.is_empty());
         assert_eq!(pages(&out), vec![vec![1], vec![2], vec![3]]);
     }
-}
-
-/// Width the row headings take from the page, in points at 100 % (zero when headings do not print).
-fn heading_w(grid: &Grid<'_>) -> f64 {
-    grid.heading_pt.map_or(0.0, |(w, _)| w)
-}
-
-/// Height the column headings take from the page, in points at 100 % (zero when headings do not print).
-fn heading_h(grid: &Grid<'_>) -> f64 {
-    grid.heading_pt.map_or(0.0, |(_, h)| h)
 }

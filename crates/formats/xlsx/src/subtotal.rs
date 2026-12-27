@@ -50,7 +50,7 @@ enum Placed {
     Blank(i32),
 }
 
-pub(super) fn apply(pkg: &mut Package, part: &str, sheet_index: usize, range: Bounds, group_column: i32, function: SubtotalFunction, columns: &[i32], header: bool) -> DltResult<BTreeSet<String>> {
+pub(super) fn apply(pkg: &mut Package, (part, sheet_index): (&str, usize), range: Bounds, group_column: i32, function: SubtotalFunction, columns: &[i32], header: bool) -> DltResult<BTreeSet<String>> {
     let ((first_row, left), (last_row, right)) = range;
     if columns.is_empty() { return Err(invalid("choose at least one column to subtotal")); }
     if !(left..=right).contains(&group_column) || columns.iter().any(|column| !(left..=right).contains(column)) {

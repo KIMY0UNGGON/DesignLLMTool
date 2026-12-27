@@ -1,4 +1,2 @@
 # Known differences to Excel and invariant breaks of excel_axes.rs (exact set; see docs/office/excel-test-method.md).
 # A new line here needs a bug record; a line that no longer occurs must be removed so the fix cannot regress.
-excel text/cell Main!C56
-excel text/literal Main!C56

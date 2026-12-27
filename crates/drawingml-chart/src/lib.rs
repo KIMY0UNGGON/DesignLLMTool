@@ -1102,7 +1102,7 @@ impl NumberFormat {
 fn group_thousands(digits: &str) -> String {
     let mut out = String::new();
     for (index, c) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -1120,7 +1120,7 @@ pub struct Scale {
 
 /// The smallest 1, 2, 5 or 10 times a power of ten that is at least `raw`.
 fn nice_step(raw: f64) -> f64 {
-    if !(raw > 0.0) || !raw.is_finite() {
+    if raw <= 0.0 || !raw.is_finite() {
         return 1.0;
     }
     let base = 10f64.powf(raw.log10().floor());
@@ -1196,7 +1196,7 @@ fn scale_with(mut low: f64, mut high: f64, auto_step: f64, axis: &ValueAxis) -> 
 
 /// The tick values of a scale, from the first multiple of the step at or above the minimum up to the maximum.
 fn ticks(scale: Scale) -> Vec<f64> {
-    if !(scale.step > 0.0) || !scale.step.is_finite() {
+    if scale.step <= 0.0 || !scale.step.is_finite() {
         return vec![scale.min];
     }
     let first = (scale.min / scale.step).round() as i64;
@@ -1520,10 +1520,7 @@ fn legend_entries(chart: &Chart) -> Vec<(String, String, Option<i64>)> {
             .iter()
             .chain(chart.secondary.iter().flat_map(|c| &c.series))
             .map(|s| match (&s.line, s.drawn) {
-                (line, Drawn::Line | Drawn::Scatter) => match line {
-                    Some((colour, width)) => (s.name.clone(), colour.clone(), Some(*width)),
-                    None => (s.name.clone(), s.fill.clone(), None),
-                },
+                (Some((colour, width)), Drawn::Line | Drawn::Scatter) => (s.name.clone(), colour.clone(), Some(*width)),
                 _ => (s.name.clone(), s.fill.clone(), None),
             })
             .collect(),
@@ -2445,7 +2442,7 @@ mod tests {
     fn number_formats_show_general_and_the_common_patterns() {
         assert_eq!(format_number(4.5, "General"), "4.5");
         assert_eq!(format_number(5.0, "General"), "5");
-        assert_eq!(format_number(4.400_000_000_000_000_4, "General"), "4.4", "a float's noise is not shown");
+        assert_eq!(format_number(4.4, "General"), "4.4", "a float's noise is not shown");
         assert_eq!(format_number(0.1 + 0.2, "General"), "0.3");
         assert_eq!(format_number(1234.5, "#,##0"), "1,235");
         assert_eq!(format_number(2.25, "0.0"), "2.3", "half values round away from zero");

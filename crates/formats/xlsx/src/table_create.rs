@@ -102,65 +102,67 @@ fn check_name(pkg: &Package, name: &str, except: Option<&str>) -> DltResult<()> 
     Ok(())
 }
 
-/// The text of a cell (`t="s"`, inline string, or the value).
-fn cell_text(pkg: &Package, sheet_bytes: &[u8], row: i32, column: i32) -> DltResult<String> {
-    let d = doc(sheet_bytes)?;
-    let Some(data) = sheet::child(d.root_element(), "sheetData") else { return Ok(String::new()) };
-    let wanted = address(row, column);
-    for r in data.children().filter(Node::is_element) {
-        for c in r.children().filter(Node::is_element) {
-            if c.attribute("r") != Some(wanted.as_str()) {
-                continue;
-            }
-            return Ok(match c.attribute("t") {
-                Some("s") => {
-                    let index: usize = element_child(c, "v").and_then(|v| v.text()).unwrap_or("").parse().map_err(invalid)?;
-                    sheet::shared_string(pkg, index)?
-                }
-                Some("inlineStr") => sheet::child(c, "is").map(sheet::string_item_text).unwrap_or_default(),
-                _ => element_child(c, "v").and_then(|v| v.text()).unwrap_or("").to_string(),
-            });
-        }
-    }
-    Ok(String::new())
+#[derive(Clone, Default)]
+struct Header {
+    text: String,
+    numeric: bool,
+    formula: bool,
 }
 
-/// Column names of a table from its header cells: blank and repeated names get Excel's defaults (열N, name2).
-fn column_names(pkg: &Package, part: &str, bounds: Bounds, header: bool) -> DltResult<Vec<String>> {
-    let sheet_bytes = pkg.part(part)?.to_vec();
-    let width = bounds.1 .1 - bounds.0 .1 + 1;
-    let mut names: Vec<String> = Vec::new();
-    for i in 0..width {
-        let text = if header { cell_text(pkg, &sheet_bytes, bounds.0 .0, bounds.0 .1 + i)?.trim().to_string() } else { String::new() };
-        let base = if text.is_empty() { format!("열{}", i + 1) } else { text };
-        let mut name = base.clone();
-        let mut k = 2;
-        while names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-            name = format!("{base}{k}");
-            k += 1;
+fn read_headers(pkg: &Package, part: &str, ((row, left), (_, right)): Bounds) -> DltResult<Vec<Header>> {
+    let mut wanted: std::collections::HashMap<_, _> =
+        (left..=right).enumerate().map(|(i, col)| (address(row, col), i)).collect();
+    let mut headers = vec![Header::default(); wanted.len()];
+    let d = doc(pkg.part(part)?)?;
+    let Some(data) = sheet::child(d.root_element(), "sheetData") else { return Ok(headers) };
+    let strings = sheet::SharedStrings::default();
+    for cell in data.children().filter(Node::is_element).flat_map(|r| r.children().filter(Node::is_element)) {
+        let Some(i) = cell.attribute("r").and_then(|address| wanted.remove(address)) else { continue };
+        let value = element_child(cell, "v").and_then(|v| v.text()).unwrap_or("");
+        let text = match cell.attribute("t") {
+            Some("s") => strings.get(pkg, value.parse().map_err(invalid)?)?,
+            Some("inlineStr") => sheet::child(cell, "is").map(sheet::string_item_text).unwrap_or_default(),
+            _ => value.to_string(),
+        };
+        let formula = element_child(cell, "f").is_some();
+        let numeric = !formula && matches!(cell.attribute("t"), None | Some("n")) && !text.is_empty();
+        headers[i] = Header { text, numeric, formula };
+        if wanted.is_empty() { break; }
+    }
+    Ok(headers)
+}
+
+/// Excel reserves even the names to the right before suffixing duplicates.
+fn create_columns(pkg: &mut Package, part: &str, bounds: Bounds, header: bool) -> DltResult<Vec<String>> {
+    let ((row, left), (_, right)) = bounds;
+    if !header { return Ok((1..=right - left + 1).map(|i| format!("열{i}")).collect()); }
+    let headers = read_headers(pkg, part, bounds)?;
+    let mut names: Vec<_> = headers.iter().enumerate()
+        .map(|(i, cell)| if cell.text.is_empty() { format!("열{}", i + 1) } else { cell.text.clone() })
+        .collect();
+    let mut reserved: std::collections::HashSet<_> = names.iter().map(|name| name.to_lowercase()).collect();
+    let mut suffixes = std::collections::HashMap::new();
+    for (i, (cell, name)) in headers.into_iter().zip(&mut names).enumerate() {
+        let next = suffixes.entry(name.to_lowercase()).or_insert(1);
+        if *next > 1 {
+            loop {
+                let candidate = format!("{name}{next}");
+                if reserved.insert(candidate.to_lowercase()) {
+                    *name = candidate;
+                    break;
+                }
+                *next += 1;
+            }
         }
-        names.push(name);
+        *next += 1;
+        if cell.numeric || cell.text != *name {
+            if cell.formula { return Err(invalid("table header would overwrite a formula")); }
+            let column = left + i as i32;
+            let bytes = sheet::set_cell_with_mode(pkg, part, &address(row, column), row, column, name, true)?;
+            pkg.set_part(part, bytes)?;
+        }
     }
     Ok(names)
-}
-
-/// Writes the header text of the cells that have none, and stores a typed number header as text (the table column names are the header cells' text).
-fn write_headers(pkg: &mut Package, part: &str, bounds: Bounds, names: &[String]) -> DltResult<()> {
-    for (i, name) in names.iter().enumerate() {
-        let column = bounds.0 .1 + i as i32;
-        let sheet_bytes = pkg.part(part)?.to_vec();
-        let current = cell_text(pkg, &sheet_bytes, bounds.0 .0, column)?;
-        let cell = address(bounds.0 .0, column);
-        if current.trim().is_empty() {
-            let bytes = sheet::set_cell(pkg, part, &cell, bounds.0 .0, column, name)?;
-            pkg.set_part(part, bytes)?;
-        } else if typed_number_cell(&sheet_bytes, bounds.0 .0, column)? {
-            // The column name is text, so a header typed as a number becomes text as well (record 179).
-            let bytes = sheet::set_cell_with_mode(pkg, part, &cell, bounds.0 .0, column, name, true)?;
-            pkg.set_part(part, bytes)?;
-        }
-    }
-    Ok(())
 }
 
 /// `tableColumn` elements for `(index, name)` pairs; the id is the index plus one.
@@ -234,10 +236,7 @@ pub(crate) fn create(pkg: &mut Package, part: &str, bounds: Bounds, header: bool
             return Err(invalid("table overlaps another table"));
         }
     }
-    let columns = column_names(pkg, part, bounds, header)?;
-    if header {
-        write_headers(pkg, part, bounds, &columns)?;
-    }
+    let columns = create_columns(pkg, part, bounds, header)?;
     let table = next_table_part(pkg);
     let id = next_table_id(pkg)?;
     let xml = table_xml(id, &table_name, &reference(bounds), header, &columns, style_name.unwrap_or(DEFAULT_STYLE))?;
@@ -675,22 +674,6 @@ pub(crate) fn write_cell_text_with_mode(pkg: &mut Package, part: &str, address: 
     Ok(())
 }
 
-/// Whether the cell (`row`, `column`) of the sheet bytes holds a typed number: no text type and no formula.
-fn typed_number_cell(sheet_bytes: &[u8], row: i32, column: i32) -> DltResult<bool> {
-    let d = doc(sheet_bytes)?;
-    let Some(data) = sheet::child(d.root_element(), "sheetData") else { return Ok(false) };
-    let wanted = address(row, column);
-    for r in data.children().filter(Node::is_element) {
-        for c in r.children().filter(Node::is_element) {
-            if c.attribute("r") == Some(wanted.as_str()) {
-                let numeric = matches!(c.attribute("t"), None | Some("n"));
-                return Ok(numeric && element_child(c, "f").is_none() && element_child(c, "v").is_some());
-            }
-        }
-    }
-    Ok(false)
-}
-
 /// The table column whose header cell is (`row`, `column`): (table name, column name). None for other cells.
 pub(crate) fn header_cell(pkg: &Package, part: &str, row: i32, column: i32) -> DltResult<Option<(String, String)>> {
     for table in sheet_tables(pkg, part)? {
@@ -913,10 +896,65 @@ mod tests {
         let (mut pkg, part) = filter_fixture();
         write_cell_text(&mut pkg, &part, "B1", 1, 2, "2024").expect("header");
         assert_eq!(cell_type(&pkg, &part, "B1"), "inlineStr");
-        let bytes = pkg.part(&part).expect("part").to_vec();
-        assert_eq!(cell_text(&pkg, &bytes, 1, 2).expect("text"), "2024");
+        assert_eq!(read_headers(&pkg, &part, ((1, 2), (1, 2))).unwrap()[0].text, "2024");
         let table = find_table(&pkg, &part, "Table1").expect("table");
         assert!(text_of(&pkg, &table).contains(r#"name="2024""#));
+    }
+
+    #[test]
+    fn creating_headers_never_replaces_a_formula_without_a_cached_value() {
+        let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+        let part = sheet::parts(&pkg).unwrap().remove(0);
+        let xml = sheet::set_cell(&pkg, &part, "A1", 1, 1, "=1+1").unwrap();
+        pkg.set_part(&part, xml.clone()).unwrap();
+        assert!(create(&mut pkg, &part, ((1, 1), (2, 2)), true, None, None).is_err());
+        assert_eq!(pkg.part(&part).unwrap(), xml);
+    }
+
+    #[test]
+    fn scale_audit_shared_headers_use_one_index_and_keep_escaped_strings() {
+        let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+        let part = sheet::parts(&pkg).unwrap().remove(0);
+        let strings = format!(r#"<sst xmlns="{NS}"><si><t>A&amp;B</t></si><si><t>Cost</t></si></sst>"#);
+        let rows = format!(r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c><c r="B1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>A&amp;B</t></is></c></row></sheetData></worksheet>"#);
+        pkg.set_part("xl/sharedStrings.xml", strings.into_bytes()).unwrap();
+        pkg.set_part(&part, rows.into_bytes()).unwrap();
+        sheet::SHARED_PARSES.set(0);
+        let names = create_columns(&mut pkg, &part, ((1, 1), (2, 3)), true).unwrap();
+        assert_eq!(sheet::SHARED_PARSES.get(), 1);
+        assert_eq!(names, ["Cost", "A&B", "A&B2"]);
+        assert!(text_of(&pkg, &part).contains(">A&amp;B2</t>"));
+    }
+
+    #[test]
+    fn scale_audit_table_headers_match_excel_after_duplicate_names() {
+        // Excel 16.0 build 10417. See docs/office/excel-create-table-headers-model.md.
+        for (input, expected) in [
+            ("Cost,Cost", "Cost,Cost2"),
+            ("Cost,cost", "Cost,cost2"),
+            ("Cost,Cost,Cost", "Cost,Cost2,Cost3"),
+            ("Cost,Cost2,Cost", "Cost,Cost2,Cost3"),
+            ("Cost,Cost,Cost2", "Cost,Cost3,Cost2"),
+            ("Cost, Cost ", "Cost, Cost "),
+            ("매출,매출", "매출,매출2"),
+            ("café,CAFÉ", "café,CAFÉ2"),
+            ("Revenue2,Revenue2", "Revenue2,Revenue22"),
+        ] {
+            let mut pkg = Package::open(&crate::blank().unwrap()).unwrap();
+            let part = sheet::parts(&pkg).unwrap().remove(0);
+            let width = input.split(',').count() as i32;
+            for (col, name) in (1..).zip(input.split(',')) {
+                let xml = sheet::set_cell(&pkg, &part, &address(1, col), 1, col, name).unwrap();
+                pkg.set_part(&part, xml).unwrap();
+            }
+            create(&mut pkg, &part, ((1, 1), (2, width)), true, Some("Table1"), None).unwrap();
+            let table = find_table(&pkg, &part, "Table1").unwrap();
+            let names = table_refs::read_table(&pkg, &table, "").unwrap().columns;
+            assert_eq!(names.join(","), expected);
+            for (cell, name) in read_headers(&pkg, &part, ((1, 1), (2, width))).unwrap().into_iter().zip(names) {
+                assert_eq!(cell.text, name);
+            }
+        }
     }
 
     /// Creating a table over a numeric header cell stores the header as text too.
@@ -940,8 +978,7 @@ mod tests {
     fn an_apostrophe_header_is_the_column_name_without_it() {
         let (mut pkg, part) = filter_fixture();
         write_cell_text(&mut pkg, &part, "B1", 1, 2, "'Net").expect("header");
-        let bytes = pkg.part(&part).expect("part").to_vec();
-        assert_eq!(cell_text(&pkg, &bytes, 1, 2).expect("text"), "Net");
+        assert_eq!(read_headers(&pkg, &part, ((1, 2), (1, 2))).unwrap()[0].text, "Net");
         let table = find_table(&pkg, &part, "Table1").expect("table");
         assert!(text_of(&pkg, &table).contains(r#"name="Net""#));
     }

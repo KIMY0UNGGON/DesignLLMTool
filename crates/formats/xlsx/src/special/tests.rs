@@ -211,7 +211,7 @@ fn currency(units: u64, places: u32, negative: bool) -> String {
     let integer = (units / scale).to_string();
     let mut grouped = String::new();
     for (index, digit) in integer.chars().enumerate() {
-        if index > 0 && (integer.len() - index) % 3 == 0 {
+        if index > 0 && (integer.len() - index).is_multiple_of(3) {
             grouped.push(',');
         }
         grouped.push(digit);

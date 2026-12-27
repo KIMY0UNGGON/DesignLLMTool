@@ -779,7 +779,7 @@ fn a_job_that_failed_on_a_change_outside_its_targets_shows_why() {
     assert_eq!(window.app.job.as_ref().map(|job| job.status), Some(JobStatus::Failed));
     let shown = drawn_ai_tab(&mut window.app);
     let reason = crate::app::user_error(&refusal);
-    assert!(shown.iter().any(|text| *text == reason), "the reason is shown: {shown:?}");
+    assert!(shown.contains(&reason), "the reason is shown: {shown:?}");
 }
 
 /// The window reads the changes that came from elsewhere, as its frames do: the events are polled and the document is reloaded.
@@ -1018,7 +1018,7 @@ fn canvas_node_ids(host: &mut Host, canvas: &str) -> Vec<String> {
 }
 
 /// What the window keeps as the user's choice, the items an AI request would name, and the scope the AI tab shows for them.
-fn user_choice_of(window: &Window) -> (Option<(String, String, Vec<String>)>, Vec<String>, String) {
+fn user_choice_of(window: &Window) -> (Option<crate::app::ui_channel::UserSelection>, Vec<String>, String) {
     (window.app.ui.user_selection.clone(), window.app.ai_target_ids(), window.app.ai_scope_label())
 }
 

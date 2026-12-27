@@ -359,7 +359,7 @@ pub(crate) fn drop_dereferenced(package: &mut Package, doc_part: &str, before: &
 }
 
 /// Marks as deleted the notes whose reference the written body part of `package` holds only inside a `w:del`, when the body part
-/// `before` had it outside one or not at all. Word 16 (measured 2026-12-25, `word-oracle/tracked_note_and_replace_cases.py`)
+/// `before` had it outside one or not at all. Word 16 (measured 2026-12-25, `office tracked_note_and_replace_cases`)
 /// keeps such a note and puts its mark and all its text in `w:del`, and `w:del` on each of its paragraph marks, with the author
 /// and date of the reference's deletion. A note with more in it than runs (a link, an equation, a tracked change) is refused.
 pub(crate) fn mark_deleted(package: &mut Package, doc_part: &str, before: &[u8]) -> DltResult<()> {

@@ -647,7 +647,7 @@ mod tests {
     fn two_sections_linked() -> Vec<u8> {
         // Section 0 owns a default header; section 1 has none, so it links to section 0.
         fixture(
-            &[&header_ref("default", "rIdH1"), &format!("{}", "")],
+            &[&header_ref("default", "rIdH1"), ""],
             &[Part { file: "header1.xml", root: "hdr", rid: "rIdH1", paragraphs: para("HDRA") }],
             false,
             false,

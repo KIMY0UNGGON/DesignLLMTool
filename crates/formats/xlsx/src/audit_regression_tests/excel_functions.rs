@@ -454,6 +454,72 @@ fn replay(check_hangs: bool) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn excel_rate_known_differences_only() {
+    let cases = include_str!("../../../../../docs/office/excel-rate.tsv").lines().skip(1);
+    assert_eq!(cases.clone().count(), 899);
+    let mut book = Model::new_empty("rate", "en", "UTC", "en").unwrap();
+    for (i, line) in cases.clone().enumerate() {
+        let (formula, _) = line.split_once('\t').unwrap();
+        book.set_user_input(0, i as i32 + 1, 1, format!("={formula}")).unwrap();
+    }
+    book.evaluate();
+    let mut found = BTreeMap::new();
+    for (i, line) in cases.enumerate() {
+        let (formula, rest) = line.split_once('\t').unwrap();
+        let (expected, _) = rest.split_once('\t').unwrap();
+        if let Err(message) = check_rate(&book, &format!("A{}", i + 1), expected) {
+            found.insert(formula.to_owned(), message);
+        }
+    }
+    ratchet(&found, include_str!("excel_rate_known.txt"), "excel_rate_known.txt");
+}
+
+fn check_rate(book: &Model, addr: &str, expected: &str) -> Result<(), String> {
+    use ironcalc::base::cell::CellValue;
+    let actual = book.get_cell_value_by_ref(&format!("Sheet1!{addr}")).unwrap();
+    let matches = match &actual {
+        CellValue::Number(v) if v.is_finite() => expected.parse::<f64>().is_ok_and(|x| x.to_bits() == v.to_bits()),
+        CellValue::String(s) => expected.starts_with('#') && s == expected,
+        _ => false,
+    };
+    if matches { Ok(()) } else { Err(format!("Excel {expected}, got {actual:?}")) }
+}
+
+#[test]
+fn excel_rate_boundary_controls_and_cell_references() {
+    let cases = include_str!("../../../../../docs/office/excel-rate-controls.tsv").lines().skip(1);
+    let mut book = Model::new_empty("rate", "en", "UTC", "en").unwrap();
+    let mut references = 0;
+    for (row, line) in (1..).zip(cases.clone()) {
+        let mut fields = line.split('\t');
+        let formula = fields.next().unwrap();
+        book.set_user_input(0, row, 1, format!("={formula}")).unwrap();
+        if let Some(args) = fields.nth(1) {
+            for (col, value) in (2..).zip(args.split(',')) {
+                book.set_user_input(0, row, col, value.to_owned()).unwrap();
+            }
+            let refs = match args.split(',').count() {
+                3 => format!("=RATE(B{row},C{row},D{row})"),
+                6 => format!("=RATE(B{row},C{row},D{row},E{row},F{row},G{row})"),
+                _ => panic!("unexpected reference arguments: {args}"),
+            };
+            book.set_user_input(0, row, 8, refs).unwrap();
+            references += 1;
+        }
+    }
+    assert_eq!((cases.clone().count(), references), (10_376, 2_776));
+    book.evaluate();
+    for (row, line) in (1..).zip(cases) {
+        let mut fields = line.split('\t');
+        let formula = fields.next().unwrap();
+        check_rate(&book, &format!("A{row}"), fields.next().unwrap()).unwrap_or_else(|e| panic!("{formula}: {e}"));
+        if let Some(expected) = fields.nth(1) {
+            check_rate(&book, &format!("H{row}"), expected).unwrap_or_else(|e| panic!("{formula} by reference: {e}"));
+        }
+    }
+}
+
+#[test]
 fn excel_functions_known_differences_only() {
     ratchet(&replay(false), KNOWN, "excel_functions_known.txt");
 }

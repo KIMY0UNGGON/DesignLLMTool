@@ -92,7 +92,7 @@ fn r1c1_like(name: &str) -> bool {
             Some(at) => (&rest[..at], Some(&rest[at + 1..])),
             None => (rest, None),
         };
-        return row.chars().all(|c| c.is_ascii_digit()) && column.map_or(true, |c| c.chars().all(|d| d.is_ascii_digit()));
+        return row.chars().all(|c| c.is_ascii_digit()) && column.is_none_or(|c| c.chars().all(|d| d.is_ascii_digit()));
     }
     upper.strip_prefix('C').is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
 }
@@ -148,7 +148,7 @@ pub(crate) fn insert_defined_name(bytes: &[u8], root: roxmltree::Node<'_, '_>, f
 
 /// Changes the name `name` in `scope`. A new name is renamed everywhere: in the formulas of every sheet and in the other
 /// names that use it.
-pub(crate) fn edit(package: &mut Package, name: &str, scope: Option<u32>, new_name: &str, new_scope: Option<u32>, refers_to: &str, hidden: bool, comment: Option<&str>) -> DltResult<()> {
+pub(crate) fn edit(package: &mut Package, (name, scope): (&str, Option<u32>), (new_name, new_scope): (&str, Option<u32>), refers_to: &str, hidden: bool, comment: Option<&str>) -> DltResult<()> {
     valid(new_name)?;
     let existing = list(package)?;
     if !existing.iter().any(|n| n.name.eq_ignore_ascii_case(name) && n.scope == scope) {
@@ -1059,7 +1059,7 @@ fn general_15(value: f64) -> String {
     let scientific = format!("{value:.14e}");
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific.as_str(), "0"));
     let exponent: i32 = exponent.parse().unwrap_or(0);
-    if exponent >= 15 || exponent < -4 {
+    if !(-4..15).contains(&exponent) {
         let sign = if exponent < 0 { '-' } else { '+' };
         return format!("{}E{sign}{:02}", trim_zeros(mantissa), exponent.unsigned_abs());
     }
@@ -1179,7 +1179,7 @@ mod tests {
         assert_eq!(names.len(), 2);
         assert_eq!(names[0].comment.as_deref(), Some("note"));
         assert!(names[1].hidden);
-        edit(&mut pkg, "Sales", None, "Sales", None, "Sheet1!$A$3", false, None).unwrap();
+        edit(&mut pkg, ("Sales", None), ("Sales", None), "Sheet1!$A$3", false, None).unwrap();
         assert_eq!(list(&pkg).unwrap()[0].refers_to, "Sheet1!$A$3");
         delete(&mut pkg, "Sales", Some(0)).unwrap();
         assert_eq!(list(&pkg).unwrap().len(), 1);
@@ -1190,7 +1190,7 @@ mod tests {
         let mut pkg = workbook();
         add(&mut pkg, "Sales", None, "Sheet1!$A$1", false, None).unwrap();
         add(&mut pkg, "Double", None, "Sales*2", false, None).unwrap();
-        edit(&mut pkg, "Sales", None, "Revenue", None, "Sheet1!$A$1", false, None).unwrap();
+        edit(&mut pkg, ("Sales", None), ("Revenue", None), "Sheet1!$A$1", false, None).unwrap();
         let model = read_model(&pkg.encode().unwrap()).unwrap();
         assert_eq!(model.get_formatted_cell_value(0, 1, 2).unwrap(), "10");
         let names = list(&pkg).unwrap();

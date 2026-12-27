@@ -187,7 +187,7 @@ pub(super) enum DragDrop {
     Free,
     /// Dropped where it already is.
     Unchanged,
-    Reorder(Operation),
+    Reorder(Box<Operation>),
 }
 
 impl DesktopApp {
@@ -225,12 +225,12 @@ impl DesktopApp {
             if index == current {
                 return DragDrop::Unchanged;
             }
-            return DragDrop::Reorder(Operation::MoveNode {
+            return DragDrop::Reorder(Box::new(Operation::MoveNode {
                 node_id: node_id.to_owned(),
                 page_id: page.id.clone(),
                 parent_id: Some(parent.id.clone()),
                 index: index as u32,
-            });
+            }));
         }
         DragDrop::Free
     }

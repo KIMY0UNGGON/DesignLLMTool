@@ -87,7 +87,7 @@ fn read(bytes: &[u8]) -> Value {
         .descendants()
         .filter(|e| e.tag_name().name() == "tc")
         .map(|tc| {
-            let paras: Vec<String> = tc.descendants().filter(|e| e.tag_name().name() == "p").map(|p| p.descendants().filter_map(|t| t.is_text().then(|| t.text().unwrap())).collect()).collect();
+            let paras: Vec<String> = tc.descendants().filter(|e| e.tag_name().name() == "p").map(|p| p.descendants().filter(|t| t.is_text()).map(|t| t.text().unwrap()).collect()).collect();
             json!([child(tc, "cellAddr", "rowAddr"), child(tc, "cellAddr", "colAddr"), child(tc, "cellSpan", "rowSpan"), child(tc, "cellSpan", "colSpan"),
                 child(tc, "cellSz", "width"), child(tc, "cellSz", "height"), colour(tc.attribute("borderFillIDRef").unwrap()), paras.join("\n")])
         })

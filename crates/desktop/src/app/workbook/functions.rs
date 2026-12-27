@@ -143,9 +143,8 @@ impl DesktopApp {
             });
         }
         if !open || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { cancel = true; }
-        if picking.is_some() {
+        if let Some(index) = picking {
             if picked {
-                let index = picking.unwrap();
                 let range = designllm_workbook_ui::x5g::a1_range(bounds);
                 arguments.values[index] = if grid.sheet == arguments.target.0 { range } else {
                     let Some(name) = sheets.and_then(|sheets| sheets.get(grid.sheet)).map(|sheet| &sheet.name) else { return };

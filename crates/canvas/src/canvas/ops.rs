@@ -221,7 +221,7 @@ fn validate_table_spec(table_id: &str, table: &CanvasTable) -> DltResult<usize> 
 
 fn validate_column_widths(table_id: &str, columns: usize, widths: Option<&[u32]>) -> DltResult<()> {
     if let Some(widths) = widths {
-        if widths.len() != columns || widths.iter().any(|width| *width == 0) {
+        if widths.len() != columns || widths.contains(&0) {
             return Err(invalid("TABLE_COLUMN_WIDTHS", format!("table {table_id} requires one positive relative width per column")));
         }
     }
@@ -308,7 +308,7 @@ fn validate_structure_width_transition(expected: &CanvasTable, table: &CanvasTab
         if table.column_widths.is_none() { return Ok(()); }
         return Err(invalid("TABLE_WIDTH_INTENT", "column structure cannot introduce custom widths without SetCanvasTableColumnWidths"));
     };
-    if old_widths.len() != old_columns || old_widths.iter().any(|width| *width == 0) {
+    if old_widths.len() != old_columns || old_widths.contains(&0) {
         return Err(invalid("TABLE_COLUMN_WIDTHS", "the current custom width vector is invalid"));
     }
     if new_columns + 1 == old_columns {

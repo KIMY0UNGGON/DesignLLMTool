@@ -1091,7 +1091,7 @@ fn a_click_answered_after_the_board_zoomed_selects_what_was_clicked() {
     let layout = bench.layout();
     let board = layout.panels.iter().find(|panel| panel.id == "board").expect("the board").rect;
     let board_rect = Rect::from_min_size(Pos2::new(board.x, board.y), egui::vec2(board.width, board.height));
-    let node = layout.nodes.iter().filter(|node| node.visible && node.node_id.ends_with(".value")).last().expect("a metric value").clone();
+    let node = layout.nodes.iter().rfind(|node| node.visible && node.node_id.ends_with(".value")).expect("a metric value").clone();
     let at = Pos2::from(centre(node.rect));
     bench.click_at(at);
     let clicked = bench.window.app.selected_nodes.clone();

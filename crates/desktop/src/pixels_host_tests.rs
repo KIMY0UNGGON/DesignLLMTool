@@ -21,7 +21,7 @@ use crate::rpc::RpcPayload;
 fn start_host(root: &Path) -> (std::thread::JoinHandle<()>, mpsc::Receiver<()>) {
     let fonts = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).expect("the repository root").join("assets/fonts");
     let renderer = Arc::new(designllm_render::Renderer::new(&fonts).expect("bundled fonts"));
-    let engines: Vec<Arc<dyn EngineAdapter>> = vec![Arc::new(designllm_canvas::CanvasEngine::default())];
+    let engines: Vec<Arc<dyn EngineAdapter>> = vec![Arc::new(designllm_canvas::CanvasEngine)];
     let workspace = Workspace::open(root, engines, renderer).expect("the workspace opens");
     let (ready_tx, ready) = mpsc::channel();
     let ready_tx = Mutex::new(ready_tx);

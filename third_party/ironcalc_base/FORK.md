@@ -4,6 +4,9 @@ Source: crates.io `ironcalc_base` 0.9.1 (https://github.com/ironcalc/ironcalc), 
 LICENSE-Apache-2.0, THIRD-PARTY-NOTICES.md). Used through `[patch.crates-io]` in the workspace `Cargo.toml`.
 
 Changes from the published crate:
+
+- The freeze-state query is compiled only for its test callers. Removed unused FORECAST.ETS stubs in
+  `functions/statistical/forecast.rs`. All four variants continue to dispatch to `Model::ets`.
 - The workbook adapter supplies the 1900 or 1904 date epoch to the model. `DATE`, `DATEVALUE`, `EDATE`, `EOMONTH`, `TODAY`, `NOW`, `WORKDAY`, date components and weekday calculations use the workbook's serials; calendar fields in cell and `TEXT` formatting use the matching epoch without shifting elapsed-time fields or raw numeric values. Financial functions still require separate 1904 verification. The adapter preserves the source workbook XML.
 - build.rs: GIT_VERSION fixed to "unknown" (the published build asks git, which inside this repository would return
   DesignLLMTool's tag and rebuild the engine on every commit).
@@ -86,5 +89,8 @@ Changes from the published crate:
   Test: `functions::statistical::gamma::tests`.
 - Complex functions (src/functions/engineering/complex.rs): sin, cos, tan, sinh, cosh, tanh, exp, log, log10, log2, atan2 and pow
   come from the pure-Rust `libm` crate instead of the platform libm, so the 15-digit result text is the same on every platform.
+- `RATE` uses the Excel 16 secant and rounding rules measured in `docs/office/excel-rate-model.md` for zero future value,
+  nonzero present value and positive integer periods, and for fractional periods with no payments.
+  Other cash flows retain the existing solvers and the omitted-guess default.
 - Cargo.lock is kept in the repository (CI runs `cargo test --locked` on this crate); it pins the versions of the workspace
   Cargo.lock.

@@ -962,9 +962,9 @@ pub(crate) fn parse_shortcut(binding: &str) -> Option<KeyboardShortcut> {
     let mut key = None;
     for part in binding.split('+') {
         match part {
-            "Ctrl" => modifiers = modifiers | Modifiers::COMMAND,
-            "Shift" => modifiers = modifiers | Modifiers::SHIFT,
-            "Alt" => modifiers = modifiers | Modifiers::ALT,
+            "Ctrl" => modifiers |= Modifiers::COMMAND,
+            "Shift" => modifiers |= Modifiers::SHIFT,
+            "Alt" => modifiers |= Modifiers::ALT,
             other => key = key_named(other),
         }
     }
@@ -1307,7 +1307,7 @@ const ONE_CHANGE_SET: &[&str] =
 /// `core_calls` and `ONE_CHANGE_SET` declare it. The UI channel follows such a change to its one reply.
 pub(crate) fn one_tracked_change(id: &str) -> bool {
     let Some(calls) = core_calls(id) else { return false };
-    if calls == &["design_themes.apply"] { return true; }
+    if calls == ["design_themes.apply"] { return true; }
     let changes = calls.iter().filter(|call| call.starts_with("changes.apply:")).count();
     calls.iter().all(|call| call.starts_with("changes.apply:") || *call == "selection.set")
         && (changes == 1 || (changes > 1 && ONE_CHANGE_SET.contains(&id)))

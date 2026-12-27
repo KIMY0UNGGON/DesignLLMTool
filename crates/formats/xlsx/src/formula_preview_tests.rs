@@ -42,21 +42,23 @@ fn unsaved_formula_preview_respects_manual_calculation_cache() {
 
 #[test]
 fn text_to_columns_dym_preserves_date_with_and_without_delimiters() {
-    use designllm_contracts::text_to_columns::TextColumnFormat;
-    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
-        for other in [Some("|".to_owned()), None] {
-            let assets = TestAssets::default();
-            let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
-            let book = WorkbookEngine.create(&CreateRequest { kind, title: "dates".into(), size: None, template: None }, &ctx).unwrap();
-            let book = apply_ops(&book, &assets, vec![set_text("1!A1", "2026/5")]);
-            assert_eq!(sheets(&book).unwrap()[0].cells["A1"].value_kind.as_deref(), Some("text"));
-            let split = TextSplit::Delimited { tab: false, semicolon: false, comma: false, space: false, other, consecutive: false, qualifier: None };
-            let book = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns: vec![TextColumnFormat::Dym] })]);
-            let cell = &sheets(&book).unwrap()[0].cells["A1"];
-            assert_eq!(cell.numeric_value, Some(46162.0), "{kind:?}");
-            assert_eq!(cell.number_format, "yyyy-mm-dd", "{kind:?}");
+    builtin_formats::with_locale("ko-KR", || {
+        use designllm_contracts::text_to_columns::TextColumnFormat;
+        for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+            for other in [Some("|".to_owned()), None] {
+                let assets = TestAssets::default();
+                let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+                let book = WorkbookEngine.create(&CreateRequest { kind, title: "dates".into(), size: None, template: None }, &ctx).unwrap();
+                let book = apply_ops(&book, &assets, vec![set_text("1!A1", "2026/5")]);
+                assert_eq!(sheets(&book).unwrap()[0].cells["A1"].value_kind.as_deref(), Some("text"));
+                let split = TextSplit::Delimited { tab: false, semicolon: false, comma: false, space: false, other, consecutive: false, qualifier: None };
+                let book = apply_ops(&book, &assets, vec![sheet_edit(OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns: vec![TextColumnFormat::Dym] })]);
+                let cell = &sheets(&book).unwrap()[0].cells["A1"];
+                assert_eq!(cell.numeric_value, Some(46162.0), "{kind:?}");
+                assert_eq!(cell.number_format, "yyyy-mm-dd", "{kind:?}");
+            }
         }
-    }
+    })
 }
 
 #[test]

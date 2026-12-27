@@ -121,55 +121,6 @@ fn apply_one(doc: &mut FlowDocument, op: &Operation, hangul_text: bool, changed:
     }
 }
 
-#[cfg(test)]
-mod canvas_only_operation_tests {
-    use super::*;
-
-    #[test]
-    fn canvas_page_sections_are_rejected_without_changing_flow_data() {
-        let mut document = FlowDocument::default();
-        let before = serde_json::to_value(&document).unwrap();
-        let error = apply_flow_operations(&mut document, &[Operation::SetCanvasPageSections {
-            expected: Vec::new(), sections: Vec::new(),
-        }]).expect_err("Canvas page sections do not apply to Flow documents");
-        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
-        assert!(error.message.contains("set_canvas_page_sections"));
-        assert_eq!(serde_json::to_value(&document).unwrap(), before);
-    }
-
-    #[test]
-    fn canvas_image_crop_is_rejected_without_changing_flow_data() {
-        let mut document = FlowDocument::default();
-        let before = serde_json::to_value(&document).unwrap();
-        let error = apply_flow_operations(&mut document, &[Operation::SetCanvasImageCrop {
-            node_id: "image".into(), expected_asset_sha256: "sha".into(), crop_pixel_rect: None,
-        }]).expect_err("Canvas image crop does not apply to Flow documents");
-        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
-        assert!(error.message.contains("set_canvas_image_crop"));
-        assert_eq!(serde_json::to_value(&document).unwrap(), before);
-    }
-
-    #[test]
-    fn update_fields_is_rejected_without_changing_flow_data() {
-        let mut document = FlowDocument::default();
-        let before = serde_json::to_value(&document).unwrap();
-        let error = apply_flow_operations(&mut document, &[Operation::UpdateFields])
-            .expect_err("Field updates are a DOCX operation");
-        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
-        assert!(error.message.contains("update_fields"));
-        assert_eq!(serde_json::to_value(&document).unwrap(), before);
-    }
-
-    #[test]
-    fn paragraph_align_accepts_both_hangul_distribution_modes() {
-        for align in ["left", "center", "right", "justify", "distribute", "distribute_space"] {
-            validate_paragraph_format(&ParagraphFormat { align: align.into(), ..ParagraphFormat::default() }).unwrap_or_else(|e| panic!("{align}: {}", e.message));
-        }
-        let error = validate_paragraph_format(&ParagraphFormat { align: "both".into(), ..ParagraphFormat::default() }).expect_err("not a contract value");
-        assert_eq!(error.code, ErrorCode::InvalidArgument);
-    }
-}
-
 /// Validate a paragraph format value.
 pub fn validate_paragraph_format(format: &ParagraphFormat) -> DltResult<()> {
     if !matches!(format.align.as_str(), "left" | "center" | "right" | "justify" | "distribute" | "distribute_space") {
@@ -539,5 +490,54 @@ fn remove_node(doc: &mut FlowDocument, node_id: &str, changed: &mut Changed) -> 
         Kind::Section => Err(DltError::unsupported("Removing a whole section is not supported")),
         Kind::Cell => Err(DltError::unsupported("Removing a single table cell changes the table grid and is not supported")),
         Kind::Missing => Err(not_found("Node", node_id)),
+    }
+}
+
+#[cfg(test)]
+mod canvas_only_operation_tests {
+    use super::*;
+
+    #[test]
+    fn canvas_page_sections_are_rejected_without_changing_flow_data() {
+        let mut document = FlowDocument::default();
+        let before = serde_json::to_value(&document).unwrap();
+        let error = apply_flow_operations(&mut document, &[Operation::SetCanvasPageSections {
+            expected: Vec::new(), sections: Vec::new(),
+        }]).expect_err("Canvas page sections do not apply to Flow documents");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains("set_canvas_page_sections"));
+        assert_eq!(serde_json::to_value(&document).unwrap(), before);
+    }
+
+    #[test]
+    fn canvas_image_crop_is_rejected_without_changing_flow_data() {
+        let mut document = FlowDocument::default();
+        let before = serde_json::to_value(&document).unwrap();
+        let error = apply_flow_operations(&mut document, &[Operation::SetCanvasImageCrop {
+            node_id: "image".into(), expected_asset_sha256: "sha".into(), crop_pixel_rect: None,
+        }]).expect_err("Canvas image crop does not apply to Flow documents");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains("set_canvas_image_crop"));
+        assert_eq!(serde_json::to_value(&document).unwrap(), before);
+    }
+
+    #[test]
+    fn update_fields_is_rejected_without_changing_flow_data() {
+        let mut document = FlowDocument::default();
+        let before = serde_json::to_value(&document).unwrap();
+        let error = apply_flow_operations(&mut document, &[Operation::UpdateFields])
+            .expect_err("Field updates are a DOCX operation");
+        assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        assert!(error.message.contains("update_fields"));
+        assert_eq!(serde_json::to_value(&document).unwrap(), before);
+    }
+
+    #[test]
+    fn paragraph_align_accepts_both_hangul_distribution_modes() {
+        for align in ["left", "center", "right", "justify", "distribute", "distribute_space"] {
+            validate_paragraph_format(&ParagraphFormat { align: align.into(), ..ParagraphFormat::default() }).unwrap_or_else(|e| panic!("{align}: {}", e.message));
+        }
+        let error = validate_paragraph_format(&ParagraphFormat { align: "both".into(), ..ParagraphFormat::default() }).expect_err("not a contract value");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
     }
 }

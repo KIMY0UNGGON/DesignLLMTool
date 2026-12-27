@@ -15,7 +15,7 @@ Repository operating rules for AI agents building and using DesignLLMTool.
   `cargo +1.93.1 test -p designllm-hwp -p designllm-hwpx -p designllm-docx -p designllm-flow`
 - Desktop UI & lint gate:
   `cargo +1.93.1 test -p designllm-desktop --lib -- commands:: ribbon:: office_objects:: office_edit_tests:: strings::tests` and `cargo +1.93.1 clippy --workspace --all-targets`
-- Release build: `cargo +1.93.1 build --release -p designllm-application` (Windows binary → `release\DesignLLMTool-0.1.9-mcp-win-x64\DesignLLMTool.exe`; Unix requires `assets/fonts` alongside binary).
+- Release build: `cargo +1.93.1 build --release -p designllm-application` (Windows binary → `release\DesignLLMTool-0.2.0-mcp-win-x64\DesignLLMTool.exe`; Unix requires `assets/fonts` alongside binary).
 
 ## 3. Model-Skill & MCP Routing
 - **MCP workflow**: `workspace_list` → introduce artifact (`artifact_create`/`artifact_open`/`artifact_inspect`/`artifact_validate`) → on-demand `design_guide` (`stage="explore"|"build"`, `topic="directions"|"palette"|"motion"|"paper-archetypes"|"paper-diagram"|"paper-figure"|"web-code"|"slides-planning"|"slides-layouts"|"slides-styles"|"slides-example"|"shapes"|"glossary"`) → direct `changes_apply` → `artifact_validate` and `render_get` for each page (WebCode uses `artifact_inspect` and `web_materialize`) → `artifact_export` or `artifact_save`.

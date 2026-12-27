@@ -80,8 +80,10 @@ fn visible_fill(fill: &str) -> bool {
     !fill.is_empty() && fill != "transparent" && fill.starts_with('#')
 }
 
+type LocatedNode = (Node, ModelRect, Option<(Node, ModelRect)>, Vec<String>);
+
 /// Walks `nodes` for `id`; `origin` is the page-absolute origin of `nodes`' parent.
-fn walk(nodes: &[Node], id: &str, origin: (i64, i64), parent: Option<(&Node, ModelRect)>, fills: &[String]) -> Option<(Node, ModelRect, Option<(Node, ModelRect)>, Vec<String>)> {
+fn walk(nodes: &[Node], id: &str, origin: (i64, i64), parent: Option<(&Node, ModelRect)>, fills: &[String]) -> Option<LocatedNode> {
     for node in nodes {
         let frame = ModelRect { x: origin.0 + node.bounds.x, y: origin.1 + node.bounds.y, ..node.bounds };
         let mut under = Vec::with_capacity(fills.len() + 1);

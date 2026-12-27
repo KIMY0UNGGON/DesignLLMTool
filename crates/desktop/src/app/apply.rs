@@ -48,9 +48,7 @@ impl DesktopApp {
         allowed_intents: BTreeSet<Intent>,
         action: PendingAction,
     ) -> Option<u64> {
-        let Some(revision) = self.context.as_ref().map(|context| context.revision) else {
-            return None;
-        };
+        let revision = self.context.as_ref()?.revision;
         self.apply_changes(operations, allowed_intents, revision, action)
     }
 

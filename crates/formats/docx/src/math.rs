@@ -29,7 +29,7 @@ const HALF_POINT: i64 = EMU_PER_PT / 2;
 /// One drawn part of an equation, relative to its origin (left end of its baseline; y grows down).
 #[derive(Debug, Clone)]
 pub(crate) enum Item {
-    Text { x: i64, y: i64, text: String, style: Style, shaped: ShapedText },
+    Text { x: i64, y: i64, text: String, layout: Box<(Style, ShapedText)> },
     Rule { x: i64, y: i64, width: i64, height: i64 },
 }
 
@@ -77,7 +77,7 @@ impl Bx {
 
 fn moved(item: Item, dx: i64, dy: i64) -> Item {
     match item {
-        Item::Text { x, y, text, style, shaped } => Item::Text { x: x + dx, y: y + dy, text, style, shaped },
+        Item::Text { x, y, text, layout } => Item::Text { x: x + dx, y: y + dy, text, layout },
         Item::Rule { x, y, width, height } => Item::Rule { x: x + dx, y: y + dy, width, height },
     }
 }
@@ -135,7 +135,7 @@ impl Ctx<'_> {
         let style = self.style(st);
         let shaped = self.renderer.shape_text(text, &style).ok()?;
         let (a, d) = self.renderer.ink_extent(&shaped, &style).unwrap_or((shaped.ascent, shaped.descent));
-        Some(Bx { w: shaped.size.width, a, d, items: vec![Item::Text { x: 0, y: 0, text: text.to_string(), style, shaped }] })
+        Some(Bx { w: shaped.size.width, a, d, items: vec![Item::Text { x: 0, y: 0, text: text.to_string(), layout: Box::new((style, shaped)) }] })
     }
 
     fn text(&self, text: &str, st: St) -> Bx {
@@ -156,7 +156,7 @@ impl Ctx<'_> {
         let style = self.style(st);
         let Some(shaped) = self.renderer.math_variant(text, &style, min_height) else { return self.text(text, st) };
         let (a, d) = self.renderer.ink_extent(&shaped, &style).unwrap_or((shaped.ascent, shaped.descent));
-        Bx { w: shaped.size.width, a, d, items: vec![Item::Text { x: 0, y: 0, text: text.to_string(), style, shaped }] }
+        Bx { w: shaped.size.width, a, d, items: vec![Item::Text { x: 0, y: 0, text: text.to_string(), layout: Box::new((style, shaped)) }] }
     }
 }
 
@@ -740,7 +740,8 @@ fn primitives(equation: &Equation, node_id: &str, origin: Point) -> Vec<Primitiv
         .items
         .iter()
         .map(|item| match item {
-            Item::Text { x, y, text, style, shaped } => {
+            Item::Text { x, y, text, layout } => {
+                let (style, shaped) = layout.as_ref();
                 let at = Point { x: origin.x + x, y: origin.y + y };
                 let bounds = Rect { x: at.x, y: at.y - shaped.ascent, width: shaped.size.width.max(1), height: (shaped.ascent + shaped.descent).max(1) };
                 Primitive::Text { node_id: node_id.to_string(), bounds, origin: at, text: text.clone(), style: style.clone(), shaped: shaped.clone() }
@@ -759,7 +760,7 @@ fn equation_color(equation: &Equation) -> String {
         .items
         .iter()
         .find_map(|i| match i {
-            Item::Text { style, .. } => Some(style.color.clone()),
+            Item::Text { layout, .. } => Some(layout.0.color.clone()),
             Item::Rule { .. } => None,
         })
         .filter(|c| !c.is_empty())

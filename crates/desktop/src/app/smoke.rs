@@ -56,47 +56,6 @@ fn pdf_refusal(failure: &str) -> bool {
     failure.starts_with("source.extract_pdf: ") || failure.starts_with("asset.import: ")
 }
 
-#[cfg(test)]
-mod pdf_smoke_tests {
-    use super::{pdf_codes, pdf_refusal, smoke_failure_text};
-    use designllm_contracts::{DltError, ErrorCode};
-
-    #[test]
-    fn codes_are_read_from_the_window_message_once_each() {
-        assert_eq!(pdf_codes("1쪽을 안전하게 읽지 못해 PDF 근거를 넣지 않았습니다. 진단: PDF_MEMORY_LIMIT: 메모리; PDF_MEMORY_LIMIT: 다시"), vec!["PDF_MEMORY_LIMIT"]);
-        assert_eq!(pdf_codes("PDF_STACK_LIMIT: a. PDF_REQUEST_BUDGET: b"), vec!["PDF_STACK_LIMIT", "PDF_REQUEST_BUDGET"]);
-        assert_eq!(pdf_codes("PDF_TYPE1_ENCODING_UNREADABLE: 글꼴 진단"), vec!["PDF_TYPE1_ENCODING_UNREADABLE"]);
-        assert!(pdf_codes("PDF 근거를 넣지 않았습니다").is_empty());
-        assert!(pdf_codes("PDF__ abcPDF_FAKE XPDF_FAKE PDF_FOO_bar PDF_FOO_ PDF_FOO__BAR").is_empty());
-        assert_eq!(pdf_codes("(PDF_TYPE1_ENCODING_UNREADABLE)"), vec!["PDF_TYPE1_ENCODING_UNREADABLE"]);
-    }
-
-    #[test]
-    fn structured_codes_are_valid_unique_and_bounded() {
-        let mut harness = super::super::test_support::Harness::new();
-        harness.app.smoke_output = Some(std::env::temp_dir().join("smoke-codes.png"));
-        let mut codes = vec!["PDF_OK".into(), "".into(), "PDF_".into(), "PDF_bad".into(), "PDF_A__B".into(), "PDF_OK".into(), "NOT_PDF_CODE".into()];
-        codes.extend((0..40).map(|n| format!("PDF_CODE_{n}")));
-        harness.app.smoke_note_pdf_code_list(&codes);
-        assert_eq!(harness.app.smoke_pdf_codes.len(), 32);
-        assert_eq!(harness.app.smoke_pdf_codes[0], "PDF_OK");
-        assert!(harness.app.smoke_pdf_codes.iter().all(|code| super::is_valid_pdf_code(code)));
-    }
-
-    #[test]
-    fn the_refusal_text_keeps_the_reader_codes_for_the_report() {
-        let mut error = DltError::new(ErrorCode::UnsupportedOperation, "the PDF could not be read; the reader's detail is withheld");
-        error.diagnostics.push(
-            serde_json::from_value(serde_json::json!({ "code": "PDF_REQUEST_BUDGET", "message": "m", "node_id": null, "blocking": true, "params": {} }))
-                .expect("a diagnostic"),
-        );
-        let text = smoke_failure_text("source.extract_pdf", "이 문서에서는 이 작업을 지원하지 않습니다", &error);
-        assert_eq!(pdf_codes(&text), vec!["PDF_REQUEST_BUDGET"]);
-        assert!(pdf_refusal(&text));
-        assert!(!pdf_refusal(&smoke_failure_text("artifact.create", "작업을 완료하지 못했습니다", &DltError::new(ErrorCode::Internal, "x"))));
-    }
-}
-
 impl DesktopApp {
     /// Whether the PDF step of the smoke run has not finished yet (the capture waits for it).
     pub(super) fn smoke_pdf_waiting(&self) -> bool {
@@ -269,7 +228,7 @@ impl DesktopApp {
                     node_ids: vec![first.clone()],
                 });
                 let id = new_id();
-                let message = self.busy_reason(&[first.clone()]);
+                let message = self.busy_reason(std::slice::from_ref(first));
                 self.held_edits.push(HeldEdit {
                     id: id.clone(),
                     apply: ApplyContext {
@@ -390,5 +349,46 @@ impl DesktopApp {
             }
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
+    }
+}
+
+#[cfg(test)]
+mod pdf_smoke_tests {
+    use super::{pdf_codes, pdf_refusal, smoke_failure_text};
+    use designllm_contracts::{DltError, ErrorCode};
+
+    #[test]
+    fn codes_are_read_from_the_window_message_once_each() {
+        assert_eq!(pdf_codes("1쪽을 안전하게 읽지 못해 PDF 근거를 넣지 않았습니다. 진단: PDF_MEMORY_LIMIT: 메모리; PDF_MEMORY_LIMIT: 다시"), vec!["PDF_MEMORY_LIMIT"]);
+        assert_eq!(pdf_codes("PDF_STACK_LIMIT: a. PDF_REQUEST_BUDGET: b"), vec!["PDF_STACK_LIMIT", "PDF_REQUEST_BUDGET"]);
+        assert_eq!(pdf_codes("PDF_TYPE1_ENCODING_UNREADABLE: 글꼴 진단"), vec!["PDF_TYPE1_ENCODING_UNREADABLE"]);
+        assert!(pdf_codes("PDF 근거를 넣지 않았습니다").is_empty());
+        assert!(pdf_codes("PDF__ abcPDF_FAKE XPDF_FAKE PDF_FOO_bar PDF_FOO_ PDF_FOO__BAR").is_empty());
+        assert_eq!(pdf_codes("(PDF_TYPE1_ENCODING_UNREADABLE)"), vec!["PDF_TYPE1_ENCODING_UNREADABLE"]);
+    }
+
+    #[test]
+    fn structured_codes_are_valid_unique_and_bounded() {
+        let mut harness = super::super::test_support::Harness::new();
+        harness.app.smoke_output = Some(std::env::temp_dir().join("smoke-codes.png"));
+        let mut codes = vec!["PDF_OK".into(), "".into(), "PDF_".into(), "PDF_bad".into(), "PDF_A__B".into(), "PDF_OK".into(), "NOT_PDF_CODE".into()];
+        codes.extend((0..40).map(|n| format!("PDF_CODE_{n}")));
+        harness.app.smoke_note_pdf_code_list(&codes);
+        assert_eq!(harness.app.smoke_pdf_codes.len(), 32);
+        assert_eq!(harness.app.smoke_pdf_codes[0], "PDF_OK");
+        assert!(harness.app.smoke_pdf_codes.iter().all(|code| super::is_valid_pdf_code(code)));
+    }
+
+    #[test]
+    fn the_refusal_text_keeps_the_reader_codes_for_the_report() {
+        let mut error = DltError::new(ErrorCode::UnsupportedOperation, "the PDF could not be read; the reader's detail is withheld");
+        error.diagnostics.push(
+            serde_json::from_value(serde_json::json!({ "code": "PDF_REQUEST_BUDGET", "message": "m", "node_id": null, "blocking": true, "params": {} }))
+                .expect("a diagnostic"),
+        );
+        let text = smoke_failure_text("source.extract_pdf", "이 문서에서는 이 작업을 지원하지 않습니다", &error);
+        assert_eq!(pdf_codes(&text), vec!["PDF_REQUEST_BUDGET"]);
+        assert!(pdf_refusal(&text));
+        assert!(!pdf_refusal(&smoke_failure_text("artifact.create", "작업을 완료하지 못했습니다", &DltError::new(ErrorCode::Internal, "x"))));
     }
 }

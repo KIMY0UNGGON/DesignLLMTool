@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 impl DesktopApp {
     /// The active sheet index, its name, and the selection of the active grid.
-    fn names_selection(&self) -> Result<(usize, String, ((u32, u32), (u32, u32))), String> {
+    fn names_selection(&self) -> Result<(usize, String, Bounds), String> {
         let active = self.active.as_ref().filter(|a| a.kind.is_workbook()).ok_or("통합 문서가 아닙니다")?;
         let grid = self.workbook_grids.get(&active.id).ok_or("셀을 선택해 주세요")?;
         let ArtifactBody::Workbook(sheets) = &self.artifact.as_ref().filter(|a| a.id == active.id && a.revision == active.revision).ok_or("작업물을 아직 읽는 중입니다")?.body else {

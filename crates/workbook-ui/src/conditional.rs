@@ -62,6 +62,12 @@ pub struct BarStyle {
     pub touched: bool,
 }
 
+impl Default for BarStyle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BarStyle {
     pub fn new() -> Self {
         Self {
@@ -160,7 +166,7 @@ pub fn icon_thresholds(set: &str) -> Vec<WorkbookCfPoint> {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CfDialog {
     Manager,
-    Rule { draft: CfDraft, priority: Option<u32> },
+    Rule { draft: Box<CfDraft>, priority: Option<u32> },
 }
 
 /// The grid context of a conditional-format command.

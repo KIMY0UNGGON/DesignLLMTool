@@ -326,7 +326,7 @@ fn slide_layout_target(bytes: &[u8], index: usize) -> String {
 // ---------------------------------------------------------------- product model
 
 /// The node of page `page` whose source shape has `p:cNvPr/@id` = `id`.
-pub(crate) fn node_by_id<'a>(artifact: &'a Artifact, page: usize, id: u32) -> Option<&'a Node> {
+pub(crate) fn node_by_id(artifact: &Artifact, page: usize, id: u32) -> Option<&Node> {
     let state = state_of(artifact).unwrap();
     let wanted = state.pages[page].nodes.iter().find(|n| shape_map(&state.mappings, &n.id).is_ok_and(|m| m.cnvpr_id == id))?.id.clone();
     pages(artifact)[page].nodes.iter().find(|n| n.id == wanted)
@@ -339,9 +339,11 @@ pub(crate) fn pages(artifact: &Artifact) -> &[designllm_contracts::Page] {
     }
 }
 
+type VisualLines = (Vec<(String, i64)>, Option<(i64, i64)>);
+
 /// Visual lines of node `node_id` on page 0 with each line's top, and the text block's top and bottom in EMU, from the
 /// product's layout.
-pub(crate) fn product_lines(env: &Env, artifact: &Artifact, node_id: &str) -> (Vec<(String, i64)>, Option<(i64, i64)>) {
+pub(crate) fn product_lines(env: &Env, artifact: &Artifact, node_id: &str) -> VisualLines {
     let scene = SlidesEngine.layout(artifact, &env.ctx()).unwrap();
     let state = state_of(artifact).unwrap();
     let node = pages(artifact)[0].nodes.iter().find(|n| n.id == node_id).unwrap();
@@ -448,7 +450,7 @@ struct Run<'a> {
 
 impl Run<'_> {
     fn note(&mut self, key: String, detail: String) {
-        self.found.insert(format!("{key}"), detail);
+        self.found.insert(key, detail);
     }
     fn differ(&mut self, what: &str, ppt: impl std::fmt::Debug, product: impl std::fmt::Debug) {
         let id = self.id.clone();

@@ -107,16 +107,14 @@ fn run() -> DltResult<()> {
             let mode = if args.mode == "--headless" { designllm_host::HostMode::Headless } else { designllm_host::HostMode::Managed };
             // Only a host runs PDF reads, in this executable's worker mode (task 34c). Other modes register nothing.
             designllm_application::pdf_worker::register_current_exe();
-            let opened = designllm_application::create_workspace(&workspace).map_err(|error| {
-                if args.mode == "--host" { report_host_startup_error(&error); }
-                error
+            let opened = designllm_application::create_workspace(&workspace).inspect_err(|error| {
+                if args.mode == "--host" { report_host_startup_error(error); }
             })?;
             let mut options = designllm_host::HostOptions::default();
             if args.mcp_host { options.idle_grace = std::time::Duration::from_secs(1); }
             options.runtime.mock_agent = args.ui_test_mock_agent;
-            designllm_host::serve_with(opened, mode, options).map_err(|error| {
-                if args.mode == "--host" { report_host_startup_error(&error); }
-                error
+            designllm_host::serve_with(opened, mode, options).inspect_err(|error| {
+                if args.mode == "--host" { report_host_startup_error(error); }
             })
         }
         "--mcp" => {

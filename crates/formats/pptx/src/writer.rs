@@ -175,7 +175,7 @@ pub fn write_pptx(input: &WriteInput<'_>) -> DltResult<(Package, Vec<Diagnostic>
     // A copy always gets its own notes slide, so it needs the master whenever it has notes.
     let needs_notes = planned
         .iter()
-        .any(|(_, map, source)| map.notes_part.is_some() && (map.origin != ORIGIN_SOURCE || source.map_or(true, |s| s.notes.is_none())));
+        .any(|(_, map, source)| map.notes_part.is_some() && (map.origin != ORIGIN_SOURCE || source.is_none_or(|s| s.notes.is_none())));
     let mut notes_master_part: Option<String> = presentation.notes_master.clone();
     let mut created_notes_master_rid: Option<String> = None;
     if needs_notes && notes_master_part.is_none() {
@@ -582,7 +582,7 @@ fn write_page(
                 }
                 let extension = ns::extension_for_mime(&asset.mime)
                     .ok_or_else(|| DltError::unsupported("this picture format cannot be written"))?;
-                if ct.defaults.get(extension).is_none() {
+                if !ct.defaults.contains_key(extension) {
                     ct.set_default(extension, &asset.mime);
                 }
                 let rid = next_rel_id(&rels);
@@ -604,7 +604,7 @@ fn write_page(
 
     // Pictures that the slide no longer references lose their relationship.
     let referenced = referenced_ids(&slide_xml)?;
-    rels.retain(|r| !(r.rel_type == ns::REL_IMAGE && !referenced.contains(&r.id)));
+    rels.retain(|r| r.rel_type != ns::REL_IMAGE || referenced.contains(&r.id));
 
     // Notes.
     if let Some(notes_part) = map.notes_part.as_deref() {
@@ -697,7 +697,7 @@ fn replace_picture(
     } else {
         out.set_part(&media, bytes)?;
     }
-    if ct.defaults.get(extension).is_none() {
+    if !ct.defaults.contains_key(extension) {
         ct.set_default(extension, &asset.mime);
     }
     let rel = rels
@@ -1166,7 +1166,8 @@ fn paragraph_xml(xml: &[u8], decls: &str, src: Option<(&Para, &ParaSpans)>, targ
                     }
                 }
                 let unlinked = template_keys[index].as_ref().is_some_and(|key| key.1);
-                let rpr = run_rpr(xml, decls, src_units, src_spans, &mapping, index, style, unlinked)?;
+                let template = template_unit(src_units, src_spans, &mapping, index);
+                let rpr = run_rpr(xml, decls, src_units, src_spans, template, style, unlinked)?;
                 out.push_str("<a:r>");
                 out.push_str(&rpr);
                 out.push_str("<a:t>");
@@ -1259,19 +1260,18 @@ fn same_unit(a: &Unit, b: &Unit) -> bool {
     }
 }
 
-/// `a:rPr` bytes for a run that starts at target unit `index`. The template is the run of the template unit
+/// `a:rPr` bytes for the target run. The template is the run of the template unit
 /// (see `template_unit`), patched to the target style. A generated `a:rPr` is used only without any source run.
 fn run_rpr(
     xml: &[u8],
     decls: &str,
     src_units: &[Unit],
     src_spans: &[UnitSpans],
-    mapping: &[Option<usize>],
-    index: usize,
+    template: Option<usize>,
     style: &Style,
     unlinked: bool,
 ) -> DltResult<String> {
-    if let Some(si) = template_unit(src_units, src_spans, mapping, index) {
+    if let Some(si) = template {
         if let Some(rpr) = &src_spans[si].rpr {
             let mut source_style = src_units[si].style().cloned().unwrap_or_default();
             if let (true, Unit::Char { link: Some(link), .. }) = (unlinked, &src_units[si]) {

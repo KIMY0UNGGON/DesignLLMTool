@@ -66,6 +66,11 @@ fn reference(s: &str, start: usize) -> Option<(usize, Ref)> {
     } else { 0 };
     Some((i, Ref { kind: if has_col && has_row { Kind::Cell } else if has_col { Kind::Column } else { Kind::Row }, row, col, row_abs, col_abs }))
 }
+pub(super) fn single_cell(s: &str) -> Option<(i32, i32)> {
+    let (end, r) = reference(s, 0)?;
+    (end == s.len() && r.kind == Kind::Cell).then_some((r.row as i32 + 1, r.col as i32 + 1))
+}
+
 fn reference_row(s: &str, start: usize) -> Option<(usize, Ref)> {
     let (end, mut r) = reference(s, start + 1)?;
     if r.kind != Kind::Row { return None; }
@@ -211,7 +216,9 @@ pub(super) fn translate(formula: &str, row: i64, col: i64) -> DltResult<String> 
     transform(formula, None, &[], dummy, Some((row, col)), None, None)
 }
 
-pub(super) fn move_references(formula: &str, formula_sheet: Option<&str>, sheets: &[String], sheet: &str, bounds: ((u32, u32), (u32, u32)), offset: (i64, i64)) -> DltResult<String> {
+type Bounds = ((u32, u32), (u32, u32));
+
+pub(super) fn move_references(formula: &str, formula_sheet: Option<&str>, sheets: &[String], sheet: &str, bounds: Bounds, offset: (i64, i64)) -> DltResult<String> {
     let dummy = Change { sheet, axis: Axis::Row, at: 0, count: 1, insert: true, table_data: &[] };
     transform(formula, formula_sheet, sheets, dummy, None, Some((bounds, offset)), None)
 }
@@ -244,7 +251,7 @@ fn moved_interval(lo: u32, hi: u32, start: u32, end: u32, delta: i64) -> (u32, u
     if delta < 0 { ((-b) as u32, (-a) as u32) } else { (a as u32, b as u32) }
 }
 
-fn transform(formula: &str, formula_sheet: Option<&str>, sheets: &[String], change: Change<'_>, translation: Option<(i64, i64)>, moved: Option<(((u32, u32), (u32, u32)), (i64, i64))>, band: Option<&super::cellband::Band>) -> DltResult<String> {
+fn transform(formula: &str, formula_sheet: Option<&str>, sheets: &[String], change: Change<'_>, translation: Option<(i64, i64)>, moved: Option<(Bounds, (i64, i64))>, band: Option<&super::cellband::Band>) -> DltResult<String> {
     change.validate()?;
     let mut out = String::new(); let mut i = 0;
     while i < formula.len() {

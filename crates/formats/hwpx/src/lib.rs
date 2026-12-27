@@ -72,6 +72,7 @@ mod frames_tests;
 #[cfg(test)]
 mod drawing_tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 
 use designllm_contracts::{
@@ -215,36 +216,36 @@ impl EngineAdapter for HwpxEngine {
     ) -> DltResult<PreparedChange> {
         guard::check_operations(operations)?;
         guard::check_body(body(artifact)?)?;
-        let mut prepared = PreparedChange { artifact: artifact.clone(), changed_ids: Vec::new(), diagnostics: Vec::new() };
-        let add = |prepared: &mut PreparedChange, next: PreparedChange| {
-            prepared.artifact = next.artifact;
+        let mut current = Cow::Borrowed(artifact);
+        let mut changed_ids = Vec::new();
+        let mut diagnostics = Vec::new();
+        let mut add = |next: PreparedChange| {
             for id in next.changed_ids {
-                if !prepared.changed_ids.contains(&id) {
-                    prepared.changed_ids.push(id);
+                if !changed_ids.contains(&id) {
+                    changed_ids.push(id);
                 }
             }
-            prepared.diagnostics.extend(next.diagnostics);
+            diagnostics.extend(next.diagnostics);
+            Cow::Owned(next.artifact)
         };
         let mut from = 0;
         for (index, operation) in operations.iter().enumerate() {
-            if !native::handles(body(&prepared.artifact)?, operation) {
+            if !native::handles(body(&current)?, operation) {
                 continue;
             }
             let mut before = operations[from..index].to_vec();
-            before.extend(native::flow_part(body(&prepared.artifact)?, operation)?);
+            before.extend(native::flow_part(body(&current)?, operation)?);
             if !before.is_empty() {
-                let next = self.prepare_flow(&prepared.artifact, &before, context)?;
-                add(&mut prepared, next);
+                current = add(self.prepare_flow(&current, &before, context)?);
             }
-            let (artifact, changed_ids, diagnostics) = native::apply(&prepared.artifact, operation, context)?;
-            add(&mut prepared, PreparedChange { artifact, changed_ids, diagnostics });
+            let (artifact, changed_ids, diagnostics) = native::apply(&current, operation, context)?;
+            current = add(PreparedChange { artifact, changed_ids, diagnostics });
             from = index + 1;
         }
         if from == 0 || from < operations.len() {
-            let next = self.prepare_flow(&prepared.artifact, &operations[from..], context)?;
-            add(&mut prepared, next);
+            current = add(self.prepare_flow(&current, &operations[from..], context)?);
         }
-        Ok(prepared)
+        Ok(PreparedChange { artifact: current.into_owned(), changed_ids, diagnostics })
     }
 
     fn validate(&self, artifact: &Artifact, context: &EngineContext<'_>) -> Vec<Diagnostic> {
@@ -358,7 +359,7 @@ impl EngineAdapter for HwpxEngine {
         let links = export::text_link_spans(body(artifact)?, &package, &loaded)?;
         let lines = native_lines(artifact)?;
         let read = stories::read(&package, &loaded, body(artifact)?, &lines)?;
-        export::export_visual(&stories::layout_body(body(artifact)?, &loaded, &lines), &loaded, &read, &package, &links, &lines, request, context)
+        export::export_visual(&stories::layout_body(body(artifact)?, &loaded, &lines), (&package, &loaded), &read, &links, &lines, request, context)
     }
 }
 
@@ -379,8 +380,8 @@ impl HwpxEngine {
             loaded: &loaded,
         };
         let prepared = ops::prepare(body(artifact)?, operations, &inputs, &mut lines)?;
-        let mut candidate = artifact.clone();
-        let preserved = &mut candidate.native.as_mut().expect("native source checked above").preserved;
+        let mut source = native(artifact)?.clone();
+        let preserved = &mut source.preserved;
         if lines.is_empty() {
             preserved.remove(LINE_OVERRIDES);
         } else {
@@ -407,8 +408,7 @@ impl HwpxEngine {
             preserved.insert(HIDDEN_PLACES.into(), json!(lines.hidden));
         }
         keep_floats(preserved, &loaded, &prepared.body, &lines.hidden);
-        candidate.body = ArtifactBody::Flow(prepared.body);
-        candidate.figure_links = prepared.figure_links;
+        let candidate = artifact.with_content(ArtifactBody::Flow(prepared.body), Some(source), prepared.figure_links);
         Ok(PreparedChange { artifact: candidate, changed_ids: prepared.changed_ids, diagnostics: prepared.diagnostics })
     }
 }
@@ -803,7 +803,7 @@ mod tests {
 
     #[test]
     fn engine_identity_and_kind() {
-        let engine = HwpxEngine::default();
+        let engine = HwpxEngine;
         assert_eq!(engine.id(), "hwpx");
         assert_eq!(engine.kinds(), vec![ArtifactKind::Hwpx]);
     }

@@ -1058,10 +1058,8 @@ impl DraftBook {
             }
         }
         let draft = self.drafts.get(&key)?;
-        if draft.sent.is_none() {
-            // The content changed after it was sent: what the editor holds now is newer than the request.
-            return None;
-        }
+        // A draft edited after sending is newer than this reply.
+        draft.sent.as_ref()?;
         if outcome == Outcome::Accepted {
             if let Some(slot) = self.owner_of(&key) {
                 self.seen.insert(slot, Some(draft.body.clone()));
@@ -1845,7 +1843,7 @@ impl DesktopApp {
                     let standing = self.draft_standing(draft);
                     let when = modified_label(draft.saved_at_ms, now_ms(), local_offset_minutes());
                     // The kind and the age are the window's words; the title and the preview are what the person wrote, shown as written.
-                    let header = format!("{} · {} · {}", crate::i18n::tr(&kind_label(&draft.body)), self.target_title(draft), crate::i18n::tr(&when));
+                    let header = format!("{} · {} · {}", crate::i18n::tr(kind_label(&draft.body)), self.target_title(draft), crate::i18n::tr(&when));
                     ui.label(RichText::new(header).strong());
                     ui.label(preview(&draft.body));
                     let missing = missing_files(&draft.body);
@@ -1853,7 +1851,7 @@ impl DesktopApp {
                         ui.colored_label(palette.warn, format!("첨부 파일 없음: {}", missing.join(", ")));
                     }
                     if let Some(reason) = standing.reason {
-                        ui.label(RichText::new(crate::i18n::tr(&reason)).color(palette.ink_3));
+                        ui.label(RichText::new(crate::i18n::tr(reason)).color(palette.ink_3));
                     }
                     // A text-input or PDF-evidence draft can never be restored (its standing says why), so it gets no 복원 button.
                     let restorable = !matches!(draft.body, Body::Inline { .. } | Body::PdfEvidence { .. });

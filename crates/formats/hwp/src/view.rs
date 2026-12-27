@@ -216,7 +216,7 @@ pub fn rhwp_view(doc: &Document) -> DocView {
         sections: doc.sections.iter().map(|s| {
             let pd = &s.section_def.page_def;
             SectionView {
-                page: Some(PageView { hide_header: s.section_def.hide_header, hide_footer: s.section_def.hide_footer, width: pd.width as u32, height: pd.height as u32, margin_left: pd.margin_left as u32, margin_right: pd.margin_right as u32, margin_top: pd.margin_top as u32, margin_bottom: pd.margin_bottom as u32, margin_header: pd.margin_header as u32, margin_footer: pd.margin_footer as u32, margin_gutter: pd.margin_gutter as u32, landscape: pd.landscape }),
+                page: Some(PageView { hide_header: s.section_def.hide_header, hide_footer: s.section_def.hide_footer, width: pd.width, height: pd.height, margin_left: pd.margin_left, margin_right: pd.margin_right, margin_top: pd.margin_top, margin_bottom: pd.margin_bottom, margin_header: pd.margin_header, margin_footer: pd.margin_footer, margin_gutter: pd.margin_gutter, landscape: pd.landscape }),
                 paras: rhwp_paras(doc, &s.paragraphs),
             }
         }).collect(),
@@ -275,17 +275,17 @@ pub fn rhwp_para(doc: &Document, p: &RParagraph, open: &[bool]) -> ParaView {
         let field = hyperlink_field(c);
         let id = if field.is_some() { HYPERLINK_ID.to_string() } else { ctrl_id_of(c) };
         let field = field.map(|f| FieldV { properties: f.properties, extra: f.extra_properties, command: f.command.clone(), field_id: f.field_id, memo_index: Some(f.memo_index) });
-        ctrls.push(CtrlView { id: id.into(), pos: positions.get(k).copied().unwrap_or(0).min(n), field });
+        ctrls.push(CtrlView { id, pos: positions.get(k).copied().unwrap_or(0).min(n), field });
         match c {
             Control::Table(t) => {
                 let mut cells: Vec<CellV> = t.cells.iter().map(|cell| CellV {
-                    row: cell.row, col: cell.col, row_span: cell.row_span, col_span: cell.col_span, width: cell.width as u32, height: cell.height as u32,
+                    row: cell.row, col: cell.col, row_span: cell.row_span, col_span: cell.col_span, width: cell.width, height: cell.height,
                     paras: rhwp_paras(doc, &cell.paragraphs),
                 }).collect();
                 cells.sort_by_key(|c| (c.row, c.col));
                 tables.push(TableV { rows: t.row_count, cols: t.col_count, cells });
             }
-            Control::Picture(pic) => pictures.push(PictureV { bin_id: pic.image_attr.bin_data_id, width: pic.common.width as u32, height: pic.common.height as u32, crop: [pic.crop.left, pic.crop.top, pic.crop.right, pic.crop.bottom] }),
+            Control::Picture(pic) => pictures.push(PictureV { bin_id: pic.image_attr.bin_data_id, width: pic.common.width, height: pic.common.height, crop: [pic.crop.left, pic.crop.top, pic.crop.right, pic.crop.bottom] }),
             _ => {}
         }
     }

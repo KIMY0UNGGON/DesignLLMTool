@@ -2,7 +2,7 @@
 //! cards chosen for the user. The two scenes of the record run through the engine as a change would (create, apply, validate,
 //! lay out page 0, export PNG and HTML), and the landing page saved before the change still opens and exports as it was.
 
-use super::super::{layout, templates, CanvasEngine, CANVAS_NATIVE_MIME};
+use super::super::{layout, templates, test_support, CanvasEngine, CANVAS_NATIVE_MIME};
 use designllm_contracts::{
     Artifact, ArtifactBody, ArtifactKind, AssetStore, CanvasDocument, CreateRequest, Diagnostic, Editability, EngineAdapter, EngineContext,
     ExportRequest, Interaction, LayoutSpec, Node, NodeExt, NodeKind, OpenInput, Operation, Primitive, Rect, RenderProfile, Style,
@@ -10,9 +10,6 @@ use designllm_contracts::{
 };
 use designllm_quality::{severity_of, QualitySeverity, TEMPLATE_FIELDS, TEMPLATE_LABELS};
 use std::collections::BTreeMap;
-
-#[path = "../../tests/common/mod.rs"]
-mod test_support;
 
 const PX: i64 = EMU_PER_CSS_PX;
 /// The padding of a row of cards (`feature_row`), so the hug height is checked with it.

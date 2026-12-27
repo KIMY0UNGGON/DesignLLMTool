@@ -14,7 +14,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -413,6 +413,7 @@ fn claude_init_text(program: &Path, env: &[EnvChange]) -> Option<String> {
     };
     #[cfg(not(windows))]
     let mut child = {
+        use std::process::Stdio;
         let mut command = Command::new(program);
         command.args(ARGS).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         apply_env(&mut command, env);
@@ -661,44 +662,42 @@ fn run_capture_streams(
     env: &[EnvChange],
     timeout: Duration,
 ) -> DltResult<(i32, String, String)> {
-    let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    apply_env(&mut command, env);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::win::CREATE_NO_WINDOW);
-    }
-    #[cfg(unix)]
-    crate::unix::own_process_group(&mut command);
-    let mut child = command
-        .spawn()
+    use crate::job::{resume_child_in_job, spawn_suspended_in_job_with_env, try_wait_and_cleanup};
+    let args: Vec<_> = args.iter().map(|arg| arg.to_string()).collect();
+    let (mut child, job) = spawn_suspended_in_job_with_env(program, &args, &env::current_dir()?, env)
         .map_err(|e| DltError::unsupported(format!("cannot run {}: {e}", program.display())))?;
+    drop(child.stdin.take());
+    if let Err(e) = resume_child_in_job(&child, &job) {
+        let _ = job.terminate(1);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(DltError::unsupported(format!("cannot run {}: {e}", program.display())));
+    }
     let out = child.stdout.take();
     let err = child.stderr.take();
     let out_reader = thread::spawn(move || read_all(out));
     let err_reader = thread::spawn(move || read_all(err));
     let deadline = Instant::now() + timeout;
+    let timed_out = || DltError::new(ErrorCode::Io, format!("{} did not finish within {} s", program.display(), timeout.as_secs()));
     let status = loop {
-        match child.try_wait()? {
+        match try_wait_and_cleanup(&mut child, &job)? {
             Some(status) => break status,
             None if Instant::now() >= deadline => {
-                #[cfg(unix)]
-                unsafe {
-                    libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-                }
+                let _ = job.terminate(1);
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_reader.join();
-                let _ = err_reader.join();
-                return Err(DltError::new(
-                    ErrorCode::Io,
-                    format!("{} did not finish within {} s", program.display(), timeout.as_secs()),
-                ));
+                return Err(timed_out());
             }
             None => thread::sleep(Duration::from_millis(20)),
         }
     };
+    // A process outside the job may still hold an inherited pipe.
+    while !out_reader.is_finished() || !err_reader.is_finished() {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
     let out = out_reader.join().unwrap_or_default();
     let err = err_reader.join().unwrap_or_default();
     Ok((status.code().unwrap_or(-1), out, err))
@@ -749,6 +748,40 @@ mod tests {
     use super::*;
 
     const CLAUDE_HELP_FRAGMENT: &str = "  --effort <level>                      Effort level for the current session\n                                        (low, medium, high, xhigh, max)\n  --model <model>                       Model for the current session.";
+
+    #[test]
+    fn scale_audit_probe_closes_inherited_pipes_on_exit() {
+        const ROLE: &str = "DLT_TEST_PROBE_PIPE_ROLE";
+        let exe = env::current_exe().unwrap();
+        let args = ["--exact", "detect::tests::scale_audit_probe_closes_inherited_pipes_on_exit", "--nocapture"];
+        match env::var(ROLE).as_deref() {
+            Ok("descendant") => {
+                thread::sleep(Duration::from_secs(3));
+                eprintln!("late output");
+            }
+            Ok("probe") => {
+                let mut command = Command::new(exe);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(crate::win::CREATE_NO_WINDOW);
+                }
+                // Deliberately leave both pipes open in a descendant when the probe exits.
+                drop(command.args(args).env(ROLE, "descendant").spawn().unwrap());
+                println!("probe complete");
+            }
+            _ => {
+                let changes = [(ROLE, Some("probe".into()))];
+                let (code, out, err) = run_capture_streams(&exe, &args, &changes, Duration::from_secs(2)).unwrap();
+                assert_eq!(code, 0, "{err}");
+                assert!(out.contains("probe complete"));
+                assert!(!err.contains("late output"), "probe waited for inherited pipes");
+                let changes = [(ROLE, Some("descendant".into()))];
+                let timeout = run_capture_streams(&exe, &args, &changes, Duration::from_millis(100)).unwrap_err();
+                assert_eq!(timeout.code, ErrorCode::Io);
+            }
+        }
+    }
 
     #[test]
     fn effort_list_is_parsed_from_the_help_line() {

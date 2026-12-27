@@ -224,7 +224,9 @@ fn shift_sqref(old: &str, change: Change<'_>) -> DltResult<Option<String>> {
     Ok((!ranges.is_empty()).then(|| ranges.join(" ")))
 }
 
-fn table_edits(pkg: &Package, target: &str, change: Change<'_>, table_data: &mut Vec<(u32, u32, u32)>) -> DltResult<Vec<(String, Vec<u8>, Vec<(String, String)>)>> {
+type TableEdit = (String, Vec<u8>, Vec<(String, String)>);
+
+fn table_edits(pkg: &Package, target: &str, change: Change<'_>, table_data: &mut Vec<(u32, u32, u32)>) -> DltResult<Vec<TableEdit>> {
     let rel_path = opc::rels_part_for(target);
     if !pkg.has_part(&rel_path) { return Ok(Vec::new()); }
     let mut result = Vec::new();

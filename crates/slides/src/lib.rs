@@ -218,19 +218,22 @@ fn presentation_size(native: &NativeSource) -> DltResult<Size> {
 }
 
 /// Replaces the body and the mapping state of an artifact. Identity, kind, revision, and engine stay as they were.
-pub(crate) fn with_state(artifact: &Artifact, state: &SlideState) -> Artifact {
-    let mut next = artifact.clone();
+pub(crate) fn with_state(artifact: &Artifact, state: SlideState) -> Artifact {
     let base_fonts = match &artifact.body {
         ArtifactBody::Slides(document) => document.base_fonts.clone(),
         _ => None,
     };
-    next.body = ArtifactBody::Slides(SlideDocument { pages: state.pages.clone(), styles: state.styles.clone(), theme: state.theme.clone(), base_fonts, base_layouts: state.base_layouts.clone(), page_layouts: state.page_layouts.clone() });
-    next.figure_links = state.figure_links.clone();
-    if let Some(native) = next.native.as_mut() {
-        native.mappings = state.mappings.clone();
-        native.preservation.opaque_regions = state.opaque.clone();
-    }
-    next
+    let body = ArtifactBody::Slides(SlideDocument {
+        pages: state.pages, styles: state.styles, theme: state.theme, base_fonts,
+        base_layouts: state.base_layouts, page_layouts: state.page_layouts,
+    });
+    let native = artifact.native.as_ref().map(|source| NativeSource {
+        asset: source.asset.clone(),
+        preserved: source.preserved.clone(),
+        mappings: state.mappings,
+        preservation: PreservationManifest { parts: state.manifest.parts, opaque_regions: state.opaque },
+    });
+    artifact.with_content(body, native, state.figure_links)
 }
 
 fn presentation_record(size: Size) -> Value {
@@ -496,7 +499,7 @@ impl EngineAdapter for SlidesEngine {
         }
         let (next, changed, diagnostics) = ops::apply_all(state, operations, &package, ctx)?;
         guard::check_pages(&next.pages)?;
-        let candidate = with_state(artifact, &next);
+        let candidate = with_state(artifact, next);
         Ok(PreparedChange { artifact: candidate, changed_ids: changed, diagnostics })
     }
 

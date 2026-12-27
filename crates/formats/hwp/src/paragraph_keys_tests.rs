@@ -41,6 +41,33 @@ pub(crate) struct Product {
 /// One paragraph of an input file: text, alignment, page break before it, bold graphemes.
 struct Spec(&'static str, &'static str, bool, Option<(u32, u32)>);
 
+#[test]
+fn memory_audit_hwp_session_borrows_the_input_until_edit() {
+    let product = Product::new();
+    let mut original = product.open(crate::BLANK_TEMPLATE);
+    original.native.as_mut().unwrap().preserved.insert("other".into(), serde_json::json!([42]));
+    let id = ids(&original)[0].clone();
+    let session = product.engine.session(&original, &product.ctx()).unwrap();
+    assert!(std::ptr::eq(&*session.body, flow(&original)));
+    let edited = product.apply(&original, vec![Operation::ReplaceText { range: TextRange { paragraph_id: id, start: 0, end: 0 }, text: "new".into() }]).unwrap();
+    assert_eq!(edited.native.as_ref().unwrap().preserved["other"], serde_json::json!([42]));
+    assert_eq!(designllm_flow::logical_text(body(&original)[0]), "");
+    let reopened = product.open(&product.save(&edited));
+    assert_eq!(designllm_flow::logical_text(body(&reopened)[0]), "new");
+}
+
+#[test]
+fn scale_audit_inspect_preserves_native_location_and_validates_all_mappings() {
+    let product = Product::new();
+    let mut artifact = product.open(crate::BLANK_TEMPLATE);
+    let id = flow(&artifact).sections[0].id.clone();
+    let inspected = product.engine.inspect(&artifact, std::slice::from_ref(&id)).unwrap();
+    let mappings = &mut artifact.native.as_mut().unwrap().mappings;
+    assert_eq!(inspected["nodes"][0]["native"], mappings[&id]);
+    mappings.insert("invalid".into(), serde_json::Value::Null);
+    assert_eq!(product.engine.inspect(&artifact, &[]).unwrap_err().code, ErrorCode::IntegrityError);
+}
+
 impl Product {
     pub(crate) fn new() -> Self {
         let dir = designllm_render::bundled_font_directory().unwrap();
@@ -253,8 +280,7 @@ fn cell_file(product: &Product, first: &str) -> Artifact {
         Operation::SetTextStyleRange { range: TextRange { paragraph_id: second.clone(), start: 0, end: 2 }, patch: StylePatch { bold: Some(false), ..StylePatch::default() } },
     ];
     for (id, align) in [(&head, "center"), (&second, "right")] {
-        let mut format = ParagraphFormat::default();
-        format.align = align.into();
+        let format = ParagraphFormat { align: align.into(), ..Default::default() };
         ops.push(Operation::SetParagraphFormat { paragraph_id: id.clone(), format });
     }
     if length >= 2 {

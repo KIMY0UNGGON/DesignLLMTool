@@ -144,14 +144,18 @@ pub fn page_breaks(sheet: &Worksheet, setup: &WorkbookPageSetup, renderer: &dyn 
 
 /// The scene restricted to `page_indices` (every page when `None`), in the order given.
 pub fn select_pages(scene: &RenderScene, page_indices: Option<&[u32]>) -> RenderScene {
-    let mut out = scene.clone();
-    if let Some(indices) = page_indices {
-        out.pages = indices
-            .iter()
-            .filter_map(|&i| scene.pages.iter().find(|p| p.page_index == i).cloned())
-            .collect();
+    let Some(indices) = page_indices else { return scene.clone() };
+    RenderScene {
+        pages: indices.iter().filter_map(|&i| {
+            // A full layout has consecutive indices. An earlier selection may have reordered them.
+            scene.pages.get(i as usize).filter(|p| p.page_index == i)
+                .or_else(|| scene.pages.iter().find(|p| p.page_index == i)).cloned()
+        }).collect(),
+        font_fingerprint: scene.font_fingerprint.clone(),
+        diagnostics: scene.diagnostics.clone(),
+        metadata: scene.metadata.clone(),
+        links: scene.links.clone(),
     }
-    out
 }
 
 fn emu(pt: f64) -> i64 {
@@ -171,15 +175,15 @@ fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet
     let sheet_no = *sheet_no;
     let scale = plan.scale;
     let paper = plan.paper;
-    let (printable_w, printable_h) = paginate::printable(&setup, paper);
+    let (printable_w, printable_h) = paginate::printable(setup, paper);
     let margins = &setup.margins;
     let total = numbering.job_total;
     // A sheet with its own first page number starts there; otherwise numbering continues from the sheets before it.
     let first_number = if setup.use_first_page_number { setup.first_page_number } else { numbering.before + 1 };
-    let painter = draw::Painter::new(&grid, renderer, sheet_no, scale, setup.print_gridlines);
+    let painter = draw::Painter::new(grid, renderer, sheet_no, scale, setup.print_gridlines);
     let mut pages = Vec::with_capacity(plan.tiles.len());
     for (n, tile) in plan.tiles.iter().enumerate() {
-        let (content_w, content_h) = tile_size(&grid, tile, scale);
+        let (content_w, content_h) = tile_size(grid, tile, scale);
         // Printed headings take a strip on the left and on the top of the page; the body starts after them.
         let (head_w, head_h) = grid.heading_pt.map_or((0.0, 0.0), |(w, h)| (w * scale, h * scale));
         // The grid starts 0.48 pt inside the margin at every zoom (see `draw::GRID_ORIGIN_PT`): H04 at 73 % has the origin
@@ -192,14 +196,14 @@ fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet
         if setup.center_vertically {
             y += (printable_h - content_h - head_h) / 2.0;
         }
-        let tb = draw::TileBox::new(&grid, tile, (x + head_w, y + head_h), scale);
+        let tb = draw::TileBox::new(grid, tile, (x + head_w, y + head_h), scale);
         let mut primitives: Vec<Primitive> = Vec::new();
         let mut node_transforms = Vec::new();
         let mut node_clips = Vec::new();
         painter.paint(&tb, &mut primitives, &mut node_transforms, &mut node_clips)?;
         painter.masks(&tb, paper.width, &mut primitives);
         let charts = charts::ChartSource { parts: &options.charts, sheets };
-        objects::draw(&grid, tile, (x + head_w, y + head_h), scale, sheet_no, n, renderer, &options.images, &charts, &mut primitives, &mut node_transforms, &mut node_clips, diagnostics)?;
+        objects::draw(grid, tile, (x + head_w, y + head_h), scale, sheet_no, n, renderer, &options.images, &charts, &mut primitives, &mut node_transforms, &mut node_clips, diagnostics)?;
         painter.headings(&tb, (x, y), &mut primitives)?;
         let on_sheet = numbering.on_sheet + n as u32;
         let fields = header::Fields {
@@ -210,7 +214,7 @@ fn sheet_pages(sheet: &SheetPlan<'_>, plan: &paginate::Plan, sheets: &[Worksheet
             file: &options.file_name,
             sheet: &ws.name,
         };
-        header_footer(&mut primitives, sheet_no, paper, &setup, &grid, &fields, renderer)?;
+        header_footer(&mut primitives, sheet_no, paper, setup, grid, &fields, renderer)?;
         pages.push(RenderPage {
             id: format!("sheet{sheet_no}-page{}", on_sheet + 1),
             page_index: 0,

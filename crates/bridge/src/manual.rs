@@ -2339,7 +2339,8 @@ mod tests {
 
     #[test]
     fn the_design_quality_page_names_every_quality_code_and_is_a_reference_page() {
-        let body = page_body(&DESIGN_QUALITY);
+        let page = PAGES.iter().find(|page| page.slug == DESIGN_QUALITY.slug).expect("the design-quality page");
+        let body = page_body(page);
         for code in DESIGN_QUALITY_CODES {
             assert!(body.contains(code), "the design-quality page omits {code}");
         }
@@ -2350,7 +2351,7 @@ mod tests {
         }
         assert!(body.contains("Keep choices explicitly requested by the user and fix the other warnings"));
         assert!(!body.contains("Fix them with changes_validate"));
-        assert!(!DESIGN_QUALITY.task, "design quality remains a reference page");
+        assert!(!page.task, "design quality remains a reference page");
     }
 
     #[test]

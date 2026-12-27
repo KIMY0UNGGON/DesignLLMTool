@@ -126,7 +126,7 @@ impl DesktopApp {
                 self.show_page_preview(ctx, page_index, snapshot, image);
                 self.ensure_agent_revision_reads();
             }
-            (PendingAction::Transform { .. }, RpcPayload::Json(_)) => {}
+            (PendingAction::Transform, RpcPayload::Json(_)) => {}
             (PendingAction::HitTest { snapshot_id, page_index, transform_id, additive, edit_text }, RpcPayload::Json(value)) => {
                 // A reply about the revision on screen answers the click even when the page was drawn again (another dpi, a
                 // region) or the board moved since (a zoom settling): the core mapped the point with the transform the click was
@@ -177,7 +177,7 @@ impl DesktopApp {
                 if self.close_inline_session_id == Some(session_id) { self.finalize_close_after_inline_cleanup(ctx); }
             }
             (PendingAction::InlineTextCloseReservationCheck { session_id, view_id, actor, node_id, artifact_id }, RpcPayload::Json(value)) => {
-                self.complete_close_reservation_check(ctx, session_id, &view_id, &actor, &node_id, &artifact_id, &value);
+                self.complete_close_reservation_check(ctx, session_id, (&view_id, &actor), &node_id, &artifact_id, &value);
             }
             (PendingAction::WorkbookReplace { artifact_id }, RpcPayload::Json(value)) => {
                 if let Some(grid) = self.workbook_grids.get_mut(&artifact_id) {
@@ -597,6 +597,7 @@ impl DesktopApp {
                         self.web_sources.retain(|(id, path), draft| id != &artifact.id || doc.files.get(path).is_none_or(|f| f.content != draft.text));
                     }
                     self.detach_stale_notes(&artifact.id, artifact.revision);
+                    self.workbook_paint = Default::default();
                     self.artifact = Some(artifact);
                     self.resync_edit_state();
                     if !self.protect_document_sync() { self.restore_agent_selection(); } else { self.defer_agent_edit_sync(); }
@@ -701,7 +702,8 @@ impl DesktopApp {
         let Ok(snapshot) = serde_json::from_value::<RenderSnapshot>(value) else {
             return;
         };
-        if !self.shows_revision(&snapshot.artifact_id, snapshot.revision) {
+        let Some(region) = snapshot.preview_transform.as_ref().and_then(|transform| transform.crop) else { return };
+        if !self.wants_region(page_index, &snapshot, region) {
             return;
         }
         if let Some(asset) = snapshot.preview.clone() {

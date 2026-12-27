@@ -222,7 +222,7 @@ fn decode_png_with(bytes: &[u8], ignore_checksums: bool) -> Result<Decoded, png:
     // Check untrusted dimensions before asking for or allocating a frame buffer.
     let header = reader.info();
     if !within_pixel_limit(header.width, header.height) { return Err(png::DecodingError::LimitsExceeded); }
-    let size = reader.output_buffer_size().ok_or_else(|| png::DecodingError::LimitsExceeded)?;
+    let size = reader.output_buffer_size().ok_or(png::DecodingError::LimitsExceeded)?;
     let mut buf = vec![0u8; size];
     let info = reader.next_frame(&mut buf)?;
     let rgba_row = usize::try_from(info.width).ok().and_then(|width| width.checked_mul(4));
@@ -504,7 +504,7 @@ fn decode_bmp(b: &[u8]) -> DltResult<Decoded> {
     } else if !matches!(h.compression, 0 | 3 | 6) {
         return Err(DltError::unsupported(format!("BMP compression {} is not supported", h.compression)));
     }
-    let stride = ((w * h.bpp as usize + 31) / 32) * 4;
+    let stride = (w * h.bpp as usize).div_ceil(32) * 4;
     let mut rgba = vec![0u8; w * ht * 4];
     for row in 0..ht {
         let src_row = if h.top_down { row } else { ht - 1 - row };
@@ -922,7 +922,7 @@ mod tests {
         frame.extend_from_slice(b"VP8L");
         frame.extend_from_slice(&5u32.to_le_bytes());
         frame.extend_from_slice(&[0x2f, 0, 0, 0, 0]);
-        if (frame.len() - 16) % 2 != 0 { frame.push(0); }
+        if !(frame.len() - 16).is_multiple_of(2) { frame.push(0); }
         let animated = webp_file(&[(b"VP8X", &vp8x), (b"ANIM", &animation), (b"ANMF", &frame)]);
         let error = decode(&animated).err().expect("animated WebP is explicitly unsupported");
         assert_eq!(error.code, designllm_contracts::ErrorCode::UnsupportedOperation);

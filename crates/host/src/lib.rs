@@ -53,6 +53,8 @@ pub struct HostReady {
     pub workspace_root: PathBuf,
 }
 
+pub type ReadyCallback = Arc<dyn Fn(&HostReady) + Send + Sync>;
+
 /// Tunables. [`HostOptions::default`] is the product policy; tests shorten the timings.
 #[derive(Clone)]
 pub struct HostOptions {
@@ -79,7 +81,7 @@ pub struct HostOptions {
     /// Period of the lifecycle thread (job sweep, event pump, idle check).
     pub tick: Duration,
     /// Called once the pipe is listening.
-    pub on_ready: Option<Arc<dyn Fn(&HostReady) + Send + Sync>>,
+    pub on_ready: Option<ReadyCallback>,
 }
 
 impl Default for HostOptions {

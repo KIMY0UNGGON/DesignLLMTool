@@ -486,7 +486,7 @@ impl DesktopApp {
     /// One text field of the panel: the label in the label column and the field across the rest of the row. `suffix` is written
     /// inside the field at its right edge (the selector of the stylesheet rule that supplies the value). Returns the typed value
     /// when the field loses focus with a different value.
-    fn web_field(&mut self, ui: &mut Ui, palette: &theme::Palette, column: f32, key: &str, label: &str, current: &str, suffix: &str) -> Option<String> {
+    fn web_field(&mut self, ui: &mut Ui, palette: &theme::Palette, column: f32, (key, label): (&str, &str), current: &str, suffix: &str) -> Option<String> {
         let id = Id::new(("web-field", key));
         let draft = self.web_preview_state.drafts.entry(key.to_owned()).or_insert_with(|| current.to_owned());
         follow_current(draft, current, ui.ctx().memory(|memory| memory.has_focus(id)));
@@ -563,7 +563,7 @@ impl DesktopApp {
             Some(StyleTarget::Rule { selector, .. }) => selector.as_str(),
             _ => "",
         };
-        if let Some(value) = self.web_field(ui, palette, column, &key, label, &current, rule) {
+        if let Some(value) = self.web_field(ui, palette, column, (&key, label), &current, rule) {
             self.web_style_write(selection, prop, &value);
         }
     }
@@ -611,7 +611,7 @@ impl DesktopApp {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let column = web_label_column(ui);
-            if let Some(value) = self.web_field(ui, palette, column, "tag", "태그", &selection.tag, "") {
+            if let Some(value) = self.web_field(ui, palette, column, ("tag", "태그"), &selection.tag, "") {
                 self.web_act(&path, &mapping, &format!("tag:{value}"), "");
             }
             if selection.text_editable {
@@ -621,13 +621,13 @@ impl DesktopApp {
             }
             for name in ["id", "class"] {
                 let current = if name == "id" { selection.id.as_str() } else { selection.class.as_str() };
-                if let Some(value) = self.web_field(ui, palette, column, name, name, current, "") {
+                if let Some(value) = self.web_field(ui, palette, column, (name, name), current, "") {
                     self.web_act(&path, &mapping, &format!("attr:{name}"), &value);
                 }
             }
             for name in ["href", "src", "alt", "title"] {
                 if let Some(current) = selection.attrs.get(name) {
-                    if let Some(value) = self.web_field(ui, palette, column, name, name, current, "") {
+                    if let Some(value) = self.web_field(ui, palette, column, (name, name), current, "") {
                         self.web_act(&path, &mapping, &format!("attr:{name}"), &value);
                     }
                 }

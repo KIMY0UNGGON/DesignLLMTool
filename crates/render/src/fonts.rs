@@ -278,8 +278,10 @@ fn typo_metrics_bit(ttf: &ttf_parser::Face<'_>) -> bool {
 
 /// Family names of every face parsed in this process, by (file sha256, face index). Content-derived,
 /// so one registry serves every renderer.
-fn family_registry() -> &'static RwLock<HashMap<(String, u32), Vec<String>>> {
-    static REGISTRY: OnceLock<RwLock<HashMap<(String, u32), Vec<String>>>> = OnceLock::new();
+type FamilyRegistry = RwLock<HashMap<(String, u32), Vec<String>>>;
+
+fn family_registry() -> &'static FamilyRegistry {
+    static REGISTRY: OnceLock<FamilyRegistry> = OnceLock::new();
     REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -332,8 +334,10 @@ pub(crate) fn is_default_ignorable(c: char) -> bool {
 }
 
 /// Process-wide font program cache: path -> (leaked bytes, sha256).
-fn file_cache() -> &'static Mutex<HashMap<PathBuf, (&'static [u8], String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (&'static [u8], String)>>> = OnceLock::new();
+type FontFileCache = Mutex<HashMap<PathBuf, (&'static [u8], String)>>;
+
+fn file_cache() -> &'static FontFileCache {
+    static CACHE: OnceLock<FontFileCache> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

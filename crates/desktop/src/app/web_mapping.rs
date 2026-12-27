@@ -171,7 +171,7 @@ impl DesktopApp {
             ui.data_mut(|data| data.remove::<MappingEdit>(key));
             // A file whose HTML the engine cannot scan carries `mapping_error`; its list is empty for that reason.
             let unscanned = item.get("mapping_error").is_some_and(|error| error.get("code").and_then(Value::as_str) == Some("WEB_HTML_UNSCANNED"));
-            ui.label(crate::i18n::tr(&if unscanned { "HTML을 읽지 못해 매핑을 찾을 수 없습니다" } else { "매핑된 요소가 없습니다" }));
+            ui.label(crate::i18n::tr(if unscanned { "HTML을 읽지 못해 매핑을 찾을 수 없습니다" } else { "매핑된 요소가 없습니다" }));
             return;
         }
         let mut edit: MappingEdit = ui.data_mut(|data| data.remove_temp(key)).unwrap_or_default();

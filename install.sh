@@ -165,16 +165,16 @@ download_package() {
 # Builds the application and lays out a package next to it: the executable and the fonts it loads at run time.
 build_package() {
     command -v cargo >/dev/null 2>&1 || die "no package for $OS-$ARCH in release/ (the download did not succeed) and no cargo on PATH. Install Rust (https://rustup.rs), then run this script again."
-    local toolchain=()
+    local cargo_cmd=(cargo)
     if command -v rustup >/dev/null 2>&1; then
         if ! rustup toolchain list | grep -q '^1\.93\.1'; then
             echo "Installing Rust toolchain 1.93.1..."
             rustup toolchain install 1.93.1 --profile minimal
         fi
-        toolchain=(+1.93.1)
+        cargo_cmd+=(+1.93.1)
     fi
     echo "Building DesignLLMTool $VERSION for $OS-$ARCH (this takes several minutes the first time)..."
-    (cd "$ROOT" && cargo "${toolchain[@]}" build --release -p designllm-application)
+    (cd "$ROOT" && "${cargo_cmd[@]}" build --release -p designllm-application)
     local staged="$LOCAL_PACKAGE.tmp.$$"
     rm -rf "$staged"
     mkdir -p "$staged/assets"

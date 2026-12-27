@@ -14,6 +14,7 @@
 //! preview. The raw pixels of the last snapshots are held too (`RenderCache::put_pixels`, by bytes): a repeated
 //! `render.pixels` answers the cached snapshot with them, or with the page drawn again once they are gone.
 
+use crate::blobs::StagedAsset;
 use crate::errors::{err, invalid, ErrExt};
 use crate::routes::{check_profile, check_region, links_for_page};
 use crate::views::{SceneEntry, SnapshotKey};
@@ -39,22 +40,24 @@ pub struct RenderJob {
     entry: Arc<SceneEntry>,
     renderer: Arc<dyn RenderProvider>,
     /// The snapshot `render.pixels` cached for this key: answered again, with its held pixels or new ones.
-    cached: Option<RenderSnapshot>,
+    cached: Option<Arc<RenderSnapshot>>,
     held: Option<Arc<RasterPixels>>,
     /// The job of a job-bound connection and the request as it came: its scope is checked again at the finish (as 34d's read).
     bound: Option<(JobRef, Value)>,
 }
 
+type PageOutput = (RenderSnapshot, Option<StagedAsset>, Option<RasterPixels>);
+
 /// What [`RenderJob::run`] drew: the answer, the snapshot to cache, and the pixels of `render.pixels`.
 pub struct RenderedPage {
     value: Value,
-    fresh: Option<(RenderSnapshot, Option<(AssetRef, Arc<Vec<u8>>)>)>,
+    fresh: Option<(RenderSnapshot, Option<StagedAsset>)>,
     pixels: Option<Arc<RasterPixels>>,
 }
 
 /// A render request after its checks.
 pub(crate) enum Prepared {
-    Cached(RenderSnapshot),
+    Cached(Arc<RenderSnapshot>),
     Job(Box<RenderJob>),
 }
 
@@ -69,7 +72,7 @@ impl RenderJob {
                     Arc::new(raster(&*self.renderer, &one, &self.profile, self.region, &*self.entry.assets)?)
                 }
             };
-            return Ok(RenderedPage { value: with_pixels(to_value(snapshot)?, &pixels), fresh: None, pixels: Some(pixels) });
+            return Ok(RenderedPage { value: with_pixels(to_value(snapshot.as_ref())?, &pixels), fresh: None, pixels: Some(pixels) });
         }
         let (snapshot, preview, pixels) = self.draw()?;
         let mut value = to_value(&snapshot)?;
@@ -95,7 +98,7 @@ impl RenderJob {
         Ok(Some(u64::from(pixels(width, dpi)?) * u64::from(pixels(height, dpi)?)))
     }
 
-    fn draw(&self) -> DltResult<(RenderSnapshot, Option<(AssetRef, Arc<Vec<u8>>)>, Option<RasterPixels>)> {
+    fn draw(&self) -> DltResult<PageOutput> {
         page_snapshot(&*self.renderer, &self.entry.scene, &*self.entry.assets, &self.artifact_id, self.revision, self.page_index, &self.profile, self.region, self.pixels)
     }
 }
@@ -170,7 +173,7 @@ fn raster(renderer: &dyn RenderProvider, one: &RenderScene, profile: &RenderProf
 
 /// One-page RenderSnapshot of `scene`, with its PNG preview, or (`pixels`) with its raw pixels and no preview.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn page_snapshot(renderer: &dyn RenderProvider, scene: &RenderScene, assets: &dyn AssetStore, artifact_id: &str, revision: Revision, page_index: u32, profile: &RenderProfile, region: Option<Rect>, pixels: bool) -> DltResult<(RenderSnapshot, Option<(AssetRef, Arc<Vec<u8>>)>, Option<RasterPixels>)> {
+pub(crate) fn page_snapshot(renderer: &dyn RenderProvider, scene: &RenderScene, assets: &dyn AssetStore, artifact_id: &str, revision: Revision, page_index: u32, profile: &RenderProfile, region: Option<Rect>, pixels: bool) -> DltResult<PageOutput> {
     check_profile(profile)?;
     let one = page_scene(scene, page_index, region)?;
     let (preview, raw) = if pixels {
@@ -204,7 +207,7 @@ impl Workspace {
             None => (Ok(params), None),
         };
         match checked.and_then(parse::<RenderRequest>).and_then(|req| self.prepare_render(method == PIXELS, id.clone(), req)) {
-            Ok(Prepared::Cached(snapshot)) => Dispatch::Answered(respond(id, &method, to_value(&snapshot))),
+            Ok(Prepared::Cached(snapshot)) => Dispatch::Answered(respond(id, &method, to_value(snapshot.as_ref()))),
             Ok(Prepared::Job(mut job)) => {
                 job.bound = bound;
                 Dispatch::Render(job)
@@ -238,9 +241,10 @@ impl Workspace {
     }
 
     /// A render drawn in this call (`dispatch_bound`, `context.read`), cached as a host's split render is.
-    pub(crate) fn render_now(&mut self, job: &RenderJob) -> DltResult<RenderSnapshot> {
+    pub(crate) fn render_now(&mut self, job: &RenderJob) -> DltResult<Arc<RenderSnapshot>> {
         let (snapshot, preview, _) = job.draw()?;
-        self.renders.insert(snapshot.clone(), job.key.clone(), preview);
+        let snapshot = Arc::new(snapshot);
+        self.renders.insert(Arc::clone(&snapshot), job.key.clone(), preview);
         Ok(snapshot)
     }
 
@@ -259,7 +263,7 @@ impl Workspace {
         match rechecked.and(rendered) {
             Ok(RenderedPage { value, fresh, pixels }) => {
                 if let Some((snapshot, preview)) = fresh {
-                    self.renders.insert(snapshot, key, preview);
+                    self.renders.insert(Arc::new(snapshot), key, preview);
                 }
                 // Held again as the newest: a page asked again stays (`RenderCache::put_pixels`).
                 if let (Some(drawn), Some(snapshot_id)) = (&pixels, value.get("id").and_then(Value::as_str)) {

@@ -366,7 +366,7 @@ fn compose_hangul(text: &str) -> String {
                 *last = char::from_u32(0xAC00 + ((l - 0x1100) * 21 + (u - 0x1161)) * 28).unwrap_or(*last);
                 continue;
             }
-            if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00) % 28 == 0 && (0x11A8..=0x11C2).contains(&u) {
+            if (0xAC00..=0xD7A3).contains(&l) && (l - 0xAC00).is_multiple_of(28) && (0x11A8..=0x11C2).contains(&u) {
                 *last = char::from_u32(l + (u - 0x11A7)).unwrap_or(*last);
                 continue;
             }
@@ -616,8 +616,9 @@ fn warnings_for(
             .unwrap_or((255.0, 255.0, 255.0));
         let diagram_like = surface == PageSurface::Canvas && is_print_diagram_page(&nodes);
         let visible_containers = precompute_visible_containers(&flat, page, frames, surface, page_bg);
-        for (index, item) in flat.iter().enumerate() {
-            out.extend(node_warnings(item.node, index, &flat, &nodes, page, frames, surface, diagram_like, page_bg, &visible_containers, options));
+        let checks = PageChecks { page, frames, surface, diagram_like, page_bg, options };
+        for index in 0..flat.len() {
+            out.extend(node_warnings(index, &flat, &nodes, &visible_containers, &checks));
         }
         out.extend(page_warnings(&nodes, page, frames, surface, diagram_like, options));
         out.extend(page_empty_warning(&flat, page, frames));
@@ -696,7 +697,7 @@ fn slide_title<'a>(page: &Page, texts: &[&'a Node]) -> Option<&'a Node> {
 /// Whether a slide is a references/bibliography/appendix listing (exempt from density and claim-title checks).
 fn is_references_slide(title: Option<&Node>) -> bool {
     let Some(t) = title else { return false };
-    let clean = t.text.trim().trim_end_matches(|c: char| matches!(c, ':' | '.' | '·')).trim().to_ascii_lowercase();
+    let clean = t.text.trim().trim_end_matches([':', '.', '·']).trim().to_ascii_lowercase();
     matches!(
         clean.as_str(),
         "references" | "bibliography" | "appendix" | "sources" | "citations" | "참고문헌" | "참고 자료" | "참고자료" | "부록" | "출처"
@@ -785,7 +786,7 @@ fn dense_warning(page: &Page) -> Option<Diagnostic> {
 
 /// Whether a short Korean/CJK title reads as a claim/predicate rather than a bare topic label.
 fn is_korean_claim_title(text: &str) -> bool {
-    let trimmed = text.trim().trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '…'));
+    let trimmed = text.trim().trim_end_matches(['.', '!', '?', '…']);
     let cjk_chars = trimmed.chars().filter(|&c| is_cjk(c)).count();
     if cjk_chars >= 10 {
         return true;
@@ -871,19 +872,24 @@ fn flatten(nodes: &[Node]) -> Vec<&Node> {
     out
 }
 
-fn node_warnings(
-    node: &Node,
-    index: usize,
-    flat: &[FlatNode<'_>],
-    nodes: &[&Node],
-    page: &Page,
-    frames: &BTreeMap<String, Rect>,
+struct PageChecks<'a> {
+    page: &'a Page,
+    frames: &'a BTreeMap<String, Rect>,
     surface: PageSurface,
     diagram_like: bool,
     page_bg: (f64, f64, f64),
-    visible_containers: &[bool],
     options: DesignQualityOptions,
+}
+
+fn node_warnings(
+    index: usize,
+    flat: &[FlatNode<'_>],
+    nodes: &[&Node],
+    visible_containers: &[bool],
+    checks: &PageChecks<'_>,
 ) -> Vec<Diagnostic> {
+    let PageChecks { page, frames, surface, diagram_like, page_bg, options } = *checks;
+    let node = flat[index].node;
     let above = &nodes[index + 1..];
     let eff_op = flat[index].effective_opacity;
     let mut out = Vec::new();
@@ -2340,7 +2346,7 @@ fn closing_warning(pages: &[Page]) -> Option<Diagnostic> {
 /// Whether a text is a closing line. Case, spacing and trailing punctuation do not count.
 fn closing_line(text: &str) -> bool {
     let words = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    matches!(words.trim_end_matches(|c: char| matches!(c, '.' | '!' | '?' | '~')), "thank you" | "감사합니다" | "q&a" | "질문")
+    matches!(words.trim_end_matches(['.', '!', '?', '~']), "thank you" | "감사합니다" | "q&a" | "질문")
 }
 
 /// A body paragraph: at least `BODY_LINES` non-empty lines, or at least `BODY_CHARS` characters.
@@ -2404,7 +2410,7 @@ fn count_phrase(words: &[String], phrase: &str) -> usize {
 
 fn filler_count(text: &str) -> usize {
     let words = words(text);
-    let english: usize = FILLER_WORDS.iter().map(|phrase| count_phrase(&words, *phrase)).sum();
+    let english: usize = FILLER_WORDS.iter().map(|phrase| count_phrase(&words, phrase)).sum();
     let korean: usize = FILLER_PHRASES.iter().map(|phrase| text.matches(*phrase).count()).sum();
     english + korean
 }
@@ -2431,7 +2437,7 @@ fn placeholder(text: &str) -> bool {
     }
     let words = words(text);
     let particles = ["", "은", "는", "이", "가", "을", "를", "의", "과", "와", "도", "만", "에게", "께", "께서", "에서", "으로", "로", "입니다", "이다"];
-    PLACEHOLDER_WORDS.iter().any(|phrase| count_phrase(&words, *phrase) > 0)
+    PLACEHOLDER_WORDS.iter().any(|phrase| count_phrase(&words, phrase) > 0)
         || words.iter().any(|word| PLACEHOLDER_PHRASES.iter().any(|phrase| {
             word.strip_prefix(*phrase).is_some_and(|suffix| {
                 let suffix = suffix.strip_prefix("님").or_else(|| suffix.strip_prefix("씨")).unwrap_or(suffix);
@@ -2483,7 +2489,7 @@ fn cream_fill(style: &Style) -> bool {
 
 // shortcut: image pixels and fitted bounds are unavailable; treat a full-opacity image frame as potentially covering its background.
 fn covers_background(background: &Node, other: &Node, page: &Page, frames: &BTreeMap<String, Rect>) -> bool {
-    let painted = other.style.opacity_milli.unwrap_or(1000) >= 1000 && !other.style.corner_radius.is_some_and(|r| r > 0)
+    let painted = other.style.opacity_milli.unwrap_or(1000) >= 1000 && other.style.corner_radius.is_none_or(|r| r <= 0)
         && match other.kind {
             NodeKind::Image => other.asset.is_some(),
             NodeKind::Rectangle => other.style.gradient.as_ref().map_or_else(
@@ -2690,7 +2696,7 @@ fn card_row<'a>(nodes: &[&'a Node], frames: &BTreeMap<String, Rect>) -> Option<&
     // shortcut: two initial outliers may mask a row; use a multidimensional range index if missed warnings matter.
     for shifts in 0..8 {
         let bucket = |value: i64, bit: u32| (i128::from(value) + if shifts & (1 << bit) != 0 { 2 * tolerance } else { 0 }).div_euclid(4 * tolerance);
-        let mut groups: BTreeMap<(i64, i128, i128, i128), Vec<(&Node, Rect)>> = BTreeMap::new();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
         for &(card, frame) in &cards {
             let key = (card.style.corner_radius.unwrap_or_default(), bucket(frame.y, 0), bucket(frame.width, 1), bucket(frame.height, 2));
             groups.entry(key).or_default().push((card, frame));
@@ -3107,6 +3113,7 @@ pub fn scene_metrics(scene: &RenderScene, diagnostics: &[Diagnostic]) -> Vec<Pag
 /// Non-blocking design-quality diagnostics for a `FigureDocument`:
 /// - `FIGURE_CONTRAST_LOW`: low-contrast text, diagram labels (properly alpha-composited over white paper),
 ///   plot series colours (`0..N`), or common legend swatches against white ground.
+///
 /// (Missing axis units are enforced by `plot::build`'s `UNIT_REQUIRED`, and legend overlaps by `layout::check_fixed`'s `LABEL_COLLISION`.)
 pub fn figure_quality_warnings(doc: &FigureDocument, _scene: Option<&RenderScene>) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -4092,8 +4099,8 @@ mod tests {
             card
         }).collect();
         assert!(codes_with_taste(&pages(cards.clone()), &frames).is_empty());
-        for i in 0..3 {
-            frames.insert(cards[i].id.clone(), rect(i as i64 * 100, 0, 80, 100));
+        for (i, card) in cards.iter().take(3).enumerate() {
+            frames.insert(card.id.clone(), rect(i as i64 * 100, 0, 80, 100));
         }
         assert_eq!(codes_with_taste(&pages(std::mem::take(&mut cards)), &frames), [LAYOUT_REPEATED_CARDS]);
     }

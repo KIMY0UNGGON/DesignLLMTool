@@ -125,7 +125,7 @@ impl Drop for Parked {
 #[cfg(windows)]
 fn restore_parked_web_host(state: &mut PreviewState, child: &mut Option<Child>, artifact: &str) {
     if state.artifact.is_some() || child.is_some() { return; }
-    if !state.parked.as_ref().is_some_and(|parked| parked.artifact == artifact) { return; }
+    if state.parked.as_ref().is_none_or(|parked| parked.artifact != artifact) { return; }
     let Some(mut parked) = state.parked.take() else { return; };
     if !parked.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None))) { return; }
     *child = parked.child.take();
@@ -254,11 +254,10 @@ impl DesktopApp {
         if let Some(ticket) = self.web_preview_state.ticket.take() { self.pending.remove(&ticket); }
         let canceled: Vec<_> = self.pending.extract_if(|_, p| matches!(p.action,
             PendingAction::PlayDryRun { .. } | PendingAction::PlayExport { .. }))
-            .map(|(_, p)| {
+            .filter_map(|(_, p)| {
                 discard_pending_play_files(&p.action);
                 p.ui_run
             })
-            .flatten()
             .collect();
         for run in canceled {
             self.complete_ui_run(&run.run_id, None, Some(DltError::new(ErrorCode::Canceled, "문서를 떠나 재생 요청이 취소되었습니다")));
@@ -481,7 +480,7 @@ impl DesktopApp {
             state.failure = Some("웹 미리보기 시간이 초과되었습니다");
         }
         if state.failure.is_some() || state.loading.is_some() || state.ticket.is_some()
-            || !state.due.is_some_and(|at| Instant::now() >= at) { return; }
+            || state.due.is_none_or(|at| Instant::now() < at) { return; }
         state.due = None;
         let ticket = self.call("web.materialize", params, PendingAction::MaterializeWeb);
         self.web_preview_state.ticket = ticket;

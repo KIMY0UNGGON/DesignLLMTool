@@ -656,6 +656,7 @@ impl<'a> Model<'a> {
 
     /// Whether the last evaluation froze the formula at this position (see `close_loop`). A frozen formula keeps its value, which depends on
     /// the order the formulas were entered in, so it is not checked against its formula.
+    #[cfg(test)]
     pub(crate) fn is_frozen_at(&self, sheet: u32, row: i32, column: i32) -> bool {
         self.evaluation.frozen.contains(&(sheet, row, column))
     }

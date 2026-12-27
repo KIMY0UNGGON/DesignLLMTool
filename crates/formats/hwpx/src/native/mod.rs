@@ -622,19 +622,17 @@ fn rebase(artifact: &Artifact, mut package: Package, before: &Loaded, outcome: O
     let (_, mut after) = doc::load_bytes(&bytes, context.assets)?;
     rename(&mut after, &names);
 
-    let mut next = artifact.clone();
     let mut source = native_source(context.assets.put(&bytes, package::MIMETYPE)?, &after);
     if !names.is_empty() {
         source.preserved.insert(ALIASES.into(), json!(names.into_iter().collect::<BTreeMap<_, _>>()));
     }
     // A floating picture can have a new id: the figure it shows stays linked.
+    let mut next = artifact.with_content(ArtifactBody::Flow(after.flow), Some(source), artifact.figure_links.clone());
     for link in &mut next.figure_links {
         if let Some((now, _)) = floats.iter().find(|(_, was)| *was == link.target_node_id) {
             link.target_node_id.clone_from(now);
         }
     }
-    next.native = Some(source);
-    next.body = ArtifactBody::Flow(after.flow);
     Ok((next, outcome.changed, outcome.diagnostics))
 }
 

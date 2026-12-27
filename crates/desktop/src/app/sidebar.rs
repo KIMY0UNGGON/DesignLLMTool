@@ -279,7 +279,7 @@ fn flow_find_matches(document: &FlowDocument, query: &str) -> Vec<FlowFindMatch>
         .filter_map(|paragraph| {
             let logical = LogicalParagraph::new(paragraph);
             let (start, end) = logical_match_range(&logical, query)?;
-            let text = logical.text.replace(OBJECT_REPLACEMENT, "…").replace('\r', " ").replace('\n', " ");
+            let text = logical.text.replace(OBJECT_REPLACEMENT, "…").replace(['\r', '\n'], " ");
             Some(FlowFindMatch { paragraph_id: paragraph.id.clone(), text, range: TextRange { paragraph_id: paragraph.id.clone(), start, end }, page_index: None })
         })
         .collect()
@@ -862,7 +862,7 @@ impl DesktopApp {
                 let sense = if row.locked { Sense::hover() } else { Sense::click() };
                 let state = ui
                     .interact(state_rect.expand(6.0).intersect(rect), ui.id().with(("layer-hidden", key.as_str())), sense)
-                    .on_hover_text(crate::i18n::tr(&if row.locked { "숨김" } else { "표시" }));
+                    .on_hover_text(crate::i18n::tr(if row.locked { "숨김" } else { "표시" }));
                 icons::paint(ui, state_rect, "eye-off", palette.ink_2);
                 if row.locked {
                     state.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, crate::i18n::tr("숨김")));
@@ -1046,7 +1046,7 @@ impl DesktopApp {
             }
             let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 2.0 + 16.0 + 4.0, rect.center().y - 8.0), Vec2::splat(16.0));
             icons::paint(ui, icon_rect, icon, palette.ink_2);
-            ui.painter().text(Pos2::new(icon_rect.right() + 4.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(&label), theme::font(theme::Type::Body), palette.ink_2);
+            ui.painter().text(Pos2::new(icon_rect.right() + 4.0, rect.center().y), Align2::LEFT_CENTER, crate::i18n::tr(label), theme::font(theme::Type::Body), palette.ink_2);
             widgets::button_info(&response, &crate::i18n::tr(label));
             widgets::focus_ring(ui, &response, palette);
             if response.clicked() {
@@ -1122,7 +1122,7 @@ impl DesktopApp {
 
     pub(super) fn remember_pending_page_reorder_selection(&mut self, page_index: u32) {
         let Some(mut pending) = self.pending_page_reorder_selection.clone() else { return };
-        if !self.active.as_ref().is_some_and(|active| active.id == pending.artifact_id) { return; }
+        if self.active.as_ref().is_none_or(|active| active.id != pending.artifact_id) { return; }
         let Some(artifact) = self.artifact.as_ref().filter(|artifact| artifact.id == pending.artifact_id) else { return };
         if artifact.revision < pending.base_revision { return; }
         let Some(page_ids) = page_ids_for_body(&artifact.body) else { return };
@@ -1533,7 +1533,7 @@ impl DesktopApp {
         });
         // The reason the control is off. An empty prompt needs no reason: the field itself asks for it.
         if let Some(reason) = block.filter(|_| !self.ai_prompt.trim().is_empty()) {
-            ui.label(egui::RichText::new(crate::i18n::tr(&reason)).font(theme::display_font(false, 12.0)).color(palette.ink_3));
+            ui.label(egui::RichText::new(crate::i18n::tr(reason)).font(theme::display_font(false, 12.0)).color(palette.ink_3));
         }
     }
 

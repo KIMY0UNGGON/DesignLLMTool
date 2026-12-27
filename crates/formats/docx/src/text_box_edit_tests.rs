@@ -64,8 +64,10 @@ fn docx(body: &str, track: bool) -> Vec<u8> {
     package.encode().unwrap()
 }
 
+type ListedBox = (Id, Id, Vec<(Id, String)>);
+
 /// The boxes of the window's key: (run, body paragraph, the box paragraphs' ids and texts).
-fn listed(artifact: &Artifact) -> Vec<(Id, Id, Vec<(Id, String)>)> {
+fn listed(artifact: &Artifact) -> Vec<ListedBox> {
     let Some(list) = artifact.native.as_ref().and_then(|n| n.preserved.get(designllm_contracts::DOCX_TEXT_BOXES_KEY)) else { return Vec::new() };
     list.as_array()
         .unwrap()
@@ -126,6 +128,12 @@ fn text_box_edits_are_written_into_the_choice_and_the_fallback() {
     let (run, paragraph, paragraphs) = boxes[0].clone();
     let p0 = paragraph_id(&run, 0);
     assert_eq!(paragraphs, vec![(p0.clone(), "Box text".to_string())]);
+    let inspected = DocxEngine.inspect(&artifact, &[paragraph.clone(), p0.clone(), paragraph.clone()]).unwrap();
+    assert_eq!(inspected["nodes"][0]["id"], paragraph);
+    assert_eq!(inspected["nodes"][1]["text"], "Box text");
+    assert_eq!(inspected["nodes"][2], inspected["nodes"][0]);
+    let missing = DocxEngine.inspect(&artifact, &["missing".into()]).unwrap_err();
+    assert_eq!(missing.affected_ids, ["missing"]);
     let scene = product.layout(&artifact, &assets).unwrap();
     let region = scene.pages[0].source_map.iter().find(|r| r.logical_range.as_ref().is_some_and(|l| l.paragraph_id == p0));
     assert!(region.is_some_and(|r| r.grapheme_rects.len() == 8), "the box's line is in the source map: {:?}", scene.pages[0].source_map);

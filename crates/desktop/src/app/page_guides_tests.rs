@@ -524,7 +524,7 @@ fn a_drop_after_a_zoom_change_snaps_with_the_window_of_the_starting_zoom() {
     let to_screen_x = |emu: i64| page_rect.left() + (emu as f64 / page_size.width as f64 * f64::from(page_rect.width())) as f32;
     let to_screen_y = |emu: i64| page_rect.top() + (emu as f64 / page_size.height as f64 * f64::from(page_rect.height())) as f32;
     let start = Pos2::new(to_screen_x(before.x + before.width / 2), to_screen_y(before.y + before.height / 2));
-    window.app.start_drag_at_scale("b".into(), 0, before, page_size, page_rect, start, 1.0);
+    window.app.start_drag_at_scale("b".into(), 0, before, (page_size, page_rect), start, 1.0);
     window.settle(&mut host);
     assert!(window.app.drag.as_ref().is_some_and(|drag| drag.reservation_id.is_some()), "the host grants the drag");
     let distance = (6.0 * EMU_PX as f64 / f64::from(view.zoom)).round() as i64;

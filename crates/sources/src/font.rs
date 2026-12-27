@@ -461,6 +461,8 @@ fn texts_of(names: &[impl AsRef<str>]) -> Vec<Option<String>> {
     names.iter().map(|name| glyph_names::unicode_text(name.as_ref())).collect()
 }
 
+type SimpleEncoding = (Option<Vec<Option<String>>>, Vec<bool>);
+
 /// The text of each one-byte code of a simple font, by its encoding (ISO 32000-1 9.6.6.1). The base is the table that /Encoding
 /// names, or /BaseEncoding of its dictionary, or the implicit base. A /Differences entry names the glyph of each code it lists, and
 /// that name is used whatever the base is. A code that neither names has no text, so a built-in encoding that is not read is never
@@ -474,7 +476,7 @@ fn simple_encoding(
     base_font: &str,
     symbolic: bool,
     meters: Meters<'_>,
-) -> PResult<(Option<Vec<Option<String>>>, Vec<bool>)> {
+) -> PResult<SimpleEncoding> {
     let not_used = (None, Vec::new());
     let (base, replaced, differences) = match dict.get(b"Encoding") {
         Err(_) => {
@@ -794,7 +796,7 @@ fn be_value(bytes: &[u8]) -> u32 {
 /// Splits UTF-16BE bytes into code units. An odd byte count is not a UTF-16BE string. A byte order mark (U+FEFF) at the start is
 /// not text, so it is dropped. A mark anywhere else is text, and stays.
 fn utf16be_units(bytes: &[u8]) -> Result<Vec<u16>, &'static str> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("destination has an odd number of bytes");
     }
     let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
@@ -1049,10 +1051,10 @@ fn bfrange_block(
     count: usize,
     code_len: usize,
     space: &[CodeBox],
-    map: &mut CodeMap,
-    ignored: &mut u32,
+    cmap: &mut ToUnicodeCMap,
     budget: &mut ParseBudget,
 ) -> Result<usize, &'static str> {
+    let ToUnicodeCMap { codes: map, ignored } = cmap;
     let mut entries = 0usize;
     loop {
         match tokens.get(i) {
@@ -1173,8 +1175,7 @@ fn parse_cmap(data: &[u8], code_len: usize, implied: Option<&[CodeBox]>, budget:
         Some(space) => space.as_slice(),
         None => implied.ok_or("ToUnicode has no begincodespacerange, and the font's encoding implies no codespace")?,
     };
-    let mut map: CodeMap = HashMap::new();
-    let mut ignored = 0u32;
+    let mut cmap = ToUnicodeCMap { codes: HashMap::new(), ignored: 0 };
     let mut i = 0usize;
     while i < tokens.len() {
         match &tokens[i] {
@@ -1185,11 +1186,11 @@ fn parse_cmap(data: &[u8], code_len: usize, implied: Option<&[CodeBox]>, budget:
             }
             Token::Keyword(k) if k == "beginbfchar" => {
                 let count = declared_count(&tokens, i)?;
-                i = bfchar_block(&tokens, i + 1, count, code_len, space, &mut map, budget)?;
+                i = bfchar_block(&tokens, i + 1, count, code_len, space, &mut cmap.codes, budget)?;
             }
             Token::Keyword(k) if k == "beginbfrange" => {
                 let count = declared_count(&tokens, i)?;
-                i = bfrange_block(&tokens, i + 1, count, code_len, space, &mut map, &mut ignored, budget)?;
+                i = bfrange_block(&tokens, i + 1, count, code_len, space, &mut cmap, budget)?;
             }
             // A hex string, or an end keyword, outside its block means that a block keyword is misspelled or missing. Such
             // a CMap is not read in part, so the whole CMap is rejected.
@@ -1202,7 +1203,7 @@ fn parse_cmap(data: &[u8], code_len: usize, implied: Option<&[CodeBox]>, budget:
             _ => i += 1,
         }
     }
-    Ok(ToUnicodeCMap { codes: map, ignored })
+    Ok(cmap)
 }
 
 #[cfg(test)]

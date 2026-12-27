@@ -159,7 +159,9 @@ pub(super) struct PageTexture {
     pub snapshot_id: String,
     pub revision: u64,
     pub dpi: u32,
-    pub texture: TextureHandle,
+    /// Off-screen pixels can be evicted without losing the page's caret and selection geometry.
+    texture: Option<TextureHandle>,
+    last_shown: u64,
     /// Physical pixel size of the texture.
     pub px: Vec2,
     /// Shared, so the board reads it each frame without copying its source map.
@@ -523,10 +525,9 @@ impl DesktopApp {
             && ctx.input(|input| input.key_pressed(egui::Key::Enter)
                 && !input.modifiers.ctrl && !input.modifiers.alt && !input.modifiers.mac_cmd)
             && self.selected_nodes.len() == 1
+            && self.begin_text_edit_of_selection(ctx) == Some(true)
         {
-            if self.begin_text_edit_of_selection(ctx) == Some(true) {
-                ctx.input_mut(|input| { input.consume_key(input.modifiers, egui::Key::Enter); });
-            }
+            ctx.input_mut(|input| { input.consume_key(input.modifiers, egui::Key::Enter); });
         }
         let fitting = !self.view_ref().fitted;
         if fitting {
@@ -564,16 +565,21 @@ impl DesktopApp {
         if moving {
             ctx.request_repaint();
         }
+        let frame = ctx.cumulative_frame_nr();
         for slot in &slots {
             let rect = board::to_screen(slot.world, origin, view.zoom);
             if !board::visible(rect, board_rect) {
                 continue;
+            }
+            if let Some(page) = self.page_textures.get_mut(&slot.page_index) {
+                page.last_shown = frame;
             }
             self.draw_page(ctx, ui, &palette, slot.page_index, rect, wanted_dpi, render_settled, !moving);
         }
         self.draw_paragraph_editor(ctx);
         self.track_drag_landing(ctx);
         self.draw_drag_previews(ctx, ui, &slots, origin, view.zoom);
+        self.trim_hidden_textures(frame);
         if !settled {
             ctx.request_repaint_after(SETTLE);
         }
@@ -661,12 +667,13 @@ impl DesktopApp {
             let shown = super::chrome::truncate_font(ui, &title, (row.width() - actions).max(0.0), &theme::font(theme::Type::BoardTitle));
             ui.painter().text(Pos2::new(row.left(), row.center().y), egui::Align2::LEFT_CENTER, shown, theme::font(theme::Type::BoardTitle), title_ink);
             if selected_page && row.width() > actions + 40.0 {
-                self.artboard_actions(ui, &palette, page_index, row);
+                self.artboard_actions(ui, palette, page_index, row);
             }
         }
         // The texture on screen is kept until its replacement arrives. A new revision is asked for
         // at once and keeps the resolution; a new zoom asks for the sharper page only when settled.
-        let current = self.page_textures.get(&page_index).map(|page| (page.dpi, page.revision, page.texture.clone(), page.px));
+        let current = self.page_textures.get(&page_index)
+            .and_then(|page| page.texture.as_ref().map(|texture| (page.dpi, page.revision, texture.id(), page.px)));
         let active_id = self.active.as_ref().map(|active| active.id.as_str());
         let revision_moved = current.as_ref().is_none_or(|(_, seen, _, _)| *seen != revision)
             || self.page_textures.get(&page_index).is_none_or(|page| Some(page.artifact_id.as_str()) != active_id);
@@ -677,7 +684,7 @@ impl DesktopApp {
                 self.inline_table_cell_readiness(edit),
                 super::InlineCellReadiness::WaitingForRender | super::InlineCellReadiness::RevisionDrift
             ));
-        if flow || self.inline_text_edit.as_ref().is_none_or(|edit| edit.page_index != page_index) || table_cell_waiting_for_scene {
+        if current.is_none() || flow || self.inline_text_edit.as_ref().is_none_or(|edit| edit.page_index != page_index) || table_cell_waiting_for_scene {
             match (&current, revision_moved, dpi_moved) {
                 (None, _, _) => self.request_page(page_index, wanted_dpi),
                 (Some((dpi, _, _, _)), true, _) => self.request_page(page_index, *dpi),
@@ -692,7 +699,7 @@ impl DesktopApp {
         // pixel grid, so no glyph or line is resampled. While zooming (or above the texture cap) it is stretched.
         let ppp = ctx.pixels_per_point();
         let shown = if board::pixel_exact(dpi, self.view_ref().zoom, ppp) { board::pixel_rect(rect.min, px, ppp) } else { rect };
-        painter.image(texture.id(), shown, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        painter.image(texture, shown, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         self.draw_page_guides(&painter, palette, page_index, rect);
         self.draw_story_selection(&painter, page_index, rect, palette.accent);
         self.draw_formatting_marks(&painter, palette, page_index, rect);
@@ -902,16 +909,18 @@ impl DesktopApp {
     /// each node's drawn frame is drawn again at the drop's step (snapped as the drop will be, `drag_preview_delta`). Drawn
     /// after every page, so a node dragged over another page stays on top. The drop is one change, drawn by the core once
     /// it is made.
-    fn draw_drag_previews(&self, ctx: &Context, ui: &Ui, slots: &[board::PageSlot], origin: Pos2, zoom: f32) {
+    fn draw_drag_previews(&mut self, ctx: &Context, ui: &Ui, slots: &[board::PageSlot], origin: Pos2, zoom: f32) {
         let Some(landing) = ctx.data(|data| data.get_temp::<DragLanding>(Id::new(DRAG_LANDING))) else {
             return;
         };
         if landing.delta == Vec2::ZERO {
             return;
         }
-        let (Some(page), Some(slot)) = (self.page_textures.get(&landing.page_index), slots.iter().find(|slot| slot.page_index == landing.page_index)) else {
+        let (Some(page), Some(slot)) = (self.page_textures.get_mut(&landing.page_index), slots.iter().find(|slot| slot.page_index == landing.page_index)) else {
             return;
         };
+        let Some(texture) = &page.texture else { return };
+        page.last_shown = ctx.cumulative_frame_nr();
         let rect = board::to_screen(slot.world, origin, zoom);
         let ppp = ctx.pixels_per_point();
         let shown = if board::pixel_exact(page.dpi, zoom, ppp) { board::pixel_rect(rect.min, page.px, ppp) } else { rect };
@@ -924,7 +933,7 @@ impl DesktopApp {
                 Pos2::new((from.left() - shown.left()) / shown.width(), (from.top() - shown.top()) / shown.height()),
                 Pos2::new((from.right() - shown.left()) / shown.width(), (from.bottom() - shown.top()) / shown.height()),
             );
-            painter.image(page.texture.id(), from.translate(landing.delta), uv, Color32::WHITE);
+            painter.image(texture.id(), from.translate(landing.delta), uv, Color32::WHITE);
         }
     }
 
@@ -1008,8 +1017,7 @@ impl DesktopApp {
             ui,
             &mut self.text_draft,
             self.text_editor_id,
-            font,
-            color,
+            (font, color),
             align,
             size,
             edit.conflict.is_none() || edit.composing,
@@ -1038,7 +1046,7 @@ impl DesktopApp {
         // A notice on the board, under the other notices: it takes no keys, so Esc and typing stay the inline editor's.
         let board = self.board_rect.unwrap_or_else(|| ctx.content_rect());
         let shown = crate::widgets::dialog_with_choices(ctx, &palette, Id::new("inline-text-conflict"), "", crate::widgets::DialogPlace::BoardTop(board), |ui| {
-                ui.label(crate::i18n::tr(&edit.conflict.as_deref().unwrap_or_default()));
+                ui.label(crate::i18n::tr(edit.conflict.as_deref().unwrap_or_default()));
                 if edit.retry_same_request {
                     ui.label(crate::i18n::tr("마지막 입력의 확정 결과가 불명확합니다. 재시도는 같은 request_id로 확인하며, 초안을 버려도 이미 확정된 입력은 남을 수 있습니다."));
                 }
@@ -1200,6 +1208,7 @@ impl DesktopApp {
         };
         if board::capped_dpi_within(wanted_dpi, page_size, self.max_texture_side) >= wanted_dpi {
             self.region_textures.remove(&page_index);
+            self.requested_regions.remove(&page_index);
             return;
         }
         let Some(wanted) = board::visible_region(rect, board_rect, page_size) else {
@@ -1253,8 +1262,17 @@ impl DesktopApp {
         self.call("render.get", serde_json::to_value(render).unwrap_or(Value::Null), PendingAction::RenderRegion { page_index });
     }
 
+    /// The view may have moved before either the render or the subsequent pixel read finishes.
+    pub(super) fn wants_region(&self, page_index: u32, snapshot: &designllm_contracts::RenderSnapshot, region: designllm_contracts::Rect) -> bool {
+        self.shows_revision(&snapshot.artifact_id, snapshot.revision)
+            && self.requested_regions.get(&page_index) == Some(&(region, snapshot.profile.dpi, snapshot.revision))
+    }
+
     /// Keeps a region texture (the snapshot's `preview_transform.crop` names its page rectangle).
     pub(super) fn store_region_image(&mut self, ctx: &Context, page_index: u32, snapshot: &designllm_contracts::RenderSnapshot, region: designllm_contracts::Rect, image: egui::ColorImage) {
+        if !self.wants_region(page_index, snapshot, region) {
+            return;
+        }
         let (width, height) = (image.width() as u32, image.height() as u32);
         let started = std::time::Instant::now();
         let texture = ctx.load_texture(format!("page-{page_index}-region"), image, TextureOptions::LINEAR);
@@ -1266,6 +1284,38 @@ impl DesktopApp {
     /// Records the page sizes the core reports, so the board can place pages it has not drawn yet.
     pub(super) fn remember_page_size(&mut self, page: &designllm_contracts::RenderPage) {
         self.known_sizes.insert(page.page_index, page.size);
+    }
+
+    /// Reserve one full-size page of pixels for quick returns. Keep visible pages and the active edit intact.
+    fn trim_hidden_textures(&mut self, frame: u64) {
+        let pixels = |size: Vec2| size.x as usize * size.y as usize;
+        let hidden = self.page_textures.iter().filter_map(|(&index, page)| {
+            if page.texture.is_none() || page.last_shown == frame
+                || self.inline_text_edit.as_ref().is_some_and(|edit| edit.page_index == index)
+                || self.drag.as_ref().is_some_and(|drag| drag.source_page_index == index)
+            {
+                return None;
+            }
+            let region = self.region_textures.get(&index).map_or(0, |r| pixels(r.px));
+            Some((page.last_shown, index, pixels(page.px) + region))
+        });
+        let budget = board::MAX_PAGE_PIXELS as usize;
+        let mut held: usize = hidden.clone().map(|(_, _, count)| count).sum();
+        if held <= budget { return; }
+        let mut oldest: Vec<_> = hidden.collect();
+        oldest.sort_unstable();
+        for (_, index, count) in oldest {
+            let page = self.page_textures.get_mut(&index).unwrap();
+            page.texture = None;
+            self.page_transforms.remove(&index);
+            if self.requested_pages.get(&index) == Some(&(page.dpi, page.revision)) {
+                self.requested_pages.remove(&index);
+            }
+            self.region_textures.remove(&index);
+            self.requested_regions.remove(&index);
+            held -= count;
+            if held <= budget { break; }
+        }
     }
 
     /// Clears textures and transforms when another document opens (keeps the per-document view).
@@ -1304,7 +1354,8 @@ impl DesktopApp {
                 snapshot_id: snapshot.id.clone(),
                 revision: snapshot.revision,
                 dpi: snapshot.profile.dpi,
-                texture,
+                texture: Some(texture),
+                last_shown: 0,
                 px: Vec2::new(width as f32, height as f32),
                 frames: snapshot_frames(snapshot, &render_page),
                 page: std::sync::Arc::new(render_page),

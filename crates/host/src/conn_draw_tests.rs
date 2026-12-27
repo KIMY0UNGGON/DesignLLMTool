@@ -8,13 +8,8 @@ use designllm_contracts::*;
 use designllm_core::{Dispatch, RenderJob, Workspace};
 use serde_json::{json, Value};
 
-use super::draw;
+use super::{draw, engine};
 use crate::rasters::RasterPermits;
-
-// The integration tests' test canvas engine, so the workspace has a page to draw.
-#[allow(dead_code)]
-#[path = "../tests/support/engine.rs"]
-mod engine;
 
 /// Every pixel opaque white, at the contract size of the page or region (as the core's test renderer draws).
 struct PixelRenderer;

@@ -22,8 +22,7 @@ fn validate_font_family(value: &str) -> DltResult<()> {
     if value.len() > 128 {
         return Err(invalid_token("TOKEN_FONT_FAMILY", "font-family token values must be at most 128 bytes"));
     }
-    let mut style = Style::default();
-    style.font_family = value.to_owned();
+    let style = Style { font_family: value.to_owned(), ..Style::default() };
     model::validate_style(&style).map_err(|error| invalid_token("TOKEN_FONT_FAMILY", error.message))
 }
 
@@ -517,7 +516,7 @@ pub(crate) fn sync_shared_bindings(doc: &mut CanvasDocument, tokens: &BTreeMap<S
     let mut changed_ids = BTreeSet::new();
     for (node_id, target, values, changed) in plan {
         if changed {
-            apply_target_value(doc, &node_id, &target, &values, mode, false)?;
+            apply_target_value(doc, &node_id, &target, values, mode, false)?;
             changed_ids.insert(node_id);
         }
     }

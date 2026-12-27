@@ -608,7 +608,7 @@ mod tests {
             let grid = sheet(cells);
             let hits = matched(WorkbookCfKind::TopBottom { bottom: false, percent: true, rank: 10 }, &[&format!("A1:A{count}")], &grid);
             assert_eq!(hits.len(), expected as usize, "count {count}");
-            assert!(hits.contains(&(count as u32, 1)), "largest value of {count}");
+            assert!(hits.contains(&(count, 1)), "largest value of {count}");
         }
     }
 

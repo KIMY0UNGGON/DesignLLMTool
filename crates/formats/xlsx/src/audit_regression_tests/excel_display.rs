@@ -594,7 +594,7 @@ fn observe_names(case: &Value, kind: ArtifactKind) -> Observation {
     }
     obs.differ(format!("excel {id}"), &[("names", case["excel"]["names"].to_string(), saved_names(&saved).to_string())]);
     for (index, name) in names.iter().enumerate() {
-        let affected: Vec<String> = case["ops"].to_string().contains(&format!("\"{}!B1\"", index + 1)).then(|| vec!["B1".to_owned()]).unwrap_or_default();
+        let affected = if case["ops"].to_string().contains(&format!("\"{}!B1\"", index + 1)) { vec!["B1".to_owned()] } else { Vec::new() };
         untouched(&mut obs, id, case["cells"][name].as_object().unwrap(), &cells, index, &affected);
     }
     repeat_values(&mut obs, id, &saved, kind, &cells, read);

@@ -61,7 +61,7 @@ fn spec_extension(spec: &WorkbookPivotSpec) -> DltResult<String> {
 }
 
 /// The `pivotTableDefinition` part of a computed pivot table.
-pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_names: &[String], spec: &WorkbookPivotSpec, name: &str, cache_id: u32, location_ref: &str, format_ids: &[Option<i32>], preserve_formatting: bool) -> DltResult<String> {
+pub(crate) fn table_xml(layout: &Layout, shared: &[Option<Vec<Key>>], field_names: &[String], spec: &WorkbookPivotSpec, (name, cache_id, location_ref): (&str, u32, &str), format_ids: &[Option<i32>], preserve_formatting: bool) -> DltResult<String> {
     let value_count = layout.value_fields.len();
     let multi = value_count > 1;
     let fields = shared.len();

@@ -22,11 +22,11 @@ fn unknown(path: &str) -> DltError {
 }
 
 #[cfg(test)]
+type SchemaFields = std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
+
+#[cfg(test)]
 thread_local! {
-    static SCHEMA_FIELD_EXPECTATIONS: std::cell::RefCell<Option<(
-        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
-        std::collections::BTreeSet<String>,
-    )>> = const { std::cell::RefCell::new(None) };
+    static SCHEMA_FIELD_EXPECTATIONS: std::cell::RefCell<Option<(SchemaFields, std::collections::BTreeSet<String>)>> = const { std::cell::RefCell::new(None) };
 }
 
 fn keys(value: &Value, path: &str, model: &str, allowed: &[&str]) -> DltResult<()> {
@@ -40,11 +40,12 @@ fn keys(value: &Value, path: &str, model: &str, allowed: &[&str]) -> DltResult<(
             assert_eq!(&actual, fields, "guard key set differs from Artifact schema at model {model}");
             used.insert(model.to_owned());
 
-            if let Some(mutated) = value.as_object().cloned() {
+            if let Some(object) = value.as_object() {
                 const EXTRA: &str = "__snapshot_guard_extra_key_probe__";
-                let mut mutated = Value::Object(mutated);
-                mutated.as_object_mut().unwrap().insert(EXTRA.to_owned(), Value::Null);
-                let error = check_keys(&mutated, path, allowed).expect_err("a closed object must refuse an extra key");
+                // check_keys reads only names. Nested values are checked on the real sample below.
+                let mut mutated: serde_json::Map<_, _> = object.keys().map(|key| (key.clone(), Value::Null)).collect();
+                mutated.insert(EXTRA.to_owned(), Value::Null);
+                let error = check_keys(&Value::Object(mutated), path, allowed).expect_err("a closed object must refuse an extra key");
                 assert_eq!(error.code, ErrorCode::SchemaUnsupported, "model {model} must reject extra keys");
                 assert!(error.message.contains(EXTRA), "model {model} extra-key error: {error:?}");
             }
@@ -354,7 +355,7 @@ fn canvas_table(value: &Value, path: &str) -> DltResult<()> {
 fn canvas_table_span(value: &Value, path: &str) -> DltResult<()> {
     keys(value, path, "CanvasTableSpan", &["row_span", "column_span"])?;
     for name in ["row_span", "column_span"] {
-        if !value.get(name).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).is_some_and(|n| n > 0) {
+        if value.get(name).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).is_none_or(|n| n == 0) {
             return Err(err(ErrorCode::SchemaUnsupported, format!("snapshot has an invalid Canvas table span at {path}.{name}")));
         }
     }
@@ -931,7 +932,7 @@ mod tests {
         }).map(str::to_owned)
     }
 
-    fn schema_guard_field_sets(root: &Value) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    fn schema_guard_field_sets(root: &Value) -> super::SchemaFields {
         let definitions = root.get("definitions").and_then(Value::as_object).expect("Artifact schema definitions");
         let mut expected = std::collections::BTreeMap::new();
         expected.insert("Artifact".to_owned(), schema_object_fields(root, root).expect("root Artifact properties"));
@@ -1048,8 +1049,12 @@ mod tests {
             }
             let mut items = schema.get("items").map(|items| schema_samples(items, root, visiting)).unwrap_or_default();
             let minimum = schema.get("minItems").and_then(Value::as_u64).unwrap_or(0) as usize;
-            if let Some(first) = items.first().cloned() {
-                while items.len() < minimum { items.push(first.clone()); }
+            // Sibling alternatives clone the first sample. Keep it small and test the full array separately.
+            if items.len() > minimum.max(1) {
+                return vec![Value::Array(items[..minimum.max(1)].to_vec()), Value::Array(items)];
+            }
+            if !items.is_empty() && items.len() < minimum {
+                items.resize(minimum, items[0].clone());
             }
             return vec![Value::Array(items)];
         }
@@ -1660,6 +1665,19 @@ mod tests {
         let refused = check_figure(figure_with(Some(json!("error_key_v2")))).expect_err("an unknown display mode");
         assert_eq!(refused.code, designllm_contracts::ErrorCode::SchemaUnsupported);
         assert!(refused.message.contains("PlotDisplayMode"), "{}", refused.message);
+    }
+
+    #[test]
+    fn schema_samples_keep_all_array_variants_without_repeating_them_for_every_sibling() {
+        let schema = json!({"type":"object","properties":{
+            "list":{"type":"array","items":{"enum":["a","b","c"]},"minItems":2},
+            "other":{"enum":[1,2,3]}
+        }});
+        let samples = schema_samples(&schema, &schema, &mut Vec::new());
+        assert_eq!(samples.iter().filter(|s| s["list"] == json!(["a","b","c"])).count(), 1);
+        for other in 1..=3 {
+            assert!(samples.contains(&json!({"list":["a","b"], "other":other})));
+        }
     }
 
     #[test]

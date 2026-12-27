@@ -257,8 +257,7 @@ fn cancelled_before(before: &str) -> bool {
     // negates the handout, not the launch).
     let Some((at, word)) = clause
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '\'' || c == '’'))
-        .filter(|w| NEGATIONS.contains(w))
-        .last()
+        .rfind(|w| NEGATIONS.contains(w))
         .map(|w| (w.as_ptr() as usize - clause.as_ptr() as usize, w))
     else {
         return false;

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use designllm_contracts::{
     new_id, sha256, Artifact, ArtifactBody, ArtifactKind, AssetRef, AssetStore, DltError, DltResult, EngineAdapter, EngineContext,
-    ErrorCode, FlowBlock, FlowDocument, OpenInput, Operation, Paragraph, Style, TextRange, TextRun,
+    ErrorCode, FlowBlock, FlowDocument, OpenInput, Operation, Paragraph, TextRange, TextRun,
 };
 use designllm_flow as flow;
 use designllm_render::Renderer;
@@ -114,7 +114,7 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
 
 /// A new paragraph with `text`, in the formatting of `like`.
 fn like_paragraph(like: &Paragraph, text: &str) -> Paragraph {
-    let style = like.runs.first().map(|r| r.style.clone()).unwrap_or_else(Style::default);
+    let style = like.runs.first().map(|r| r.style.clone()).unwrap_or_default();
     let runs = if text.is_empty() { Vec::new() } else { vec![TextRun { id: new_id(), text: text.into(), style, protected: false }] };
     Paragraph { id: new_id(), runs, style_ref: like.style_ref.clone(), format: like.format.clone() }
 }

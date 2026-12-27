@@ -776,8 +776,8 @@ fn color_of(node: Node, theme: &Theme) -> Option<String> {
     theme.resolve(index, tint)
 }
 
-/// The describe a gallery entry needs, from the XML fragments of its font, fill, border and alignment.
-fn describe(name: &str, builtin: Option<u32>, font: &str, fill: &str, border: &str, number_format: &str, alignment: &str, theme: &Theme) -> WorkbookCellStyle {
+/// Describes a gallery entry from the XML fragments of its font, fill, border and alignment.
+fn describe((name, builtin): (&str, Option<u32>), font: &str, fill: &str, border: &str, number_format: &str, alignment: &str, theme: &Theme) -> WorkbookCellStyle {
     let mut out = WorkbookCellStyle {
         name: name.to_string(),
         builtin_id: builtin,
@@ -836,7 +836,7 @@ pub(crate) fn list(pkg: &Package) -> Vec<WorkbookCellStyle> {
     let Some(bytes) = bytes else {
         return BUILTIN_STYLES
             .iter()
-            .map(|b| describe(b.name, Some(b.builtin_id), b.font, b.fill, b.border, &format_text(b.num_fmt_id, b.num_fmt_code), b.alignment, &theme))
+            .map(|b| describe((b.name, Some(b.builtin_id)), b.font, b.fill, b.border, &format_text(b.num_fmt_id, b.num_fmt_code), b.alignment, &theme))
             .collect();
     };
     let Ok(d) = doc(&bytes) else { return Vec::new() };
@@ -855,7 +855,7 @@ pub(crate) fn list(pkg: &Package) -> Vec<WorkbookCellStyle> {
         let border_text = text(borders.get(border as usize));
         let code = format_code(&bytes, num);
         let children = children_of(&bytes, record);
-        let mut style = describe(name, builtin, &font_text, &fill_text, &border_text, &code, &children, &theme);
+        let mut style = describe((name, builtin), &font_text, &fill_text, &border_text, &code, &children, &theme);
         style.includes = includes_of(&attr_list(record));
         (style.locked, style.hidden) = protection_of(&children).unwrap_or((true, false));
         Some(style)
@@ -871,8 +871,7 @@ pub(crate) fn list(pkg: &Package) -> Vec<WorkbookCellStyle> {
                 }
             }
             None => out.push(describe(
-                b.name,
-                Some(b.builtin_id),
+                (b.name, Some(b.builtin_id)),
                 b.font,
                 b.fill,
                 b.border,

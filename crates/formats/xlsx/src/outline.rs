@@ -209,14 +209,15 @@ pub(super) fn show_row_levels(pkg: &mut Package, part: &str, level: u8) -> DltRe
 
 /// The attributes of one `<col>` record (`min` and `max` are kept apart), by name.
 type ColAttrs = BTreeMap<String, String>;
+type Columns = Vec<Option<ColAttrs>>;
 
 /// Excel's default column width in a file made with the default font.
 const DEFAULT_WIDTH: &str = "8.6640625";
 
 /// The columns of a sheet: `cols[c]` (one-based, index 0 unused) holds the attributes of the record that covers column `c`.
-fn read_cols(bytes: &[u8]) -> DltResult<(Vec<Option<ColAttrs>>, Option<Range<usize>>)> {
+fn read_cols(bytes: &[u8]) -> DltResult<(Columns, Option<Range<usize>>)> {
     let doc = sheet::document(bytes)?;
-    let mut cols: Vec<Option<ColAttrs>> = vec![None; MAX_COL + 1];
+    let mut cols: Columns = vec![None; MAX_COL + 1];
     let Some(element) = sheet::child(doc.root_element(), "cols") else { return Ok((cols, None)) };
     for col in element.children().filter(|n| n.has_tag_name((NS, "col"))) {
         let min: usize = col.attribute("min").ok_or_else(|| invalid("missing col min"))?.parse().map_err(invalid)?;
@@ -330,9 +331,9 @@ pub(super) fn change_columns(pkg: &mut Package, part: &str, first: i32, last: i3
     if !ungroup && (start..=end).any(|c| cols[c].as_ref().map_or(0, level_of) >= MAX_LEVEL) {
         return Err(invalid("a column can have at most 7 outline levels"));
     }
-    for column in start..=end {
+    for column in cols.iter_mut().take(end + 1).skip(start) {
         if ungroup {
-            if let Some(attrs) = cols[column].as_mut() {
+            if let Some(attrs) = column.as_mut() {
                 let level = level_of(attrs);
                 set_level(attrs, level.saturating_sub(1));
                 if level == 1 {
@@ -340,7 +341,7 @@ pub(super) fn change_columns(pkg: &mut Package, part: &str, first: i32, last: i3
                 }
             }
         } else {
-            let attrs = record_or_default(&mut cols[column]);
+            let attrs = record_or_default(column);
             let level = level_of(attrs);
             set_level(attrs, level + 1);
         }

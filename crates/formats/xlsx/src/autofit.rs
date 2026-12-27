@@ -25,7 +25,7 @@ pub(super) fn line_height(font: &str, size: f64) -> Option<f64> {
     if let Some((_, height)) = points.iter().find(|(s, _)| (*s - size).abs() < 1e-9) {
         return Some(*height);
     }
-    let below = points.iter().filter(|(s, _)| *s < size).next_back()?;
+    let below = points.iter().rfind(|(s, _)| *s < size)?;
     let above = points.iter().find(|(s, _)| *s > size)?;
     Some(below.1 + (above.1 - below.1) * (size - below.0) / (above.0 - below.0))
 }

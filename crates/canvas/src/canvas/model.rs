@@ -596,7 +596,7 @@ fn validate_table(node: &Node, table: &CanvasTable, out: &mut Vec<Diagnostic>) {
     if columns == 0 || columns > MAX_GRID_COLUMNS as usize {
         out.push(blocking("TABLE_COLUMNS", "Canvas table columns must be between 1 and 24", id.clone()));
     }
-    if table.column_widths.as_ref().is_some_and(|widths| widths.len() != columns || widths.iter().any(|weight| *weight == 0)) {
+    if table.column_widths.as_ref().is_some_and(|widths| widths.len() != columns || widths.contains(&0)) {
         out.push(blocking("TABLE_COLUMN_WIDTHS", "custom Canvas column widths must have one positive weight per column", id.clone()));
     }
     if table.header_row_id.as_deref().is_some_and(|header| header != first_row.id) {
@@ -795,10 +795,10 @@ pub(crate) fn table_span_grid(table: &CanvasTable) -> Result<TableSpanGrid, &'st
 
 pub(crate) fn covered_table_cell_ids(table: &CanvasTable) -> Result<BTreeSet<&str>, &'static str> {
     let grid = table_span_grid(table)?;
-    Ok(grid.cells.iter().enumerate().filter_map(|(index, position)| {
-        matches!(position, TableCellPosition::Covered { .. })
-            .then(|| table.rows[index / grid.columns].cell_ids[index % grid.columns].as_str())
-    }).collect())
+    Ok(grid.cells.iter().enumerate()
+        .filter(|(_, position)| matches!(position, TableCellPosition::Covered { .. }))
+        .map(|(index, _)| table.rows[index / grid.columns].cell_ids[index % grid.columns].as_str())
+        .collect())
 }
 
 /// Interaction targets must exist. SetVariant also needs the variant on the target node.
@@ -990,11 +990,13 @@ mod tests {
 
     #[test]
     fn breakpoints_must_increase() {
-        let mut spec = LayoutSpec::default();
-        spec.breakpoints = vec![
-            Breakpoint { min_width_css_px: 800, mode: None, gap: None, padding: None, align: None, ..Default::default() },
-            Breakpoint { min_width_css_px: 600, mode: None, gap: None, padding: None, align: None, ..Default::default() },
-        ];
+        let spec = LayoutSpec {
+            breakpoints: vec![
+                Breakpoint { min_width_css_px: 800, ..Default::default() },
+                Breakpoint { min_width_css_px: 600, ..Default::default() },
+            ],
+            ..Default::default()
+        };
         assert!(validate_layout(&spec, NodeKind::Group).is_err());
     }
 

@@ -93,8 +93,7 @@ impl Bench {
             .ui_layout()
             .controls
             .into_iter()
-            .filter(|control| control.label == label && control.visible)
-            .last()
+            .rfind(|control| control.label == label && control.visible)
             .unwrap_or_else(|| panic!("the last frame drew {label}"))
     }
 

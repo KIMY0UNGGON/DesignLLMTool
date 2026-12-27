@@ -729,7 +729,7 @@ fn the_create_command_and_the_tool_refuse_a_missing_table_alike_and_the_whole_ch
 #[test]
 fn the_bind_command_and_the_tool_refuse_a_column_outside_the_table_alike() {
     assert_same_refusal(
-        |host, canvas| create_repeat(host, canvas),
+        create_repeat,
         GROUP,
         "repeat.bind",
         bind_args(GROUP, &[("title".to_owned(), 9)]),
@@ -758,7 +758,7 @@ fn the_clear_command_and_the_tool_refuse_a_locked_group_alike() {
 fn the_condition_command_and_the_tool_refuse_an_empty_check_with_a_value_alike() {
     // `is_empty` takes no value, and an empty one is still a value: both paths send it, and the engine refuses both.
     assert_same_refusal(
-        |host, canvas| create_repeat(host, canvas),
+        create_repeat,
         "card",
         "repeat.condition_set",
         json!({ "node_id": "card", "column": 1, "op": "is_empty", "value": "" }),
@@ -811,7 +811,7 @@ fn assert_same_result(prepare: impl Fn(&mut Host, &str), select: &str, command: 
 #[test]
 fn the_clear_command_gives_the_same_canvas_by_command_and_by_tool() {
     let after = assert_same_result(
-        |host, canvas| create_repeat(host, canvas),
+        create_repeat,
         GROUP,
         "repeat.clear",
         json!({ "group_id": GROUP }),
@@ -840,7 +840,7 @@ fn the_condition_clear_command_gives_the_same_canvas_by_command_and_by_tool() {
 fn an_empty_comparison_value_is_sent_as_the_tool_sends_it() {
     // Both cells of the role column have text, so `equals ""` hides both rows by either path.
     let after = assert_same_result(
-        |host, canvas| create_repeat(host, canvas),
+        create_repeat,
         "card",
         "repeat.condition_set",
         condition_args("card", 1, "equals", ""),

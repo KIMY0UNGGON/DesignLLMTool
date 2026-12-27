@@ -1,0 +1,102 @@
+{
+  "S01": {
+    "rels": [
+      [
+        "rIdH",
+        "header",
+        "header1.xml",
+        false
+      ],
+      [
+        "rIdF",
+        "footnotes",
+        "footnotes.xml",
+        false
+      ],
+      [
+        "rIdN",
+        "endnotes",
+        "endnotes.xml",
+        false
+      ]
+    ],
+    "parts": {
+      "word/header1.xml": "<w:hdr {NS}><w:p><w:ins w:id=\"2\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">header ins</w:t></w:r></w:ins><w:del w:id=\"3\" w:author=\"B\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:delText xml:space=\"preserve\">header del</w:delText></w:r></w:del></w:p></w:hdr>",
+      "word/footnotes.xml": "<w:footnotes {NS}><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:id=\"1\"><w:p><w:r><w:footnoteRef/></w:r><w:ins w:id=\"4\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\"> foot ins</w:t></w:r></w:ins></w:p></w:footnote></w:footnotes>",
+      "word/endnotes.xml": "<w:endnotes {NS}><w:endnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:endnote><w:endnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:endnote><w:endnote w:id=\"1\"><w:p><w:r><w:endnoteRef/></w:r><w:ins w:id=\"5\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\"> end ins</w:t></w:r></w:ins></w:p></w:endnote></w:endnotes>"
+    },
+    "body": "<w:p><w:r><w:t xml:space=\"preserve\">body text</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r><w:r><w:endnoteReference w:id=\"1\"/></w:r><w:r><w:pict><v:shape id=\"tb1\" style=\"position:absolute;width:200pt;height:40pt\" stroked=\"f\"><v:textbox><w:txbxContent><w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">box ins</w:t></w:r></w:ins></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p><w:sectPr><w:headerReference w:type=\"default\" r:id=\"rIdH\"/></w:sectPr>"
+  },
+  "T16": {
+    "rels": [
+      [
+        "rIdL",
+        "hyperlink",
+        "https://example.com/",
+        true
+      ]
+    ],
+    "parts": {}
+  },
+  "T20": {
+    "rels": [
+      [
+        "rIdH",
+        "header",
+        "header1.xml",
+        false
+      ]
+    ],
+    "parts": {
+      "word/header1.xml": "<w:hdr {NS}><w:p><w:r><w:t xml:space=\"preserve\">hdr </w:t></w:r><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">header ins</w:t></w:r></w:ins></w:p></w:hdr>"
+    }
+  },
+  "T21": {
+    "rels": [
+      [
+        "rIdF",
+        "footnotes",
+        "footnotes.xml",
+        false
+      ]
+    ],
+    "parts": {
+      "word/footnotes.xml": "<w:footnotes {NS}><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:id=\"1\"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t xml:space=\"preserve\"> foot </w:t></w:r><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">footnote ins</w:t></w:r></w:ins></w:p></w:footnote></w:footnotes>"
+    }
+  },
+  "nav": {
+    "rels": [
+      [
+        "rIdH",
+        "header",
+        "header1.xml",
+        false
+      ],
+      [
+        "rIdF",
+        "footnotes",
+        "footnotes.xml",
+        false
+      ],
+      [
+        "rIdN",
+        "endnotes",
+        "endnotes.xml",
+        false
+      ],
+      [
+        "rIdB",
+        "footer",
+        "footer1.xml",
+        false
+      ]
+    ],
+    "parts": {
+      "word/header1.xml": "<w:hdr {NS}><w:p><w:ins w:id=\"2\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">header ins</w:t></w:r></w:ins><w:del w:id=\"3\" w:author=\"B\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:delText xml:space=\"preserve\">header del</w:delText></w:r></w:del></w:p></w:hdr>",
+      "word/footnotes.xml": "<w:footnotes {NS}><w:footnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:footnote><w:footnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:footnote><w:footnote w:id=\"1\"><w:p><w:r><w:footnoteRef/></w:r><w:ins w:id=\"4\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\"> foot ins</w:t></w:r></w:ins></w:p></w:footnote></w:footnotes>",
+      "word/endnotes.xml": "<w:endnotes {NS}><w:endnote w:type=\"separator\" w:id=\"-1\"><w:p><w:r><w:separator/></w:r></w:p></w:endnote><w:endnote w:type=\"continuationSeparator\" w:id=\"0\"><w:p><w:r><w:continuationSeparator/></w:r></w:p></w:endnote><w:endnote w:id=\"1\"><w:p><w:r><w:endnoteRef/></w:r><w:ins w:id=\"5\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\"> end ins</w:t></w:r></w:ins></w:p></w:endnote></w:endnotes>",
+      "word/footer1.xml": "<w:ftr {NS}><w:p><w:ins w:id=\"6\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">footer</w:t></w:r></w:ins></w:p></w:ftr>"
+    },
+    "body": "<w:p><w:r><w:t xml:space=\"preserve\">start </w:t></w:r><w:ins w:id=\"7\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">first</w:t></w:r></w:ins></w:p><w:p><w:r><w:t xml:space=\"preserve\">body text</w:t></w:r><w:r><w:footnoteReference w:id=\"1\"/></w:r><w:r><w:endnoteReference w:id=\"1\"/></w:r><w:r><w:pict><v:shape id=\"tb1\" style=\"position:absolute;width:200pt;height:40pt\" stroked=\"f\"><v:textbox><w:txbxContent><w:p><w:ins w:id=\"1\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">box ins</w:t></w:r></w:ins></w:p></w:txbxContent></v:textbox></v:shape></w:pict></w:r></w:p><w:p><w:ins w:id=\"8\" w:author=\"A\" w:date=\"2026-12-01T00:00:00Z\"><w:r><w:t xml:space=\"preserve\">last</w:t></w:r></w:ins><w:r><w:t xml:space=\"preserve\"> end</w:t></w:r></w:p><w:sectPr><w:headerReference w:type=\"default\" r:id=\"rIdH\"/><w:footerReference w:type=\"default\" r:id=\"rIdB\"/></w:sectPr>"
+  }
+}

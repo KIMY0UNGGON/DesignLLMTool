@@ -693,8 +693,10 @@ fn word_16_border_double_sz12_exact_30pt() {
 // TCB (§4.2 cell borders): four rows of two 4500-twip cells, table top and bottom sz4, the cell borders `cells` ((row, column)
 // from 1, edges).
 
+type CellEdges<'a> = ((usize, usize), &'a [(&'static str, Edge)]);
+
 /// `tcb/<variant>/<rule>`.
-fn tcb3(inside_h: Edge, cells: &[((usize, usize), &[(&'static str, Edge)])], trpr: &str) -> Vec<u8> {
+fn tcb3(inside_h: Edge, cells: &[CellEdges<'_>], trpr: &str) -> Vec<u8> {
     let mut rows = rows3(4, trpr, 2);
     for &((r, c), edges) in cells {
         rows[r - 1].cells[c - 1].borders = edges.to_vec();
@@ -702,7 +704,7 @@ fn tcb3(inside_h: Edge, cells: &[((usize, usize), &[(&'static str, Edge)])], trp
     framed(&table3(&rows, &[4500, 4500], &hedges(single(4), inside_h, single(4)), None, ""), "")
 }
 
-const R2C1_B24: &[((usize, usize), &[(&str, Edge)])] = &[((2, 1), &[("bottom", Some(("single", 24)))])];
+const R2C1_B24: &[CellEdges<'_>] = &[((2, 1), &[("bottom", Some(("single", 24)))])];
 
 /// One cell's sz24 bottom moves both columns: the boundary takes its widest column (C2 has the same baselines as C1).
 #[test]
@@ -721,14 +723,14 @@ fn word_16_cell_border_r2c1_bottom_24_exact_30pt() {
 /// A nil cell bottom is 0 against the table's sz4 insideH, which stays: 14.28 three times.
 #[test]
 fn word_16_cell_border_r2c1_bottom_nil_auto() {
-    let nil: &[((usize, usize), &[(&str, Edge)])] = &[((2, 1), &[("bottom", None)])];
+    let nil: &[CellEdges<'_>] = &[((2, 1), &[("bottom", None)])];
     check_table3(&tcb3(single(4), nil, AUTO), 105.5, &[("R02C1", 119.78), ("R03C1", 134.06), ("R04C1", 148.34), ("AFTER", 162.62)]);
 }
 
 /// The first row's cell tops replace the table's top edge: R01C1 108.02 (21.86 + 3.0).
 #[test]
 fn word_16_cell_border_r1_top_24_auto() {
-    let top: &[((usize, usize), &[(&str, Edge)])] = &[((1, 1), &[("top", Some(("single", 24)))]), ((1, 2), &[("top", Some(("single", 24)))])];
+    let top: &[CellEdges<'_>] = &[((1, 1), &[("top", Some(("single", 24)))]), ((1, 2), &[("top", Some(("single", 24)))])];
     check_table3(&tcb3(single(4), top, AUTO), 108.02, &[("R02C1", 122.3), ("AFTER", 165.14)]);
 }
 
@@ -2042,7 +2044,7 @@ fn word_16_story_endnote_exact_rows_mixed_lines() {
 
 /// `story/textbox/exact/b4`: the text box's table takes the body's rows (22.32, 30.00, 30.00, 30.00); the cell clip of row 2 is
 /// 29.52 pt tall (Word 356.33 to 385.85). S001 lies at 315.17: its line starts at the box's top (300) + half the 0.75 pt outline
-/// + the 3.6 pt inset (record 207). The text fits the 250 pt box, so the box clip (Word 72.384, 304.01, 371.714, 546.07) cuts
+/// plus the 3.6 pt inset (record 207). The text fits the 250 pt box, so the box clip (Word 72.384, 304.01, 371.714, 546.07) cuts
 /// nothing and no line gets it.
 #[test]
 fn word_16_story_text_box_exact_rows() {
@@ -2598,9 +2600,11 @@ fn page7(background: &str, display: bool, mode: u32) -> Vec<u8> {
     package.encode().unwrap()
 }
 
+type PageCase = (&'static str, &'static str, bool, u32, Option<(&'static str, [f64; 3])>);
+
 /// The PAGE cases: name, `w:background`, `w:displayBackgroundShape`, compatibility mode, and the colour of Word's first fill of
 /// every page (`None`: no page rectangle), with its RGB as Word's PDF shows it.
-fn page_cases() -> Vec<(&'static str, &'static str, bool, u32, Option<(&'static str, [f64; 3])>)> {
+fn page_cases() -> Vec<PageCase> {
     let yellow = Some(("#FFFF00", [255.0, 255.0, 0.0]));
     vec![
         ("yellow/on", PAGE_YELLOW, true, 15, yellow),
@@ -4222,6 +4226,8 @@ fn join_table(kind: &str) -> String {
     }
 }
 
+type NamedTwips<'a> = &'a [(&'a str, i32)];
+
 /// The document of `join/<name>` (the script's `fam_join9`), the `keep` cases ([`join_keep`]) and the header apart.
 fn join_case(name: &str) -> Vec<u8> {
     let (t, u) = (JOIN_T, JOIN_U);
@@ -4259,7 +4265,7 @@ fn join_case(name: &str) -> Vec<u8> {
         "line/p2exact24" => frame(&[join_p1(&long_t, JP), join_p2(&long_u, Jp { line: (480, "exact"), ..JP })]),
         "line/p1double" => frame(&[join_p1(&long_t, Jp { line: (480, "auto"), ..JP }), join_p2(&long_u, JP)]),
         "tab/p1stop" | "tab/p2stop" | "tab/both" => {
-            let (t1, t2): (&[(&str, i32)], &[(&str, i32)]) = match name {
+            let (t1, t2): (NamedTwips<'_>, NamedTwips<'_>) = match name {
                 "tab/p1stop" => (&[("left", 5040)], &[]),
                 "tab/p2stop" => (&[], &[("left", 5040)]),
                 _ => (&[("left", 2880)], &[("left", 5040)]),
@@ -4391,7 +4397,7 @@ fn join_word<'w>(id: &str, words: &'w [JoinWord], word: &str) -> &'w JoinWord {
 fn join_test_lines(id: &str, words: &[JoinWord]) -> Vec<JoinLine> {
     let lines = join_lines(words);
     let b001 = lines.iter().position(|l| l.words.first().is_some_and(|w| w == "B001")).unwrap_or_else(|| panic!("join/{id}: no B001"));
-    lines.into_iter().skip(b001 + 1).take_while(|l| !l.words.first().is_some_and(|w| w == "AFTER")).collect()
+    lines.into_iter().skip(b001 + 1).take_while(|l| l.words.first().is_none_or(|w| w != "AFTER")).collect()
 }
 
 /// x of a product position against Word's, both from B001 (`WORD_B001_X` for Word): within `TOL_LIST`.
@@ -4676,7 +4682,7 @@ fn tab_case11(id: &str) -> Vec<u8> {
             plain(p11(&tnr(parts), tabs, &[], None, None))
         }
         "hang" => {
-            let (ind, tabs): (&[(&str, i32)], &[(&str, i32)]) = match name {
+            let (ind, tabs): (NamedTwips<'_>, NamedTwips<'_>) = match name {
                 "plain" | "hang_past" => (&[("left", 1440), ("hanging", 720)], &[]),
                 "custom_before" => (&[("left", 1440), ("hanging", 720)], &[("left", 1000)]),
                 "custom_after" => (&[("left", 1440), ("hanging", 720)], &[("left", 2500)]),
@@ -4689,7 +4695,7 @@ fn tab_case11(id: &str) -> Vec<u8> {
         }
         "margin" => {
             let right: &[(&str, i32)] = &[("right", 1440)];
-            let (tabs, ind, first): (&[(&str, i32)], &[(&str, i32)], String) = match name {
+            let (tabs, ind, first): (NamedTwips<'_>, NamedTwips<'_>, String) = match name {
                 "left_beyond" => (&[("left", 10000)], &[], "A001".into()),
                 "right_beyond" => (&[("right", 10000)], &[], "A001".into()),
                 "center_beyond" => (&[("center", 10000)], &[], "A001".into()),
@@ -4791,6 +4797,8 @@ fn check_tab_case(id: &str, expected: &[(&str, f64, f64)]) {
     }
 }
 
+type PositionCase<'a> = (&'a str, &'a [(&'a str, f64, f64)]);
+
 /// Word 16's tab positions (word-tab-model.md §4.1-§4.3, §4.6, §4.8; word-tab-model.jsonl, the x of each word's first character and
 /// its baseline): the nearest of the custom stops, the hanging indent and the default stops past the last custom stop; left, centre,
 /// right and decimal stops; a tab that would start its text left of the pen takes no room (`*_near`); centre and right stops past the
@@ -4799,7 +4807,7 @@ fn check_tab_case(id: &str, expected: &[(&str, f64, f64)]) {
 /// a header.
 #[test]
 fn word_16_tab_stops_place_the_text_after_a_tab() {
-    let cases: &[(&str, &[(&str, f64, f64)])] = &[
+    let cases: &[PositionCase<'_>] = &[
         ("align/left", &[("A001", 72.02, 105.02), ("X001", 288.07, 105.02), ("word", 317.73, 105.02)]),
         ("align/left_over", &[("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", 72.02, 105.02), ("X001", 360.07, 105.02), ("word", 389.73, 105.02)]),
         ("align/left_near", &[("AAAAAAAAAAAAAAAAAAAAAA", 72.02, 105.02), ("X001", 288.07, 105.02), ("word", 317.73, 105.02)]),
@@ -4873,7 +4881,7 @@ fn word_16_tab_stops_place_the_text_after_a_tab() {
 /// kerning, round 12, the product kerned ` W` and so drew `V001 ` 0.24 pt narrower.)
 #[test]
 fn word_16_justified_line_with_tabs_stretches_after_the_last_tab() {
-    let cases: &[(&str, &[(&str, f64, f64)])] = &[
+    let cases: &[PositionCase<'_>] = &[
         ("justify/tab_first", &[("A001", 72.02, 105.02), ("W001", 216.05, 105.02), ("W002", 250.83, 105.02), ("W003", 285.60, 105.02), ("W004", 320.26, 105.02), ("W005", 354.91, 105.02), ("W006", 389.69, 105.02), ("W007", 424.47, 105.02), ("W008", 459.12, 105.02), ("W009", 493.90, 105.02), ("W010", 72.02, 118.82), ("W024", 72.02, 132.62), ("AFTER", 72.02, 146.42)]),
         ("justify/tab_mid", &[("V001", 72.02, 105.02), ("V002", 101.69, 105.02), ("V003", 131.30, 105.02), ("W001", 288.07, 105.02), ("W002", 322.37, 105.02), ("W003", 356.78, 105.02), ("W004", 391.08, 105.02), ("W005", 425.37, 105.02), ("W006", 459.67, 105.02), ("W007", 493.97, 105.02), ("W008", 72.02, 118.82), ("W022", 72.02, 132.62), ("AFTER", 72.02, 146.42)]),
         ("justify/center_jc", &[("A001", 212.69, 105.02), ("B001", 356.71, 105.02), ("AFTER", 72.02, 118.82)]),
@@ -5268,7 +5276,7 @@ fn word_16_theme_fill_shades_and_tints_paint_the_cells() {
     use crate::theme::tests::{thm_word, THM_VALUES};
     for (name, colors, part) in [("office_nopart", &THM_OFFICE, false), ("office_part", &THM_OFFICE, true), ("custom", &THM_CUSTOM, true)] {
         let shd = |r: usize, c: usize| {
-            let kind = if r % 2 == 0 { "Shade" } else { "Tint" };
+            let kind = if r.is_multiple_of(2) { "Shade" } else { "Tint" };
             format!(r#"<w:shd w:val="clear" w:color="auto" w:themeFill="{}" w:themeFill{kind}="{:02X}"/>"#, THM_SLOTS[r / 2].0, THM_VALUES[c])
         };
         let bytes = thm_with_theme(package(&thm_grid(32, 16, shd), TNR, 12), part.then_some(colors));
@@ -5366,7 +5374,7 @@ fn word_16_theme_colours_win_over_the_written_colour_in_the_scene() {
 /// 1 per channel for a shade or tint (U46), and no page colour is reported; a VML background without `w:color` paints nothing.
 #[test]
 fn word_16_page_colours_take_the_vml_rule_and_theme_shades() {
-    let cases: [(&str, &str, Option<&[(&str, &str); 12]>, Option<&str>); 15] = [
+    let cases: [_; 15] = [
         ("page8/vml/named_color", r#"<w:background w:color="00FF00"><v:background id="_x0000_s1025" o:bwmode="white" fillcolor="yellow"></v:background></w:background>"#, None, Some("FFFF00")),
         ("page8/vml/filledf", r##"<w:background w:color="FFFF00"><v:background id="_x0000_s1025" o:bwmode="white" fillcolor="#00ffff" filled="f"></v:background></w:background>"##, None, Some("00FFFF")),
         ("page8/vml/hex_nocolor", r##"<w:background><v:background id="_x0000_s1025" o:bwmode="white" fillcolor="#00ffff"/></w:background>"##, None, None),
@@ -6247,7 +6255,7 @@ fn check_kern_case(id: &str, expected: &[(&str, f64, f64)], after: &str) {
 /// `w:autoSpaceDE`, which §7 leaves out); the ligatures `w14:ligatures` names and none without it. The words wrap where Word's do.
 #[test]
 fn word_16_kerning_and_ligatures_follow_w_kern_and_w14_ligatures() {
-    let cases: &[(&str, &[(&str, f64, f64)])] = &[
+    let cases: &[PositionCase<'_>] = &[
         ("none/tnr12", &[("AV", 72.02, 105.02), ("AW", 92.30, 105.02), ("AY", 115.33, 105.02), ("Av", 135.61, 105.02), ("Aw", 153.28, 105.02), ("Ay", 173.56, 105.02), ("LT", 191.27, 105.02), ("LV", 208.90, 105.02), ("LY", 227.96, 105.02), ("P.", 246.83, 105.02), ("PA", 259.50, 105.02), ("T,", 277.90, 105.02), ("T.", 291.19, 105.02), ("Ta", 304.52, 105.02), ("Te", 320.22, 105.02), ("To", 335.82, 105.02), ("Ty", 352.15, 105.02), ("V,", 368.45, 105.02), ("V.", 383.20, 105.02), ("VA", 397.86, 105.02), ("Va", 418.14, 105.02), ("Ve", 435.25, 105.02), ("Vo", 452.17, 105.02), ("W.", 469.84, 105.02), ("WA", 487.20, 105.02), ("Wa", 72.02, 118.82), ("We", 91.69, 118.82), ("Y.", 111.36, 118.82), ("YA", 126.02, 118.82), ("Ya", 146.30, 118.82), ("Yo", 163.20, 118.82), ("1", 72.02, 132.62), ("A", 81.02, 132.62), ("1", 92.69, 132.62), ("T", 101.69, 132.62), ("1", 111.98, 132.62), ("V", 120.98, 132.62), ("1", 132.65, 132.62), ("W", 141.65, 132.62), ("1", 156.01, 132.62), ("Y", 165.01, 132.62), ("11", 176.68, 132.62), ("77", 191.68, 132.62), ("r.", 206.68, 132.62), ("y.", 216.72, 132.62), ("f,", 228.59, 132.62), ("ff", 238.58, 132.62), ("mnmn", 72.02, 146.42), ("ilil", 105.73, 146.42), ("HOHO", 122.15, 146.42), ("xyz", 159.71, 146.42), ("AFTER", 72.02, 160.22)]),
         ("k2/tnr12", &[("AV", 72.02, 105.02), ("AW", 89.78, 105.02), ("AY", 111.02, 105.02), ("Av", 129.14, 105.02), ("Aw", 145.22, 105.02), ("Ay", 163.81, 105.02), ("LT", 180.48, 105.02), ("LV", 196.91, 105.02), ("LY", 214.42, 105.02), ("P.", 231.70, 105.02), ("PA", 243.10, 105.02), ("T,", 259.42, 105.02), ("T.", 271.66, 105.02), ("Ta", 283.90, 105.02), ("Te", 298.42, 105.02), ("To", 313.18, 105.02), ("Ty", 328.42, 105.02), ("V,", 343.66, 105.02), ("V.", 356.50, 105.02), ("VA", 369.44, 105.02), ("Va", 387.32, 105.02), ("Ve", 402.79, 105.02), ("Vo", 418.27, 105.02), ("W.", 434.23, 105.02), ("WA", 450.31, 105.02), ("Wa", 471.07, 105.02), ("We", 489.55, 105.02), ("Y.", 507.79, 105.02), ("YA", 72.02, 118.82), ("Ya", 89.78, 118.82), ("Yo", 105.14, 118.82), ("1", 72.02, 132.62), ("A", 80.30, 132.62), ("1", 91.22, 132.62), ("T", 100.10, 132.62), ("1", 110.18, 132.62), ("V", 118.94, 132.62), ("1", 130.34, 132.62), ("W", 139.10, 132.62), ("1", 153.26, 132.62), ("Y", 161.90, 132.62), ("11", 173.06, 132.62), ("77", 187.58, 132.62), ("r.", 202.69, 132.62), ("y.", 212.04, 132.62), ("f,", 223.19, 132.62), ("ff", 233.18, 132.62), ("mnmn", 72.02, 146.42), ("ilil", 105.73, 146.42), ("HOHO", 122.15, 146.42), ("xyz", 159.71, 146.42), ("AFTER", 72.02, 160.22)]),
         ("none/cal12", &[("AV", 72.02, 105.26), ("AW", 88.56, 105.26), ("AY", 108.95, 105.26), ("Av", 124.42, 105.26), ("Aw", 139.42, 105.26), ("Ay", 157.64, 105.26), ("LT", 172.74, 105.26), ("LV", 186.42, 105.26), ("LY", 200.92, 105.26), ("P.", 214.46, 105.26), ("PA", 226.45, 105.26), ("T,", 242.28, 105.26), ("T.", 253.79, 105.26), ("Ta", 265.42, 105.26), ("Te", 279.68, 105.26), ("To", 294.19, 105.26), ("Ty", 309.06, 105.26), ("V,", 323.09, 105.26), ("V.", 335.66, 105.26), ("VA", 348.13, 105.26), ("Va", 364.56, 105.26), ("Ve", 379.90, 105.26), ("Vo", 395.36, 105.26), ("W.", 411.18, 105.26), ("WA", 427.50, 105.26), ("Wa", 447.89, 105.26), ("We", 467.08, 105.26), ("Y.", 486.38, 105.26), ("YA", 498.01, 105.26), ("Ya", 72.02, 119.90), ("Yo", 86.40, 119.90), ("1", 72.02, 134.54), ("A", 80.89, 134.54), ("1", 90.49, 134.54), ("T", 99.36, 134.54), ("1", 107.87, 134.54), ("V", 116.63, 134.54), ("1", 126.20, 134.54), ("W", 134.95, 134.54), ("1", 148.38, 134.54), ("Y", 157.13, 134.54), ("11", 165.65, 134.54), ("77", 180.52, 134.54), ("r.", 195.38, 134.54), ("y.", 205.33, 134.54), ("f,", 216.48, 134.54), ("ff", 225.83, 134.54), ("mnmn", 72.02, 149.18), ("ilil", 106.56, 149.18), ("HOHO", 120.35, 149.18), ("xyz", 153.80, 149.18), ("AFTER", 72.02, 163.58)]),
@@ -6372,7 +6380,7 @@ fn word_16_kerning_crosses_runs_of_the_same_formatting() {
 /// cases add −0.4986 pt and every word is compared. The words are Word's characters between spaces (its PDF splits `Aw`).
 #[test]
 fn word_16_character_spacing_adds_after_every_character() {
-    let cases: &[(&str, &[(&str, f64, f64)])] = &[
+    let cases: &[PositionCase<'_>] = &[
         ("sp/20", &[("AV", 72.02, 105.02), ("WA", 72.02, 118.82), ("AFTER", 72.02, 132.62)]),
         ("sp/20_none", &[("AV", 72.02, 105.02), ("Vo", 72.02, 118.82), ("AFTER", 72.02, 132.62)]),
         ("sp/-10", &[("AV", 72.02, 105.02), ("AW", 88.34, 105.02), ("AY", 108.02, 105.02), ("Av", 124.58, 105.02), ("Aw", 139.22, 105.02), ("Ay", 156.26, 105.02), ("LT", 171.50, 105.02), ("LV", 186.26, 105.02), ("LY", 202.58, 105.02), ("P.", 218.18, 105.02), ("PA", 228.14, 105.02), ("T,", 243.02, 105.02), ("T.", 253.82, 105.02), ("Ta", 264.62, 105.02), ("Te", 277.70, 105.02), ("To", 290.78, 105.02), ("Ty", 304.58, 105.02), ("V,", 318.14, 105.02), ("V.", 329.54, 105.02), ("VA", 340.94, 105.02), ("Va", 357.38, 105.02), ("Ve", 371.30, 105.02), ("Vo", 385.22, 105.02), ("W.", 399.62, 105.02), ("WA", 414.26, 105.02), ("Wa", 433.58, 105.02), ("We", 450.62, 105.02), ("Y.", 467.42, 105.02), ("YA", 478.58, 105.02), ("Ya", 494.90, 105.02), ("Yo", 508.70, 105.02), ("AFTER", 72.02, 118.82)]),
@@ -6551,7 +6559,7 @@ fn word_16_spaces_east_asian_text_from_latin_letters_and_digits() {
     if !Product::new().has_fonts("word_16_spaces_east_asian_text_from_latin_letters_and_digits", FONTS) {
         return;
     }
-    let cases: &[(&str, &[(&str, f64, f64)])] = &[
+    let cases: &[PositionCase<'_>] = &[
         ("amt/mal10", &[("가", 72.02, 106.70), ("A", 84.50, 106.70), ("A", 94.60, 106.70), ("가", 103.70, 106.70), ("가", 117.14, 106.70), ("a", 129.62, 106.70), ("a", 138.38, 106.70), ("가", 146.06, 106.70), ("한", 159.62, 106.70), ("W", 182.09, 106.70), ("W", 210.65, 106.70), ("한", 238.25, 106.70), ("가", 261.77, 106.70), ("é", 274.27, 106.70), ("é", 283.16, 106.70), ("가", 291.07, 106.70), ("가", 304.63, 106.70), ("Ω", 317.11, 106.70), ("Ω", 328.27, 106.70), ("가", 338.59, 106.70), ("가", 352.03, 106.70), ("Ж", 364.63, 106.70), ("Ж", 376.87, 106.70), ("가", 388.18, 106.70), ("가", 401.74, 106.70), ("A", 414.22, 106.70), ("가", 423.46, 106.70), ("가", 72.02, 123.98), ("1", 84.50, 123.98), ("1", 93.52, 123.98), ("가", 101.54, 123.98), ("가", 114.98, 123.98), ("1", 127.46, 123.98), ("1", 141.98, 123.98), ("가", 155.54, 123.98), ("가", 169.01, 123.98), ("1", 181.49, 123.98), ("가", 189.65, 123.98), ("1", 203.09, 123.98), ("가", 211.13, 123.98), ("1", 223.61, 123.98), ("가", 232.61, 123.98), ("A", 245.09, 123.98), ("1", 260.70, 123.98), ("가", 275.35, 123.98), ("가", 72.02, 141.26), ("(", 81.98, 141.26), (")", 88.49, 141.26), ("가", 91.58, 141.26), ("가", 105.02, 141.26), (".", 115.10, 141.26), ("가", 120.74, 141.26), (",", 130.82, 141.26), ("가", 136.46, 141.26), ("!", 146.42, 141.26), ("가", 152.90, 141.26), ("%", 163.01, 141.26), ("%", 174.87, 141.26), ("가", 183.17, 141.26), ("가", 196.73, 141.26), ("$", 206.69, 141.26), ("$", 215.70, 141.26), ("가", 221.21, 141.26), ("가", 234.77, 141.26), ("-", 244.73, 141.26), ("-", 252.29, 141.26), ("가", 256.49, 141.26), ("가", 269.95, 141.26), ("/", 279.91, 141.26), ("/", 287.49, 141.26), ("가", 291.43, 141.26), ("가", 304.99, 141.26), ("&", 315.07, 141.26), ("가", 326.71, 141.26), ("@", 336.67, 141.26), ("가", 349.99, 141.26), ("#", 360.07, 141.26), ("가", 369.55, 141.26), (":", 379.54, 141.26), ("가", 385.30, 141.26), ("\"", 395.26, 141.26), ("\"", 402.70, 141.26), ("가", 406.78, 141.26), ("漢", 72.02, 158.54), ("A", 84.50, 158.54), ("A", 94.60, 158.54), ("漢", 103.70, 158.54), ("あ", 117.14, 158.54), ("A", 129.62, 158.54), ("A", 139.72, 158.54), ("あ", 148.82, 158.54), ("漢", 162.29, 158.54), ("1", 174.77, 158.54), ("가", 183.89, 158.54), ("가", 207.41, 158.54), ("Ａ", 217.37, 158.54), ("Ａ", 230.93, 158.54), ("가", 240.89, 158.54), ("ㄱ", 254.45, 158.54), ("A", 266.93, 158.54), ("A", 277.03, 158.54), ("ㄱ", 286.15, 158.54), ("A", 72.02, 174.14), ("l", 112.93, 174.14)]),
         ("amt/mix10", &[("가", 72.02, 106.70), ("A", 84.50, 106.70), ("A", 94.22, 106.70), ("가", 103.34, 106.70), ("가", 115.82, 106.70), ("a", 128.30, 106.70), ("a", 135.25, 106.70), ("가", 141.74, 106.70), ("한", 154.22, 106.70), ("W", 176.81, 106.70), ("W", 202.20, 106.70), ("한", 227.09, 106.70), ("가", 249.53, 106.70), ("é", 262.01, 106.70), ("é", 268.96, 106.70), ("가", 275.47, 106.70), ("가", 287.95, 106.70), ("Ω", 300.43, 106.70), ("Ω", 310.26, 106.70), ("가", 319.75, 106.70), ("가", 332.23, 106.70), ("Ж", 344.71, 106.70), ("Ж", 356.10, 106.70), ("가", 367.03, 106.70), ("가", 379.54, 106.70), ("A", 392.14, 106.70), ("가", 401.26, 106.70), ("가", 72.02, 123.98), ("1", 84.50, 123.98), ("1", 92.04, 123.98), ("가", 99.14, 123.98), ("가", 111.62, 123.98), ("1", 124.10, 123.98), ("1", 136.56, 123.98), ("가", 148.70, 123.98), ("가", 161.21, 123.98), ("1", 173.57, 123.98), ("가", 180.65, 123.98), ("1", 193.13, 123.98), ("가", 200.21, 123.98), ("1", 212.69, 123.98), ("가", 220.25, 123.98), ("A", 232.73, 123.98), ("1", 247.35, 123.98), ("가", 261.53, 123.98), ("가", 72.02, 141.26), ("(", 81.98, 141.26), (")", 87.84, 141.26), ("가", 91.22, 141.26), ("가", 103.70, 141.26), (".", 113.66, 141.26), ("가", 118.70, 141.26), (",", 128.66, 141.26), ("가", 133.70, 141.26), ("!", 143.66, 141.26), ("가", 149.42, 141.26), ("%", 159.50, 141.26), ("%", 170.29, 141.26), ("가", 178.61, 141.26), ("가", 191.21, 141.26), ("$", 201.17, 141.26), ("$", 208.71, 141.26), ("가", 213.77, 141.26), ("가", 226.25, 141.26), ("-", 236.21, 141.26), ("-", 241.97, 141.26), ("가", 245.33, 141.26), ("가", 257.81, 141.26), ("/", 267.77, 141.26), ("/", 273.03, 141.26), ("가", 275.83, 141.26), ("가", 288.43, 141.26), ("&", 298.39, 141.26), ("가", 308.71, 141.26), ("@", 318.67, 141.26), ("가", 330.31, 141.26), ("#", 340.27, 141.26), ("가", 347.83, 141.26), (":", 357.79, 141.26), ("가", 363.07, 141.26), ("\"", 373.03, 141.26), ("\"", 379.73, 141.26), ("가", 383.98, 141.26), ("漢", 72.02, 158.54), ("A", 84.50, 158.54), ("A", 94.22, 158.54), ("漢", 103.34, 158.54), ("あ", 115.82, 158.54), ("A", 128.42, 158.54), ("A", 138.13, 158.54), ("あ", 147.38, 158.54), ("漢", 159.86, 158.54), ("1", 172.37, 158.54), ("가", 179.93, 158.54), ("가", 202.49, 158.54), ("Ａ", 212.45, 158.54), ("Ａ", 224.93, 158.54), ("가", 234.89, 158.54), ("ㄱ", 247.37, 158.54), ("A", 259.97, 158.54), ("A", 269.68, 158.54), ("ㄱ", 278.95, 158.54), ("A", 72.02, 174.14), ("l", 112.93, 174.14)]),
         ("amt/mal12", &[("가", 72.02, 109.34), ("A", 87.02, 109.34), ("A", 99.14, 109.34), ("가", 110.06, 109.34), ("가", 126.26, 109.34), ("a", 141.26, 109.34), ("a", 151.72, 109.34), ("가", 160.97, 109.34), ("한", 177.17, 109.34), ("W", 204.17, 109.34), ("W", 238.39, 109.34), ("한", 271.51, 109.34), ("가", 299.83, 109.34), ("é", 314.83, 109.34), ("é", 325.52, 109.34), ("가", 334.99, 109.34), ("가", 351.19, 109.34), ("Ω", 366.19, 109.34), ("Ω", 379.65, 109.34), ("가", 391.90, 109.34), ("가", 408.22, 109.34), ("Ж", 423.22, 109.34), ("Ж", 437.98, 109.34), ("가", 451.54, 109.34), ("가", 467.74, 109.34), ("A", 482.74, 109.34), ("가", 493.68, 109.34), ("가", 72.02, 130.10), ("1", 87.02, 130.10), ("1", 97.82, 130.10), ("가", 107.42, 130.10), ("가", 123.62, 130.10), ("1", 138.62, 130.10), ("1", 156.02, 130.10), ("가", 172.25, 130.10), ("가", 188.57, 130.10), ("1", 203.57, 130.10), ("가", 213.17, 130.10), ("1", 229.37, 130.10), ("가", 238.97, 130.10), ("1", 253.97, 130.10), ("가", 264.77, 130.10), ("A", 279.79, 130.10), ("1", 298.52, 130.10), ("가", 316.15, 130.10), ("가", 72.02, 150.86), ("(", 84.02, 150.86), (")", 91.85, 150.86), ("가", 95.42, 150.86), ("가", 111.62, 150.86), (".", 123.62, 150.86), ("가", 130.46, 150.86), (",", 142.46, 150.86), ("가", 149.30, 150.86), ("!", 161.33, 150.86), ("가", 169.01, 150.86), ("%", 181.01, 150.86), ("%", 195.42, 150.86), ("가", 205.49, 150.86), ("가", 221.69, 150.86), ("$", 233.69, 150.86), ("$", 244.49, 150.86), ("가", 251.09, 150.86), ("가", 267.29, 150.86), ("-", 279.31, 150.86), ("-", 288.43, 150.86), ("가", 293.35, 150.86), ("가", 309.67, 150.86), ("/", 321.67, 150.86), ("/", 330.68, 150.86), ("가", 335.47, 150.86), ("가", 351.67, 150.86), ("&", 363.67, 150.86), ("가", 377.71, 150.86), ("@", 389.74, 150.86), ("가", 405.70, 150.86), ("#", 417.70, 150.86), ("가", 429.10, 150.86), (":", 441.10, 150.86), ("가", 447.94, 150.86), ("\"", 459.94, 150.86), ("\"", 468.95, 150.86), ("가", 473.74, 150.86), ("漢", 72.02, 171.50), ("A", 87.02, 171.50), ("A", 99.14, 171.50), ("漢", 110.06, 171.50), ("あ", 126.26, 171.50), ("A", 141.26, 171.50), ("A", 153.38, 171.50), ("あ", 164.33, 171.50), ("漢", 180.53, 171.50), ("1", 195.53, 171.50), ("가", 206.33, 171.50), ("가", 234.53, 171.50), ("Ａ", 246.53, 171.50), ("Ａ", 262.73, 171.50), ("가", 274.73, 171.50), ("ㄱ", 291.07, 171.50), ("A", 306.07, 171.50), ("A", 318.19, 171.50), ("ㄱ", 329.11, 171.50), ("A", 72.02, 187.94), ("l", 112.93, 187.94)]),
@@ -6589,7 +6597,7 @@ fn word_16_spaces_east_asian_text_from_latin_letters_and_digits() {
 /// runs' formatting (bold, another font), at the size and in the font of the left character (20 pt on either side).
 #[test]
 fn word_16_spaces_east_asian_text_from_latin_text_across_runs() {
-    let cases: &[(&str, &[(&str, f64, f64)])] = &[
+    let cases: &[PositionCase<'_>] = &[
         ("runs/same", &[("가", 72.02, 109.34), ("A", 87.02, 109.34), ("A", 98.69, 109.34), ("가", 109.70, 109.34), ("가", 124.70, 109.34), ("1", 139.70, 109.34), ("1", 148.70, 109.34), ("가", 157.10, 109.34), ("한", 172.13, 109.34), ("W", 187.25, 109.34), ("W", 207.64, 109.34), ("한", 227.45, 109.34), ("A", 72.02, 125.78), ("l", 112.93, 125.78)]),
         ("runs/size_a20", &[("가", 72.02, 119.66), ("A", 97.10, 119.66), ("A", 108.74, 119.66), ("가", 127.22, 119.66), ("가", 142.22, 119.66), ("1", 167.33, 119.66), ("1", 176.21, 119.66), ("가", 190.13, 119.66), ("한", 205.13, 119.66), ("W", 230.21, 119.66), ("W", 250.49, 119.66), ("한", 283.51, 119.66), ("A", 72.02, 139.58), ("l", 112.93, 139.58)]),
         ("runs/size_b20", &[("가", 72.02, 119.66), ("A", 87.02, 119.66), ("A", 106.58, 119.66), ("가", 117.62, 119.66), ("가", 142.70, 119.66), ("1", 157.58, 119.66), ("1", 172.73, 119.66), ("가", 181.01, 119.66), ("한", 206.09, 119.66), ("W", 220.97, 119.66), ("W", 254.93, 119.66), ("한", 274.75, 119.66), ("A", 72.02, 139.58), ("l", 112.93, 139.58)]),
@@ -8687,7 +8695,7 @@ fn sc_case20(id: &str, _params: &serde_json::Value) -> Vec<u8> {
             let (grid, first) = name.split_once('/').unwrap();
             let cs: i32 = grid["cs".len()..].parse().unwrap();
             let n = (451.3 / (12.0 + f64::from(cs) / 4096.0)).floor() as usize;
-            let latin = vec!["abcdefghij klmnopqrst uvwxyz"; 9].join(" ");
+            let latin = ["abcdefghij klmnopqrst uvwxyz"; 9].join(" ");
             let ko: Vec<char> = SC_KO20.repeat(3).chars().collect();
             let ko = |k: usize| ko[..k].iter().collect::<String>();
             let mut paras: Vec<(String, String)> = Vec::new();
@@ -8706,7 +8714,7 @@ fn sc_case20(id: &str, _params: &serde_json::Value) -> Vec<u8> {
             doc(&test, &stc(cs))
         }
         "tail" | "ctx" => {
-            let latin = vec!["abcdefghij klmnopqrst uvwxyz"; 9].join(" ");
+            let latin = ["abcdefghij klmnopqrst uvwxyz"; 9].join(" ");
             let ko: String = SC_KO20.repeat(3).chars().take(37).collect();
             let para = |cs: i32, tail: &str| {
                 let n = (451.3 / (12.0 + f64::from(cs) / 4096.0)).floor() as usize;
@@ -8727,7 +8735,7 @@ fn sc_case20(id: &str, _params: &serde_json::Value) -> Vec<u8> {
             }
             let (grid, first) = name.split_once('/').unwrap();
             let cs: i32 = grid["cs".len()..].parse().unwrap();
-            let ws = vec!["WWWW"; 9].join(" ");
+            let ws = ["WWWW"; 9].join(" ");
             let mut tails: Vec<(String, &str)> = (1..61).filter(|&m| latin.as_bytes()[80 + m - 1] != b' ').map(|m| (format!("a{m}"), &latin[80..80 + m])).collect();
             tails.extend([4, 9, 14, 19, 24, 29, 34, 39].map(|m| (format!("w{m}"), &ws[..m])));
             // Five paragraphs to a case, named by its first.
@@ -9240,7 +9248,7 @@ fn sr_case24(id: &str, _params: &serde_json::Value) -> Vec<u8> {
         "big" => r("abc", 24) + &r(" ", 80) + &r("def", 24),
         "small" => r("abc", 40) + &r(" ", 24) + &r("def", 40),
         "two" => r("abc", 24) + &r(" ", 40) + &r("def", 24) + &r(" ", 56) + &r("ghi", 24),
-        "wrap" => r(&vec!["abcdefgh"; 9].join(" "), 24) + &r(" ", 40) + &r(&vec!["ijklmnop"; 4].join(" "), 24),
+        "wrap" => r(&["abcdefgh"; 9].join(" "), 24) + &r(" ", 40) + &r(&["ijklmnop"; 4].join(" "), 24),
         _ => String::new(),
     };
     let test = if id == "atleast" {
@@ -9336,7 +9344,8 @@ fn word_16_mixed_hangul_latin_lines_take_the_faces_on_each_line() {
     let ko_en = format!("{MIX_KO}{MIX_EN}");
     let ko_last = format!("{MIX_KO}{MIX_EN} 끝입니다.");
     let mid = format!("{MIX_EN_MID}{MIX_KO_MID}{MIX_EN_END}");
-    let cases: [(&str, Vec<(&str, u32)>, u32, &str, [(&str, f64); 5]); 8] = [
+    type FontCase<'a> = (&'a str, Vec<(&'a str, u32)>, u32, &'a str, [(&'a str, f64); 5]);
+    let cases: [FontCase<'_>; 8] = [
         ("m160_one", vec![(&ko_en, 11)], 384, "auto", [("B001", 83.16), ("한글과", 108.14), ("in", 134.66), ("their", 156.14), ("AFTER", 178.34)]),
         ("m160_two", vec![(MIX_KO, 11), (MIX_EN, 11)], 384, "auto", [("B001", 83.16), ("한글과", 108.14), ("in", 134.66), ("their", 156.14), ("AFTER", 178.34)]),
         ("single_one", vec![(&ko_en, 11)], 240, "auto", [("B001", 83.16), ("한글과", 108.02), ("in", 123.26), ("their", 136.70), ("AFTER", 150.86)]),
@@ -9635,12 +9644,15 @@ fn column_balance_differences(id: &str, scene: &RenderScene, expected: &[(&str, 
     out
 }
 
+type LinePositions = Vec<(&'static str, usize, f64, f64)>;
+type LayoutCase<T> = (&'static str, T, LinePositions);
+
 /// column_balance_cases.py (Word 16, docs/office/word-layout-model.md §4.17, record 356): the last page of a section with columns
 /// that a continuous section follows ends its columns at the smallest height that holds its lines, filled column after column,
 /// and the next section starts below the lowest column, after that column's space after. Word's x and baseline (pt).
 #[test]
 fn word_16_balances_the_columns_before_a_continuous_section_break() {
-    let cases: [(&str, Vec<u8>, Vec<(&str, usize, f64, f64)>); 7] = [
+    let cases: [LayoutCase<Vec<u8>>; 7] = [
         ("n5", column_balance_doc(5, 2, 0, false, false, "continuous", None), vec![("L01", 1, 72.02, 83.16), ("L03", 1, 72.02, 110.78), ("L04", 1, 315.67, 83.16), ("L05", 1, 315.67, 96.98), ("AFTER", 1, 72.02, 124.58)]),
         ("n5_c12", column_balance_doc(5, 2, 0, false, false, "continuous", Some("")), vec![("L04", 1, 315.67, 83.16), ("AFTER", 1, 72.02, 124.58)]),
         ("n5_nobal", column_balance_doc(5, 2, 0, false, false, "continuous", Some(r#"<w:noColumnBalance/><w:compatSetting w:name="compatibilityMode" w:uri="http://schemas.microsoft.com/office/word" w:val="15"/>"#)), vec![("L04", 1, 315.67, 83.16), ("AFTER", 1, 72.02, 124.58)]),
@@ -9779,7 +9791,7 @@ fn word_16_moves_a_widow_paragraph_on_while_it_splits_in_the_next_column() {
 /// Word's x and baseline (pt).
 #[test]
 fn word_16_balanced_columns_keep_widow_control_by_compatibility_mode() {
-    let cases: [(&str, Vec<(&str, usize, f64, f64)>); 10] = [
+    let cases: [(&str, LinePositions); 10] = [
         ("g1", vec![("L01", 1, 72.02, 83.18), ("AFTER", 1, 72.02, 172.58)]),
         ("g2", vec![("L01", 1, 72.02, 83.18), ("AFTER", 1, 72.02, 172.58)]),
         ("b2_15", vec![("L01", 1, 72.02, 83.18), ("P1", 1, 324.07, 83.18), ("P2", 1, 324.07, 96.98), ("AFTER", 1, 72.02, 110.78)]),
@@ -9831,7 +9843,8 @@ fn word_16_range_markers_between_blocks_take_no_room() {
     };
     let arial = |body: String| package(&body, "Arial", 11);
     let header = |marker: &str| package5(&p("Body"), Some(&format!(r#"<w:bookmarkStart w:id="0" w:name="_GoBack"/>{}"#, story(marker))), None, None);
-    let pairs: [(&str, Vec<u8>, Vec<u8>, &[&str]); 4] = [
+    type MarkerPair<'a> = (&'a str, Vec<u8>, Vec<u8>, &'a [&'a str]);
+    let pairs: [MarkerPair<'_>; 4] = [
         ("body", arial(story(BM)), arial(story("")), &["B"]),
         ("proof", arial(story(PROOF)), arial(story("")), &["B"]),
         ("header", header(r#"<w:bookmarkEnd w:id="0"/>"#), header(""), &["B", "Body"]),
@@ -9878,7 +9891,8 @@ fn word_16_body_level_section_before_the_last_block() {
     let y = format!(r#"<w:sectPr><w:pgSz w:w="8504" w:h="5669" w:orient="landscape"/>{mar}</w:sectPr>"#);
     let z = format!(r#"<w:sectPr><w:pgSz w:w="14173" w:h="5669" w:orient="landscape"/>{mar}</w:sectPr>"#);
     let p = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
-    let cases: [(&str, String, &[(f64, f64)]); 3] = [
+    type SectionCase<'a> = (&'a str, String, &'a [(f64, f64)]);
+    let cases: [SectionCase<'_>; 3] = [
         ("s_mid", format!("{}{x}{}{y}", p("A"), p("B")), &[(425.16, 283.44)]),
         ("s_mid_end", format!("{}{x}{}", p("A"), p("B")), &[(283.44, 425.16)]),
         ("s_two", format!("<w:p><w:pPr>{y}</w:pPr><w:r><w:t>A</w:t></w:r></w:p>{x}{z}{}", p("B")), &[(425.16, 283.44), (708.6, 283.44)]),
@@ -9903,7 +9917,8 @@ fn word_16_body_level_section_before_the_last_block() {
 fn word_16_breaks_outside_runs() {
     let p = |text: &str| format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>");
     let cell = |inner: String| format!(r#"<w:tbl><w:tblPr><w:tblW w:w="4000" w:type="dxa"/></w:tblPr><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc>{inner}</w:tc></w:tr></w:tbl>"#);
-    let cases: [(&str, String, &[(&str, u32, f64)]); 4] = [
+    type Case<'a> = (&'a str, String, &'a [(&'a str, u32, f64)]);
+    let cases: [Case<'_>; 4] = [
         ("br_page", format!(r#"{}<w:br w:type="page"/>{}"#, p("A"), p("B")), &[("A", 1, 82.32), ("B", 2, 82.32)]),
         ("br_text", format!("{}<w:br/>{}", p("A"), p("B")), &[("A", 1, 82.32), ("B", 1, 107.66)]),
         ("br_cell", format!("{}{}", cell(format!("<w:br/><w:br/>{}", p("A"))), p("B")), &[("A", 1, 107.66), ("B", 1, 120.26)]),
@@ -9957,7 +9972,8 @@ fn word_16_vmerge_rows_break_between_rows() {
     let twelve: Vec<String> = (1..=12).map(|k| format!("m{k}")).collect();
     let twelve: Vec<&str> = twelve.iter().map(String::as_str).collect();
     let center = r#"<w:vAlign w:val="center"/>"#;
-    let cases: [(&str, Vec<u8>, &[(&str, u32, f64)]); 7] = [
+    type Case<'a> = (&'a str, Vec<u8>, &'a [(&'a str, u32, f64)]);
+    let cases: [Case<'_>; 7] = [
         ("ctrl", table(0, 0, false, &[], ""), &[]),
         ("vm", table(1, 12, false, &["M"], ""), &[]),
         ("vm_cant", table(1, 12, true, &["M"], ""), &[]),
@@ -10147,7 +10163,7 @@ fn header_frame_doc(header: Option<&str>, footer: Option<&str>, table: Option<u3
 #[test]
 fn word_16_header_frame_leaves_the_flow_and_the_body_goes_beside_it() {
     let at = |x: &str| HF_FRAME.replace(r#"w:x="2881""#, &format!(r#"w:x="{x}""#));
-    let cases: [(&str, Vec<u8>, Vec<(&str, usize, f64, f64)>); 5] = [
+    let cases: [LayoutCase<Vec<u8>>; 5] = [
         ("c12", header_frame_doc(Some(HF_FRAME), None, None, None), vec![("HT", 1, 90.02, 49.08), ("FR alpha", 1, 162.02, 61.08), ("kappa lambda", 1, 162.02, 70.32), ("HP delta", 1, 90.02, 63.36), ("HE end of", 1, 90.02, 77.18), ("B01 beta gamma delta", 1, 369.43, 90.98), ("epsilon", 1, 369.43, 104.78), ("B02", 1, 369.43, 118.58), ("B03", 1, 90.02, 146.18)]),
         ("c14", header_frame_doc(Some(HF_FRAME), None, None, Some(14)), vec![("HE end of", 1, 90.02, 77.18), ("B01 beta gamma delta", 1, 369.43, 90.98), ("B03", 1, 90.02, 146.18)]),
         ("c12_x3600", header_frame_doc(Some(&at("3600")), None, None, None), vec![("FR alpha", 1, 198.05, 61.08), ("B01 beta", 1, 90.02, 90.98), ("gamma delta epsilon", 1, 405.46, 90.98), ("B05", 1, 90.02, 146.18)]),
@@ -10167,7 +10183,7 @@ fn word_16_header_frame_leaves_the_flow_and_the_body_goes_beside_it() {
 /// (pt); x is not compared: Word draws these cells' text 0.5 pt right of the product (`tbl12_noframe` too).
 #[test]
 fn word_16_table_starts_below_a_header_frame() {
-    let cases: [(&str, Vec<u8>, Vec<(&str, f64)>); 2] = [
+    let cases: [_; 2] = [
         ("tbl12_nob", header_frame_doc(Some(HF_FRAME), None, Some(0), None), vec![("HE end of", 77.18), ("T1A", 136.94), ("T1B", 136.94), ("T2A", 150.74), ("B01", 178.34)]),
         ("tbl15_nob", header_frame_doc(Some(HF_FRAME), None, Some(0), Some(15)), vec![("T1A", 136.94), ("T2A", 150.74)]),
     ];
@@ -10195,7 +10211,7 @@ fn word_16_text_frames_stand_where_their_anchor_puts_them() {
     let page = HF_FRAME.replace(r#"w:vAnchor="text""#, r#"w:vAnchor="page""#).replace(r#"w:y="30""#, r#"w:y="2160""#);
     let margin = HF_FRAME.replace(r#"w:vAnchor="text""#, r#"w:vAnchor="margin""#);
     let number = r#"w:wrap="around" w:vAnchor="text" w:hAnchor="margin" w:xAlign="center" w:y="1""#;
-    let cases: [(&str, Vec<u8>, Vec<(&str, usize, f64, f64)>); 4] = [
+    let cases: [LayoutCase<Vec<u8>>; 4] = [
         ("page", header_frame_doc(Some(&page), None, None, Some(15)), vec![("FR alpha", 1, 162.02, 115.46), ("HP delta", 1, 90.02, 63.36), ("HE end of", 1, 90.02, 77.18), ("B01 beta gamma delta", 1, 90.02, 90.98)]),
         ("margin", header_frame_doc(Some(&margin), None, None, Some(15)), vec![("FR alpha", 1, 162.02, 81.02), ("HP delta", 1, 90.02, 63.36)]),
         ("foot", header_frame_doc(None, Some(number), None, Some(15)), vec![("FN 7", 1, 306.43, 749.88), ("FE end", 1, 90.02, 753.6), ("B01", 1, 90.02, 83.3)]),
@@ -10294,7 +10310,7 @@ fn first_page_pictures(scene: &RenderScene) -> Vec<[f64; 4]> {
 #[test]
 fn word_16_header_and_footer_pictures_stand_where_word_draws_them() {
     let anchored = |h: (&str, &str), v: (&str, &str)| Some((hp_axis("H", h.0, h.1), hp_axis("V", v.0, v.1)));
-    let cases: Vec<(&str, bool, bool, Option<(String, String)>, [f64; 4])> = vec![
+    let cases = vec![
         ("inl", false, false, None, [146.69, 36.0, 218.69, 72.0]),
         ("inl_c", false, true, None, [270.0, 36.0, 342.0, 72.0]),
         ("ftr_inl", true, false, None, [145.35, 703.66, 217.35, 739.66]),
@@ -10330,7 +10346,7 @@ fn word_16_the_body_goes_over_and_around_header_pictures() {
         header_picture_doc(false, false, Some((&hp_axis("H", "margin", "0"), &hp_axis("V", v.0, v.1), behind, wrap)))
     };
     let square = r#"<wp:wrapSquare wrapText="bothSides"/>"#;
-    let cases: [(&str, Vec<u8>, Vec<(&str, usize, f64, f64)>); 6] = [
+    let cases: [LayoutCase<Vec<u8>>; 6] = [
         ("inl", header_picture_doc(false, false, None), vec![("HE end of", 1, 90.02, 85.82), ("B01 beta", 1, 90.02, 99.62)]),
         ("a_page", header_picture_doc(false, false, Some((&hp_axis("H", "page", "72"), &hp_axis("V", "page", "18"), 0, "<wp:wrapNone/>"))), vec![("HE end of", 1, 90.02, 61.08), ("B01 beta", 1, 90.02, 83.30)]),
         ("a_front", wrapped(("page", "80"), 0, "<wp:wrapNone/>"), vec![("B01 beta", 1, 90.02, 83.30), ("B03 delta", 1, 90.02, 110.90)]),
@@ -10430,7 +10446,7 @@ fn word_16_vml_pictures_stand_where_word_draws_them() {
     let center = "position:absolute;margin-left:0;margin-top:0;width:72pt;height:36pt;z-index:251659264;mso-position-horizontal:center;mso-position-horizontal-relative:page;mso-position-vertical:top;mso-position-vertical-relative:page";
     let watermark = "position:absolute;margin-left:0;margin-top:0;width:216pt;height:108pt;z-index:-251657216;mso-position-horizontal:center;mso-position-horizontal-relative:margin;mso-position-vertical:center;mso-position-vertical-relative:margin";
     let washout = r#" gain="19661f" blacklevel="22938f""#;
-    let cases: Vec<(&str, bool, String, [f64; 4], Vec<(&str, usize, f64, f64)>)> = vec![
+    let cases = vec![
         ("inl_body", true, vml_picture_run("width:72pt;height:36pt", "", ""), [152.05, 72.0, 224.05, 108.0], vec![("B01 before", 1, 90.02, 108.02), ("B02", 1, 90.02, 135.62)]),
         ("inl_hdr", false, vml_picture_run("width:72pt;height:36pt", "", ""), [172.1, 36.0, 244.1, 72.0], vec![("HE end of", 1, 90.02, 85.82), ("B01", 1, 90.02, 99.62)]),
         ("abs_page", false, vml_picture_run(&abs(72, 18, page), "", ""), [72.0, 18.0, 144.0, 54.0], vec![("HE end of", 1, 90.02, 61.08), ("B01", 1, 90.02, 83.30)]),
@@ -10458,7 +10474,7 @@ fn word_16_vml_pictures_stand_where_word_draws_them() {
 #[test]
 fn word_16_body_text_goes_around_and_over_vml_pictures() {
     let style = |z: i64| format!("position:absolute;margin-left:0;margin-top:100pt;width:72pt;height:36pt;z-index:{z};mso-position-horizontal-relative:margin;mso-position-vertical-relative:page");
-    let cases: [(&str, String, Vec<(&str, usize, f64, f64)>); 3] = [
+    let cases: [LayoutCase<String>; 3] = [
         ("abs_body_none", vml_picture_run(&style(251659264), "", ""), vec![("B02", 1, 90.02, 97.10), ("B03", 1, 90.02, 110.90), ("B05", 1, 90.02, 138.50)]),
         ("abs_body_square", vml_picture_run(&style(251659264), "", r#"<w10:wrap type="square"/>"#), vec![("B02", 1, 90.02, 97.10), ("B03", 1, 171.05, 110.90), ("B05", 1, 171.05, 138.50)]),
         ("abs_body_behind", vml_picture_run(&style(-251659264), "", ""), vec![("B03", 1, 90.02, 110.90)]),
@@ -10500,12 +10516,11 @@ fn word_16_body_text_goes_around_and_over_vml_pictures() {
 #[test]
 fn word_16_a_picture_alone_under_a_multiple_has_the_multiples_extra_below_it() {
     let vml = vml_picture_run("width:74.1pt;height:48.9pt", "", "");
-    let dml = format!(
-        r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="941070" cy="621030"/><wp:docPr id="1" name="Picture 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="image1.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="941070" cy="621030"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#
-    );
+    let dml = r#"<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="941070" cy="621030"/><wp:docPr id="1" name="Picture 1"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="0" name="image1.png"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="941070" cy="621030"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r>"#.to_string();
     // A floating picture in the same paragraph (`m_anchor_259`) leaves the line a picture alone.
     let anchored = vml_picture_run("position:absolute;margin-left:300pt;margin-top:600pt;width:72pt;height:36pt;z-index:251659264;mso-position-horizontal-relative:page;mso-position-vertical-relative:page", "", "") + &vml;
-    let cases: [(&str, &str, &str, u32, f64, Vec<(&str, usize, f64, f64)>); 9] = [
+    type PictureCase<'a> = (&'a str, &'a str, &'a str, u32, f64, LinePositions);
+    let cases: [PictureCase<'_>; 9] = [
         ("m_alone_240", "alone", &vml, 240, 93.5, vec![("B03", 1, 90.0, 160.82), ("B04", 1, 90.0, 182.18)]),
         ("m_alone_259", "alone", &vml, 259, 94.45, vec![("B03", 1, 90.0, 162.86), ("B04", 1, 90.0, 185.42)]),
         ("m_alone_360", "alone", &vml, 360, 100.2, vec![("B03", 1, 90.0, 174.26), ("B04", 1, 90.0, 202.34)]),
@@ -10589,7 +10604,7 @@ fn picture_block_run(width: f64, height: f64, effect: i64) -> String {
 fn word_16_a_picture_paragraph_is_laid_out_as_word_lays_out_the_paragraph() {
     let pic = picture_block_run(74.1, 48.9, 0);
     let b03 = |y: f64, b04: f64| vec![("B03", 1, 90.02, y), ("B04", 1, 90.02, b04)];
-    let cases: Vec<(&str, &str, String, usize, bool, bool, (usize, f64, f64), Vec<(&str, usize, f64, f64)>)> = vec![
+    let cases = vec![
         ("base", "", pic.clone(), 2, false, false, (1, 90.0, 94.49), b03(162.86, 185.42)),
         ("before12", r#"<w:spacing w:before="240"/>"#, pic.clone(), 2, false, false, (1, 90.0, 98.49), b03(166.94, 189.38)),
         ("single0", r#"<w:spacing w:after="0" w:line="240" w:lineRule="auto"/>"#, pic.clone(), 2, false, false, (1, 90.0, 94.49), b03(153.86, 176.30)),
@@ -10703,7 +10718,7 @@ fn word_16_a_cells_empty_last_paragraph_after_a_nested_table_takes_no_room() {
     let one_line = vec![("A2", 1, 152.06), ("B02", 1, 165.98)];
     let two_lines = vec![("A2", 1, 165.50), ("B02", 1, 179.42)];
     let doc = |body: String| ncell_doc(&body, None, 15, false);
-    let mut cases: Vec<(&str, Vec<u8>, Vec<(&str, usize, f64)>)> = vec![
+    let mut cases = vec![
         ("base", doc(base(vec![empty()])), at_base.clone()),
         ("c14", ncell_doc(&base(vec![empty()]), None, 14, false), at_base.clone()),
         ("c12", ncell_doc(&base(vec![empty()]), None, 12, false), at_base.clone()),
@@ -10801,7 +10816,7 @@ fn word_16_tracked_deletions_take_no_room_in_the_print_without_markup() {
     let moved_to = r#"<w:p><w:pPr><w:rPr><w:moveTo w:id="905" w:author="A" w:date="2016-11-23T06:48:00Z"/></w:rPr></w:pPr><w:moveToRangeStart w:id="1" w:author="A" w:date="2016-11-23T06:48:00Z" w:name="move1"/><w:moveTo w:id="906" w:author="A" w:date="2016-11-23T06:48:00Z"><w:r><w:t>M moved paragraph</w:t></w:r></w:moveTo><w:moveToRangeEnd w:id="1"/></w:p>"#;
     let moved_from = r#"<w:p><w:pPr><w:rPr><w:moveFrom w:id="907" w:author="A" w:date="2016-11-23T06:48:00Z"/></w:rPr></w:pPr><w:moveFromRangeStart w:id="2" w:author="A" w:date="2016-11-23T06:48:00Z" w:name="move1"/><w:moveFrom w:id="908" w:author="A" w:date="2016-11-23T06:48:00Z"><w:r><w:t>M moved paragraph</w:t></w:r></w:moveFrom><w:moveFromRangeEnd w:id="2"/></w:p>"#;
     let cell_join = ncell_table(&[3000, 3000], &[("", vec![format!("{}{}", mark_del("C1 first", ""), p("C1 second")), p("C2")])], false);
-    let cases: Vec<(&str, String, bool, Vec<(&str, f64, f64)>)> = vec![
+    let cases = vec![
         ("base", [p("B02"), p("B03"), p("B04")].concat(), false, vec![("B03", 72.0, 109.34), ("B04", 72.0, 122.78), ("B05", 72.0, 136.10)]),
         ("para_del", [p("B02"), gone("X deleted text"), p("B03"), p("B04")].concat(), false, vec![("B03", 72.0, 109.34), ("B04", 72.0, 122.78)]),
         ("mark_del", [p("B02"), mark_del("J1 first part", ""), p("J2 second part"), p("B04")].concat(), false, vec![("J1", 72.0, 109.34), ("B04", 72.0, 122.78)]),
@@ -10837,7 +10852,7 @@ fn word_16_tracked_deletions_take_no_room_in_the_print_without_markup() {
 
 /// inline_shape_cases.py's run with a `wps` shape of `w` x `h` pt in its line: its fill (`None`: `a:noFill`), its outline (width pt,
 /// colour), the paragraphs of its text box, its geometry, its `wp:effectExtent` top and bottom (pt) and its autofit element.
-fn inline_shape(w: f64, h: f64, fill: Option<&str>, line: Option<(f64, &str)>, text: &[&str], geom: &str, effect: (f64, f64), fit: &str) -> String {
+fn inline_shape((w, h): (f64, f64), fill: Option<&str>, line: Option<(f64, &str)>, text: &[&str], geom: &str, effect: (f64, f64), fit: &str) -> String {
     let emu = |pt: f64| (pt * 12700.0).round() as i64;
     let (cx, cy) = (emu(w), emu(h));
     let fill = fill.map_or("<a:noFill/>".to_string(), |rgb| format!(r#"<a:solidFill><a:srgbClr val="{rgb}"/></a:solidFill>"#));
@@ -10864,7 +10879,7 @@ fn word_16_a_shape_in_a_text_line_takes_its_extent_as_a_picture_does() {
     let p = |text: &str| ncell_para(text, "");
     let para = |runs: &str, ppr: &str| if ppr.is_empty() { format!("<w:p>{runs}</w:p>") } else { format!("<w:p><w:pPr>{ppr}</w:pPr>{runs}</w:p>") };
     let text = |t: &str| format!(r#"<w:r><w:t xml:space="preserve">{t}</w:t></w:r>"#);
-    let red = |w: f64, h: f64| inline_shape(w, h, Some("FF0000"), None, &[], "rect", (0.0, 0.0), "noAutofit");
+    let red = |w: f64, h: f64| inline_shape((w, h), Some("FF0000"), None, &[], "rect", (0.0, 0.0), "noAutofit");
     let four = ["Line one", "Line two", "Line three", "Line four"];
     let alternate = format!(
         r#"<w:r><mc:AlternateContent><mc:Choice Requires="wps">{}</mc:Choice><mc:Fallback><w:pict><v:rect style="width:200pt;height:100pt" fillcolor="red" stroked="f"/></w:pict></mc:Fallback></mc:AlternateContent></w:r>"#,
@@ -10875,15 +10890,15 @@ fn word_16_a_shape_in_a_text_line_takes_its_extent_as_a_picture_does() {
     type Case = (&'static str, String, Vec<(&'static str, f64, f64)>, Option<(&'static str, [f64; 4])>);
     let cases: Vec<Case> = vec![
         ("rect", para(&red(200.0, 100.0), ""), vec![("B03", 72.0, 195.86)], Some(("#FF0000", [72.0, 85.43, 272.0, 185.43]))),
-        ("rect_line", para(&inline_shape(200.0, 100.0, Some("FF0000"), Some((6.0, "000000")), &[], "rect", (0.0, 0.0), "noAutofit"), ""), vec![("B03", 72.0, 195.86)], Some(("#FF0000", [72.0, 85.43, 272.0, 185.43]))),
-        ("rect_effect", para(&inline_shape(200.0, 100.0, Some("FF0000"), None, &[], "rect", (6.0, 9.0), "noAutofit"), ""), vec![("B03", 72.0, 210.86)], Some(("#FF0000", [72.0, 91.43, 272.0, 191.43]))),
+        ("rect_line", para(&inline_shape((200.0, 100.0), Some("FF0000"), Some((6.0, "000000")), &[], "rect", (0.0, 0.0), "noAutofit"), ""), vec![("B03", 72.0, 195.86)], Some(("#FF0000", [72.0, 85.43, 272.0, 185.43]))),
+        ("rect_effect", para(&inline_shape((200.0, 100.0), Some("FF0000"), None, &[], "rect", (6.0, 9.0), "noAutofit"), ""), vec![("B03", 72.0, 210.86)], Some(("#FF0000", [72.0, 91.43, 272.0, 191.43]))),
         ("rect_text", para(&[text("AA "), red(200.0, 100.0), text(" BB")].concat(), ""), vec![("AA", 72.0, 185.42), ("B03", 72.0, 198.86)], Some(("#FF0000", [87.22, 85.43, 287.22, 185.43]))),
         ("rect_small", para(&[text("AA "), red(40.0, 6.0), text(" BB")].concat(), ""), vec![("AA", 72.0, 95.90), ("B03", 72.0, 109.34)], Some(("#FF0000", [87.22, 89.9, 127.22, 95.9]))),
-        ("textbox", para(&inline_shape(200.0, 100.0, Some("FFFF00"), None, &["Boxed one", "Boxed two"], "rect", (0.0, 0.0), "noAutofit"), ""), vec![("Boxed one", 79.2, 99.50), ("Boxed two", 79.2, 112.94), ("B03", 72.0, 195.86)], Some(("#FFFF00", [72.0, 85.43, 272.0, 185.43]))),
-        ("textbox_over", para(&inline_shape(200.0, 30.0, Some("FFFF00"), None, &four, "rect", (0.0, 0.0), "noAutofit"), ""), vec![("Line one", 79.2, 99.50), ("B03", 72.0, 125.90)], Some(("#FFFF00", [72.0, 85.43, 272.0, 115.43]))),
-        ("autofit", para(&inline_shape(200.0, 30.0, Some("FFFF00"), None, &four, "rect", (0.0, 0.0), "spAutoFit"), ""), vec![("Line four", 79.2, 139.82), ("B03", 72.0, 156.74)], Some(("#FFFF00", [72.0, 85.43, 272.0, 146.33]))),
-        ("nofill", para(&inline_shape(200.0, 100.0, None, None, &[], "rect", (0.0, 0.0), "noAutofit"), ""), vec![("B03", 72.0, 195.86)], None),
-        ("ellipse", para(&inline_shape(200.0, 100.0, Some("FF0000"), None, &[], "ellipse", (0.0, 0.0), "noAutofit"), ""), vec![("B03", 72.0, 195.86)], None),
+        ("textbox", para(&inline_shape((200.0, 100.0), Some("FFFF00"), None, &["Boxed one", "Boxed two"], "rect", (0.0, 0.0), "noAutofit"), ""), vec![("Boxed one", 79.2, 99.50), ("Boxed two", 79.2, 112.94), ("B03", 72.0, 195.86)], Some(("#FFFF00", [72.0, 85.43, 272.0, 185.43]))),
+        ("textbox_over", para(&inline_shape((200.0, 30.0), Some("FFFF00"), None, &four, "rect", (0.0, 0.0), "noAutofit"), ""), vec![("Line one", 79.2, 99.50), ("B03", 72.0, 125.90)], Some(("#FFFF00", [72.0, 85.43, 272.0, 115.43]))),
+        ("autofit", para(&inline_shape((200.0, 30.0), Some("FFFF00"), None, &four, "rect", (0.0, 0.0), "spAutoFit"), ""), vec![("Line four", 79.2, 139.82), ("B03", 72.0, 156.74)], Some(("#FFFF00", [72.0, 85.43, 272.0, 146.33]))),
+        ("nofill", para(&inline_shape((200.0, 100.0), None, None, &[], "rect", (0.0, 0.0), "noAutofit"), ""), vec![("B03", 72.0, 195.86)], None),
+        ("ellipse", para(&inline_shape((200.0, 100.0), Some("FF0000"), None, &[], "ellipse", (0.0, 0.0), "noAutofit"), ""), vec![("B03", 72.0, 195.86)], None),
         ("alternate", para(&alternate, ""), vec![("B03", 72.0, 195.86)], Some(("#FF0000", [72.0, 85.43, 272.0, 185.43]))),
         ("rect_exact", para(&red(200.0, 100.0), exact), vec![("B03", 72.0, 107.90)], Some(("#FF0000", [72.0, -4.97, 272.0, 95.03]))),
         ("rect_cell", cell, vec![("C2", 302.7, 96.38), ("B03", 72.0, 196.82)], Some(("#FF0000", [77.65, 85.93, 277.65, 185.93]))),
@@ -11382,7 +11397,7 @@ fn word_16_a_column_break_starts_the_next_column_or_page() {
     // (case, body, the last section's columns, whether it is continuous, Word's lines)
     type Case = (&'static str, String, String, bool, Vec<(&'static str, usize, f64, f64)>);
     let cases: Vec<Case> = vec![
-        ("alone", format!("{}{}{l}{}", b("B01"), p(&[col.clone()]), b("B03")), cols(2), false, vec![("B01", 1, 72.02, 82.46), ("a001", 1, 315.07, 95.9)]),
+        ("alone", format!("{}{}{l}{}", b("B01"), p(std::slice::from_ref(&col)), b("B03")), cols(2), false, vec![("B01", 1, 72.02, 82.46), ("a001", 1, 315.07, 95.9)]),
         ("start_text", format!("{}{}{}", b("B01"), p(&[col.clone(), t("B02 after")]), b("B03")), cols(2), false, vec![("B02 after", 1, 315.07, 82.46), ("B03", 1, 315.07, 95.9)]),
         ("mid", format!("{}{}{}", b("B01"), p(&[t("B02 before "), col.clone(), t("B02 after")]), b("B03")), cols(2), false, vec![("B02 before", 1, 72.02, 95.9), ("B02 after", 1, 315.07, 82.46)]),
         ("end", format!("{}{}{}", b("B01"), p(&[t("B02 before"), col.clone()]), b("B03")), cols(2), false, vec![("B02 before", 1, 72.02, 95.9), ("B03", 1, 315.07, 95.9)]),
@@ -11396,7 +11411,7 @@ fn word_16_a_column_break_starts_the_next_column_or_page() {
             true,
             vec![("B03", 1, 315.07, 109.34), ("S2 end", 1, 315.07, 122.78), ("B04", 1, 72.02, 189.86)],
         ),
-        ("col_before", format!("{}{}{}{}", b("B01"), p(&[col.clone()]), r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:t>B03</w:t></w:r></w:p>"#, b("B04")), cols(2), false, vec![("B03", 1, 315.07, 107.9)]),
+        ("col_before", format!("{}{}{}{}", b("B01"), p(std::slice::from_ref(&col)), r#"<w:p><w:pPr><w:spacing w:before="240"/></w:pPr><w:r><w:t>B03</w:t></w:r></w:p>"#, b("B04")), cols(2), false, vec![("B03", 1, 315.07, 107.9)]),
         ("widths", format!("{}{}{}", b("B01"), p(&[col.clone(), t("B02")]), b("B03")), r#"<w:cols w:num="2" w:equalWidth="0"><w:col w:w="2880" w:space="720"/><w:col w:w="5760" w:space="0"/></w:cols>"#.to_string(), false, vec![("B02", 1, 252.05, 82.46)]),
         ("table", format!("{}{table}{}", b("B01"), b("B03")), cols(2), false, vec![("B03", 1, 72.02, 109.34)]),
     ];
@@ -11508,7 +11523,7 @@ fn a_row_whose_space_after_does_not_fit_moves_whole_as_word_moves_it() {
         package.encode().unwrap()
     }
     // (case, h, n, after, lines, line, Word page, Word baseline)
-    let cases: [(&str, u32, u32, u32, u32, &str, u32, f64); 7] = [
+    let cases: [_; 7] = [
         ("a8_h80", 80, 30, 8, 1, "R26", 1, 708.24),
         ("a8_h80", 80, 30, 8, 1, "R27", 2, 83.18),
         ("a8_h82", 82, 30, 8, 1, "R25", 1, 688.42),
@@ -11677,7 +11692,7 @@ fn a_row_inside_a_vertical_merge_splits_by_its_lines_as_word_splits_it() {
         package.encode().unwrap()
     }
     // (case, document, line, Word page, Word baseline)
-    let cases: Vec<(&str, (u32, u32, bool, u32, bool), &str, u32, f64)> = vec![
+    let cases = vec![
         ("vm_h590", (590, 0, false, 0, false), "a1", 1, 688.06),
         ("vm_h590", (590, 0, false, 0, false), "a3", 1, 715.68),
         ("vm_h590", (590, 0, false, 0, false), "a4", 2, 83.66),
@@ -11743,7 +11758,7 @@ fn a_row_with_an_at_least_height_splits_or_moves_as_word_does() {
         package.encode().unwrap()
     }
     // (case, (n, least, merged, margin), line, Word page, Word baseline)
-    let cases: Vec<(&str, (u32, u32, bool, u32), &str, u32, f64)> = vec![
+    let cases = vec![
         ("n4_min30", (4, 30, false, 0), "a3", 1, 715.68),
         ("n4_min30", (4, 30, false, 0), "r3", 2, 114.14),
         ("n4_min40", (4, 40, false, 0), "r3", 2, 124.22),
@@ -11806,7 +11821,7 @@ fn a_merged_cell_divided_by_a_page_break_aligns_its_text_in_its_part_as_word_doe
         package.encode().unwrap()
     }
     // (case, (rows, paragraphs, alignment, K), line, Word page, Word baseline)
-    let cases: Vec<(&str, (u32, u32, &str, u32), &str, u32, f64)> = vec![
+    let cases = vec![
         ("c_k0", (6, 3, "center", 0), "c1", 1, 205.58),
         ("c_k4", (6, 3, "center", 4), "c1", 1, 677.26),
         ("c_r10_k4", (10, 3, "center", 4), "c3", 1, 704.88),

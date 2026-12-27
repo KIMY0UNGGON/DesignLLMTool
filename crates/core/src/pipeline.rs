@@ -2,7 +2,7 @@
 //! reservation -> engine prepare on a staging asset store -> structural + semantic digest checks
 //! -> durable blobs -> one IMMEDIATE transaction (re-check revision/job/receipt; revision,
 //! pointer, undo log, assets, receipt, event) -> COMMIT -> response.
-use crate::blobs::{fire, is_hash, FaultPoint, StagingAssets};
+use crate::blobs::{fire, is_hash, FaultPoint, StagedAsset, StagingAssets};
 use crate::errors::{err, integrity, invalid, is_recorded, sql, ErrExt};
 use crate::receipts::{change_key, key_for, reject_duplicate_set, RequestKey};
 use crate::routes::representation_key;
@@ -57,7 +57,7 @@ pub(crate) struct Candidate {
     pub intents: BTreeSet<Intent>,
     pub diagnostics: Vec<Diagnostic>,
     pub kind: CommitKind,
-    pub staged: Vec<(AssetRef, Arc<Vec<u8>>)>,
+    pub staged: Vec<StagedAsset>,
     pub candidate: Option<Artifact>,
     pub design_system_revision_guard: Option<(String, Revision)>,
     /// history.undo_change: the request id of the change taken back (in the event detail).
@@ -242,7 +242,7 @@ impl Workspace {
         }
         let engine = self.engine_by_id(&row.engine_id)?;
         let renderer = self.renderer.clone();
-        let base = self.load(&*engine, base_snapshot, rev)?;
+        let mut base = self.load(&*engine, base_snapshot, rev)?;
         let source_artifact = &base;
         if job_row.is_some() {
             check_job_read_dependencies(cs, &base, rev)?;
@@ -281,7 +281,7 @@ impl Workspace {
         let ctx = EngineContext { assets: staging, renderer: &*renderer };
         let mut prepared = engine.prepare_change(&base, &cs.operations, &ctx)?;
         if let Some(reference) = prepared.artifact.design_system.clone() {
-            self.verify_shared_snapshot(row, &*engine, &base)?;
+            self.verify_shared_snapshot(row, &*engine, &mut base)?;
             let shared_tokens = self.design_system_tokens(&reference)?;
             let synced = engine.sync_design_system_in_context(&prepared.artifact, &shared_tokens, Some(&reference), design_policy::DirectFormattingPolicy::Keep, &ctx)?;
             prepared.artifact = synced.artifact;
@@ -293,12 +293,12 @@ impl Workspace {
         if let Some(job) = &job_row {
             self.check_job_scope_affected(job, &base, &prepared.artifact, &created_ids, &prepared.changed_ids)?;
         }
-        let candidate = prepared.artifact;
+        let mut candidate = prepared.artifact;
         if candidate.id != base.id || candidate.kind != base.kind || candidate.revision != base.revision || candidate.engine_id != base.engine_id {
             return Err(err(ErrorCode::Internal, format!("engine {} changed artifact identity (id/kind/revision/engine_id) in prepare_change", engine.id())));
         }
         if candidate.schema_version != SCHEMA_VERSION { return Err(err(ErrorCode::SchemaUnsupported, "candidate schema_version differs from the contract")); }
-        let passed = self.commit_gate(&*engine, &cs.artifact_id, &base, base_snapshot, &candidate, prepared.diagnostics, &prepared.changed_ids, &cs.allowed_intents, staging, GateSpec {
+        let passed = self.commit_gate(&*engine, &cs.artifact_id, &base, base_snapshot, &mut candidate, prepared.diagnostics, &prepared.changed_ids, &cs.allowed_intents, staging, GateSpec {
             subject: "the change",
             no_effect: "operations did not change the artifact",
             writer: Some((cs.actor.as_str(), pass)),

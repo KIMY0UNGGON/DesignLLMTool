@@ -195,7 +195,7 @@ fn plan(doc: &CanvasDocument, page: &Page, group: &Node) -> Result<Vec<Node>, Pr
             overrides.entry((*source_id).to_string()).or_default().text = Some(cell(*index, &group.id)?.to_string());
         }
         for (source_id, index, condition) in &conditions {
-            if !passes(condition, cell(*index, *source_id)?) {
+            if !passes(condition, cell(*index, source_id)?) {
                 overrides.entry((*source_id).to_string()).or_default().hidden = Some(true);
             }
         }

@@ -1,5 +1,5 @@
 //! The shapes of Insert > Shapes beyond the rectangle, ellipse, line and arrow (`shape.rs` `PRESETS`): what is written, that it reads back, and
-//! that the layout draws it. The expected markup is Word 16's (`word-oracle/preset_shape_cases.py`: each shape 144 x 72 pt).
+//! that the layout draws it. The expected markup is Word 16's (`office preset_shape_cases`: each shape 144 x 72 pt).
 //! `DLT_SHAPE_OUT=DIR` writes the file for the check in Word.
 
 use designllm_contracts::{Artifact, EngineAdapter, EngineContext, Operation, PathCommand, Primitive, RenderPage, ShapeKind};

@@ -583,10 +583,10 @@ pub(crate) fn compute_keeping_order(source: &Source, spec: &WorkbookPivotSpec, p
                 }
                 WorkbookPivotLayout::Outline => cells[depth] = Cell::label(&entry.path[depth]),
                 WorkbookPivotLayout::Tabular => {
-                    for level in 0..=depth {
+                    for (level, cell) in cells[..=depth].iter_mut().enumerate() {
                         let prefix = entry.path[..=level].to_vec();
                         if !seen_rows.contains(&prefix) {
-                            cells[level] = Cell::label(&entry.path[level]);
+                            *cell = Cell::label(&entry.path[level]);
                             seen_rows.push(prefix);
                         }
                     }

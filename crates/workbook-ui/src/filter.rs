@@ -546,7 +546,7 @@ pub fn draw_funnels(ui: &mut Ui, p: &theme::Palette, ws: &Worksheet, grid: &mut 
         grid.filter_menu = None;
         return None;
     };
-    let Some(((top, left), (bottom, right))) = bounds_of(&filter.range) else { return None };
+    let ((top, left), (bottom, right)) = bounds_of(&filter.range)?;
     let mut command = None;
     if let Some(mut menu) = grid.filter_menu.take().filter(|menu| menu.sheet == grid.sheet) {
         let key = (grid.revision, menu.sheet, menu.column, (top + 1, bottom));

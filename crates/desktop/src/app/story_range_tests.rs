@@ -406,7 +406,7 @@ fn story_range_typing_or_deleting_over_select_all_leaves_one_paragraph() {
     press(&mut window, &mut host, vec![key(Key::Delete, Modifiers::NONE)]);
     let document = flow(&mut host, &id);
     let ids = super::story::body_paragraph_ids(&document);
-    assert_eq!(ids, [last.clone()], "one paragraph left");
+    assert_eq!(ids.as_slice(), std::slice::from_ref(&last), "one paragraph left");
     let p = designllm_flow::tree::find_paragraph(&document, &last).expect("the paragraph");
     assert_eq!((crate::app::doc_tree::paragraph_text(p).as_str(), p.format.align.as_str()), ("", "left"), "no direct alignment");
 }

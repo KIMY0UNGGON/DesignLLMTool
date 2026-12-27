@@ -7,6 +7,8 @@ use serde_json::Value;
 use super::{DesktopApp, PendingAction};
 use crate::theme;
 
+type SectionSnapshot = (String, u64, Vec<(String, bool)>, Vec<CanvasPageSection>);
+
 pub(super) fn section_started_at<'a>(sections: &'a [CanvasPageSection], page_id: &str) -> Option<&'a CanvasPageSection> {
     sections.iter().find(|section| section.start_page_id.as_str() == page_id)
 }
@@ -153,7 +155,7 @@ impl DesktopApp {
             crate::widgets::DialogPlace::Screen,
             |ui| {
                 if let Some(message) = message.as_deref() {
-                    ui.label(crate::i18n::tr(&message));
+                    ui.label(crate::i18n::tr(message));
                 } else if self.run_context.is_some() {
                     ui.label(crate::i18n::tr("앱 요청이 끝난 뒤 편집할 수 있습니다. 초안은 보존됩니다."));
                 } else {
@@ -214,7 +216,7 @@ impl DesktopApp {
         let palette = theme::palette(ctx);
         let title = if pending { "섹션 저장 중" } else if mutation.outcome_uncertain { "섹션 결과 확인 필요" } else { "섹션 변경 보존됨" };
         crate::widgets::dialog(ctx, &palette, Id::new("page-section-conflict"), title, crate::widgets::DialogPlace::BoardTop(board_rect), |ui| {
-                ui.label(crate::i18n::tr(&message.as_deref().unwrap_or("최신 섹션 상태를 확인할 수 없습니다. 초안을 보존했습니다.")));
+                ui.label(crate::i18n::tr(message.as_deref().unwrap_or("최신 섹션 상태를 확인할 수 없습니다. 초안을 보존했습니다.")));
                 if let Some(section) = draft.as_ref() {
                     ui.label(crate::i18n::tr(&format!("섹션: {name} · 시작 페이지 {page}", name = section.name, page = page_index + 1)));
                     let pressed = dialog_buttons(ui, &palette, &[
@@ -244,7 +246,7 @@ impl DesktopApp {
         if discard { self.discard_page_section_mutation(&token); }
     }
 
-    fn canvas_section_snapshot(&self) -> Option<(String, u64, Vec<(String, bool)>, Vec<CanvasPageSection>)> {
+    fn canvas_section_snapshot(&self) -> Option<SectionSnapshot> {
         let active = self.active.as_ref().filter(|active| active.kind == ArtifactKind::Canvas)?;
         let artifact = self.artifact.as_ref().filter(|artifact| artifact.id == active.id && artifact.kind == ArtifactKind::Canvas)?;
         let designllm_contracts::ArtifactBody::Canvas(document) = &artifact.body else { return None };

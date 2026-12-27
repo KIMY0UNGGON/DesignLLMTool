@@ -385,7 +385,7 @@ impl DesktopApp {
         // The commands this window can run now. A control shows its command's state, so a greyed control has a reason.
         let live: Vec<&'static str> =
             DOCX_HOME_COMMANDS.iter().copied().filter(|id| ready && self.command_enabled_for_current_kind(id)).collect();
-        let on = |id: &str| live.iter().any(|live_id| *live_id == id);
+        let on = |id: &str| live.contains(&id);
         let selection = self.context.as_ref().and_then(|c| c.selection.text_range.clone());
         // 모두 선택 (record 384): the controls show the first selected paragraph and act on every one; the commands that act
         // on one paragraph's characters only are off.

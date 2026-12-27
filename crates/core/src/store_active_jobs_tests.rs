@@ -66,12 +66,29 @@ fn seed(conn: &mut Connection, finished: usize, active: &[(&str, &str, Option<&s
     tx.commit().expect("commit");
 }
 
-/// The `workspace.list` assembly before `active_jobs_by_artifact`, kept as the reference.
+/// Pre-index host path, kept as a reference for both the job list and the supervisor.
+fn old_jobs(conn: &Connection) -> Vec<Job> {
+    let mut st = conn.prepare("SELECT job_id, status FROM jobs ORDER BY rowid").unwrap();
+    let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, status) = row.unwrap();
+        if !ACTIVE.contains(&status.as_str()) { continue; }
+        let mut detail = conn.prepare("SELECT job_id, artifact_id, base_revision, allowed_intents, status, current_attempt, \
+            attempt_count, request_json, error_json, NULL FROM jobs WHERE job_id = ?1").unwrap();
+        let mut found = detail.query([&id]).unwrap();
+        let mut job = read_job(found.next().unwrap().unwrap()).unwrap().job();
+        job.client_name = conn.query_row("SELECT client_name FROM job_clients WHERE job_id = ?1 AND attempt_id = ?2",
+            params![id, job.attempt_id], |r| r.get(0)).optional().unwrap();
+        out.push(job);
+    }
+    out
+}
+
 fn old_path(conn: &Connection, scope: Option<&str>) -> BTreeMap<String, Vec<ActiveJob>> {
     let mut active: BTreeMap<String, Vec<ActiveJob>> = BTreeMap::new();
-    for id in job_ids_with_status(conn, &ACTIVE).expect("ids") {
-        let job = job_row(conn, &id).expect("row");
-        active.entry(job.artifact_id.clone()).or_default().push(ActiveJob { job_id: job.job_id, runtime: job.request.runtime, client_name: job.client_name, state: job.status });
+    for job in old_jobs(conn) {
+        active.entry(job.artifact_id).or_default().push(ActiveJob { job_id: job.id, runtime: job.runtime, client_name: job.client_name, state: job.status });
     }
     // The list shows only the scoped artifact's entry.
     if let Some(artifact) = scope { active.retain(|id, _| id == artifact); }
@@ -96,6 +113,29 @@ fn assert_same(conn: &mut Connection, scope: Option<&str>, active_jobs: usize) {
     assert_eq!(new, old, "scope {scope:?}");
     assert_eq!(old_statements, 1 + 2 * active_jobs);
     assert_eq!(new_statements, 1);
+}
+
+#[test]
+fn host_sweep_reads_only_active_jobs_in_one_statement() {
+    let (_root, mut conn) = workspace("host-sweep");
+    seed(&mut conn, 10_000, &[("a2", "validating", Some("client")), ("a1", "running", None), ("a3", "queued", Some("other"))]);
+    let (jobs, count) = statements(&mut conn, |conn| active_jobs(conn).unwrap());
+    assert_eq!(to_json(&jobs).unwrap(), to_json(&old_jobs(&conn)).unwrap());
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[0].status, JobStatus::Validating);
+    assert_eq!(jobs[0].client_name.as_deref(), Some("client"));
+    assert_eq!(jobs[1].status, JobStatus::Running);
+    assert_eq!(jobs[1].client_name, None);
+    assert_eq!(jobs[2].status, JobStatus::Queued);
+    for job in jobs {
+        assert_eq!(to_json(&job).unwrap(), to_json(&job_row(&conn, &job.id).unwrap().job()).unwrap());
+    }
+    assert_eq!(count, 1);
+    let steps = plan(&conn, &format!("{JOB_WITH_CLIENT} {ACTIVE_JOB_FILTER}"), None);
+    assert!(steps.iter().any(|step| step.contains("COVERING INDEX jobs_by_status")), "{steps:?}");
+    assert!(!steps.iter().any(|step| step.contains("TEMP B-TREE FOR ORDER BY")), "{steps:?}");
+    conn.execute("UPDATE jobs SET request_json = 'invalid' WHERE status = 'running'", []).unwrap();
+    assert_eq!(active_jobs(&conn).unwrap_err().code, ErrorCode::IntegrityError);
 }
 
 #[test]
@@ -171,6 +211,9 @@ fn measure() {
         let old = median_micros(51, || { old_path(conn, None); });
         let new = median_micros(51, || { active_jobs_by_artifact(conn, None).expect("new"); });
         let scoped = median_micros(51, || { active_jobs_by_artifact(conn, Some("a2")).expect("new"); });
+        let old_host = median_micros(51, || { old_jobs(conn); });
+        let host = median_micros(51, || { active_jobs(conn).expect("host"); });
+        eprintln!("[{label}] median of 51: old host {old_host} us, host {host} us");
         eprintln!("[{label}] median of 51: old {old} us, new {new} us, new scoped {scoped} us");
     };
     report(&conn, "no status index");

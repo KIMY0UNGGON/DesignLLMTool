@@ -217,7 +217,7 @@ pub(crate) fn merge_paragraphs(work: &mut State, paragraph_id: &str, next_id: &s
     };
     // The first paragraph carries a section break and the second begins the next section: Word deletes the break and the two
     // sections become one with the second's page setup (measured, paragraph_range_objects.py sections_across, 396).
-    if !(work.track_revisions && !own_mark) {
+    if !work.track_revisions || own_mark {
         if let Some(index) = section_break_before(&work.document, paragraph_id, next_id) {
             crate::ops::merge_section_into_next(work, index, changed);
         }
@@ -228,7 +228,7 @@ pub(crate) fn merge_paragraphs(work: &mut State, paragraph_id: &str, next_id: &s
             return Err(DltError::invalid(format!("merge_paragraphs: {next_id} is not the paragraph right after {paragraph_id} in the same body or cell")));
         }
         let FlowBlock::Paragraph(first) = &container[index] else { unreachable!("slot finds paragraphs") };
-        LogicalParagraph::new(first).len() == 0
+        LogicalParagraph::new(first).is_empty()
     };
     if work.track_revisions && !own_mark {
         return tracked_join(work, paragraph_id, first_empty, changed);

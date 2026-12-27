@@ -46,7 +46,7 @@ pub enum DecodeError {
 /// Decodes strict padded base64. Bits left over in the last quartet are ignored, as RFC 4648 section 3.5 allows.
 pub fn decode(text: &str) -> Result<Vec<u8>, DecodeError> {
     let bytes = text.as_bytes();
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(DecodeError::Length);
     }
     let quads = bytes.len() / 4;

@@ -1,7 +1,7 @@
 //! Home > Borders and Home > Shading on table cells (`Operation::SetBordersShading` whose `paragraph_ids` are cells), and the
 //! lines the layout draws for cells with borders of their own.
 //!
-//! Word 16 (Korean, measured 2026-12-25 with `word-oracle/cell_format_cases.py` and `merged_cell_and_break_cases.py`):
+//! Word 16 (Korean, measured 2026-12-25 with `office cell_format_cases` and `office merged_cell_and_break_cases`):
 //! - Shading writes `<w:shd w:val="clear" w:color="auto" w:fill="RRGGBB"/>` in the `w:tcPr` of each cell, and of each `w:tc` a cell
 //!   merged over rows goes on in; no fill writes `w:fill="auto"`.
 //! - A border goes on the sides of the selection that no selected cell faces: the cell takes the side in `w:tcBorders`, and the

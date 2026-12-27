@@ -33,6 +33,7 @@ use designllm_contracts::{
 };
 use designllm_package::opc;
 use designllm_package::Package;
+use serde::Deserialize;
 
 pub use create::{blank_deck, encode_scene, SCENE_PRESETS};
 pub use layout_plan::{layout_placeholders, orphan_bounds, plan as plan_layout_change, LayoutPlan, LayoutPlaceholder, Slot, SourcePlaceholder, ORPHAN_IDX};
@@ -209,7 +210,7 @@ pub fn allocate_page(base: &Package, mappings: &Mappings, with_notes: bool) -> D
     let mut used_ids = existing_sld_ids(base)?;
     let mut used_parts: BTreeSet<String> = base.names().into_iter().map(|n| n.to_ascii_lowercase()).collect();
     for value in mappings.values() {
-        if let Ok(page) = serde_json::from_value::<PageMap>(value.clone()) {
+        if let Ok(page) = PageMap::deserialize(value) {
             used_ids.insert(page.sld_id);
             used_parts.insert(page.part.to_ascii_lowercase());
             if let Some(notes) = page.notes_part {
@@ -431,7 +432,7 @@ mod tests {
         let saved = guard::open_package(&first.encode().unwrap()).unwrap();
         let read = read_first_paragraph(&saved);
         assert_eq!((read.left_indent, read.indent, read.right_indent), (457_200, -342_900, 91_440), "first save");
-        assert_eq!(read.list.as_ref().map(|list| list.kind.clone()), Some(TextListKind::Bullet), "first save");
+        assert_eq!(read.list.as_ref().map(|list| list.kind), Some(TextListKind::Bullet), "first save");
 
         let put = |_: &[u8], _: &str| -> crate::DltResult<designllm_contracts::AssetRef> { Err(crate::DltError::unsupported("no assets")) };
         let opened = open_deck(&saved, &put).unwrap();

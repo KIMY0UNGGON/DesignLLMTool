@@ -1,6 +1,2 @@
 # Known differences to Excel and invariant breaks of excel_functions.rs (exact set; see docs/office/excel-functions-axes.md).
 # A new line here needs a bug record; a line that no longer occurs must be removed so the fix cannot regress.
-excel 1900 RATE RATE(10,-100,1000)
-excel 1900 RATE RATE(10,100,-1000)
-excel 1900 RATE RATE(10,A382,-1000)
-excel 1900 RATE RATE(10,A51,-1000)

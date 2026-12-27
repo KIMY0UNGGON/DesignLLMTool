@@ -3564,7 +3564,7 @@ fn queued_text_list_run_completes_only_after_the_host_change_reply() {
     assert!(finished["error"].is_null());
     let artifact = host.artifact(&canvas);
     let node = super::doc_tree::find_node(&artifact, "a").expect("the text node remains");
-    assert_eq!(serde_json::to_value(&node.ext.list).unwrap(), json!("bullet"));
+    assert_eq!(serde_json::to_value(node.ext.list).unwrap(), json!("bullet"));
 }
 
 #[test]
@@ -5844,7 +5844,7 @@ fn ungroup_keeps_each_childs_style_layout_text_and_page_position() {
     let nodes = &document.pages[0].nodes;
     assert!(nodes.iter().all(|node| node.id != "wrap"), "only the wrapper is removed");
     let styled = nodes.iter().find(|node| node.id == "styled").expect("the styled child is back on the page");
-    assert_eq!(serde_json::to_value(&styled.kind).expect("kind"), json!("rectangle"));
+    assert_eq!(serde_json::to_value(styled.kind).expect("kind"), json!("rectangle"));
     assert_eq!(styled.style.fill, "#123456", "the child keeps its own fill");
     assert_eq!(styled.layout.as_ref().expect("the child keeps its layout").mode, "grid");
     assert_eq!(serde_json::to_value(&styled.layout).expect("layout")["grid_columns"], json!(2));
@@ -5970,7 +5970,7 @@ fn begin_test_drag_at_scale(recorder: &mut Recorder, host: &mut Host, node_id: &
         page_rect.top() + center_y as f32 * page_rect.height(),
     );
     assert!(page_rect.contains(start), "the test begins inside the source page");
-    recorder.app.start_drag_at_scale(node_id.to_owned(), page_index, node_bounds, page_size, page_rect, start, pixels_per_point);
+    recorder.app.start_drag_at_scale(node_id.to_owned(), page_index, node_bounds, (page_size, page_rect), start, pixels_per_point);
     recorder.settle(host);
     assert!(recorder.app.drag.as_ref().is_some_and(|drag| drag.reservation_id.is_some()), "the Host grants the drag reservation");
     start
@@ -6141,8 +6141,8 @@ fn job_bound_canvas_move_node_can_cross_pages_with_geometry() {
         _ => panic!("Canvas"),
     };
     let target_bounds = designllm_contracts::Rect {
-        x: target_size.width as i64 / 2 - source_bounds.width / 2,
-        y: target_size.height as i64 / 2 - source_bounds.height / 2,
+        x: target_size.width / 2 - source_bounds.width / 2,
+        y: target_size.height / 2 - source_bounds.height / 2,
         ..source_bounds
     };
     let job: designllm_contracts::Job = serde_json::from_value(

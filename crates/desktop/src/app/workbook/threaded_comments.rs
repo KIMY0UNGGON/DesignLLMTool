@@ -81,7 +81,7 @@ impl DesktopApp {
         if let Some(change) = action {
             if !self.active.as_ref().is_some_and(|a| a.id == dialog.artifact && a.revision == dialog.revision) {
                 dialog.error = Some("문서가 변경되었습니다. 댓글을 다시 열어 주세요.".into());
-            } else if !self.workbook_grids.get(&dialog.artifact).is_some_and(|grid| grid.sheet == dialog.sheet) {
+            } else if self.workbook_grids.get(&dialog.artifact).is_none_or(|grid| grid.sheet != dialog.sheet) {
                 dialog.error = Some("시트가 변경되었습니다. 댓글을 다시 열어 주세요.".into());
             } else if matches!(&change, WorkbookThreadChange::Create { author, .. } | WorkbookThreadChange::Reply { author, .. } if author.trim().is_empty()) {
                 dialog.error = Some("작성자를 입력해 주세요.".into());

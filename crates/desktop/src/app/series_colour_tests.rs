@@ -178,10 +178,9 @@ fn the_english_data_table_shows_imported_column_names_as_written() {
     let frame = |window: &mut Window, events: Vec<egui::Event>| {
         let mut input = screen(1.0, 600.0, 900.0);
         input.events = events;
-        let output = ctx.run(input, |ctx| {
+        ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| window.app.draw_figure_details(ui, &doc));
-        });
-        output
+        })
     };
     frame(&mut window, Vec::new());
     let closed = frame(&mut window, Vec::new());

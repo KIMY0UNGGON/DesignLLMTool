@@ -121,6 +121,7 @@ impl DesktopApp {
             self.call("targets.list", json!({ "artifact_id": id }), PendingAction::Reservations);
         }
         self.artifact = None;
+        self.workbook_paint = Default::default();
         self.context = None;
         self.render = None;
         self.reset_board();

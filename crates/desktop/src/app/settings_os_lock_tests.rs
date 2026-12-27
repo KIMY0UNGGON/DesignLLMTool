@@ -101,7 +101,7 @@ fn exports_write_no_settings_and_a_restart_brings_back_the_default_dpi() {
     let target = root.join("figure.png").to_string_lossy().into_owned();
     window.step(&mut host, "file.export", json!({ "format": "png", "dpi": 150, "target_path": target })).expect("the export is asked for");
     window.settle(&mut host);
-    assert!(load(&settings_path(&root)).figure_outputs.get(&figure_id).is_none(), "an export writes no setting");
+    assert!(!load(&settings_path(&root)).figure_outputs.contains_key(&figure_id), "an export writes no setting");
     // No profile was chosen: a new window starts at 300 DPI.
     let (rpc, _, _) = RpcWorker::detached();
     let mut again = Window::open(&mut host, &figure_id);

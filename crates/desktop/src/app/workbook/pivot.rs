@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 impl DesktopApp {
     /// The active sheet, the active cell and the selection of the active grid.
-    fn pivot_grid_selection(&self) -> Result<(usize, (u32, u32), ((u32, u32), (u32, u32))), String> {
+    fn pivot_grid_selection(&self) -> Result<(usize, (u32, u32), Bounds), String> {
         let active = self.active.as_ref().filter(|a| a.kind.is_workbook()).ok_or("통합 문서가 아닙니다")?;
         let grid = self.workbook_grids.get(&active.id).ok_or("셀을 선택해 주세요")?;
         Ok((grid.sheet, (grid.row, grid.col), grid.selection_bounds()))
@@ -41,7 +41,7 @@ impl DesktopApp {
                 };
                 let table = sheets.get(sheet).and_then(|ws| pivot_table_at(&ws.pivot_tables, (row, col))).cloned().ok_or("피벗 테이블 안의 셀을 선택해 주세요")?;
                 let spec = table.spec.clone();
-                return self.open_pivot_dialog(PivotDialog::Fields { table, spec, error: None });
+                return self.open_pivot_dialog(PivotDialog::Fields { table: Box::new(table), spec, error: None });
             }
             _ => {}
         }

@@ -104,7 +104,8 @@ fn hex_color(hex: &str) -> egui::Color32 {
 /// Word's 페이지 테두리 widths in eighths of a point, as its dialog lists them (record 437).
 const BORDER_WIDTHS: [(u32, &str); 9] = [(2, "¼ pt"), (4, "½ pt"), (6, "¾ pt"), (8, "1 pt"), (12, "1½ pt"), (18, "2¼ pt"), (24, "3 pt"), (36, "4½ pt"), (48, "6 pt")];
 
-const WATERMARKS: [(&str, &[(&str, &str, bool)]); 3] = [
+type Watermark = (&'static str, &'static str, bool);
+const WATERMARKS: [(&str, &[Watermark]); 3] = [
     ("기밀", &[("대외비 1", "기밀", false), ("대외비 2", "기밀", true), ("복사 금지 1", "복사 금지", false), ("복사 금지 2", "복사 금지", true)]),
     ("부인", &[("초안 1", "초안", false), ("초안 2", "초안", true), ("예제 1", "예제", false), ("예제 2", "예제", true)]),
     ("긴급", &[("급함 1", "급함", false), ("급함 2", "급함", true), ("긴급 1", "긴급", false), ("긴급 2", "긴급", true)]),
@@ -1588,6 +1589,125 @@ fn margin_name(name: &'static str) -> &'static str {
         "보통" => word_label("보통", "Normal"),
         "중간" => word_label("중간", "Moderate"),
         _ => name,
+    }
+}
+
+/// Headers and notes live outside FlowDocument. Only use a current page, never a cached page of another revision.
+fn story_id(node: &str) -> Option<(String, bool)> {
+    if node.starts_with("hwp-note:") {
+        let (paragraph, _) = node.rsplit_once(".r")?;
+        return Some((paragraph.into(), false));
+    }
+    if let Some((paragraph, run)) = node.rsplit_once("#r") {
+        return Some((paragraph.into(), is_note(paragraph) && run == "0"));
+    }
+    let (part, run) = node.rsplit_once('#')?;
+    run.parse::<u32>().ok()?;
+    Some((format!("{part}#1"), is_note(part) && run == "2"))
+}
+
+fn story_lines(page: &designllm_contracts::RenderPage) -> Vec<(String, String, u32)> {
+    let mut lines: Vec<(String, String, u32)> = Vec::new();
+    let mut previous = std::collections::HashMap::new();
+    for primitive in &page.primitives {
+        let designllm_contracts::Primitive::Text { node_id, text, .. } = primitive else { continue };
+        if !is_note(node_id) && !node_id.contains("header") && !node_id.contains("footer") { continue; }
+        let Some((mut id, mark)) = story_id(node_id) else { continue };
+        if let Some(range) = page.source_map.iter().find(|r| r.node_id == *node_id).and_then(|r| r.logical_range.as_ref()) {
+            id.clone_from(&range.paragraph_id);
+        } else if let Some((part, run)) = node_id.rsplit_once('#').and_then(|(part, run)| Some((part, run.parse::<u32>().ok()?))) {
+            // DOCX numbers paragraphs and runs together. A gap begins another paragraph.
+            let last = previous.entry(part).or_insert(1_u32);
+            if run > last.saturating_add(1) { continue; }
+            *last = run;
+        }
+        if lines.last().is_none_or(|line| line.0 != id) {
+            // HWP gives the automatic number its own atom ID outside the note's text runs.
+            let start = u32::from(id.starts_with("hwp-note:") && id.ends_with(":0"));
+            lines.push((id, String::new(), start));
+        }
+        if let Some((_, shown, start)) = lines.last_mut() {
+            if mark { *start = 1; } else { shown.push_str(text); }
+        }
+    }
+    lines
+}
+
+fn is_note(id: &str) -> bool {
+    id.starts_with("footnote-f") || id.starts_with("endnote-e") || id.starts_with("hwpx-note:") || id.starts_with("hwp-note:")
+        || id.contains(":footNote") || id.contains(":endNote") || id.contains("/footNote") || id.contains("/endNote")
+}
+
+impl DesktopApp {
+    pub(super) fn edit_story(&self, ctx: &egui::Context, footer: bool, kind: StoryKind, page_number: bool) {
+        let part = if footer { "footer" } else { "header" };
+        let section = self.caret_block(&json!({})).ok().map_or(0, |(index, _, _)| index);
+        let target = self.artifact.as_ref().and_then(|a| match &a.body {
+            ArtifactBody::Flow(flow) => flow.sections.get(section),
+            _ => None,
+        });
+        let binary = self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Hwp);
+        let running = self.render.as_ref().filter(|r| self.shows_revision(&r.artifact_id, r.revision))
+            .and_then(|r| r.scene.metadata.get("sections")).and_then(|sections| sections.get(section))
+            .and_then(|s| s[part][if kind == StoryKind::Even { "even" } else { "default" }].as_str())
+            .filter(|_| kind != StoryKind::First);
+        let mut text = self.current_pages().into_iter()
+            .filter(|(index, page)| target.is_some_and(|s| page.page.id.rsplit_once("/page/").is_some_and(|(id, local)| {
+                id == s.id && match kind {
+                    StoryKind::First => local == "0",
+                    StoryKind::Default => running.is_some() || index % 2 == 0,
+                    StoryKind::Even => running.is_some() || index % 2 == 1,
+                }
+            })))
+            .find_map(|(_, page)| {
+                if binary {
+                    let setup = &target?.setup;
+                    let mut content = String::new();
+                    for primitive in &page.page.primitives {
+                        let designllm_contracts::Primitive::Text { node_id, text, bounds, .. } = primitive else { continue };
+                        let Some((path, _)) = node_id.rsplit_once(".r") else { continue };
+                        if running.is_none_or(|id| id == path) && path.starts_with('p') && path.split('.').count() == 4 && path.ends_with(".0")
+                            && if footer { bounds.y >= page.page.size.height - setup.margin_bottom } else { bounds.y < setup.margin_top } {
+                            content.push_str(text);
+                        }
+                    }
+                    return (!content.is_empty()).then_some(content);
+                }
+                story_lines(&page.page).into_iter().find(|(id, _, _)| id.contains(part) && running.is_none_or(|p| p == id)).map(|(_, text, _)| text)
+            }).unwrap_or_default();
+        if page_number && !text.contains("{PAGE}") {
+            if !text.is_empty() && !text.ends_with(char::is_whitespace) { text.push(' '); }
+            text.push_str("{PAGE}");
+        }
+        open_dialog(ctx, DocxDialog::HeaderFooter { footer, kind, text });
+    }
+
+    pub(in crate::app) fn edit_rendered_note(&mut self, ctx: &egui::Context, page_index: u32, node: &str, paragraph: Option<&str>) -> bool {
+        use unicode_segmentation::UnicodeSegmentation;
+        if !self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)) { return false; }
+        let Some(id) = paragraph.filter(|p| is_note(p)).map(str::to_owned).or_else(|| story_id(node).map(|pair| pair.0)) else { return false };
+        if !is_note(&id) { return false; }
+        let pages = self.current_pages();
+        let lines = |index| {
+            let (_, page) = pages.iter().find(|(i, _)| *i == index)?;
+            Some(story_lines(&page.page).into_iter().find(|line| line.0 == id))
+        };
+        let Some((_, text, mut start)) = lines(page_index).flatten() else { return false };
+        // A continued HWP paragraph uses the same run IDs on each page. Count the previous fragments first.
+        if id.starts_with("hwp-note:") {
+            for index in (0..page_index).rev() {
+                let Some(previous) = lines(index) else {
+                    self.request_story_page(index);
+                    self.set_error("페이지를 그리는 중입니다. 잠시 뒤 다시 누르세요".into());
+                    return true;
+                };
+                let Some((_, prefix, _)) = previous else { break };
+                start += prefix.graphemes(true).count() as u32;
+            }
+        }
+        let end = start + text.graphemes(true).count() as u32;
+        open_dialog(ctx, DocxDialog::NoteText { id, start, end, text });
+        true
     }
 }
 
@@ -3203,124 +3323,5 @@ pub(super) mod tests {
         run(&mut window, &mut host, &id, "doc.track_changes", json!({ "on": true }));
         assert!(!control(&mut window, &mut host, "페이지 테두리").enabled, "tracking changes, no page border");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// Headers and notes live outside FlowDocument. Only use a current page, never a cached page of another revision.
-fn story_id(node: &str) -> Option<(String, bool)> {
-    if node.starts_with("hwp-note:") {
-        let (paragraph, _) = node.rsplit_once(".r")?;
-        return Some((paragraph.into(), false));
-    }
-    if let Some((paragraph, run)) = node.rsplit_once("#r") {
-        return Some((paragraph.into(), is_note(paragraph) && run == "0"));
-    }
-    let (part, run) = node.rsplit_once('#')?;
-    run.parse::<u32>().ok()?;
-    Some((format!("{part}#1"), is_note(part) && run == "2"))
-}
-
-fn story_lines(page: &designllm_contracts::RenderPage) -> Vec<(String, String, u32)> {
-    let mut lines: Vec<(String, String, u32)> = Vec::new();
-    let mut previous = std::collections::HashMap::new();
-    for primitive in &page.primitives {
-        let designllm_contracts::Primitive::Text { node_id, text, .. } = primitive else { continue };
-        if !is_note(node_id) && !node_id.contains("header") && !node_id.contains("footer") { continue; }
-        let Some((mut id, mark)) = story_id(node_id) else { continue };
-        if let Some(range) = page.source_map.iter().find(|r| r.node_id == *node_id).and_then(|r| r.logical_range.as_ref()) {
-            id.clone_from(&range.paragraph_id);
-        } else if let Some((part, run)) = node_id.rsplit_once('#').and_then(|(part, run)| Some((part, run.parse::<u32>().ok()?))) {
-            // DOCX numbers paragraphs and runs together. A gap begins another paragraph.
-            let last = previous.entry(part).or_insert(1_u32);
-            if run > last.saturating_add(1) { continue; }
-            *last = run;
-        }
-        if lines.last().is_none_or(|line| line.0 != id) {
-            // HWP gives the automatic number its own atom ID outside the note's text runs.
-            let start = u32::from(id.starts_with("hwp-note:") && id.ends_with(":0"));
-            lines.push((id, String::new(), start));
-        }
-        if let Some((_, shown, start)) = lines.last_mut() {
-            if mark { *start = 1; } else { shown.push_str(text); }
-        }
-    }
-    lines
-}
-
-fn is_note(id: &str) -> bool {
-    id.starts_with("footnote-f") || id.starts_with("endnote-e") || id.starts_with("hwpx-note:") || id.starts_with("hwp-note:")
-        || id.contains(":footNote") || id.contains(":endNote") || id.contains("/footNote") || id.contains("/endNote")
-}
-
-impl DesktopApp {
-    pub(super) fn edit_story(&self, ctx: &egui::Context, footer: bool, kind: StoryKind, page_number: bool) {
-        let part = if footer { "footer" } else { "header" };
-        let section = self.caret_block(&json!({})).ok().map_or(0, |(index, _, _)| index);
-        let target = self.artifact.as_ref().and_then(|a| match &a.body {
-            ArtifactBody::Flow(flow) => flow.sections.get(section),
-            _ => None,
-        });
-        let binary = self.active.as_ref().is_some_and(|a| a.kind == ArtifactKind::Hwp);
-        let running = self.render.as_ref().filter(|r| self.shows_revision(&r.artifact_id, r.revision))
-            .and_then(|r| r.scene.metadata.get("sections")).and_then(|sections| sections.get(section))
-            .and_then(|s| s[part][if kind == StoryKind::Even { "even" } else { "default" }].as_str())
-            .filter(|_| kind != StoryKind::First);
-        let mut text = self.current_pages().into_iter()
-            .filter(|(index, page)| target.is_some_and(|s| page.page.id.rsplit_once("/page/").is_some_and(|(id, local)| {
-                id == s.id && match kind {
-                    StoryKind::First => local == "0",
-                    StoryKind::Default => running.is_some() || index % 2 == 0,
-                    StoryKind::Even => running.is_some() || index % 2 == 1,
-                }
-            })))
-            .find_map(|(_, page)| {
-                if binary {
-                    let setup = &target?.setup;
-                    let mut content = String::new();
-                    for primitive in &page.page.primitives {
-                        let designllm_contracts::Primitive::Text { node_id, text, bounds, .. } = primitive else { continue };
-                        let Some((path, _)) = node_id.rsplit_once(".r") else { continue };
-                        if running.is_none_or(|id| id == path) && path.starts_with('p') && path.split('.').count() == 4 && path.ends_with(".0")
-                            && if footer { bounds.y >= page.page.size.height - setup.margin_bottom } else { bounds.y < setup.margin_top } {
-                            content.push_str(text);
-                        }
-                    }
-                    return (!content.is_empty()).then_some(content);
-                }
-                story_lines(&page.page).into_iter().find(|(id, _, _)| id.contains(part) && running.is_none_or(|p| p == id)).map(|(_, text, _)| text)
-            }).unwrap_or_default();
-        if page_number && !text.contains("{PAGE}") {
-            if !text.is_empty() && !text.ends_with(char::is_whitespace) { text.push(' '); }
-            text.push_str("{PAGE}");
-        }
-        open_dialog(ctx, DocxDialog::HeaderFooter { footer, kind, text });
-    }
-
-    pub(in crate::app) fn edit_rendered_note(&mut self, ctx: &egui::Context, page_index: u32, node: &str, paragraph: Option<&str>) -> bool {
-        use unicode_segmentation::UnicodeSegmentation;
-        if !self.active.as_ref().is_some_and(|a| matches!(a.kind, ArtifactKind::Docx | ArtifactKind::Hwpx | ArtifactKind::Hwp)) { return false; }
-        let Some(id) = paragraph.filter(|p| is_note(p)).map(str::to_owned).or_else(|| story_id(node).map(|pair| pair.0)) else { return false };
-        if !is_note(&id) { return false; }
-        let pages = self.current_pages();
-        let lines = |index| {
-            let (_, page) = pages.iter().find(|(i, _)| *i == index)?;
-            Some(story_lines(&page.page).into_iter().find(|line| line.0 == id))
-        };
-        let Some((_, text, mut start)) = lines(page_index).flatten() else { return false };
-        // A continued HWP paragraph uses the same run IDs on each page. Count the previous fragments first.
-        if id.starts_with("hwp-note:") {
-            for index in (0..page_index).rev() {
-                let Some(previous) = lines(index) else {
-                    self.request_story_page(index);
-                    self.set_error("페이지를 그리는 중입니다. 잠시 뒤 다시 누르세요".into());
-                    return true;
-                };
-                let Some((_, prefix, _)) = previous else { break };
-                start += prefix.graphemes(true).count() as u32;
-            }
-        }
-        let end = start + text.graphemes(true).count() as u32;
-        open_dialog(ctx, DocxDialog::NoteText { id, start, end, text });
-        true
     }
 }

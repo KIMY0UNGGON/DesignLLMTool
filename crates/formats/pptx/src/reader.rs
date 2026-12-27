@@ -1125,7 +1125,7 @@ fn body_map_inherited(candidates: &[Option<XNode<'_, '_>>], notes: &mut Vec<Stri
         Some("b") => "b".into(),
         _ => "t".into(),
     };
-    map.wrap_square = bodies.iter().find_map(|b| b.attribute("wrap")).map_or(true, |wrap| wrap != "none");
+    map.wrap_square = bodies.iter().find_map(|b| b.attribute("wrap")) != Some("none");
     // An explicit mode also overrides any scale inherited from the layout or master.
     for &body in &bodies {
         if let Some(auto) = child(body, NS_A, "normAutofit") {
@@ -1921,7 +1921,7 @@ fn smartart_items(
 
 /// `a:xfrm/@rot` (60000ths of a degree) as `NodeExt.rotation_millidegrees`; `None` when there is no rotation.
 fn rotation_millidegrees(rot: i64) -> Option<i32> {
-    (rot != 0).then(|| (rot / 60) as i32)
+    (rot != 0).then_some((rot / 60) as i32)
 }
 
 fn offset_of(sc: &SlideCtx<'_, '_>) -> usize {

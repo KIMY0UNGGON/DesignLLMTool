@@ -120,7 +120,7 @@ impl DesktopApp {
         self.refresh_office_editor(&id, revision, &Value::Null);
     }
     pub(super) fn refresh_office_editor(&mut self, id: &str, revision: u64, diagnostics: &Value) {
-        if !self.office_editor.as_ref().is_some_and(|e| e.id == id) {
+        if self.office_editor.as_ref().is_none_or(|e| e.id != id) {
             return;
         }
         let hwpx = self.active.as_ref().is_some_and(|a| a.id == id && a.kind == ArtifactKind::Hwpx);

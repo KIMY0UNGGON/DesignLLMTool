@@ -8,6 +8,7 @@
 //! - Hangul syllables/jamo and Latin letters/digits keep together (CSS `word-break: keep-all`);
 //!   Korean lines break at spaces between word units (어절).
 //! - Break after a hyphen that is followed by a letter.
+//!
 //! Forced breaks (LF, CR, LS, PS, VT, FF, NEL) are handled by the caller.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

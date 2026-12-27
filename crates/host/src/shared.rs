@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -190,13 +190,16 @@ impl Subscriber {
     /// Queues a resync marker at `seq` (the core reported the cursor is outside its retained range).
     pub(crate) fn offer_resync(&self, seq: u64, artifacts: serde_json::Value) {
         let mut state = lock(&self.state);
+        if state.queue.len() >= SUBSCRIBER_QUEUE_LIMIT {
+            state.queue.clear();
+        }
         state.queue.push_back(designllm_bridge::protocol::event(
             seq,
             "resync_required",
             None,
             serde_json::json!({ "artifacts": artifacts }),
         ));
-        state.after = state.after.max(seq);
+        state.after = seq;
     }
 
     pub(crate) fn drain(&self) -> Vec<CoreEvent> {
@@ -218,7 +221,6 @@ pub(crate) struct Shared {
     pub life: Mutex<Life>,
     pub stopping: AtomicBool,
     pub subscribers: Mutex<Vec<Weak<Subscriber>>>,
-    pub pump_seq: AtomicU64,
     pub jobs: JobSupervisor,
     /// Renders drawn outside `core` at once (68i, `rasters.rs`). Its lock is never held with `core`.
     pub rasters: RasterPermits,
@@ -239,7 +241,6 @@ impl Shared {
             life: Mutex::new(Life::default()),
             stopping: AtomicBool::new(false),
             subscribers: Mutex::new(Vec::new()),
-            pump_seq: AtomicU64::new(0),
             jobs: JobSupervisor::new(),
             rasters: RasterPermits::default(),
         }
@@ -301,67 +302,44 @@ impl Shared {
         lock(&self.life).clients
     }
 
-    pub(crate) fn register_subscriber(&self, sub: &Arc<Subscriber>) {
+    pub(crate) fn register_subscriber(&self, sub: &Arc<Subscriber>) -> DltResult<()> {
+        // Finish the initial replay before a live tick can advance this subscriber's cursor.
+        self.deliver(std::slice::from_ref(sub))?;
         let mut subs = lock(&self.subscribers);
         subs.retain(|w| w.strong_count() > 0);
         subs.push(Arc::downgrade(sub));
+        Ok(())
     }
 
-    /// Sends every event newer than the subscriber's cursor from the core to all live subscribers.
-    /// Without subscribers nothing is read: a later subscriber's backfill starts from its own cursor.
+    /// Keep the same audience throughout a tick. A connection joining mid-tick catches up from its own cursor next time.
     pub(crate) fn pump_events(&self) {
-        if lock(&self.subscribers).iter().all(|w| w.strong_count() == 0) {
-            return;
-        }
-        loop {
-            let last = self.pump_seq.load(Ordering::SeqCst);
-            let Ok(Ok(batch)) = self.try_core_call(|ws| ws.events_after(last, EVENT_BATCH)) else { return };
-            if batch.resync_required {
-                let marker = designllm_bridge::protocol::event(
-                    batch.last_seq,
-                    "resync_required",
-                    None,
-                    serde_json::json!({ "artifacts": batch.artifacts }),
-                );
-                self.broadcast(&marker);
-            }
-            for event in &batch.events {
-                self.broadcast(event);
-            }
-            let advanced = batch.last_seq > last;
-            if advanced {
-                self.pump_seq.store(batch.last_seq, Ordering::SeqCst);
-            }
-            if !advanced || batch.events.len() < EVENT_BATCH {
-                return;
-            }
-        }
+        let subs: Vec<_> = lock(&self.subscribers).iter().filter_map(Weak::upgrade).collect();
+        let _ = self.deliver(&subs);
     }
 
-    fn broadcast(&self, event: &CoreEvent) {
-        let mut subs = lock(&self.subscribers);
-        subs.retain(|w| match w.upgrade() {
-            Some(sub) => {
-                sub.offer(event);
-                true
-            }
-            None => false,
-        });
-    }
-
-    /// Brings a new subscriber up to date from the core. It is registered first, so no event is missed.
-    pub(crate) fn backfill(&self, sub: &Subscriber) {
+    fn deliver(&self, subs: &[Arc<Subscriber>]) -> DltResult<()> {
+        let Some(mut after) = subs.iter().map(|sub| sub.after()).min() else { return Ok(()) };
+        let mut head = u64::MAX;
         loop {
-            let after = sub.after();
-            let Ok(Ok(batch)) = self.try_core_call(|ws| ws.events_after(after, EVENT_BATCH)) else { return };
+            let batch = self.try_core_call(|ws| ws.events_after(after, EVENT_BATCH))??;
             if batch.resync_required {
-                sub.offer_resync(batch.last_seq, serde_json::json!(batch.artifacts));
+                for sub in subs {
+                    if sub.after() != batch.last_seq {
+                        sub.offer_resync(batch.last_seq, serde_json::json!(batch.artifacts));
+                    }
+                }
+                return Ok(());
             }
-            for event in &batch.events {
-                sub.offer(event);
+            // Stop at the initial database head so concurrent writes cannot keep this tick running indefinitely.
+            head = head.min(batch.last_seq);
+            for event in batch.events.iter().take_while(|event| event.event_seq <= head) {
+                for sub in subs {
+                    sub.offer(event);
+                }
+                after = event.event_seq;
             }
-            if batch.events.len() < EVENT_BATCH || batch.last_seq <= after {
-                return;
+            if batch.events.len() < EVENT_BATCH || after >= head {
+                return Ok(());
             }
         }
     }
@@ -439,8 +417,7 @@ mod tests {
         assert_eq!(reads.list(None, &cancel).run(|| 7), Some(7));
     }
 
-    #[test]
-    fn workspace_mutex_poison_fails_closed_and_initiates_shutdown() {
+    fn test_host() -> Arc<Shared> {
         struct DummyRenderer;
         impl designllm_contracts::RenderProvider for DummyRenderer {
             fn shape_text(&self, _: &str, _: &designllm_contracts::Style) -> DltResult<designllm_contracts::ShapedText> {
@@ -457,9 +434,69 @@ mod tests {
             }
             fn selection_rects(&self, _: &designllm_contracts::RenderPage, _: &designllm_contracts::TextRange) -> DltResult<Vec<designllm_contracts::Rect>> { Ok(Vec::new()) }
         }
-        let dir = std::env::temp_dir().join(format!("dlt-host-poison-{}", designllm_contracts::new_id()));
+        let dir = std::env::temp_dir().join(format!("dlt-host-{}", designllm_contracts::new_id()));
         let ws = Workspace::open(&dir, Vec::new(), Arc::new(DummyRenderer)).expect("workspace");
-        let shared = Arc::new(Shared::new(ws, "test-pipe".into(), HostMode::Headless, HostOptions::default(), "tok".into()));
+        Arc::new(Shared::new(ws, "test-pipe".into(), HostMode::Headless, HostOptions::default(), "tok".into()))
+    }
+
+    fn import(shared: &Shared, n: usize) {
+        let path = shared.root.join("test.txt");
+        std::fs::write(&path, n.to_string()).unwrap();
+        let req = designllm_bridge::protocol::request("asset.import", serde_json::json!({ "path": path }));
+        let result = shared.try_core_call(|ws| ws.dispatch(req)).unwrap();
+        assert!(result.error.is_none(), "{:?}", result.error);
+    }
+
+    #[test]
+    fn scale_audit_event_burst_delivers_every_page_once() {
+        let shared = test_host();
+        let sub = Subscriber::new(0);
+        shared.register_subscriber(&sub).unwrap();
+        for n in 0..=EVENT_BATCH {
+            import(&shared, n);
+        }
+        shared.pump_events();
+        shared.pump_events();
+        let events = sub.drain();
+        let dir = shared.root.clone();
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(events.len(), EVENT_BATCH + 1);
+        assert!(events.iter().enumerate().all(|(i, e)| e.event_seq == i as u64 + 1));
+    }
+
+    #[test]
+    fn scale_audit_subscribe_during_pump_keeps_history() {
+        let shared = test_host();
+        let active = Subscriber::new(0);
+        shared.register_subscriber(&active).unwrap();
+        import(&shared, 1);
+        shared.pump_events();
+        import(&shared, 2);
+        let joining = Subscriber::new(0);
+        shared.register_subscriber(&joining).unwrap();
+        // A tick immediately after registration must not overtake the initial replay.
+        shared.pump_events();
+        let dir = shared.root.clone();
+        drop(shared);
+        std::fs::remove_dir_all(dir).unwrap();
+        for sub in [active, joining] {
+            assert_eq!(sub.drain().iter().map(|e| e.event_seq).collect::<Vec<_>>(), [1, 2]);
+        }
+    }
+
+    #[test]
+    fn scale_audit_resync_replaces_an_ahead_cursor() {
+        let sub = Subscriber::new(100);
+        sub.offer_resync(3, serde_json::json!([]));
+        sub.offer(&designllm_bridge::protocol::event(4, "asset.imported", None, serde_json::json!({})));
+        assert_eq!(sub.drain().iter().map(|e| e.event_seq).collect::<Vec<_>>(), [3, 4]);
+    }
+
+    #[test]
+    fn workspace_mutex_poison_fails_closed_and_initiates_shutdown() {
+        let shared = test_host();
+        let dir = shared.root.clone();
         assert!(!shared.is_stopping());
         let shared_panic = Arc::clone(&shared);
         let panicked = thread::spawn(move || {

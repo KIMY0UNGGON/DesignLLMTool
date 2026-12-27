@@ -12,6 +12,10 @@ const ENGINE_ID: &str = "pipeline-test-canvas";
 /// formula cell, `1!B1` (`=1+2`), for `evaluate_step`.
 struct TitleTokenEngine { restore_fails: Arc<AtomicBool> }
 
+thread_local! {
+    static REFUSE_SNAPSHOT_OF_TITLE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 fn canvas(artifact: &Artifact) -> DltResult<&CanvasDocument> {
     match &artifact.body { ArtifactBody::Canvas(document) => Ok(document), _ => Err(invalid("not a canvas")) }
 }
@@ -77,6 +81,14 @@ impl EngineAdapter for TitleTokenEngine {
         if request.format != "txt" { return Err(DltError::unsupported("expected txt")); }
         Ok(EncodedOutput { bytes: artifact.title.as_bytes().to_vec(), mime: "text/plain".into(), editability: Editability::None, diagnostics: Vec::new() })
     }
+    fn snapshot(&self, artifact: &Artifact) -> DltResult<Vec<u8>> {
+        if let Some(original) = REFUSE_SNAPSHOT_OF_TITLE.take() {
+            assert_eq!(artifact.title.as_ptr() as usize, original, "snapshot cloned the artifact");
+            assert_eq!(artifact.revision, 0);
+            return Err(invalid("snapshot refused by the test"));
+        }
+        serde_json::to_vec(artifact).map_err(|e| invalid(e.to_string()))
+    }
     fn restore(&self, bytes: &[u8]) -> DltResult<Artifact> {
         if self.restore_fails.load(Ordering::SeqCst) { return Err(invalid("restore is switched off by the test")); }
         serde_json::from_slice(bytes).map_err(|e| invalid(e.to_string()))
@@ -116,6 +128,16 @@ fn call(ws: &mut Workspace, method: &str, params: Value) -> DltResult<Value> {
 fn create(ws: &mut Workspace, title: &str) -> String {
     let created = call(ws, "artifact.create", json!({ "request_id": new_id(), "actor": "user", "kind": "canvas", "title": title, "size": null, "template": null })).unwrap();
     created["id"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn max_event_cursor_requires_resync() {
+    let (_root, mut ws, _) = open("max-event-cursor");
+    let id = create(&mut ws, "Events");
+    let batch = call(&mut ws, "events.poll", json!({ "after_seq": u64::MAX })).unwrap();
+    assert_eq!(batch["resync_required"], true);
+    assert_eq!(batch["events"], json!([]));
+    assert_eq!(batch["artifacts"][0]["id"], id);
 }
 
 fn publish(ws: &mut Workspace, artifact_id: &str, expected_revision: Revision, publish: bool) -> DltResult<Value> {
@@ -307,6 +329,23 @@ fn a_hold_refresh_that_cannot_read_the_artifact_keeps_the_commit() {
     assert_eq!(held, vec![BTreeSet::from(["elsewhere".to_string()])]);
 }
 
+#[test]
+fn scale_audit_snapshot_normalizes_without_cloning_and_restores_revision_on_error() {
+    let engine = TitleTokenEngine { restore_fails: Arc::new(AtomicBool::new(false)) };
+    let mut artifact = Artifact::new(ArtifactKind::Canvas, "draft", ENGINE_ID, ArtifactBody::Canvas(CanvasDocument::default()));
+    let original = engine.snapshot(&artifact).unwrap();
+    artifact.revision = 37;
+    let (bytes, hash) = Workspace::snapshot_of(&engine, &mut artifact).unwrap();
+    assert_eq!(artifact.revision, 37);
+    assert_eq!(bytes, original);
+    assert_eq!(hash, sha256(&original));
+
+    REFUSE_SNAPSHOT_OF_TITLE.set(Some(artifact.title.as_ptr() as usize));
+    let error = Workspace::snapshot_of(&engine, &mut artifact).unwrap_err();
+    assert_eq!(error.message, "snapshot refused by the test");
+    assert_eq!(artifact.revision, 37);
+}
+
 /// The commit gate shared by changes, design-system synchronizations and changes taken back alone refuses a candidate that
 /// references assets missing from the workspace as INVALID_ARGUMENT, naming the request's subject and the assets.
 #[test]
@@ -317,18 +356,18 @@ fn the_commit_gate_refuses_unknown_assets_as_an_invalid_argument() {
     let staging = ws.staging();
     let allowed = BTreeSet::from([Intent::Design]);
     let spec = |subject: &'static str| GateSpec { subject, no_effect: "nothing changed", writer: None };
-    let passed = ws.commit_gate(&*engine, &artifact, &base, &snapshot, &base, Vec::new(), &[], &allowed, &staging, spec("the change")).unwrap();
+    let mut candidate = base.clone();
+    let passed = ws.commit_gate(&*engine, &artifact, &base, &snapshot, &mut candidate, Vec::new(), &[], &allowed, &staging, spec("the change")).unwrap();
     assert_eq!(passed.hash, snapshot);
     assert!(passed.diagnostics.iter().any(|diagnostic| diagnostic.code == "no_effect" && diagnostic.message == "nothing changed"));
 
     let missing = "ab".repeat(32);
-    let mut candidate = base.clone();
     candidate.native = Some(NativeSource {
         asset: AssetRef { sha256: missing.clone(), mime: "application/octet-stream".into(), bytes: 3 },
         mappings: BTreeMap::new(), preserved: BTreeMap::new(), preservation: Default::default(),
     });
     for subject in ["the change", "the design system change", "undoing change 1 alone"] {
-        let refused = ws.commit_gate(&*engine, &artifact, &base, &snapshot, &candidate, Vec::new(), &[], &allowed, &staging, spec(subject)).unwrap_err();
+        let refused = ws.commit_gate(&*engine, &artifact, &base, &snapshot, &mut candidate, Vec::new(), &[], &allowed, &staging, spec(subject)).unwrap_err();
         assert_eq!((refused.code, refused.affected_ids), (ErrorCode::InvalidArgument, vec![missing.clone()]));
         assert!(refused.message.starts_with(subject), "{}", refused.message);
     }

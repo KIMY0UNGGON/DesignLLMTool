@@ -43,9 +43,7 @@ fn setup_of(edits: Result<Vec<OfficeEdit>, String>) -> WorkbookPageSetup {
 
 #[test]
 fn margin_preset_and_single_margins_change_only_their_own_fields() {
-    let mut current = WorkbookPageSetup::default();
-    current.orientation = "landscape".into();
-    current.print_area = Some("A1:C3".into());
+    let mut current = WorkbookPageSetup { orientation: "landscape".into(), print_area: Some("A1:C3".into()), ..Default::default() };
     current.margins.right = 2.0;
     let preset = setup_of(page_edits("workbook.page_margins", &json!({"preset": "wide"}), &current, None));
     assert_eq!((preset.margins.left, preset.margins.header), (1.0, 0.5));

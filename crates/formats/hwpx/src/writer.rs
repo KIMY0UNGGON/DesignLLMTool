@@ -258,13 +258,13 @@ fn replace_attr(text: &str, name: &str, value: &str) -> Option<String> {
 /// Only its own `hp:cellAddr`, `hp:cellSpan` and `hp:cellSz` change; its content is copied as the file has it.
 fn moved_cell(cell: &PCell, (row, col): (usize, usize), (cs, rs): (usize, usize), (w, h): (i64, i64)) -> DltResult<String> {
     let unsupported = || diag::unsupported("a table cell moved by a row or column edit needs hp:cellAddr and hp:cellSpan in HWPX");
-    let (addr_s, addr_e) = cell.addr_at.ok_or_else(|| unsupported())?;
-    let (span_s, span_e) = cell.span_at.ok_or_else(|| unsupported())?;
+    let (addr_s, addr_e) = cell.addr_at.ok_or_else(unsupported)?;
+    let (span_s, span_e) = cell.span_at.ok_or_else(unsupported)?;
     let (size_s, size_e) = cell.size_at;
     let rewrite = |start: usize, end: usize, pairs: [(&str, String); 2]| -> DltResult<(usize, usize, String)> {
         let mut text = cell.raw[start..end].to_string();
         for (name, value) in pairs {
-            text = replace_attr(&text, name, &value).ok_or_else(|| unsupported())?;
+            text = replace_attr(&text, name, &value).ok_or_else(unsupported)?;
         }
         Ok((start, end, text))
     };
@@ -820,7 +820,6 @@ impl<'a> Planner<'a> {
             .collect();
         let orig_cells: HashMap<&str, &PCell> = orig.rows.iter().flatten().map(|cell| (cell.id.as_str(), cell)).collect();
         let row_heights = orig_row_heights(orig);
-        let row_height = |r: usize| -> i64 { row_heights[r] };
         // The widths read back from the cells: in a table whose cells do not agree on a column's width, a merge can take the
         // cell that told it. Every cell is written with the model's widths then.
         let read_back: Vec<(usize, usize, i64)> = placed
@@ -862,7 +861,7 @@ impl<'a> Planner<'a> {
                 }
                 if widths_changed || widths_differ || spans_changed {
                     let width: i64 = widths_hu[col..col + cs].iter().sum();
-                    let height: i64 = if spans_changed { (r..r + rs).map(|rr| row_height(rr)).sum() } else { ocell.height_hu };
+                    let height: i64 = if spans_changed { row_heights[r..r + rs].iter().sum() } else { ocell.height_hu };
                     if width != ocell.width_hu {
                         ov.set_attr(&ocell.width_key, "width", width.to_string());
                     }
@@ -879,8 +878,8 @@ impl<'a> Planner<'a> {
                 }
                 let (col, cs, rs) = placed[r][i];
                 let width: i64 = widths_hu[col..col + cs].iter().sum();
-                let height: i64 = (r..r + rs).map(|rr| row_height(rr)).sum();
-                let xml = self.generated_cell(acell, &art.id, None, (col, r, cs, rs), (width, height), None, ids)?.into_bytes();
+                let height: i64 = row_heights[r..r + rs].iter().sum();
+                let xml = self.generated_cell(acell, (&art.id, None), (col, r, cs, rs), (width, height), None, ids)?.into_bytes();
                 // A new cell follows the nearest file cell of its row, or precedes the nearest one after it.
                 let file_cell = |cell: &TableCell| orig_cells.get(cell.id.as_str()).copied();
                 if let Some(prev) = arow[..i].iter().rev().find_map(file_cell) {
@@ -1027,7 +1026,7 @@ impl<'a> Planner<'a> {
                     continue;
                 }
                 let (c, cs, rs) = grid[a][i];
-                let xml = self.generated_cell(cell, &art.id, None, (c, a, cs, rs), (width_of(c, cs), height_of(a, rs)), border[a][c], ids)?;
+                let xml = self.generated_cell(cell, (&art.id, None), (c, a, cs, rs), (width_of(c, cs), height_of(a, rs)), border[a][c], ids)?;
                 items[a].push((c, xml));
             }
         }
@@ -1481,9 +1480,7 @@ impl<'a> Planner<'a> {
                     while occupied.len() <= rr {
                         occupied.push(vec![false; col_count]);
                     }
-                    for cc in c..c + cs {
-                        occupied[rr][cc] = true;
-                    }
+                    occupied[rr][c..c + cs].fill(true);
                 }
                 placed.push((r, ci, c, r, cs, rs));
                 c += cs;
@@ -1499,7 +1496,7 @@ impl<'a> Planner<'a> {
             let cell = &t.rows[r][ci];
             let w: i64 = widths[c..c + cs].iter().sum();
             let h = rs as i64 * GENERATED_ROW_HU;
-            let cell_xml = self.generated_cell(cell, &t.id, carrier, (c, r, cs, rs), (w, h), None, ids)?;
+            let cell_xml = self.generated_cell(cell, (&t.id, carrier), (c, r, cs, rs), (w, h), None, ids)?;
             rows_xml[r].push_str(&cell_xml);
         }
         let trs: String = rows_xml.iter().map(|r| format!("<hp:tr>{r}</hp:tr>")).collect();
@@ -1514,8 +1511,7 @@ impl<'a> Planner<'a> {
     fn generated_cell(
         &mut self,
         cell: &TableCell,
-        table_id: &str,
-        carrier: Option<&Paragraph>,
+        (table_id, carrier): (&str, Option<&Paragraph>),
         (c, r, cs, rs): (usize, usize, usize, usize),
         (w, h): (i64, i64),
         border: Option<u32>,

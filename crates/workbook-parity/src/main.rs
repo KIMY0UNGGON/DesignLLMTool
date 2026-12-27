@@ -46,9 +46,9 @@ fn main() {
     let renderer = Renderer::new(Path::new(&args[1])).expect("renderer");
     let out_dir = PathBuf::from(&args[2]);
     std::fs::create_dir_all(&out_dir).expect("out dir");
-    let assets = Mem::default();
     let engine = designllm_xlsx::WorkbookEngine;
     for path in &args[3..] {
+        let assets = Mem::default();
         let stem = Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("book").to_string();
         let bytes = std::fs::read(path).expect("read xlsx");
         let asset = assets

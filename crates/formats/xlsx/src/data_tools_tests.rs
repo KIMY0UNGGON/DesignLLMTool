@@ -279,7 +279,7 @@ fn saved_sheet_xml(artifact: &Artifact, assets: &Assets) -> String {
 /// Value of one attribute of a start tag (attribute order does not matter; rows written by the engine may begin with xmlns).
 fn attribute<'a>(head: &'a str, name: &str) -> Option<&'a str> {
     let prefix = format!("{name}=\"");
-    head.split_whitespace().find_map(|token| token.strip_prefix(prefix.as_str()).map(|rest| rest.trim_end_matches(|c| c == '"' || c == '/')))
+    head.split_whitespace().find_map(|token| token.strip_prefix(prefix.as_str()).map(|rest| rest.trim_end_matches(['"', '/'])))
 }
 
 /// Outline level of each row that has one (one-based row numbers).
@@ -444,37 +444,43 @@ fn shown(artifact: &Artifact, cell: &str) -> (String, String) {
 
 #[test]
 fn text_to_columns_gives_each_part_the_data_format_of_its_column() {
-    let assets = Assets::default();
-    let grid = typed(&book(&assets), &assets, &[("A1", "12/4/26;12/4/26;abc")]);
-    let split = designllm_contracts::TextSplit::Delimited { tab: false, semicolon: true, comma: false, space: false, other: None, consecutive: false, qualifier: None };
-    let columns = vec![TextColumnFormat::Mdy, TextColumnFormat::Dmy, TextColumnFormat::General];
-    let result = edit(&grid, &assets, OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns }).unwrap();
-    assert_eq!(shown(&result, "A1"), ("2026-12-04".to_owned(), "yyyy-mm-dd".to_owned()));
-    assert_eq!(shown(&result, "B1"), ("2026-04-12".to_owned(), "yyyy-mm-dd".to_owned()));
-    assert_eq!(shown(&result, "C1"), ("abc".to_owned(), "general".to_owned()));
+    builtin_formats::with_locale("ko-KR", || {
+        let assets = Assets::default();
+        let grid = typed(&book(&assets), &assets, &[("A1", "12/4/26;12/4/26;abc")]);
+        let split = designllm_contracts::TextSplit::Delimited { tab: false, semicolon: true, comma: false, space: false, other: None, consecutive: false, qualifier: None };
+        let columns = vec![TextColumnFormat::Mdy, TextColumnFormat::Dmy, TextColumnFormat::General];
+        let result = edit(&grid, &assets, OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns }).unwrap();
+        assert_eq!(shown(&result, "A1"), ("2026-12-04".to_owned(), "yyyy-mm-dd".to_owned()));
+        assert_eq!(shown(&result, "B1"), ("2026-04-12".to_owned(), "yyyy-mm-dd".to_owned()));
+        assert_eq!(shown(&result, "C1"), ("abc".to_owned(), "general".to_owned()));
+    })
 }
 
 #[test]
 fn a_skipped_part_is_left_out_and_the_parts_after_it_move_one_column_left() {
-    let assets = Assets::default();
-    let grid = typed(&book(&assets), &assets, &[("A1", "x;12/4/26;y")]);
-    let split = designllm_contracts::TextSplit::Delimited { tab: false, semicolon: true, comma: false, space: false, other: None, consecutive: false, qualifier: None };
-    let columns = vec![TextColumnFormat::Skip, TextColumnFormat::Mdy, TextColumnFormat::General];
-    let result = edit(&grid, &assets, OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns }).unwrap();
-    assert_eq!(shown(&result, "A1").0, "2026-12-04");
-    assert_eq!(input(&result, "B1"), "y");
-    assert_eq!(input(&result, "C1"), "");
+    builtin_formats::with_locale("ko-KR", || {
+        let assets = Assets::default();
+        let grid = typed(&book(&assets), &assets, &[("A1", "x;12/4/26;y")]);
+        let split = designllm_contracts::TextSplit::Delimited { tab: false, semicolon: true, comma: false, space: false, other: None, consecutive: false, qualifier: None };
+        let columns = vec![TextColumnFormat::Skip, TextColumnFormat::Mdy, TextColumnFormat::General];
+        let result = edit(&grid, &assets, OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns }).unwrap();
+        assert_eq!(shown(&result, "A1").0, "2026-12-04");
+        assert_eq!(input(&result, "B1"), "y");
+        assert_eq!(input(&result, "C1"), "");
+    })
 }
 
 #[test]
 fn a_text_column_keeps_digits_as_text_under_the_text_format() {
-    let assets = Assets::default();
-    let grid = typed(&book(&assets), &assets, &[("A1", "1204;12/4/26")]);
-    let split = designllm_contracts::TextSplit::Delimited { tab: false, semicolon: true, comma: false, space: false, other: None, consecutive: false, qualifier: None };
-    let columns = vec![TextColumnFormat::Text, TextColumnFormat::Mdy];
-    let result = edit(&grid, &assets, OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns }).unwrap();
-    assert_eq!(shown(&result, "A1"), ("1204".to_owned(), "@".to_owned()));
-    assert_eq!(shown(&result, "B1").0, "2026-12-04");
+    builtin_formats::with_locale("ko-KR", || {
+        let assets = Assets::default();
+        let grid = typed(&book(&assets), &assets, &[("A1", "1204;12/4/26")]);
+        let split = designllm_contracts::TextSplit::Delimited { tab: false, semicolon: true, comma: false, space: false, other: None, consecutive: false, qualifier: None };
+        let columns = vec![TextColumnFormat::Text, TextColumnFormat::Mdy];
+        let result = edit(&grid, &assets, OfficeEdit::TextToColumns { range: "A1:A1".into(), split, columns }).unwrap();
+        assert_eq!(shown(&result, "A1"), ("1204".to_owned(), "@".to_owned()));
+        assert_eq!(shown(&result, "B1").0, "2026-12-04");
+    })
 }
 
 #[test]

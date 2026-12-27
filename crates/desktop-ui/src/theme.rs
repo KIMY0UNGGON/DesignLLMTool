@@ -484,10 +484,12 @@ pub fn float_shadow() -> Vec<Shadow> {
     Elevation::Float.layers(false).map(|(x, y, blur, spread, color)| Shadow { offset: [x, y], blur, spread, color }).to_vec()
 }
 
+type RuntimeFonts = (Option<Arc<FontData>>, Option<Arc<FontData>>);
+
 /// Loads Pretendard Regular & Bold once at runtime from `assets/fonts` (`BUILD-03`), avoiding embedding 5.4 MB of TTF
 /// bytes inside the executable binary alongside the already-shipped `assets/fonts/` folder.
-fn runtime_pretendard_fonts() -> &'static (Option<Arc<FontData>>, Option<Arc<FontData>>) {
-    static FONTS: std::sync::OnceLock<(Option<Arc<FontData>>, Option<Arc<FontData>>)> = std::sync::OnceLock::new();
+fn runtime_pretendard_fonts() -> &'static RuntimeFonts {
+    static FONTS: std::sync::OnceLock<RuntimeFonts> = std::sync::OnceLock::new();
     FONTS.get_or_init(|| {
         let mut dirs = Vec::new();
         if let Ok(dir) = designllm_render::bundled_font_directory() {
@@ -568,8 +570,8 @@ pub fn install(ctx: &Context) {
 }
 
 fn build_style(palette: &Palette, dark: bool) -> Style {
-    let mut style = Style::default();
-    style.visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let visuals = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
+    let mut style = Style { visuals, ..Style::default() };
     let visuals = &mut style.visuals;
     visuals.override_text_color = Some(palette.ink);
     visuals.panel_fill = palette.surface;
@@ -666,8 +668,7 @@ mod tests {
     fn setting_only_the_active_style_is_lost_when_the_system_reports_the_other_theme() {
         // Why `install` sets both slots: this is what happened before.
         let ctx = Context::default();
-        let mut style = Style::default();
-        style.visuals = Visuals::light();
+        let mut style = Style { visuals: Visuals::light(), ..Style::default() };
         style.visuals.selection.bg_fill = LIGHT.derived(Derived::TextSelection);
         ctx.set_style(Arc::new(style));
         let in_effect = style_in_effect(&ctx, Some(Theme::Light));

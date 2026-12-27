@@ -356,14 +356,14 @@ impl Counters {
             None => level.start,
         };
         counters[ilvl as usize] = Some(value);
-        for deeper in (ilvl as usize + 1)..9 {
+        for (deeper, counter) in counters.iter_mut().enumerate().skip(ilvl as usize + 1) {
             let restarts = match numbering.level(num_id, deeper as u8).and_then(|l| l.restart) {
                 Some(0) => false,
                 Some(after) => (ilvl as u32) < u32::from(after),
                 None => true,
             };
             if restarts {
-                counters[deeper] = None;
+                *counter = None;
             }
         }
         let text = marker_text(numbering, num_id, &counters.clone(), &level);
@@ -487,7 +487,7 @@ fn korean_counting(value: u32) -> Option<String> {
 fn letters(value: u32, base: u8) -> String {
     let index = value.saturating_sub(1);
     let letter = char::from(base + (index % 26) as u8);
-    std::iter::repeat(letter).take((index / 26 + 1) as usize).collect()
+    std::iter::repeat_n(letter, (index / 26 + 1) as usize).collect()
 }
 
 fn roman(mut value: u32) -> String {

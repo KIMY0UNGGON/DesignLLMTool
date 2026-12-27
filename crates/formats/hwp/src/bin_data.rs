@@ -42,12 +42,15 @@ pub(crate) fn picture_bytes(doc: &Document, id: u16) -> Option<Vec<u8>> {
 #[derive(Clone)]
 struct Digest { sha256: String, len: u64 }
 
+type MemoKey = (usize, String);
+type MemoEntries = HashMap<MemoKey, (Arc<dyn BinDataResolver>, Digest)>;
+
 /// Items of one edit session that were read from the original file, by resolver and key. The entry keeps its resolver
 /// alive, so the address in the key cannot be reused by another resolver while the memo exists.
 #[derive(Default)]
-pub struct Memo(RefCell<HashMap<(usize, String), (Arc<dyn BinDataResolver>, Digest)>>);
+pub struct Memo(RefCell<MemoEntries>);
 
-fn memo_key(data: &BinDataBytes) -> Option<((usize, String), Arc<dyn BinDataResolver>)> {
+fn memo_key(data: &BinDataBytes) -> Option<(MemoKey, Arc<dyn BinDataResolver>)> {
     match data {
         BinDataBytes::Lazy { resolver, key } => Some(((Arc::as_ptr(resolver) as *const () as usize, key.clone()), Arc::clone(resolver))),
         BinDataBytes::Loaded(_) => None,
@@ -152,8 +155,7 @@ pub(crate) mod tests {
     #[test]
     fn content_index_counts_positions_and_falls_back_to_storage_ids() {
         let bomb = Arc::new(Bomb { len: 1, reads: AtomicUsize::new(0) });
-        let mut doc = Document::default();
-        doc.bin_data_content = vec![lazy(2, &bomb), lazy(1, &bomb)];
+        let mut doc = Document { bin_data_content: vec![lazy(2, &bomb), lazy(1, &bomb)], ..Document::default() };
         assert_eq!(content_index(&doc, 1), Some(0));
         assert_eq!(content_index(&doc, 2), Some(1));
         assert_eq!(content_index(&doc, 0), None);

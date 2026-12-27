@@ -1,10 +1,6 @@
 # Known differences between Excel's reopen of the product's saved workbooks and the product's own reading of them
 # (docs/office/excel-reopen.md). One key per line; `reopen <module> <case id> <what>`. Modules axes, sheets, pivot,
 # data_tools and display are checked by excel_axes.rs; print and cf by crates/workbook-parity/tests.
-reopen axes text/cell calc Main!C56
-reopen axes text/cell open Main!C56
-reopen axes text/literal calc Main!C56
-reopen axes text/literal open Main!C56
 reopen display names/file/delete_local calc Main!D2
 reopen display names/file/delete_local formula Main!D2
 reopen print print/formats/fit1x1_area calc Main!B13

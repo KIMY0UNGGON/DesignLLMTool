@@ -618,7 +618,7 @@ impl DesktopApp {
         }
         let shown = self.active.as_ref().and_then(|active| {
             let of_open = |job: &Job| job.artifact_id == active.id;
-            jobs.iter().rposition(|job| of_open(job) && job_running(job)).or_else(|| jobs.iter().rposition(|job| of_open(job)))
+            jobs.iter().rposition(|job| of_open(job) && job_running(job)).or_else(|| jobs.iter().rposition(of_open))
         });
         self.job = shown.map(|index| jobs.remove(index));
         jobs.retain(job_running);

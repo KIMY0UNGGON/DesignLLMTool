@@ -319,9 +319,9 @@ pub fn recommend(mode: DesignMode, subject: &str, scheme: Option<Scheme>, polari
     };
     let wanted = subject_hue(&subject).unwrap_or((hash % 360) as f64);
     let mut picked: Vec<(f64, Palette)> = Vec::new();
-    for slot in 0..3 {
+    for (slot, default_polarity) in polarities.into_iter().enumerate() {
         let slot_scheme = scheme.unwrap_or(Scheme::order_for(mode)[slot]);
-        let slot_polarity = polarity.unwrap_or(polarities[slot]);
+        let slot_polarity = polarity.unwrap_or(default_polarity);
         let candidate = |family: usize| {
             // The wanted hue itself in its own family, else the family's middle.
             let middle = family as f64 * 30.0;

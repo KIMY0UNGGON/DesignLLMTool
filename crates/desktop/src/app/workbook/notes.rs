@@ -63,7 +63,7 @@ impl DesktopApp {
         if let Some(delete) = action {
             if !self.active.as_ref().is_some_and(|a| a.id == dialog.artifact && a.revision == dialog.revision) {
                 dialog.error = Some("문서가 변경되었습니다. 메모를 다시 열어 주세요.".into());
-            } else if !self.workbook_grids.get(&dialog.artifact).is_some_and(|grid| grid.sheet == dialog.sheet) {
+            } else if self.workbook_grids.get(&dialog.artifact).is_none_or(|grid| grid.sheet != dialog.sheet) {
                 dialog.error = Some("시트가 변경되었습니다. 메모를 다시 열어 주세요.".into());
             } else if !delete && !dialog.existing && dialog.author.trim().is_empty() {
                 dialog.error = Some("작성자를 입력해 주세요.".into());

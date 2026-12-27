@@ -683,8 +683,7 @@ impl EngineAdapter for WebEngine {
         let changed_ids = ops::apply(&mut working, operations)?;
         let diagnostics = validate_project(&working);
         crate::canvas::model::into_result(diagnostics.clone())?;
-        let mut next = artifact.clone();
-        next.body = ArtifactBody::WebCode(working);
+        let mut next = artifact.with_content(ArtifactBody::WebCode(working), artifact.native.clone(), artifact.figure_links.clone());
         next.capabilities = capability_report();
         next.diagnostics = diagnostics.iter().filter(|d| !d.blocking).cloned().collect();
         Ok(PreparedChange { artifact: next, changed_ids, diagnostics })

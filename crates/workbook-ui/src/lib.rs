@@ -292,6 +292,8 @@ pub fn paint_border(painter: &egui::Painter, a: Pos2, b: Pos2, style: &str, colo
 #[derive(Clone)]
 pub struct GridClip { pub sheet: usize, pub range: String, pub cut: bool, pub marquee: bool }
 
+type FormatOverrides = std::collections::BTreeMap<trace::Cell, designllm_workbook_render::CfOverride>;
+
 #[derive(Default)]
 pub struct GridState {
     pub clip: Option<GridClip>,
@@ -367,7 +369,7 @@ pub struct GridState {
     pub formula_cursor_set: Option<usize>,
     pub recent_functions: Vec<&'static str>,
     /// The conditional-format overrides of a sheet, by revision.
-    pub cf_cache: Option<(u64, usize, std::sync::Arc<std::collections::BTreeMap<(u32, u32), designllm_workbook_render::CfOverride>>)>,
+    pub cf_cache: Option<(u64, usize, std::sync::Arc<FormatOverrides>)>,
 }
 
 pub fn workbook_font(ui: &Ui, requested: &mut std::collections::HashSet<String>, name: &str, bold: bool, italic: bool, size: f32) -> egui::FontId {

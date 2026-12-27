@@ -245,7 +245,7 @@ fn a_refused_source_is_shown_inline_in_the_formula_section() {
         egui::CentralPanel::default().show(ctx, |ui| window.app.draw_equation(ui, &document));
     });
     let message = source_refusal("x^").expect("refused");
-    assert!(drawn_text(&output).iter().any(|text| *text == message), "the refusal is drawn: {:?}", drawn_text(&output));
+    assert!(drawn_text(&output).contains(&message), "the refusal is drawn: {:?}", drawn_text(&output));
     drop(window);
     assert_eq!(host.artifact(&figure).revision, revision, "nothing was sent");
 }

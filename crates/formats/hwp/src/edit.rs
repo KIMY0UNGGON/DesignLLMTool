@@ -2113,10 +2113,9 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
         NativeEdit::Text { at, .. } | NativeEdit::CharFormat { at, .. } => {
             same_except(before, after, at)?;
             let (pb, pa) = (para_ref(before, at, doc_after).ok_or_else(|| mismatch("Edited paragraph missing before"))?, para_ref(after, at, doc_after).ok_or_else(|| mismatch("Edited paragraph missing after"))?);
-            if at.cell.is_some() {
+            if let Some([c, cell, cp]) = at.cell {
                 let host_b = &before.sections[at.section].paras[at.para];
                 let host_a = &after.sections[at.section].paras[at.para];
-                let [c, cell, cp] = at.cell.unwrap();
                 let ordinal = doc_after.sections[at.section].paragraphs[at.para].controls.iter().take(c).filter(|x| matches!(x, Control::Table(_))).count();
                 let native_cell = match doc_after.sections[at.section].paragraphs[at.para].controls.get(c) { Some(Control::Table(t)) => t.cells.get(cell).map(|x| (x.row, x.col)), _ => None }.ok_or_else(|| mismatch("Edited cell missing"))?;
                 same_host(host_b, host_a, Some((ordinal, native_cell, cp)))?;
@@ -2459,7 +2458,7 @@ pub fn check_intent(edit: &NativeEdit, before: &DocView, after: &DocView, doc_af
             let (sb, sa) = (per_char(pb), per_char(pa));
             if sb.len() != sa.len() { return Err(mismatch("Character count changed")); }
             for (i, (own, got)) in sb.iter().zip(&sa).enumerate() {
-                let want = CharStyle { link: own.link.clone(), ..from.as_ref().map_or_else(|| to_char.clone(), |(from, _)| restyled_char(own, from, &to_char)) };
+                let want = CharStyle { link: own.link, ..from.as_ref().map_or_else(|| to_char.clone(), |(from, _)| restyled_char(own, from, &to_char)) };
                 if *got != want { return Err(mismatch(format!("Character {i} has style {got:?}, the paragraph style gives {want:?}"))); }
             }
             Ok(())

@@ -1,0 +1,190 @@
+[
+  {
+    "name": "accesskit_windows",
+    "version": "0.29.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/accesskit_windows-0.29.2/LICENSE-APACHE",
+        "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "bytes": 9723,
+        "text_source": "https://github.com/AccessKit/accesskit/blob/5801c4a49ff9b2c9ec3f77b3c31272d0da4c5cd3/LICENSE-APACHE"
+      },
+      {
+        "path": "third-party-licenses/accesskit_windows-0.29.2/LICENSE-MIT",
+        "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "bytes": 1023,
+        "text_source": "https://github.com/AccessKit/accesskit/blob/5801c4a49ff9b2c9ec3f77b3c31272d0da4c5cd3/LICENSE-MIT"
+      },
+      {
+        "path": "third-party-licenses/accesskit_windows-0.29.2/LICENSE.chromium",
+        "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308",
+        "bytes": 1559,
+        "text_source": "https://github.com/AccessKit/accesskit/blob/5801c4a49ff9b2c9ec3f77b3c31272d0da4c5cd3/LICENSE.chromium"
+      }
+    ]
+  },
+  {
+    "name": "windows",
+    "version": "0.61.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-0.61.3/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-0.61.3/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-collections",
+    "version": "0.2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-collections-0.2.0/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-collections-0.2.0/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-core",
+    "version": "0.61.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-core-0.61.2/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-core-0.61.2/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-future",
+    "version": "0.2.1",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-future-0.2.1/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-future-0.2.1/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-link",
+    "version": "0.1.3",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-link-0.1.3/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-link-0.1.3/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-numerics",
+    "version": "0.2.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-numerics-0.2.0/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-numerics-0.2.0/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-result",
+    "version": "0.3.4",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-result-0.3.4/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-result-0.3.4/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-strings",
+    "version": "0.4.2",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-strings-0.4.2/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-strings-0.4.2/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  },
+  {
+    "name": "windows-threading",
+    "version": "0.1.0",
+    "source": "registry+https://github.com/rust-lang/crates.io-index",
+    "license": "MIT OR Apache-2.0",
+    "license_files": [
+      {
+        "path": "third-party-licenses/windows-threading-0.1.0/license-apache-2.0",
+        "sha256": "c16f8dcf1a368b83be78d826ea23de4079fe1b4469a0ab9ee20563f37ff3d44b",
+        "bytes": 11351
+      },
+      {
+        "path": "third-party-licenses/windows-threading-0.1.0/license-mit",
+        "sha256": "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383",
+        "bytes": 1141
+      }
+    ]
+  }
+]

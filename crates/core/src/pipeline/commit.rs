@@ -14,7 +14,7 @@ impl Workspace {
         artifact_id: &str,
         base: &Artifact,
         base_snapshot: &str,
-        candidate: &Artifact,
+        candidate: &mut Artifact,
         engine_diagnostics: Vec<Diagnostic>,
         changed: &[String],
         allowed: &BTreeSet<Intent>,
@@ -51,7 +51,7 @@ impl Workspace {
             self.check_changed(artifact_id, &ids, actor, job, candidate)?;
         }
         let mut asset_hashes = BTreeSet::new();
-        asset_refs(&serde_json::to_value(candidate).map_err(|e| err(ErrorCode::Internal, e.to_string()))?, &mut asset_hashes);
+        asset_refs(&to_value(candidate)?, &mut asset_hashes);
         let missing: Vec<String> = asset_hashes.iter().filter(|hash| !staging.contains(hash)).cloned().collect();
         if !missing.is_empty() {
             return Err(invalid(format!("{} references assets that are not in this workspace; import them first", spec.subject)).ids(missing));
@@ -106,7 +106,7 @@ impl Workspace {
     ) -> DltResult<ChangeResult> {
         members.sort_by(|left, right| left.artifact_id.cmp(&right.artifact_id));
         let design_refs = self.design_system_refs_of(&members);
-        let outcome = commit_group_inner(&mut self.conn, &self.base, &self.hook, key, source_id, group_id, history, &members, &design_refs);
+        let outcome = commit_group_inner(self, key, source_id, group_id, history, &members, &design_refs);
         match outcome {
             Ok(result) => {
                 // The commit is durable; the holds are refreshed without failing it (`refresh_holds`).
@@ -197,9 +197,7 @@ fn commit_inner(conn: &mut rusqlite::Connection, base: &crate::blobs::AssetBase,
 }
 
 fn commit_group_inner(
-    conn: &mut rusqlite::Connection,
-    base: &crate::blobs::AssetBase,
-    hook: &crate::blobs::SharedHook,
+    workspace: &mut Workspace,
     key: &RequestKey,
     source_id: &str,
     group_id: &str,
@@ -207,6 +205,7 @@ fn commit_group_inner(
     members: &[Candidate],
     design_refs: &[(String, Option<String>)],
 ) -> Result<ChangeResult, Fail> {
+    let (conn, base, hook) = (&mut workspace.conn, &workspace.base, &workspace.hook);
     let Some(source) = members.iter().find(|member| member.artifact_id == source_id).filter(|_| members.len() >= 2) else {
         return Err(Fail::Final(integrity("a design-system group must include its source and at least one consumer")));
     };

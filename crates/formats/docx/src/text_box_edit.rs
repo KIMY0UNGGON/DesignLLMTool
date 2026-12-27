@@ -348,8 +348,10 @@ fn box_document(base: &[u8], xml: &[u8], tree: &Tree<'_>, content: Node<'_, '_>)
     package.encode()
 }
 
+type Namespaces = Vec<(Option<String>, String)>;
+
 /// The body content (without its last `w:sectPr`) of a written document part, and the namespaces its document element binds.
-fn written_body(xml: &[u8]) -> DltResult<(Vec<u8>, Vec<(Option<String>, String)>)> {
+fn written_body(xml: &[u8]) -> DltResult<(Vec<u8>, Namespaces)> {
     let tree = Tree::parse(xml)?;
     let root = tree.root();
     let bound = root.namespaces().map(|ns| (ns.name().map(str::to_string), ns.uri().to_string())).collect();

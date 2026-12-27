@@ -155,7 +155,8 @@ pub fn encode_detailed(package_bytes: &[u8], state: &State, base_styles: &StyleT
         // The targets of the external links, which a link deleted as a tracked change is written with (`HYPERLINK`, 414b).
         let link_targets: BTreeMap<String, String> =
             rels.iter().filter(|r| r.external && r.rel_type == REL_HYPERLINK).map(|r| (r.id.clone(), r.target.clone())).collect();
-        let (document, values) = write_document(&doc_bytes, &original, state, &media, &base_styles.theme, &plan, &bindings, note_ids, &link_targets)?;
+        let references = DocumentRefs { bindings: &bindings, note_ids, link_targets: &link_targets };
+        let (document, values) = write_document(&doc_bytes, &original, state, &media, &base_styles.theme, &plan, references)?;
         package.set_part(&doc_part, document)?;
         // A data-bound control's new text goes to its bound node too: Word fills the control from it on open.
         let mut by_part: BTreeMap<String, Vec<(std::ops::Range<usize>, String)>> = BTreeMap::new();
@@ -1201,6 +1202,14 @@ fn list_refs(records: &Records) -> BTreeMap<Vec<usize>, Option<u32>> {
         .collect()
 }
 
+type BoundValues = Vec<(BoundNode, String)>;
+
+struct DocumentRefs<'a> {
+    bindings: &'a BTreeMap<Vec<usize>, Option<BoundNode>>,
+    note_ids: &'a BTreeMap<Id, (crate::footnote::NoteKind, i64)>,
+    link_targets: &'a BTreeMap<String, String>,
+}
+
 /// Writes the body of a document part. Returns the new document bytes.
 fn write_document(
     doc_bytes: &[u8],
@@ -1209,10 +1218,9 @@ fn write_document(
     media: &BTreeMap<Id, NewPicture>,
     theme: &Theme,
     plan: &MarkerPlan,
-    bindings: &BTreeMap<Vec<usize>, Option<BoundNode>>,
-    note_ids: &BTreeMap<Id, (crate::footnote::NoteKind, i64)>,
-    link_targets: &BTreeMap<String, String>,
-) -> DltResult<(Vec<u8>, Vec<(BoundNode, String)>)> {
+    references: DocumentRefs<'_>,
+) -> DltResult<(Vec<u8>, BoundValues)> {
+    let DocumentRefs { bindings, note_ids, link_targets } = references;
     let tree = Tree::parse(doc_bytes)?;
     let root = tree.root();
     let body = elements(root)
@@ -1253,9 +1261,13 @@ fn write_document(
     Ok((bx::apply(doc_bytes, splices)?, writer.bound_values.into_inner()))
 }
 
+type LinkRun = (usize, String, designllm_contracts::Style);
+type OriginalLinks = BTreeMap<(Vec<usize>, usize), Vec<LinkRun>>;
+type BodyItem<'a> = (&'a FlowBlock, Option<(&'a Section, &'a [usize])>);
+
 /// The runs each link of `parsed` was read as, by its paragraph's path and its child index (353).
-fn original_link_runs(parsed: &Parsed) -> BTreeMap<(Vec<usize>, usize), Vec<(usize, String, designllm_contracts::Style)>> {
-    let mut out: BTreeMap<(Vec<usize>, usize), Vec<(usize, String, designllm_contracts::Style)>> = BTreeMap::new();
+fn original_link_runs(parsed: &Parsed) -> OriginalLinks {
+    let mut out: OriginalLinks = BTreeMap::new();
     designllm_flow::tree::for_each_paragraph(&parsed.document, |p| {
         let Some(Rec::Paragraph { path: Some(path), .. }) = parsed.records.get(&p.id) else { return };
         for run in &p.runs {
@@ -1331,14 +1343,14 @@ struct Writer<'a> {
     /// The bound node of each data-bound content control, by its path (`None`: the node cannot be found).
     bindings: &'a BTreeMap<Vec<usize>, Option<BoundNode>>,
     /// The new text of each data-bound control whose text the change edits, for its bound node.
-    bound_values: RefCell<Vec<(BoundNode, String)>>,
+    bound_values: RefCell<BoundValues>,
     /// The edited data-bound controls whose node cannot be found: they are written without their binding.
     unbound: RefCell<BTreeSet<Vec<usize>>>,
     /// The kind and note id of each footnote or endnote reference that `insert_footnote` or `insert_endnote` made, by its run
     /// (`footnote::plan`).
     note_ids: &'a BTreeMap<Id, (crate::footnote::NoteKind, i64)>,
     /// The runs each link of the file was read as, by its paragraph's path and its child index (353): its run index, text and style.
-    original_links: BTreeMap<(Vec<usize>, usize), Vec<(usize, String, designllm_contracts::Style)>>,
+    original_links: OriginalLinks,
     /// The `w:id`s of the file's tracked changes that a written paragraph kept. A change that Enter split into two paragraphs
     /// keeps its id in the first and takes a new one in the second (393).
     used_revision_ids: RefCell<BTreeSet<String>>,
@@ -1438,9 +1450,9 @@ fn column_starts(rows: &[Vec<TableCell>], columns: usize) -> Vec<Vec<usize>> {
             }
             starts.push(c);
             let (cs, rs) = (cell.column_span.max(1) as usize, cell.row_span.max(1) as usize);
-            for rr in r..(r + rs).min(rows.len()) {
-                for cc in c..(c + cs).min(occupied[rr].len()) {
-                    occupied[rr][cc] = true;
+            for row in occupied.iter_mut().skip(r).take(rs) {
+                for slot in row.iter_mut().skip(c).take(cs) {
+                    *slot = true;
                 }
             }
             c += cs;
@@ -1493,7 +1505,7 @@ fn file_columns_and_start(sect: Node<'_, '_>) -> (designllm_contracts::Columns, 
                 continue;
             }
             let cols: Vec<Node<'_, '_>> = elements(child).into_iter().filter(|c| is_w(*c, "col")).collect();
-            let explicit = !w_attr(child, "equalWidth").map_or(true, |v| on(Some(v))) && cols.len() == count as usize;
+            let explicit = !w_attr(child, "equalWidth").is_none_or(|v| on(Some(v))) && cols.len() == count as usize;
             let (mut widths, mut spacings) = (Vec::new(), Vec::new());
             if explicit {
                 for col in &cols {
@@ -1654,7 +1666,7 @@ impl<'a> Writer<'a> {
     /// (`parse::flatten_blocks`): a control is opened with its original markup up to its `w:sdtContent` start tag before
     /// its first written block and closed after its last. A new block stays inside a control only when the blocks with an
     /// original path before and after it are both in it. A control whose blocks are all removed is not written.
-    fn blocks_in_controls(&self, items: &[(&FlowBlock, Option<(&Section, &[usize])>)]) -> DltResult<Vec<u8>> {
+    fn blocks_in_controls(&self, items: &[BodyItem<'_>]) -> DltResult<Vec<u8>> {
         let controls: Vec<Option<Vec<Vec<usize>>>> = items
             .iter()
             .map(|(block, _)| {
@@ -1715,7 +1727,7 @@ impl<'a> Writer<'a> {
     /// Compares the text of each data-bound control among `targets` (the controls around each item) with its
     /// original text. An edited control's new text is kept for its bound node, or, when the node cannot be found,
     /// the control loses its binding (Word would otherwise refill it with the old value).
-    fn plan_bindings(&self, items: &[(&FlowBlock, Option<(&Section, &[usize])>)], targets: &[Vec<Vec<usize>>]) {
+    fn plan_bindings(&self, items: &[BodyItem<'_>], targets: &[Vec<Vec<usize>>]) {
         if self.bindings.is_empty() {
             return;
         }
@@ -2046,7 +2058,7 @@ impl<'a> Writer<'a> {
             let bytes = self.run(run, &record, kids)?;
             // A link's run is written inside its `w:hyperlink` (353).
             if let Some((origin, link)) = record.origin.zip(record.link).filter(|(origin, _)| kids.get(*origin).is_some_and(|n| is_w(*n, "hyperlink"))) {
-                let kept = (record.revision.is_none() && record.from.is_none()).then(|| (link, run.text.clone(), run.style.clone()));
+                let kept = (record.revision.is_none() && record.from.is_none()).then(|| Box::new((link, run.text.clone(), run.style.clone())));
                 let head = open_head(self.tree, kids[origin])?;
                 // A deleted run, or a run this engine inserted, is wrapped once its link is known to stay a `w:hyperlink`
                 // (`link_groups`): a link deleted whole is written as a deleted field (414b), a link inserted whole (a tracked
@@ -2307,7 +2319,7 @@ impl<'a> Writer<'a> {
             let read = path.filter(|_| from.is_none()).and_then(|path| self.original_links.get(&(path.to_vec(), origin)));
             let untouched = read.is_some_and(|read| {
                 read.len() == group.len()
-                    && group.iter().zip(read).all(|(piece, read)| matches!(piece, Piece::Linked { kept: Some(kept), .. } if kept == read))
+                    && group.iter().zip(read).all(|(piece, read)| matches!(piece, Piece::Linked { kept: Some(kept), .. } if kept.as_ref() == read))
             });
             let bytes = if untouched {
                 let node = children.get(origin).copied().ok_or_else(|| encode_error("link index is out of range"))?;
@@ -3251,6 +3263,8 @@ fn deleted_run_markup(bytes: Vec<u8>) -> DltResult<Vec<u8>> {
     Ok(renamed.into_bytes())
 }
 
+type Deletion = (String, Option<String>);
+
 /// One piece of a paragraph's content as the writer emits it, before deletions are grouped.
 enum Piece {
     /// Written as it is.
@@ -3264,7 +3278,7 @@ enum Piece {
     /// A run of another author's insertion (or of an insertion parsed from the file): written inside a `w:ins` that keeps
     /// the insertion's author, date and id. `origin` is the child index of that `w:ins` in the paragraph. `deleted` is the date
     /// and `w:id` of a deletion of the run, which is written inside the same `w:ins` (184, R5).
-    Within { origin: usize, source: model::Source, deleted: Option<(String, Option<String>)>, bytes: Vec<u8> },
+    Within { origin: usize, source: model::Source, deleted: Option<Deletion>, bytes: Vec<u8> },
     /// A run of the `w:hyperlink` at child `origin` (353), its tracked insertion written around it. `kept` is its run index, text
     /// and style when it has no tracked change: a span of runs equal to the file's link is written as the link's own bytes.
     /// `deleted` is the date of its tracked deletion, `inserted` the date of this engine's tracked insertion of it; `link_groups`
@@ -3274,10 +3288,10 @@ enum Piece {
         origin: usize,
         from: Option<Vec<usize>>,
         head: Vec<u8>,
-        kept: Option<(usize, String, designllm_contracts::Style)>,
+        kept: Option<Box<LinkRun>>,
         deleted: Option<String>,
         inserted: Option<String>,
-        within: Option<(model::Source, Option<(String, Option<String>)>)>,
+        within: Option<(model::Source, Option<Deletion>)>,
         bytes: Vec<u8>,
     },
 }

@@ -296,7 +296,7 @@ impl Painter<'_, '_> {
             let Some((t, b)) = tb.row(r) else { continue };
             let l = self.to_page(tb, self.left[c as usize]);
             let right = self.to_page(tb, self.left[c as usize + 1]);
-            self.text_box(tb, r, c, cell, (l, t, right, b), true, out)?;
+            self.text_box(tb, (r, c), cell, (l, t, right, b), true, out)?;
         }
         Ok(())
     }
@@ -526,14 +526,14 @@ impl Painter<'_, '_> {
     fn text_in_cell(&self, tb: &TileBox, r: u32, c: u32, cell: &WorkbookCell, out: &mut Vec<Primitive>, turned: &mut Vec<NodeTransform>) -> DltResult<()> {
         let Some(area) = self.area(tb, r, c) else { return Ok(()) };
         let Some(angle) = rotation_degrees(cell.text_rotation) else {
-            return self.text_box(tb, r, c, cell, area, true, out);
+            return self.text_box(tb, (r, c), cell, area, true, out);
         };
         // Rotated text is laid out in the cell turned about its centre, and each of its nodes is turned back by a transform.
         let (l, t, rr, b) = area;
         let (cx, cy) = ((l + rr) / 2.0, (t + b) / 2.0);
         let box_area = (cx - (b - t) / 2.0, cy - (rr - l) / 2.0, cx + (b - t) / 2.0, cy + (rr - l) / 2.0);
         let first = out.len();
-        self.text_box(tb, r, c, cell, box_area, false, out)?;
+        self.text_box(tb, (r, c), cell, box_area, false, out)?;
         let mut done: Vec<String> = Vec::new();
         for id in out[first..].iter().filter_map(node_of) {
             if done.contains(&id) {
@@ -552,7 +552,7 @@ impl Painter<'_, '_> {
     }
 
     /// Lays out the text of one cell inside `area` (l, t, r, b). `allow_spill` lets text run into blank neighbours.
-    fn text_box(&self, tb: &TileBox, r: u32, c: u32, cell: &WorkbookCell, area: (f64, f64, f64, f64), allow_spill: bool, out: &mut Vec<Primitive>) -> DltResult<()> {
+    fn text_box(&self, tb: &TileBox, (r, c): (u32, u32), cell: &WorkbookCell, area: (f64, f64, f64, f64), allow_spill: bool, out: &mut Vec<Primitive>) -> DltResult<()> {
         let (l, t, rr, b) = area;
         let merged = self.grid.merge_at(r, c).is_some();
         let numeric = is_numeric(cell);

@@ -387,10 +387,12 @@ fn edit_operation(document: &FlowDocument, op: &Value) -> Result<Operation, Stri
             Operation::SetParagraphFormat { paragraph_id: p.id.clone(), format: ParagraphFormat { list: Some(list), ..p.format.clone() } }
         }
         "named" => {
-            let mut patch = StylePatch::default();
-            patch.font_size = op.get("size").map(|s| int(s) * EMU_PER_PT);
-            patch.bold = op.get("bold").and_then(Value::as_bool);
-            patch.italic = op.get("italic").and_then(Value::as_bool);
+            let patch = StylePatch {
+                font_size: op.get("size").map(|s| int(s) * EMU_PER_PT),
+                bold: op.get("bold").and_then(Value::as_bool),
+                italic: op.get("italic").and_then(Value::as_bool),
+                ..StylePatch::default()
+            };
             Operation::SetNamedStyle { name: st(&op["style"]).into(), patch, clear_overrides: false }
         }
         "header_text" => {

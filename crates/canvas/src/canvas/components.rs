@@ -103,7 +103,7 @@ pub(crate) fn instantiate(
     let mut new_ids = BTreeSet::from([instance_id.to_string()]);
     for id in derived_ids.values() {
         if existing.contains(id) || !new_ids.insert(id.clone()) {
-            return Err(duplicate_id(&id));
+            return Err(duplicate_id(id));
         }
     }
     if existing.len() + new_ids.len() > MAX_NODES + MAX_PAGES {
@@ -269,9 +269,10 @@ pub(crate) fn preflight_table_operations(doc: &CanvasDocument, operations: &[Ope
     for (source_page_id, removed_nodes) in removed_source_nodes {
         let Some(cells) = table_cells.get(&source_page_id) else { continue };
         for source_cell_id in cells.intersection(&removed_nodes) {
-            let owners: Vec<String> = instance_overrides.iter().filter_map(|(instance_id, component_page_id, override_ids)| {
-                (component_page_id == &source_page_id && override_ids.contains(source_cell_id)).then(|| instance_id.clone())
-            }).collect();
+            let owners: Vec<String> = instance_overrides.iter()
+                .filter(|(_, page_id, override_ids)| page_id == &source_page_id && override_ids.contains(source_cell_id))
+                .map(|(instance_id, _, _)| instance_id.clone())
+                .collect();
             if !owners.is_empty() { return Err(component_table_override_delete_error(source_cell_id, &owners)); }
         }
     }
@@ -420,7 +421,7 @@ pub(crate) fn operation_touches_source(doc: &CanvasDocument, operation: &designl
         InsertPage { page, .. } => page.role == Some(PageRole::Component),
         SetPageRole { role: Some(PageRole::Component), .. } => true,
         MoveNode { node_id, page_id, parent_id, .. } => {
-            in_source(node_id) || source_page(page_id) || parent_id.as_deref().is_some_and(|id| in_source(id))
+            in_source(node_id) || source_page(page_id) || parent_id.as_deref().is_some_and(&in_source)
         }
         other => ops::writes_matching_node(doc, other, in_source),
     }
@@ -1193,7 +1194,7 @@ mod tests {
 
         let materialized = materialized_ext(&source, &ids).table.expect("table metadata");
         assert_eq!(materialized.cell_spans.get("instance::source-cell-1"), Some(&CanvasTableSpan { row_span: 1, column_span: 2 }));
-        assert!(materialized.cell_spans.get("source-cell-1").is_none(), "span keys refer to materialized cell IDs");
+        assert!(!materialized.cell_spans.contains_key("source-cell-1"), "span keys refer to materialized cell IDs");
     }
 
     #[test]

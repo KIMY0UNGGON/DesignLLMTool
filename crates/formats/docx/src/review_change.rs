@@ -222,7 +222,7 @@ impl<'t, 'a> Walker<'t, 'a> {
                 index
             });
             self.piece(index, Piece { element: track.element, unit: track.unit.unwrap_or(node.id()) });
-            if !told.contains(&index) && !(track.kind == Kind::Insertion && deleted) {
+            if !(told.contains(&index) || track.kind == Kind::Insertion && deleted) {
                 self.changes[index].text.push_str(text);
                 told.push(index);
             }
@@ -822,7 +822,7 @@ impl Places {
         // A row, a cell or a table: its paragraphs.
         let mut inside = unit.descendants().filter_map(|d| self.by_node.get(&d.id()).copied());
         let first = inside.next()?;
-        let last = inside.last().unwrap_or(first);
+        let last = inside.next_back().unwrap_or(first);
         Some(((first, 0), (last, self.paragraphs[last].text.len())))
     }
 

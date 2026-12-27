@@ -239,7 +239,7 @@ pub fn set_head(header: &PHeader, source: Option<&PPara>, p: &mut Paragraph, hea
 }
 
 /// After a new style: `before` is the head `p` had, with the style `from`, which `to` replaces.
-pub fn restyle_head(header: &PHeader, source: Option<&PPara>, p: &mut Paragraph, before: &Head, from: &PParaPr, to: &PParaPr, again: bool, lines: &mut NativeLines) {
+pub fn restyle_head(header: &PHeader, source: Option<&PPara>, p: &mut Paragraph, before: &Head, (from, to, again): (&PParaPr, &PParaPr, bool), lines: &mut NativeLines) {
     let to = Head::of(to);
     let head = if again { to } else { before.restyled(&Head::of(from), &to) };
     set_head(header, source, p, head, lines);

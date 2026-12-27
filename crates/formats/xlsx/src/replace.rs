@@ -10,7 +10,7 @@ use roxmltree::Node;
 type Bounds = ((i32, i32), (i32, i32));
 
 /// The text a cell offers to the search: formula text (with `=`) or the stored text of a string cell.
-fn searchable(pkg: &Package, cell: Node, look_in: FindLookIn) -> DltResult<Option<String>> {
+fn searchable(pkg: &Package, strings: &sheet::SharedStrings, cell: Node, look_in: FindLookIn) -> DltResult<Option<String>> {
     if let Some(f) = sheet::child(cell, "f") {
         return Ok(match look_in {
             FindLookIn::Formulas => f.text().map(|text| format!("={text}")),
@@ -20,7 +20,7 @@ fn searchable(pkg: &Package, cell: Node, look_in: FindLookIn) -> DltResult<Optio
     let text = match cell.attribute("t").unwrap_or("n") {
         "s" => {
             let index: usize = cell.children().find(|n| n.tag_name().name() == "v").and_then(|v| v.text()).unwrap_or("").parse().map_err(invalid)?;
-            sheet::shared_string(pkg, index)?
+            strings.get(pkg, index)?
         }
         "inlineStr" => sheet::child(cell, "is").map(sheet::string_item_text).unwrap_or_default(),
         "str" | "n" => match sheet::child(cell, "v").and_then(|v| v.text()) {
@@ -136,8 +136,8 @@ pub(crate) fn replace_cells(pkg: &mut Package, part: &str, bounds: Option<Bounds
     let worksheet = sheets.get(index).ok_or_else(|| invalid("unknown worksheet"))?;
     let mut parser = Model::new_empty("replace", "en", "UTC", "en").map_err(invalid)?;
     let edits = {
-        let sheet_bytes = pkg.part(part)?.to_vec();
-        let d = sheet::document(&sheet_bytes)?;
+        let strings = sheet::SharedStrings::default();
+        let d = sheet::document(pkg.part(part)?)?;
         let Some(data) = sheet::child(d.root_element(), "sheetData") else { return Ok(Vec::new()) };
         let mut edits = Vec::new();
         for row in data.children().filter(Node::is_element) {
@@ -155,7 +155,7 @@ pub(crate) fn replace_cells(pkg: &mut Package, part: &str, bounds: Option<Bounds
                 let formula = sheet::child(cell, "f");
                 let has_formula = formula.is_some();
                 if options.look_in == FindLookIn::Values && formula.is_some_and(|f| f.attribute("t").is_some()) { continue; }
-                if !has_formula && searchable(pkg, cell, options.look_in)?.is_none() { continue; }
+                if !has_formula && searchable(pkg, &strings, cell, options.look_in)?.is_none() { continue; }
                 let Some(shown) = worksheet.cells.get(reference) else { continue };
                 // Range.Replace searches the formula bar even after a Find in values.
                 let text = if has_formula { shown.input.clone() } else { formula_bar_text(&shown.input, &shown.display, shown.numeric_value) };
@@ -246,7 +246,8 @@ mod tests {
             r#"<worksheet xmlns="{NS}"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="inlineStr"><is><t>大阪</t><rPh sb="0" eb="2"><t>オオサカ</t></rPh></is></c></row></sheetData></worksheet>"#
         );
         let doc = sheet::document(sheet.as_bytes()).unwrap();
-        let texts: Vec<Option<String>> = doc.descendants().filter(|n| n.has_tag_name((NS, "c"))).map(|c| searchable(&pkg, c, FindLookIn::Values).unwrap()).collect();
+        let shared = sheet::SharedStrings::default();
+        let texts: Vec<Option<String>> = doc.descendants().filter(|n| n.has_tag_name((NS, "c"))).map(|c| searchable(&pkg, &shared, c, FindLookIn::Values).unwrap()).collect();
         assert_eq!(texts, [Some("東京".to_owned()), Some("ab".to_owned()), Some("大阪".to_owned())]);
     }
 
@@ -258,8 +259,9 @@ mod tests {
         let sheet = format!(r#"<worksheet xmlns="{NS}"><sheetData><row r="14"><c r="A14" t="e"><v>#N/A</v></c></row></sheetData></worksheet>"#);
         let doc = sheet::document(sheet.as_bytes()).unwrap();
         let cell = doc.descendants().find(|n| n.has_tag_name((NS, "c"))).unwrap();
-        assert_eq!(searchable(&pkg, cell, FindLookIn::Formulas).unwrap(), Some("#N/A".to_owned()));
-        assert_eq!(searchable(&pkg, cell, FindLookIn::Values).unwrap(), Some("#N/A".to_owned()));
+        let shared = sheet::SharedStrings::default();
+        assert_eq!(searchable(&pkg, &shared, cell, FindLookIn::Formulas).unwrap(), Some("#N/A".to_owned()));
+        assert_eq!(searchable(&pkg, &shared, cell, FindLookIn::Values).unwrap(), Some("#N/A".to_owned()));
     }
 
     /// Excel 16 (COM): a percent-formatted 0.5 is found as `50%` in the formula bar; a thousands-formatted 1234 is found as 1234.

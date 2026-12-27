@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use designllm_contracts::{
-    sha256, AssetStore, Diagnostic, DltError, DltResult, EncodedOutput, Editability, ErrorCode, PixelRect, Primitive, RenderScene, Size,
+    sha256, AssetStore, Diagnostic, DltError, DltResult, EncodedOutput, Editability, ErrorCode, PixelRect, Primitive, Rect, RenderScene, Size,
     Style,
 };
 use designllm_package::opc::{self, ContentTypes, Relationship};
@@ -167,7 +167,7 @@ pub(crate) fn build_deck(title: &str, size: Size, slides: &[SlideSpec]) -> DltRe
         for picture in &slide.pictures {
             pkg.set_part(&picture.part, picture.bytes.clone())?;
             if let Some(extension) = ns::extension_for_mime(&picture.mime) {
-                if ct.defaults.get(extension).is_none() {
+                if !ct.defaults.contains_key(extension) {
                     ct.set_default(extension, &picture.mime);
                 }
             }
@@ -293,7 +293,8 @@ fn build_scene(scene: &RenderScene, assets: &dyn AssetStore) -> DltResult<SceneB
                     let height = (shaped.ascent + shaped.descent).max(1);
                     let top = origin.y - shaped.baseline;
                     let width = bounds.width.max(shaped.size.width).max(1);
-                    shapes.push_str(&text_box_xml(next_id, node_id, origin.x, top, width, height, text, &style, &mut diagnostics)?);
+                    let bounds = Rect { x: origin.x, y: top, width, height };
+                    shapes.push_str(&text_box_xml(next_id, node_id, bounds, text, &style, &mut diagnostics)?);
                 }
                 Primitive::Shape { node_id, bounds, shape, style } => {
                     if !SCENE_PRESETS.contains(&shape.as_str()) {
@@ -350,7 +351,8 @@ fn quantize_style(style: &Style, node_id: &str) -> DltResult<(Style, Option<Diag
     Ok((copy, Some(diagnostic)))
 }
 
-fn text_box_xml(id: u32, node_id: &str, x: i64, y: i64, width: i64, height: i64, text: &str, style: &Style, losses: &mut Vec<Diagnostic>) -> DltResult<String> {
+fn text_box_xml(id: u32, node_id: &str, bounds: Rect, text: &str, style: &Style, losses: &mut Vec<Diagnostic>) -> DltResult<String> {
+    let Rect { x, y, width, height } = bounds;
     let name = pxml::escape_attr(node_id)?;
     let run = pxml::escape_text(text)?;
     v12::unmapped_losses(style, Kind::Text, node_id, losses);
@@ -469,7 +471,7 @@ fn src_rect_xml(crop: &PixelRect, mime: &str, bytes: &[u8], node_id: &str, losse
 /// An edge of `pixels` out of `total` in 1/1000 %, rounded half up, and whether that rounding was exact.
 fn edge_milli(pixels: u64, total: u64) -> (u64, bool) {
     let scaled = pixels * 100_000;
-    ((scaled + total / 2) / total, scaled % total == 0)
+    ((scaled + total / 2) / total, scaled.is_multiple_of(total))
 }
 
 /// Pixel width and height from the header of a PNG, JPEG, GIF, or BMP picture. The caller has checked the magic bytes.

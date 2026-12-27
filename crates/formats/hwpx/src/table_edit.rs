@@ -370,13 +370,13 @@ fn split(doc: &mut FlowDocument, object_id: &str, (row, column): (usize, usize),
             buckets[r].push((placed[r][i].0, cell));
         }
     }
-    for r in ar..ar + ars {
+    for (r, bucket) in buckets.iter_mut().enumerate().skip(ar).take(ars) {
         for c in ac..ac + acs {
             if (r, c) == (ar, ac) {
                 continue;
             }
             let paragraph = Paragraph { id: new_id(), runs: Vec::new(), style_ref: style_ref.clone(), format: format.clone() };
-            buckets[r].push((c, TableCell { fill: None, vertical_align: Some("center".to_string()), padding: Default::default(),  id: new_id(), blocks: vec![FlowBlock::Paragraph(paragraph)], column_span: 1, row_span: 1 }));
+            bucket.push((c, TableCell { fill: None, vertical_align: Some("center".to_string()), padding: Default::default(),  id: new_id(), blocks: vec![FlowBlock::Paragraph(paragraph)], column_span: 1, row_span: 1 }));
         }
     }
     table.rows = buckets
@@ -473,8 +473,10 @@ mod tests {
             .join("\n")
     }
 
+    type CellRow = Vec<(u32, u32, String)>;
+
     /// The id of the first table of the document, and its rows as `(column span, row span, text)`.
-    fn first_table(bytes: &[u8]) -> (Id, Vec<Vec<(u32, u32, String)>>) {
+    fn first_table(bytes: &[u8]) -> (Id, Vec<CellRow>) {
         let (_, loaded) = doc::load_bytes(bytes, &NoAssets).expect("load");
         let table = loaded
             .flow

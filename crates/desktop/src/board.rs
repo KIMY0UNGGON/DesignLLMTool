@@ -44,7 +44,7 @@ pub fn arrange(kind: ArtifactKind, sizes: &[Size], zoom: f32) -> Vec<PageSlot> {
             let gap_y = SLIDE_GAP_Y.max(MIN_GAP_Y_SCREEN / zoom);
             let mut slots = Vec::with_capacity(sizes.len());
             let mut row_top = 0.0_f32;
-            for row in sizes.chunks(SLIDE_COLUMNS).enumerate().map(|(index, chunk)| (index, chunk)) {
+            for row in sizes.chunks(SLIDE_COLUMNS).enumerate() {
                 let (row_index, chunk) = row;
                 let mut x = 0.0_f32;
                 let mut row_height = 0.0_f32;

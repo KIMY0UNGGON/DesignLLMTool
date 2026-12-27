@@ -194,7 +194,7 @@ pub(crate) enum Work {
     },
     Home {
         ticket: u64,
-        request: HomeRequest,
+        request: Box<HomeRequest>,
     },
 }
 
@@ -356,7 +356,7 @@ impl RpcWorker {
 
     pub(crate) fn create_from_home(&self, ticket: u64, request: HomeRequest) -> DltResult<()> {
         self.send
-            .send(Work::Home { ticket, request })
+            .send(Work::Home { ticket, request: Box::new(request) })
             .map_err(|error| DltError::new(ErrorCode::Internal, error.to_string()))
     }
 

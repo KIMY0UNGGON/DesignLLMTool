@@ -262,7 +262,7 @@ fn apply_one(
                 if list.level > 8 {
                     return Err(invalid("the list level must be 0 to 8"));
                 }
-                let scheme_known = list.marker.as_deref().map_or(true, |scheme| NUMBERING_SCHEMES.contains(&scheme));
+                let scheme_known = list.marker.as_deref().is_none_or(|scheme| NUMBERING_SCHEMES.contains(&scheme));
                 if matches!(list.kind, TextListKind::Numbered) && !scheme_known {
                     return Err(invalid(format!("numbering scheme {:?} is not one PPTX has", list.marker.as_deref().unwrap_or_default())));
                 }
@@ -551,10 +551,9 @@ fn flat_of(rich: &RichText, paragraph: usize, range: &TextRange) -> DltResult<(u
 
 /// Font-only part of a patch, with sizes on the 1/100 pt grid. Reports rounding.
 fn font_part(patch: &StylePatch, kind: NodeKind, diagnostics: &mut Vec<Diagnostic>, node_id: &str) -> DltResult<StylePatch> {
-    if patch.font_family.is_some() || patch.font_size.is_some() || patch.bold.is_some() || patch.italic.is_some() || patch.color.is_some() || patch.underline.is_some() || patch.strikethrough.is_some() {
-        if matches!(kind, NodeKind::Image | NodeKind::Line) {
-            return Err(unsupported(format!("node {node_id} has no text; text formatting does not apply")));
-        }
+    if (patch.font_family.is_some() || patch.font_size.is_some() || patch.bold.is_some() || patch.italic.is_some() || patch.color.is_some() || patch.underline.is_some() || patch.strikethrough.is_some())
+        && matches!(kind, NodeKind::Image | NodeKind::Line) {
+        return Err(unsupported(format!("node {node_id} has no text; text formatting does not apply")));
     }
     let mut font = StylePatch {
         font_family: patch.font_family.clone(),
@@ -869,10 +868,7 @@ fn change_layout_placeholders(
                     return Err(DltError::new(ErrorCode::AlreadyExists, format!("id {id} is already in use")));
                 }
                 // An empty placeholder: no fill and no outline, the text of the layout's own style.
-                let mut style = Style::default();
-                style.fill = "none".into();
-                style.stroke = "none".into();
-                style.stroke_width = 0;
+                let style = Style { fill: "none".into(), stroke: "none".into(), stroke_width: 0, ..Style::default() };
                 let node = Node {
                     id: id.clone(),
                     kind: NodeKind::Text,
@@ -938,7 +934,7 @@ fn add_node(
     if ids_in_use(&state.pages).contains(&node.id) {
         return Err(DltError::new(ErrorCode::AlreadyExists, format!("id {} is already in use", node.id)));
     }
-    if node.children.iter().next().is_some() {
+    if !node.children.is_empty() {
         return Err(unsupported("nested nodes are not supported for slides"));
     }
     if node.layout.is_some() || !node.interactions.is_empty() || !node.variants.is_empty() {

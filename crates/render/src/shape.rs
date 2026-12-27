@@ -352,25 +352,24 @@ pub(crate) fn shape(book: &FontBook, text: &str, style: &Style) -> DltResult<Sha
             let next = if k + 1 < glyphs.len() { pen_xs[k + 1 - first] } else { seg_end };
             glyphs[k].advance_x = next - pen_xs[k - first];
         }
-        // Clusters: [cluster start grapheme, next cluster start grapheme or segment end).
-        let mut cluster_starts: Vec<u32> = glyphs[first..].iter().map(|g| g.grapheme_start).collect();
-        cluster_starts.sort_unstable();
-        cluster_starts.dedup();
-        for (ci, &gs) in cluster_starts.iter().enumerate() {
-            let ge = cluster_starts.get(ci + 1).copied().unwrap_or(seg.graphemes.end as u32);
-            let members: Vec<usize> = (first..glyphs.len()).filter(|&k| glyphs[k].grapheme_start == gs).collect();
-            let x0 = members.iter().map(|&k| pen_xs[k - first]).min().unwrap_or(pen);
-            let adv: i64 = members.iter().map(|&k| glyphs[k].advance_x).sum();
-            for &k in &members { glyphs[k].grapheme_end = ge; }
+        // A script can reorder glyphs even in an LTR buffer. Sort indices, keeping the paint order intact.
+        let mut order: Vec<_> = (first..glyphs.len()).collect();
+        order.sort_unstable_by_key(|&k| glyphs[k].grapheme_start);
+        let mut ge = seg.graphemes.end as u32;
+        while let Some(&k) = order.last() {
+            let gs = glyphs[k].grapheme_start;
+            let mut x0 = pen_xs[k - first];
+            let mut adv = 0;
+            while let Some(i) = order.pop_if(|i| glyphs[*i].grapheme_start == gs) {
+                x0 = x0.min(pen_xs[i - first]);
+                adv += glyphs[i].advance_x;
+                glyphs[i].grapheme_end = ge;
+            }
             let span = i64::from(ge - gs).max(1);
             for g in gs..ge { caret[g as usize] = x0 + mul_div_round(adv, i64::from(g - gs), span); }
+            ge = gs;
         }
-        // Graphemes of the segment without any glyph keep the running pen.
-        let covered: std::collections::BTreeSet<u32> = cluster_starts.iter().copied().collect();
-        if cluster_starts.is_empty() || cluster_starts[0] as usize > seg.graphemes.start {
-            let limit = cluster_starts.first().copied().unwrap_or(seg.graphemes.end as u32);
-            for g in seg.graphemes.start as u32..limit { if !covered.contains(&g) { caret[g as usize] = pen; } }
-        }
+        caret[seg.graphemes.start..ge as usize].fill(pen);
         pen = seg_end;
     }
     caret[n] = pen;

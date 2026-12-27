@@ -50,7 +50,7 @@ impl IdMap {
     pub fn from_mappings(m: &BTreeMap<Id, serde_json::Value>) -> DltResult<Self> {
         let mut map = IdMap::default();
         for (id, v) in m {
-            let loc: NodeLoc = serde_json::from_value(v.clone()).map_err(|e| DltError::new(ErrorCode::IntegrityError, format!("HWP mapping for {id} is invalid: {e}")))?;
+            let loc = NodeLoc::deserialize(v).map_err(|e| DltError::new(ErrorCode::IntegrityError, format!("HWP mapping for {id} is invalid: {e}")))?;
             map.insert(id.clone(), loc);
         }
         Ok(map)
@@ -145,10 +145,10 @@ pub(crate) fn logical_text_of(p: &RParagraph, atoms: &[(usize, usize)]) -> Strin
     let chars: Vec<char> = p.text.chars().collect();
     let mut text = String::new();
     for (index, c) in chars.iter().enumerate() {
-        text.extend(std::iter::repeat(OBJECT_REPLACEMENT).take(atoms.iter().filter(|&&(pos, _)| pos == index).count()));
+        text.extend(std::iter::repeat_n(OBJECT_REPLACEMENT, atoms.iter().filter(|&&(pos, _)| pos == index).count()));
         text.push(*c);
     }
-    text.extend(std::iter::repeat(OBJECT_REPLACEMENT).take(atoms.iter().filter(|&&(pos, _)| pos == chars.len()).count()));
+    text.extend(std::iter::repeat_n(OBJECT_REPLACEMENT, atoms.iter().filter(|&&(pos, _)| pos == chars.len()).count()));
     text
 }
 
@@ -404,7 +404,7 @@ impl<'a> Builder<'a> {
         let style_at = |i: usize| p.char_shape_id_at(i).unwrap_or(0);
         // The ratio (장평) and the position (글자 위치) are kept in the model but not drawn: the flow has no width scale and no
         // glyph offset. A shape with either one is reported, not dropped silently.
-        let shapes: BTreeSet<u32> = (0..n).map(|i| style_at(i)).collect();
+        let shapes: BTreeSet<u32> = (0..n).map(&style_at).collect();
         if shapes.iter().any(|&id| self.doc.doc_info.char_shapes.get(id as usize).is_some_and(|cs| cs.ratios.iter().any(|&r| r != 0 && r != 100))) {
             self.diag("hwp_char_ratio_not_rendered", "Character width ratio (장평) is kept but not drawn", None, false);
         }
@@ -670,9 +670,8 @@ mod tests {
         use crate::bin_data::tests::{lazy, Bomb};
         use std::sync::{atomic::AtomicUsize, Arc};
         let [small, large, bomb] = [3, 5, 10 << 30].map(|len| Arc::new(Bomb { len, reads: AtomicUsize::new(0) }));
-        let mut doc = Document::default();
         // Storage ids out of position order: picture 1 shows the first item (storage id 2).
-        doc.bin_data_content = vec![lazy(2, &small), lazy(1, &large), lazy(3, &bomb)];
+        let mut doc = Document { bin_data_content: vec![lazy(2, &small), lazy(1, &large), lazy(3, &bomb)], ..Document::default() };
         let mut section = rhwp::model::document::Section::default();
         let mut paragraph = RParagraph::default();
         for id in [1, 2, 3] {

@@ -75,11 +75,11 @@ mod tests {
         let tokens = BTreeMap::from([("t".to_string(), TokenDef { name: "Token".into(), values: TokenValues::Color { light: "#000000".into(), dark: "#ffffff".into() } })]);
         let design_system = DesignSystemRef { artifact_id: "system".into(), revision: 3 };
 
-        let kept = probe.sync_design_system_with_policy(&artifact, &tokens, Some(&design_system), DirectFormattingPolicy::Keep).err().expect("Keep must reach the engine");
+        let kept = probe.sync_design_system_with_policy(&artifact, &tokens, Some(&design_system), DirectFormattingPolicy::Keep).expect_err("Keep must reach the engine");
         assert_eq!(kept.message, "sync_design_system reached");
         assert_eq!(*probe.sync_calls.lock().unwrap(), [(artifact.id.clone(), vec!["t".to_string()], Some(design_system.clone()))], "Keep passes its arguments on unchanged");
 
-        let cleared = probe.sync_design_system_with_policy(&artifact, &tokens, Some(&design_system), DirectFormattingPolicy::Clear).err().expect("Clear must be refused");
+        let cleared = probe.sync_design_system_with_policy(&artifact, &tokens, Some(&design_system), DirectFormattingPolicy::Clear).expect_err("Clear must be refused");
         assert_eq!(cleared.code, ErrorCode::UnsupportedOperation);
         assert_eq!(probe.sync_calls.lock().unwrap().len(), 1);
     }
@@ -88,7 +88,7 @@ mod tests {
     fn keep_on_an_engine_without_sync_is_unsupported() {
         let artifact = Artifact::new(ArtifactKind::Canvas, "policy probe", "probe", ArtifactBody::Canvas(CanvasDocument::default()));
         for policy in [DirectFormattingPolicy::Keep, DirectFormattingPolicy::Clear] {
-            let refused = NoSyncProbe.sync_design_system_with_policy(&artifact, &BTreeMap::new(), None, policy).err().expect("no sync");
+            let refused = NoSyncProbe.sync_design_system_with_policy(&artifact, &BTreeMap::new(), None, policy).expect_err("no sync");
             assert_eq!(refused.code, ErrorCode::UnsupportedOperation, "{policy:?}");
         }
     }

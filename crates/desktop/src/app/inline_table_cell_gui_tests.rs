@@ -1368,7 +1368,7 @@ fn table_merge_moves_the_covered_text_to_the_anchor_and_one_undo_restores_each_m
     assert_eq!(cell_text(&mut host, &canvas, &ids[2][0]), "다\n라", "unmerge keeps the joined text at the anchor");
     window.app.invoke("edit.undo", json!({})).expect("undo the unmerge");
     app.idle(&mut window, &mut host, 4);
-    assert!(table_of(&mut host, &canvas).cell_spans.get(&ids[2][0]).is_some(), "one undo restores the 1 × 2 merge");
+    assert!(table_of(&mut host, &canvas).cell_spans.contains_key(&ids[2][0]), "one undo restores the 1 × 2 merge");
     window.app.invoke("edit.undo", json!({})).expect("undo the 1 × 2 merge");
     app.idle(&mut window, &mut host, 4);
     assert!(table_of(&mut host, &canvas).cell_spans.is_empty());

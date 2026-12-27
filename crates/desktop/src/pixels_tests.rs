@@ -175,7 +175,7 @@ fn pixels_that_do_not_match_their_answer_are_refused() {
         Wrong(answer(1, 1, 4), vec![vec![0; 3], vec![0]]),
         Wrong(json!({ "id": "s" }), vec![vec![0; 4]]),
     ] {
-        let error = Previews::default().render(&host, 1, Value::Null).err().expect("refused");
+        let error = Previews::default().render(&host, 1, Value::Null).expect_err("refused");
         assert_eq!(error.code, ErrorCode::IntegrityError, "{}", host.0);
     }
 }

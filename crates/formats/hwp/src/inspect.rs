@@ -614,17 +614,17 @@ fn list_end_flag(r: &Record) -> bool { r.payload.get(3).map(|b| b & 0x80 != 0).u
 /// nchars; no other paragraph may carry it.
 pub fn list_end_problems(records: &[Record], tree: &[RecNode]) -> Vec<String> {
     let mut problems = Vec::new();
-    let check_list = |paras: &[&RecNode], scope: &str, problems: &mut Vec<String>| {
+    fn check_list(records: &[Record], paras: &[&RecNode], scope: &str, problems: &mut Vec<String>) {
         for (k, node) in paras.iter().enumerate() {
             let last = k + 1 == paras.len();
             if list_end_flag(&records[node.index]) != last {
                 problems.push(format!("{scope}: paragraph {k} of {} has list-end flag {}", paras.len(), !last));
             }
         }
-    };
+    }
     let top: Vec<&RecNode> = tree.iter().filter(|n| records[n.index].tag == TAG_PARA_HEADER).collect();
-    check_list(&top, "section body", &mut problems);
-    fn walk(records: &[Record], node: &RecNode, problems: &mut Vec<String>, check: &dyn Fn(&[&RecNode], &str, &mut Vec<String>)) {
+    check_list(records, &top, "section body", &mut problems);
+    fn walk(records: &[Record], node: &RecNode, problems: &mut Vec<String>) {
         for child in &node.children {
             if records[child.index].tag == TAG_CTRL_HEADER {
                 let id = records[child.index].payload.get(0..4).map(|b| ctrl_id_string(u32::from_le_bytes(b.try_into().unwrap()))).unwrap_or_default();
@@ -633,18 +633,18 @@ pub fn list_end_problems(records: &[Record], tree: &[RecNode]) -> Vec<String> {
                     let mut started = false;
                     for g in &child.children {
                         match records[g.index].tag {
-                            TAG_LIST_HEADER => { if started { check(&cell, "table cell", problems); } cell.clear(); started = true; }
+                            TAG_LIST_HEADER => { if started { check_list(records, &cell, "table cell", problems); } cell.clear(); started = true; }
                             TAG_PARA_HEADER if started => cell.push(g),
                             _ => {}
                         }
                     }
-                    if started { check(&cell, "table cell", problems); }
+                    if started { check_list(records, &cell, "table cell", problems); }
                 }
-                for g in &child.children { if records[g.index].tag == TAG_PARA_HEADER { walk(records, g, problems, check); } }
+                for g in &child.children { if records[g.index].tag == TAG_PARA_HEADER { walk(records, g, problems); } }
             }
         }
     }
-    for node in &top { walk(records, node, &mut problems, &check_list); }
+    for node in &top { walk(records, node, &mut problems); }
     problems
 }
 

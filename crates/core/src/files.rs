@@ -622,13 +622,15 @@ fn holds(target: &Target, hash: &str) -> DltResult<bool> {
     Ok(true)
 }
 
+type PendingRefusal = (DltError, Vec<PendingRow>);
+
 /// [`check_target`], except that a refusal of the existing file comes back (instead of as the
 /// error) with the pending rows that earlier attempts of this revision left on the same file
 /// after their rename; the caller decides whether one of them is this publication's result.
 /// Such a retry does not compare expected_target_hash again: the file already holds this
 /// publication's bytes, which the retry would have written.
 #[allow(clippy::too_many_arguments)]
-fn check_target_or_pending(conn: &Connection, root: &Path, raw: &str, overwrite: bool, expected: Option<&str>, artifact_id: &str, revision: Revision, snapshot: &str, purpose: &str, strict: bool) -> DltResult<(Target, Option<(DltError, Vec<PendingRow>)>)> {
+fn check_target_or_pending(conn: &Connection, root: &Path, raw: &str, overwrite: bool, expected: Option<&str>, artifact_id: &str, revision: Revision, snapshot: &str, purpose: &str, strict: bool) -> DltResult<(Target, Option<PendingRefusal>)> {
     let target = target_location(root, raw, strict)?;
     match check_target_state(&target, overwrite, expected) {
         Ok(()) => Ok((target, None)),
@@ -843,15 +845,17 @@ pub(crate) fn export_encoded(engine: &dyn EngineAdapter, artifact: &Artifact, re
             if laid_out.pages.is_empty() {
                 return Err(invalid("the workbook has no printable pages"));
             }
-            if let Some(indices) = request.page_indices.as_deref() {
+            let scene = if let Some(indices) = request.page_indices.as_deref() {
                 if indices.is_empty() {
                     return Err(invalid("page_indices is empty"));
                 }
-                if let Some(missing) = indices.iter().find(|&&i| !laid_out.pages.iter().any(|p| p.page_index == i)) {
+                if let Some(missing) = indices.iter().find(|&&i| i as usize >= laid_out.pages.len()) {
                     return Err(invalid(format!("page_indices names page {missing}, but the workbook has {} pages (0 to {})", laid_out.pages.len(), laid_out.pages.len() - 1)));
                 }
-            }
-            let scene = designllm_workbook_render::select_pages(&laid_out, request.page_indices.as_deref());
+                designllm_workbook_render::select_pages(&laid_out, Some(indices))
+            } else {
+                laid_out
+            };
             let mut output = ctx.renderer.encode(&scene, format, &request.profile, ctx.assets)?;
             output.diagnostics.extend(engine.validate(artifact, ctx));
             return Ok(output);

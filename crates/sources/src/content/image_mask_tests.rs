@@ -12,13 +12,13 @@ fn operators(data: &[u8]) -> Vec<String> {
 }
 
 fn refusal(data: &[u8]) -> &'static str {
-    decode_operations(data).err().expect("the stream is refused").code()
+    decode_operations(data).expect_err("the stream is refused").code()
 }
 
 /// `BI /IM true` with the given size and no BitsPerComponent, then `count` data bytes of 0x55, then `tail`.
 fn image_mask(width: u32, height: u32, count: usize, tail: &[u8]) -> Vec<u8> {
     let mut data = format!("BI /IM true /W {width} /H {height} ID ").into_bytes();
-    data.extend(std::iter::repeat(0x55u8).take(count));
+    data.extend(std::iter::repeat_n(0x55u8, count));
     data.extend_from_slice(tail);
     data
 }

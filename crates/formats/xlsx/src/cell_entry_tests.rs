@@ -100,41 +100,43 @@ fn cell_entry_respects_existing_text_and_number_formats() {
 
 #[test]
 fn cell_entry_1904_dates_and_imported_precision_are_preserved() {
-    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
-        let assets = TestAssets::default();
-        let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
-        let initial = new_book_of_kind(&assets, kind);
-        let mut pkg = package_of(&initial, &assets);
-        let part = sheet::parts(&pkg).unwrap().remove(0);
-        let changed = sheet::set_cell(&pkg, &part, "C1", 1, 3, "1234567890123456").unwrap();
-        pkg.set_part(&part, changed).unwrap();
-        let workbook = pkg.part("xl/workbook.xml").unwrap().to_vec();
-        let doc = sheet::document(&workbook).unwrap();
-        let root = doc.root_element();
-        let change = match sheet::child(root, "workbookPr") {
-            Some(node) => designllm_package::xml::set_attribute(&workbook, &node.range(), "date1904", "1").unwrap(),
-            None => designllm_package::xml::insert_child(&workbook, &root.range(), root.children().find(|n| n.is_element()).map(|n| n.range().start), "<workbookPr date1904=\"1\"/>").unwrap(),
-        };
-        pkg.set_part("xl/workbook.xml", designllm_package::xml::apply_checked(&workbook, vec![change]).unwrap()).unwrap();
-        let asset = assets.put(&pkg.encode().unwrap(), mime(kind)).unwrap();
-        let opened = WorkbookEngine.open(&OpenInput { kind, title: "1904".into(), asset }, &ctx).unwrap();
-        let book = apply_ops(&opened, &assets, vec![set_text("1!A1", "2024-01-02"), set_text("1!A2", "12:00"), set_text("1!A3", "100"), set_text("1!A4", "2024-01-02 12:00")]);
-        let book = apply_ops(&book, &assets, vec![set_text("1!B1", "7"), set_text("1!B2", "8")]);
-        let saved = WorkbookEngine.encode_native(&book, &ctx).unwrap();
-        let result = Package::open(&saved.bytes).unwrap();
-        let xml = result.part(&part).unwrap();
-        let doc = sheet::document(xml).unwrap();
-        let raw = |address: &str| doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address))
-            .and_then(|n| sheet::child(n, "v")).and_then(|n| n.text()).unwrap_or_else(|| panic!("missing numeric {address}: {}", String::from_utf8_lossy(xml))).to_owned();
-        assert_eq!(raw("A1"), "43831");
-        assert_eq!(raw("A2"), "0.5");
-        assert_eq!(raw("A3"), "100");
-        assert_eq!(raw("A4"), "43831.5");
-        assert_eq!(raw("C1"), "1234567890123456", "editing other cells must not change imported precision");
-        let asset = assets.put(&saved.bytes, &saved.mime).unwrap();
-        let reopened = WorkbookEngine.open(&OpenInput { kind, title: "reopened".into(), asset }, &ctx).unwrap();
-        assert_eq!(sheets(&reopened).unwrap()[0].cells["A1"].display, "2024-01-02");
-    }
+    builtin_formats::with_locale("ko-KR", || {
+        for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+            let assets = TestAssets::default();
+            let ctx = EngineContext { assets: &assets, renderer: &NoRenderer };
+            let initial = new_book_of_kind(&assets, kind);
+            let mut pkg = package_of(&initial, &assets);
+            let part = sheet::parts(&pkg).unwrap().remove(0);
+            let changed = sheet::set_cell(&pkg, &part, "C1", 1, 3, "1234567890123456").unwrap();
+            pkg.set_part(&part, changed).unwrap();
+            let workbook = pkg.part("xl/workbook.xml").unwrap().to_vec();
+            let doc = sheet::document(&workbook).unwrap();
+            let root = doc.root_element();
+            let change = match sheet::child(root, "workbookPr") {
+                Some(node) => designllm_package::xml::set_attribute(&workbook, &node.range(), "date1904", "1").unwrap(),
+                None => designllm_package::xml::insert_child(&workbook, &root.range(), root.children().find(|n| n.is_element()).map(|n| n.range().start), "<workbookPr date1904=\"1\"/>").unwrap(),
+            };
+            pkg.set_part("xl/workbook.xml", designllm_package::xml::apply_checked(&workbook, vec![change]).unwrap()).unwrap();
+            let asset = assets.put(&pkg.encode().unwrap(), mime(kind)).unwrap();
+            let opened = WorkbookEngine.open(&OpenInput { kind, title: "1904".into(), asset }, &ctx).unwrap();
+            let book = apply_ops(&opened, &assets, vec![set_text("1!A1", "2024-01-02"), set_text("1!A2", "12:00"), set_text("1!A3", "100"), set_text("1!A4", "2024-01-02 12:00")]);
+            let book = apply_ops(&book, &assets, vec![set_text("1!B1", "7"), set_text("1!B2", "8")]);
+            let saved = WorkbookEngine.encode_native(&book, &ctx).unwrap();
+            let result = Package::open(&saved.bytes).unwrap();
+            let xml = result.part(&part).unwrap();
+            let doc = sheet::document(xml).unwrap();
+            let raw = |address: &str| doc.descendants().find(|n| n.tag_name().name() == "c" && n.attribute("r") == Some(address))
+                .and_then(|n| sheet::child(n, "v")).and_then(|n| n.text()).unwrap_or_else(|| panic!("missing numeric {address}: {}", String::from_utf8_lossy(xml))).to_owned();
+            assert_eq!(raw("A1"), "43831");
+            assert_eq!(raw("A2"), "0.5");
+            assert_eq!(raw("A3"), "100");
+            assert_eq!(raw("A4"), "43831.5");
+            assert_eq!(raw("C1"), "1234567890123456", "editing other cells must not change imported precision");
+            let asset = assets.put(&saved.bytes, &saved.mime).unwrap();
+            let reopened = WorkbookEngine.open(&OpenInput { kind, title: "reopened".into(), asset }, &ctx).unwrap();
+            assert_eq!(sheets(&reopened).unwrap()[0].cells["A1"].display, "2024-01-02");
+        }
+    })
 }
 
 #[test]
@@ -262,25 +264,27 @@ fn excel_entry_types_formats_and_error_constants() {
 
 #[test]
 fn excel_entry_fill_month_ends_ordinals_and_reference_edges() {
-    let assets = TestAssets::default();
-    let fill = |source: &str, dest: &str| sheet_edit(OfficeEdit::AutoFill { source: source.into(), destination: dest.into(), kind: AutoFillKind::Default });
-    let book = apply_ops(&new_book(&assets), &assets, vec![
-        set_text("1!A1", "2024-01-31"), set_text("1!A2", "2024-02-29"), fill("A1:A2", "A1:A5"),
-        set_text("1!B1", "1st"), fill("B1", "B1:B23"), set_text("1!C6", "Q1"), fill("C6", "C1:C6"),
-        set_text("1!H1", "Item001"), fill("H1", "D1:H1"), set_text("1!H2", "1위"), fill("H2", "D2:H2"),
-        set_text("1!H3", "=SUM($A$3:A3)"), fill("H3", "D3:H3"), set_text("1!H4", "1분기"), fill("H4", "H4:H8"),
-    ]);
-    let reopened = reopen_entry(&book, &assets, "126");
-    let cells = &sheets(&reopened).unwrap()[0].cells;
-    for (addr, expected) in [("A3", "2024-03-31"), ("A4", "2024-04-30"), ("A5", "2024-05-31"), ("B2", "2nd"),
-        ("B3", "3rd"), ("B11", "11th"), ("B13", "13th"), ("B21", "21st"), ("B22", "22nd"), ("B23", "23rd"),
-        ("C5", "Q4"), ("C1", "Q4"), ("G1", "Item000"), ("D1", "Item003"), ("D2", "3위"), ("G3", "#REF!"), ("H8", "5분기")] {
-        assert_eq!(cells[addr].display, expected, "{addr}");
-    }
-    assert_eq!(cells["G3"].input, "=SUM(#REF!)");
-    assert_eq!(translate_formula(r#"=SUM(A1:$B$2)&"A1:B2""#, -1, 0).unwrap(), r#"=SUM(#REF!)&"A1:B2""#);
-    assert_eq!(translate_formula("=SUM($A$3:XFD3)", 0, 1).unwrap(), "=SUM(#REF!)");
-    assert_eq!(translate_formula("=SUM(A1:A1048576)", 1, 0).unwrap(), "=SUM(#REF!)");
+    builtin_formats::with_locale("ko-KR", || {
+        let assets = TestAssets::default();
+        let fill = |source: &str, dest: &str| sheet_edit(OfficeEdit::AutoFill { source: source.into(), destination: dest.into(), kind: AutoFillKind::Default });
+        let book = apply_ops(&new_book(&assets), &assets, vec![
+            set_text("1!A1", "2024-01-31"), set_text("1!A2", "2024-02-29"), fill("A1:A2", "A1:A5"),
+            set_text("1!B1", "1st"), fill("B1", "B1:B23"), set_text("1!C6", "Q1"), fill("C6", "C1:C6"),
+            set_text("1!H1", "Item001"), fill("H1", "D1:H1"), set_text("1!H2", "1위"), fill("H2", "D2:H2"),
+            set_text("1!H3", "=SUM($A$3:A3)"), fill("H3", "D3:H3"), set_text("1!H4", "1분기"), fill("H4", "H4:H8"),
+        ]);
+        let reopened = reopen_entry(&book, &assets, "126");
+        let cells = &sheets(&reopened).unwrap()[0].cells;
+        for (addr, expected) in [("A3", "2024-03-31"), ("A4", "2024-04-30"), ("A5", "2024-05-31"), ("B2", "2nd"),
+            ("B3", "3rd"), ("B11", "11th"), ("B13", "13th"), ("B21", "21st"), ("B22", "22nd"), ("B23", "23rd"),
+            ("C5", "Q4"), ("C1", "Q4"), ("G1", "Item000"), ("D1", "Item003"), ("D2", "3위"), ("G3", "#REF!"), ("H8", "5분기")] {
+            assert_eq!(cells[addr].display, expected, "{addr}");
+        }
+        assert_eq!(cells["G3"].input, "=SUM(#REF!)");
+        assert_eq!(translate_formula(r#"=SUM(A1:$B$2)&"A1:B2""#, -1, 0).unwrap(), r#"=SUM(#REF!)&"A1:B2""#);
+        assert_eq!(translate_formula("=SUM($A$3:XFD3)", 0, 1).unwrap(), "=SUM(#REF!)");
+        assert_eq!(translate_formula("=SUM(A1:A1048576)", 1, 0).unwrap(), "=SUM(#REF!)");
+    })
 }
 
 #[test]
@@ -324,6 +328,76 @@ fn excel_entry_relative_and_deleted_names_keep_the_original_formula() {
 }
 
 #[test]
+fn midb_caches_preserve_lone_utf16_units_and_literal_tokens() {
+    // Excel 16, ko-KR. See docs/office/excel-final-polish-model.md.
+    builtin_formats::with_locale("ko-KR", check_midb_caches);
+}
+
+fn check_midb_caches() {
+    let cases = [
+        ("=MIDB(A1,2,2)", "_xDE03_"),
+        ("=MIDB(\"😃\",1,1)", "_xD83D_"),
+        ("=MIDB(A2,1,7)", "_x005F_xDE03_"),
+        ("=MIDB(A3,1,8)", "_x005F_xDE03__xD83D_"),
+        ("=MIDB(A3,8,2)", "😃"),
+        ("=MIDB(\"😃_xDE03_\",2,8)", "_xDE03__x005F_xDE03_"),
+        ("=MIDB(\"😃\",2,2)", "_xDE03_"),
+        ("=MIDB(\"😃😃\",2,2)", "_xDE03__xD83D_"),
+        ("=MIDB(\"_xDE03_\",1,7)", "_x005F_xDE03_"),
+        ("=MIDB(\"😃xDE03_\",2,7)", "_xDE03_xDE03_"),
+        ("=MIDB(\"😃x0041_\",2,7)", "_xDE03_x0041_"),
+        ("=LEFT(\"A😃B\",2)", "A😃"),
+        ("=RIGHT(\"A😃B\",2)", "😃B"),
+        ("=LEFT(\"😃😃A\",2)", "😃😃"),
+        ("=RIGHT(\"😃😃A\",2)", "😃A"),
+        ("=MID(\"A😃B\",2,1)", "_xD83D_"),
+        ("=REPLACE(\"A😃B\",1,2,\"X\")", "X_xDE03_B"),
+        ("=REPLACEB(\"A😃B\",1,2,\"X\")", "X_xDE03_B"),
+        ("=REPLACE(\"한😃B\",3,0,\"Y\")", "한_xD83D_Y_xDE03_B"),
+        ("=REPLACEB(\"한😃B\",4,0,\"Y\")", "한_xD83D_Y_xDE03_B"),
+        ("=B1", "_xDE03_"),
+        ("=$B$21", "_xDE03_"),
+        ("=B3", "_x005F_xDE03_"),
+        ("=REPLACEB(\"한😃B\",2,0,\"Y\")", " Y"),
+        ("=REPLACEB(\"A한C\",3,0,\"Y\")", "A Y"),
+        ("=REPLACEB(\"한자\",4,0,\"Y\")", "한자Y"),
+        ("=REPLACEB(\"漢字B\",4,0,\"\")", "漢 "),
+        ("=REPLACEB(\"한😃B\",4,0,\"\")", "한😃B"),
+    ];
+    for kind in [ArtifactKind::Xlsx, ArtifactKind::Xlsm] {
+        let assets = TestAssets::default();
+        let mut ops = vec![set_text("1!A1", "😃"), set_text("1!A2", "_xDE03_"), set_text("1!A3", "_xDE03_😃")];
+        for (i, (formula, _)) in cases.iter().enumerate() {
+            ops.push(set_text(&format!("1!B{}", i + 1), formula));
+        }
+        let book = apply_ops(&new_book_of_kind(&assets, kind), &assets, ops);
+        let mut pkg = package_of(&book, &assets);
+        let xml = sheet_xml_of(&book, &assets);
+        let doc = sheet::document(xml.as_bytes()).unwrap();
+        for (i, (formula, expected)) in cases.iter().enumerate() {
+            let addr = format!("B{}", i + 1);
+            let cell = doc.descendants().find(|n| n.attribute("r") == Some(&addr)).unwrap();
+            let stored = formula[1..].replace("_xDE03_", "_x005F_xDE03_");
+            assert_eq!(sheet::child(cell, "f").unwrap().text(), Some(stored.as_str()));
+            assert_eq!(sheets(&book).unwrap()[0].cells[&addr].input, *formula);
+            assert_eq!(sheet::child(cell, "v").unwrap().text(), Some(*expected), "{formula}");
+        }
+        calc::set_mode(&mut pkg, WorkbookCalcMode::Manual).unwrap();
+        let (model, state) = read_calc(&pkg.encode().unwrap(), Some(&BTreeSet::new())).unwrap();
+        assert!(!state.pending);
+        assert_eq!(model.get_formatted_cell_value(0, 11, 2).unwrap(), "_xDE03_x0041_");
+        // An old literal cache is distinct even when the new result looks identical in a Rust string.
+        let part = sheet::parts(&pkg).unwrap().remove(0);
+        let old = xml.replacen(">_xDE03_</v>", ">_x005F_xDE03_</v>", 1);
+        assert_ne!(old, xml);
+        pkg.set_part(&part, old.as_bytes().to_vec()).unwrap();
+        let (_, state) = read_calc(&pkg.encode().unwrap(), Some(&BTreeSet::new())).unwrap();
+        assert!(state.pending);
+        assert_eq!(pkg.part(&part).unwrap(), old.as_bytes());
+    }
+}
+
+#[test]
 fn excel_entry_xstring_roundtrip_cells_caches_and_literal_tokens() {
     let controls: String = (0..32).map(char::from).collect();
     let literal = "_x0007_한글_x005F_x0007_&<>";
@@ -360,6 +434,8 @@ fn excel_entry_xstring_roundtrip_cells_caches_and_literal_tokens() {
         assert_eq!(model.get_formatted_cell_value(0, 1, 3).unwrap(), "\x01");
         assert_eq!(model.get_formatted_cell_value(0, 1, 4).unwrap(), literal);
         pkg.set_part("xl/sharedStrings.xml", br#"<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><r><t>a_x0007_</t></r><r><t>b</t></r><rPh><t>ignored</t></rPh></si></sst>"#.to_vec()).unwrap();
-        assert_eq!(sheet::shared_string(&pkg, 0).unwrap(), "a\x07b");
+        let strings = sheet::SharedStrings::default();
+        assert_eq!(strings.get(&pkg, 0).unwrap(), "a\x07b");
+        assert!(strings.get(&pkg, 1).is_err());
     }
 }

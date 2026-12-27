@@ -581,7 +581,9 @@ fn compare_picture(a: &[Record], na: &RecNode, b: &[Record], nb: &RecNode) -> Op
     let (ra, rb) = (&a[na.index], &b[nb.index]);
     if ra.payload.get(0..4) != Some(&b" osg"[..]) || rb.payload.get(0..4) != Some(&b" osg"[..]) || ra.level != rb.level { return Some("the control is not the same picture object".into()); }
     let masked = |p: &[u8], ranges: &[std::ops::Range<usize>]| { let mut v = p.to_vec(); for r in ranges { blank(&mut v, r.clone()); } v };
-    if ra.payload.len() != rb.payload.len() || masked(&ra.payload, &[16..24]) != masked(&rb.payload, &[16..24]) { return Some("picture CTRL_HEADER changed outside its size".into()); }
+    let size = 16..24;
+    let header_mask = std::slice::from_ref(&size);
+    if ra.payload.len() != rb.payload.len() || masked(&ra.payload, header_mask) != masked(&rb.payload, header_mask) { return Some("picture CTRL_HEADER changed outside its size".into()); }
     if na.children.len() != nb.children.len() { return Some(format!("picture child count {} -> {}", na.children.len(), nb.children.len())); }
     for (x, y) in na.children.iter().zip(&nb.children) {
         let (rx, ry) = (&a[x.index], &b[y.index]);

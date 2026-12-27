@@ -74,7 +74,7 @@ fn repository_root() -> PathBuf {
 fn geometry() -> PdfPageGeometry {
     let page = PdfBox { x_min: 0, y_min: 0, x_max: 7_772_400, y_max: 10_058_400 };
     PdfPageGeometry {
-        media_box: page.clone(),
+        media_box: page,
         crop_box: page,
         user_unit: "1".into(),
         rotation_degrees: 0,

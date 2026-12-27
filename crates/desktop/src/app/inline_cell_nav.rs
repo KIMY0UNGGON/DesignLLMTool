@@ -886,7 +886,7 @@ impl DesktopApp {
                     let press = ui.input(|input| input.pointer.press_origin()).or(response.interact_pointer_pos()).unwrap_or(strip.center());
                     self.focus_page(page_index);
                     self.cell_nav.band_drag = Some(table_id.clone());
-                    self.start_drag_at_scale(table_id.clone(), page_index, frame, page.size, page_rect, press, pixels_per_point);
+                    self.start_drag_at_scale(table_id.clone(), page_index, frame, (page.size, page_rect), press, pixels_per_point);
                 }
                 let dragging = self.cell_nav.band_drag.as_deref() == Some(table_id.as_str())
                     && self.drag.as_ref().is_some_and(|drag| drag.node_id == table_id);
