@@ -194,6 +194,53 @@ fn cases(commands: &[&str]) -> Vec<Case> {
     out
 }
 
+/// Word divides the *laid-out* row height. When the reference fonts are missing, measure
+/// the original row locally and adjust only the expected height of its new rows.
+fn expected_split(bench: &Bench, before: &str, after: &str, table: usize, track: bool, edit: &OfficeEdit) -> String {
+    use crate::tree::{is_w, w_attr};
+    let OfficeEdit::Split { row, into: Some(parts), .. } = edit else { return normal(after) };
+    if parts.rows <= 1 || bench.product.layout_fonts {
+        return normal(after);
+    }
+    let (start, count) = (*row as usize, parts.rows as usize);
+    let input = docx(before, track);
+    let book = bench.product.open(&input, &bench.assets).unwrap();
+    let original = crate::engine::load_original(&bench.assets, &crate::engine::native_of(&book).unwrap().asset).unwrap();
+    let xml = format!("{HEAD}{before}{TAIL}");
+    let source = roxmltree::Document::parse(&xml).unwrap();
+    let tbl = source.descendants().filter(|n| is_w(*n, "tbl")).nth(table).unwrap();
+    let rows: Vec<_> = tbl.children().filter(|n| is_w(*n, "tr")).collect();
+    fn height<'a, 'i>(row: Node<'a, 'i>) -> Option<Node<'a, 'i>> {
+        row.children().filter(|n| is_w(*n, "trPr")).flat_map(|n| n.children()).find(|n| is_w(*n, "trHeight"))
+    }
+    let expected = format!("{HEAD}{after}{TAIL}");
+    let doc = roxmltree::Document::parse(&expected).unwrap();
+    let tbl_after = doc.descendants().filter(|n| is_w(*n, "tbl")).nth(table).unwrap();
+    let split: Vec<_> = tbl_after.children().filter(|n| is_w(*n, "tr")).collect();
+    if split.len() == rows.len() || height(rows[start]).and_then(|h| w_attr(h, "hRule")) == Some("exact") {
+        return normal(after);
+    }
+    assert_eq!(split.len(), rows.len() + count - 1);
+    let tables = tables(&book);
+    let cells = &tables[table].rows[start];
+    let id = &cells.iter().find(|c| c.row_span == 1).unwrap().id;
+    let scene = bench.product.layout(&book, &bench.assets).unwrap();
+    let total: i64 = scene.pages.iter().flat_map(|p| &p.source_map).filter(|r| &r.node_id == id).map(|r| r.bounds.height).sum();
+    let top = cells.iter().filter_map(|c| c.padding.top).max().unwrap_or(0);
+    let bottom = cells.iter().filter(|c| c.row_span == 1).filter_map(|c| c.padding.bottom).max().unwrap_or(0);
+    let lines = crate::table_rows::table_flags(tbl, &original.styles).lines;
+    let inside = total - top - bottom - lines[start] / 2 - (lines[start + 1] + 1) / 2;
+    assert!(inside > 0);
+    let twips = (inside as f64 / (10 * designllm_contracts::EMU_PER_TWIP) as f64).round_ties_even() as usize * 10;
+    let mut adjusted = after.to_owned();
+    for (i, row) in split[start..start + count].iter().enumerate().rev() {
+        let value = height(*row).unwrap().attributes().find(|attr| attr.name() == "val").unwrap().range_value();
+        let share = (twips + count - 1 - i) / count;
+        adjusted.replace_range(value.start - HEAD.len()..value.end - HEAD.len(), &share.to_string());
+    }
+    normal(&adjusted)
+}
+
 /// Runs `cases` through `edit_of` and compares the tables; returns how many are the same and the names of those that differ.
 fn compare(bench: &Bench, cases: &[Case], edit_of: impl Fn(&Case) -> OfficeEdit) -> (usize, Vec<String>) {
     let (mut same, mut other) = (0, Vec::new());
@@ -207,7 +254,7 @@ fn compare(bench: &Bench, cases: &[Case], edit_of: impl Fn(&Case) -> OfficeEdit)
                 continue;
             }
         };
-        let (mut got, mut word) = (normal(&got), normal(&case.after));
+        let (mut got, mut word) = (normal(&got), expected_split(bench, &case.before, &case.after, table, case.track, &edit_of(case)));
         if case.input == "tblw_pct" {
             // §8.7: Word also writes the widths it laid out into the cells and the grid of a table with a width in percent.
             (got, word) = (without_widths(&got), without_widths(&word));
@@ -356,8 +403,9 @@ fn a_merged_cell_is_split_as_word_writes_it() {
                 continue;
             }
             let edit = OfficeEdit::Split { row, column: 0, into: Some(SplitInto { rows, columns }) };
+            let expected = expected_split(&bench, &before, &after, 0, track, &edit);
             let got = bench.edited(&format!("{input}_{command}"), &before, 0, track, edit).unwrap_or_else(|e| panic!("{input} {command}: {e}"));
-            assert_eq!(normal(&got), normal(&after), "{input} {command}");
+            assert_eq!(normal(&got), expected, "{input} {command}");
             names.push(format!("{input} {command}"));
         }
     }
